@@ -1,55 +1,72 @@
-[← 返回首页](../README.zh.md)
+[← 返回首页](../README.zh.md) · [监控指南 →](MONITOR.zh.md)
 
-# 配置参考
+# Zeta 配置参考
 
-Zeta 的配置都在 `zeta.*` 下。App 侧主要使用 `zeta.local.*`、`zeta.report.*`、`zeta.sync.*` 与 `zeta.worker-listener.*`；Worker 侧使用 `zeta.worker.*`；`zeta.app-name` 由两端共享。
+Zeta 的全部配置均挂载在 `zeta.*` 前缀下，按部署角色划分如下：
 
-## 1. 部署
+- **两端共享**：`zeta.app-name`（租户隔离标识）、`zeta.transport.*`（gRPC 流传输参数）
+- **App 侧常用**：`zeta.local.*`、`zeta.report.*`、`zeta.worker-listener.*`、`zeta.sync.*`
+- **Worker 侧常用**：`zeta.worker.*`
 
-`zeta.app-name` 是唯一的租户键。上报路由、决策的**路由键**（`send.<app-name>`，HOT/COOL 投递；消息头只是给接收端自己做校验）、缓存同步消息与 Worker 心跳都用它区分应用，因此 App 与 Worker 必须配置同一个值。`zeta.worker.enabled` 决定进程是 App 还是 Worker-only；`zeta.worker-listener.enabled` 决定 App 是否消费 Worker 的心跳与 HOT/COOL 决策。`instance-id` 与 `node-id` 则保证多实例部署时队列名和版本戳不冲突。
+> [!NOTE]
+> 配置生效时机说明：TTL、刷新与熔断相关配置支持运行时动态读取；构造期参数（Sketch 几何尺寸、线程池大小、队列容量、Worker 检测规则与窗口几何）仅在 Bean 初始化时生效，启动后会做完整性校验。
 
-App 侧：
+---
+
+## 1. 部署与租户身份
+
+`zeta.app-name` 是全链路唯一的租户隔离键。App 与 Worker 握手时的租户校验、决策与同步帧的 `appName` 消息头、以及 Worker 侧的上报归属检查均依赖它，因此 **App 与 Worker 必须配置完全一致的值**。
+
+`zeta.worker.enabled` 决定当前进程以 App 模式还是纯 Worker 模式运行；`zeta.worker-listener.enabled` 决定 App 是否消费 Worker 下发的心跳与 `HOT`/`COOL` 决策。
+
+**App 侧基础配置**：
 
 ```yaml
 zeta:
   app-name: order
   local:
-    instance-id: ${HOSTNAME} # 为空时自动取 ${server.port:instance}-${HOSTNAME}
-    node-id: 1 # 多实例各配唯一值；不配则取 instance-id 的 CRC32
+    instance-id: ${HOSTNAME} # 留空时自动生成
+    node-id: 1 # 多实例建议各配唯一值（0..1023）
   report:
     enabled: true
   worker-listener:
-    enabled: true # 部署了 Worker 集群时必须为 true
+    enabled: true # 部署了 Worker 集群时必须开启
 ```
 
-Worker 侧：
+**Worker 侧基础配置**：
 
 ```yaml
 zeta:
   app-name: order
   worker:
     enabled: true
-    epoch-file: /data/zeta/epoch # 必须跨重启保留
+    node-id: worker-1
+    epoch-file: /data/zeta/epoch # 必须位于跨重启持久存储上
 ```
 
-| 属性                                    | 默认值    | 说明                                                                                                                                                                                                                                                                                                      |
-| --------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.app-name`                         | `default` | 逻辑应用名，非空，必须匹配 `[A-Za-z0-9_-]+`。共用一个 Worker 集群的多应用必须各自设置唯一值；默认值会在启动时打印 WARN。                                                                                                                                                                                  |
-| `zeta.local.instance-id`                | `""`      | 队列命名与节点 ID 派生的实例标识，按应用上下文解析一次；为空时自动取 `<server.port / SERVER_PORT / instance>-<HOSTNAME / local>-<8 位随机十六进制>`。随机后缀按次生成：主机名、端口或 JVM 级 UUID 都可能被两个实例共享（同宿主多实例、同 JVM 多 Context，或 `server.port` 只写在 `application.yml` 中）。 |
-| `zeta.local.node-id`                    | 未设置    | 10 位版本戳节点 ID（`0..1023`）；未设置时取 `instance-id` 的稳定 CRC32。多实例请显式设置，避免同毫秒等戳碰撞。                                                                                                                                                                                            |
-| `zeta.local.clock-max-forward-drift-ms` | `60000`   | 允许对端版本戳领先本地物理时间的上限。超限的戳不会抬高本地逻辑时钟，但消息本身仍会应用；`0` 表示只接受不晚于本地当前时间的戳。                                                                                                                                                                            |
-| `zeta.worker.enabled`                   | `false`   | `true` 进入 Worker-only 模式：不创建 L1 缓存，`get()`/`put()` 会抛 `ZetaModeException`。                                                                                                                                                                                                                  |
-| `zeta.worker-listener.enabled`          | `false`   | `true` 时 App 消费 Worker 心跳与 HOT/COOL 决策。**部署了 Worker 集群却不开启它，所有报告都会被静默丢弃。**                                                                                                                                                                                                |
+| 配置项                                  | 默认值    | 校验与说明                                                                                                                                                                                    |
+| --------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.app-name`                         | `default` | 非空，需匹配 `^[A-Za-z0-9_-]+$`。共享同一 Worker 集群的不同应用必须各自设置唯一值；沿用默认值 `default` 会关闭跨应用隔离并在启动时输出 WARN。                                                 |
+| `zeta.local.instance-id`                | `""`      | 实例标识，用于会话命名与默认 `node-id` 派生。留空时按应用上下文自动生成 `<server.port / SERVER_PORT / instance>-<HOSTNAME / local>-<8 位随机十六进制>`，避免同机多实例或同 JVM 多上下文冲突。 |
+| `zeta.local.node-id`                    | 未设置    | 10 位版本戳节点 ID（`0..1023`）。未设置时取 `instance-id` 的稳定 CRC32。多实例集群建议显式分配唯一值，避免同毫秒版本戳碰撞。                                                                  |
+| `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`。对端版本戳允许领先本地物理时间的最大毫秒数。超限版本戳不会抬高本地逻辑时钟（防止坏时钟污染全集群），但对应消息仍会正常应用；`0` 表示仅接受不晚于本地当前时间的戳。                    |
+| `zeta.worker.enabled`                   | `false`   | `true` 启用纯 Worker 模式：不创建 L1 缓存与本地组件，调用 `get()`/`put()` 将抛出 `ZetaModeException`。                                                                                        |
+| `zeta.worker-listener.enabled`          | `false`   | `true` 使 App 接收 Worker 心跳与 `HOT`/`COOL` 决策。**若已部署 Worker 集群但未开启此项，App 无法感知 Worker 存活，上报会被静默丢弃。**                                                        |
 
-## 2. 本地热点检测（TopK）
+---
 
-App 用 HeavyKeeper（Count-Min Sketch 变体）维护一个本地 TopK。它只做快速启发式判断：命中 TopK 的 key 在本地提升为 HOT，使用更长的 TTL，但不代表集群范围的权威结论。权威的 HOT/COOL 仍由 Worker 决定。
+## 2. 本地热点检测（HeavyKeeper TopK）
+
+App 侧使用 HeavyKeeper（Count-Min Sketch 变体）维护本地 Top-K 排行。进入 Top-K 的 Key 即成为**本地热（Local-Hot）**，用于驱动本地预热/续鲜（当触发器包含 `LOCAL` 或 `ANY` 时）以及可观测指标。
+
+> [!TIP]
+> 本地 Top-K **从不改写业务声明的 TTL**，仅作为轻量级本地热度信号；集群级权威 `HOT`/`COOL` 租约由 Worker 负责判定。
 
 ```yaml
 zeta:
   local:
     top-k: 100
-    width: 50000 # 创建时自动向上对齐到 2 的幂
+    width: 50000 # 初始化时向上对齐到 2 的幂（实际为 65,536）
     depth: 5
     decay: 0.92
     min-count: 10
@@ -57,19 +74,25 @@ zeta:
     expelled-queue-capacity: 10000
 ```
 
-| 属性                                 | 默认值  | 说明                                                                                                                                    |
-| ------------------------------------ | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.top-k`                   | `100`   | TopK 集合大小。                                                                                                                         |
-| `zeta.local.width`                   | `50000` | Sketch 宽度；创建 Bean 时向上对齐到最近的 2 的幂（默认实际为 65,536），使桶下标走位掩码快速路径。上限 200,000。                         |
-| `zeta.local.depth`                   | `5`     | Sketch 深度（行数）。App 只需要快速启发式，较浅即可；权威判断在 Worker。                                                                |
-| `zeta.local.decay`                   | `0.92`  | 碰撞衰减概率的指数底数：每个冲突单位以 `decay^count` 的概率扣减占用者 1 个计数。范围 `(0, 1]`；值越大衰减越快，越小越保护已建立的计数。 |
-| `zeta.local.min-count`               | `10`    | 进入 TopK 的最低计数。                                                                                                                  |
-| `zeta.local.sketch-window-count`     | `4`     | 每个 sketch slot 的滑动窗口数（环形缓冲）。范围 2–10，创建 Bean 时向上对齐到 2 的幂；默认覆盖 4 个衰减周期，减少热点漂移。              |
-| `zeta.local.expelled-queue-capacity` | `10000` | 被挤出 TopK 的 key 的暂存队列容量，防止扩容时无界增长。                                                                                 |
+| 配置项                               | 默认值  | 校验与说明                                                                                                              |
+| ------------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.top-k`                   | `100`   | `>= 1`。本地 Top-K 集合容量。                                                                                           |
+| `zeta.local.width`                   | `50000` | `1..200000`。Sketch 宽度；Bean 创建时向上对齐至最近的 2 的幂（默认实际为 65,536），以便使用位掩码寻址。                 |
+| `zeta.local.depth`                   | `5`     | `1..10`。Sketch 深度（哈希函数个数）。本地只需快速启发式估算，默认 5 层即可。                                           |
+| `zeta.local.decay`                   | `0.92`  | `(0.0, 1.0]`。碰撞衰减概率底数：冲突时以 `decay^count` 的概率将占用计数减 1。值越大衰减越快，值越小越保护已有高热计数。 |
+| `zeta.local.min-count`               | `10`    | `>= 1`。Key 进入本地 Top-K 所需的最低访问计数。                                                                         |
+| `zeta.local.sketch-window-count`     | `4`     | `2..10`。每个桶的环形滑动窗口数（初始化时向上对齐至 2 的幂），用于平滑热点漂移。                                        |
+| `zeta.local.expelled-queue-capacity` | `10000` | `>= 1`。被挤出 Top-K 的 Key 暂存队列容量，防止扩容或剧烈波动时内存无界增长。                                            |
 
-## 3. L1 缓存与 TTL
+---
 
-所有缓存名共用一张 Caffeine 表，`cache.max-size` 是整张表的进程级上限。条目只有一套 TTL 声明：硬 TTL 到期由 Caffeine 驱逐，软 TTL 到期后返回陈旧值并在后台刷新（stale-while-revalidate）。TTL 默认带 ±5% 随机抖动，避免同一时刻集中失效。
+## 3. L1 缓存、TTL 与后台预热
+
+所有缓存命名空间共享同一张 Caffeine 表，`cache.max-size` 是整张表的进程级容量上限。每个条目仅遵循一套 TTL 声明：
+
+- **硬 TTL（Hard TTL）**：Caffeine 的真实淘汰边界，到期后条目不可再服务。
+- **软 TTL（Soft TTL）**：Stale-While-Revalidate 窗口，到期后先返回陈旧值并在后台异步刷新。
+- **单向随机抖动**：`ttl-jitter-ratio` 采用**严格单向提前（Subtractive）**偏移，默认最多提前 5% 过期、绝不延后，用于打散集中失效风暴。
 
 ```yaml
 zeta:
@@ -78,9 +101,9 @@ zeta:
       max-size: 100000
       tombstone-maximum-size: 10000
       tombstone-ttl-seconds: 600
-    hard-ttl-ms: 300000 # 5 分钟
+    hard-ttl-ms: 300000 # 默认 5 分钟
     soft-ttl-ms: 0 # 默认关闭后台软刷新
-    ttl-jitter-ratio: 0.05
+    ttl-jitter-ratio: 0.05 # 单向提前抖动，最多提前 5%
     key-format: TYPED
     warm:
       enabled: true
@@ -96,30 +119,39 @@ zeta:
         lead-max-ms: 30000
 ```
 
-| 属性                                      | 默认值             | 说明                                                                                                                                                                                                   |
-| ----------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `zeta.local.cache.max-size`               | `100000`           | 整张 L1 表的最大条目数，所有缓存名共享；至少为 1。                                                                                                                                                     |
-| `zeta.local.cache.tombstone-maximum-size` | `10000`            | 按 key 的失效墓碑上限，约束大规模失效突发下的内存；至少为 1。                                                                                                                                          |
-| `zeta.local.cache.tombstone-ttl-seconds`  | `600`              | 墓碑保留时长。只需覆盖一次在途读/加载；过期后失效前的回填会重新放行。至少为 1 秒。                                                                                                                     |
-| `zeta.local.hard-ttl-ms`                  | `300000`（5 分钟） | 硬 TTL。`0` 与 `-1` 都表示内置默认值（`300000`），**不再表示永久**；永久请写 `Long.MAX_VALUE`。                                                                                                        |
-| `zeta.local.soft-ttl-ms`                  | `0`（关闭）        | 软 TTL（stale-while-revalidate）。默认关闭：后台刷新会在调用方上下文之外执行 loader。`0`/`-1` 关闭，`Long.MAX_VALUE` 永不过期。                                                                        |
-| `zeta.local.ttl-jitter-ratio`             | `0.05`             | 单向随机偏移 `[0, 1]`：最多提前 5%，绝不延后。`0` 关闭。                                                                                                                                               |
-| `zeta.local.key-format`                   | `TYPED`            | `TYPED`（带类型标签、防碰撞）或 `PLAIN`（`cache:value`，一个命名空间只允许一种标量 key 类型；每个带 key 的方法必须声明一个显式单值 key，默认 key 会被拒绝）。类级 `@ZetaConfig` 的格式作用于继承其 cache 的方法；类级未声明 cache 时作用于该类型声明的每个命名空间。 |
-| `zeta.local.warm.enabled`                 | `true`             | 预热与续鲜的总开关。                                                                                                                                                                                   |
-| `zeta.local.warm.max-cluster-leases`      | `50000`            | 集群租约/墓碑记录上限。                                                                                                                                                                                |
-| `zeta.local.warm.cool-tombstone-ms`       | `60000`            | COOL 墓碑保留时长，用于拒绝版本更低的迟到 HOT。                                                                                                                                                        |
-| `zeta.local.warm.prewarm.trigger`         | `OFF`              | `OFF` / `LOCAL` / `CLUSTER` / `ANY`：哪种热度信号可以预热缺值条目。命名空间必须显式开启；注册 loader 不等于开启预热。                                                                                  |
-| `zeta.local.warm.prewarm.jitter-ms`       | `50`               | 收到同一 HOT 广播的节点之间的随机延迟，防止同时回源。                                                                                                                                                  |
-| `zeta.local.warm.keep-warm.trigger`       | `OFF`              | 续鲜触发。与 `soft-ttl-ms` 正交：只有硬 TTL 的命名空间也可以续鲜，有软窗口但未显式开启的仍为 `OFF`。                                                                                                   |
-| `zeta.local.warm.keep-warm.max-tasks`     | `100000`           | 最多排期的续鲜任务数，超出丢弃。                                                                                                                                                                       |
-| `zeta.local.warm.keep-warm.min-window-ms` | `2000`             | 小于该窗口的 TTL 不做后台续鲜。                                                                                                                                                                        |
-| `zeta.local.warm.keep-warm.lead-max-ms`   | `30000`            | 到期前最大提前量；实际提前量同时受剩余窗口四分之一的上限约束。                                                                                                                                         |
-| `zeta.local.warm.overrides.caches`        | `{}`               | 按注解缓存名覆盖触发器的运维开关；每个值可设置 `prewarm` 和/或 `keepWarm` 为 `OFF`/`LOCAL`/`CLUSTER`/`ANY`。未知名称会导致启动失败。                                                                   |
-| `zeta.local.warm.overrides.prefixes`      | `{}`               | 按编程式 key 前缀覆盖触发器的运维开关；前缀为精确匹配，未知前缀会导致启动失败。                                                                                                                        |
+### L1 与 TTL 配置
 
-## 4. 加载、并发与刷新
+| 配置项                                    | 默认值             | 校验与说明                                                                                                                                            |
+| ----------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.cache.max-size`               | `100000`           | `>= 1`。全局 L1 缓存最大条目数，所有命名空间共享。                                                                                                    |
+| `zeta.local.cache.tombstone-maximum-size` | `10000`            | `>= 1`。按 Key 失效墓碑的最大容量，用于防旧回源覆盖（反复活）并限制大规模失效时的内存占用。                                                           |
+| `zeta.local.cache.tombstone-ttl-seconds`  | `600`              | `>= 1`。失效墓碑保留时长（秒），只需覆盖单次在途回源耗时即可。                                                                                        |
+| `zeta.local.hard-ttl-ms`                  | `300000`（5 分钟） | `0` 与 `-1` 均回退至内置默认值 `300000`；有限正值上限为 `2147483647000` ms；永不过期请显式配置 `Long.MAX_VALUE`（`9223372036854775807`）。            |
+| `zeta.local.soft-ttl-ms`                  | `0`（关闭）        | `0` 与 `-1` 表示关闭后台软刷新；有限正值上限为 `2147483647000` ms；`Long.MAX_VALUE` 表示永不变旧。默认关闭，因为后台刷新脱离原调用方事务/安全上下文。 |
+| `zeta.local.ttl-jitter-ratio`             | `0.05`             | `[0.0, 1.0]`。单向提前抖动比例，随机偏移落在 `[-(ttl * ratio), 0]` 区间内，绝不延长过期时间；`0` 表示关闭。                                           |
+| `zeta.local.key-format`                   | `TYPED`            | `TYPED`（带类型标签与长度前缀，以 `U+0000` 分隔，防碰撞）或 `PLAIN`（`cache:value`，单命名空间限定单一标量类型且禁止使用默认多参 Key）。              |
 
-读未命中时，`SingleFlight` 会把同一 key 的并发加载合并成一次执行；`in-flight-timeout-seconds` 限制单次加载的执行时间（排队等待不计入）。加载与后台刷新共用同一个有界线程池，`refresh-max-pools` 再用信号量限制并发刷新数，`refresh-timeout-ms` 限制单次刷新的执行时长。
+### 预热（Prewarm）与续鲜（Keep-Warm）配置
+
+| 配置项                                    | 默认值   | 校验与说明                                                                                                                  |
+| ----------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.warm.enabled`                 | `true`   | 后台预热与续鲜总开关。                                                                                                      |
+| `zeta.local.warm.max-cluster-leases`      | `50000`  | `>= 1`。`HeatDirectory` 维护的集群租约与 COOL 墓碑记录上限。                                                                |
+| `zeta.local.warm.cool-tombstone-ms`       | `60000`  | `>= 1000`。COOL 墓碑保留时长，用于拒绝网络迟到的低版本 HOT 决策。                                                           |
+| `zeta.local.warm.prewarm.trigger`         | `OFF`    | 缺值冷预热触发源：`OFF` / `LOCAL` / `CLUSTER` / `ANY`。注册 Loader 不会自动开启预热，需在命名空间或全局显式指定。           |
+| `zeta.local.warm.prewarm.jitter-ms`       | `50`     | `>= 0`。收到同一 HOT 广播后的最大随机延迟，用于打散多实例同时回源压力。                                                     |
+| `zeta.local.warm.keep-warm.trigger`       | `OFF`    | 驻留条目续鲜触发源：`OFF` / `LOCAL` / `CLUSTER` / `ANY`。与 `soft-ttl-ms` 完全正交，仅配置硬 TTL 的命名空间同样可启用续鲜。 |
+| `zeta.local.warm.keep-warm.max-tasks`     | `100000` | `>= 1`。最多排期的续鲜任务数，超出部分直接丢弃。                                                                            |
+| `zeta.local.warm.keep-warm.min-window-ms` | `2000`   | `>= 1`。TTL 窗口短于此值时不触发后台续鲜。                                                                                  |
+| `zeta.local.warm.keep-warm.lead-max-ms`   | `30000`  | `>= 1`。到期前最大提前续鲜时间；实际提前量同时受“剩余窗口 1/4”的上限约束。                                                  |
+| `zeta.local.warm.overrides.caches`        | `{}`     | 按注解 `cache` 名覆盖 `prewarm` / `keepWarm` 的运维开关（键为缓存名）。配置了不存在的缓存名会导致启动失败。                 |
+| `zeta.local.warm.overrides.prefixes`      | `{}`     | 按编程式 Key 前缀精确匹配覆盖 `prewarm` / `keepWarm` 的运维开关。配置了未注册的前缀会导致启动失败。                         |
+
+---
+
+## 4. 回源加载、线程池与刷新
+
+读未命中时，`SingleFlight` 将同一 Key 的并发回源合并为单次执行，`in-flight-timeout-seconds` 限制单次加载耗时（不含队列等待）。Zeta 内部维护刷新扇出池、可中断加载池（`load-executor`）与广播发送池（`send-executor`），其中后两者默认继承共享线程池参数，可按需独立扩缩容。
 
 ```yaml
 zeta:
@@ -137,94 +169,121 @@ zeta:
     send-executor-core-pool-size: 0 # 0 = 继承 executor-core-pool-size
     send-executor-max-pool-size: 0 # 0 = 继承 executor-max-pool-size
     send-executor-queue-capacity: 0 # 0 = 继承 executor-queue-capacity
-    refresh-max-pools: 0 # 0 = 有效加载池上限 / 2
+    refresh-max-pools: 0 # 0 = 有效加载池最大线程数的一半（至少为 1）
     refresh-timeout-ms: 30000
 ```
 
-| 属性                                      | 默认值      | 说明                                                                                                                                                                                                                                                                |
-| ----------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.in-flight-max-size`           | `50000`     | SingleFlight 去重条目的最大数量。                                                                                                                                                                                                                                   |
-| `zeta.local.in-flight-ttl-seconds`        | `5`         | 去重条目 TTL，必须大于最慢的远端数据源响应。                                                                                                                                                                                                                        |
-| `zeta.local.in-flight-timeout-seconds`    | `3`         | 单次加载执行超时。超时按 `LoadStatus.SUPPRESSED_TIMEOUT` 抑制；有硬有效陈旧值则降级返回，否则抛 `ZetaSuppressedException`（design decisions: read path）。去重保留期为 `max(in-flight-ttl-seconds, timeout + 1)`。                                                  |
-| `zeta.local.executor-core-pool-size`      | `8`         | 刷新扇出池与两个专用池共用的默认核心大小。                                                                                                                                                                                                                          |
-| `zeta.local.executor-max-pool-size`       | `32`        | 共用默认最大大小；必须大于或等于 `executor-core-pool-size`。                                                                                                                                                                                                        |
-| `zeta.local.executor-queue-capacity`      | `2000`      | 共用默认队列容量。                                                                                                                                                                                                                                                  |
-| `zeta.local.executor-rejection`           | `abort`     | 队列与最大线程池都满时的策略：`abort` 抛拒绝异常，`caller-runs` 在提交线程执行。**仅刷新扇出池生效**——加载池与发送池始终 abort。加载池拒绝会转为 `LoadStatus.SUPPRESSED_EXECUTOR`；有硬有效陈旧值则降级返回，否则抛 `ZetaSuppressedException`，绝不会按 miss 处理。 |
-| `zeta.local.load-executor-core-pool-size` | `0`（继承） | 可中断加载池核心大小。`0` 继承 `executor-core-pool-size`；调大慢数据源的加载池不会连带放大发送池。                                                                                                                                                                  |
-| `zeta.local.load-executor-max-pool-size`  | `0`（继承） | 可中断加载池最大大小。`0` 继承 `executor-max-pool-size`；有效值必须大于或等于有效核心大小。                                                                                                                                                                         |
-| `zeta.local.load-executor-queue-capacity` | `0`（继承） | 可中断加载池队列容量。`0` 继承 `executor-queue-capacity`。                                                                                                                                                                                                          |
-| `zeta.local.send-executor-core-pool-size` | `0`（继承） | 广播发送池核心大小。`0` 继承 `executor-core-pool-size`。                                                                                                                                                                                                            |
-| `zeta.local.send-executor-max-pool-size`  | `0`（继承） | 广播发送池最大大小。`0` 继承 `executor-max-pool-size`；有效值必须大于或等于有效核心大小。                                                                                                                                                                           |
-| `zeta.local.send-executor-queue-capacity` | `0`（继承） | 广播发送池队列容量。`0` 继承 `executor-queue-capacity`。                                                                                                                                                                                                            |
-| `zeta.local.refresh-max-pools`            | `0`（自动） | 软过期后台刷新的最大并发数。`0` 取有效加载池上限的一半（至少 1）；刷新与读 miss 共用加载池，因此大于池大小的值会被收敛到有效加载池上限。                                                                                                                            |
-| `zeta.local.refresh-timeout-ms`           | `30000`     | 单次后台软刷新或硬续期的执行预算。刷新许可与该 key 的去重位会在整个预算期内占用，因此应小于应用声明的最短硬 TTL；否则一次卡死的数据源会让该 key 在整整一个 TTL 内无法刷新。                                                                                         |
+| 配置项                                 | 默认值      | 校验与说明                                                                                                                                                                                   |
+| -------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.in-flight-max-size`        | `50000`     | `>= 1`。SingleFlight 并发去重表最大条目数。                                                                                                                                                  |
+| `zeta.local.in-flight-ttl-seconds`     | `5`         | `>= 1`。去重条目保留时长，建议大于下游最慢数据源的响应时间。实际保留期取 `max(in-flight-ttl-seconds, timeout + 1)`。                                                                         |
+| `zeta.local.in-flight-timeout-seconds` | `3`         | `>= 1`。单次加载执行超时（秒）。超时后标记为 `SUPPRESSED_TIMEOUT`：若存在硬未过期的陈旧值则降级返回，否则抛出 `ZetaSuppressedException`。                                                    |
+| `zeta.local.executor-core-pool-size`   | `8`         | `>= 1`。刷新扇出池及两个专用池的默认核心线程数。                                                                                                                                             |
+| `zeta.local.executor-max-pool-size`    | `32`        | 必须 `>= executor-core-pool-size`。默认最大线程数。                                                                                                                                          |
+| `zeta.local.executor-queue-capacity`   | `2000`      | `>= 1`。默认队列容量。                                                                                                                                                                       |
+| `zeta.local.executor-rejection`        | `abort`     | `abort`（抛拒绝异常）或 `caller-runs`（提交线程执行）。**仅对刷新扇出池生效**；加载池与发送池始终为 `abort`。加载池拒绝时按 `SUPPRESSED_EXECUTOR` 走陈旧兜底或抛 `ZetaSuppressedException`。 |
+| `zeta.local.load-executor-*`           | `0`（继承） | `core-pool-size` / `max-pool-size` / `queue-capacity`。调大慢数据源的加载池时不影响广播发送池；有效 `max` 必须 `>=` 有效 `core`。                                                            |
+| `zeta.local.send-executor-*`           | `0`（继承） | `core-pool-size` / `max-pool-size` / `queue-capacity`。广播发送专用池覆盖参数；有效 `max` 必须 `>=` 有效 `core`。                                                                            |
+| `zeta.local.refresh-max-pools`         | `0`（自动） | `>= 0`。后台软刷新最大并发信号量。`0` 取有效加载池最大线程数的一半（至少为 1）；大于加载池上限时自动收敛至加载池上限，避免后台刷新饿死前台读未命中。                                         |
+| `zeta.local.refresh-timeout-ms`        | `30000`     | `>= 1`。单次后台软刷新或硬续期的执行预算。期间持续占用刷新许可与该 Key 的去重位，建议设为小于业务最短硬 TTL。                                                                                |
 
-## 5. 上报节拍
+---
 
-App 的读路径把访问计数累积在共享计数器中，按“潮汐”周期合并后上报给 Worker。`zeta.local.report-interval-ms` 是基线间隔（默认 50ms，低于 50ms 会被 WaveCounter 的调度节拍钳制到 50ms），`zeta.local.report-interval-tuning` 决定这个间隔是固定还是按实例自适应：
+## 5. 熔断保护（Circuit Breaker）
 
-| 模式             | 行为                                                                                     |
-| ---------------- | ---------------------------------------------------------------------------------------- |
-| `off`            | 无调谐器，间隔固定为 `report-interval-ms`；`min-ms`、`max-ms`、`target-batch` 均不生效。 |
-| `shadow`（默认） | 调谐器照常计算，并通过 `zeta.reporter.feedloop.*` 指标暴露它将采用的间隔，但不施加。     |
-| `on`             | 每次冲刷（包括空窗口）都施加计算出的间隔，并限制在 `[min-ms, max-ms]` 之内。             |
+熔断器在 `SingleFlight` 的回源执行上按命名空间/前缀分片生效（`SingleFlight` 通过 `CircuitBreakerRegistry` 取得分片裁决）。当某个分片熔断打开时，新的回源请求会立即被抑制并记为 `SUPPRESSED_BREAKER`，读路径优先返回仍处于硬有效期的陈旧条目；若无可用陈旧值，则抛出 `ZetaSuppressedException`（不伪装为缓存未命中）。
 
-示例——100–800ms 的动态上报周期，且不超过 Worker 的 1s 窗口：
+由于开启熔断会改变读路径失败行为，**默认处于关闭状态**，建议在下游数据源易发生超时雪崩时按需开启。
+
+```yaml
+zeta:
+  local:
+    circuit-breaker:
+      enabled: true
+      window-time-ms: 10000
+      window-buckets: 10
+      fail-threshold: 0.5
+      request-volume-threshold: 20
+      single-test-interval-ms: 5000
+      half-open-max-probes: 3
+      consecutive-success-threshold: 3
+      max-prefixes: 64
+      exclude-exceptions:
+        - java.lang.IllegalArgumentException
+```
+
+| 配置项                                                     | 默认值  | 校验与说明                                                                                                                                          |
+| ---------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.circuit-breaker.enabled`                       | `false` | 是否启用滑动窗口熔断器。                                                                                                                            |
+| `zeta.local.circuit-breaker.window-time-ms`                | `10000` | `>= 1`，且必须 `>= window-buckets`。滑动统计窗口总时长（由请求流量驱动推进，无后台轮转线程）。                                                      |
+| `zeta.local.circuit-breaker.window-buckets`                | `10`    | `>= 1`。窗口分桶数（每桶至少 1ms）。                                                                                                                |
+| `zeta.local.circuit-breaker.fail-threshold`                | `0.5`   | `[0.0, 1.0]`。失败率阈值，超过此比例触发熔断打开。                                                                                                  |
+| `zeta.local.circuit-breaker.request-volume-threshold`      | `20`    | `>= 0`。窗口内触发失败率评估所需的最小请求量。                                                                                                      |
+| `zeta.local.circuit-breaker.single-test-interval-ms`       | `5000`  | `>= 1`。半开探针间隔，同时作为 `HALF_OPEN` 阶段的无进展兜底超时（防止挂死的探针永久卡住半开状态）。                                                 |
+| `zeta.local.circuit-breaker.half-open-max-probes`          | `3`     | `>= 1`。半开状态下允许的最大并发探针数，超出直接拒绝。                                                                                              |
+| `zeta.local.circuit-breaker.consecutive-success-threshold` | `3`     | `>= 1`。半开状态下连续成功多少次才关闭熔断器，避免偶发成功引起抖动。                                                                                |
+| `zeta.local.circuit-breaker.log-enabled`                   | `true`  | 是否打印 `OPEN` / `HALF_OPEN` / `CLOSED` 状态切换日志。                                                                                             |
+| `zeta.local.circuit-breaker.exclude-exceptions`            | `[]`    | 不计入失败的异常全类名列表（匹配异常本身或其 `cause` 时按成功计数，优先级高于 `include-exceptions`）。                                              |
+| `zeta.local.circuit-breaker.include-exceptions`            | `[]`    | 仅列表中的异常计入失败；留空表示所有异常均计入。无法加载的类名不匹配任何异常。                                                                      |
+| `zeta.local.circuit-breaker.max-prefixes`                  | `64`    | `>= 1`。最大活跃熔断分片数（注解 Key 取 `U+0000` 前的命名空间，编程式 Key 取首个 `:` 前的前缀，无前缀共享兜底桶），确保单数据源故障不波及其他业务。 |
+
+---
+
+## 6. 上报节拍与队列
+
+App 读路径将访问计数汇聚在共享计数器中，按“潮汐（Tide）”周期批量上报给 Worker。
+
+### 自适应上报节拍（Feed Loop）
+
+`zeta.local.report-interval-tuning` 控制上报周期是固定值还是根据流量密度动态调谐：
+
+| 模式             | 行为说明                                                                                     |
+| ---------------- | -------------------------------------------------------------------------------------------- |
+| `off`            | 关闭调谐，固定采用 `report-interval-ms`；`min-ms` / `max-ms` / `target-batch` 不生效。       |
+| `shadow`（默认） | 后台正常计算目标间隔并通过 `zeta.reporter.feedloop.*` 指标暴露建议值，但不实际改写上报周期。 |
+| `on`             | 每次冲刷（含空窗口）均应用计算出的间隔，并限制在 `[min-ms, max-ms]` 区间内。                 |
+
+**动态调谐示例**（100–800ms 自适应，适配 Worker 1s 窗口）：
 
 ```yaml
 zeta:
   report:
     enabled: true
   local:
-    report-interval-ms: 200 # 种子；超出 [min, max] 时会被钳制
+    report-interval-ms: 200 # 初始种子值（超出 [min, max] 会自动钳制）
     report-interval-min-ms: 100
-    report-interval-max-ms: 800 # 空闲最坏：2 x 800 = 1600ms，仍 < 2 x 1s Worker 窗口
+    report-interval-max-ms: 800 # 空闲最坏首报延迟 2 × 800 = 1600ms，仍小于 2 个 Worker 窗口
     report-interval-target-batch: 512
     report-interval-tuning: on
-```
-
-`on` 模式下 `report-interval-ms` 只是种子。`report-interval-max-ms` 同时是新热点 key 的首报上界：有流量时至多 `max-ms`，空闲后至多 `2 x max-ms`。`shadow` 或 `on` 下只校验 `max-ms >= min-ms`，不满足会在启动时快速失败；种子值越界则被钳制，不会失败。`target-batch` 是调谐器每次冲刷的目标 key 数：批稀疏时拉长间隔，批稠密时缩短间隔。
-
-没有装配 reporter（`zeta.report.enabled=false`、classpath 上没有传输模块，或 Worker-only 部署）时，共享计数器按 `detect-interval-ms` 把计数直接送入本地 sketch，不经过上报。
-
-| 属性                                      | 默认值   | 说明                                                                                                                                                                             |
-| ----------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.report.enabled`                     | `true`   | 启用 App→Worker 上报聚合，走数据面连接工厂；上报模板由 Zeta 自建。                                                                                                               |
-| `zeta.local.report-interval-ms`           | `50`     | 潮汐基准/调谐器种子，最小为 1；低于 50ms 实际仍按 50ms 调度。                                                                                                                    |
-| `zeta.local.detect-interval-ms`           | `500`    | 两次 sketch 摄入之间的最大间隔，最小为 1。到期（或超过 key 上限）的潮汐与累积器一起直接送入 sketch，不再先合并；只有更早的潮汐才合并进累积器。没有 reporter 时它同时是潮汐基准。 |
-| `zeta.local.report-interval-tuning`       | `shadow` | `off` / `shadow` / `on`，见上表。                                                                                                                                                |
-| `zeta.local.report-interval-target-batch` | `512`    | 调谐器的每批目标 key 数；仅 `tuning != off` 时有意义。                                                                                                                           |
-| `zeta.local.report-interval-min-ms`       | `50`     | 调谐器间隔下界；低于 WaveCounter 的 50ms 节拍下限时实际等效 50ms。                                                                                                               |
-| `zeta.local.report-interval-max-ms`       | `1000`   | 调谐器间隔上界，也是新热点的首报延迟上界；必须 ≥ `min-ms`。空闲最坏情况为该值的 2 倍。                                                                                           |
-
-详见 [design decisions: reporting](design-decisions.md#reporting) 与 [design decisions: access counting](design-decisions.md#access-counting)。
-
-## 6. 上报队列与传输
-
-上报批次先进入有界分发队列，再由消费者线程同步发送。队列是唯一的背压：队列满时提交线程最多阻塞 `queue-offer-timeout-ms`（整次 flush 共用一个预算；`0` 表示非阻塞 offer），随后丢弃剩余批次；在队列中等待超过 5 秒的批次会在出队时被丢弃。丢弃不重试——下一拍上报的是最新计数。
-
-```yaml
-zeta:
-  local:
     queue-capacity: 1024
     queue-offer-timeout-ms: 100
-    consumer-count: 0 # 0 = max(4, availableProcessors / 2)
+    consumer-count: 0 # 0 = max(4, CPU 核心数 / 2)
 ```
 
-| 属性                                | 默认值 | 说明                                                                                                                                                                                |
-| ----------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.queue-capacity`         | `1024` | 上报分发队列容量，单位为批次。消费者阻塞在 publish 上时无法出队，因此这里是传输挂起时积压的上界；1024 批约等于 200 批/秒下的一个 5 秒陈旧窗口。一拍扇出到很多 Worker 的部署应调大。 |
-| `zeta.local.queue-offer-timeout-ms` | `100`  | 队列写入超时，整次 flush 共用一个预算；超时后丢弃剩余批次。`0` 表示非阻塞：每个分片都直接 offer，不会因预算耗尽而丢弃。                                                             |
-| `zeta.local.consumer-count`         | `0`    | 上报消费者线程数；`0` 自动取 `max(4, availableProcessors / 2)`。                                                                                                                    |
+> [!NOTE]
+> 当未启用上报器（`zeta.report.enabled=false`、缺少传输依赖或纯 Worker 模式）时，共享计数器会按 `detect-interval-ms` 直接将计数送入本地 HeavyKeeper，跳过网络上报。
 
-### 传输
+| 配置项                                    | 默认值   | 校验与说明                                                                                                                                             |
+| ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `zeta.report.enabled`                     | `true`   | 是否启用 App → Worker 计数上报聚合。                                                                                                                   |
+| `zeta.local.report-interval-ms`           | `50`     | `>= 1`。上报基准周期（`on` 模式下为初始种子）；WaveCounter 调度下限为 50ms，低于 50ms 实际仍按 50ms 执行。                                             |
+| `zeta.local.detect-interval-ms`           | `500`    | `>= 1`。两次本地 Sketch 摄入的最大间隔；无上报器时兼作潮汐基准周期。                                                                                   |
+| `zeta.local.report-interval-tuning`       | `shadow` | `off` / `shadow` / `on`，见上表。                                                                                                                      |
+| `zeta.local.report-interval-target-batch` | `512`    | `>= 1`。调谐器的单批目标 Key 数：批稀疏时拉长间隔，批稠密时缩短间隔。                                                                                  |
+| `zeta.local.report-interval-min-ms`       | `50`     | `>= 1`。调谐间隔下界（受 WaveCounter 50ms 节拍限制，低于 50ms 等效 50ms）。                                                                            |
+| `zeta.local.report-interval-max-ms`       | `1000`   | `>= 1`，`shadow`/`on` 时必须 `>= min-ms`。调谐间隔上界，同时决定新热点的首报延迟上界（有流量时至多 `max-ms`，空闲时至多 `2 × max-ms`）。               |
+| `zeta.local.queue-capacity`               | `1024`   | `>= 1`。上报分发队列容量（单位：批次）。队列满是上报侧唯一背压，等待超 5 秒的陈旧批次在出队时直接丢弃不重试；Worker 节点较多、单拍扇出大时可适当调高。 |
+| `zeta.local.queue-offer-timeout-ms`       | `100`    | `>= 1`。单次 flush 共享的入队等待超时预算（毫秒），超时后丢弃本次 flush 剩余批次。                                                                     |
+| `zeta.local.consumer-count`               | `0`      | `>= 0`。上报消费发送线程数；`0` 自动取 `max(4, availableProcessors / 2)`。                                                                             |
 
-每个 App 实例对每台 Worker 各开一条双向流，四个平面共用：上报与缓存同步上行，决策与心跳下行，传输侧不需要声明任何东西。Worker 用 App 解析出的 `node-id` 寻址，该值必须等于那台 Worker 的 `zeta.worker.node-id`。
+---
 
-端点有两个来源。`discovery: dns`（默认）按节拍读取 Kubernetes headless Service 的 SRV 记录：每条记录的 target 是某个 Pod 的稳定 DNS 名，首段即 node id——因此扩容出的
-Worker 不需要改 App 配置就能被发现，前提是每台 Worker 的 `zeta.worker.node-id` 等于它的 StatefulSet Pod 名。发现只负责
-枚举端点；连接模型仍是每台 Worker 一条 channel，因为上报必须落在拥有该 key 的 Worker 上、决策也从同一台返回——负载均衡的
-连接池表达不了这两个性质。
+## 7. gRPC 流传输与服务发现
+
+每个 App 实例与每台 Worker 之间建立一条**持久化双向 gRPC 流**，复用承载全部四个平面：上报与同步上行，决策与心跳下行。
+
+- **服务发现模式**：默认使用 `discovery: dns`，定时解析 Kubernetes Headless Service 的 SRV 记录（目标主机名首段即节点 ID），实现 Worker 扩缩容免配置感知；非 K8s 环境切换为 `discovery: static` 并配置 `workers[]`。无论哪种发现方式，连接模型始终保持**每台 Worker 一条直连通道**（确保 Key 路由确定性），不使用负载均衡连接池。
+- **双出队优先级与背压隔离**：Worker 侧每个会话维护**控制队列**（决策、心跳，受 `outbound-queue` 帧数限制）与**同步队列**（同时受 `outbound-queue` 帧数与 `outbound-queue-bytes` 字节数限制），且始终优先排空控制队列。单会话超限即丢弃并计数，慢客户端不会拖垮 Worker 或阻塞其他健康实例。入方向 Worker 按 4 帧批拉取并流控，防止突发洪峰冲垮执行器。
 
 ```yaml
 zeta:
@@ -238,33 +297,34 @@ zeta:
     keep-alive-time: 30s
     keep-alive-timeout: 10s
     keep-alive-without-calls: true
-    workers: # 仅 App 侧
+    discovery: static # 默认 dns；使用 workers[] 时需设为 static
+    workers: # 仅 App 侧 static 模式使用
       - node-id: worker-1
         address: zeta-worker-0.zeta-worker:9090
 ```
 
-单个会话有两条出方向队列。控制队列（决策与心跳）只受 `outbound-queue` 帧数约束；同步队列同时受帧数与 `outbound-queue-bytes` 字节数约束，并且总是在控制队列之后排空——因此大帧同步突发既挤不掉决策，也不会把心跳排在 1 MiB 同步流量之后。任一队列超过自身边界就对该会话丢弃并计数，停止读取的 peer 既不能撑大 Worker 堆，也不能拖住对其他 peer 的扇出。入方向由 Worker 一次拉取 4 帧、每消费 4 帧再补 4 帧，上报洪峰因此被限制为每个会话至多 4 帧，而不是堆进执行器；`flow-control-window` 仍界定这些帧被解帧之前的在途字节。
-
-| 属性                                            | 默认值    | 说明                                                                                                                                                     |
-| ----------------------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.transport.port`                      | `9090`    | Worker 流端点的监听端口。                                                                                                                                |
-| `zeta.transport.max-inbound-message-bytes` | `8388608` | 两端的最大帧；必须容纳一个上报批次或一个 `put-max-bytes` 负载。超过此值的上行帧由 App 直接拒发，而不是让 Worker 重置整条共享流。                         |
-| `zeta.transport.outbound-queue`            | `256`     | Worker 为单个会话的控制队列与同步队列分别最多排队的帧数，超出即对该会话丢弃。                                                                            |
-| `zeta.transport.outbound-queue-bytes`      | `1048576` | Worker 为单个会话的同步队列最多排队的负载字节数；防止大帧同步消息按 peer 数量放大。                                                               |
-| `zeta.transport.sync-targets`              | `1`       | 一条同步帧在 Failover 前最多投递的 Worker 连接数；仅在 peer 不连接同一批 Worker 的部分拓扑下调高。                                                       |
-| `zeta.transport.flow-control-window`       | `262144`  | 每条流的 HTTP/2 窗口，双向生效。                                                                                                                         |
-| `zeta.transport.keep-alive-time`           | `30s`     | 空闲连接的 ping 间隔。两端设成同一个值：Worker 只接受不短于自身间隔 3/4 的 ping，App 设得更短会被 `GOAWAY too_many_pings` 拒绝。                         |
+| 配置项                                     | 默认值    | 校验与说明                                                                                                                                               |
+| ------------------------------------------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.transport.port`                      | `9090`    | `0..65535`。Worker 流端点监听端口；`0` 表示绑定系统临时端口。                                                                                            |
+| `zeta.transport.max-inbound-message-bytes` | `8388608` | `>= 1024`。两端接受的最大单帧字节数（默认 8 MiB），需覆盖单批上报或同步帧。超出时 App 侧主动拒发，避免 Worker 重置整条共享流。                           |
+| `zeta.transport.outbound-queue`            | `256`     | `>= 1`。Worker 单会话控制队列与同步队列各自的最大排队帧数，满即丢弃。                                                                                    |
+| `zeta.transport.outbound-queue-bytes`      | `1048576` | `>= 1024`。Worker 单会话同步队列最大载荷字节数（默认 1 MiB），防止同步大帧按实例数放大。                                                                 |
+| `zeta.transport.sync-targets`              | `1`       | `>= 1`。单条同步帧在判定失败前尝试投递的 Worker 连接数。全连通拓扑下 `1` 即可；仅在部分连通拓扑下按需调高。                                              |
+| `zeta.transport.flow-control-window`       | `262144`  | `>= 1024`。单条流双向 HTTP/2 流控窗口大小（默认 256 KiB）。                                                                                              |
+| `zeta.transport.keep-alive-time`           | `30s`     | 空闲连接 ping 周期。**两端必须设成相同值**：Worker 拒绝快于自身周期 3/4 的客户端 ping，否则触发 `GOAWAY too_many_pings`。                                |
 | `zeta.transport.keep-alive-timeout`        | `10s`     | ping 未应答多久后断开并重建连接。                                                                                                                        |
-| `zeta.transport.keep-alive-without-calls`  | `true`    | 无活跃调用时也 ping，用于发现网络分区后的半开连接，避免决策悄悄丢进黑洞。                                                                                |
-| `zeta.transport.workers[]`                 | `[]`      | 仅 App 侧、`discovery: static`：`node-id` 必须等于该 Worker 的 `zeta.worker.node-id`；`address` 为 `host:port`（IPv6 字面量加方括号，如 `[::1]:9090`）。 |
-| `zeta.transport.discovery`                 | `dns`     | App 的 Worker 端点来源：headless Service 的 SRV 记录（默认），或 `static`（声明的 `workers[]`）。                                                        |
-| `zeta.transport.dns.service`               | `""`      | `discovery: dns` 下要查询的 headless Service 全限定名：`zeta-worker.<namespace>.svc.cluster.local`。必填——缺失时启动失败并给出两条出路。                 |
-| `zeta.transport.dns.port-name`             | `stream`  | 读取哪个端口名的 SRV 记录；必须与 Service 清单里的端口名一致。                                                                                           |
-| `zeta.transport.dns.refresh-interval`      | `30s`     | SRV 记录的重读周期。扩容出的 Worker 大约在这个窗口内拿到流；空答案或解析失败不触碰任何现有流。                                                           |
+| `zeta.transport.keep-alive-without-calls`  | `true`    | 无活跃调用时是否继续发送 ping，用于及时识别网络分区后的半开连接。                                                                                        |
+| `zeta.transport.discovery`                 | `dns`     | App 端点发现方式：`dns`（Headless Service SRV 记录）或 `static`（读取 `workers[]`）。                                                                    |
+| `zeta.transport.workers[]`                 | `[]`      | 仅 App 侧 `static` 模式生效。每项包含 `node-id`（必须等于 Worker 的 `zeta.worker.node-id`）与 `address`（`host:port`，IPv6 需加方括号如 `[::1]:9090`）。 |
+| `zeta.transport.dns.service`               | `""`      | `discovery: dns` 下必填的 Headless Service 全限定名（如 `zeta-worker.<ns>.svc.cluster.local`），缺失时启动失败。                                         |
+| `zeta.transport.dns.port-name`             | `stream`  | SRV 记录对应的 Service 端口名称，需与 K8s Service 定义一致。                                                                                             |
+| `zeta.transport.dns.refresh-interval`      | `30s`     | SRV 记录轮询周期。解析失败或返回空列表时保持现有活跃连接不变。                                                                                           |
 
-## 7. Worker 监听、心跳与集群健康
+---
 
-App 在它连向各 Worker 的下行流上接收 HOT/COOL 决策与心跳，并把心跳喂给 `HealthView`。后者决定报告路由到哪个 Worker，也决定 Worker 集群是否仍握有 TTL 权威、还是本地 TopK 必须接管。Worker 只为自己配置的 `zeta.app-name` 发送帧；App 又在握手时断言自己的租户键，因此服务其他应用的 Worker 不会进入本实例的哈希环。
+## 8. Worker 监听、心跳与哈希环
+
+App 在下行流接收 Worker 的 `HOT`/`COOL` 决策与心跳，并将心跳汇总到 `HealthView`，用于决定上报路由目标以及集群热度租约是否可信。握手阶段 App 会校验租户键，属于其他 `app-name` 的 Worker 不会进入本实例的哈希环。
 
 ```yaml
 zeta:
@@ -286,36 +346,38 @@ zeta:
 
 ### 决策监听
 
-| 属性                                       | 默认值   | 说明                                                                                                                      |
-| ------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.worker-listener.enabled`             | `false`  | 开启心跳消费、HOT/COOL 决策监听和 HealthView。部署 Worker 集群时必须为 `true`。                                           |
-| `zeta.worker-listener.jitter-ms`           | `50`     | 应用 HOT 广播前的随机抖动，把冷预热分散到集群各实例；`0` 表示收到即应用。COOL 属于控制消息，不参与抖动。                  |
-| `zeta.worker-listener.scheduler-pool-size` | `4`      | 执行抖动延迟任务的调度线程池大小；每个可并发驻留的延迟任务占一个线程。                                                    |
-| `zeta.worker-listener.max-pending-units`   | `200000` | 决策调度器的全局待处理上限（加权单位，必须 `>= 1`）；超限丢弃（fire-and-forget，条目最终靠硬 TTL 或下一次状态转换收敛）。 |
+| 配置项                                     | 默认值   | 校验与说明                                                                                                 |
+| ------------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `zeta.worker-listener.enabled`             | `false`  | 开启心跳消费、HOT/COOL 决策监听与 `HealthView`。部署了 Worker 集群时必须设为 `true`。                      |
+| `zeta.worker-listener.jitter-ms`           | `50`     | `>= 0`。应用 HOT 广播前的最大随机延迟（打散集群冷预热）；`0` 表示立即执行。COOL 属于控制消息，不参与抖动。 |
+| `zeta.worker-listener.scheduler-pool-size` | `4`      | `>= 1`。执行抖动延迟任务的调度线程池大小。                                                                 |
+| `zeta.worker-listener.max-pending-units`   | `200000` | `>= 1`。有序决策分发器的全局待处理加权上限；超限直接丢弃，最终由硬 TTL 或后续状态转换收敛。                |
 
 ### 心跳与存活判定
 
-| 属性                                     | 默认值  | 说明                                                                                                                                                          |
-| ---------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.heartbeat.timeout-ms`        | `10000` | 心跳超时，必须 `> 0`。开启自适应后，它是热身窗口与上限，不再是一刀切阈值。                                                                                    |
-| `zeta.local.heartbeat.adaptive-timeout`  | `true`  | 按每个 Worker 的心跳到达间隔做 Jacobson/Karels 估计（`SRTT + 4×RTTVAR`），钳制在 `[adaptive-floor-ms, timeout-ms]`。`false` 恢复固定 `timeout-ms`。           |
-| `zeta.local.heartbeat.adaptive-floor-ms` | `3000`  | 自适应窗口下限；必须 `<= timeout-ms`。应高于几个心跳间隔（Worker 默认 1s 一拍），避免丢一拍或短暂 GC 就误判死亡。                                             |
-| `zeta.local.heartbeat.min-alive-workers` | `0`     | 集群健康所需的最小存活 Worker 数。`0` 表示推导值：观测 Worker 数的三分之一向上取整，下限 1（3 台→1 台即健康，5 台→2 台，9 台→3 台）。正数则用绝对存活数覆盖。 |
+| 配置项                                   | 默认值  | 校验与说明                                                                                                                                      |
+| ---------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.heartbeat.timeout-ms`        | `10000` | `>= 1`。心跳超时阈值；开启自适应后作为热身窗口与上限值。                                                                                        |
+| `zeta.local.heartbeat.adaptive-timeout`  | `true`  | 按单台 Worker 心跳间隔动态计算 Jacobson/Karels 估计（`SRTT + 4×RTTVAR`），钳制在 `[adaptive-floor-ms, timeout-ms]`；`false` 恢复固定超时。      |
+| `zeta.local.heartbeat.adaptive-floor-ms` | `3000`  | `>= 1`，开启自适应时必须 `<= timeout-ms`。建议大于数个心跳周期（Worker 默认 1s 一拍），避免单次丢包或短 GC 误判宕机。                           |
+| `zeta.local.heartbeat.min-alive-workers` | `0`     | `>= 0`。判定集群健康的最小存活 Worker 数。`0` 自动推导为 `max(1, ceil(观测总数 / 3))`（如 3 台→1 台，5 台→2 台，9 台→3 台）；正数则为绝对阈值。 |
 
-### 哈希环
+### 一致性哈希环
 
-| 属性                                          | 默认值 | 说明                                                                                                 |
-| --------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------- |
-| `zeta.local.consistent-hashing.enabled`       | `true` | 仅控制 `/actuator/hotkeyring` 巡检端点是否创建。报告路由始终使用一致性哈希环；`false` 不会改变路由。 |
-| `zeta.local.consistent-hashing.virtual-nodes` | `500`  | 每个物理 Worker 的虚拟节点数。                                                                       |
+| 配置项                                        | 默认值 | 校验与说明                                                                                                  |
+| --------------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------- |
+| `zeta.local.consistent-hashing.enabled`       | `true` | **仅控制是否注册 `/actuator/hotkeyring` 巡检端点**。上报路由始终使用一致性哈希环，设为 `false` 不影响路由。 |
+| `zeta.local.consistent-hashing.virtual-nodes` | `500`  | `>= 1`。每台物理 Worker 在哈希环上的虚拟节点数量。                                                          |
 
-## 8. 缓存同步
+---
 
-`zeta.sync.*` 控制实例之间的写传播。开启后，`put(..., PutPolicy.synced())`、`refresh(..., sync = true)`、`invalidate` 和 `clearAll` 会把 INVALIDATE / REFRESH 消息广播到同一 `app-name` 的其他实例。同步帧不携带值：同步写要求对端丢弃副本，refresh 要求对端用自己的 loader 回源。同步是最终一致的：丢消息时对端会一直保留旧值，直到条目硬 TTL 到期。
+## 9. 多节点缓存同步
 
-永久硬 TTL 与同步写可以共存：对端是通过失效消息丢弃条目，而不是等硬到期，因此无需拒绝任何写入。`refresh(key, loader)` 与 `refreshAll(loaders)` 默认仅本地写；传入 `sync = true` 才会广播。refresh 继承驻留条目自身的 TTL 策略。
+开启 `zeta.sync.enabled` 后，`put(..., PutPolicy.synced())`、`refresh(..., sync = true)`、`invalidate` 与 `clearAll` 会将 `INVALIDATE` / `REFRESH` 事件广播给同 `app-name` 的其他实例。
 
-对端**没有驻留条目**时，消息不一定能凭空创建条目。缺失 key 的 REFRESH 只有在命名空间 `prewarm` 触发器接受该 key、且命名空间有静态 TTL 基线时才会冷加载，否则降级为带版本的 INVALIDATE。已有驻留条目不受这两条限制——它继续使用自身已存储的时长。
+- **无载荷同步与永久 TTL 兼容**：同步帧从不携带业务值——同步写仅通知对端按版本删除旧副本，因此**永久硬 TTL（`Long.MAX_VALUE`）与同步写完全兼容**；`refresh` 则通知对端用自身 Loader 回源。
+- **缺值 `REFRESH` 规则**：若对端本地原本没有该条目，只有当命名空间 `prewarm` 触发器放行且具备静态 TTL 基线时才会冷加载，否则自动降级为带版本的 `INVALIDATE`。已有常驻条目则直接继承原有 TTL 策略进行刷新。
+- **默认行为提示**：`refresh(key, loader)` 与 `refreshAll(loaders)` 默认仅更新本地，传入 `sync = true` 才会广播。
 
 ```yaml
 zeta:
@@ -329,68 +391,28 @@ zeta:
     max-pending-units: 50000
 ```
 
-| 属性                             | 默认值  | 说明                                                                                                                                                                                                                                                                                                                                                    |
-| -------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.sync.enabled`              | `false` | 启用跨实例缓存同步（需要 `zeta-transport-grpc`）。                                                                                                                                                                                                                                                                                                      |
-| `zeta.sync.flush-delay-ms`       | `50`    | 待发送同步记录的合并窗口；窗口内同 key 写入合并为一批。窗口从首条记录起算且不滑动，因此单条记录最多等待此时长。                                                                                                                                                                                                                                         |
-| `zeta.sync.dedup-window-seconds` | `10`    | 发送侧去重窗口：REFRESH/INVALIDATE 若不能压过该 key 最近一次记录的版本，就不再发送。                                                                                                                                                                                                                                                                |
-| `zeta.sync.dedup-max-size`       | `10000` | 去重缓存最大条目数。                                                                                                                                                                                                                                                                                                                                    |
-| `zeta.sync.jitter-ms`            | `50`    | 广播后某个 key 首次同步派发前的随机停驻上限，把对端回源分散到不同实例，避免惊群。只有 REFRESH 需要停驻；回源本身在专用的对端刷新线程池执行。                                                                                                                                                                                                            |
-| `zeta.sync.scheduler-pool-size`  | `6`     | 有序同步派发线程池大小。只执行 O(1) 的 INVALIDATE/CLEAR 与启动抖动停驻；对端 REFRESH 回源在专用的 `peerRefreshExecutor` 执行。                                                                                                                                                                                                                      |
-| `zeta.sync.max-pending-units`    | `50000` | 同步调度器全局待处理上限（加权单位，约 1KB 载荷/单位，必须 `>= 1`）；超限直接丢弃，消息已 ack，下一次写入会重发。单键与 clear INVALIDATE 属于控制消息，不受该预算限制。                                                                                                                                                                                 |
+| 配置项                           | 默认值  | 校验与说明                                                                                                                                    |
+| -------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.sync.enabled`              | `false` | 启用跨实例缓存同步（需引入 `zeta-transport-grpc`）。                                                                                          |
+| `zeta.sync.flush-delay-ms`       | `50`    | `>= 0`。待发送同步记录的聚合窗口（从首条记录起算且不滑动），合并同 Key 连续写入，单条记录最多等待此时长。                                     |
+| `zeta.sync.dedup-window-seconds` | `10`    | `>= 1`。发送侧去重窗口：版本未高于该 Key 最近已声明记录的 `REFRESH`/`INVALIDATE` 将跳过发送（同版本 `INVALIDATE` 仍可覆盖 `REFRESH`）。       |
+| `zeta.sync.dedup-max-size`       | `10000` | `>= 1`。发送侧去重缓存最大条目数。                                                                                                            |
+| `zeta.sync.jitter-ms`            | `50`    | `>= 0`。对端收到广播后首次派发前的随机延迟上限，用于打散 `REFRESH` 回源惊群（仅 `REFRESH` 停驻，实际回源在专用 `peerRefreshExecutor` 执行）。 |
+| `zeta.sync.scheduler-pool-size`  | `6`     | `>= 1`。有序同步派发线程池大小（负责 O(1) 的 `INVALIDATE`/`CLEAR` 及抖动停驻）。                                                              |
+| `zeta.sync.max-pending-units`    | `50000` | `>= 1`。同步分发器全局待处理上限（约 1KB 载荷/单位），超限直接丢弃；单键与 clear 类 `INVALIDATE` 属于控制消息，豁免此预算限制。               |
 
-## 9. 熔断器
+---
 
-熔断器包在 `SingleFlight.load()` 外面。某个 key 前缀对应的 shard 打开后，加载会被立即抑制；`HotKeyCache.get()` 会尝试返回硬 TTL 尚未过期的陈旧条目（软过期、硬有效）。硬过期条目绝不作为 stale 返回。熔断打开期间的**失败**加载同样先走陈旧值兜底；若没有可用的硬有效条目，则继续抛出原始异常，而不是伪装成 miss。它默认关闭，因为开启会改变所有用户的读路径。
+## 10. Worker 基础与广播控制
 
-```yaml
-zeta:
-  local:
-    circuit-breaker:
-      enabled: true
-      window-time-ms: 10000
-      window-buckets: 10
-      fail-threshold: 0.5
-      request-volume-threshold: 20
-      single-test-interval-ms: 5000
-      half-open-max-probes: 3
-      consecutive-success-threshold: 3
-      max-prefixes: 64
-      exclude-exceptions:
-        - java.lang.IllegalArgumentException
-```
+纯 Worker 进程（`zeta.worker.enabled=true`）接收 App 上报、维护滑动窗口并广播 `HOT`/`COOL` 决策。
 
-| 属性                                                       | 默认值  | 说明                                                                                                                                                                              |
-| ---------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.circuit-breaker.enabled`                       | `false` | 启用滑动窗口熔断器。                                                                                                                                                              |
-| `zeta.local.circuit-breaker.window-time-ms`                | `10000` | 滑动窗口时长；窗口由流量推进，没有后台轮转。                                                                                                                                      |
-| `zeta.local.circuit-breaker.window-buckets`                | `10`    | 滑动窗口桶数；必须 <= `window-time-ms`（每桶至少 1ms）。                                                                                                                          |
-| `zeta.local.circuit-breaker.fail-threshold`                | `0.5`   | 失败率阈值（0.0–1.0），超过时打开。                                                                                                                                               |
-| `zeta.local.circuit-breaker.request-volume-threshold`      | `20`    | 评估失败率所需的最小请求数。                                                                                                                                                      |
-| `zeta.local.circuit-breaker.single-test-interval-ms`       | `5000`  | 半开探针间隔；半开周期内探针长时间无结算时强制重置，防止挂死。                                                                                                                    |
-| `zeta.local.circuit-breaker.half-open-max-probes`          | `3`     | 半开状态最大并发探针数，超出拒绝。                                                                                                                                                |
-| `zeta.local.circuit-breaker.consecutive-success-threshold` | `3`     | 半开状态连续成功多少次才关闭，防止单次成功导致抖动。                                                                                                                              |
-| `zeta.local.circuit-breaker.log-enabled`                   | `true`  | 是否记录 OPEN/CLOSE/HALF-OPEN 状态切换。                                                                                                                                          |
-| `zeta.local.circuit-breaker.exclude-exceptions`            | `[]`    | 不触发熔断的异常全类名；匹配异常或其 `cause` 时按成功计。                                                                                                                         |
-| `zeta.local.circuit-breaker.include-exceptions`            | `[]`    | 只有列出的异常才触发熔断；为空表示全部触发。已配置但类名无法加载的条目匹配不到任何异常（名字全部无法加载时不会触发熔断）。exclude 先于 include 检查。                             |
-| `zeta.local.circuit-breaker.max-prefixes`                  | `64`    | 最大存活熔断器分片数。注解 key 按 U+0000 命名空间分隔符前的 cache 命名空间分片；编程式 key 按第一个 `:` 前的段分片；两者都没有的 key 共用一个桶。单个坏数据源只影响自己的 shard。 |
+**部署形态对比**：
 
-## 10. Worker 基础与消息入口
-
-Worker-only 进程消费 App 上报，维护滑动窗口与规则判定，并把 HOT/COOL 决策广播回 App。`epoch-file` 用于重启检测，必须放在跨重启保留的存储上；`max-tracked-keys` 是防 OOM 的硬上限。默认窗口（1s/16 片）下每个被跟踪 key 约占 350–400 B（翻倍的 `long[32]` 环 + map/window/key 字符串开销），因此默认 1,000,000 上限仅窗口表就约 350–400 MB 堆内存，尚未计入 hot key、Caffeine、队列等。
-
-`zeta.worker.enabled` 在两种部署形态中二选一：
-
-| 模式        | `worker.enabled` | 激活的 Bean                                                   |
-| ----------- | ---------------- | ------------------------------------------------------------- |
-| App-only    | `false`（默认）  | `HotKeyCache`、TopK、reporter、actuator、sync                 |
-| Worker-only | `true`           | 仅 Worker（无缓存——`get()`/`put()` 抛出 `ZetaModeException`） |
-
-检测面在启动时一次性校验：阈值按生效窗口换算成计数，任何违规都会让启动失败。开启后运行时视图是只读的：
-`/actuator/hotkey-worker`（见 [MONITOR.zh.md](MONITOR.zh.md) §4）。发行包默认只暴露 `health`；
-只读检测视图需要显式开启：在 `management.endpoints.web.exposure.include` 加入 `hotkeyworker`，
-并设置 `management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker`。自建 Worker 同样按此方式开启
-（Boot 3.5 要求端点 id 为字母数字）。
+| 部署形态    | `zeta.worker.enabled` | 激活组件                                                                |
+| ----------- | --------------------- | ----------------------------------------------------------------------- |
+| App 模式    | `false`（默认）       | L1 缓存、本地 TopK、上报器、同步平面、App Actuator 端点                 |
+| Worker 模式 | `true`                | 仅 Worker 检测与广播平面（调用 `get()`/`put()` 抛 `ZetaModeException`） |
 
 ```yaml
 zeta:
@@ -411,45 +433,39 @@ zeta:
     heartbeat:
       ping-interval-ms: 1000
       ready-grace-ms: 3000
-  transport:
-    port: 9090
-    max-inbound-message-bytes: 8388608
-    outbound-queue: 256
-    outbound-queue-bytes: 1048576
 ```
 
-Worker 绑定流端口并在其上接收 App 的上行帧；`zeta.worker.node-id` 是决策与心跳携带的标识，
-必须等于 App 为该 Worker 列出的 `node-id`。传输侧的帧大小、会话队列与保活参数见 §6「传输」。
+| 配置项                                               | 默认值                                    | 校验与说明                                                                                                                                                                                     |
+| ---------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.worker.enabled`                                | `false`                                   | 是否以 Worker 模式启动。                                                                                                                                                                       |
+| `zeta.worker.node-id`                                | `""`（自动）                              | 稳定的 Worker 节点 ID，必须与 App 侧 `workers[].node-id` 一致。解析优先级：本属性 → `INSTANCE_ID` → `zeta.local.instance-id` → 每次启动随机生成（会导致 epoch 失效）。                         |
+| `zeta.worker.epoch-file`                             | `${java.io.tmpdir}/zeta-epoch-<workerId>` | 重启代际（Epoch）持久化文件路径（8 字节二进制 `long`，配合同目录 `.lock` 原子更新）。每次启动取 `max(上次 + 1, 墙钟 × 1000)`，防止时钟回拨或极速重启导致代际倒退。**生产环境必须挂载持久卷。** |
+| `zeta.worker.max-tracked-keys`                       | `1000000`                                 | `>= 0`（`0` 表示不限制）。同时跟踪的 distinct Key 软上限，防 OOM 保护。详见下方内存与淘汰机制说明。                                                                                            |
+| `zeta.worker.report-consumer.staleness-threshold-ms` | `0`（关闭）                               | `>= 0`。消费端陈旧报告过滤阈值（跨主机墙钟比对）。仅丢弃正向延迟超限的报告，负年龄（上报端时钟超前）始终放行。                                                                                 |
+| `zeta.worker.broadcast.hot-queue-capacity`           | `10000`                                   | `>= 1`。待发 HOT 队列容量。队满丢弃时自动撤销对应晋升并归还名额（发送失败、过期或停机丢弃同样归还）。                                                                                          |
+| `zeta.worker.broadcast.cool-queue-capacity`          | `10000`                                   | `>= 1`。待发 COOL 队列容量（突发缓冲，名额在入队前已释放）。丢失的 COOL 由 App 硬 TTL 兜底收敛。                                                                                               |
+| `zeta.worker.broadcast.cool-burst`                   | `32`                                      | `>= 1`。单轮 drain 最多发送的 COOL 条数，随后让位给 HOT。令牌桶上限取 `max(max-cool-broadcasts-per-second, cool-burst)`。                                                                      |
+| `zeta.worker.broadcast.hot-burst`                    | `8`                                       | `>= 1`。单轮 drain 最多发送的 HOT 条数，保证 COOL 洪峰不会饿死 HOT。令牌桶上限取 `max(max-hot-broadcasts-per-second, hot-burst)`。                                                             |
+| `zeta.worker.broadcast.max-decision-age-ms`          | `30000`                                   | `1..3600000`（1ms–1h）。决策最大排队驻留时长，超时按过期丢弃（过期 HOT 同步归还名额）。                                                                                                        |
+| `zeta.worker.heartbeat.ping-interval-ms`             | `1000`                                    | `>= 100`。结构化心跳发送周期。                                                                                                                                                                 |
+| `zeta.worker.heartbeat.ready-grace-ms`               | `3000`                                    | `>= 0`。启动初期尚无跟踪 Key 时，持续上报 `ready` 的宽限时长，用于打破“无环槽→无上报→无 Key”的冷启动死锁。                                                                                     |
 
-| 属性                                                 | 默认值                                                   | 说明                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ---------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `zeta.worker.enabled`                                | `false`                                                  | 启用 Worker 模式。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `zeta.worker.max-tracked-keys`                       | `1000000`                                                | Worker 同时跟踪的 distinct key 软上限；硬余量保证 OOM 边界有限。达到上限时先回收采样中所有“超过整窗未访问”的窗口，一次采样可为并发准入释放多个名额；执行采样的 key 自身在硬上限之下仍可用硬余量准入，达到硬上限时只能使用采样回收的名额，因此只有硬账本也满且采样未回收名额时才拒绝（计数 + DEBUG 日志）；采样锁被其他线程持有时，只要还能在硬账本之下预留名额就直接准入而不是拒绝——持有者可能正在释放它需要的名额，且该上限本就是近似值。一次完成的采样若未找到可回收窗口，会开启 50 ms 饱和窗口；在此期间达到上限的其他新 key 不再重复采样而直接拒绝，避免抢不到采样锁的并发准入持续绕过上限；若采样结束时账本已低于硬上限（并发清扫释放了名额）则直接准入。已持有 HOT 名额的 Key 重建窗口时同时绕过采样门控与硬余量，因此最多超出 `max-active-hot-keys` 个窗口；软上限之上还有 `max(8, 1%)` 的硬余量，达到后新 key 仍可执行一次无竞争的采样，只有采样未回收名额时才拒绝；采样后仍处于软上限则继续置位 relief 扫描；`0` 表示不限制。内存：每个被跟踪 key 持有 `2 × alignedSlices` 个 long 的翻倍环，加上约 80 B 的对象/map/字符串开销——默认 16 片时约 350–400 B/key，`1000000` 仅窗口表就约 350–400 MB 堆内存；启动时若该估算超过最大堆的一半会打印 WARN。 |
-| `zeta.worker.node-id`                                | `""`（自动）                                             | 稳定的 Worker 节点 ID，是决策与心跳携带的标识，并决定默认 epoch 文件名；App 为这台 Worker 配置的 `zeta.transport.workers[].node-id` 必须与它一致。解析顺序：本属性、`INSTANCE_ID`、`zeta.local.instance-id`，最后才是每次启动随机生成。随机回退会使 epoch 持久化失效，因此生产 Worker 应始终配置前三者之一。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `zeta.worker.epoch-file`                             | `""`（自动 → `${java.io.tmpdir}/zeta-epoch-<workerId>`） | 重启检测的 epoch 文件。每次启动在文件锁保护下自增；必须跨重启保留。文件为单个二进制 `long`（8 字节）；大小不是 8 字节的文件视为不存在，并在下次启动时修复。同目录的 `.lock` 文件承载跨进程锁；新值先写入同目录临时文件再重命名覆盖目标，因此路径必须指向可写父目录中的文件。epoch 取 `max(上一代 + 1, 墙上时钟 × 1000)`，因此清空文件后只要时钟正常仍会得到更大的 epoch；持久化真正保证的是 NTP 时钟回拨或毫秒内极速重启时 epoch 不倒退，生产环境必须放在跨重启保留的存储上。默认文件名会把 id 中的文件系统敏感字符替换为 `_`。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `zeta.worker.report-consumer.staleness-threshold-ms` | `0`                                                      | 消费端陈旧过滤；`0` 表示关闭。流传输没有队列 TTL，开启即接受跨主机墙钟比较：只丢弃正向年龄超过阈值的报告，负年龄（上报端时钟超前）始终放行。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `zeta.worker.broadcast.hot-queue-capacity`           | `10000`                                                  | 待发送 HOT 队列容量；队满时该决策立即丢弃（计入 `zeta.worker.decisions.dropped{type="hot"}`），并撤销产生它的晋升，名额随之归还。HOT 过期、发送失败或停机清理时同样归还名额。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `zeta.worker.broadcast.cool-queue-capacity`          | `10000`                                                  | 待发送 COOL 队列容量。它是突发缓冲而非“每席位一条”的保证：名额在 COOL 入队前已释放并可被下一轮生命周期复用，因此更小的队列也合法；被丢弃的 COOL 由 App 硬 TTL 收敛。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `zeta.worker.broadcast.cool-burst`                   | `32`                                                     | 每轮 drain 最多<b>发送</b>的 COOL 条数，之后让位给 HOT。终态条目（elide/supersede/expire）由独立的每 lane 工作量预算限制，不会长期占住 drain 线程。令牌桶上限取 `max-cool-broadcasts-per-second` 与该 burst 的较大值，因此高于每秒速率的 burst 仍可达到。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `zeta.worker.broadcast.hot-burst`                    | `8`                                                      | 每轮 drain 最多<b>发送</b>的 HOT 条数；保证 COOL 洪峰不会饿死 HOT。终态条目使用独立的每 lane 工作量预算。令牌桶上限取 `max-hot-broadcasts-per-second` 与该 burst 的较大值，因此高于每秒速率的 burst 仍可达到。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `zeta.worker.broadcast.max-decision-age-ms`          | `30000`                                                  | 决策在队列里的最大驻留时间（1ms–1h）；超过即按过期丢弃（`zeta.worker.decisions.expired`，带 `type=hot or type=cool` 标签）而不是发送；过期的 HOT 同时归还名额。广播器对最后线上状态为 COOL 的 accepted 记录按该值的两倍保留且不设容量上限，因此所有仍可能发送的决策都不会失去排序前驱；最后接受的决策为 HOT 的记录会一直保留到接受一条 COOL，因为它是集群仍认为该 Key 为热的唯一凭据。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `zeta.worker.heartbeat.ping-interval-ms`             | `1000`                                                   | 结构化心跳发送间隔。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `zeta.worker.heartbeat.ready-grace-ms`               | `3000`                                                   | 没有追踪 key 时，Worker 在多久后仍上报 `ready`。只门控入环准入，用于打破冷启动“无环槽→无上报→无 key”的循环。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+> [!TIP]
+> **`max-tracked-keys` 内存估算与准入机制**：
+>
+> - **内存开销**：启动期的粗估按最坏情况每 Key 一个环形窗口计算，即 `2 × alignedSlices × 8 B + 96 B`（96 B 覆盖窗口对象、Map 节点与 Key 字符串）。默认 16 分片下为 **352 B/Key**，`1,000,000` 上限仅窗口表就约 **336 MiB**；估算值超过最大堆一半时会打印 WARN。只落在一个分片上的 Key 实际只占一个计数，真实表更小。
+> - **软上限与硬余量**：软上限之上保留 `max(8, 上限/100)` 的硬余量。达到软上限时先采样回收超过整窗未访问的空闲窗口；若一次采样未找到可回收窗口，则进入 **50 ms 饱和窗口**，此期间到达的新 Key 直接拒绝，避免并发上报线程反复抢锁采样。已持有 HOT 名额的 Key 重建窗口不受此上限约束（最多额外超出 `max-active-hot-keys`）。
 
-## 11. 检测（窗口、规则、容量与冷却）
+---
 
-一个配置块承载整个检测面：一个共享滑动窗口、一条必填的默认规则、一组有序规则、冷却调度的节奏，以及本 Worker 的
-名额与广播预算。阈值以 **QPS** 表达，启动时一次换算成窗口计数——按**生效窗口**（`alignedSlices × sliceMs`）而不是
-配置时长。`1s / 16` 实际运行 16 片 × 62ms（992ms），`hot-qps: 100` 换算为 `ceil(100 × 992 / 1000)` = 100 次访问。
+## 11. Worker 热点检测规则与冷却
 
-晋升是单观测语义：`windowSum >= hotCount` 立即晋升。冷却有两种策略：
+Worker 的检测配置在启动期一次性校验并固化，所有阈值以 **QPS** 声明，启动时按**实际生效窗口**（`alignedSlices × sliceMs`）换算为窗口计数阈值。例如 `1s / 16` 实际为 `16 × 62ms = 992ms`，`hot-qps: 100` 换算为 `ceil(100 × 992 / 1000) = 100`。
 
-- `COOL_FOR_LOW_QPS`——窗口和持续严格低于 `cool-qps` 达 `low-qps-for` 后冷却；滞回带内的 key 一直保留名额。
-- `COOL_FOR_EXPIRE`——晋升后恰好 `cool-after` 即冷却，不看流量；仍够热的 key 在下一批报告里重新挣回名额。
-  怕"HOT 丢了不自愈"就用它。
-
-规则按优先级匹配：`priority` 降序，其次类型特异性（`exact` > `prefix` > `regex`），再次 pattern 长度降序，最后配置
-顺序。key 晋升时绑定当时的规则，替换规则集不会改变已热 key 的冷却标尺。默认规则兜底一切未命中的 key。
+- **晋升与冷却策略**：窗口访问和满足 `windowSum >= hotCount` 即单次观测立即晋升。冷却支持两种策略：
+  - `COOL_FOR_LOW_QPS`：窗口和持续严格低于 `cool-qps` 达 `low-qps-for` 后冷却；处于滞回带（`[coolCount, hotCount)`）内的 Key 持续保留名额。
+  - `COOL_FOR_EXPIRE`：晋升后固定存活 `cool-after` 即冷却，不依赖流量；若仍保持高热，会在下一批上报中重新晋升（适合需要“丢 HOT 自愈”的场景）。
+- **规则匹配优先级**：按 `priority` 降序 → 匹配类型特异性（`exact` > `namespace` > `prefix` > `regex`）→ 模式长度降序 → 配置声明顺序。Key 晋升时绑定当时的规则，未命中任何规则的 Key 由 `defaults` 兜底。
 
 ```yaml
 zeta:
@@ -485,47 +501,47 @@ zeta:
         max-cool-broadcasts-per-second: 500
 ```
 
-| 属性                                                          | 默认                | 说明                                                                                                                                                                                                                                                                                                   |
-| ------------------------------------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `zeta.worker.detection.enabled`                               | `true`              | `false` 时保留监听但跳过全部评估并计数（`zeta.worker.detection.disabled.dropped`）；关闭期间不要求 `detection.defaults`。                                                                                                                                                                              |
-| `zeta.worker.detection.window.duration`                       | `1s`                | 配置的窗口时长；不能被对齐后片数整除时启动告警。                                                                                                                                                                                                                                                       |
-| `zeta.worker.detection.window.slices`                         | `16`                | 片数；向上对齐到 2 的幂。                                                                                                                                                                                                                                                                              |
-| `zeta.worker.detection.window.retention`                      | `2m`                | 空闲窗口回收阈值（仅内存上限）；必须 ≥ 生效窗口（`alignedSlices × sliceMs`）；恰在边界上的窗口可能仍带着保护分片，容量回收扫描会多等一个分片再回收。                                                                                                                                                   |
-| `zeta.worker.detection.defaults.hot-qps`                      | —（必填）           | 未命中规则的 HOT 阈值；字段可空，检测开启时缺了就是启动失败，而不是默默用默认值。                                                                                                                                                                                                                      |
-| `zeta.worker.detection.defaults.cool.strategy`                | —（必填）           | `COOL_FOR_LOW_QPS` 或 `COOL_FOR_EXPIRE`。                                                                                                                                                                                                                                                              |
-| `zeta.worker.detection.defaults.cool.cool-qps`                | LOW_QPS 必填        | 冷却带上限；换算后的 `coolCount` 必须严格小于 `hotCount`（滞回带为空即启动失败）。                                                                                                                                                                                                                     |
-| `zeta.worker.detection.defaults.cool.low-qps-for`             | LOW_QPS 必填        | 低于冷却带多久后冷却；必须 ≥ 生效窗口（`alignedSlices × sliceMs`；默认 1s/16 片为 992ms）。                                                                                                                                                                                                            |
-| `zeta.worker.detection.defaults.cool.cool-after`              | EXPIRE 必填         | HOT 存续时长；至少 1s。LOW_QPS 规则配置它（或 EXPIRE 规则配置 `cool-qps`）都是启动失败。                                                                                                                                                                                                               |
-| `zeta.worker.detection.rules[].id`                            | 自动 `rule-<index>` | 指标 tag 用的稳定 id；必须唯一，且不能使用保留的 `defaults`（默认规则占用）。                                                                                                                                                                                                                          |
-| `zeta.worker.detection.rules[].match.type`                    | —                   | `exact` / `namespace`（裸缓存名，Key 后必须紧跟 `:` 或 U+0000）/ `prefix` / `regex`（全串匹配）。生效的 `exact` 规则按键索引、前置 `namespace` 规则由扁平表直接命中，两者都不进入匹配缓存；三级下界各自只覆盖其后的规则，因此单条低阈值 exact 或 namespace 规则不会把其它命名空间的温热 Key 拉进缓存。 |
-| `zeta.worker.detection.rules[].match.key`                     | —                   | pattern；空串或编译不过的正则都会启动失败。                                                                                                                                                                                                                                                            |
-| `zeta.worker.detection.rules[].priority`                      | `0`                 | 越大越优先。                                                                                                                                                                                                                                                                                           |
-| `zeta.worker.detection.rules[].hot-qps` / `.cool.*`           | —                   | 每条必须完整，不从 `defaults` 继承。                                                                                                                                                                                                                                                                   |
-| `zeta.worker.detection.cooling.low-qps-check-interval`        | `1s`                | LOW_QPS 复核周期；下界是一片、上界是配置时长，它决定复核速率 `max-active-hot-keys × 1000 / interval` 次/秒。仅当至少一条规则使用 `COOL_FOR_LOW_QPS` 时才读取并校验；纯 EXPIRE 配置忽略它。                                                                                                             |
-| `zeta.worker.detection.cooling.sweep-interval`                | `30s`               | 回收空闲窗口并重估逾期的冷却计时器，最小 1s；丢失的计时器最多晚一个周期再加一秒宽限——刚刚到期、仍由冷却轮线程处理的检查不由扫描代劳。                                                                                                                                                                  |
-| `zeta.worker.detection.cooling.threads`                       | `2`                 | 分片冷却轮的数量（1..128），每个轮一个推进线程；Key 按哈希分区。非 2 次幂的配置会在启动时向上对齐到最近的 2 次幂（3 → 4，100 → 128）并打 WARN：掩码选轮才能保证每个轮只落在自己的条带锁上。                                                                                                            |
-| `zeta.worker.detection.limits.max-active-hot-keys`            | `10000`             | HOT 名额。满员时新晋升被拒（`zeta.worker.hot.rejected`），已有 key 永不被淘汰。                                                                                                                                                                                                                        |
-| `zeta.worker.detection.limits.max-hot-broadcasts-per-second`  | `500`               | HOT 发送预算，在 drain 线程用令牌桶执行。                                                                                                                                                                                                                                                              |
-| `zeta.worker.detection.limits.max-cool-broadcasts-per-second` | `500`               | COOL 发送预算；COOL 优先且带突发上限，冷却洪峰不会饿死 HOT。                                                                                                                                                                                                                                           |
+| 配置项                                                        | 默认值         | 校验与说明                                                                                                                                                    |
+| ------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.worker.detection.enabled`                               | `true`         | `false` 时保留上报监听但跳过所有评估并计入 `zeta.worker.detection.disabled.dropped`；关闭时不强制要求配置 `defaults`。                                        |
+| `zeta.worker.detection.window.duration`                       | `1s`           | 滑动窗口目标时长；若无法被对齐后的片数整除，启动时打印 WARN。                                                                                                 |
+| `zeta.worker.detection.window.slices`                         | `16`           | `>= 1`。窗口分片数，启动时向上对齐至 2 的幂。                                                                                                                 |
+| `zeta.worker.detection.window.retention`                      | `2m`           | 空闲窗口回收阈值（内存边界），必须 `>=` 生效窗口（`alignedSlices × sliceMs`）。                                                                               |
+| `zeta.worker.detection.defaults.hot-qps`                      | 必填           | 默认规则 HOT 阈值。检测开启时缺失将直接导致启动失败。                                                                                                         |
+| `zeta.worker.detection.defaults.cool.strategy`                | 必填           | `COOL_FOR_LOW_QPS` 或 `COOL_FOR_EXPIRE`。                                                                                                                     |
+| `zeta.worker.detection.defaults.cool.cool-qps`                | `LOW_QPS` 必填 | 冷却带上限；换算后的 `coolCount` 必须严格小于 `hotCount`。在 `EXPIRE` 策略下配置此项会启动失败。                                                              |
+| `zeta.worker.detection.defaults.cool.low-qps-for`             | `LOW_QPS` 必填 | 持续低于冷却带的时长，必须 `>=` 生效窗口（默认 1s/16 片为 992ms）。                                                                                           |
+| `zeta.worker.detection.defaults.cool.cool-after`              | `EXPIRE` 必填  | 固定热点存续时长，至少 `1s`。在 `LOW_QPS` 策略下配置此项会启动失败。                                                                                          |
+| `zeta.worker.detection.rules[].id`                            | `rule-<index>` | 规则稳定标识（用于指标 tag）；必须唯一，且不可使用保留名 `defaults`。                                                                                         |
+| `zeta.worker.detection.rules[].match.type`                    | 必填           | `exact`、`namespace`（裸缓存名，自动匹配后接 `:` 或 `U+0000` 的 Key）、`prefix`、`regex`（全串匹配）。`exact` 与前置 `namespace` 走直查索引，不占用匹配缓存。 |
+| `zeta.worker.detection.rules[].match.key`                     | 必填           | 匹配模式；空串或非法正则均会导致启动失败。                                                                                                                    |
+| `zeta.worker.detection.rules[].priority`                      | `0`            | 规则优先级，数值越大越优先。                                                                                                                                  |
+| `zeta.worker.detection.rules[].hot-qps` / `.cool.*`           | 必填           | 每条规则必须独立写全，**不从 `defaults` 继承**。                                                                                                              |
+| `zeta.worker.detection.cooling.low-qps-check-interval`        | `1s`           | `LOW_QPS` 复核周期，需介于单片时长与窗口总时长之间；纯 `EXPIRE` 配置忽略此项。                                                                                |
+| `zeta.worker.detection.cooling.sweep-interval`                | `30s`          | `>= 1s`。空闲窗口回收与逾期冷却计时器修复扫描周期。                                                                                                           |
+| `zeta.worker.detection.cooling.threads`                       | `2`            | `1..128`。分片冷却时间轮数量（每轮单线程推进）；非 2 的幂会在启动时向上对齐并打印 WARN（如 `3 → 4`）。                                                        |
+| `zeta.worker.detection.limits.max-active-hot-keys`            | `10000`        | `>= 1`。HOT 名额上限；满员时拒绝新晋升（`zeta.worker.hot.rejected`），绝不淘汰已有热 Key。                                                                    |
+| `zeta.worker.detection.limits.max-hot-broadcasts-per-second`  | `500`          | `>= 1`。HOT 每秒广播令牌桶速率上限。                                                                                                                          |
+| `zeta.worker.detection.limits.max-cool-broadcasts-per-second` | `500`          | `>= 1`。COOL 每秒广播令牌桶速率上限。                                                                                                                         |
 
-启动校验把所有违规合并成一次失败。硬错误：QPS/几何边界、`coolCount < hotCount`、`low-qps-for < 生效窗口`、
-存在 LOW_QPS 规则时复核间隔不低于一片、策略下无效果字段、`defaults` 或规则不完整（仅检测开启时要求）、
-重复或保留的规则 id、sweep 间隔低于 1s。告警：名额超过 `max-tracked-keys`、LOW_QPS 复核速率每冷却轮超
-200,000/s、阈值少于 10 次访问（泊松噪声）、冷却带低于 `hot-qps` 不足 10%、EXPIRE
-刷新速率超出单通道最窄预算（`min(max-hot-broadcasts-per-second, max-cool-broadcasts-per-second)`）——每次刷新
-分别消耗一条 HOT 和一条 COOL 配额。
+> [!WARNING]
+> **启动校验规则汇总**：
+>
+> - **直接阻断启动（Error）**：时间/窗口几何非法（`duration < 对齐分片数`、`retention < 生效窗口`）、`hot-qps < 1` 或换算后 `hotCount < 1`、`coolCount >= hotCount`、`low-qps-for < 生效窗口`、`low-qps-check-interval` 超出 `[单片时长, 配置窗口]`、策略与冷却字段错配（`EXPIRE` 配 `cool-qps`/`low-qps-for`，或 `LOW_QPS` 配 `cool-after`）、`cool-after < 1s`、检测开启时 `defaults` 或任一规则不完整、规则 ID 重复或占用 `defaults`、`match.key` 为空或正则非法、`namespace` 模式含 `:`/`U+0000`、`sweep-interval < 1s`。
+> - **启动风险告警（Warn）**：`max-active-hot-keys > max-tracked-keys`、窗口表估算超过最大堆一半、`slices` 对齐后少于 4、`LOW_QPS` 复核速率超过 `200,000 × threads`/s、规则有效晋升阈值低于 10 QPS（易受泊松噪声干扰）、冷却带与 `hot-qps` 相差不足 10%、`EXPIRE` 刷新速率超过 `min(max-hot-broadcasts-per-second, max-cool-broadcasts-per-second)`、`duration` 不能被对齐分片数整除、`threads` 非 2 的幂。
 
-## 12. 调度
+---
 
-Zeta 使用一个共享调度线程池执行周期任务——sketch 衰减、挤出队列清空和保留期清理。任务不会重叠；异常经
-`ZetaExceptionHandler` 上报后继续下一次调度。后台续鲜有独立的开启方式（`zeta.local.warm.*`），未声明触发器的部署不会为续鲜占用调度槽位。
+## 12. 共享调度线程池
+
+Zeta 在 App 侧使用单一共享调度线程池执行周期维护任务（Sketch 衰减、挤出队列清理、保留期扫描等）。同类任务保证不重叠，单次异常经 `ZetaExceptionHandler` 上报后不会中断后续调度。未开启后台续鲜时不会占用调度槽位。
 
 ```yaml
 zeta:
   local:
-    scheduler-pool-size: 8 # 共享调度器线程池
+    scheduler-pool-size: 8
 ```
 
-| 属性                             | 默认值 | 说明                                                                                                                                           |
-| -------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.scheduler-pool-size` | `8`    | Zeta 共享调度器线程池大小。任务不会重叠；异常经 `ZetaExceptionHandler` 上报后继续下一次调度。Worker 控制面使用独立单线程调度器，不受此项影响。 |
+| 配置项                           | 默认值 | 校验与说明                                                                        |
+| -------------------------------- | ------ | --------------------------------------------------------------------------------- |
+| `zeta.local.scheduler-pool-size` | `8`    | `>= 1`。App 侧共享调度线程池大小。Worker 控制面使用独立单线程调度器，不受此影响。 |

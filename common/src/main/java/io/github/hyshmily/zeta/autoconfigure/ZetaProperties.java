@@ -288,7 +288,11 @@ public class ZetaProperties {
   @Min(-1)
   private long softTtlMs = 0;
 
-  /** Jitter ratio (0.0–1.0) applied to TTLs — e.g. 0.1 means ±10% random offset. */
+  /**
+   * One-sided subtractive jitter ratio (0.0–1.0) applied to TTLs: the offset is sampled from
+   * {@code [-(ttl * ratio), 0]}, so e.g. 0.1 expires up to 10% early and never late. Desynchronizes
+   * simultaneous expirations without extending a declared TTL.
+   */
   @DecimalMin("0.0")
   @DecimalMax("1.0")
   private double ttlJitterRatio = 0.05;
