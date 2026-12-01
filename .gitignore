@@ -33,7 +33,8 @@ Thumbs.db
 node_modules/
 
 # Maven wrapper
-.mvn/
+.mvn/*
+!.mvn/jvm.config
 !.mvn/wrapper/maven-wrapper.jar
 
 # Heap dumps & JVM crash logs
@@ -82,3 +83,4 @@ files.opencode/
 /run-mvn.cmd
 .tmp.driveupload/
 .tmp.drivedownload/
+.tmp_jol/

@@ -51,10 +51,130 @@
         <processorPath useClasspath="false">
           <entry name="$MAVEN_REPOSITORY$/org/springframework/boot/spring-boot-configuration-processor/3.5.3/spring-boot-configuration-processor-3.5.3.jar" />
           <entry name="$MAVEN_REPOSITORY$/org/projectlombok/lombok/1.18.38/lombok-1.18.38.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_core/2.53.0/error_prone_core-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_annotation/2.53.0/error_prone_annotation-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_check_api/2.53.0/error_prone_check_api-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/io/github/java-diff-utils/java-diff-utils/4.18/java-diff-utils-4.18.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/github/kevinstern/software-and-algorithms/1.0/software-and-algorithms-1.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/github/ben-manes/caffeine/caffeine/3.3.1/caffeine-3.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/safere/safere/1.1.0/safere-1.1.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/googlejavaformat/google-java-format/2.0.0/google-java-format-2.0.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/commonmark/commonmark/0.29.0/commonmark-0.29.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/commonmark/commonmark-ext-gfm-tables/0.29.0/commonmark-ext-gfm-tables-0.29.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/pcollections/pcollections/5.0.0/pcollections-5.0.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/yaml/snakeyaml/2.7/snakeyaml-2.7.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/j2objc/j2objc-annotations/3.1/j2objc-annotations-3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/auto-common/1.2.2/auto-common-1.2.2.jar" />
+          <entry name="$MAVEN_REPOSITORY$/io/github/eisop/dataflow-errorprone/3.41.0-eisop1/dataflow-errorprone-3.41.0-eisop1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/value/auto-value-annotations/1.11.1/auto-value-annotations-1.11.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_annotations/2.53.0/error_prone_annotations-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/protobuf/protobuf-java/4.36.2/protobuf-java-4.36.2.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/service/auto-service-annotations/1.1.1/auto-service-annotations-1.1.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/javax/inject/javax.inject/1/javax.inject-1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/uber/nullaway/nullaway/0.14.4/nullaway-0.14.4.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/checkerframework/dataflow-nullaway/4.3.1/dataflow-nullaway-4.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/checkerframework/checker-qual/4.3.1/checker-qual-4.3.1.jar" />
           <entry name="$MAVEN_REPOSITORY$/org/springframework/boot/spring-boot-configuration-processor/3.5.3/spring-boot-configuration-processor-3.5.3.jar" />
           <entry name="$MAVEN_REPOSITORY$/org/projectlombok/lombok/1.18.38/lombok-1.18.38.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_core/2.53.0/error_prone_core-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_annotation/2.53.0/error_prone_annotation-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_check_api/2.53.0/error_prone_check_api-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/io/github/java-diff-utils/java-diff-utils/4.18/java-diff-utils-4.18.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/github/kevinstern/software-and-algorithms/1.0/software-and-algorithms-1.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/github/ben-manes/caffeine/caffeine/3.3.1/caffeine-3.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/safere/safere/1.1.0/safere-1.1.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/googlejavaformat/google-java-format/2.0.0/google-java-format-2.0.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/commonmark/commonmark/0.29.0/commonmark-0.29.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/commonmark/commonmark-ext-gfm-tables/0.29.0/commonmark-ext-gfm-tables-0.29.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/pcollections/pcollections/5.0.0/pcollections-5.0.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/yaml/snakeyaml/2.7/snakeyaml-2.7.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/j2objc/j2objc-annotations/3.1/j2objc-annotations-3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/auto-common/1.2.2/auto-common-1.2.2.jar" />
+          <entry name="$MAVEN_REPOSITORY$/io/github/eisop/dataflow-errorprone/3.41.0-eisop1/dataflow-errorprone-3.41.0-eisop1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/value/auto-value-annotations/1.11.1/auto-value-annotations-1.11.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_annotations/2.53.0/error_prone_annotations-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/protobuf/protobuf-java/4.36.2/protobuf-java-4.36.2.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/service/auto-service-annotations/1.1.1/auto-service-annotations-1.1.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/javax/inject/javax.inject/1/javax.inject-1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/uber/nullaway/nullaway/0.14.4/nullaway-0.14.4.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/checkerframework/dataflow-nullaway/4.3.1/dataflow-nullaway-4.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/checkerframework/checker-qual/4.3.1/checker-qual-4.3.1.jar" />
         </processorPath>
         <module name="zeta" />
+      </profile>
+      <profile name="Annotation profile for zeta-transport-grpc" enabled="true">
+        <sourceOutputDir name="target/generated-sources/annotations" />
+        <sourceTestOutputDir name="target/generated-test-sources/test-annotations" />
+        <outputRelativeToContentRoot value="true" />
+        <processorPath useClasspath="false">
+          <entry name="$MAVEN_REPOSITORY$/org/springframework/boot/spring-boot-configuration-processor/3.5.3/spring-boot-configuration-processor-3.5.3.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/projectlombok/lombok/1.18.38/lombok-1.18.38.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_core/2.53.0/error_prone_core-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_annotation/2.53.0/error_prone_annotation-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_check_api/2.53.0/error_prone_check_api-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/io/github/java-diff-utils/java-diff-utils/4.18/java-diff-utils-4.18.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/github/kevinstern/software-and-algorithms/1.0/software-and-algorithms-1.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/github/ben-manes/caffeine/caffeine/3.3.1/caffeine-3.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/safere/safere/1.1.0/safere-1.1.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/googlejavaformat/google-java-format/2.0.0/google-java-format-2.0.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/commonmark/commonmark/0.29.0/commonmark-0.29.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/commonmark/commonmark-ext-gfm-tables/0.29.0/commonmark-ext-gfm-tables-0.29.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/pcollections/pcollections/5.0.0/pcollections-5.0.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/yaml/snakeyaml/2.7/snakeyaml-2.7.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/j2objc/j2objc-annotations/3.1/j2objc-annotations-3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/auto-common/1.2.2/auto-common-1.2.2.jar" />
+          <entry name="$MAVEN_REPOSITORY$/io/github/eisop/dataflow-errorprone/3.41.0-eisop1/dataflow-errorprone-3.41.0-eisop1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/value/auto-value-annotations/1.11.1/auto-value-annotations-1.11.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_annotations/2.53.0/error_prone_annotations-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/protobuf/protobuf-java/4.36.2/protobuf-java-4.36.2.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/service/auto-service-annotations/1.1.1/auto-service-annotations-1.1.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/javax/inject/javax.inject/1/javax.inject-1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/uber/nullaway/nullaway/0.14.4/nullaway-0.14.4.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/checkerframework/dataflow-nullaway/4.3.1/dataflow-nullaway-4.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/checkerframework/checker-qual/4.3.1/checker-qual-4.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/springframework/boot/spring-boot-configuration-processor/3.5.3/spring-boot-configuration-processor-3.5.3.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/projectlombok/lombok/1.18.38/lombok-1.18.38.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_core/2.53.0/error_prone_core-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_annotation/2.53.0/error_prone_annotation-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_check_api/2.53.0/error_prone_check_api-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/io/github/java-diff-utils/java-diff-utils/4.18/java-diff-utils-4.18.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/github/kevinstern/software-and-algorithms/1.0/software-and-algorithms-1.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/github/ben-manes/caffeine/caffeine/3.3.1/caffeine-3.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/safere/safere/1.1.0/safere-1.1.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/googlejavaformat/google-java-format/2.0.0/google-java-format-2.0.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/commonmark/commonmark/0.29.0/commonmark-0.29.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/commonmark/commonmark-ext-gfm-tables/0.29.0/commonmark-ext-gfm-tables-0.29.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/pcollections/pcollections/5.0.0/pcollections-5.0.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/yaml/snakeyaml/2.7/snakeyaml-2.7.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/j2objc/j2objc-annotations/3.1/j2objc-annotations-3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/auto-common/1.2.2/auto-common-1.2.2.jar" />
+          <entry name="$MAVEN_REPOSITORY$/io/github/eisop/dataflow-errorprone/3.41.0-eisop1/dataflow-errorprone-3.41.0-eisop1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/value/auto-value-annotations/1.11.1/auto-value-annotations-1.11.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/errorprone/error_prone_annotations/2.53.0/error_prone_annotations-2.53.0.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/protobuf/protobuf-java/4.36.2/protobuf-java-4.36.2.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/google/auto/service/auto-service-annotations/1.1.1/auto-service-annotations-1.1.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/javax/inject/javax.inject/1/javax.inject-1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/com/uber/nullaway/nullaway/0.14.4/nullaway-0.14.4.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/checkerframework/dataflow-nullaway/4.3.1/dataflow-nullaway-4.3.1.jar" />
+          <entry name="$MAVEN_REPOSITORY$/org/checkerframework/checker-qual/4.3.1/checker-qual-4.3.1.jar" />
+        </processorPath>
+        <module name="zeta-transport-grpc" />
       </profile>
     </annotationProcessing>
     <bytecodeTargetLevel>
@@ -68,9 +188,10 @@
       <module name="demo-app" options="-parameters" />
       <module name="hotkey-integration-tests" options="-parameters" />
       <module name="hotkey-spring-boot-starter" options="-parameters" />
-      <module name="zeta" options="-parameters" />
-      <module name="zeta-benchmark" options="-parameters" />
-      <module name="zeta-parent" options="-parameters" />
+      <module name="zeta" options="-parameters -XDcompilePolicy=simple -XDaddTypeAnnotationsToSymbol=true --should-stop=ifError=FLOW &quot;-Xplugin:ErrorProne -XepDisableAllChecks -XepExcludedPaths:.*/src/test/.* -Xep:NullAway:ERROR -XepOpt:NullAway:AnnotatedPackages=io.github.hyshmily&quot;" />
+      <module name="zeta-benchmark" options="-parameters -XDcompilePolicy=simple" />
+      <module name="zeta-parent" options="-parameters -XDcompilePolicy=simple -XDaddTypeAnnotationsToSymbol=true --should-stop=ifError=FLOW &quot;-Xplugin:ErrorProne -XepDisableAllChecks -XepExcludedPaths:.*/src/test/.* -Xep:NullAway:ERROR -XepOpt:NullAway:AnnotatedPackages=io.github.hyshmily&quot;" />
+      <module name="zeta-transport-grpc" options="-parameters -XDcompilePolicy=simple -XDaddTypeAnnotationsToSymbol=true --should-stop=ifError=FLOW &quot;-Xplugin:ErrorProne -XepDisableAllChecks -XepExcludedPaths:.*/src/test/.* -Xep:NullAway:ERROR -XepOpt:NullAway:AnnotatedPackages=io.github.hyshmily&quot;" />
       <module name="zeta-worker" options="-parameters" />
     </option>
   </component>

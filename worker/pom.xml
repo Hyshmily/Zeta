@@ -15,7 +15,7 @@
 
   <groupId>io.github.hyshmily</groupId>
   <artifactId>zeta-worker</artifactId>
-  <version>1.2.0</version>
+  <version>2.0.0</version>
   <packaging>jar</packaging>
 
   <name>Zeta Worker Server</name>
@@ -35,16 +35,17 @@
       <version>${project.version}</version>
     </dependency>
 
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-transport-grpc</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+
     <!-- Declared explicitly: WorkerBroadcaster uses Caffeine for decision dedup.
          Previously inherited transitively (and non-optionally) through zeta. -->
     <dependency>
       <groupId>com.github.ben-manes.caffeine</groupId>
       <artifactId>caffeine</artifactId>
-    </dependency>
-
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-amqp</artifactId>
     </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
@@ -69,7 +70,7 @@
       <artifactId>spring-boot-starter-test</artifactId>
       <scope>test</scope>
     </dependency>
-  </dependencies>
+</dependencies>
 
   <build>
     <plugins>

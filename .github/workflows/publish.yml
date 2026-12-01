@@ -21,7 +21,7 @@ jobs:
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          java-version: "17"
+          java-version: "21"
           distribution: "temurin"
           cache: maven
 
@@ -57,7 +57,7 @@ jobs:
 
       - name: Publish parent POM & starter to GitHub Packages
         continue-on-error: true
-        run: mvn deploy -pl .,common -P github-packages -DskipTests --no-transfer-progress
+        run: mvn deploy -pl .,common,transport-grpc -P github-packages -DskipTests --no-transfer-progress
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
