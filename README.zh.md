@@ -15,11 +15,11 @@
 
 [**English**](README.md)
 
-Zeta 是面向 Spring Boot 的本地优先（Local-First）多实例缓存与实时热点治理框架。无需引入 Redis / ZooKeeper 等外部协调存储，仅借助消息广播即可在单个 Key 零预注册的前提下，以极低开销实现全链路热点发现、预热保活、多实例版本同步与故障降级。
+Zeta 是面向 Spring Boot 的本地优先（Local-First）多实例缓存与实时热点治理框架。无需引入 Redis / ZooKeeper 等外部协调存储，也不依赖消息队列，仅借助 App 与 Worker 集群之间的 gRPC 直连流，即可在单个 Key 零预注册的前提下，以极低开销实现全链路热点发现、预热保活、多实例版本同步与故障降级。
 
 > [!NOTE]
 >
-> Zeta 1.2.0 即将发布。
+> Zeta 2.0.0 即将发布。
 
 ## 工作原理
 
@@ -40,15 +40,15 @@ Product cached = zeta.peek("product:123");
 ```
 
 - **本地层（默认）**：每个实例运行 HeavyKeeper Top-K 草图；进入 Top-K 即成为**本地热**（Local-Hot）：它是本地续鲜（keep-warm）的独立依据，也用于可观测性，但从不改写你声明的 TTL。L1 未命中合并并发请求；软 TTL 默认关闭。
-- **集群层（可选）**：实例计数经一致性哈希环上报至 RabbitMQ，由 Worker 集群评估。Worker 为每个 Key 维护滑动窗口，并将窗口和与当前规则的 `hotCount` / `coolCount` 比较（`EXACT` / `PREFIX` / `REGEX` 按优先级排序，命中的精确规则按自身阈值判定，其余受提升下限约束）。HOT / COOL 决策通过直连交换机广播回该应用的全部实例。
+- **集群层（可选）**：实例计数经一致性哈希环、通过流传输上报至 Worker 集群评估。Worker 为每个 Key 维护滑动窗口，并将窗口和与当前规则的 `hotCount` / `coolCount` 比较（`EXACT` / `PREFIX` / `REGEX` 按优先级排序，命中的精确规则按自身阈值判定，其余受提升下限约束）。HOT / COOL 决策经同样的流广播回该应用的全部实例。
 
 ## 多节点缓存一致性
 
-与主从数据库通过日志复制协议同步写入类似，Zeta 通过基于 RabbitMQ 的发布-订阅机制在各应用实例间同步缓存变更：
+与主从数据库通过日志复制协议同步写入类似，Zeta 通过每台 Worker 一条的流在各应用实例间同步缓存变更：
 
 - 任一实例执行集群同步写（`put(key, value, PutPolicy.synced())`）或失效操作时，由本地无锁 `StampClock` 分配单调递增的 `dataVersion`；
 - `BroadcastBuffer` 在短延迟窗口内聚合写扩散，发出 `INVALIDATE` 前自动取消缓冲区中旧版本的待发写记录（因果消去）；
-- 同步写直接携带序列化后的值（超限或不可序列化自动降级为 `REFRESH`），对端经 `KeyDispatcher` 按 Key 顺序归约、比对版本后直接应用，无需回源，一次广播即可收敛整个集群；
+- 同步写不携带值：它广播一条带版本的 `INVALIDATE`，`refresh(..., sync = true)` 广播一条 `REFRESH` 提示；对端经 `KeyDispatcher` 按 Key 顺序归约、比对版本后删除条目或用自身 loader 回源；
 - 依赖版本比对、失效墓碑与硬 TTL 兜底实现最终一致性，无需承担 Paxos / Raft 等共识协议开销。
 
 基准测试（`HotHitBenchmark`，Intel Ultra 9 285H，JDK 26）：
@@ -57,7 +57,15 @@ Product cached = zeta.peek("product:123");
 - `get`（L1 命中）单线程**约 40M ops/s**（25.3 ns/op），8 线程聚合**约 99M ops/s**（80.8 ns/op；全路径含 TopK + Reporter）
 - `get`（L1 命中，1KB String 值）**约 39M ops/s**（25.9 ns/op）
 
-HotKey 受京东 [hotkey](https://gitee.com/jd-platform-opensource/hotkey) 项目启发，算法支持来自 [Aegis](https://github.com/go-kratos/aegis) 与 [neural](https://github.com/yu120/neural/tree/master)。
+集群面延迟（单机 2 App + 2 Worker、loopback、2 ms 轮询，单位 ms）：
+
+| 事件 → 效果                         |   n | p50 | p90 | p99 | max |
+| ----------------------------------- | --: | --: | --: | --: | --: |
+| 流量突发 → 两个 App 都拿到 HOT 租约 |   8 |  77 | 122 | 122 | 122 |
+| 同步写 → 对端副本消失               |  20 |   7 |  17 |  18 |  18 |
+| `REFRESH` → 对端回源完成            |  20 |  28 |  45 |  58 |  58 |
+
+Zeta 受京东 [hotkey](https://gitee.com/jd-platform-opensource/hotkey) 项目启发，算法支持来自 [Aegis](https://github.com/go-kratos/aegis) 与 [neural](https://github.com/yu120/neural/tree/master)。
 
 ## 配置
 
@@ -69,11 +77,11 @@ HotKey 受京东 [hotkey](https://gitee.com/jd-platform-opensource/hotkey) 项�
 <dependency>
   <groupId>io.github.hyshmily</groupId>
   <artifactId>zeta</artifactId>
-  <version>1.2.0</version>
+  <version>2.0.0</version>
 </dependency>
 ```
 
-`zeta.report.enabled` 默认是 `true`，但在这一步是空转的：没有 `spring-boot-starter-amqp` 就没有 `RabbitTemplate`，上报器不会被启用。
+`zeta.report.enabled` 默认是 `true`，但在这一步是空转的：没有 `zeta-transport-grpc` 就没有连接，上报器不会被启用。
 
 ```yaml
 zeta:
@@ -111,73 +119,97 @@ curl -s localhost:8080/actuator/hotkey | jq '{topK: .local.topK, cacheSize: .loc
 
 ### 集群App
 
-在单机基础上加上 AMQP starter：
+在单机依赖之上再加流传输模块：
 
 ```xml
 <dependency>
-  <groupId>org.springframework.boot</groupId>
-  <artifactId>spring-boot-starter-amqp</artifactId>
+  <groupId>io.github.hyshmily</groupId>
+  <artifactId>zeta-transport-grpc</artifactId>
+  <version>2.0.0</version>
 </dependency>
 ```
 
-然后把 App 指向 broker，并按需打开各条通路：
+然后声明这个实例要连的 Worker，并打开需要的平面：
 
 ```yaml
-spring:
-  rabbitmq:
-    host: ${RABBITMQ_HOST:localhost}
-    port: 5672
-    username: ${RABBITMQ_USER:zeta}
-    password: ${RABBITMQ_PASSWORD:zeta}
-
 zeta:
-  app-name: order # 租户键 + 决策路由键，必须与 Worker 一致；[A-Za-z0-9_-]+
+  app-name: order # 租户键，必须与 Worker 一致
   report:
-    enabled: true # 默认值
+    enabled: true # 默认开启
   worker-listener:
-    enabled: true # 心跳 + HOT/COOL
+    enabled: true # HOT/COOL 决策 + 心跳
   sync:
-    enabled: true # 可选：跨实例 PUT/REFRESH/INVALIDATE
+    enabled: true # 可选：实例间 INVALIDATE/REFRESH
   local:
-    instance-id: ${HOSTNAME}-1 # 每个实例唯一（同宿主多实例请加副本号/端口）
-    node-id: 1 # 每个实例唯一；不设则取 instance-id 的 CRC32
+    instance-id: ${HOSTNAME}-1 # 每个实例唯一
+    node-id: 1 # 每个实例唯一；默认取 instance-id 的 CRC32
+  transport:
+    discovery: static # 声明式列表；Kubernetes 下的默认见下文
+    workers:
+      - node-id: zeta-worker-0 # 必须等于该 Worker 的 zeta.worker.node-id
+        address: zeta-worker-0.zeta-worker:9090
+      - node-id: zeta-worker-1
+        address: zeta-worker-1.zeta-worker:9090
 ```
 
-完整属性见 [CONFIG.zh.md](docs/CONFIG.zh.md)（§6 上报队列、§7 Worker 监听与集群健康、§8 缓存同步）；端点字段见 [MONITOR.zh.md](docs/MONITOR.zh.md)。
+在 Kubernetes 上发现是默认方式，无需列表：Worker 以 StatefulSet 发布、Pod 名就是 node id，
+headless Service 的 SRV 记录同时携带地址与身份：
+
+```yaml
+zeta:
+  transport:
+    discovery: dns
+    dns:
+      service: zeta-worker.order.svc.cluster.local
+      port-name: stream
+      refresh-interval: 30s
+```
 
 ### Worker
 
-**方式 A —— compose，自带 broker**
+**方式 A — compose**
 
 ```bash
-mvn clean package -pl worker -am # 镜像会复制打包好的 JAR
+mvn clean package -pl worker -am # 镜像复制已打包的 JAR
 docker compose -f worker/docker-compose.yml up -d --build
 ```
 
-compose 会自动读取 `worker/.env`。`ZETA_APP_NAME` 必须与 App 的 `zeta.app-name` 一致——它决定这个 Worker 接收哪个应用的上报，同时Worker 向直连交换机 `zeta.send.exchange` 以 `send.<app-name>` 发布，每个 App 实例用同一个键绑定自己的队列。
+栈对外发布流端口 `9090`，管理端口 `8080` 只在容器网络内。把 `worker/.env` 的 `ZETA_APP_NAME` 设为与 App 的 `zeta.app-name` 相同——所有决策与心跳都按它隔离。compose 还把 `ZETA_WORKER_NODE_ID` 固定为 `worker-1`，它必须与 App `workers[]` 的 `node-id` 一致。
 
-```dotenv
-ZETA_APP_NAME=myapp
-ZETA_WORKER_TAG=1.2.0
-RABBITMQ_USER=zeta
-RABBITMQ_PASSWORD=change-me
-```
-
-**方式 B —— 独立容器，对接自有 broker**
+**方式 B — 独立容器**
 
 ```bash
 docker run -d --name zeta-worker \
-  -p 127.0.0.1:8080:8080 \
-  -e SPRING_RABBITMQ_HOST=<rabbitmq-host> \
-  -e SPRING_RABBITMQ_USERNAME=<user> \
-  -e SPRING_RABBITMQ_PASSWORD=<password> \
+  -p 9090:9090 \
+  -e ZETA_WORKER_ENABLED=true \
   -e ZETA_APP_NAME=myapp \
+  -e ZETA_WORKER_NODE_ID=worker-1 \
   -e ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch \
   -v zeta_worker_epoch:/var/lib/zeta \
-  ghcr.io/hyshmily/zeta-worker:1.2.0
+  ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-**方式 C —— 自建 Worker 进程**
+`ZETA_WORKER_NODE_ID` 必须等于 App `workers[]` 里的 `node-id`。不传时 Worker 依次尝试 `INSTANCE_ID`、
+`zeta.local.instance-id`，最后每次启动生成随机 id：静态配置的 App 永远对不上，epoch 文件名也会随 id 变化。
+
+**方式 C — Kubernetes**
+
+```bash
+kubectl apply -f worker/kubernetes.yaml
+```
+
+清单在 `order` 命名空间内创建 Namespace、ConfigMap、headless Service、StatefulSet 和 NetworkPolicy。
+用 StatefulSet 而不是 Deployment：每个副本需要稳定的 node id 和自己的 epoch 卷，App 按 Pod 名寻址
+（`zeta-worker-0.zeta-worker:9090`）。清单用 `metadata.name` 作为 `zeta.worker.node-id`，所以
+`discovery: dns`（默认）下扩副本不需要改 App 配置；只有 `discovery: static` 才需要在 `workers[]` 里补一条。
+
+检测规则与阈值放在 ConfigMap `zeta-worker-config` 中，挂到 `/etc/zeta`，由
+`SPRING_CONFIG_ADDITIONAL_LOCATION=file:/etc/zeta/` 加载并覆盖镜像内置的 `application.yml`。改规则只需
+`kubectl -n order edit configmap zeta-worker-config` 后 `kubectl -n order rollout restart statefulset/zeta-worker`，
+不必重打镜像。检测开启时 `detection.defaults`（`hot-qps` + `cool`）必须完整，ConfigMap 已给出基线；
+按命名空间或前缀的差异化规则加在 `detection.rules`。
+
+**方式 D — 自建 Worker 进程**
 
 ```java
 @SpringBootApplication(scanBasePackages = { "com.example.worker", "io.github.hyshmily.zeta.worker" })
@@ -189,17 +221,17 @@ public class MyWorkerApplication {
 }
 ```
 
-以下配置适用于自建 Worker 或直接运行的 jar：
+自建 Worker 或直接运行 jar 时使用下面的配置：
 
 ```yaml
 zeta:
   app-name: order # 必须与 App 的 zeta.app-name 一致
   report:
-    enabled: false # Worker-only 节点不上报
+    enabled: false # 纯 Worker 节点不上报
   worker:
     enabled: true
-    node-id: worker-1 # 稳定 id；队列与 epoch 文件名必须跨重启保持
-    epoch-file: /var/lib/zeta/epoch # 必须能跨重启保留
+    node-id: worker-1 # 稳定 id；epoch 文件名由它派生
+    epoch-file: /var/lib/zeta/epoch # 必须跨重启保留
     detection:
       defaults:
         hot-qps: 1000
@@ -207,39 +239,27 @@ zeta:
           strategy: COOL_FOR_LOW_QPS
           cool-qps: 100
           low-qps-for: 30s
-
-management:
-  endpoints:
-    web:
-      exposure:
-        include: health
-  endpoint:
-    health:
-      probes:
-        enabled: true
+  transport:
+    port: 9090
+    max-inbound-message-bytes: 8388608
+    outbound-queue: 256
+    outbound-queue-bytes: 1048576 # 单会话同步队列负载上限
+    keep-alive-time: 30s # 与 App 侧设成同一个值
 ```
 
-发行包默认只暴露 `health`。只读检测视图需要显式开启：在
-`management.endpoints.web.exposure.include` 加入 `hotkeyworker`，并设置
-`management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker`，公开路径即为
-`/actuator/hotkey-worker`（Boot 3.5 要求端点 id 为字母数字）。自建 Worker 同样按此方式开启。
+随附的 Worker 只暴露 `health`。只读的检测视图需要显式开启：把 `hotkeyworker` 加进 `management.endpoints.web.exposure.include`，并设置 `management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker`，发布为 `/actuator/hotkey-worker`（Boot 3.5 要求端点 id 为字母数字）。自建 Worker 同样如此。
 
-Worker 侧全部属性见 [CONFIG.zh.md](docs/CONFIG.zh.md)（§10 消息入口、§11 检测、§12 调度）；运行时端点见 [MONITOR.zh.md](docs/MONITOR.zh.md)（§4 Worker 状态）。
+Worker 侧全部属性见 [CONFIG.zh.md](docs/CONFIG.zh.md)（§6 传输、§10 Worker 基础、§11 检测、§12 调度）；运行时端点见 [MONITOR.zh.md](docs/MONITOR.zh.md)（§4 Worker 状态）。
 
 ### 验证
 
-**1. Broker 拓扑。** Worker 会为每个分片声明一个持久上报队列
-`zeta.reportToWorker.<appName>.<workerNodeId>`：
+**1. Worker 在监听。** 启动日志会打印绑定端口：
 
 ```bash
-docker compose -f worker/docker-compose.yml exec rabbitmq rabbitmqctl list_queues name consumers messages
-docker compose -f worker/docker-compose.yml exec rabbitmq \
-  rabbitmqctl list_bindings source_name destination_name routing_key
+docker compose -f worker/docker-compose.yml logs worker | grep "stream endpoint listening"
 ```
 
-队列的消费者数应等于 `zeta.worker.report-consumer.concurrent-consumers`（默认 8），消息数随流量增长。
-绑定的源 exchange 必须是 `zeta.reportToWorker.exchange`；否则检查
-[CONFIG.zh.md §10](docs/CONFIG.zh.md#10-worker-基础与消息入口) 中的两个 `report-exchange` 配置。
+该端口还必须能从 App 的网络命名空间建立 TCP 连接；只放行 `8080` 的 `NetworkPolicy` 是最常见的原因。
 
 **2. App 能看到 Worker：**
 
@@ -247,17 +267,16 @@ docker compose -f worker/docker-compose.yml exec rabbitmq \
 curl -s localhost:8080/actuator/hotkey | jq '.worker'
 ```
 
-`health` 应为 `healthy`，`msSinceLastAnyHeartbeat` 稳定在 1000 附近。若是 `-1`，说明从未收到心跳：broker 不对、`app-name` 不对，或 `worker-listener.enabled=false`。
+`health` 应为 `healthy`，`msSinceLastAnyHeartbeat` 应接近 1000。若为 `-1`，说明从未收到心跳：`address` 写错、`app-name` 不一致，或 `worker-listener.enabled=false`。
 
-**3. Worker 能看到上报**（需先开启 `hotkeyworker` 的 opt-in 暴露）：
+**3. Worker 收到了上报**（需开启 `hotkeyworker` 端点）：
 
 ```bash
 docker compose -f worker/docker-compose.yml exec worker \
   curl -fsS 'localhost:8080/actuator/hotkey-worker?key=user:42'
 ```
 
-`windowSum` 大于 0，或持续流量后出现 `hot: true`，说明上报已经到达。字段说明见
-[MONITOR.zh.md](docs/MONITOR.zh.md) §4。
+`windowSum` 为正，或持续流量后 `hot: true`，说明上报已到达。字段含义见 [MONITOR.zh.md](docs/MONITOR.zh.md) §4。
 
 ## 数据加载器
 
@@ -290,7 +309,7 @@ CacheLoader<String, User> userLoader = new CacheLoader<>() {
 
   @Override
   public boolean isCacheable(User value) {
-    // 写入 L1 前的准入判定：false 仍返回给调用方但不落 L1；对端 PUT 携带的值同样经过这里
+    // 写入 L1 前的准入判定：false 仍返回给调用方但不落 L1；对端 REFRESH 回源值同样经过这里
     // null 永不缓存，也不会回调本方法；不要在此处做阻塞 I/O
     return !value.isPlaceholder() && value.isActive();
   }
@@ -299,11 +318,11 @@ CacheLoader<String, User> userLoader = new CacheLoader<>() {
 User user = zeta.get("user:1", userLoader);
 ```
 
-| 消费者                                                    | 用它来                            | 没有它时                               |
-| --------------------------------------------------------- | --------------------------------- | -------------------------------------- |
-| `HotKeyHandler` 预热（`prewarmIfAbsent` / `prewarmWith`） | 在有效 HOT 租约上加载缺失条目     | 不预热；HOT 只触发业务 `onHot`         |
-| `CacheSyncListener` → `DefaultSyncContext`                | 对端 `REFRESH` 后重新加载         | 退化为本地失效，下一次读取回源         |
-| 同一个 context 的带值 `PUT`                               | 用 `isCacheable` 校验线上携带的值 | 无 loader 即无校验：携带的值按原样应用 |
+| 消费者                                                    | 用它来                        | 没有它时                                  |
+| --------------------------------------------------------- | ----------------------------- | ----------------------------------------- |
+| `HotKeyHandler` 预热（`prewarmIfAbsent` / `prewarmWith`） | 在有效 HOT 租约上加载缺失条目 | 不预热；HOT 只触发业务 `onHot`            |
+| `CacheSyncListener` → `DefaultSyncContext`                | 对端 `REFRESH` 后重新加载     | 退化为本地失效，下一次读取回源            |
+| 同一个 context 的 `SyncPolicy.settle` 钩子                | 改写对端 REFRESH 回源得到的值 | 回源值按原样写入，仍受 `isCacheable` 约束 |
 
 ### 编程式注册
 
@@ -435,17 +454,17 @@ public class ZetaObserverConfiguration {
 }
 ```
 
-| 监听器           | 方法                              | 触发时机                                                                                                                                                                                                       |
-| ---------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HotKeyListener` | `onHot(decision, newlyHot)`       | 有效 HOT 租约被授予（重复广播时 `newlyHot` 为 false）                                                                                                                                                          |
-| `HotKeyListener` | `onCool(lease, reason)`           | 活跃 HOT 租约结束：`COOL`、`INCARNATION_DEAD`、`EVICTED`、`EXPIRED`                                                                                                                                            |
-| `HotKeyListener` | `onHotSkipped(decision, reason)`  | HOT 被拒绝（`VERSION_STALE`、`COVERED_BY_NEWER_DECISION`）                                                                                                                                                     |
-| `HotKeyListener` | `onCoolSkipped(decision, reason)` | COOL 被拒绝（`VERSION_STALE`、`GHOST_COOL`、`COVERED_BY_NEWER_DECISION`）                                                                                                                                      |
-| `SyncHook`       | `afterValueApplied`               | 已写入对端 REFRESH 回源值或带值 PUT                                                                                                                                                                            |
-| `SyncHook`       | `afterValueDegraded`              | 值事件被降级为本地失效（`VALUE_NOT_FOUND`、`PAYLOAD_UNREADABLE`、`VALUE_DECLINED_BY_LOADER`、`DEGRADED_TO_INVALIDATE`、`ABSENT_NOT_PREWARMABLE`、`TTL_NOT_PREWARMABLE`、`REFRESH_REJECTED`、`REFRESH_FAILED`） |
-| `SyncHook`       | `afterInvalidate`                 | 已应用对端 INVALIDATE                                                                                                                                                                                          |
-| `SyncHook`       | `afterClear`                      | 一批 clear 完成一次合并扫描                                                                                                                                                                                    |
-| `SyncHook`       | `onSkipped`                       | 事件未生效（`VERSION_STALE`、`INVALIDATION_TOMBSTONE`、`COVERED_BY_NEWER_EVENT`、`POLICY_REJECTED`、`POLICY_FAILED`）                                                                                          |
+| 监听器           | 方法                              | 触发时机                                                                                                                                                                                 |
+| ---------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyListener` | `onHot(decision, newlyHot)`       | 有效 HOT 租约被授予（重复广播时 `newlyHot` 为 false）                                                                                                                                    |
+| `HotKeyListener` | `onCool(lease, reason)`           | 活跃 HOT 租约结束：`COOL`、`INCARNATION_DEAD`、`EVICTED`、`EXPIRED`                                                                                                                      |
+| `HotKeyListener` | `onHotSkipped(decision, reason)`  | HOT 被拒绝（`VERSION_STALE`、`COVERED_BY_NEWER_DECISION`）                                                                                                                               |
+| `HotKeyListener` | `onCoolSkipped(decision, reason)` | COOL 被拒绝（`VERSION_STALE`、`GHOST_COOL`、`COVERED_BY_NEWER_DECISION`）                                                                                                                |
+| `SyncHook`       | `afterValueApplied`               | 已写入对端 REFRESH 回源得到的值                                                                                                                                                          |
+| `SyncHook`       | `afterValueDegraded`              | 值事件被降级为本地失效（`VALUE_NOT_FOUND`、`VALUE_DECLINED_BY_LOADER`、`DEGRADED_TO_INVALIDATE`、`ABSENT_NOT_PREWARMABLE`、`TTL_NOT_PREWARMABLE`、`REFRESH_REJECTED`、`REFRESH_FAILED`） |
+| `SyncHook`       | `afterInvalidate`                 | 已应用对端 INVALIDATE                                                                                                                                                                    |
+| `SyncHook`       | `afterClear`                      | 一批 clear 完成一次合并扫描                                                                                                                                                              |
+| `SyncHook`       | `onSkipped`                       | 事件未生效（`VERSION_STALE`、`INVALIDATION_TOMBSTONE`、`COVERED_BY_NEWER_EVENT`、`POLICY_REJECTED`、`POLICY_FAILED`）                                                                    |
 
 ### 替换默认热度动作与同步策略
 
@@ -509,7 +528,7 @@ public class ZetaStrategyConfiguration {
 
       @Override
       public SyncValueAction settle(SyncEvent event, Object resolvedValue, @Nullable EntryView current) {
-        // 只在 PUT 解码成功或 REFRESH 回源成功后调用；写入前框架复检版本、墓碑与 isCacheable
+        // 只在 REFRESH 回源成功后调用；写入前框架复检版本、墓碑与 isCacheable
         if (resolvedValue instanceof User user) {
           if (user.deletedAt() != null) {
             return SyncValueAction.INVALIDATE; // 软删除降级为按版本本地失效
@@ -526,18 +545,18 @@ public class ZetaStrategyConfiguration {
 }
 ```
 
-| 接口            | 方法                                                                  | 框架负责                                                               |
-| --------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `HotKeyHandler` | `onHot(HotKeyContext)`, `onCool(HotKeyContext)`                       | 租约排序、预热守卫、每个已应用决策恰好一次监听器通知                   |
-| `SyncPolicy`    | `admit(SyncEvent, EntryView)`, `settle(SyncEvent, Object, EntryView)` | 批次归约、版本/墓碑/clear 守卫、值解码/回源、每个事件恰好一次终态 Hook |
+| 接口            | 方法                                                                  | 框架负责                                                                |
+| --------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `HotKeyHandler` | `onHot(HotKeyContext)`, `onCool(HotKeyContext)`                       | 租约排序、预热守卫、每个已应用决策恰好一次监听器通知                    |
+| `SyncPolicy`    | `admit(SyncEvent, EntryView)`, `settle(SyncEvent, Object, EntryView)` | 批次归约、版本/墓碑/clear 守卫、REFRESH 回源、每个事件恰好一次终态 Hook |
 
 `admit` 对 key 批次只调用一次生效事件（被覆盖的消息直接以 `COVERED_BY_NEWER_EVENT` 报告），对 clear 逐条调用；过期/墓碑预检先于策略执行。
 
-| `SyncAdmission`    | PUT / REFRESH                                       | INVALIDATE                     | INVALIDATE_ALL / INVALIDATE_PREFIX       |
-| ------------------ | --------------------------------------------------- | ------------------------------ | ---------------------------------------- |
-| `PROCEED`          | 解码/回源，随后 `settle`                            | 按事件版本逐出                 | 记录水位 + 一次合并扫描                  |
-| `INVALIDATE_LOCAL` | 跳过解码/回源；本地失效（`DEGRADED_TO_INVALIDATE`） | 视为 `PROCEED`（本身已是删除） | 视为 `PROCEED`（本身已在本地扫描）       |
-| `SKIP`             | 条目不变（`POLICY_REJECTED`）                       | 条目不变（`POLICY_REJECTED`）  | 该 clear 不参与扫描（`POLICY_REJECTED`） |
+| `SyncAdmission`    | REFRESH                                        | INVALIDATE                     | INVALIDATE_ALL / INVALIDATE_PREFIX       |
+| ------------------ | ---------------------------------------------- | ------------------------------ | ---------------------------------------- |
+| `PROCEED`          | 回源，随后 `settle`                            | 按事件版本逐出                 | 记录水位 + 一次合并扫描                  |
+| `INVALIDATE_LOCAL` | 跳过回源；本地失效（`DEGRADED_TO_INVALIDATE`） | 视为 `PROCEED`（本身已是删除） | 视为 `PROCEED`（本身已在本地扫描）       |
+| `SKIP`             | 条目不变（`POLICY_REJECTED`）                  | 条目不变（`POLICY_REJECTED`）  | 该 clear 不参与扫描（`POLICY_REJECTED`） |
 
 clear 基于前缀（`prefix() == null` 表示表级），`current` 恒为 `null`；被拒绝或失败的 clear 只跳过自身。策略抛异常或返回 `null` 按 `POLICY_FAILED` 结算，每条路径恰好触发一次 `SyncHook` 回调。
 
@@ -595,7 +614,10 @@ public class DetailedProductService extends BaseProductService {
 }
 ```
 
-方法上写了别的 `cache`，就不再继承本类的 `keyFormat`/TTL——那份默认值属于另一个命名空间。
+方法上写了别的 `cache` 时，若类级声明了自己的 cache，就不再继承本类的 `keyFormat`/`prewarm`/`keepWarm`
+——那份默认值属于另一个命名空间。TTL 不受这条规则约束：`hardTtl`/`softTtl` 与命名空间无关，始终继承。
+类级完全没写 `cache` 时，它就是本类型所有命名空间的默认值，例如只写 `@ZetaConfig(keyFormat = PLAIN)`
+会对全部方法生效。
 
 ### 组合注解
 

@@ -68,15 +68,220 @@ inconsistency window and backstop; none of them claims more than it delivers.
 engine, detection sketch, sync, reporter, annotations, actuator. `worker` is a
 standalone Spring Boot app: ingest, sliding window, rule resolution, decision broadcast,
 heartbeat. `benchmark` is a JMH harness that is never published and never runs in
-CI; its AMQP dependency is compile-only, because `DropPublisher` extends `ReportPublisher`, whose
-constructor exposes `RabbitTemplate`, and it never opens a broker connection. `common` never
+CI; it still declares `spring-boot-starter-amqp` as a leftover compile-only dependency of the broker
+era, while `DropPublisher` implements `ReportSink` directly and the harness never opens a connection.
+`common` never
 imports `worker`. The Worker depends on `common` for the shared model
 (`CacheEntry`, `ZetaDecision`, `VersionGuard`, message types), not for the cache engine. Every
 contract that must be visible to both sides lives in `common`; the Worker holds its implementation.
 
-**The dependency set is the product.** Caffeine, Spring, Jackson, AMQP (optional).
+**The dependency set is the product.** Caffeine, Spring, Jackson, and gRPC in the optional
+`zeta-transport-grpc` module.
 Redis, an external registry, a distributed lock and a rule store were all removed; nothing in
 the data plane needs a second stateful service.
+
+---
+
+## Transport
+
+**Direct streams, no broker.** Every App instance dials every Worker; reports and cache-sync frames
+travel up one stream, decisions and membership frames travel down the other. A broker was removed
+because nothing used its durable or redelivery semantics — reports carry per-window deltas fenced by
+the target incarnation, decisions are broadcast once with a per-key version, and both planes already
+converged through TTL. What the broker actually provided was a rendezvous, and a connection to the
+peer that owns the key provides the same thing with nothing to deploy. Owner: `GrpcTransport`,
+`GrpcWorkerServer`.
+
+**Two HTTP/2 streams per connection, not one.** The uplink carries reports and cache-sync bodies —
+a PUT payload is up to 32 KiB — while the downlink carries HOT/COOL and heartbeats. One shared
+stream would put every decision behind the largest payload in flight, so a burst of writes would
+delay the promotion that the writes just caused. Each direction has its own flow-control window and
+its own frame buffer. Owner: `TransportMethods`.
+
+**An App connects to every Worker (N×M).** A decision is emitted by the Worker that owns the key,
+and an App instance keeps its own L1, so any instance may need any Worker's decision. Relaying
+between Workers would be a hand-built broker: membership, forwarding and loop prevention. The cost is
+one TCP connection per pair, which gRPC multiplexing makes cheap. Owner: `GrpcAppLinks`.
+
+**Discovery enumerates endpoints; it never load-balances them.** The App's Worker endpoints come
+from a `WorkerDiscovery` — the declared `workers[]` list, or the SRV records of a Kubernetes
+headless Service refreshed on a cadence — and every resolved endpoint still gets its own channel,
+because a report must land on the Worker that owns the key and a decision comes back from that same
+Worker. A `dns:///` channel with round-robin would treat StatefulSet pods as interchangeable and
+split one key's counts across windows, and a single load-balanced downlink would receive only one
+Worker's decisions. The SRV target's first label is the node id, so discovery needs no API server
+access and no registry — but it requires `zeta.worker.node-id` to equal the pod name, which is why
+the Worker ships as a StatefulSet. An empty or failed resolution keeps every live stream: a DNS blip
+must not close half the topology. Owner: `WorkerDiscovery`, `DnsWorkerDiscovery`, `GrpcAppLinks`.
+
+**Cache-sync is sent to a small rotating Worker window, not every Worker.** In a full mesh every App
+instance holds a session on every Worker, so one Worker's relay already reaches every peer. Crossing
+all W Workers delivered the same frame W times to every App and multiplied parsing and dispatch work
+by W; the default is one target with failover on a refused stream. A partial topology — a peer
+connected only to a Worker this instance cannot reach — is the reason `sync-targets` can be raised.
+Delivery stays best-effort: a peer that missed the frame converges through its hard TTL, and a
+duplicate is harmless under the per-key version guard. Owner: `GrpcSyncSink`, `CacheSyncListener`.
+
+**The sync sink rotates over a published array, not the live map view.** `GrpcAppLinks` republishes a
+`GrpcTransport[]` after every refresh that changed the connection map, and one send walks that array
+once from a rotating offset. The previous shape held `byNodeId().values()` and walked it twice — a
+`size()`-based first pass over the tail, then a wrap-around pass over the head. That view is weakly
+consistent: a refresh that added or removed a Worker between the two passes, or a resize that
+reordered the bins, shifted the ordering, so one Worker could be offered the frame twice while a
+healthy one was skipped for good. With `sync-targets` above one the duplicate then satisfied the
+window — two accepts from one distinct Worker — and the peer behind the skipped connection never saw
+the frame. The array also removes a per-send iterator and a linear skip of `start` elements. Owner:
+`GrpcAppLinks`, `GrpcSyncSink`.
+
+**Every downlink tag has exactly one dispatcher arm.** The downlink switch is the complete routing
+table: `TAG_DECISION` to the `WorkerListener`, `TAG_SYNC` to the `CacheSyncListener`,
+`TAG_HEARTBEAT` to the health view and ring. A tag without an arm is not ignored traffic — it is a
+silently dropped plane. The `sync` arm is what makes cross-instance REFRESH/INVALIDATE reach the
+receiver; without it every sync frame fell into the default debug line while the sender's `send`
+still reported success, so the instances diverged until their hard TTL. Owner:
+`GrpcAppTransportConfiguration.DownlinkDispatcher`.
+
+**A session replaces the report fence.** A reconnect rebuilds both directions, and the outbound
+report buffer dies with the connection, so a pre-restart window cannot be replayed into the new
+incarnation. That is why `ReportMessage.targetEpoch` no longer has a consumer-side check to perform;
+the fence is structural rather than a field a queue could preserve. Owner: `GrpcTransport`,
+`GrpcAppLinks`.
+
+**A frame is one pre-encoded array whose first byte is its plane tag.** The plane that owns a
+message encodes it in one pass — `[tag][appName][fields…]`, fixed-width big-endian numbers, varint
+lengths, UTF-8 strings — and the transport moves the array without reading anything but the tag. No
+protobuf, no compiler, no JSON and no header vocabulary; three Jackson `ObjectMapper`s and the
+escaping of `\u0000` cache keys are gone with the JSON bodies. One array is also what makes a
+broadcast cheap: the Worker encodes a decision once and `SessionRegistry` offers that same instance
+to every session of the tenant, with no per-session copy, re-encode or head-plus-payload merge. The
+downlink handshake is the one message the transport reads instead of forwarding: `Hello` carries the
+tenant and the instance id — together the session key — and nothing else, because a handshake field
+neither side reads is a second contract nobody checks. The gRPC service name carries a `v4` segment,
+so a mixed-version peer fails with `UNIMPLEMENTED` instead of feeding its frames to a decoder that
+reads a different layout. Owner: `WireFrame`, `WireCodec`, `TransportMethods`, `SessionRegistry`.
+
+**A slow session drops, never blocks, and control outranks sync.** Each session owns two outbound
+queues: control (decisions and heartbeats) bounded by frame count, and sync bounded by frame count
+and payload bytes. The drain always empties control first, so a burst of 32 KiB cache-sync PUTs can
+neither exhaust the byte budget a decision needs nor put a zero-byte heartbeat behind a megabyte of
+sync traffic. The byte bound still stops one PUT from multiplying by every session of a tenant; the
+frame bound catches a long run of tiny decisions. A peer that stops reading must not stall the funnel
+that serves every other peer. Owner: `SessionRegistry`, `TransportTuning`.
+
+**A displaced session's close is identity-checked.** The index is `app -> instance -> session`, so a
+reconnecting instance replaces its predecessor in one bin operation, and deregistration removes only
+the exact session object it belongs to. Keying the index by instance and removing by instance value
+made a late close from the old stream delete the new one: the stream stayed alive at HTTP/2 and the
+Worker never broadcast to it again, so the App kept a healthy connection that received no decision.
+Closing a displaced session also runs outside every map bin lock: its gRPC cancel callback re-enters
+the registry, and a callback under the bin lock could deadlock against a concurrent broadcast's
+session write. Owner: `SessionRegistry`.
+
+**A shutdown closes sessions through the bin lock that opens them.** `GrpcWorkerServer.close()` stops
+accepting new streams before it completes the live downlinks, and `SessionRegistry.closeAll()` refuses
+later sessions while collecting the victims under the per-tenant bin lock `open()` holds. The previous
+order completed the sessions first and only then stopped the server, so a downlink accepted in
+between registered a session that nobody completed: `awaitTermination` ran its full five seconds on
+every shutdown and then killed the server. Registration also counts inside the session's own monitor,
+which `Session.close()` takes, so a cancel that lands before the put is counted as neither opened nor
+closed. The old hook incremented `closed` unconditionally while that path skipped `opened`, which
+skewed the two counters for the life of the process, and a cancel inside the check-then-put window
+could leave a session in the index with no live stream behind it. The sweep still starts from a
+key-set copy, and CHM traversal skips a bin whose head is a compute reservation — a tenant whose
+first session is being published at that instant. `open` completes that session itself: the
+reservation proves the publish had not landed when the key set was copied, so the flag, written
+before the copy, is already visible to the check that runs after the publish. Owner:
+`GrpcWorkerServer`, `SessionRegistry`.
+
+**A refused handshake is a WARN, not a silent reconnect loop.** The Worker answers a tenant mismatch
+with `PERMISSION_DENIED` and a wire-version mismatch with `UNIMPLEMENTED`; neither is transient. The
+App logged every downlink error at DEBUG, so a production log showed nothing while the transport
+rebuilt the stream every ten seconds and no decision ever arrived — an App that looked connected and
+served stale values. Both codes now log at WARN with the status description, which names the tenant or
+the service the peer refused. Owner: `GrpcTransport`.
+
+**A failed connect releases the transport before it throws.** `GrpcTransport.connect` builds the
+channel and then opens its streams; a `RuntimeException` from that first `open()` only shut the
+channel down and propagated, leaving the reconnect scheduler the constructor had created for a
+self-owned link running with no owner — one thread leaked per failed connect on the single-endpoint
+API. The catch now calls `beginClose()` first, which stops that scheduler, cancels a half-started
+stream pair and shuts the channel down before the forced `shutdownNow()`. Owner: `GrpcTransport`.
+
+**Discovery resolves before the refresh lock is taken.** JNDI's DNS client blocks in
+`DatagramSocket.receive()` for the initial timeout plus its retries — seconds at the shipped 2 s
+initial timeout with two retries, and the JDK doubles that timeout on each retry — and the refresh
+lock is exactly what `close()` takes to detach the live transports. A shutdown that landed during a
+resolver outage therefore waited out the resolver before it could close a single stream, which is a
+destroy phase that holds the whole context open behind one UDP socket. Resolving first and
+re-checking `closed` inside the lock costs one volatile read; the scheduled refresh is
+single-threaded, so only one diff is applied at a time either way. Owner: `GrpcAppLinks`,
+`DnsWorkerDiscovery`.
+
+**The endpoint map is the alignment marker, so it moves with the transport.** `endpoints` records
+which address a node's stream was opened to, and `current.equals(endpoint)` is what tells a refresh
+there is nothing to do. A replacement detached the old transport from `byNodeId` but left its address
+in `endpoints`; when the new `connect` threw, the next refresh compared the discovery against that
+stale entry, found them equal and skipped the node — no stream existed, and none was ever rebuilt, so
+that Worker's share of the keys silently stopped receiving decisions. Removing the address in the
+same branch as the transport keeps the two maps keyed the same. Owner: `GrpcAppLinks`.
+
+**An oversize uplink frame is refused by the sender, not by the peer.** Reports, sync and every other
+plane share one long-lived uplink, and a batch over the peer's `max-inbound-message-bytes` makes the
+Worker reset that stream with `RESOURCE_EXHAUSTED`. The App answers a failed half by cancelling its
+sibling, so one oversized report also killed the downlink — decisions, heartbeats and sync — and a
+high-cardinality burst that keeps producing one rebuilds and loses the pair on every attempt, which
+is a connection that never stays up while its keys never report. The client-side limit is not an
+alternative: `withMaxOutboundMessageSize` throws from `onNext`, which is the same stream failure. The
+transport now compares the frame against the limit before the write, refuses it under the existing
+drop contract, and warns once with the size and the property that raises the limit. Owner:
+`GrpcTransport`, `GrpcReportSink`.
+
+**Backoff advances on a failure and resets on a delivered frame.** `open()` returns as soon as the
+two calls are started; the connection verdict arrives later on a Netty callback. Resetting the
+attempt counter at the end of `open()` therefore made every asynchronous failure look like the first
+one: an unreachable Worker was retried at the 250 ms floor forever by every App instead of backing
+off to the 10 s ceiling. The counter now advances per scheduled retry and resets only when the
+downlink actually delivers a frame. Each attempt also owns a generation: a delayed `onError` or
+`onCompleted` from a superseded attempt is ignored, and a failure of either half cancels the sibling
+stream, so a half-open pair cannot leak and its late callback cannot displace the healthy pair that
+replaced it. Owner: `GrpcTransport`.
+
+**The tenant gate runs before a count can size an allocation.** Every frame carries the sender's
+application name, nullable so an unlabelled sender stays decodable, and the decoder applies the
+receiver's isolation filter immediately after reading it. A foreign report or sync batch is therefore
+dropped before `new String[size]` and `new long[size]` exist: a misconfigured App that points at this
+Worker cannot make it allocate a batch it is about to discard. Owner: `WireCodec`,
+`AppIsolationFilter`.
+
+**Decoding is unchecked past the declared fields, with two exceptions.** A truncated frame runs past
+the array end and the JVM's own bound fails the decode; the transport's single guard drops that
+frame, so no per-field `position + width > limit` branch is repeated on the hot path. The exceptions
+are structural rather than defensive: a string's declared length is checked because that length also
+advances the cursor, so a bogus value would misalign every field behind it instead of failing; and a
+count-driven frame (report, batch) must end exactly at its last entry, so a sender and receiver that
+disagree about a count reject the frame instead of importing a prefix of it. Owner: `ByteReader`,
+`WireCodec`.
+
+**Inbound is pulled in a bounded batch, not one frame at a time.** The Worker disables automatic
+inbound flow control and requests four messages up front, then two more after each pair consumed.
+With auto flow control the gRPC executor drains the HTTP/2 window at network speed and queues the
+work; a per-frame `request(1)` avoided that backlog but paid a deframer hand-off for every tiny sync
+frame. Refilling at half the window is what keeps the deframer fed: waiting for the fourth message
+before asking for more left it idle while the handler ran, so every window paid one
+`request → deframe → dispatch` bubble. Four is still the memory bound — the outstanding count never
+exceeds the prefetch, because a refill only replaces what was consumed — so the worst case is four
+frames times `max-inbound-message-bytes` (32 MiB at the 8 MiB default) per session, independent of
+the HTTP/2 window. Owner: `GrpcWorkerServer`, `TransportTuning`.
+
+**Keep-alive is one interval with a derived permit.** gRPC's server limiter accepts a ping only when
+it arrives at least `permitKeepAliveTime` after the previous one and answers the third violation with
+`GOAWAY too_many_pings`; a permit equal to the client's interval can therefore reject a ping that
+merely arrives early, because the client measures from its last read while the server measures from
+its own receipt. The permit is derived as three quarters of `keep-alive-time`, so the documented
+30 s ping is always acceptable while a peer pinging far faster than this deployment declares is
+still refused. Both ends read the same interval, and the ping is what tears down a half-open
+connection after a partition instead of letting decisions disappear into it. Owner:
+`TransportTuning`, `GrpcWorkerServer`, `GrpcTransport`.
 
 ---
 
@@ -93,17 +298,6 @@ properties that no longer exist (Redis, lock, SRE, `shard-count`) and added the 
 `detect-interval-ms`, `node-id`, `put-allowed-packages`, `max-tracked-keys` and `epoch-file` entries.
 Owner: `ZetaProperties`, `WorkerProperties`, `CacheSyncProperties`, `WorkerListenerProperties`.
 
-**The AMQP prefetch window is sized for O(1) acknowledgement, not for processing time.** Both
-listeners acknowledge a delivery as soon as it is queued on the ordered dispatcher — no loader, no
-user callback runs on the consumer thread — so the prefetch count only bounds in-flight work. At 5,
-a consumer could hold five unacknowledged deliveries and then wait a full broker round trip for the
-next batch: on a 2–5 ms RTT link that capped a node at a few hundred messages per second while its
-dispatcher sat idle, and a burst larger than the window queued at the broker instead of in memory.
-The base default is 64; the Worker listener raises it to 100 (decisions are a few bytes) and the
-sync listener lowers it to 32 because one delivery can carry a `put-max-bytes` payload, so 32
-in-flight PUTs bound the window at roughly 3 MB instead of 10 MB. Owner: `AmqpConsumerProperties`,
-`WorkerListenerProperties`, `CacheSyncProperties`.
-
 **Bean Validation constraints match the field's type and the cross-field relation.** Floating-point
 knobs use `@DecimalMin` / `@DecimalMax`; `@Min` / `@Max` do not support `double`, and with
 `spring-boot-starter-validation` on the classpath Hibernate Validator throws
@@ -111,8 +305,15 @@ knobs use `@DecimalMin` / `@DecimalMax`; `@Min` / `@Max` do not support `double`
 though the default value is valid. Positive integer limits use `@Min(1)`. The circuit breaker's
 `windowTimeMs >= windowBuckets` is an `@AssertTrue` because a per-field range cannot express the
 relation; without it the invalid pair survives binding and crashes at the first
-`SlidingWindowBreaker` construction, long after the operator could connect it to the configuration.
+`CircuitBreaker` construction, long after the operator could connect it to the configuration.
 Owner: `ZetaProperties`.
+
+**Nested transport settings are validated at binding time.** `@Validated` on `TransportProperties`
+and `@Valid` on its `grpc` and `workers[]` fields is what makes the class's `@Min` / `@Max` /
+`@NotBlank` constraints run at all; without them a port of `0` or a blank Worker address survived
+binding and failed later in the transport, or silently used a value the operator never saw accepted.
+The validation is at the configuration boundary, so the discovery and tuning code may assume the
+values are in range. Owner: `TransportProperties`.
 
 ---
 
@@ -362,7 +563,7 @@ future, the only safe direction for a nominal TTL. Owner: `TtlPolicy.expireAtFro
 
 **A declaration is resolved before the entry draft, never inside it.** `HotKeyCache.loadAndCache`
 resolves both overrides through `TtlPolicy` before `loadCacheEntry` builds the entry, so
-`GetPolicy.of(0, …)` and `GetPolicy.of(-1, -1, …)` store the configured durations. The draft now
+`GetPolicy.create(0, …)` and `GetPolicy.create(-1, -1, …)` store the configured durations. The draft now
 rejects an unresolved `0` hard duration instead of reinterpreting it: the previous
 "`0` = permanent" mapping meant a load that never set a hard TTL would never expire, and a caller
 that passed a raw declaration by mistake got the opposite of the default. Owner:
@@ -391,7 +592,7 @@ contract: it re-arms the resident's own stored durations. Owner: `TtlContract`,
 soft durations, and both windows re-arm from `now`. A new value has no older declaration to
 preserve, and carrying the previous deadline forward would let a value outlive the lifetime its
 owner just replaced — while ignoring a _shorter_ TTL would stop a caller from tightening a bound.
-Owner: `EntryLifecycleImpl.writeValue`, `HotKeyCache.putThrough`, `HotKeyCache.executeRefreshNow`.
+Owner: `EntryLifecycle.writeValue`, `HotKeyCache.putThrough`, `HotKeyCache.executeRefreshNow`.
 
 **Jitter only subtracts.** Every minted deadline is `now + ttl - offset`, with
 `offset ∈ [0, ttl × ratio]`. The staggering that jitter exists for (no synchronized expiry across
@@ -399,15 +600,30 @@ instances) survives unchanged, while a declared `hardTtl = 5min` can no longer b
 5min15s. A symmetric offset made the declared bound a suggestion: the caller's ceiling was exceeded
 by up to 5%. `zeta.local.ttl-jitter-ratio=0` disables it. Owner: `TtlPolicy.jitterOffset`.
 
-**A disabled soft TTL never triggers a stale branch.** `softExpireAtMs == 0` means disabled.
-The earlier `<= 0` reading armed a background refresh on _every_ hit — exactly the load storm
-the "disabled" setting exists to prevent. `soft-ttl-ms` defaults to `0`: a background refresh for
-an annotated read is a reflective call without the invocation's transaction, security or MDC
-context, so it is a deployment decision, not a default. `softTtl = "-1"` is the declaration that
-disables it, `0` inherits the configured default, and both reach the entry as `0` — which every
-consumer now reads as "off" rather than "unset".
+**A disabled soft TTL never triggers a stale branch.** The soft deadline carries its own sentinel:
+`Long.MAX_VALUE` means "no window", every other value is compared as-is. `soft-ttl-ms` defaults to
+`0`: a background refresh for an annotated read is a reflective call without the invocation's
+transaction, security or MDC context, so it is a deployment decision, not a default. `softTtl = "-1"`
+is the declaration that disables it, `0` inherits the configured default, and both reach the entry
+as a soft duration of `0` — which every consumer reads as "off" rather than "unset" — and as a
+deadline of `Long.MAX_VALUE`.
 
-Owner: `TtlPolicy` (pure arithmetic), `ZetaProperties` (live configuration), `CachePlan.Ttl`.
+The sentinel cannot be a numeric boundary such as `0`. A deadline is an instant on the monotonic
+axis, and that axis is not guaranteed positive (a negative-offset base, a test clock), so `0` is a
+reachable instant twice over. Testing `softExpireAtMs <= now` alone read a disabled window as
+already expired and armed a background refresh on _every_ hit — the load storm the setting exists to
+prevent; excluding `<= 0` fixed that and disabled every window actually minted at or below zero — an
+entry built with a 5 s soft TTL at `now = -10_000` never went stale, and the sync plane's soft-close
+(which writes `now - 1`) produced a deadline the reader saw as "disabled" on any clock at or below
+`1`. `Long.MAX_VALUE` is outside the range of any reachable instant, so it answers both questions
+without a numeric judgment. The two spellings of "no window" — a disabled declaration and a
+permanent one — collapse onto that one deadline, which is exactly what the freshness judgment wants:
+neither ever expires. The disabled/permanent distinction survives where it is actually read —
+`CacheEntry.softTtlMs` (`0` = disabled) feeds `resolveRefreshSoftTtl` and the keep-warm renewal,
+which compare the duration, never the deadline.
+
+Owner: `TtlPolicy` (pure arithmetic), `ZetaProperties` (live configuration), `CachePlan.Ttl`,
+`EntryDraft`, `KeepWarm`.
 
 ---
 
@@ -436,8 +652,7 @@ would otherwise send one more read through a permit acquisition it is guaranteed
 to lose at `putIfAbsent`.
 
 **Refresh housekeeping is not a caller read.** The refresh snapshot goes through
-`QuietCache.getIfPresent` (`policy().getIfPresentQuietly`, falling back to `asMap().get` for a
-replacement `Cache` without a policy view): Caffeine's quiet probe skips the hit/miss counters,
+`Cache.policy().getIfPresentQuietly`: Caffeine's quiet probe skips the hit/miss counters,
 honours physical expiry and keeps the node out of the read buffer, so the internal refresh path
 cannot count a second hit for a soft-expired read, inflate the L1 hit rate, or make a maintenance
 probe look like traffic to W-TinyLFU.
@@ -506,7 +721,7 @@ bound absolute. The version is allocated before the resident probe and the load,
 write is either visible to the probe or holds a newer stamp and refuses the refresh. A
 `CacheLoader` refresh uses `reload` and `isCacheable`, so an after-commit or scheduler refresh
 cannot resume caller-bound state and a declined value never enters L1. Owner:
-`HotKeyCache.executeRefreshNow`, `EntryLifecycleImpl.writeValue`.
+`HotKeyCache.executeRefreshNow`, `EntryLifecycle.writeValue`.
 
 ---
 
@@ -515,7 +730,7 @@ cannot resume caller-bound state and a declined value never enters L1. Owner:
 **One clock sample, one L1 lookup per read.** `get` → `readThrough` (a hit) or `loadAndCache`
 (a miss):
 
-1. `getIfPresent`; if present, judge hard expiry against a single `now`. A hard-expired entry
+1. `Cache.getIfPresent`; if present, judge hard expiry against a single `now`. A hard-expired entry
    is removed under the identity guard and the read becomes a miss.
 2. On a hit: serve, or — when the soft window has passed — either block on a reload
    (`REVALIDATE`) or arm one background refresh (`SOFT_REFRESH`) and serve the stale value. There
@@ -538,23 +753,22 @@ prevents: the reader and loader shapes had to be kept in lockstep for `reload`/`
 divergence would serve or store from the wrong source. Owner: `ReadContext`,
 `HotKeyCache.readContext`.
 
-**Hard-expiry eviction returns only a live entry.** `EntryLifecycleImpl.evictIfExpired` judges
+**Hard-expiry eviction returns only a live entry.** `EntryLifecycle.evictIfExpired` judges
 the caller's snapshot and, when a concurrent write replaced it inside the same compute, judges the
 replacement against the same `now`: the method returns `null` or an entry that is not logically
 expired. Without that second judgment a peek or a degraded stale serve could hand back the
 replacement after its own hard deadline — the hard TTL contract belongs to the resident entry, not
 to the snapshot the caller happened to read, and a stale reference must not exempt its successor.
 Callers therefore never re-check the returned reference for expiry. Owner:
-`EntryLifecycleImpl`, `HotKeyCache`.
+`EntryLifecycle`, `HotKeyCache`.
 
 **Internal probes are stats- and policy-quiet.** `refreshSoftExpire`'s residency confirmation and
-`resolveNullAnswer`'s stale probe are maintenance, not caller reads. They use `QuietCache`
-(`policy().getIfPresentQuietly`, falling back to `asMap().get` for a custom `Cache` whose
-`policy()` is unsupported), so they neither increment `cache.gets` nor feed Caffeine's read buffer
-and W-TinyLFU. `Cache.getIfPresent` does both; `asMap().get` is only stats-quiet — it still records
-the node in the read buffer. A diagnostics scrape that used `getIfPresent` inflated the hit count
-and made maintenance reads look like traffic to the eviction policy. Owner: `QuietCache`,
-`HotKeyCache`.
+`resolveNullAnswer`'s stale probe are maintenance, not caller reads. They use
+`Cache.policy().getIfPresentQuietly`, so they neither increment `cache.gets` nor feed Caffeine's read
+buffer and W-TinyLFU. `Cache.getIfPresent` does both; `asMap().get` is only stats-quiet — it still
+records the node in the read buffer. A diagnostics scrape that used `getIfPresent` inflated the hit
+count and made maintenance reads look like traffic to the eviction policy. Owner: `EntryView`,
+`HotKeyCache`, `KeepWarm`, `DefaultBackgroundRefresher`, `VersionGuard`.
 
 **The single-key and batch paths share the stale-policy decision.** Both probe once, judge hard
 expiry against one `now`, and apply the same `StalePolicy`: `RETURN` serves, `REVALIDATE` reloads
@@ -570,7 +784,7 @@ residency. A plain hit therefore pays exactly one table lookup.
 
 **The batch slow branch confirms residency before arming.** A batch enters the slow branch for any
 soft-expired hit, so the refresh must re-check that the resident still exists and is still stale:
-the arm path re-reads it through `QuietCache` and re-tests the deadline on that post-eviction
+the arm path re-reads it through the quiet probe and re-tests the deadline on that post-eviction
 snapshot, because a concurrent invalidate or a peer soft-close can change the answer between the
 probe and the arming. A fresh entry returns before this point, so the common batch hit still
 allocates neither a context nor a closure. The context is built once per call, on the first slow hit
@@ -678,7 +892,7 @@ stop looking hot exactly when the Worker needs to know.
 logical read cannot be counted twice or start a second load for a key already in flight.
 
 Owner: `HotKeyCache` (`readThrough`, `batchGet`, `loadAndCache`, `resolveLoaded`,
-`resolveSuppressed`, `resolveFailed`, `serveStaleEntry`), `LoadFlights`.
+`resolveSuppressed`, `resolveFailed`, `serveStaleEntry`), `SingleFlight`.
 
 ---
 
@@ -737,7 +951,7 @@ batch still sends one PUT per key because the wire has no batch PUT message. The
 a caller loop of `put`: N independent stamp allocations and N afterCommit registrations, with a
 concurrent write free to interleave between keys. Owner: `DefaultZeta.putAll`, `HotKeyCache.putAll`.
 
-**A synced write validates the effective hard TTL, not the raw override.** `PutPolicy.of(0, …, true)`
+**A synced write validates the effective hard TTL, not the raw override.** `PutPolicy.create(0, …, true)`
 means "use the configured default", and a configured `zeta.local.hard-ttl-ms` of `Long.MAX_VALUE`
 means permanent. Checking only
 the raw value therefore let the default `@ZetaPut(sync=true)` broadcast a permanent entry: peers
@@ -864,7 +1078,7 @@ which is why the scoped path is not a blanket `invalidateAll`. The kill happens 
 sweep, not per removed key: the watermark recorded first already refuses every pre-clear fill, so a
 per-key `invalidate` inside the sweep would only drop flights created by reads that started after
 the clear — forcing a duplicate load for every key the sweep touches. Owner: `HotKeyCache.doClear`,
-`DefaultSyncContext.applyClearBatch`, `LoadFlights`.
+`DefaultSyncContext.applyClearBatch`, `SingleFlight`.
 
 **The watermark guards every write path.** The per-key tombstones and the clear watermark live in
 `EntryLifecycle`, and peer applies, load fills, background refreshes, Worker preloads and the
@@ -882,7 +1096,7 @@ and age-eviction recompute it from the surviving map instead of keeping the high
 recorded. Keeping the historical max made every write between the live max and a removed prefix's
 stamp walk a table that could not match it; the bound gates only whether the walk runs, never
 whether a write is refused, so recomputing it is safe. Owner:
-`EntryLifecycleImpl.recordPrefixClears`, `recordClear`.
+`EntryLifecycle.recordPrefixClears`, `recordClear`.
 
 **One snapshot, not two volatile reads.** `staleAgainstInvalidation` reads the table-wide
 watermark and the prefix snapshot from a single volatile reference, so it can never pair the new
@@ -891,7 +1105,7 @@ and admit a write both watermarks refuse. The earlier shape read two independent
 argued the per-key `compute` made the pair safe: it does not. A writer publishes the table stamp
 and then empties the prefix map; a reader that sampled the old stamp first and the empty map second
 sees a state that never existed and lets a stale fill resurrect a deleted entry. The single
-snapshot also removes one volatile read from the write hot path. Owner: `EntryLifecycleImpl`,
+snapshot also removes one volatile read from the write hot path. Owner: `EntryLifecycle`,
 `staleAgainstInvalidation`, `recordClear`, `recordPrefixClears`.
 
 **Tombstone expiry runs on the lifecycle clock.** The per-key tombstone cache uses `TimeSource`'s
@@ -1120,7 +1334,7 @@ incarnation's own HOT was lost to a version space that had already ended. Only a
 id **and** one epoch is comparable; every other batch reaches `HeatDirectory`'s incarnation and
 version guards decision by decision.
 A dispatch-refused COOL is applied inline on the consumer thread (no loader, no user handler),
-while a refused HOT is dropped: its prewarm must not run on the AMQP consumer thread. The listener
+while a refused HOT is dropped: its prewarm must not run on the report-consumer thread. The listener
 fan-out also checks `listeners.isEmpty()` before allocating a hook lambda, so a deployment with no
 observer pays nothing per decision. Owner: `WorkerListener.dispatchBatch`,
 `HeatDirectory.liveStampOf`.
@@ -1427,7 +1641,7 @@ name silently inverted the operator's whitelist into "every business exception t
 and the shard opened on the first one. The list therefore resolves to `null` when unconfigured and
 to an empty array when configured-but-empty, and a partial resolution keeps the usual whitelist rule:
 an exception matching no resolved name is not a failure. Owner:
-`SlidingWindowBreaker.resolveIncludeClasses`, `isIgnorableException`.
+`CircuitBreaker.resolveIncludeClasses`, `isIgnorableException`.
 
 **Sharding follows the annotation namespace.** `CircuitBreakerRegistry.prefixOf` reads the segment
 before the namespace delimiter (`U+0000`) first, then the conventional `:` datasource prefix, and
@@ -1439,14 +1653,14 @@ scattered one namespace's failures across high-cardinality shards, preventing th
 tripping and evicting state. Owner: `CircuitBreakerRegistry`.
 
 **Window validation and the exception filters are resolved once per configuration.** Every new
-prefix built a `SlidingWindowBreaker`, and each construction re-ran `validateConfig` and resolved
+prefix built a `CircuitBreaker`, and each construction re-ran `validateConfig` and resolved
 every configured exception name with `ClassUtils.forName` — a classloader lookup and an array
 allocation per shard, one `WARN` per shard for each unloadable optional driver class, and a bad
 window that surfaced only on the first miss which created a shard. `CircuitBreakerRegistry` now
-builds one `SlidingWindowBreaker.Spec` at startup and hands it to every shard, so a bad window fails
+builds one `CircuitBreaker.Spec` at startup and hands it to every shard, so a bad window fails
 the context instead of a request. `enabled` and the thresholds stay live on the configuration; the
 window geometry was always baked into a shard's bucket array at construction, so a runtime change
-never reached an existing shard either. Owner: `CircuitBreakerRegistry`, `SlidingWindowBreaker.Spec`.
+never reached an existing shard either. Owner: `CircuitBreakerRegistry`, `CircuitBreaker.Spec`.
 
 **The breaker machine is one immutable snapshot.** `CLOSED → OPEN`, `HALF_OPEN → OPEN`,
 `HALF_OPEN → CLOSED` and the wedged-episode reset each swap one `Epoch` — state, episode
@@ -1498,7 +1712,7 @@ admits only its probe quota and rejects the surplus, so `isOpen == false` while 
 are being refused. The read path therefore asks `isDegraded` (OPEN, or HALF_OPEN), and a rejected
 probe, a failed probe and a null recovery answer all take the stale fallback instead of throwing.
 `isOpen` remains the exact OPEN predicate for callers that need the fast-fail state itself. Owner:
-`CircuitBreaker`, `CircuitBreakerRegistry`, `LoadFlights`.
+`CircuitBreaker`, `CircuitBreakerRegistry`, `SingleFlight`.
 
 **The window is a clock-driven ring, not a scheduled one.** A settlement stamps its bucket with the
 aligned effective window index (`now / slideMs + epoch.windowOffset`) and zeroes that bucket when
@@ -1547,7 +1761,7 @@ behind the caller is the previous slice or a bucket idle past half the id range 
 the caller's slice. The residual ambiguity is the wrap itself: a bucket within one ring width
 before 2^24 slices is discarded for at most that many settlements, and a bucket exactly 2^24 slices
 old contributes its stale counts once before the next settlement rotates it. Owner:
-`SlidingWindowBreaker.record`. The
+`CircuitBreaker.record`. The
 monitor per bucket was wrong about its own contention: the buckets are time slices, not thread
 shards, so every concurrent settlement of the live slice targets the same monitor and the other nine
 spread nothing; the rate scan additionally took ten locks. The packed word also removes the ten
@@ -1562,9 +1776,9 @@ rewriting the array. This removes the old `resetBuckets()` loop and, more import
 thread that lost the CLOSED CAS could still be walking the array and erase counts a winner had
 already written. A loser now publishes nothing. The floor is ignored once `now - closedAtMs`
 reaches half a ring, because the 24-bit index has wrapped and the normal forward-distance test is
-authoritative again. Owner: `SlidingWindowBreaker.record`, `evaluateThreshold`, `Epoch.closed`.
+authoritative again. Owner: `CircuitBreaker.record`, `evaluateThreshold`, `Epoch.closed`.
 
-Owner: `SlidingWindowBreaker`, `CircuitBreakerRegistry`, `ZetaProperties.CircuitBreaker`.
+Owner: `CircuitBreaker`, `CircuitBreakerRegistry`, `ZetaProperties.CircuitBreaker`.
 
 ---
 
@@ -1608,26 +1822,45 @@ key would multiply memory and delivery work. The answer is to partition the budg
 Each count goes into one of two paths, both backed by the same `ConcurrentHashMap`:
 
 **Hot path — writer-local, zero shared access.** Each writer merges hot keys into its own private
-open-addressing map. The map is bulk-merged into the shared table once it holds `opMaxCount`
-**distinct keys** (the trigger counts claimed slots, not increments — a workload with fewer hot
-keys than the batch size never self-discharges and is drained by the next tide instead: fewer
-merges, one-tide latency, the intended trade).
+open-addressing map, and each tide bulk-merges the accumulated residuals into the shared table. The
+map claims at most `opMaxCount` **distinct keys** (the bound counts claimed slots, not increments)
+and is then sticky: a key the map has no slot for bypasses to the shared table once, on that add
+only. It used to clear the whole map on the write thread at `opMaxCount` — `opMaxCount` shared-table
+merges plus a full local wipe inside one counted op — which set the tail-latency spike and, worse,
+zeroed the head of the hot set so the next adds rebuilt every slot. The set is reclaimed instead by
+the deliverer, which counts the claimed slots whose key decayed out of the beacon and the ones that
+earned nothing this window, and raises `resetRequested` when either band crosses; the owner honours
+it on its next slow-path add, where the merge cost is amortized and off the counted op.
 
 Per-op cost on this path:
 
-- a pointer-equal last-key cache short-circuit, consulted _before_ the routing beacon, so a
-  repeated-key op — the common hot pattern — never pays the beacon read. The test is reference
-  equality (`key == lastKey`), not `String.equals`: a content-equal but distinct instance takes the
-  full probe, which is exactly the string walk the shortcut exists to avoid. The full path refreshes
-  the cache after a successful existing-slot add as well as after a claim; a drain never clears a
-  slot or its key, so the cache can only go stale through a bulk capacity reset, which clears it;
-- on a cache miss, the beacon test plus one plain load of the slot's count and one release store of
-  the new value (the single-writer protocol below) — no lock, no CAS, no atomic read-modify-write;
-- a monotonic sequence publish (a release store of a thread-private counter), which is the only
-  cross-thread ordering the drain needs.
+- a pointer-equal **2-slot MRU** (last key + previous key) short-circuit, consulted _before_ the
+  routing beacon, so a repeated-key op — the common hot pattern, including a 2-key ping-pong and a
+  freshly built `String` for the same logical key — never pays the beacon read. The test is
+  reference equality (`key == lastKey` / `key == prevKey`), not `String.equals`: a content-equal but
+  distinct instance takes the full probe, which is exactly the string walk the shortcut exists to
+  avoid. A one-slot cache missed every ping-pong and every new-instance key, so each op paid two
+  beacon loads plus the rehash and a cross-core invalidation of the beacon line the deliverer
+  sweeps; the second slot removes that class of misses at +8 bytes per writer map;
+- a writer-local **direct probe** on the key's own probe chain before the beacon: up to four plain
+  `tags[i]` loads walk the slot the key hashes to plus the run a colliding claim left behind, so a
+  workload that cycles a wider hot set than the MRU still skips the shared array. The single-slot
+  version only caught a key sitting at its start slot; at a 0.5 load factor roughly a quarter of the
+  occupied hot keys had been pushed one to three slots along by collisions and fell through to the
+  beacon, which the deliverer re-sweeps every decay period — two cross-core loads, a rehash and a
+  restart of the local probe per add, on keys already in this writer's L1. An empty tag ends the
+  chain, so a cold key still costs one compare;
+- the full path refreshes the cache after a successful existing-slot add as well as after a claim; a
+  drain never clears a slot or its key, so the cache can only go stale through a bulk capacity
+  reset, which clears it;
+- on a probe hit, one plain load of the slot's count and **one** opaque store (the single-writer
+  protocol below) — no lock, no CAS, no atomic read-modify-write and no release fence: the slot was
+  published when it was claimed, and the drain compares the count against its own baseline instead
+  of watching a sequence;
 
-The per-map `ReentrantLock` is paid only while the writer itself discharges a full batch, and the
-deliverer probes it with `tryLock` — a busy writer skips its turn rather than blocking the tide.
+The per-map `ReentrantLock` is paid only while the writer reclaims its own map after the deliverer
+asked for it, and the deliverer probes it with `tryLock` — a busy writer skips its turn rather than
+blocking the tide.
 
 **Cold path — direct lock-free increment.** The cheapest possible write, at the cost of a
 documented approximate snapshot window (see _Correctness model_).
@@ -1654,9 +1887,14 @@ justify exactness.
 `Long.MAX_VALUE` when unbounded) is final so a published counter cannot expose a half-set cap to a
 writer.
 
-**`opMaxCount = 128`** — the local batch size, the knee of a 64/128 sweep at 16 threads: small
-enough that hot local data reaches the shared table within one tide, large enough to amortize the
-shared-table add (~0.3 ns/op at 16 threads).
+**`opMaxCount = 256`**, half of `LOCAL_CAPACITY` (512) — the local claim bound. It has to hold the
+writer's working hot set, not just amortize a merge: past the bound every add of a hot key that has
+no slot bypasses to the shared table, so a bound far below the set turns the hot path into a
+per-add shared add (at 128 a 1,024-key hot set bypassed on ~87% of its adds). The price is memory:
+512 keys, counts, tags, drained baselines and the bitmap are ~12 KB per active writer — 0.8-3 MB
+across a 64-256 thread pool, ~50 MB at the `MAX_HOT_WRITERS` ceiling. A heap-constrained deployment
+can pin it back to 128/256: the sticky-full bypass, the sequence-free add and the reclaim all work
+at that size, they just bypass more.
 
 **The promotion boundary is the exact k-th largest count, not a threshold.** The top `hotLimit`
 keys of the cycle earn the hot slots. A log2-bucket histogram of the snapshot locates the boundary
@@ -1665,8 +1903,11 @@ bucket by quickselect, never a power-of-two edge. This is scale-free by construc
 hot spot qualifies at any traffic volume, which a fixed absolute threshold cannot do (a low-volume
 cycle's top key measured 0 promotions at 80 counts). `PROMOTION_FLOOR` (10) keeps noise keys
 (1–9 counts/cycle) out of the hot set. A snapshot below `MIN_PROMOTION_KEYS` (16) distinct keys
-skips promotion entirely — Caffeine's min-signal discipline; the decay reclaims any slots anyway,
-so this guards against wasted work, not permanent pollution.
+skips promotion only while it is also thin: the scan gate is lifted once the window carries at least
+`MIN_PROMOTION_KEYS x floor` adds. The gate is a wasted-work guard on a sample too small to mean
+anything, but keying it on cardinality alone skipped the canonical hot set — a handful of keys at
+high volume — so the beacon stayed empty, every add of those keys routed through the shared table
+and the writer-local map was never used at all.
 
 When the exact k-th largest cuts a tie-band wider than the remaining slots, promotion is
 incumbent-first: renewing members are re-promoted before any newcomer. The pre-decay beacon state —
@@ -1679,10 +1920,14 @@ routing-only and cost zero per op; the deliverer pays the bucket pass, the quick
 tie/blocked pass on scan tides (O(bucket) expected) plus the incumbent split on overflowing tides.
 A stable-workload shortcut reuses the previous tide's exact boundary as a sweep filter, so
 selection runs over the ~`hotLimit`-key list instead of the bucket whenever that list provably
-holds the k-th largest. Two gates bound the shortcut's cost: a previous boundary of 1 is not
-collected at all (it would admit nearly the whole snapshot), and a list materially larger than the
-view the bucket path would scan is declined — a stale low boundary must not turn a few-hundred-key
-selection into an O(snapshot) one.
+holds the k-th largest. The filter is kept in the governor's `REF_WINDOW_MS` domain and scaled into
+whichever window the tide measured: a raw per-window count is priced against the previous cadence,
+so after the pacer drops 500 ms to 50 ms the remembered cutoff is ten times this window's counts,
+the collected list is empty and the shortcut silently never fires — exactly when the shorter window
+made the bucketed path most expensive. Two further gates bound its cost: a previous boundary of 1 is
+not collected at all (it would admit nearly the whole snapshot), and a list materially larger than
+the view the bucket path would scan is declined — a stale low boundary must not turn a
+few-hundred-key selection into an O(snapshot) one.
 
 **The boundary is an exact selected count, not a quantized bucket edge.** A 64-sub-bucket
 quantization of the bucket systematically **underestimated** the true cutoff (`kth >= 2^b`), and on
@@ -1693,8 +1938,11 @@ over-filtering, flicker and admit latency. The exact selection costs a deliverer
 quickselect over a compact value buffer (`selectValues`), never over an indirect index view: the
 scan is sequential, the packed (value, hash) pairing survives, and the three-way post-condition
 yields the qualifying count directly (`n - lt`), so the second pass over the view is gone. A
-deterministic pseudo-random median of three blunts adversarial orderings that defeat a fixed middle
-pivot; equal-value bands (flat workloads) collapse in one pass instead of degrading to O(n²).
+counter-seeded pseudo-random median of three blunts adversarial orderings that defeat a fixed middle
+pivot; equal-value bands (flat workloads) collapse in one pass instead of degrading to O(n²). The
+generator state lives on the deliverer, not in the input size: a seed derived only from `n` is
+reproducible, and a key distribution can then be built to hit the partition's quadratic case on
+every tide.
 Owner: `WaveCounter.estimateBoundary`, `selectBoundary`, `selectKthPartition`, `selectValues`,
 `aboveKthIdx`.
 
@@ -1717,11 +1965,42 @@ cache-level throughput effect: 1024 (16 KB, L1/L2-resident) measured consistentl
 materialize — the cold path carries un-promoted hot keys without measurable loss.
 
 **The promotion floor is a renew-disambiguated governor (`MoonsTidalForce`).** The absolute floor
-(10) is only a seed: the floor never filters above the histogram boundary. Healthy tides with keys
-blocked behind the floor drop it toward the boundary so the renewing keys qualify. Distress — where
-occupied hot slots earn less per slot than cold keys earn per key (the density-ratio evidence) —
-arms a bounded raise-walk that filters the stale tail. An empty hot set collapses the floor to the
-seed.
+(10) is only a seed: the floor never filters above the histogram boundary. Every governor number is
+expressed per `REF_WINDOW_MS` (500 ms) and converted at the scan boundary — the floor scaled into
+the tide's actual window, the selected boundary scaled back — because the governor also owns the
+cadence: at the 50 ms burst interval an unconverted floor of 50 is a 1,000/s gate, ten times the
+100/s gate it was learned as, and it blocked the very hot keys the shorter window was measuring.
+Distress — where occupied
+hot slots earn less per slot than cold keys earn per key (the density-ratio evidence), or a
+saturated set that must shed its marginal slot — arms a bounded raise-walk that filters the stale
+tail. An empty hot set collapses the floor to the seed. A healthy tide never admits blocked keys
+instantly: an instantaneous admit-to-boundary is indistinguishable from a noise burst, and it
+fought the raise decision — a confirmed raise landing over-filtering was cut straight back to the
+boundary, so every probe self-destructed on the tide after it confirmed (0/100 pollution resistance
+in the 200-core + 2k-noise adversarial run). The audit clock and the release walk now release an
+over-raised floor within a bounded number of tides instead.
+
+**A saturated hot set renews its live members in place.** The saturated branch used to enumerate
+the beacon read-only, so a full set's members never refreshed their evidence: every fourth tide
+(zero at the first sweep, then the second) read `remain` as zero, renewal as 0.00, and the empty-set
+collapse dumped a healthy 1,050-key hot set back to the seed — once per four tides, forever (10
+false collapses in 40 steady tides). The branch now re-promotes every live member that still earns
+the threshold: its rooms are already active, so the renewal consumes no slot, evidence stays at
+2-3, and deadbeat members still decay out on the normal schedule. Owner:
+`WaveCounter.computeReading`.
+
+**The renewal ratio counts incumbents, not promotions.** The numerator is the slots that were
+already members BEFORE the scan (pre-decay evidence, or the split's incumbent side), and the
+denominator is `preDecayRemain` — the set the tide inherited, which is exactly the set it was asked
+to renew. The old `memberKeys / remain` counted newcomers as renewals, so a saturated set whose
+stale 824 slots were refilled by 824 fresh noise keys read 1.00 instead of 0.20, and the governor
+never saw the churn. Bounding the denominator by the post-scan size revived the same blindness in
+the other direction: a set that shrank left its departed members out of the divisor, so a
+1,024-slot set down to 300 live slots with all 300 renewing read as perfect health instead of the
+0.29 that should have armed an audit. The pre-decay count is captured in the same SWAR sweep that
+decays the beacon (`preDecayRemain`), so the denominator costs no second pass; a cold start
+(`preDecayRemain == 0`) falls back to the promoted share, which reads 1.0 on the tide that fills an
+empty set. Owner: `WaveCounter.decayCounts`, `computeReading`.
 
 The raise is an evidence-based, reversible probe (goal verdict, budgeted undo, retry backoff): an
 unconditional step would ratchet the floor past the whole distribution on rotating hot sets and
@@ -1740,28 +2019,38 @@ tides climbing out of a floor it must never hold. The volume EWMA is folded once
 tide by the deliverer in counts per second (`snapshotSum * 1000 / windowMs`), not in raw per-window
 counts: the cadence is adaptive and externally adjustable, so dividing a window-count EWMA by the
 current window mixed units (a 500 ms sample under a 50 ms interval over-ranked the rate ~5.5x, and
-a stable 50 ms interval under a 1000/s stream read as quiet). Both switches are wall-clock-debounced. Three refinements bound the probe
-machine's worst cases: a raise CONFIRM that lands over-filtering corrects to the boundary
-immediately; a confirmed raise shields the re-arm for `CONFIRM_SHIELD` tides (no
-alternating-workload ratchet); the walk budget binds on both verdict branches.
+a stable 50 ms interval under a 1000/s stream read as quiet). Both switches are wall-clock-debounced. Two refinements bound the probe
+machine's worst cases: a confirmed raise shields the re-arm for `CONFIRM_SHIELD` tides (no
+alternating-workload ratchet), and the walk budget binds on both verdict branches.
 
-**A release walk prices its stride from the smoothed renewal against its own crash bar.** The
-release descends by `clamp(round(STEP_INITIAL * (smoothed - bar) / noise), 1, STRIDE_MAX)`, with
-`bar = baseRenewal - vetoMargin()` and `noise = max(MIN_TIDAL_EVIDENCE, margin)`. At the arm the
-stride is the initial probe step; approaching the bar it shrinks to 1 so the verdict samples the
-decision zone finely; below the bar it creeps while crash persistence accumulates. A
-bold-driver/fixed-step decay plunged to the seed before the crash verdict could fire and overshot
-the earners on the raise side; replacing it reduced measured excess by 51%. Owner:
-`MoonsTidalForce.releaseStride`, `releaseBar`, `handleReleaseWalkWalking`.
+**A release walk prices its stride from the smoothed renewal against its own FROZEN crash bar.** The
+arm freezes the base renewal, the smoothed renewal and the noise margin; the crash bar is
+`baseSmoothed - margin` and never moves for the life of the walk. The stride is
+`clamp(round(STEP_INITIAL * (smoothed - bar) / margin), 1, STRIDE_MAX)`; at the arm it is the
+initial probe step, approaching the bar it shrinks to 1, below the bar it creeps while crash
+persistence accumulates. Recomputing the margin every tide (the previous shape) let noise re-entry
+inflate the deviation and LOWER the bar the verdict judges — the noisy tide then postponed its own
+crash. The confirm reads the RAW renewal against the frozen baseline within half the minimum
+evidence: with the smoothed signal the test is satisfied by the arm value for the first tides, so a
+release that stayed below its baseline still confirmed and the FAILED rung never priced the
+direction. Owner: `MoonsTidalForce.releaseStride`, `releaseEnding`, `Walk`.
 
-**A stage-0 retreat reads the live renewal and pivots when the descent is falsified.** The veto
-holds for `PROBE_STREAK` tides and samples renewal; recovery re-plants the anchor at the held
-position, persistent shortfall deepens the target. The stage-0 descent reads the live renewal on
-every stride: a rung that earns the target parks there and re-plants the anchor (mid-descent
-recovery), while under-earning the descent's own start for `SLOPE_STREAK` tides falsifies the down
-direction and pivots to a raise. A blind budgeted descent walked past the first healthy rung toward
-a target that was never re-measured, discarding a correct newer position. Owner:
-`MoonsTidalForce.retreat`, `plant`.
+**A veto return is geometric, covered and re-tested.** The veto holds for `PROBE_STREAK` tides and
+samples renewal; recovery re-plants the anchor at the held position, persistent shortfall deepens
+the target. The descent halves the remaining distance every stride
+(`(stride + 1) >>> 1`), so any target in `[10, 256]` lands in at most eight steps and the old
+`192 -> 10` cliff — a fixed 8-count cap with a budget that expired one stride short — is
+structurally gone. A recovering stride resets the worsening streak, and the landing enters a
+two-tide anchor re-test: an anchor whose position cannot earn its reference is discarded instead of
+being trusted for the next veto. A raise arm also waits for a second consecutive distress tide and
+then takes its first step in the same tide, crossing a boundary above the floor directly to
+`boundary` instead of crawling the dead zone in 8-count strides. It stops AT the cutoff rather than
+past it: the keys tied at the cutoff are exactly the members the top-k already selected, so
+`boundary + 1` excluded the whole tie band, emptied the candidate set for one tide (renewal 0) and
+tripped the flood signature on the governor's own raise — a self-inflicted collapse that reset the
+floor to the seed and doubled the ladder rung about every eight tides, with the candidate set at
+zero for the tide that paid it. Owner:
+`MoonsTidalForce.retreat`, `stepRaiseFloor`, `shouldArmRaiseWalk`.
 
 **A regime collapse resets the governor in one tide but preserves priced ladder state.** An empty
 hot set above the seed, or a raised floor blocking the whole high-volume distribution (the P2 flood
@@ -1799,17 +2088,21 @@ yielded core for most of the window, not CPU burn.
 ### Correctness model
 
 **The hot path is exact without an atomic on the slot.** Each writer owns its slots: the owner is
-the only thread that stores a key or a count. Every increment — a fresh claim or an existing-slot
-add — stores the count and then publishes a monotonically increasing sequence with release
-ordering. A drain reads the sequence with acquire, scans the occupancy bitmap, merges
-`counts[i] - drained[i]` into the shared table, and advances only its private `drained[]` baseline;
-it never clears a slot, never rewrites a key, and never touches the last-key cache.
+the only thread that stores a key or a count. A drain scans the occupancy bitmap with acquire,
+merges `counts[i] - drained[i]` into the shared table, and advances only its private `drained[]`
+baseline; it never clears a slot, never rewrites a key, and never touches the last-key cache.
 
-Two interleavings cover the race. A count stored before the drain's sequence read is either seen by
-the slot scan (its bitmap bit was published before the read) or missed there (the bitmap read
-predates the bit) and then picked up by the next round, because the sequence moved. A count stored
-after the read may still be observed by the scan — then the next round's difference is zero,
-because the baseline advanced to the value it observed. Never lost, never double-counted.
+Two interleavings cover the race. A claim published before the drain's bitmap read is seen with its
+whole entry, because the bit is a release store and the read is acquire. A claim published after the
+read is missed this round and picked up by the next one, because its count sits above the baseline.
+A count stored after the read may still be observed by the scan — then the next round's difference
+is zero, since the baseline advanced to the value it observed. Never lost, never double-counted.
+
+The sequence these drains used to watch is gone. It was a per-increment release store, bought to let
+a tide skip a map that had not moved since the last drain; on AArch64 that is a `stlr` (a full store
+barrier) on every counted op, and on x86-64 the write still dirty a cache line the deliverer had
+pulled shared, so every add paid an RFO for a hint the bitmap already answers. The skip test is now
+the bitmap itself: eight `long` loads at the shipped capacity.
 
 The previous shape made every increment an atomic read-modify-write (`AtomicLongArray.getAndAdd`)
 and every drain a take (`getAndSet(0)`), with a "0 return" recovery for a racing add that landed on
@@ -1819,18 +2112,38 @@ slot after each tide, because the drain clears the map wholesale. The single-wri
 both: the hot path is a plain load plus a release store, and a slot survives a drain, so a
 steady-state hot key keeps its slot and its last-key cache across tides.
 
-**A claim's publication order is key → count → tag → bitmap bit → sequence.** The bitmap bit and
-the sequence are release stores and the drain reads both with acquire, so a visible bit implies a
-complete entry and a visible sequence implies every count it covers. The tag is thread-private —
-only the owning writer probes it — so it needs no fence of its own; it exists to make the probe
-cheap, not to publish. The old tag-first ordering (tag as a cross-thread publication word) was the
-fence for a tag-driven recovery sweep that no longer exists: a drain that never clears a slot has
-nothing to recover.
+**A claim's publication order is key → count → tag → bitmap bit.** The bit is the release store and
+the drain reads it with acquire, so a visible bit implies a complete entry. The tag is
+thread-private — only the owning writer probes it — so it needs no fence of its own; it exists to
+make the probe cheap, not to publish. The old tag-first ordering (tag as a cross-thread publication
+word) was the fence for a tag-driven recovery sweep that no longer exists: a drain that never clears
+a slot has nothing to recover.
 
-The shared-table reference is captured under `reservoirGate`, and an in-flight slot is reserved on
-the captured reservoir atomically with the capture, so the deliverer waiting for that reservoir's
-counter to reach zero can never snapshot a table that a captured merge still targets: no in-flight
-hot add can be stranded, and a merge into the fresh table cannot extend the old table's settle-wait.
+**The reservoir reservation is lock-free, and a successful reservation is always waited for.** The
+outgoing table's state word holds a 31-bit in-flight count and a sign bit; a merge reserves with a
+CAS from a non-negative value, and the rotation replaces the reference first, then sets the sign bit
+and waits for the count to reach zero. A CAS that succeeds is ordered before the retire on the same
+word, so the rotation's wait necessarily sees it; a reservation that arrives after the retire reads
+a negative value, fails, and retries on the fresh table. The previous shape serialized every
+discharge capture on one `reservoirGate` monitor and allocated the fresh table inside it — a
+high-cardinality burst sized the table at up to 2^20 buckets and blocked every discharging writer on
+that allocation; the lock-free protocol pre-allocates the fresh table outside the critical section.
+Owner: `WaveCounter.captureAndReserve`, `Reservoir.tryReserve/retire`.
+
+**The pads separate the zones they are between, and only those.** A 128-byte run of padding
+guarantees that a field before it and a field after it never share a 64-byte line, no matter where
+the object base lands. What it cannot do is separate two fields that HotSpot places on the same side
+of the run, and the JVM's layout groups fields by width across the whole hierarchy — an inheritance
+boundary is not a cache-line boundary. Measured with JOL on this class: in `Ceils` the writer's slot
+arrays and MRU keys (offsets 144-167) and the deliverer's `drained[]`/`lock` (428-435) sit on
+opposite sides of the two pads, which is the split the drain protocol needs; in `WaveCounter` the
+`beacon` reference (164) and the `reservoir` reference (172) still share a line, because both are
+references and the pad class's longs are placed before them. A five-class
+`LeadPad → HotRoFields → HotPad → HotRwFields → HotPad → WaveCounter` split, proposed to isolate
+`reservoir` and `hotLocals` the same way, was measured to leave `reservoir` adjacent to `hotLocals`
+and the beacon while adding ~250 bytes per counter — see _Ruled out_. `@Contended` was ruled out
+because it needs `-XX:-RestrictContended` on the user class path. Owner: `WaveCounterHotFields/HotPad`,
+`CeilsPad0/1/2`.
 
 **The cold path is approximate.** A cold writer that captured the table reference just before the
 tide swap may write into the old table after the snapshot. The 1 ms quiescence window reduces this
@@ -1844,10 +2157,21 @@ Sustained hot keys are promoted and then take the exact path.
 
 A self-rescheduling flusher — a one-shot tide that re-arms itself at a backlog-adaptive delay —
 merges every writer's hot local map, swaps the shared table, waits for in-flight merges plus the
-gated quiescence window, snapshots the old table into a single map and delivers it once per cycle.
+gated quiescence window, drains the old table into a flat snapshot and delivers it once per cycle.
 The snapshot carries the measured swap-to-swap window, and the consumer receives it before the
 promotion pass: O(n) promotion work cannot add to the delivery latency the consumer sees, and the
 next delay is computed after delivery, so an apply-mode tuner's new base arms the very next tide.
+
+**The snapshot is a structure of arrays, not a map.** `TideSnapshot` carries the keys, their counts,
+the valid length, the window's total and the window itself. The previous shape built a
+`HashMap<String, Long>` per tide: at the reporter's 100k-key capacity that is a hash table, one
+boxed `Long` per entry and the growth copies — several megabytes of short-lived garbage every
+window, on top of a boxing allocation per key. The consumer chain that matters (sketch ingest, warm
+scheduler, consistent-hash routing) only walks the entries, so the arrays are handed over in place
+and every one of those paths reads them without unboxing; `toMap()` exists for adapters and tests
+that genuinely need the boxed form. The volume the governor folds is accumulated during the same
+drain and rides in the record, which retired the `lastSnapshotSum` field that existed only to save a
+second O(n) pass over the delivered map.
 Dead writers' registry entries are removed, and their residual local counts are merged first; a
 writer that dies between that drain and the liveness re-check is drained once more before its map is
 recycled, because the final batch may have landed after the drain released the map. The deliverer's
@@ -1861,8 +2185,8 @@ can never be released.
 The one-shot future that is currently running stays `isDone() == false` until `run()` returns. If a
 scheduler fires it early, re-arming without clearing would leave the field pointing at the running
 task, so `tide()` clears `pendingTide` under `tideScheduleGate` before its body and re-arms in the
-`finally`; `scheduleTide` is its only other writer. A `tideExecutionLock` (outer to
-`reservoirGate`, the per-map `Ceils.lock` and the schedule gate) serializes the body against
+`finally`; `scheduleTide` is its only other writer. A `tideExecutionLock` (outer to the per-map
+`Ceils.lock` and the schedule gate) serializes the body against
 `destroy()`'s final drain. `destroy()` cancels the pending future, shuts down an owned scheduler,
 then takes that lock before its final merge/snapshot/cleanup, so the consumer is never invoked
 concurrently and a tide that starts after shutdown returns without delivering. Because the lock is
@@ -1901,16 +2225,20 @@ concurrent hot-writing thread count (~9 KB per live thread that ever counted a h
 the occupancy bitmap and the drain baseline), not cumulative churn — a large but live writer pool
 retains one map per thread until the thread dies and the tide reaps it.
 
-The distinct-key counter (`approximateSize`, an `AtomicLong` in its own object) is deliberately
-outside the `WaveCounter` header cache line: every first insert into the shared table performs an
-atomic add, and keeping it adjacent to `shutdown`/`reservoir`/`capacityLimit` made every cold insert
-invalidate the line the hot path reads. The deliverer's reused scan arrays are also lifecycle-managed
+The distinct-key estimate lives inside the rotated `Reservoir`, so a new cycle starts it at zero
+without a reset write on the counter's own line. Below `EXACT_ESTIMATE_LIMIT` (4096) each first
+insert credits 1; above it only one insert in `approxSampleStep` (8 or 32, by capacity) credits the
+step, so the shared atomic sees 32x fewer RMWs while the expectation stays exact. The previous
+`AtomicLong` next to the counter header took one contended `LOCK XADD` per first insert — the
+cold-path hot spot under a high-cardinality burst — and the estimate is only consumed by the soft
+capacity guard, which already carries a 10% headroom. The deliverer's reused scan arrays are also
+lifecycle-managed
 per tide: `allValues`/`allHashes` are the only views pre-sized to the distinct-key count, the
 filtered index views (`candidateIdx`, `aboveKthIdx`) grow on demand — pre-sizing them to the whole
 snapshot would commit a cardinality's worth of memory for lists that hold ~`hotLimit` entries — and
 a shrink allocates a fresh array instead of copying a prefix that the next sweep overwrites. The
 occupancy bitmap, not the plain `size` field, is the deliverer's pending-work truth (published with
-release, read with acquire); the writer's sequence is the O(1) skip test in front of it.
+release, read with acquire); the bitmap is the O(1) skip test in front of it.
 
 **Capacity drops are counted, not logged per key.** The cold path's soft cap increments
 `coldCapacityDrops` and returns; a per-drop DEBUG line made a high-cardinality flood pay log
@@ -1948,37 +2276,47 @@ and the decision.
 **The Worker's lifecycle phases follow the report path.** Spring starts `SmartLifecycle` beans
 lowest phase first and stops them highest first, and components sharing a phase have no defined
 order. The shipped ladder is `DecisionDispatcher` (`MAX_VALUE - 20`) → `CoolingScheduler`
-(`MAX_VALUE - 10`) → report listener container (`MAX_VALUE - 5`) → `WorkerScheduling`
-(`DEFAULT_PHASE`, `MAX_VALUE`). Starting therefore readies the final drain, the cool-down wheels and
-the report consumer before the heartbeat runs; stopping reverses it, so `WorkerScheduling` cancels
-the heartbeat before the consumer drains in-flight reports, and the consumer stops before the last
-COOL or the final drain. A default-phase consumer and `WorkerScheduling` in the same phase made that
+(`MAX_VALUE - 10`) → `WorkerScheduling`
+(`DEFAULT_PHASE`, `MAX_VALUE`). Starting therefore readies the final drain and the cool-down wheels
+before the heartbeat runs; stopping reverses it, so `WorkerScheduling` cancels
+the heartbeat before the dispatcher drains in-flight reports, and the drain stops before the last
+COOL. A default-phase consumer and `WorkerScheduling` in the same phase made that
 order a race in both directions: on shutdown the heartbeat kept advertising `ready = true` while
-the listener container was draining, delaying the App's view of the Worker leaving the ring, and on
-startup a `ready-grace-ms = 0` heartbeat could declare readiness before the consumer had begun. The
-report listener adopts `MAX_VALUE - 5` through its container factory, and Spring AMQP's
-`RabbitListenerEndpointRegistry` takes the same phase when it holds one custom-phase container
-factory. Owner: `WorkerAutoConfiguration.reportListenerContainerFactory`,
+the report ingress was still draining, delaying the App's view of the Worker leaving the ring, and on
+startup a `ready-grace-ms = 0` heartbeat could declare readiness before any frame had arrived. The
+report-listener rung (`MAX_VALUE - 5`) is gone with the Spring AMQP container: report ingress is the
+gRPC inbound stream, whose `GrpcWorkerServer` is closed as a context-time bean after every
+`SmartLifecycle` has stopped, so no phase is needed to order it. Owner:
 `WorkerAutoConfiguration.WorkerScheduling`, `CoolingScheduler.getPhase`,
 `DecisionDispatcher.getPhase`.
+
+_How the thread owners follow that ladder._ `CoolingScheduler` and `DecisionDispatcher` create and
+start their threads in `start()` and stop them in `shutdown()`, never in the constructor. A
+constructor-started wheel advanced and a constructor-started drain read decisions before the meter
+binder and the remaining beans existed, and a refresh that failed later paid a start/stop cycle for
+threads no caller could use; after a container pause/restart sequence `start()` was empty while the
+threads were already gone, so every COOL was silently dropped and no wheel advanced. `shutdown()` is
+idempotent because Spring calls `stop()` and then `@PreDestroy`: without the guard a transport call
+blocked in the drain made context close join the same 6-second bound twice (12 s for the dispatcher,
+2 s for the wheels) and log the same WARN twice. Owner: `CoolingScheduler.start/shutdown`,
+`DecisionDispatcher.start/shutdown`.
 
 **The admission bound is one locked pass.** `SamplingReclaimer.tryAdmit` owns the cap, the
 rejected/evicted counters, the relief signal, the saturation window and the Clock-style sweep
 hand. A new key at the cap takes the sample lock with `tryLock`, walks up to 32 table entries and
 applies the caller's eviction predicate inside that section; the predicate re-checks the candidate
-under the guard that serializes it with mutations and removes it only when idle. The predicate's
-first test is a lock-free read of the candidate's `lastSlice`: an active window is rejected without
-taking the entry monitor or the map bin lock, so a sample over a table full of hot keys cannot
-serialize 32 unrelated report threads on their own entries. Only a stale candidate takes its own
-monitor, where the idle bound is re-checked and the tombstone is written; the mapping is then
-removed with an identity-matched `windows.remove(key, window)` after the monitor has been released,
-so the monitor stays a leaf and no `compute` lambda is allocated per victim. The predicate reports
-the tombstone, not the removal, as its verdict: a `remove` that returns false means a concurrent add
-already replaced the mapping with a fresh window, while the seat this pass tombstoned is the seat
-its own admission consumes. One pass both decides and reclaims, so the caller supplies no victim
-list. The lock order is reclaimer → entry monitor, then the CHM bin lock after the monitor is
-released; no path holds the monitor while taking a bin lock, and none takes the reclaimer lock from
-inside a bin lock, so the two orders cannot deadlock. Because two passes cannot overlap, the newest pass is the only evidence and
+under the tombstone CAS that serializes it with mutations and removes it only when idle. The
+predicate's first test is a lock-free read of the candidate's `lastSlice`: an active window is
+rejected without advancing its slice or taking the map bin lock, so a sample over a table full of
+hot keys cannot serialize 32 unrelated report threads on their own entries. Only a stale candidate
+CASes its tombstone; its mapping is then removed with an identity-matched
+`windows.remove(key, window)` after the CAS, so no object monitor is taken and no `compute` lambda
+is allocated per victim. The predicate reports the tombstone, not the removal, as its verdict: a
+`remove` that returns false means a concurrent add already replaced the mapping with a fresh
+window, while the seat this pass tombstoned is the seat its own admission consumes. One pass both
+decides and reclaims, so the caller supplies no victim list. The lock order is reclaimer →
+tombstone CAS, then the CHM bin lock; no path holds the reclaimer lock from inside a bin lock, so
+the two orders cannot deadlock. Because two passes cannot overlap, the newest pass is the only evidence and
 the saturation verdict needs no epoch. A pass that removes nothing sets the 50 ms saturation window
 for the arrivals behind it — but only while the seat ledger is still at the cap: the periodic sweep
 does not take the sample lock, so it can release seats during the walk, and a pass over the
@@ -2022,7 +2360,7 @@ newly idle window, those contended admissions add more than the pass released, a
 `ConcurrentHashMap.size()` cannot stop them: many threads see the same under-limit value and all
 create. `SamplingReclaimer` therefore reserves one atomic seat per window before creation; the
 reservation is consumed by the created window or released when a race finds an existing one, and
-removal returns the seat under the entry monitor. The soft cap plus `max(8, 1%)` is the ledger's
+the CAS that tombstones a window returns its seat. The soft cap plus `max(8, 1%)` is the ledger's
 hard limit, so the table cannot grow past it under any interleaving. Below the hard bound the pass's
 own admission is covered by one reservation taken before the walk: a bypassing admission cannot take
 that seat, and every seat the pass reclaims is returned to the ledger. At the hard bound no
@@ -2054,9 +2392,9 @@ The sampling admission still reserves its hard-headroom seat before the walk. Ow
 `SamplingReclaimer.tryAdmit`, `SamplingReclaimer.tryReserveIfBelowCap`.
 
 **The tombstone is the seat state, and the seat crosses the compute as a primitive.** A
-`KeyWindow` owns its seat for exactly the interval in which `lastSlice != EVICTED`; eviction sets the
-tombstone and returns the seat in the same entry-monitor section, and a second pass that finds the
-tombstone cannot release it again. A report that sampled the old tombstone reference therefore
+`KeyWindow` owns its seat for exactly the interval in which `lastSlice != EVICTED`; the eviction CAS
+winner returns the seat, and the absorbing tombstone means a second pass that finds it cannot release
+it again. A report that sampled the old tombstone reference therefore
 creates its replacement through the same admission gate as a first touch: the old seat is already
 back in the ledger, and a direct hard-headroom reservation would bypass the cap sample and leave
 reclaimable idle windows tracked. No separate `seatHeld` flag is needed: a boolean after the
@@ -2227,38 +2565,31 @@ node ever minted); allocating epochs from Redis or etcd (one stateful dependency
 
 **The heartbeat carries state, not a bare ping.** Each heartbeat message carries the sender's
 `epoch` and the `ready` cold-start flag, so one periodic message serves restart detection and the
-health gate on the same cadence. A payload-free ping would need a second exchange and a second
+health gate on the same cadence. A payload-free ping would need a second topic and a second
 schedule for facts the App reads together. The loaded rule set's fingerprint stays on the local
 detection endpoint: no component compares hashes across heartbeats, and the endpoint already
 answers the operator's question next to the rules it describes. The producer is a pure message
 builder; `WorkerScheduling` owns its cadence together with every other periodic task, so no
 producer starts work during bean construction. The heartbeat task starts immediately and runs at a
 fixed rate: the first **successful** beat anchors the ready grace without losing one interval, and
-an AMQP send's duration does not accumulate into the next period. Anchoring after the send is what
-keeps a broker outage at startup from consuming the grace before the Worker can receive reports; a
+a membership frame's send duration does not accumulate into the next period. Anchoring after the send is what
+keeps a transport outage at startup from consuming the grace before the Worker can accept frames; a
 failed attempt leaves the anchor unset, so the next successful beat starts the clock. The anchor is
 written with one CAS from the unset sentinel, so two concurrent senders cannot replace the first
 accepted instant with a later sample and stretch the grace period. The repair
 sweep keeps a fixed delay because its run time is work the next cadence should not absorb. Owner: `WorkerHeartbeatProducer`,
 `WorkerHeartbeatMessage`, `WorkerAutoConfiguration.WorkerScheduling`.
 
-**A heartbeat is tenant-scoped at the receiver.** The topic exchange and the `heartbeat.*`
-binding are global, so every App on a shared broker would receive every Worker's heartbeat and
-put a foreign Worker into its ring. The heartbeat therefore carries the sender's `zeta.app-name`
-alongside epoch and readiness; the App's heartbeat listener applies the same `AppIsolationFilter`
-as the sync and decision planes before recording it. A heartbeat without the header (a
-pre-isolation Worker during a rolling upgrade) is still processed. Owner:
-`WorkerHeartbeatProducer`, `ZetaAmqpAutoConfiguration.WorkerListenerConfiguration`.
-
-**A heartbeat's text headers use the shared string reader.** RabbitMQ may deliver a string header
-as a `LongString`; an `instanceof String` check on the node id fell back to the body, which may be
-empty, and dropped a live Worker. The type discriminator has the same failure mode: `TYPE.equals`
-against a `LongString` is false, so every heartbeat is dropped before the health update and the
-ghost-COOL guard sees every Worker as dead. `WorkerHeartbeatMessage.from` reads both the node id
-and `HEADER_TYPE` through `AmqpMessageReader.readStringHeader`, the same text conversion the sync
-and decision planes use, and still falls back to the body when the node id is missing or blank.
-The record also rejects a null worker id at construction, so `toMessage()` cannot NPE on a
-partially built heartbeat. Owner: `WorkerHeartbeatMessage.from`.
+**A heartbeat is tenant-scoped at the sender and checked at the receiver.** Under the removed shared
+broker the topic exchange and the `heartbeat.*` binding were global, so every App received every
+Worker's heartbeat and put a foreign Worker into its ring. The stream scopes it structurally: the
+Worker's shared frame channel (`WorkerAutoConfiguration.GrpcWorkerTransportConfiguration.frameSender`)
+broadcasts a heartbeat frame only to the sessions registered under one `app-name`, and a session is
+registered by the `Hello` handshake. The frame still carries the sender's `zeta.app-name` alongside
+epoch and readiness, so a record names its tenant; the heartbeat arm
+(`GrpcAppTransportConfiguration.DownlinkDispatcher`) records it for the health view and the ring. A
+heartbeat from a sender that declares no tenant is still processed. Owner: `WorkerHeartbeatProducer`,
+`GrpcAppTransportConfiguration`.
 
 **Health is one third of observed Workers.** Healthy when at least `ceil(observedWorkers/3)`
 are alive, floored at 1. `observedWorkers` is every Worker id ever seen in a heartbeat record:
@@ -2292,12 +2623,18 @@ adaptive timeout at the ceiling and keep a healthy recovery marked dead (RFC 629
 these samples). The static ceiling is passed to the record for the filter, not the tightened
 effective timeout, so ordinary jitter can never exclude a legitimate sample. Owner:
 `ClusterHealth.WorkerHealthRecord.onHeartbeatSample`.
-The cached verdict is one packed `long`: bit 0 is the verdict, bits 1..42 the biased
-computation instant, bits 43..63 the invalidation generation. Invalidation advances the
-generation and clears the low bits, so a publish racing it cannot match the word it read;
-the rare invalidation path allocates nothing. A join or re-join is logged after the record
-lock is released, while the joined/re-joined decision is taken under it, which keeps the
-report exactly-once under racing heartbeats. Owner: `ClusterHealth`.
+The cached verdict is one packed `long`: bit 0 is the verdict, bits 1..42 the computation instant as
+an offset from the view's own construction sample, bits 43..63 the invalidation generation.
+Invalidation advances the generation and clears the low bits, so a publish racing it cannot match the
+word it read; the rare invalidation path allocates nothing. The offset, not the sample, is what the
+field holds: a 42-bit absolute instant only fits a wall-clock-anchored axis (2109 for milliseconds
+since the epoch) and a negative sample shifted into the field wraps to a large positive number, so
+`now - computed` became hugely negative, the "younger than the TTL" test succeeded on every call, and
+a stale `healthy` verdict pinned itself until the process restarted. An offset is small on any
+anchor, the age is a subtraction of two non-negative numbers, and a sample that fell behind the anchor
+simply misses the cache; the window becomes ~139 years from construction instead of an absolute era.
+A join or re-join is logged after the record lock is released, while the joined/re-joined decision is
+taken under it, which keeps the report exactly-once under racing heartbeats. Owner: `ClusterHealth`.
 
 **The heartbeat clock sample is taken under the record lock.** Two heartbeats can arrive out of
 scheduler order; sampling `monotonicMillis` before acquiring `recordLock` let the older sample
@@ -2306,13 +2643,15 @@ overwritten with an older `ready`/arrival pair. The sample is therefore the firs
 the monitor, so the record mutation and the global watermark share one ordered instant. Owner:
 `ClusterHealth.onHeartbeat`.
 
-**One record word carries readiness and evidence.** A per-Worker record packs `ready` into
-the sign bit of one volatile `long` and the last alive-evidence monotonic instant into the
-magnitude: non-negative means ready and holds the timestamp, negative means not ready and
-holds `~timestamp`. One volatile read in `isAlive` settles both, so a reader can never pair
-a stale flag with a newer timestamp, and the former separate arrival timestamp is gone —
-the alive-evidence instant is the arrival instant. Owner:
-`ClusterHealth.WorkerHealthRecord`.
+**One record word carries readiness and evidence.** A per-Worker record packs the `ready` flag into
+bit 0 of one volatile `long` and the last alive-evidence monotonic instant into bits 63..1, which an
+arithmetic right shift restores exactly. One volatile read in `isAlive` settles both, so a reader can
+never pair a stale flag with a newer timestamp, and the former separate arrival timestamp is gone —
+the alive-evidence instant is the arrival instant. The flag owns its own bit because the timestamp
+does not have one to spare: with readiness in the sign, a negative monotonic instant marked a ready
+Worker dead and `~now` — positive for any `now < 0` — marked an unready one alive, and
+`getLastAliveEvidenceTime` answered `999` for an arrival at `-1000`, polluting the adaptive estimator
+with a fabricated interval. Owner: `ClusterHealth.WorkerHealthRecord`.
 
 **Liveness windows adapt per Worker (Jacobson/Karels).** The effective timeout for a Worker is
 the SRTT + RTTVAR estimate over its heartbeat inter-arrival — the Linux `tcp_rtt_estimator`
@@ -2336,82 +2675,58 @@ under the Worker application's scan base package, so a plain `@Configuration` wa
 component scanning before `@EnableAutoConfiguration`'s deferred imports registered the common
 module. Its `@ConditionalOnMissingBean` factories were therefore decided against an incomplete bean
 set — the fallback report converter could win over the common converter, and any future overlapping
-bean would fail with a definition-override error. The class is now `@AutoConfiguration` ordered after
-`ZetaAmqpAutoConfiguration` and is listed in the Worker's `AutoConfiguration.imports`; Spring Boot's
+bean would fail with a definition-override error. The class is now an unqualified `@AutoConfiguration`
+(the ordering it once declared against `ZetaAmqpAutoConfiguration` went with that class) and is listed
+in the Worker's `AutoConfiguration.imports`; Spring Boot's
 auto-configuration exclude filter keeps component scanning from registering it. Owner:
 `WorkerAutoConfiguration`, `WorkerApplication`.
 
 **The Worker's identity is explicit, not ambient.** `zeta.worker.node-id` is resolved before
 `INSTANCE_ID`, `zeta.local.instance-id` and the auto-generated fallback, and it names both the
-report queue (`zeta.reportToWorker.<app-name>.<node-id>`) and the default epoch file. Relying on
+Worker's session identity on the stream and the default epoch file. Relying on
 `INSTANCE_ID` alone left the Worker with a random id whenever the deployment did not inject it:
 every restart changed the epoch-file name (so the persisted epoch was lost and Apps treated the
-process as a fresh incarnation) and created another 7-day `x-expires` report queue, accumulating
-orphans. The random fallback still exists for a local run, but it logs a WARN naming the three
-stable sources. Owner: `WorkerProperties.nodeId`, `WorkerAutoConfiguration.workerIdentity`.
+process as a fresh incarnation) and, under the removed broker, created another 7-day `x-expires`
+report queue, accumulating orphans. The random fallback still exists for a local run, but it logs a
+WARN naming the three stable sources. Owner: `WorkerProperties.nodeId`, `WorkerAutoConfiguration.workerIdentity`.
 
-**The planes are isolated.** Heartbeats travel on a TopicExchange with ack NONE and a prefetched
-queue; decisions use MANUAL ack with a small prefetch. Different loss semantics must not share a
-queue. The control-plane exchange is declared from the publishing template before that
-connection is handed to a publisher, because Boot's `RabbitAdmin` declares lazily and the first
-publish would otherwise win the race on a cold broker. Do not register a second `RabbitAdmin`
-bean: Boot's is `@ConditionalOnMissingBean` on the `AmqpAdmin` return type, so a second admin
-silently switches it off and leaves every exchange, queue and binding undeclared. Thread pools are
-isolated for the same reason: heartbeat emission runs on a dedicated single-thread
+**The planes are separated by tag, encoder and thread pool.** Heartbeats travel as heartbeat frames,
+decisions as decision frames, on the same downlink session; each is encoded by its own sender
+(`WorkerHeartbeatProducer` and `WorkerBroadcaster`) and handed to the session's control queue through
+one shared `Consumer<WireFrame>`, bounded by frame count, so a frame that finds the bound reached is
+dropped for that session and counted rather than blocking the funnel. Cache-sync frames travel in the session's separate sync queue, which also carries the
+payload-byte bound. Both planes are fire-and-forget — a lost beat heals on the
+next one, a lost decision on the next promotion or the App's hard TTL — which is why the broker's
+ack NONE / MANUAL-ack split, its prefetch, its exchange declarations and its per-plane connection
+factories were removed with the shared broker instead of being ported. Thread pools stay isolated
+because the concern survives the transport: heartbeat emission runs on a dedicated single-thread
 `workerControlScheduler`, while `hotKeyScheduler` keeps the periodic sweeps, whose walks over the
 window table and the HOT registry can occupy a thread for tens of milliseconds.
 
-**The heartbeat topology is redeclared on every control-plane connect.** The queue is
-non-durable and auto-delete, so RabbitMQ removes it when the last consumer — the control-plane
-consumer — disconnects. The data-plane `RabbitAdmin` only runs its declarations on a data-plane
-connection event; a control-plane-only network blip leaves the data-plane connection alive, so it
-never repairs the queue and the reconnected consumer loops on `404 NOT_FOUND`. A dedicated
-connection listener, created with the heartbeat container, declares the exchange, queue and
-binding on each new control-plane connection. It is not an `AmqpAdmin` bean, so Boot's
-data-plane admin stays enabled. Owner: `ZetaAmqpAutoConfiguration.declareOnControlPlane`.
+**The broker-era topology and factory wiring are gone with the broker.** Declaring the heartbeat
+exchange on every control-plane connect, redeclaring a non-durable auto-delete queue the broker
+removed with its last consumer, `ControlPlaneConnectionFactory`, the `CachingConnectionFactory`
+address inheritance and `spring.rabbitmq.*` all existed to keep one shared broker's topology alive
+across reconnects. A session needs none of them: the Worker's fan-out target is the session table, a
+reconnect re-registers through the `Hello` handshake, and a tenant's broadcast cannot reach another
+tenant's sessions. What survives is the requirement those devices served — a heartbeat must never be
+blocked by decision traffic or by a stalled peer — and the session's control-first queues plus the
+two thread pools above are where it now lives.
 
-**The control-plane factory inherits the data plane's cluster addresses.** Both factories are
-built from the same `RabbitProperties`, but the wrapper's address list and shuffle mode belong to
-Boot's `CachingConnectionFactoryConfigurer`, not to the underlying driver factory that
-`RabbitConnectionFactoryBeanConfigurer` configures. Building the wrapper by hand therefore kept
-only the first host and lost `spring.rabbitmq.addresses` failover. The heartbeat factory applies
-the Boot configurer when present (and mirrors the addresses and shuffle mode from the properties
-when it is not), plus every `ConnectionFactoryCustomizer`, so a node failover behaves identically
-on the control plane. Owner: `ZetaAmqpAutoConfiguration.heartbeatConnectionFactory`.
-
-**The control-plane connection is a holder, not a primary `ConnectionFactory`.** The heartbeat
-`CachingConnectionFactory` is wrapped in `ControlPlaneConnectionFactory`, a type that is
-deliberately not a `ConnectionFactory`. A `@Primary` `ConnectionFactory` captured every unqualified
-host injection — Boot's `RabbitTemplate`, `RabbitAdmin`, `@RabbitListener` container factories and
-any application bean — and routed the host's business MQ traffic and queue declarations over the
-heartbeat connection. A business channel stall or broker flow control then blocked the heartbeat
-too, destroying the physical isolation the two factories exist for. The holder cannot join those
-injection points or Boot's `@ConditionalOnSingleCandidate` decision; Zeta's heartbeat template and
-listener container receive it by qualifier and unwrap `connectionFactory()`, and the holder
-delegates `InitializingBean`/`DisposableBean` so the wrapped factory is still initialized and
-destroyed with the context. Owner: `ZetaAmqpAutoConfiguration.ControlPlaneConnectionFactory`.
-
-**A data-plane configuration is gated by a data-plane factory, not by any `ConnectionFactory`.**
-The control-plane holder is not a `ConnectionFactory`, so a plain
-`@ConditionalOnBean(ConnectionFactory.class)` no longer matches it; the condition and the resolver
-still share one name lookup that excludes the reserved `zetaHeartbeatConnectionFactory` name, which
-keeps a legacy or user-supplied factory under that name out of the data plane. Owner:
-`ZetaAmqpAutoConfiguration`.
-
-**The Worker's decision broadcaster owns a data-plane template.** `WorkerAutoConfiguration` defines
-`zetaWorkerBroadcastRabbitTemplate` over `ZetaAmqpAutoConfiguration.dataPlaneConnectionFactory` and
-injects it by qualifier; `ReportConfiguration`, `SyncConfiguration` and `WorkerListenerConfiguration`
-are disabled whenever `zeta.worker.enabled=true`, so a Worker never builds an unfed `KeyReporter`
-or a context that requires the app-side L1 table, and report/sync templates cannot collide with the
-broadcast template. The worker-mode guard is part of every app-plane nested configuration, not
-only the report one: a shared config that leaves sync or the worker listener enabled must not fail
-a Worker's startup with a missing `Cache`/`EntryLifecycle` bean. The previous shape injected `RabbitTemplate` unqualified. When a second Zeta
-template existed (report enabled, or sync enabled) the context failed at startup with
-`NoUniqueBeanDefinitionException`; when only the heartbeat template existed, HOT/COOL broadcasts
-shared the control-plane connection, and broker flow control on a burst could block the heartbeat
-channel and make the App evict a healthy Worker from the ring. The control-plane factory is a
-holder rather than a type candidate, so Boot's own template and `RabbitAdmin` keep the data-plane
-factory. Owner: `WorkerAutoConfiguration`, `ZetaAmqpAutoConfiguration`.
+**The Worker's senders own the frame they publish.** `WorkerAutoConfiguration` defines the shared
+`Consumer<WireFrame>` over the stream server, and the broadcaster and the heartbeat producer receive
+it by type; each stamps its own header (node id, epoch, tenant) and encodes the frame, so no wrapper
+class sits between a decision and its bytes; the app-plane nested configurations (`ReportPlane`, `SyncPlane`,
+`DecisionPlane` in `ZetaClusterAutoConfiguration`) are disabled whenever
+`zeta.worker.enabled=true`, so a Worker never builds an unfed `KeyReporter` or a context that
+requires the app-side L1 table. The worker-mode guard is part of every app-plane nested configuration,
+not only the report one: a shared config that leaves sync or the worker listener enabled must not fail
+a Worker's startup with a missing `Cache`/`EntryLifecycle` bean. Under the broker the same guard had
+to keep two templates apart — an unqualified `RabbitTemplate` injection failed with
+`NoUniqueBeanDefinitionException` when a second Zeta template existed, and a broadcast that fell back
+to the control-plane connection let broker flow control on a burst block the heartbeat channel and
+make the App evict a healthy Worker from the ring. Owner: `WorkerAutoConfiguration`,
+`ZetaClusterAutoConfiguration`.
 
 **Seat conservation and entry identity are the registry's two map invariants.**
 `permits.availablePermits() + hotKeys.size() == capacity` at every quiescent point: a promotion
@@ -2492,10 +2807,11 @@ prefixed `definition()` remains the fingerprint's canonical text: a delimiter in
 operator-supplied id or pattern cannot make two different rules collide. Owner: `HotKeyRule`,
 `RuleSet`.
 
-**The tracked-key cap is priced at startup.** A tracked window is a doubled ring of
-`2 × alignedSlices` longs plus a window object, a map node and the key string — roughly 350–400 B at
-the default 16 slices. `DetectionSettings.warn` multiplies the configured cap by
-`2 × alignedSlices × 8 + 96` bytes and logs a WARN when that exceeds half the max heap. The failure
+**The tracked-key cap is priced at startup.** A tracked window costs a window object, a map node and
+the key string, plus — for a key whose traffic spans slices — a doubled ring of
+`2 × alignedSlices` longs (roughly 350–400 B at the default 16 slices). `DetectionSettings.warn`
+multiplies the configured cap by `2 × alignedSlices × 8 + 96` bytes, the worst case in which every
+key expands, and logs a WARN when that exceeds half the max heap. The failure
 it prevents is a 1M default on a 512 MB container entering a GC death spiral before the hard cap ever
 rejects a key: the cap is a bound, not proof that the deployment fits. Owner:
 `DetectionSettings`, `docs/CONFIG.md`.
@@ -2553,11 +2869,66 @@ counters it just retired, and a scrape allocates no view object. `WindowGeometry
 `describeCool` define the cool-down arithmetic; `RuleBinding` keeps the promoted rule and the
 counters of its id together, so the cooling check reads one entry object and never re-resolves the
 rule. No caller keeps a private `Math.round`, integer division or `instanceof` chain. A snapshot
-whose scan array is empty — the default rule alone, or a default plus only `EXACT` rules — allocates
-no match cache: every key resolves to the same default binding, so the cache would only add a hash
+whose scan array is empty — the default rule alone, a default plus only `EXACT` rules, or one whose
+pattern rules are all `NAMESPACE` — allocates
+no match cache: every key resolves to the same default binding, an exact index or the namespace
+table, so the cache would only add a hash
 probe to the hot path and retain up to `4 * maxActiveHotKeys` key strings to answer a constant.
 Owner: `RuleSet`, `RuleResolver`,
 `WindowGeometry`, `HotKeyRule`, `RuleBinding`, `HotKeyEndpoint`.
+
+**A namespace rule resolves through a flat table, and each floor gates only the rules behind it.**
+A `NAMESPACE` pattern is a bare cache name — the rule constructor rejects one carrying the delimiter
+— and a key matches it only when the character after the pattern is `:` or U+0000. The namespace of a
+key is therefore the substring before its first delimiter, and at most one pattern can equal it: the
+patterns' key sets are disjoint, so a table hit is exactly the rule a precedence scan would return,
+and the leading namespace segment can be compiled into one immutable open-addressing array. The
+lookup hashes the key's name in a single pass and stops at the delimiter, so it allocates no
+substring, takes no lock and never touches the match cache. The segment stops at the first `PREFIX`
+or `REGEX` rule: such a rule outranks or shadows a namespace rule for some keys, so every namespace
+after it stays in the precedence scan. The floors are then split the same way the resolution walks —
+`globalFloor` over every rule, `nsFloor` over the namespace table and the scan, `scanFloor` over the
+scan and the default — so each comparison protects only the index behind it.
+
+The failure this prevents is a cache avalanche, not a wrong answer. One 20-QPS `NAMESPACE` rule for a
+seckill namespace used to lower the single floor to 20 for the entire key space, so every warm key of
+every other namespace above 20 QPS was resolved through the bounded match cache: with 40k entries and
+a longer warm tail than that, Caffeine thrashed and every miss paid a bin lock, a full pattern scan
+and a retained key string. With the split, those keys stop at `scanFloor` after an allocation-free
+table probe, and a deployment whose rules are all `EXACT`/`NAMESPACE` holds no cache at all. Owner:
+`RuleResolver.Snapshot`, `RuleResolver.Snapshot.NamespaceTable`.
+
+**A window holds no ring until it spans slices.** A `KeyWindow` starts as one `volatile int` count
+plus the slice it belongs to; the doubled `long[]` of `2 * windowSize` slots is allocated by the
+first write in a _second_ slice, and by then the inline count is migrated into the ring with its own
+slice tag. The migration is a one-shot `synchronized` block per window: it freezes the count with
+`getAndSet(INFLATED)`, which is the linearization point — an adder that won its CAS before it is part
+of the migrated count, and an adder that sees the sentinel writes into the published ring — so no
+count is lost and none is counted twice, and the monitor never covers a map operation. The
+single-slice add is one CAS, and the single-slice sum is O(1) instead of walking `windowSize + 1`
+slots.
+
+The failure this prevents is a heap that fills with empty rings. In a long-tail or key-scanning
+distribution most tracked keys appear in exactly one slice, yet every one of them used to carry the
+full ring — 272 B at the default 16 slices, 1,040 B at 64 — so the tracked-key cap, which is an
+admission bound rather than a memory bound, could exhaust the heap and drive mixed collections long
+before it refused anything. The single-slice form costs about 40 B and one CAS; the ring is paid only
+by the keys whose traffic actually spans slices, which is the minority that also needs the extra
+arithmetic. Owner: `SlidingWindowDetector`, `SlidingWindowDetector.KeyWindow`.
+
+**The stale sweep returns seats in batches.** The sweep tombstones each idle window and releases its
+seat, and the seat ledger is the same cache line every admission updates with a CAS. Releasing one
+seat per reclaimed window made a large sweep the busiest writer on that line — at 500k reclaimed
+windows, half a million read-modify-writes racing the report threads — while the ledger's intermediate
+values are of no use to anyone. The sweep now commits its released seats every 64 entries and in a
+`finally`, so an interrupted or throwing pass still returns exactly the seats it took, and a pass that
+reclaims nothing releases nothing.
+
+The failure this prevents is a sweep that turns a low-latency admission path into a contended one for
+the duration of the walk: the scan runs on the scheduled thread and holds no lock, but every
+`decrementAndGet` invalidated the line the report threads were CASing, so a sweep over a large idle
+table measurably slowed every concurrent first-touch. Owner: `SlidingWindowDetector.evict`,
+`SamplingReclaimer.releaseSeats`.
 
 **A promotion captures a rule binding; a publication rebuilds bindings and preserves counters.**
 The resolver pairs each published rule with a fresh `RuleBinding`: the immutable rule and the
@@ -2604,19 +2975,28 @@ limit is bounded by the HOT seat count, and the tracked-key cap was already an a
 bound. A brand-new key at the cap still reclaims an idle window first and is rejected only when the
 sample finds none. Owner: `SlidingWindowDetector`.
 
-**A resident window advances under its own monitor, not the CHM bin lock.** A slice crossing writes
-only the absolute slice number, so re-entering the map rehashes the key and takes the bin lock once
-per slice for an entry that is already present. The entry's monitor serializes that update
-with eviction: the evictor re-checks the idle bound under the same monitor, writes the
-`lastSlice = Long.MIN_VALUE` tombstone, releases the monitor, and only then removes the mapping with
-an identity-matched `windows.remove`. Only the call that wrote the tombstone reports the removal, so
-a concurrent periodic sweep that tombstoned the same window first cannot make a second caller
-release the seat. An add that sampled the old reference sees the tombstone and re-creates through
-the admission gate; an add that refreshed the slice first makes the evictor keep the window.
-Creation takes no bin lock beyond the atomic install: `putIfAbsent` publishes the fresh ring on an
-empty bin's lock-free CAS path, the slice advance for an existing window runs outside the map
-entirely, and a tombstoned mapping is swapped with `replace`, so the nesting order is entry monitor
-→ bin lock and creation holds no monitor at all. Owner: `SlidingWindowDetector`.
+**A resident window advances through one slot CAS, not the CHM bin lock.** A slice crossing writes
+only the absolute slice number, so re-entering the map would rehash the key and take the bin lock
+once per slice for an entry that is already present. `KeyWindow.lastSlice` is a `volatile long`
+accessed through a `VarHandle`: the add advances it with `compareAndExchange(lastSlice, nowSlice)`,
+and the evictor CASes `Long.MIN_VALUE` from the last observed slice. Only the eviction CAS winner
+removes the mapping, with an identity-matched `windows.remove`, and the tombstone is absorbing, so a
+concurrent periodic sweep that tombstoned the same window first cannot make a second caller release
+the seat. An add that sampled the old reference sees the tombstone and re-creates through the
+admission gate; an add that advanced the slice first makes the evictor's CAS miss and keep the
+window. Creation takes no bin lock beyond the atomic install: `putIfAbsent` publishes the fresh ring
+on an empty bin's lock-free CAS path, the slice advance for an existing window runs outside the map
+entirely, and a tombstoned mapping is swapped with `replace`, so no path takes a bin lock while
+holding an object monitor. Owner: `SlidingWindowDetector`.
+
+**The failure this closes (an `ObjectMonitor` per hot window).** The slice advance and the
+tombstone were `synchronized (window)` sections. With the default eight report consumers and a
+62 ms slice, concurrent reports for one hot key reach a boundary together; once two overlapped,
+HotSpot inflated the window into a heavy-weight `ObjectMonitor`, and the periodic sweep over up to
+`max-tracked-keys` (1,000,000 by default) took the same monitor on every candidate, including the
+ones a concurrent add was refreshing. The CAS keeps the single-writer transition (advance or
+tombstone, never both) and the exactly-once seat release while adding no monitor and no inflation.
+Owner: `SlidingWindowDetector.advance`, `SlidingWindowDetector.removeIfStale`.
 
 **The failure this closes (a first touch under a per-key bin lock).** Creation used to run inside
 `windows.compute`. On an empty bin that made the JDK allocate a `ReservationNode` and take its
@@ -2666,7 +3046,7 @@ truncated elapsed-time quotient: slices `-2` and `0` are two slices apart. Owner
 `SlidingWindowDetector`.
 
 **The slice-gated fast path reads `lastSlice` once and accepts one bounded loss.** The fast path
-reads `lastSlice` once to choose between the fast add and the monitor refresh, then writes its own
+reads `lastSlice` once to choose between the fast add and the CAS advance, then writes its own
 slice. An eviction that tombstones the entry between that read and the slot CAS loses this batch.
 The evictor can only target a window its later clock already sees as idle: the default retention is
 minutes and a positive value is validated at or above the window, while the capacity sample uses the
@@ -2676,7 +3056,7 @@ previous shape re-read `lastSlice` after the add gate and rebuilt an observed to
 recovered only the same outside-window batch while putting a second volatile read on every resident
 add. An explicit `retention: 0` reduces the idle bound to one slice and widens the race to a batch
 still inside the summation range, which is the operator's explicit memory bound and still only one
-lost batch. Closing the remaining window entirely would require the add under the entry monitor
+lost batch. Closing the remaining window entirely would require the add under a per-key lock
 (and, for a replacement, the bin lock), exactly the cost the fast path removes. The batch is a
 statistical sample, so one lost batch does not move a threshold. Owner:
 `SlidingWindowDetector.recordCount`.
@@ -2734,9 +3114,11 @@ return zero for a key still receiving traffic. Owner: `SlidingWindowDetector`.
 **The window stores the absolute slice, and the report batch samples the clock once.** `KeyWindow`
 holds `volatile long lastSlice` instead of a millisecond timestamp. `ReportConsumer` samples
 `TimeSource.monotonicMillis()` once per message and derives the slice from it once;
-`DetectionPipeline` passes the instant to `promote` and the slice to
-`addCountAtSlice`/`recordCountAtSlice`, so a 500-key batch pays one clock read and one `floorDiv`,
-not 500 of each. Every later comparison is integer arithmetic on the slice number:
+`DetectionPipeline` passes only that slice to `addCountAtSlice`/`recordCountAtSlice`, so a 500-key
+batch pays one clock read and one `floorDiv`, not 500 of each. A promotion is the exception: its
+instant is sampled inside `HotKeyRegistry.promoteLocked` under the stripe lock, because the entry's
+lifetime and first cool-down deadline must start at the transition, not at the batch sample. Every
+later comparison is integer arithmetic on the slice number:
 `lastSlice < nowSlice` is the fast-path gate, `nowSlice & lengthMask` is the add index, `nowSlice -
 lastSlice > windowSize` is the idle test, and the sum compares each slot's tag with the absolute
 slice it expects. `evictStale(staleAfterMs)` converts the duration once per scan
@@ -2760,6 +3142,15 @@ very next boundary. Zero and
 negative reports are a caller contract violation; ignoring them is what makes the slot invariant
 hold — a slot starts empty, every write is positive, and an overflowing add saturates at
 `Integer.MAX_VALUE`. Owner: `SlidingWindowDetector`, `DetectionPipeline`, `ReportConsumer`.
+
+**The failure this closes (a backdated promotion).** Carrying the batch instant into `promote`
+started an entry's `COOL_FOR_EXPIRE` lifetime at the beginning of the batch walk. A large batch or a
+GC pause between that sample and the transition shortened the lifetime by the pause; once the pause
+exceeded `coolAfter` (validated at one second minimum), `entry.nextCheckAt` was already past, the
+wheel fired on its next advance, released the seat and produced a newer COOL before the older HOT
+had even been submitted. The App then saw a COOL with no matching HOT, and the promotion was
+suppressed as stale. The instant is now sampled in `promoteLocked`, so the entry's lifetime begins
+where its version does. Owner: `HotKeyRegistry.promoteLocked`, `DetectionPipeline.onReport`.
 
 **The failure this closes (expired traffic moved to the newest slice).** `recordCount` used to take
 `max(nowSlice, window.lastSlice)` as the write slice. A thread that sampled an old slice and then
@@ -2862,6 +3253,39 @@ reflected in that delay, and consuming it would only return immediately and burn
 A schedule arriving after the drain releases a fresh permit, so nothing is lost. Owner:
 `CoolingWheels`, `CoolingScheduler`.
 
+**The wheel count is a power of two, so a stripe belongs to one wheel.** The registry's stripe array
+is a power of two of at least 256 entries, and both the stripe and the wheel are selected from the
+low bits of the same spread hash. With a power-of-two wheel count the wheel index equals
+`stripeIndex & (wheelCount - 1)`, so the stripes are partitioned by wheel: two cooling threads never
+wait on the same lock, and a key's placement is consistent for the wheel that advances it and the
+stripe that evaluates it. A configured count that is not a power of two is aligned up at startup with
+a WARN (`3 → 4`, `100 → 128`), and the selection becomes a mask instead of the modulo the old code
+used.
+
+The failure this prevents is cross-wheel lock contention. With `threads: 3` the modulo residue had no
+relationship to the stripe's low bits, so the three cooling threads' keys were spread over the whole
+256-stripe array and two threads regularly serialized on the same stripe — exactly the lock the other
+wheel's evaluation needed while it held an entry's stripe for the LOW_QPS window read and the re-arm.
+Owner: `CoolingWheels`, `DetectionSettings`.
+
+**A cooling check samples the clock once and reuses its wheel.** The evaluation reads the monotonic
+clock for the deadline comparison and the lateness metric, and the LOW_QPS probe used to read it a
+second time inside `windowSum`: two samples can land in different slices, so the check judged a window
+that the deadline never described, and it also re-selected the wheel from the key hash although the
+owner already held the wheel that fired the entry. The probe now takes the evaluation instant
+(`windowSumAt(key, now)`), and the owner passes its wheel (`evaluate(entry, wheel)`). The dwell start
+is written only when it changes, so the steady-state `QPS_RECOVERED` re-arm no longer issues a
+volatile store and its fence for a value that already equals `NOT_BELOW`. Owner:
+`HotKeyRegistry.evaluate`, `HotKeyRegistry.rearmNextProbe`, `CoolingScheduler`.
+
+**The seat check runs before the stripe lock.** A promotion whose seat table is full cannot succeed,
+so the refusal is decided on `Semaphore.availablePermits()` — one volatile read — before the key's
+stripe is taken, and only the rejection counter is updated. The failure this prevents is a lock
+convoy at the cap: every report thread of a heat wave queued on the stripes the cooling thread needed
+to release those seats, so the recovery was delayed by exactly the traffic it was recovering from.
+A key that is already hot is not counted as rejected, matching the in-lock path. Owner:
+`HotKeyRegistry.promote`.
+
 **A wake signal is a state, not a count.** `wakeAtMs` is `Long.MIN_VALUE` while the owner is awake
 (or a signal is already pending), the current sleep target while it sleeps, and `Long.MAX_VALUE`
 when the wheel is idle. Zero and negative monotonic instants are real — `TimeSource` is allowed to
@@ -2940,26 +3364,49 @@ count. Owner: `TimerWheel`.
 
 ## Decision delivery
 
-**One funnel.** `WorkerBroadcaster` is the only writer to the broadcast exchange; the detection
+**Each lane is a strict single-consumer queue with one look-ahead slot.** Only the drain thread
+removes items, and it removes each one exactly once: `poll` takes the head into the lane's own slot,
+and the readiness test, the terminal classification and the send all reuse that slot, so a decision
+costs one `ArrayBlockingQueue` lock acquisition instead of a `peek` followed by a `poll`, and a
+terminal head leaves by consuming the slot instead of searching the queue for it. The only remaining
+queue search — a submission that withdrew its own item after `running` flipped — is gone too: the
+submitter claims the item and counts the drop, and the drain recognises the owned item in O(1). The
+depth gauges count the slot, so a starved lane that holds a decision still reports one pending.
+
+The failure this prevents is contention and a stall on the only thread that sends. Every peek and
+poll takes the queue's global lock, which the report threads and the cooling threads also take on
+every submission: a queue of 10,000 items with a token-starved head paid two to three acquisitions per
+decision, and a shutdown withdrawal scanned the whole queue under that lock. The slot also carries one
+deliberate capacity consequence: a saturated lane holds `capacity + 1` items, the extra one being the
+head the drain is currently judging. Owner: `DecisionDispatcher.Lane`, `DecisionDispatcher.drain`.
+
+**A lane starts with one second of its rate budget.** The token bucket used to start empty, so a
+deployment configured for a handful of broadcasts per second held its first decisions for up to a
+full refill period — the promotion that makes a key hot, delayed by the very rate limit meant to
+shape steady-state traffic. Initializing the bucket at `min(rate, burst)` spends exactly the budget a
+steady-state bucket would hold after one second and leaves the sustained rate unchanged; shutdown
+still spends only the tokens that exist when it begins. Owner: `DecisionDispatcher.drainLoop`.
+
+**One funnel.** `WorkerBroadcaster` is the only writer to the decision plane; the detection
 pipeline and the cool-down scheduler submit through `DecisionDispatcher`, whose single drain thread
 publishes through it. That is why the decision counters live there — emitted and dropped alike: the
 funnel is the only place that sees whether a send reached the cluster, and counting at call sites
 would count the same decision twice. The funnel distinguishes an actual send from an in-memory
 suppression (`Delivery.SENT` / `ELIDED` / `SUPERSEDED` / `EXPIRED` / `FAILED`), so "it returned true" no longer
-means "it reached the broker". `SENT` means the AMQP client accepted the publish call; no publisher
-confirm is requested, so a broker acknowledgement is a stronger claim than the Worker can make.
+means "it reached the peer". `SENT` means the transport accepted the frame; the stream has no publisher
+confirm, so a peer acknowledgement is a stronger claim than the Worker can make.
 
-**Only the AMQP call can turn SENT into FAILED.** The accepted-record update and the sent meter run
+**Only the send call can turn SENT into FAILED.** The accepted-record update and the sent meter run
 after the publish call. Neither is exception-guarded: `Cache.put` is infallible for a valid key and
 value, and a Micrometer counter under a live registry does not throw, so a catch could only turn a
 diagnostics error into a delivery failure — the dispatcher would then abort a promotion the cluster
 already received, and no later cool-down could be produced from that removed entry, leaving the
 cluster hot until the App's hard TTL. A publish failure itself keeps the last confirmed version and
 wire type and clears only the confirmation/debounce anchor: the ordering watermark must survive a
-send the broker may or may not have received, while the next same-type decision must not be
+send the transport may or may not have delivered, while the next same-type decision must not be
 debounced by that uncertain send. A missing record still makes a later COOL conservative (it is
 sent), and a missing meter is a diagnostics loss, not a correctness failure. If a future collaborator
-can throw, the dispatcher's round catch owns it and returns the HOT seat; `emit` owns only the broker
+can throw, the dispatcher's round catch owns it and returns the HOT seat; `emit` owns only the sink
 call. Owner: `WorkerBroadcaster.emit`.
 
 **The decision version is allocated where the transition happens.** A decision's version is taken
@@ -3064,13 +3511,13 @@ confirmation bit and the long-retention bit; `sentAtMs` is the monotonic send in
 `updatedAtMs` the instant of the record's own write. `emit` writes
 the record only after a HOT/COOL send returns; `settle`
 advances `version` for an elided decision and leaves the recorded HOT/COOL state alone, because that
-decision never touched the broker; the one exception is the long retention, which a debounced HOT
+decision never touched the transport; the one exception is the long retention, which a debounced HOT
 takes back. An expired COOL gave it up because the Worker stopped being hot, but a re-promotion
 inside the 100 ms window is a real HOT seat that simply never travelled, so the record must not
 expire after `2 * maxDecisionAgeMs` while the cluster still sees HOT. A same-version replay does not
 restore it — a replay says nothing new about the key. A send failure keeps the last confirmed
 version and
-wire type but clears the confirmation bit, because the broker may or may not have received the
+wire type but clears the confirmation bit, because the transport may or may not have delivered the
 failure. `decide` therefore suppresses a decision
 only by the version watermark (`ELIDED` for an equal version, `SUPERSEDED` for a lower one) and by
 the 100 ms same-type debounce anchored at the last real send. A COOL is never suppressed because
@@ -3198,7 +3645,7 @@ rollback with no funnel outcome of its own — the shutdown drain and an unexpec
 Owner: `DecisionDispatcher.discardHeadIfTerminal`, `WorkerBroadcaster.classify` / `commit`.
 
 **Shutdown spends only the budget that exists at that instant.** The drain spent a round's burst,
-then refilled and continued, so a broker send slower than one token interval kept minting
+then refilled and continued, so a transport send slower than one token interval kept minting
 replacement tokens and the thread drained the whole backlog until the join timeout — exactly the
 opposite of the documented shutdown contract. `refill` is now a no-op once `running` is false; the
 remaining queue is counted as dropped and HOT seats are returned synchronously. A submission that
@@ -3345,7 +3792,7 @@ whole episode and avoids that send. The cost is a record per key the cluster may
 bounded by the HOT population plus lost first COOLs, not by the queue.
 
 **Bounded buffer, drop on saturation.** `DecisionDispatcher` decouples ingestion from sending:
-a mass-heat event must not stall the AMQP consumer behind synchronous publishes. One drain thread
+a mass-heat event must not stall the report consumer behind synchronous publishes. One drain thread
 serializes the sends (ordering is carried by the decision version, not by dequeue order), a bounded
 `ArrayBlockingQueue` stops a sustained disconnect from growing without limit, and the handoff is one
 value object plus one `offer` — no task object per decision and no `RejectedExecutionException`
@@ -3362,14 +3809,14 @@ and a null collaborator would otherwise leave an orphan thread behind the failed
 Owner: `DecisionDispatcher`.
 
 **A failed COOL round does not spend a HOT on the same outage.** The drain sends COOL first, and a
-broker failure there is global: pulling a HOT only to lose it in the same outage is a second drop
+transport failure there is global: pulling a HOT only to lose it in the same outage is a second drop
 for no progress. The failure branch therefore skips the HOT drain, backs off 10 ms even when earlier
 sends in the round succeeded, and exits immediately at shutdown. A queued item has a claimed /
 withdrawn hand-off between `submit` and the final drain: whoever wins the CAS owns the terminal
 outcome, so `submit` cannot report success for an item the shutdown drain silently discarded.
 
 **An unexpected drain-round failure does not kill the delivery thread.** The broadcast's own
-failure handling covers broker errors, but a runtime failure from a future collaborator or a poisoned
+failure handling covers transport errors, but a runtime failure from a future collaborator or a poisoned
 decision would otherwise escape the loop while `running` stayed true: submissions would keep filling
 the queues, every HOT would be aborted on refusal and every COOL lost. The round is caught and logged
 with its stack, the in-flight decision is charged to `zeta.worker.decisions.dropped` for its type,
@@ -3427,24 +3874,24 @@ queue capacity remain the real bounds. A token is spent as soon as the funnel re
 `applyOutcome` runs, so a metrics or rollback exception cannot refund a decision that already reached
 the wire. Owner: `DecisionDispatcher.Lane`, `DecisionDispatcher.drain`.
 
-**A HOT that never reaches the broker returns its seat.** A decision is still sent once and never
+**A HOT that never reaches the transport returns its seat.** A decision is still sent once and never
 retried, but the Worker's seat is not a published App state. If a HOT is refused at saturation,
 expires in the queue, fails its publish, or is discarded by the shutdown drain, the promotion is
 undone through `HotKeyRegistry.abort` — the same path a synchronous enqueue refusal
 already used. A HOT superseded by a newer COOL needs no hand-back: that COOL's transition already
 removed the entry and released the seat, so the identity-guarded abort is a no-op and the seat
 ledger counts the COOL, not an abort. The abort is identity-guarded by the entry's `version`, so a later
-promotion or COOL for the same key is untouched; a HOT that did reach the broker but was reported as
+promotion or COOL for the same key is untouched; a HOT that did reach the transport but was reported as
 failed self-corrects on the next report's newer version. A duplicate submission whose exact version
 already reached the funnel is not an undelivered promotion, so the accepted-version check leaves its
 seat alone. Without the hand-back, `COOL_FOR_LOW_QPS` holds the entry
 forever: its window stays above the cool band, every cooling check re-arms it, and the
 already-hot fast path suppresses the next promotion — a permanent seat leak. The rollback is not a
-retry loop; while a broker outage lasts, reports can re-promote, and the bounded hot queue is the
+retry loop; while a transport outage lasts, reports can re-promote, and the bounded hot queue is the
 bound. Owner: `DecisionDispatcher`, `HotKeyRegistry`.
 
 **Eviction goes through the same buffer.** The COOL the wheel produces is enqueued like every other
-decision, so the cooling thread performs no AMQP I/O: a broker stall costs one failed `offer`, not a
+decision, so the cooling thread performs no transport I/O: a stalled session costs one failed `offer`, not a
 blocked scheduler thread. The repair pass only re-links overdue checks; it neither evaluates nor
 sends. The version is allocated under the per-key lock that removed the entry, so a re-promotion
 that overtakes the queued COOL outranks it and the broadcaster drops the stale one. A refused
@@ -3453,7 +3900,7 @@ scheduled — and the entry converges through the App's hot hard TTL.
 
 **A refused COOL is applied inline, never dropped.** The App-side `KeyDispatcher` can
 refuse a decision (per-key queue full, global budget, closed). A refused HOT stays dropped — the
-Worker never re-sends it, and inlining it would run the cluster-loader load on the AMQP consumer
+Worker never re-sends it, and inlining it would run the cluster-loader load on the report-consumer
 thread. A COOL has no re-send either, and dropping it would pin the entry at its HOT TTL until hard
 expiry, so the App applies it inline (`WorkerListener.onDispatchRejected`
 applies it via `HeatDirectory.revoke` — the same in-memory compute the dispatched path uses; hooks
@@ -3465,8 +3912,8 @@ are skipped so the consumer thread never waits on user code). Rejections are cou
 ## Reporting
 
 **Startup is a state, not a boolean.** `KeyReporterImpl` uses `NEW → STARTING → RUNNING` with
-`FAILED` retryable and `STOPPED` terminal. A dispatcher that fails to start is shut down (both
-consumer pool and watchdog timer), the state becomes `FAILED` instead of leaving
+`FAILED` retryable and `STOPPED` terminal. A dispatcher that fails to start is shut down (the
+consumer pool), the state becomes `FAILED` instead of leaving
 `started=true`, and a later `start()` may retry. A stop racing `STARTING` wins: the freshly built
 dispatcher is closed rather than published. This keeps an optional reporter honest — a failed
 leg is visible and recoverable, not a silent drop on every publish.
@@ -3494,7 +3941,7 @@ during the offer is a shutdown signal, but the batch is still lost, so `enqueue`
 ledger before returning. The key-level counters
 (unroutable, no alive Worker, queue-refused) are exposed as `RoutingStats` instead of living only
 in log lines. A publisher call that throws is added to `DispatcherStats.publishFailed` and exposed
-as `reportPublishFailedCount` / `zeta.reporter.publish.failed.total`: before that, a broker outage
+as `reportPublishFailedCount` / `zeta.reporter.publish.failed.total`: before that, a transport outage
 only produced a WARN per batch while the queue still had room, so the stall was invisible to every
 counter until the queue overflowed. Owner: `KeyReporterImpl.routeAndEnqueue`,
 `KeyReporterImpl.consumeLoop`, `KeyReporter.DispatcherStats`, `KeyReporter.RoutingStats`.
@@ -3506,10 +3953,11 @@ scores exactly `10000 bp`, and the loop stops moving. `scoreBp` therefore consum
 for a completely idle window, not a floored one). The floor was also why a target of one could
 never back off: every idle window looked on-target. Owner: `ReportFeedLoop.onFlushCompleted`.
 
-**The bounded queue is the only backpressure.** Reports are aggregated by
-`AccessCounter` and published in batches through a bounded dispatch queue; consumer threads publish
-synchronously, so a broker that stops draining propagates back through the queue and nowhere else.
-The queue's default (1024 batches) covers one 5 s staleness window at ~200 batches/s, and a batch
+**The bounded queue is the only producer backpressure.** Reports are aggregated by `AccessCounter`
+and published in batches through a bounded dispatch queue; a consumer hands each batch to a
+non-blocking sink, so a peer that stops reading becomes a refused batch counted in `publishFailed`
+rather than a blocked consumer; the queue bound remains the producer's only backpressure. The
+queue's default (1024 batches) covers one 5 s staleness window at ~200 batches/s, and a batch
 older than 5 s is discarded on dequeue: the backlog is bounded in count and in age together, and a
 transient stall is absorbed rather than shed. A full queue blocks the offering thread for at most
 `queue-offer-timeout-ms` **for the whole flush**, not once per routed Worker, and then drops every
@@ -3521,22 +3969,22 @@ it issues a non-blocking `offer` for every shard and never enters the deadline c
 queue accepts immediately instead of dropping the whole flush. Owner: `KeyReporterImpl.Dispatcher`,
 `KeyReporterImpl.routeAndEnqueue`, `AccessCounter.onTide`.
 
-**Reports enter through the report exchange; decisions leave through the decision exchange.**
-`zeta.reportToWorker.exchange` is the only ingress for App reports, and each Worker binds its shard
-queue `zeta.reportToWorker.<appName>.<workerNodeId>` to it. `zeta.send.exchange` is the separate
-Worker→App decision channel. Both are `DirectExchange` beans, so every binding and injection names
-the one it means (`@Qualifier` and name-scoped `@ConditionalOnMissingBean`); a type-only lookup can
+**Reports go up as `report` frames; decisions go down as `decision` frames.** `ReportSink` is the only
+egress for App reports, and each Worker receives the batches this instance routed to it on that
+Worker's uplink session. A decision and a heartbeat leave a Worker as encoded frames on the same
+shared channel, and no App-side bean of that type exists, so no injection can take the report egress
+for a decision channel; when both were broker destinations selected by type, a type-only lookup could
 select the decision exchange and leave the report queue with consumers but no ingress. Owner:
-`WorkerAutoConfiguration.reportBinding`.
+`GrpcReportSink`, `WorkerBroadcaster`, `WorkerHeartbeatProducer`,
+`ZetaClusterAutoConfiguration.ReportPlane`.
 
-**The publish timeout is a permanent per-consumer slot, not a timer entry per batch.** Consumer
-threads are fixed, so each owns one watchdog slot for its lifetime. A publish arms the slot
-with one synchronized deadline write; the sole timer task scans the slots every 100 ms and
-interrupts an expired one; the finally disarms and clears the interrupt. The handshake under
-the slot monitor means an interrupt either happens before `disarm` returns or not at all, so a
-cancelled timer task can never leave a stale interrupt for the next `take()`. The hot publish
-path allocates nothing and never touches the timer's heap; a five-second publish just pays a
-short overrun past its budget. Owner: `KeyReporterImpl.Dispatcher.ConsumerWatchdogSlot`.
+**There is no publish watchdog because a publish cannot block.** Every `ReportSink.publish` is a
+non-blocking hand-off: the stream transport refuses a frame when its flow-control window is closed
+instead of waiting, and a custom sink is outside the reporter's contract. The previous per-consumer
+deadline slot armed before and disarmed after each batch, sampled the clock and shared a 100 ms
+timer thread with a lock — overhead on the hot path that could only interrupt a call that never
+waited. A throwing sink is still counted in `publishFailed`; the consumer survives. Owner:
+`KeyReporterImpl.Dispatcher.processBatch`.
 
 **A consumer survives a throwing health probe.** The incarnation check runs on the consumer thread
 before every publish. The consumer pool is fixed and tasks arrive through `submit`, whose exception
@@ -3621,13 +4069,14 @@ well below the window rather than merely at it.
 
 **Reports are fenced by the target Worker's incarnation.** `ReportMessage.targetEpoch` captures
 the target's epoch when the batch is routed, and `ReportConsumer` drops any report whose epoch
-differs from its own (including `HealthView.UNKNOWN_EPOCH`). The durable report queue and the
-App's bounded dispatcher both outlive a restart, so replaying pre-restart windows into a fresh
+differs from its own (including `HealthView.UNKNOWN_EPOCH`). The App's bounded dispatcher outlives a
+restart, so replaying pre-restart windows into a fresh
 detector would confirm HOT from old traffic. The batch is stamped at routing time, not publish
 time — otherwise a batch already in the dispatcher would be re-based onto the new incarnation.
 The epoch is node-local and monotone at boot (`max(previous + 1, wall clock)`), so a restarted
-Worker always has a strictly newer value. _Ruled out:_ purging the report queue at startup (misses
-batches already held by the App dispatcher and races the listener container); wall-clock staleness
+Worker always has a strictly newer value. _Ruled out:_ purging the report queue at startup (it missed
+batches already held by the App dispatcher and raced the listener container — both gone with the
+broker); wall-clock staleness
 as the primary defence (cross-host skew, which is why the existing filter defaults off); relying on
 the queue TTL alone (bounds the window but does not prevent a replay).
 
@@ -3639,7 +4088,7 @@ body — logs at DEBUG, because the cumulative counter (or meter) is the operati
 per-message line under a systemic condition is a log flood rather than diagnosis. No call site
 throttles.
 
-Owner: `KeyReporter`, `ReportFeedLoop`, `ReportPublisher`,
+Owner: `KeyReporter`, `ReportFeedLoop`, `GrpcReportSink`,
 `ReportConsumer`.
 
 ---
@@ -3699,7 +4148,7 @@ derivation behind. The effective identity is one immutable `Identity` record —
 the pre-boxed `Long` — fully resolved together and replaced as a unit under the class monitor,
 so one volatile read carries a consistent snapshot and a reader can never pair a new instance id
 with an old derivation or observe a half-resolved pair. The pre-boxed `Long` is the node id's
-own instance, kept so the AMQP header path does not allocate one per message (`Long.valueOf` only
+own instance, kept so the frame header path does not allocate one per message (`Long.valueOf` only
 caches -128..127); `getNodeId()` unboxes that same instance. The two override flags are static
 fields guarded by the class monitor, not part of the read snapshot: only the setters read them.
 A redundant `setInstanceOverride(null)` (no override was ever set) is a no-op: the auto-detected
@@ -3727,8 +4176,11 @@ definition above every stamp this node will mint until wall time catches up, so 
 a `dataVersion` blinds every later local write to that key — the version guard rejects each one
 for the whole lead duration. The sync receiver therefore re-stamps a refused message with a
 freshly allocated local stamp when the mutation is **applied**, not when it is consumed: the
-AMQP listener (`CacheSyncListener`) only merges the observed stamp, and `DefaultSyncContext`
-allocates the replacement on the per-key serialized dispatcher after `Batch.reduce`. A
+listener (`CacheSyncListener`) only merges the observed stamp, and `DefaultSyncContext`
+allocates the replacement on the per-key serialized dispatcher after `Batch.reduce`. The
+replacement is cached per peer version for a short bounded window: the same message forwarded by
+every Worker maps to one local stamp, so the second copy cannot mint a higher stamp and overwrite a
+local write that landed after the first copy applied. A
 consumer-thread allocation can invert two same-key messages: thread A allocates the lower stamp
 for v2 and is preempted before `submit`, thread B allocates the higher stamp for v1 and submits
 first, and the dispatcher applies v1 at the higher stamp and drops the newer v2 as stale — the
@@ -3773,7 +4225,7 @@ wall-clock-derived, merged clock. Absolute TTL deadlines (`hardExpireAtMs` / `so
 minted and judged on the monotonic axis: `TtlPolicy.hardExpireAt` / `softExpireAt` take their
 sample from `TimeSource.monotonicMillis()`, and `isLogicallyExpired` / `isSoftExpired` compare
 against the same axis. A deadline never leaves the node that minted it — entries are process-local,
-`SyncMessage` carries `(id, key, type, version, payload)` and no deadline, and nothing persists an
+`SyncEvent` carries `(id, key, type, version)` and no deadline, and nothing persists an
 entry — so the wall clock buys TTL nothing. Keeping the two axes separate is what stops a
 stamp-space rollback from rewriting entry lifetimes and a clock step from reordering versions.
 `EntryView` hands the same instants to `SyncPolicy`/`SyncHook`/`HotKeyContext`, so they are
@@ -3889,7 +4341,7 @@ stale value over the writer's fresh entry. Only the creation-time snapshot disti
 while a concurrent writer's value survives. Owner: `DefaultBackgroundRefresher.RefreshTicket.settleLoaded`,
 `DefaultBackgroundRefresher.submitTicket`.
 
-The cache-level pre-check reads through `QuietCache.getIfPresent`, not `Cache.getIfPresent`: a
+The cache-level pre-check reads through `the quiet probe`, not `Cache.getIfPresent`: a
 sync-plane first pass is not a caller read, so it must not record a hit/miss, promote the key in
 Caffeine's access-order queue, or feed the frequency sketch that decides eviction. The entry-level
 overload is called directly, with no capturing predicate.
@@ -3904,7 +4356,8 @@ from the same Worker, so epoch and version are incomparable); different `nodeId`
 arrival (cross-Worker versions are incomparable); same node,
 higher epoch → accept (restart); same node, lower epoch → skip (stale incarnation); same node
 and epoch → skip when `resident decisionVersion >= incoming`. A non-positive `decisionVersion` is
-unorderable and is dropped at `WorkerDecision.from`, before the body decode and the dispatcher: a
+unorderable and is dropped at the frame decoder (`WireCodec.decodeDecision`), before the key is
+read and before the dispatcher: a
 malformed broadcast must never reach the "different node" acceptance path and create or overwrite a
 decision. The guard therefore assumes a positive incoming stamp and does not re-check it; the
 public entry points do reject a null stamp up front, so an absent resident cannot silently make the
@@ -3942,38 +4395,35 @@ Owner: `VersionGuard`, `HeatDirectory`.
 
 ## Sync messages
 
-**Six types, one meaning each.**
+**Five types, one meaning each.**
 
-| Message             | Carries                                         | Sent when                                                        | Receiver effect                                                           |
-| ------------------- | ----------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| `PUT`               | key (header), version, typed value bytes (body) | synced write                                                     | version-guarded apply, no reload                                          |
-| `REFRESH`           | key, version                                    | synced refresh; PUT fallback when the value cannot ride the wire | reload a resident (or prewarm-eligible cold key), else guarded invalidate |
-| `INVALIDATE`        | key, version                                    | invalidation                                                     | version-guarded removal                                                   |
-| `INVALIDATE_BATCH`  | up to 1000 (key, version) pairs                 | collection invalidation                                          | per-key removal on the ordered dispatcher                                 |
-| `INVALIDATE_ALL`    | clear stamp                                     | `clearAll()`                                                     | sweep entries at or below the stamp + watermark                           |
-| `INVALIDATE_PREFIX` | key prefix, clear stamp                         | a scoped namespace clear received from a peer                    | sweep entries under the prefix + scoped watermark                         |
+| Message             | Carries                         | Sent when                                     | Receiver effect                                                           |
+| ------------------- | ------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------- |
+| `REFRESH`           | key, version                    | synced refresh                                | reload a resident (or prewarm-eligible cold key), else guarded invalidate |
+| `INVALIDATE`        | key, version                    | invalidation                                  | version-guarded removal                                                   |
+| `INVALIDATE_BATCH`  | up to 1000 (key, version) pairs | collection invalidation                       | per-key removal on the ordered dispatcher                                 |
+| `INVALIDATE_ALL`    | clear stamp                     | `clearAll()`                                  | sweep entries at or below the stamp + watermark                           |
+| `INVALIDATE_PREFIX` | key prefix, clear stamp         | a scoped namespace clear received from a peer | sweep entries under the prefix + scoped watermark                         |
 
-**The type is decoded once into `SyncType`.** The AMQP type header becomes an enum at the
-listener boundary; self-ignore, clear-family and jitter requirements are predicates on that enum,
-so the listener, the dispatcher and the handler never re-compare header strings. An unknown or
-missing type is dropped at parse (DEBUG line in the listener) and never enters the
-origin filter, the collision probe, the body decoder or the ordered dispatcher; `SyncMessage.from`
-stays a pure data decoder. The origin-instance header is read once per delivery and shared by the
-self-filter and the node-id collision diagnostic. A lenient `readStringHeader` helper owns the
-String-vs-`toString` conversion for the app-name, origin-instance and PUT cache-key headers, so
-the same conversion is not re-derived at each site. Owner: `SyncType`, `SyncMessage.from`,
-`CacheSyncListener`, `AmqpMessageReader`.
+**The type is decoded once into `SyncType`.** The frame's type byte becomes an enum inside
+`WireCodec`, before a listener sees the message; self-ignore, clear-family and jitter requirements
+are predicates on that enum, so the listener, the dispatcher and the handler never re-compare a
+value. An unknown type, a non-positive version or a self-origin frame is dropped in the decoder and
+never enters the collision probe, the body decode or the ordered dispatcher. The origin instance is
+read once per delivery and shared by the self-filter and the node-id collision diagnostic. Owner:
+`SyncType`, `WireCodec`, `CacheSyncListener`.
 
 **The decision plane uses the same decoded-type shape.** `WorkerDecision` carries one
 `DecisionStamp`, whose `DecisionKind` (HOT/COOL) is parsed once from the header and is the only
 operation field; a second type field could disagree with the lease it describes. No handler has to
 infer a lease type from the effective state. The listener reads the parsed flags for admission —
 `isControl()` for the global-budget exemption, `needsJitter()` for the start-jitter park — and the
-handler compares the stamp directly through `VersionGuard`, so no branch re-parses a string and no
-handler rebuilds a record per message. The wire headers are unchanged: the enum name is the
-`HEADER_TYPE` value. A blank cache-key body is rejected at the decoder, matching `SyncMessage`, so
-an unservable key never reaches the cluster loader. Owner: `DecisionKind`, `WorkerDecision`,
-`WorkerListener`, `VersionGuard`.
+handler compares the stamp directly through `VersionGuard`, so no branch re-parses a value and no
+handler rebuilds a record per message. The frame carries the kind as a one-byte code declared by the
+enum itself, so the byte is independent of the declaration order; the version follows it, so an
+unorderable decision is dropped before the key is decoded. A blank cache key is rejected at the
+decoder, so an unservable key never reaches the cluster loader. Owner: `DecisionKind`,
+`WorkerDecision`, `WorkerListener`, `VersionGuard`.
 
 **The loader read, entry snapshot and hook tail have one owner per plane pair.**
 `DecisionPlaneSupport` holds the optional cluster-loader read — `LoadResult` keeps the
@@ -3983,23 +4433,13 @@ list for emptiness before building the capturing callback, so the default no-hoo
 allocates nothing on the apply path. Owner: `DecisionPlaneSupport`, `DefaultSyncContext`,
 `WorkerListener`.
 
-**The batch frame is decoded before the dispatcher, and the PUT payload is typed.** `SyncMessage`
-carries a nullable `byte[] payload` only for `PUT`; `INVALIDATE_BATCH` is a wire frame, not a
-message, and `SyncMessage.parseBatch` materialises each accepted key/version pair directly as the
-`INVALIDATE` sub-message the listener submits. The record therefore never holds an untyped
-`attachment`, the dispatch layer never sees the batch type, and a refused peer stamp is the only
-case that rebuilds a sub-message. The parser still consumes one entry at a time so a malformed
-element cannot shift the token stream for its neighbours. Owner: `SyncMessage`,
-`CacheSyncListener.process`.
-
-**The batch parser consumes exactly one entry at a time.** A malformed element must not shift
-the token stream for its neighbours. `skipEntry` starts from the parser's current token: an entry
-that ended early (`[]`, `["key"]`) is already at its `END_ARRAY` and must return without consuming
-the next entry, while a nested start is passed through `skipChildren` before looking for the
-entry's closing bracket. The previous `skipEntry` always advanced first, so an empty entry
-swallowed the following element (and an empty final entry swallowed the root) and a nested element
-left the parser inside the malformed entry; one bad entry discarded the whole batch. Owner:
-`SyncMessage.skipEntry`.
+**The batch frame is decoded before the dispatcher, and every entry becomes a message.**
+`INVALIDATE_BATCH` is a frame, not a message: `WireCodec.decodeSync` materialises each accepted
+key/version pair directly as the `INVALIDATE` sub-message the listener submits. The record therefore
+never holds the batch type, the dispatch layer never sees it, and a refused peer stamp is the only
+case that re-stamps a sub-message. The frame is all-or-nothing — an out-of-range count, no usable
+entry, or bytes left over after the last entry reject the whole frame — so a truncated batch can
+never be applied halfway. Owner: `SyncEvent`, `WireCodec`, `CacheSyncListener`.
 
 **Same-version priority is INVALIDATE > PUT > REFRESH, in arrival order too.** The publisher's
 `BroadcastClaim` already treats an equal-version INVALIDATE as an upgrade over a REFRESH. The batch
@@ -4021,9 +4461,19 @@ terminal callback, and a policy-refused PUT/REFRESH left the covered removal una
 resident kept serving pre-invalidation data. Owner: `Batch.reduce`, `DefaultSyncContext`,
 `CacheSyncPublisher.claim`.
 
+**A clear is applied once per watermark.** Every Worker forwards the same clear, so a receiver in a
+W-Worker cluster sees W copies. The per-key watermarks already make a duplicate INVALIDATE harmless,
+but a clear has no per-key guard: without an applied-clear watermark, one `INVALIDATE_ALL` or
+`INVALIDATE_PREFIX` ran W full-table sweeps, killed W times the SingleFlight entries started after
+the first copy, and fired `afterClear` W times. `DefaultSyncContext` now records the effective
+full-clear and per-prefix stamps it applied and skips a later copy at or below them, reporting the
+duplicate through `onSkipped(INVALIDATION_TOMBSTONE)` so every message still receives one terminal
+callback. The prefix map is bounded; clears are rare, so saturation clears it rather than growing an
+unbounded per-prefix history. Owner: `DefaultSyncContext.applyClearBatch`, `recordWatermarks`.
+
 **A value event is idempotent at an equal stamp.** A PUT or REFRESH whose version the resident
 already carries is settled as a skip, before any payload decode or loader call. The stamp identifies
-the write, so a redelivery (a consumer reconnect, a broker retry) has nothing newer to contribute:
+the write, so a redelivery (a consumer reconnect — the only redelivery a stream has) has nothing newer to contribute:
 re-applying it re-fetched the source and restarted the entry's hard and soft TTLs, turning one
 at-least-once delivery into extra source load and an unbounded lifetime extension. It also made the
 node-id collision warning untrue: two instances sharing a 10-bit node id mint equal stamps, and with
@@ -4138,8 +4588,9 @@ Fire-and-forget: no publisher confirms, because all three publish paths are stat
 the next cycle re-sends. Best-effort ordering, with the version guard as the only authority —
 the deferred buffer and the direct send paths were never guaranteed to order against each other.
 
-**Origin filtering drops every echo of a sender's own fanout broadcast.** The fanout delivers a
-sender's own message back, and the sender already applied the mutation locally: a self-REFRESH would
+**Origin filtering drops every echo of a sender's own broadcast.** A Worker excludes the sender's
+own session when it relays, but a copy can still arrive through another target or from an older
+sender, and the sender already applied the mutation locally: a self-REFRESH would
 equal-apply the value it just loaded, a self-PUT would replay the value it just stored, and a
 self-clear would repeat a full-table sweep over a cache it just emptied. The single-key and batched
 INVALIDATEs are no different, and were the two that used to be processed: with `Scope.REMOTE` that
@@ -4148,27 +4599,24 @@ re-invalidated the key's flight — the one a read had already started on a high
 was then discarded. The loopback was kept to heal an invalidate-vs-reload race, which the tombstone
 already closes: `dropLocal` records it before the bin-locked removal, and every L1 write path
 re-checks `staleAgainstInvalidation` inside the same `asMap().compute`, so an older fill either
-loses the lock and is removed or observes the tombstone and is refused. Messages without an origin
-header are still processed (rolling upgrade). Owner: `CacheSyncListener.onMessage`.
+loses the lock and is removed or observes the tombstone and is refused. Frames that declare no
+origin instance are still processed. Owner: `CacheSyncListener.onFrame`.
 
-**Foreign-app isolation: routing key for decisions, header for sync.** The decision exchange
-(`zeta.send.exchange`) is a **direct** exchange and every instance queue binds under
-`send.<appName>`, so a shared broker delivers one application's HOT/COOL only to that
-application's queues. It was a fanout, which ignores the routing key: every app queue on the
-broker received every decision of every tenant and the `appName` header filter dropped the
-foreign ones inside the JVM — one tenant's mass-heating wave became a broker-side fan-out to the
-whole broker plus a deserialize-and-discard on every unrelated instance, a cost that grew with
-the tenant count rather than with the emitting tenant's traffic. A direct exchange keeps the
-fan-out (every queue bound to one key still gets a copy), so nothing about the intra-application
-contract changes. The sync plane (`zeta.sync.exchange`) is still a fanout whose exchange name is
-a global constant, so there the header check remains the isolation mechanism: a message is
-dropped only when the sender declared an `appName` header that differs from the local
-`zeta.app-name`; a missing header (pre-0068 sender, rolling upgrade) and a blank local name are
-always processed. The decision receiver keeps the same check as its own boundary — a queue bound
-to the wrong key (an operator mistake, or one left over from the fanout topology) must not
-promote keys in another application's cache. Drops are counted and surfaced as
+**Foreign-app isolation: session for the transport, field for the plane.** A decision and a
+heartbeat are broadcast only to the sessions registered under one `app-name` — the
+`app -> instance -> session` index filled by the `Hello` handshake — and a sync frame is forwarded by
+the receiving Worker to its own same-tenant sessions, excluding the sender's instance, so the stream
+never delivers another tenant's traffic. A downlink whose `Hello` names a different tenant is refused
+outright. Under the shared broker the isolation was a routing key for decisions (`send.<appName>` on
+a direct exchange) and a header check for sync on the global `zeta.sync.exchange` fanout; the routing
+key went with the exchange. The plane keeps its own check even though the session already names the
+tenant: a Worker configured with the wrong `zeta.app-name` must not promote keys in another
+application's cache. Every frame carries the sender's application name, and a message is dropped only
+when the sender declared one that differs from the local `zeta.app-name`; a sender that declares none
+and a blank local name are always processed. Drops are counted and surfaced as
 `foreignAppDrops`/`lastForeignApp`; the drop is logged at DEBUG because a misconfigured app name
-silently discards all traffic while the process looks healthy.
+silently discards all traffic while the process looks healthy. Owner: `AppIsolationFilter`,
+`SessionRegistry`, `CacheSyncListener`, `WorkerListener`.
 
 **The REFRESH receiver does not share the read path's SingleFlight.** It looks tempting: the
 receiver runs on the ordered dispatcher, so a direct `clusterLoader.load` holds that thread for as
@@ -4202,11 +4650,13 @@ version.
 to a value-less REFRESH immediately, without paying the Jackson serialization pass for a value that
 would be discarded.
 
-**The PUT payload codec is one receive/transmit component, not the publisher's parser.** The
+**The PUT payload codec was one receive/transmit component, not the publisher's parser.** _(Historical:
+the value-carrying PUT and this codec were removed with the shared broker; a `sync` frame now carries
+control operations only. The paragraph is kept for the two failure shapes it records.)_ The
 polymorphic mapper, the size cap and the bounded write buffer lived inside `CacheSyncPublisher`, so
-`DefaultSyncContext` had to inject the outbound publisher (and transitively `RabbitTemplate`)
-just to decode an inbound body. `PutPayloadCodec` now owns the mapper, `encode` and `decode`, and
-both sides share one bean; the publisher keeps only AMQP publishing and the dedup window. The
+`DefaultSyncContext` had to inject the outbound publisher (and transitively the publisher's send path)
+just to decode an inbound body. The codec owned the mapper, `encode` and `decode`, and
+both sides shared one bean; the publisher kept only transport publishing and the dedup window. The
 bounded stream overrides `write(int)` and `write(byte[], int, int)` only: `writeBytes(byte[])`
 delegates to the latter, so the old extra override ran the cap check twice per write. Failure
 symptom of the old split: a test or deployment without a publisher could not build the receive
@@ -4248,7 +4698,7 @@ framework or a double-brace initializer is copied to `LinkedHashMap` (same for `
 `EnumSet`/`EnumMap`, which become a `LinkedHashSet`/`LinkedHashMap` and therefore write their enum
 keys as declared `Object` values) instead of being encoded under a type id the receiver must refuse;
 a `LinkedList` root is already a standard container and keeps its type.
-Owner: `PutPayloadCodec`,
+Owner: the removed PUT payload codec,
 `CacheSyncPublisher`, `DefaultSyncContext`.
 
 **A value-less REFRESH cannot keep a known-stale value.** The peer's write already happened, so
@@ -4283,22 +4733,23 @@ for the whole dedup window and a retry of it was silently skipped. Dropping the 
 re-sends one idempotent broadcast (the plane's at-most-once contract); keeping a phantom claim
 can lose the mutation for the window. Owner: `CacheSyncPublisher.publishDeduped`.
 
-Owner: `CacheSyncPublisher`, `CacheSyncListener`, `DefaultSyncContext`, `SyncMessage`,
-`AmqpMessageReader.AppIsolationFilter`.
+Owner: `CacheSyncPublisher`, `CacheSyncListener`, `DefaultSyncContext`, `SyncEvent`,
+`Messages.AppIsolationFilter`.
 
 ---
 
-**A structurally malformed batch is dropped whole, not recovered entry by entry.** The batch body
-is a transport envelope of `[key, version]` pairs. The parser now stops at the first structural
-error (a non-array element, a non-string key, a non-integer version, a trailing token) and returns
-`null`. The previous shape carried a `skipEntry` state machine that consumed a broken element's
-remaining tokens and continued with the next one, so one malformed entry cost only itself. That
-recovery was reachable only from a sender that emits invalid JSON or a version-skewed writer; the
-batch is an invalidate tombstone set, and a dropped batch is re-covered by the next write,
-periodic broadcast or hard TTL — applying a partially understood tombstone set is the worse
-failure. Owner: `SyncMessage.parseBatchBody`.
+**A structurally malformed batch is dropped whole, not recovered entry by entry.** The batch frame
+is a count and that many key/version pairs: a varint count, then per entry a varint key length, the
+UTF-8 key and an eight-byte version. The decoder rejects the whole frame at the first structural
+error — a count outside `1..MAX_BATCH_ENTRIES`, a key length that cannot fit, a truncated version, or
+bytes left over after the declared entries — as a `null` decode or an exception the transport guard
+turns into a dropped frame. Recovering entry by entry is not worth a partially understood tombstone
+set: a dropped batch is re-covered by the next write, periodic broadcast or hard TTL. Owner:
+`WireCodec.decodeSync`.
 
-**Put payload normalization is shallow and the allowlist is package-based.** A root JDK immutable
+**Put payload normalization was shallow and the allowlist was package-based.** _(Historical: removed
+with the value-carrying PUT; the size arithmetic and the GC spike it prevents are the reason the
+record stays.)_ A root JDK immutable
 collection or view (`List.of`, `Set.of`, `Arrays.asList`, a `Collections` wrapper) is copied into
 `ArrayList`/`LinkedHashSet`/`LinkedHashMap` before encoding, because those runtime classes have no
 public constructor on the receiving side; a nested immutable collection inside a DTO is not
@@ -4310,8 +4761,8 @@ copy is bounded before it happens: under `WRAPPER_ARRAY` a list or set needs at 
 the copy. Without that check a cached multi-megabyte view was duplicated on the caller's write
 thread — a GC spike per write — only for Jackson to abort 32 KiB into the serialization.
 The package allowlist (`java.lang`, `java.util`, `java.time`, `java.math`, `zeta.model`, configured
-packages) still gates deserialization, so an arbitrary classpath type cannot be instantiated from
-a broker-writable frame. Owner: `PutPayloadCodec.normalizeRoot`, `encode`, `buildMapper`.
+packages) still gated deserialization, so an arbitrary classpath type could not be instantiated from
+a peer-writable frame. Owner: the removed PUT payload codec (`normalizeRoot`, `encode`, `buildMapper`).
 
 ## Dedup lifecycle
 
@@ -4359,7 +4810,7 @@ joining follower needs, and a reader-thrown `TimeoutException` would then be mis
 layer's own budget timeout. Only the dedup layer's own timeout and submission rejection stay bare,
 so a reader-thrown `RejectedExecutionException` or `TimeoutException` is a `FAILED` load, not a
 suppression. The join-side classifier unwraps exactly the join envelope, never the reader's own
-cause chain. Owner: `LoadFlights`.
+cause chain. Owner: `SingleFlight`.
 
 **A follower joins interruptibly; the reader's thread owns the interrupt flag.** The flight is a
 `CompletableFuture`, and `join()` ignores interrupts — a follower of an inline leader (no timeout
@@ -4367,10 +4818,10 @@ budget) could not respond to shutdown or request cancellation. The join therefor
 an interrupt cancels the wait with `FAILED(InterruptedException)` and restores _that follower's_
 flag, while the reader's own thread restores its flag only where it observed the interrupt (the
 inline leader and the isolated loader). A waiter must never inherit an executor thread's interrupt
-for a failure it merely observed. Owner: `LoadFlights.settle`, `runInline`, `loadIsolated`,
+for a failure it merely observed. Owner: `SingleFlight.settle`, `runInline`, `loadIsolated`,
 `HotKeyCache.resolveFailed`.
 
-**A killed load and a completed load leave the table differently.** `LoadFlights` entries are
+**A killed load and a completed load leave the table differently.** `SingleFlight` entries are
 flights that are themselves the shared `CompletableFuture`, carrying a write-path kill bit in the
 same word as the settlement bit and the breaker stamp: `invalidate`/`invalidateAll` set the kill bit
 (and leave the waiters their future to complete), while the leader's own removal is bookkeeping
@@ -4404,7 +4855,7 @@ self-join (a permanent block under caller-runs, a budget-long stall on the execu
 failure. A follower whose leader was refused by the executor resolves to the same
 `SUPPRESSED_EXECUTOR` outcome as the leader, not to a raw rejection.
 
-**A batch elects each distinct key exactly once.** `LoadFlights.load(Iterable, ...)` skips a key
+**A batch elects each distinct key exactly once.** `SingleFlight.load(Iterable, ...)` skips a key
 already present in its `elections` map before calling `elect`, so a duplicated key reuses its first
 flight and outcome, the reader runs once, and one logical read is counted once. Electing per
 occurrence would consume a second stamped `HALF_OPEN` probe in the window where the first election's
@@ -4413,7 +4864,7 @@ the batch map can discard it, and no leader ever settles that stamp. The probe s
 for the rest of the episode, shrinking the recovery quota; enough duplicate batches can pin recovery
 at the one-probe floor and make a recovered source look permanently degraded. `computeIfAbsent` also
 performs breaker admission inside the atomic insertion, so a caller that loses the election never
-consumes a probe at all. Owner: `LoadFlights.load`, `LoadFlights.elect`.
+consumes a probe at all. Owner: `SingleFlight.load`, `SingleFlight.elect`.
 
 **A settled flight is never finalized twice.** `finishFlight` returns immediately for a flight that
 is already complete. The only way to reach it twice is a cancellation callback: `close()` and the
@@ -4424,13 +4875,13 @@ for that key — so the re-entry would remove the very mapping being evicted, an
 that arrives after the shutdown already answered the waiters with a suppression would still
 increment the leader-timeout counter, the signal operators read as source degradation. A
 single-caller tail keeps the flight's state, its backlog slot, its breaker outcome and its metrics
-owned by whoever finalized it. Owner: `LoadFlights.finishFlight`, `submit`, `detach`.
+owned by whoever finalized it. Owner: `SingleFlight.finishFlight`, `submit`, `detach`.
 
 **Submission cancels last.** The leader's `submit` re-checks the closed flag after handing the task
 to the executor, and it retires the flight before cancelling the task — the same order `close()` and
 the detach hook use. Cancelling first let the synchronous cancellation callback win the settlement
 CAS, so a coordinated shutdown was classified as `FAILED(CancellationException)` for the caller and
-recorded as a breaker failure instead of a released probe. Owner: `LoadFlights.submit`.
+recorded as a breaker failure instead of a released probe. Owner: `SingleFlight.submit`.
 
 **A full clear invalidates flight by flight.** `invalidateAll` removes each key's flight through
 `invalidate(String)` instead of one table-wide clear. Caffeine reports the explicit removal of a live
@@ -4441,7 +4892,7 @@ concurrently with the clear — after the per-key traversal passed its key — w
 `shutdownNow` discarded its queued task without completing the future and every thread joining it
 blocked forever, with a HALF_OPEN probe still reserved. Per-key removal also leaves a load elected
 after the traversal running, which matches `invalidatePrefix`: its stamp outranks the clear's, so its
-fill is legitimate. Owner: `LoadFlights.invalidateAll`, `invalidate`.
+fill is legitimate. Owner: `SingleFlight.invalidateAll`, `invalidate`.
 
 **Shutdown fails every live flight.** Spring destroys `SingleFlight` before
 `interruptibleLoadExecutor`, but the executor's `shutdownNow` drains queued tasks without completing
@@ -4460,7 +4911,7 @@ never be committed, and running the reader only spent a downstream query during 
 election's own shutdown withdrawal also completes the inserted candidate exceptionally, not only
 removes it and releases the probe: a follower could observe that candidate between the insertion
 and the removal and join a future no leader would ever finish. The previous shape had no close
-path. Owner: `LoadFlights`.
+path. Owner: `SingleFlight`.
 
 **One dedup table carries one payload shape.** The single-key and batch read paths both submit
 `VersionedValue` carriers. They share one dedup table, so a single-key read and a batch read
@@ -4470,7 +4921,7 @@ carrier and cached that; sharing the carrier also gives the follower the leader'
 stamp (the stamp is the value's lower bound, not the joiner's later allocation). Owner:
 `HotKeyCache.loadAndCache` (batch).
 
-Owner: `LoadFlights`, `HotKeyCache` (`dropLocal`, `dropAndBroadcastInvalidate`,
+Owner: `SingleFlight`, `HotKeyCache` (`dropLocal`, `dropAndBroadcastInvalidate`,
 `putThrough`, `putLocal`, `refresh`).
 
 ---
@@ -4546,7 +4997,7 @@ version guard, so both were ruled out. Owner: `BroadcastBuffer.put`, `HotKeyCach
 **Shutdown drains the last deferral window synchronously.** `BroadcastBuffer` is destroyed before
 `zetaSendExecutor`, whose own destroy drains for a bounded window; an asynchronous handoff on the
 way out could still race that budget. `destroy()` swaps the pending map and sends inline, so the
-last window (up to `flush-delay-ms`) is not lost on restart. A broker failure during that drain still
+last window (up to `flush-delay-ms`) is not lost on restart. A transport failure during that drain still
 drops the batch — the buffer is lossy and the sync plane is at-most-once. Owner:
 `BroadcastBuffer.destroy`.
 
@@ -4560,13 +5011,13 @@ as soon as its send returns. Chunks are submitted in iteration order, but per-ke
 version-guarded and order-independent. Owner: `BroadcastBuffer.submitSendChunks`,
 `BroadcastBuffer.SendItem`.
 
-**A broker send failure is counted where the batch is sent.** `CacheSyncPublisher.publishSync`
-returns `false` on a broker error instead of logging one WARN per message, and
+**A send failure is counted where the batch is sent.** `CacheSyncPublisher.publishSync`
+returns `false` on a transport error instead of logging one WARN per message, and
 `BroadcastBuffer.send` sums the failures and emits one WARN per executor chunk. Before this rule
 the publisher swallowed each exception and logged it with a full stack trace, while the public
 broadcast methods returned `void`; a 1,024-key chunk produced 1,024 WARNs, and
 `BroadcastBuffer.sendFailureCounter` stayed at zero because the catch around the void calls could
-never fire. The `zeta.stall.broadcast_storm.stopped.total` meter therefore missed a real broker
+never fire. The `zeta.stall.broadcast_storm.stopped.total` meter therefore missed a real transport
 outage while the log flooded. Invalidation publishes are one message each and log one WARN on
 failure; their volume counter stays in the publisher. Owner: `CacheSyncPublisher.publishSync`,
 `publishDeduped`, `BroadcastBuffer.send`.
@@ -4583,10 +5034,10 @@ so chunk order adds no ordering requirement. Owner: `BroadcastBuffer.submitSendC
 `BroadcastBuffer.submitSendChunk`.
 
 **The batch is the unit of work, and it is reduced before anything is applied.** The receive side
-does not preserve an origin's send order: `zeta.sync.concurrent-consumers` defaults to three AMQP
-consumers that deserialize and submit concurrently, and the publisher uses separate channels per
-message type, so even one origin's `[REFRESH v10, PUT v5]` can reach the dispatcher with the PUT
-first. `KeyDispatcher` therefore hands a key's whole granted batch to
+does not preserve an origin's send order: `zeta.sync.concurrent-consumers` defaults to three
+dispatcher lanes that deserialize and submit concurrently, and the publisher submits each message
+type independently, so even one origin's `[REFRESH v10, PUT v5]` can reach the dispatcher with the
+PUT first. `KeyDispatcher` therefore hands a key's whole granted batch to
 `Batch.reduce`, and the handler keeps only its highest-version message: the
 final state of a key is decided by that one message, so every message it covers would be applied
 and immediately overwritten. Reducing first means a superseded PUT never pays its payload
@@ -4651,7 +5102,7 @@ after each key's `compute` returns, because a contended bin can retry the remapp
 counter incremented inside it over-reports `afterClear`. Only an entry that was still live counts: an
 entry past its hard deadline is removed and its warm task cancelled, but the clear did not take a
 servable value away, and counting it inflated `afterClear` by every expired resident the sweep walked
-past. The refusal path is one call — `fallbackEvict(SyncMessage)` — instead of rebuilding a batch,
+past. The refusal path is one call — `fallbackEvict(SyncEvent)` — instead of rebuilding a batch,
 a `Batch.Clear`, a `TreeSet` of stamps and a `ClearMarks` for a single message. Owner:
 `CacheSyncListener.onDispatchRejected`, `DefaultSyncContext.fallbackEvict` /
 `dispatchClearFallback`, `sweep`.
@@ -4746,7 +5197,7 @@ propagating, and an `InterruptedException` found in the cause chain restores the
 flag.
 
 **No I/O while holding a Caffeine bin lock.** The load runs outside the mapping function;
-`compute` only stores the already-loaded value. A loader or broker call inside `compute` would
+`compute` only stores the already-loaded value. A loader or transport call inside `compute` would
 hold a per-bin lock across network latency and serialize every key hashing to that bin. This is
 why the read path takes its stamp before the load and commits afterwards.
 
@@ -4810,7 +5261,7 @@ reconciles the ring from its health view in its lock-free pre-check, immediately
 ownership probe). The common fast
 path (the start node is alive) allocates nothing; a walk that starts on a dead node allocates one
 `long[]` bitmap indexed by physical node, so each distinct node is probed at most once regardless
-of cluster size. Owner: `HashRing`, `ClusterHealth`, `KeyReporterImpl`.
+of cluster size. Owner: `ConsistentHashRing`, `ClusterHealth`, `KeyReporterImpl`.
 
 **Inspection reconciles before listing when a health view is wired.** `/actuator/hotkeyring` calls
 `rebuildIfPossible` on every read when the endpoint has a health view. The reporter tide is the
@@ -4862,7 +5313,7 @@ Owner: `HeavyKeeper`, `HotKeyCache`.
 `CALLER_RUNS` is honoured **only** on `hotKeyExecutor`. On the load pool the caller would block
 inside SingleFlight's mapping function while holding a Caffeine bin lock, and `orTimeout`'s
 interrupt would land on the business thread. On the send pool the caller is the commit thread,
-so a saturated broker would stall transaction commit — the exact failure the deferral exists to
+so a saturated transport would stall transaction commit — the exact failure the deferral exists to
 prevent. Configuring `CALLER_RUNS` there is ignored with one startup WARN, never silently
 downgraded.
 
@@ -4906,7 +5357,7 @@ timeout into a loaded value. One guarded `state` reference carries the phase —
 running thread → null — so the interrupt and the task exit are mutually exclusive, the supplier is
 released when `run()` takes it or a cancellation clears the phase, and each task costs one object
 instead of three fields, and the budget is stored once in nanoseconds so the time unit is not
-retained as a second field. Owner: `InterruptingAsync`, `LoadFlights`.
+retained as a second field. Owner: `InterruptingAsync`, `SingleFlight`.
 
 **The refresh semaphore must stay below the load pool.** Background refreshes and read-miss
 loads share `interruptibleLoadExecutor`, so a `refresh-max-pools` value at or above the pool's
@@ -4918,8 +5369,8 @@ while providing none. Owner: `ZetaProperties.effectiveRefreshMaxPools`, `ZetaAut
 
 **The load and send pools have their own size knobs.** Both inherit the shared
 `executor-*-size` defaults, but a slow data source needs a wider load pool while the send pool's
-queue capacity is the bound on RabbitMQ channel consumption. Sharing one pair meant widening the
-load pool also enlarged the send pool and pushed more channels at the broker; the
+queue capacity is the bound on frames in flight per session. Sharing one pair meant widening the
+load pool also enlarged the send pool and pushed more frames at the transport; the
 `load-executor-*` and `send-executor-*` overrides keep the two decisions independent. `0` is the
 inheritance sentinel, and each effective pair is validated before a pool is constructed. Owner:
 `ZetaProperties`, `ZetaAutoConfiguration.newPool`.
@@ -4928,7 +5379,7 @@ inheritance sentinel, and each effective pair is validated before a pool is cons
 discards queued INVALIDATE/PUT broadcasts that were submitted after a committed transaction — the
 other nodes keep stale entries until the hard TTL for no reason. `zetaSendExecutor` therefore uses
 `ElasticThreadPool.shutdownGracefully()`: stop admission, await termination for three seconds, and
-only then force the remainder. The budget is short enough that a wedged broker cannot delay
+only then force the remainder. The budget is short enough that a wedged stream cannot delay
 shutdown indefinitely. Owner: `ElasticThreadPool.shutdownGracefully`,
 `ZetaAutoConfiguration.zetaSendExecutor`.
 
@@ -5067,9 +5518,9 @@ leave a chain queued past the shutdown call.
 
 **Control plane and data plane do not share a scheduler.** On the Worker, heartbeat emission
 runs on a dedicated single-thread `workerControlScheduler`; `hotKeyScheduler` keeps the data-plane
-work that performs synchronous AMQP sends (stale-eviction broadcasts). Sharing one pool let a broker stall plus a
+work that performs synchronous transport sends (stale-eviction broadcasts). Sharing one pool let a stalled session plus a
 mass-cooling wave occupy every thread, starving the heartbeat and making Apps evict a healthy
-Worker from the ring — the connection-level isolation already in place was defeated at the thread
+Worker from the ring — the plane-level isolation already in place was defeated at the thread
 level.
 
 **A maintenance tick is registered only when its collaborator exists.** The optional references
@@ -5123,8 +5574,8 @@ sentinel the admission filter declines looks like "no new value", which silences
 re-runs the body on every stale read throughout the outage.
 
 **The refresh bypass is keyed by the resolved plan, not by a method signature.** A reflective
-refresh that can only invoke a proxy arms `ThreadLocal<RefreshBypass>` so the inner advice call
-reaches the body instead of serving the entry being replaced. The old marker stored the target and
+refresh that can only invoke a proxy records a `RefreshBypass` for the refreshing thread so the
+inner advice call reaches the body instead of serving the entry being replaced. The old marker stored the target and
 two `Method` views and compared them with `BridgeMethodResolver` plus an exact parameter-type
 array. An interface never generates a bridge, and a multi-level generic hierarchy
 (`Base<T> → Mid<N extends Number> → Leaf(Long)`) can make the proxy's reported view and the plan's
@@ -5137,27 +5588,120 @@ while the call resolved the implementation table — compares both `specific` me
 `ZetaCacheInterceptor.invoke`, `RefreshBypass`, `PlanResolver.sameMethod`,
 `AnnotatedWarmLoaderBinder.AnnotatedWarmLoader`.
 
+**The bypass marker is a per-thread map entry, not a thread-local.** Every cached read has to ask
+"is this call the refresh I am running?", and a `ThreadLocal` answers that question by writing to
+the asking thread: `get()` installs a null-valued `ThreadLocalMap` entry on every request thread
+that reads while a refresh is in flight anywhere in the JVM, and `remove()` then deletes it, so one
+background refresh charged unrelated request threads a map insert, an array probe and — once the
+table filled — an `expungeStaleEntry` sweep on the read path. The marker now lives in a
+`ConcurrentHashMap<Thread, RefreshBypass>` keyed by the calling thread, which reads nothing into
+the caller's own state, and the process-wide in-flight counter keeps the lookup off the steady
+state entirely: with no refresh running, a hit never touches the map. The marker is still one-shot
+(consumed by the advice call it describes) and still restores the previous marker, so a nested
+refresh of another method does not drop the outer bypass. Owner: `ZetaCacheInterceptor.BYPASSES`,
+`ZetaCacheInterceptor.invokeBypassingCache`, `ZetaCacheInterceptor.consumeBypass`.
+
+**A `Map` default key is encoded by its entries.** A `Map` is not an `Iterable`, so the encoder's
+fallback rendered it as `o<len>:<toString>`; `Map.of("a", 1)` and `Map.of("a", "1")` then shared
+`o5:{a=1}` — one cache entry serving an `Integer` to a caller that asked for a `String` — and the
+entry order of an immutable map is unspecified, so a synced put on one node and a cross-node
+invalidation on another could address different keys for the same map. A `Map` now takes `m[...]`
+with each entry encoded as `key=value` and the encoded entries sorted, which is order-independent,
+type-preserving and self-delimiting: a value containing `,` or `=` cannot be mistaken for another
+entry because every part carries its own tag and length. A self-referential map is rejected by the
+same ancestor walk that already guarded arrays, sets and iterables instead of expanding until the
+stack overflowed. Owner: `DefaultKey.Encoder.appendMap`.
+
+**A key decoder accepts only the text its encoder writes.** `ScalarType` used the JDK parsers
+directly (`Integer.valueOf`, `new BigDecimal`, `UUID.fromString`), which accept `+5`, `05`, `-0`,
+`1e3` and an uppercase UUID. The encoder never writes those, so a decoded key was a physical key no
+`@ZetaInvalidate` could reproduce: the background loader re-stored the entry under the
+non-canonical shape it had just read, the invalidation wrote the canonical one, and the entry
+survived every removal until its TTL — a ghost value served for the rest of the window. Each type
+now parses a slice with the canonical grammar its encoder emits (`CanonicalInt.parseSignedLong`,
+`isCanonicalSignedDecimal`, a lowercase UUID walk, and `BigDecimal.toString()` equality), and the
+decoder no longer copies a token before rejecting it. Owner: `KeyEncoding.ScalarType`,
+`CanonicalInt`.
+
+**A `PLAIN` single value that is an array keys by content.** `PLAIN` appended the value with string
+concatenation, so an array argument produced `users:[I@1b6d3586` — the identity hash of one array
+instance on one JVM. The same logical argument missed on every call and after every restart, and no
+invalidation could name the entry. An array has no scalar text form to append, so a `PLAIN` single
+value that is an array now takes `DefaultKey`'s type-locked content encoding
+(`users:[aI[I:1,I:2]]`) while every other value keeps the plain text. Owner:
+`KeyEncoding.encodeSingle`.
+
+**A guard that only compares parameters compiles to a predicate.** `#id != null` is the most common
+`condition`/`unless` in practice, and it was evaluated by the SpEL interpreter on every call: the
+read built a `Root`, a `ZetaEvaluationContext` and a `TypedValue` for an expression whose whole
+answer is `args[0] != null`, then walked the AST, resolved the variable through the slot table,
+boxed the operand and coerced the result to `Boolean`. `CompiledExpression` now recognizes the
+whole-AST shapes whose SpEL answer equals a direct argument test — `#x != null`, `#x == null`, a
+`boolean`/`Boolean` parameter alone, `!#x` on a primitive `boolean`, and `&&` chains of those — and
+answers them from the argument slot. `needsGuardContext()` reports whether the SpEL path is still
+needed, so a read whose key is a plain argument builds no context at all. Any other guard keeps the
+interpreter, so a recognized predicate can never change a guard's meaning. Owner:
+`CompiledExpression.extractPredicate`, `CompiledExpression.needsGuardContext`.
+
+**Post-body expressions read the arguments the caller passed.** A write resolved a result-independent
+key before the body but evaluated `unless`, a result-dependent key and the write-time TTLs against
+the live argument array after it returned, and an invalidation did the same for an after-the-body
+removal. A body that sorts or zeroes an array parameter in place — the ordinary shape for a batch
+API — therefore changed the answer: the guard saw values the caller never passed, so an entry was
+stored although the caller's own condition vetoed it, and a key resolved after the body could
+address an element the body had already replaced. `CachePlan.Write` and `CachePlan.Invalidate` now
+carry `snapshotBeforeBody`, computed at resolution from the phases that actually read an argument,
+and the interceptor copies the array before `proceed()` — the same rule the read path already
+applied for a retained refresh loader. A method whose after-body work reads no argument pays no
+copy. Owner: `CachePlan.Write`, `CachePlan.Invalidate.of`, `ZetaCacheInterceptor.write`,
+`ZetaCacheInterceptor.invalidate`.
+
+**One declaration owns a bean's defaults; sibling interfaces must agree.** Two interfaces that both
+declare `@ZetaConfig` used to compete attribute by attribute through a mask (`ConfigMask`,
+`applyMask`, `namespaceProjection`, `intersectAgreed`, ≈250 lines) that removed whatever the method
+itself declared and took `prewarm`/`keepWarm`/`keyFormat` from the sibling that owned the method's
+`cache`. The mask was derived from the winning verb, so the same type pair meant different things
+depending on which method resolved: a method that happened to declare `hardTtl` hid a genuine
+disagreement in the interfaces and the neighbouring method then failed, and the projection was
+subtle enough that `mergeConfig(base, config)` preferring its primary argument made a class-level
+`cache` shadow the interface's own, so every sibling looked like it owned the same namespace — an
+interface declaring `cache = "a", prewarm = LOCAL` either failed startup for a method that never
+used its namespace or lent that `prewarm` to a `"b"` entry. The rule is now structural and per type
+pair only: maximal sibling declarations must be equal (`nothing` is not equal to a value), a
+disagreement fails startup with both interfaces and the owner named, and no method attribute can
+mask it. An explicit `@ZetaConfig` on the implementing type ends the interface competition
+altogether — that declaration is the bean's whole default set — so an intended split has one
+declared owner instead of a per-method mask. Owner: `PlanResolver.resolveConfig`,
+`PlanResolver.resolveInterfaceConfig`.
+
+**One class is scanned once.** Two callers that missed the plan table at the same time both walked
+the interface graph, compiled every annotated method's SpEL, merged the same warm specs and staged
+the same key-format declarations; `putIfAbsent` published one table and dropped the other scan's
+work, but both scans had already paid for it, and the loser's warm-spec merge ran against a
+registry the winner had just changed. A transient per-class lock now serializes the first scan and
+is removed as soon as the table is published, so the lock lives as long as the scan, not as long as
+the class. Owner: `PlanResolver.lookupOrScanPlanTable`, `PlanResolver.scanUnderLock`.
+
 **A failed scan publishes no warm loader and no half-registered contract.** `readPlan`/`writePlan`
 collect their namespace contract into the scan's `BuiltPlans` instead of registering it, and
-`scanRoots` publishes the batch only after every group of that class has resolved and
-`publishWarmSpecs` has accepted the warm specs: a later method's condition, key, TTL or
-permanent-sync failure used to leave an earlier method's TTLs and triggers in the registry, so a
-namespace no plan served still carried a TTL regime and prewarm trigger. `publishWarmSpecs`
-validates the whole batch against the existing map under one lock and only then writes it into an
-insertion-ordered map: a second warmed method that conflicts with another class used to be stored
-before the conflict surfaced, and concurrent scans could interleave two partial publications. The
-registry's trigger merge runs before its TTL write for the same reason — a conflicting trigger must
-not record the namespace's baseline. The scan’s key-format declarations are staged the same way:
-`NamespaceKeys.Staging` records what each namespace resolved to and publishes nothing until
-`scanRoots` has accepted every group and every warm spec, so a method whose key expression fails
-after its namespace was registered no longer leaves that namespace in the registry with a format
-no plan uses — `MethodResolution.encoding` used to write `NamespaceKeys.byName` directly during
-the build. The commit re-resolves each staged entry under the registry lock and fails when a
-concurrent registration moved a pinned namespace’s format. The publication is atomic for a scan
-that fails validation, not for a registry rejection inside the batch: `registerAnnotatedNamespace` still writes contract by
-contract, so a conflicting trigger on the second of three contracts leaves the first behind. Owner:
-`PlanResolver.scanRoots`, `PlanResolver.BuiltPlans`, `PlanResolver.PendingContract`,
-`PlanResolver.publishWarmSpecs`, `NamespaceKeys.Staging`,
+`scanRoots` publishes the batch only after every group of that class has resolved: a later method's
+condition, key, TTL or permanent-sync failure used to leave an earlier method's TTLs and triggers
+in the registry, so a namespace no plan served still carried a TTL regime and prewarm trigger. The
+scan’s key-format declarations are staged the same way: `NamespaceKeys.Staging` records what each
+namespace resolved to and publishes nothing until `scanRoots` has accepted every group and every
+warm spec, so a method whose key expression fails after its namespace was registered no longer
+leaves that namespace in the registry with a format no plan uses — `MethodResolution.encoding` used
+to write `NamespaceKeys.byName` directly during the build. `commitScanState` then makes the two
+publications one step: it validates the warm batch against itself and the published loaders under
+the warm-spec lock, commits the key-format staging while still holding it, and only then merges the
+warm specs. A commit failure (a concurrent registration moved a pinned namespace’s format) leaves
+neither a loader nor a format behind, where publishing the warm specs first left the loader batch
+for a scan whose key-format commit then failed. The publication is atomic for a scan
+that fails validation, not for a registry rejection inside the contract batch:
+`registerAnnotatedNamespace` still writes contract by contract, so a conflicting trigger on the
+second of three contracts leaves the first behind. Owner:
+`PlanResolver.scanRoots`, `PlanResolver.commitScanState`, `PlanResolver.BuiltPlans`,
+`PlanResolver.PendingContract`, `NamespaceKeys.Staging`,
 `NamespacePolicyRegistry.registerAnnotatedNamespace`.
 
 **An `eachKey` single argument avoids the SpEL context.** A `key = "#ids"` invalidation with
@@ -5165,8 +5709,11 @@ contract, so a conflicting trigger on the second of three contracts leaves the f
 just to read one argument. `Invalidate.Operation` records the argument slot when the expression is
 a whole variable (and not a varargs tail), so resolution reads `args[index]` directly; only an
 expression with a receiver or `#result` still needs a context. Expansion also returns a one-element
-`List.of(...)` without allocating a `LinkedHashSet`, iterates a reference array directly, and a
-one-element `Set` skips the temporary encoded-part list and sort. `Key` no longer copies an erased
+`List.of(...)` without allocating a `LinkedHashSet`. The typed loops for `Object[]`, `long[]`,
+`int[]` and a random-access list are gone: they were four copies of the same
+empty/single/set/cap sequence, kept to save the boxing `Array.get` charges the other array shapes
+already paid, and every copy had to restate the cap and the null rule — the drift the shared
+`addKey` removes on a path that runs once per declared batch removal, never per read. `Key` no longer copies an erased
 array into its declared component type: every reference array encodes as `aO`, and PLAIN forbids
 array keys, so the copy changed no output byte. Owner: `CachePlan.Invalidate.Operation`,
 `CachePlan.Key`, `DefaultKey.collection`.
@@ -5329,17 +5876,29 @@ one interface never merge. Owner: `PlanResolver.getSpecificMethod`,
 
 **Class defaults are an attribute-wise fallback, and only applicable roots contribute.** `@ZetaConfig`
 supplies the namespace, the two TTLs, the warming triggers and the key format, and a method
-attribute always overrides it. A class root merges its superclass chain nearest first, then the
-interfaces that carry the group’s views: a class implementing two unrelated business interfaces
-must not let the first interface’s `@ZetaConfig(cache = "a")` lend its namespace to a method
-declared on the second interface, whose own `cache = "b"` would otherwise be ignored. A method only
-the class declares has no interface view, so every implemented interface contributes under the
-class’s own attributes. Within the interface graph only maximal declarations compete — a
+attribute always overrides it. A class root merges its superclass chain nearest first, and that
+chain is the whole answer as soon as one of its types declares `@ZetaConfig`: an explicit
+declaration on the implementing type owns the bean's defaults, so the interfaces it implements
+cannot fail its startup and none of their attributes applies. Only a class that declares none takes
+its defaults from the interfaces that carry the group’s views, so a class implementing two
+unrelated business interfaces still does not let the first interface’s `@ZetaConfig(cache = "a")`
+lend its namespace to a method declared on the second interface, whose own `cache = "b"` would
+otherwise be ignored. A method only the class declares has no interface view, so every implemented
+interface competes there. Within the interface graph only maximal declarations compete — a
 sub-interface dominates its parents — and either one maximal declaration answers or several that
-resolve to the same effective configuration do; two that set the same attribute to different values
-fail resolution instead of taking the first one the scan reaches, which is the same ambiguity rule
-as the verb comparison. Within one declaration the annotations merge attribute by attribute, nearest
-first: a subclass may set only `hardTtl` and inherit the parent’s `cache`, instead of
+are equal do; two that differ in any attribute fail resolution instead of taking the first one the
+scan reaches, which is the same ambiguity rule as the verb comparison. The disagreement is a
+property of the type pair, so no method attribute hides it: the mask that used to drop the
+attributes a method declared made one pair mean different things for two methods, let a
+method-level `hardTtl` silence a conflict its neighbour then hit, and left a class-only
+`@ZetaCached(cache = "combined")` under interfaces naming `users` and `orders` to be decided by a
+namespace projection instead of by its author. When such a split is intended, `@ZetaConfig` on the
+implementing type settles it — that is the declaration the startup error asks for. Within one
+declaration the annotations merge attribute by attribute,
+nearest first: two composed annotations that carry `@ZetaConfig` at the same meta-distance merge the
+same way, and a disagreement on one attribute fails startup instead of the first annotation in
+`MergedAnnotations` order silently winning; the single-annotation case stays allocation-free. A
+subclass may set only `hardTtl` and inherit the parent’s `cache`, instead of
 `MergedAnnotations.get` returning the child’s single annotation with an empty `cache`. Starting at
 the declaring class lost a default on a subclass: an inherited `@ZetaCached(key = "#p0")` on
 `BaseService` resolved against `BaseService`, never saw `@ZetaConfig(cache = "orders")` on
@@ -5570,10 +6129,20 @@ the invocation owns that array and the caller
 cannot mutate it. When an argument is itself an array, the read snapshots the argument array and
 every array reachable from it once the `condition` admits the call — a rejected call never reaches
 the key or the loader, so it must not pay the copy — and binds the loader to that snapshot; the
-condition and the key keep reading the invocation's own array, so both see one view. The loader
+condition and the key keep reading the invocation's own array, so both see one view. The snapshot
+point is settled per plan: a soft window can arm a refresh after the caller returns, so an array
+signature with a soft window is copied before `zeta.get`; a constant `softTtl = -1` guarantees no
+background refresh, so the copy waits for `load` and happens before `proceed()` — or is skipped when
+no post-body expression reads the arguments — leaving a hit with zero copies. The loader
 does not share the pre-body context in that case: that context is bound to the array the body
 receives, so a post-body `unless` or a lazily evaluated TTL would read whatever the body wrote into
-it while a refresh of the same key read the snapshot. The traversal inspects a
+it while a refresh of the same key read the snapshot. A refresh invokes the target with a fresh copy
+of the retained snapshot, so a body that sorts or overwrites an array in place cannot poison the
+next refresh, and a foreground miss under a disabled soft window snapshots before the body for the
+same reason. The plan's `mayContainArray` resolves an erased `Object`/`Cloneable`/`Serializable`
+parameter against the scanned bean class, so a generic `findById(ID)` specialized to `Long` is
+known to be scalar and pays no snapshot scan on every read; an unresolved type variable stays
+conservatively array-bearing. The traversal inspects a
 reference array element by element instead of trusting its declared component type: an
 `Object[]`/`Object...` has component type `Object` even when its elements are arrays, so a
 component-type test copied only the outer level and a refresh observed the caller's later mutation
@@ -5581,9 +6150,7 @@ of a nested `byte[]`. Each source array is cloned once and recorded by identity 
 are visited, so a repeated array resolves to its existing clone and a self-referential graph such
 as `Object[][] a; a[0] = a` keeps its cycle instead of overflowing the stack or expanding without
 bound; a flat argument list, and a reference array whose elements are not arrays, allocate no
-identity map. The snapshot is taken on the cache-admitted path before the body, not in `load`: a
-soft-expired hit arms a refresh through the loader without ever calling `load`, so deferring the
-copy would let that refresh observe a post-call mutation. A non-array mutable argument is still
+identity map. A non-array mutable argument is still
 shared, which is why a method whose body
 depends on mutable or request-scoped state must not declare a soft TTL. The one-shot advice chain
 field holds only that chain and is thread-confined to the invocation thread: the foreground `load`
@@ -5602,6 +6169,16 @@ written only by that thread: another thread can only ever observe the owner or `
 so the identity test alone separates the foreground thread from every other one, and the owner
 observes its own clear by program order. Owner:
 `ZetaCacheInterceptor.ReadLoader`, `ParameterBindings.snapshot`.
+
+**The failure this closes (a refresh that corrupts its own input).** `ReadLoader.invokeTarget`
+passed the retained snapshot straight to the body, and `ParameterBindings.pack` returns the same
+array when the reported shape already matches, so a body that sorted or overwrote an array in place
+mutated the snapshot: the first refresh returned the pre-call value and every later refresh loaded
+from the mutated one. The same missing isolation let a miss under `softTtl = -1` evaluate `unless`
+or a dynamic TTL against the array the body had just rewritten. The target now receives a fresh
+copy on every refresh, and a disabled soft window snapshots before `proceed()` on a foreground
+miss. Owner: `ZetaCacheInterceptor.ReadLoader.invokeTarget`, `ZetaCacheInterceptor.ReadLoader.load`,
+`CachePlan.Read.of`, `ParameterBindings.of`.
 
 **A custom `MethodInvocation` may report a null argument array.** Spring's
 `ReflectiveMethodInvocation` reports an empty array, but the AOP Alliance interface does not require
@@ -5857,23 +6434,70 @@ reader runs on its thread with no published flight (design decisions: read path)
 contract. Owner: `CachePlan.readPolicy`, `ZetaCacheInterceptor.ReadLoader`,
 `HotKeyCache.loadAndCache`.
 
+**A fresh hit is served before the loader exists.** Every annotated read used to build its
+`ReadLoader` — the plan, the target, the class, the argument view, the thread, the one-shot chain —
+hand it to `get`, and drop it in `finally`, on the path where L1 already held a fresh value and no
+body could run: one allocation per served read, plus a `ParameterBindings.snapshot` for an
+array-capable signature under a soft window and, for a dynamic TTL, a rebuilt `GetPolicy` with two
+suppliers. `HotKeyCache.getIfFresh` answers that case from the entry: it probes L1, applies the same
+hard-expiry eviction and soft-expiry test `get` applies, and records the same request hit and the
+same access count. The counting is the load-bearing part — a probe that stayed silent would make
+every hit of a genuinely hot key invisible and the key would cool while still hot, so the probe
+exists next to `peek`, which is stats-quiet, rather than replacing the read path with it.
+`ZetaCacheInterceptor` holds the engine directly: `ZetaAnnotationAutoConfiguration` is gated on the
+`HotKeyCache` bean, so the advice never exists without it. A miss and a soft-expired entry both
+answer `null` and fall through to the unchanged full path, so stale-while-revalidate, SingleFlight
+and the caller-affine body keep working exactly as before. Owner: `HotKeyCache.getIfFresh`,
+`ZetaCacheInterceptor.read`.
+
+**The fresh-hit probe never reaches the facade.** `Zeta` has no partial read: its read surface is
+`get` (loads, refreshes, counts hit or miss) and `peek` (serves the resident value without loading,
+refreshing or counting). A public partial read has no correct standalone use — a caller that stops
+at `null` counts the hits and none of the misses, inflating the hit rate, and reports a
+stale-but-servable entry as absent, losing the availability `get` provides while it refreshes
+behind the caller; a caller that answers `null` with `get` should have called `get` in the first
+place. The name states the predicate, `fresh` (inside the soft window), not `present`: a resident
+past its soft deadline is present and still answers `null`, whereas Caffeine's `getIfPresent` would
+serve it. A cache-only `get` overload cannot replace the probe either: `readThrough` counts a miss
+whenever it cannot serve — with no source it still increments `requestMisses` and resolves to
+`null` — so the read that follows would count the same miss twice, and under the default
+`SOFT_REFRESH` a `get` without a loader serves the stale value and skips the refresh entirely. A
+dynamic TTL would also rebuild the `GetPolicy` and its two suppliers before the hit is known to
+need neither. Owner: `Zeta`, `HotKeyCache.getIfFresh`.
+
 **The batch read honours the same thread affinity.** `getAll` resolves the TTL overrides once for
-the whole call and rebuilt the caller's policy through `GetPolicy.of`, which hard-coded
+the whole call and rebuilt the caller's policy through `GetPolicy.create`, which hard-coded
 `callerRunsLoader = false`. A caller that asked for a caller-affine reader got every miss dispatched
 to the load executor — losing its transaction, security context and MDC — and a batch read inside a
 read-write transaction wrote values that a concurrent reader could observe before the transaction
 decided. The rebuild now carries the flag; `HotKeyCache.loadAndCache(List…)` loads each miss on the
 calling thread, one key at a time, with same-key deduplication intact, and isolates the load inside a
-read-write transaction instead of storing it. Owner: `DefaultZeta.getAll`, `GetPolicy.of`,
+read-write transaction instead of storing it. Owner: `DefaultZeta.getAll`, `GetPolicy.create`,
 `HotKeyCache.loadAndCache`.
 
-**A soft-expired hit serves stale on the annotation path.** Because every annotated read hands the
-body to `get` as a loader, `SOFT_REFRESH` applies: the entry is served while one background
-refresh runs behind the caller. The refresh goes through the loader's `reload` entry point — the
-interceptor's reflective invocation, never `proceed()` — so the foreground load and the refresh stay
-separate even when the executor runs the refresh inline on the calling thread (see _Annotations_).
-A call without a loader (`HotKeyCache.peek`) cannot arm that refresh; it is a raw L1 probe, so it
-serves whatever value is resident.
+**A soft-expired hit serves stale on the annotation path.** Because a missing or soft-expired
+annotated read hands the body to `get` as a loader, `SOFT_REFRESH` applies: the entry is served while
+one background refresh runs behind the caller. The refresh goes through the loader's `reload` entry
+point — the interceptor's reflective invocation, never `proceed()` — so the foreground load and the
+refresh stay separate even when the executor runs the refresh inline on the calling thread (see
+_Annotations_). The fresh-hit probe answers `null` for a soft-expired entry precisely so that this
+path is the one that serves it. A call without a loader (`HotKeyCache.peek`) cannot arm that
+refresh; it is a raw L1 probe, so it serves whatever value is resident.
+
+**A disabled soft window returns the stale entry instead of refreshing it.** `softTtl = "-1"` is the
+declaration a method uses when its body depends on state a background thread does not have — a
+transaction, a security context, a `ThreadLocal` — so the stale policy for that plan is
+`StalePolicy.RETURN`: the entry is served while it is hard-live, and no load is scheduled. The
+decision belongs to the policy, not to the entry: the entry may have been written by another
+declaration (`@ZetaPut`, `zeta.put`, a sibling read with a real window, a peer's soft-close), and
+`SOFT_REFRESH` would hand _this_ method's loader to the refresher on the next read of that key. The
+plan already assumed the weaker guarantee — `CachePlan.Read.of` skips the pre-`get` argument copy
+when the window is disabled, because no retained loader can outlive the call — so a refresh armed
+through that policy also ran with an argument array the plan had chosen not to snapshot. A
+programmatic `GetPolicy` is unaffected: its `stalePolicy` and its `softTtl` are orthogonal knobs, and
+`TtlPolicy.resolveRefreshSoftTtl` still reads a `-1` override on a refresh it does run as "close the
+window afterwards". Owner: `CachePlan.readPolicy`, `PlanResolver.TtlPair.readPolicy`,
+`ZetaCacheInterceptor.ReadLoader.readPolicy`.
 
 A business failure travels as the `BodyFailure` sentinel, so the annotation layer keeps it
 distinct from a source failure, and an engine-internal failure fails fast instead of degrading to
@@ -5905,8 +6529,8 @@ expression path. An expression that reads none of that state — `T(TenantContex
 `T(java.lang.Math).max(1, 2)` — is resolved against the resolver's read-only empty context, so a
 key of that shape builds no `Root`, `TypedValue` or `ZetaEvaluationContext` per call; only an
 expression that references a variable, the root, a bean or an implicit root member keeps the phase
-context. The empty context carries the same type locator, converters and resolvers, so the value
-and the failure mode are identical. A non-canonical name such as `#p01`, `#accountId` or `#page` is
+context, and the root object itself is built only when the tree reads it. The empty context carries
+the same type locator, converters and resolvers, so the value and the failure mode are identical. A non-canonical name such as `#p01`, `#accountId` or `#page` is
 only ever a variable name, never an index reinterpretation.
 
 Empty means the canonical `DefaultKey` encoding of the arguments: `[]` for none, otherwise typed,
@@ -5994,6 +6618,18 @@ defensive copy. SpEL resolves `#root.x` to `getX()`, so a missing or misnamed ac
 evaluation time, on the one expression that uses it. `#root.args` is a defensive copy; the empty
 argument array is immutable and is returned as-is.
 
+**The root object is built only for an expression that reads it.** `CompiledExpression.AstInspector`
+already walks every node to validate variables, so it also records whether the tree names
+`#root`/`#this` or accesses an implicit root member; each plan aggregates the flag into `needsRoot`.
+A parameter-only, `@bean` or `#result` expression is evaluated with `TypedValue.NULL` as the root
+and allocates neither the `Root` nor its `TypedValue`; the context still binds variables and the
+result. `bindResult` replaces a copy constructor, so the post-body phase reuses the one context
+instead of allocating a second, and the warm loader's result-only context (`forResult`) carries no
+root or parameter table. The failure this closes: every SpEL-backed hit allocated three or four
+short-lived objects for a root no expression read. Explicit `#root` paths still build it, so the
+five-property contract above is unchanged. Owner: `CompiledExpression.AstInspector`,
+`CachePlan.needsRoot`, `ZetaEvaluationContext.create` / `bindResult` / `forResult`.
+
 **`unless` is the store veto on both storing verbs.** On `@ZetaCached` it runs inside the loader's
 `isCacheable` after the body returned the value; on `@ZetaPut` it runs after the body returned and
 before the `put`. Either way it evaluates at most once per load with `#result` bound; a `null`
@@ -6008,15 +6644,24 @@ default — and the constant value supplies its own `LongSupplier`; a digits-onl
 unsuffixed decimal through `Integer.parseInt`, so the fallback only produced an obscure parse
 failure). A whole numeric SpEL literal (`60000L`, `1e3`) is read from the AST root and folded the
 same way, through the same clamp, so it also takes the permanent-synced startup check instead of
-degrading to a runtime evaluation. When both TTLs are constants the whole policy instance is
+degrading to a runtime evaluation. When both TTLs are **constants** the whole policy instance is
 prebuilt too: `GetPolicy` for a read and `PutPolicy` for a write. A plain annotated read or write
-therefore allocates no TTL supplier and no policy record. The permanent-synced write is deliberately
-excluded from the write prebuild so the `@ZetaPut` plan builder (`writePlan`) raises its specific
-startup failure instead of `PutPolicy.of`'s generic one. Anything else is compiled once and evaluated
-only when the engine builds, promotes, renews or soft-refreshes an entry — never on a plain hit. On
-a write, every TTL is evaluated after the body, once the result is non-null and not vetoed, except a
-synced dynamic hard TTL: that one is evaluated before the body and its value reused, because a
-permanent-synced configuration error must not follow the business side effect. A malformed
+therefore allocates no TTL supplier and no policy record. "Constant" is the guard, not "needs no
+invocation context": a type or static-method reference (`T(com.example.Ttl).millisUntilMidnight()`)
+is context-free but not constant, and the read side is allowed to prebuild on the weaker condition
+because its policy stores the expression as a lazy supplier — re-evaluated on the miss that creates
+the entry. The write side stores a value, so prebuilding it there folded the expression once while
+the bean was proxied: every later write reused that first answer, a `@ZetaPut` TTL that should move
+with the day or with live configuration stayed frozen for the process's lifetime, and a static method
+that needed runtime state failed application startup. `TtlPair.bothConstant` is therefore the
+write-side guard, and a non-constant write TTL goes through `Write.policy(context)` at each write —
+still without an evaluation context when the expression needs none. The permanent-synced write is
+deliberately excluded from the write prebuild so the `@ZetaPut` plan builder (`writePlan`) raises its
+specific startup failure instead of `PutPolicy.create`'s generic one. Anything else is compiled once
+and evaluated only when the engine builds, promotes, renews or soft-refreshes an entry — never on a
+plain hit. On a write, every TTL is evaluated after the body, once the result is non-null and not
+vetoed, except a synced dynamic hard TTL: that one is evaluated before the body and its value reused,
+because a permanent-synced configuration error must not follow the business side effect. A malformed
 expression or an unknown variable fails resolution; a negative
 result other than `-1`, a floating-point result, or a `BigInteger`/`BigDecimal` that is not exactly
 representable as a `long` fails evaluation with the role and method instead of silently becoming
@@ -6179,15 +6824,24 @@ bean factory. Owner: `ZetaCacheAdvisor`, `ZetaAnnotationAutoConfiguration`.
 **A collection key is encoded by content; a `Set` is canonicalised.** A `List` or other `Iterable`
 uses `l[...]` in iteration order; a `Set` uses `t[...]` with its encoded elements sorted, so
 `Set.of("a", "b")` produces the same physical key on every JVM despite the implementation's
-per-JVM hash salt, and a peer invalidation cannot silently miss. A `List` and a `Set` with the same
-elements remain distinct shapes. A collection above 1024 elements, a self-referential collection, or
-depth beyond the existing cap fails the call with a configuration error; before this branch a
-`List` fell through to `o<len>:toString`, so `("foo, bar", "baz")` and `("foo", "bar, baz")` inside
-an inline list could collide and a self-reference overflowed the stack. The depth cap, the ancestor
-check and the lazy chain allocation live in two shared helpers used by both the collection and the
-array encoder, so the two recursion shapes cannot drift. Owner:
-`DefaultKey.collection`, `DefaultKey.array`, `DefaultKey.enterContainer`, `DefaultKey.ensureAncestors`,
-`DefaultKey.part`.
+per-JVM hash salt, and a peer invalidation cannot silently miss. The sort compares the **encoded
+part text**, never the element values: the former homogeneous fast paths sorted `long`/`int`
+elements numerically and `String` elements by their own text, so `Set.of(2L, 10L)` encoded as
+`t[J:2,J:10]` where the sorted-part order is `t[J:10,J:2]`, and `Set.of("b", "aa")` as
+`t[s2:aa,s1:b]` where it is `t[s1:b,s2:aa]`. One encoder then held two contradictory canonical
+forms: a set that gained an element of another type fell back to the text order, and a key rebuilt
+from the documented protocol addressed a different entry than the same set read here, so a
+cross-node invalidation missed the entry it named. The encoded-text rule is also the only one that
+stays canonical for a mixed-type set, so the three specializations are gone and every multi-element
+set takes the one loop; the empty and singleton short paths remain. A `List` and a `Set` with the
+same elements remain distinct shapes. A collection above 1024 elements, a self-referential
+collection, or depth beyond the existing cap fails the call with a configuration error; before this
+branch a `List` fell through to `o<len>:toString`, so `("foo, bar", "baz")` and `("foo", "bar, baz")`
+inside an inline list could collide and a self-reference overflowed the stack. The depth cap, the
+ancestor check and the lazy chain allocation live in two shared helpers used by both the collection
+and the array encoder, so the two recursion shapes cannot drift. Owner:
+`DefaultKey.Encoder.appendSet`, `DefaultKey.Encoder.appendMap`, `DefaultKey.Encoder.appendArray`,
+`DefaultKey.Encoder.appendPart`.
 
 **Detection.** An annotated read counts exactly once: the read is one facade `get` call, which
 counts the served hit or the load — never both. A miss fill is the same load, so nothing is
@@ -6241,11 +6895,18 @@ A method that declares a different `cache` does not inherit the class's `keyForm
 repeats the class's resolved cache name does, because the two declarations name the same namespace.
 Treating the repeated name as "another namespace" made
 `@ZetaConfig(cache = "users", keyFormat = PLAIN)` plus `@ZetaCached(cache = "users")` fail as a
-PLAIN-vs-TYPED conflict at startup. A default key is rejected at resolution because the
-colon-delimited form cannot invert one, so every key-bearing method in a PLAIN namespace names one
-explicit single-value key. The format prints the value's text and locks no type: `Long 42` and
-`String "42"` share one `users:42` entry by design, and the caller owns that consequence. Owner:
-`PlanResolver.MethodResolution.encoding`, `NamespaceKeys`, `KeyEncoding`.
+PLAIN-vs-TYPED conflict at startup. The same rule reads a class block that names _no_ cache as a
+default for every namespace the type declares: there is no namespace for it to belong to, so its
+`keyFormat`, `prewarm` and `keepWarm` reach each method, while the isolation above still applies to
+a block that does name one. Requiring the class to name a cache it does not have dropped those three
+attributes silently — `@ZetaConfig(keyFormat = PLAIN)` over methods that each name their own cache
+kept `hardTtl`/`softTtl` (those inherit unconditionally) but published every namespace as TYPED, so
+a key written by hand as `users:1` never matched the annotated `users\u0000[J:1]` and nothing failed
+at startup. A default key is rejected at resolution because the colon-delimited form cannot invert
+one, so every key-bearing method in a PLAIN namespace names one explicit single-value key. The
+format prints the value's text and locks no type: `Long 42` and `String "42"` share one `users:42`
+entry by design, and the caller owns that consequence. Owner:
+`PlanResolver.MethodResolution.encoding` / `inheritsClassNamespace`, `NamespaceKeys`, `KeyEncoding`.
 
 **Encoding belongs to the plan; inversion belongs to the warm loader.** `PlanResolver` builds a
 `KeyEncoding` once and every `CachePlan.Key` inlines it, so a read allocates no registry lookup.
@@ -6378,9 +7039,11 @@ the bean class. The assignability test accepted them as one loader and the more 
 silently replaced the parent's, so every key the parent produced was reloaded through the child
 instance — or the other way round, depending on scan order. Only an interface and its
 implementation, which a single bean can present at once, are one declaration. A scan validates its
-own list before publishing anything, so a scan that fails on a later method leaves no
-half-registered namespace behind. Owner: `PlanResolver.publishWarmSpecs`,
-`PlanResolver.sameLoader`.
+own warm list against the batch and the published loaders, then commits its key-format staging, and
+only then merges the warm specs — all under the warm-spec lock. A later validation or commit
+failure therefore leaves neither a warm loader nor a namespace format behind; committing the key
+formats first and publishing the warm specs second would leave the reverse half on a conflict.
+Owner: `PlanResolver.commitScanState`, `PlanResolver.sameLoader`.
 
 **A keyless clear names no format, and INHERIT follows a configured one.** `@ZetaInvalidate` has no
 `keyFormat`, and its `@ZetaConfig` belongs to its own bean, so an invalidation that clears another
@@ -6510,8 +7173,12 @@ void    refreshAll(loaders, boolean sync)       // batch form of refresh
 
 **Options are closed per family.** `GetPolicy` carries only read knobs, `PutPolicy` only write
 knobs, `InvalidatePolicy` only invalidation knobs. A mis-scoped knob is a compile error instead
-of a silent no-op. A `null` options argument selects the verb's no-options default; `refresh` takes
-no options record at all — its `boolean sync` flag is explicit, and `false` is the local default.
+of a silent no-op. Each record is immutable: `defaults()`/`create(...)` and the semantic shorthands
+(`synced()`, `localOnly()`, `immediate(sync)`) build one, and a copy setter (`setHardTtl(...)`,
+`setScope(...)`, and friends) returns a new instance instead of mutating the receiver, so a plan's
+prebuilt policy stays safe to share across calls and threads. A `null` options argument selects the
+verb's no-options default; `refresh` takes no options record at all — its `boolean sync` flag is
+explicit, and `false` is the local default.
 
 **No boolean parameter pairs.** `TagMode` replaced `(skipDetection, skipReport)`;
 `InvalidatePolicy.Scope` replaced `(local, remote)` booleans. Call sites read as intent.
@@ -6548,7 +7215,7 @@ existing fallback — HOT keeps its current L1 entry or skips with `NO_PROMOTABL
 degrades to local invalidation with `VALUE_DECLINED_BY_LOADER` — and a value the application
 declared non-cacheable can never be pinned for a
 HOT hard TTL by a cluster decision. The predicate must stay cheap and context-free because it now
-runs on AMQP listener and ordered-dispatcher threads, not only on the read path's load thread; a
+runs on sync-listener and ordered-dispatcher threads, not only on the read path's load thread; a
 REFRESH reload is checked once at the loader call and again at the shared apply gate, which is a
 no-op precisely because the predicate is required to be side-effect free. _Ruled out:_ splitting the SPI into a local loader (with admission) and a cluster loader (without).
 Admission is not a data-source property, so the split would codify the bypass instead of closing it;
@@ -6586,7 +7253,7 @@ serialization and tests, and its `hitRate` argument is overwritten rather than t
 **`GetPolicy.defaults()` carries the concrete policy; `null` is for advice layers.**
 `defaults()` materializes `SOFT_REFRESH` because a facade call that passes no options must still
 arm the background refresh, and the batch path decides whether to build its reader closure by
-comparing the policy directly. `GetPolicy.of(..., null)` keeps the tri-state: the engine
+comparing the policy directly. `GetPolicy.create(..., null)` keeps the tri-state: the engine
 normalizes `null` to `SOFT_REFRESH` at its own boundary (`ReadContext`), so an advice layer can
 merge "caller said nothing" with its own configuration without the engine inventing a second
 default.
@@ -6607,14 +7274,14 @@ callback, and one that called `context.value` twice could double-apply a value. 
 `HotKeyHandler`, `HotKeyListener`, `HotKeyContext`, `SyncPolicy`, `DefaultSyncContext`, `EntryView`,
 `SyncEvent`.
 
-**The AMQP consumer thread never runs a user hook or a table sweep.** A refused sync message
+**The sync listener thread never runs a user hook or a table sweep.** A refused sync message
 is applied by `DefaultSyncContext.fallbackEvict`: the INVALIDATE path is an O(1)
 tombstone + removal, the CLEAR path records the watermarks and kills the pre-clear flights,
 then hands the table sweep to the applier's sweep executor (coalesced; inline only when the
 executor refuses during shutdown/saturation). The policy and `SyncHook` run only on the
 ordered dispatcher. The previous fallback called the hook-bearing `invalidate` and the
-sweeping `clear` on the consumer thread; a slow `SyncHook` delayed `basicAck` until the
-heartbeat window closed and the broker dropped the channel, and a rejected clear locked the
+sweeping `clear` on the consumer thread; under the broker a slow `SyncHook` delayed `basicAck` until
+the heartbeat window closed and the broker dropped the channel, and a rejected clear locked the
 consumer behind an O(N) walk. Owner: `CacheSyncListener.onDispatchRejected`,
 `DefaultSyncContext`, `SyncHook`.
 
@@ -6623,7 +7290,7 @@ guard: `staleAgainstInvalidation` refuses later fills, but the read path does no
 Recording only the watermark would leave every resident entry servable until its hard TTL.
 The consumer-thread fallback therefore records the marks, kills the covered flights and
 schedules the sweep; the watermark alone is never treated as an invalidation of existing
-entries. Owner: `DefaultSyncContext.fallbackEvict`, `EntryLifecycleImpl.staleAgainstInvalidation`,
+entries. Owner: `DefaultSyncContext.fallbackEvict`, `EntryLifecycle.staleAgainstInvalidation`,
 `HotKeyCache` read path.
 
 **A PUT claims the dedup slot.** `broadcastPut` records the same `(version, type)` claim as a
@@ -6637,19 +7304,17 @@ drops as unorderable cannot occupy the slot and suppress a later valid retry.
 Owner: `CacheSyncPublisher.publishDeduped`, `BroadcastClaim`.
 
 **An oversized batch invalidation is chunked, never dropped.** `broadcastInvalidateBatch`
-filters invalid entries, splits the rest at `SyncMessage.MAX_BATCH_ENTRIES` and falls back to
-per-key INVALIDATEs when one frame cannot be encoded. The previous shape returned silently for
-more than 1000 entries, leaving every peer stale until the hard TTL; the normal facade already
-chunked, so the drop only hit direct publisher callers and future call sites. Owner:
-`CacheSyncPublisher.broadcastInvalidateBatch`, `SyncMessage.encodeBatchBody`.
+filters invalid entries, splits the rest at `SyncEvent.MAX_BATCH_ENTRIES` and publishes one frame
+per chunk. The previous shape returned silently for more than 1000 entries, leaving every peer stale
+until the hard TTL; the normal facade already chunked, so the drop only hit direct publisher callers
+and future call sites. Owner: `CacheSyncPublisher.broadcastInvalidateBatch`,
+`WireCodec.encodeSyncBatch`.
 
 **Deployment identity is an instance value, not a JVM-global override.** `NodeIdentity` is a
-record Bean resolved per application context; queue names, publisher/listener origin headers
-and the stamp clock read that Bean. `AmqpConsumerProperties` exposes only the configured queue
-prefix; the auto-configuration composes `{prefix}:{instanceId}`. The previous static
-`setInstanceOverride`/`getInstanceId` made two contexts in one JVM share one queue name: the
-fanout then became competing consumers and the self-filter dropped the other context's
-messages. A context with no configured id still auto-detects one per context.
+record Bean resolved per application context; the sync origin header, the worker dedup key and the
+stamp clock read that Bean. A static `setInstanceOverride`/`getInstanceId` made two contexts in one
+JVM share one identity, so each dropped the other's sync frames as its own echo and the write never
+propagated. A context with no configured id still auto-detects one per context.
 
 **The auto-detected instance id carries a per-resolution random suffix.** The fallback is
 `{server.port|SERVER_PORT|instance}-{HOSTNAME|local}-{8 hex}`. The host and port are readability,
@@ -6670,7 +7335,7 @@ serialized every key hashing to that bin behind the health-view walk, so one unl
 COOL could stall unrelated reads and writes for the whole probe. The refusal reason is captured
 inside the entry compute, so one COOL performs one ownership probe and emits one ghost line even
 when a concurrent replacement made the outer snapshot stale. Owner:
-`HeatDirectory.isStaleCrossNodeCool`, `HashRing.rebuildIfPossible`, the heartbeat
+`HeatDirectory.isStaleCrossNodeCool`, `ConsistentHashRing.rebuildIfPossible`, the heartbeat
 listener.
 
 **Validation happens before any cache work, at one boundary.** A blank single key throws
@@ -6778,9 +7443,9 @@ cache and the policy registry; `WarmRegistry.create` moved to the `@Internal`
 `HeatView.matches(HeatTrigger, String)`, which keeps the public `HeatTrigger` free of the internal
 heat view while `matches(boolean, boolean)` remains the composition primitive a caller can use with
 values it already has. `TtlContract` lost its `@Internal` because `ResolvedNamespacePolicy` publishes
-it through `Zeta.warmPolicies()`, while `SyncMessage` and `Batch` gained it because they are
+it through `Zeta.warmPolicies()`, while `SyncEvent` and `Batch` gained it because they are
 transport and reduction shapes the policy never sees. Owner: `HotKeyContextFactory`,
-`DefaultWarmRegistry`, `HeatView`, `TtlContract`, `SyncMessage`, `Batch`.
+`DefaultWarmRegistry`, `HeatView`, `TtlContract`, `SyncEvent`, `Batch`.
 
 **A named predicate replaces a repeated pair.** `EntryView.isLive(view)` is the null-safe
 "present and not past its hard deadline" test, and `SyncType.isValue()`/`SyncEvent.isValue()` is the
@@ -6793,9 +7458,9 @@ forgets on INVALIDATE. Owner: `EntryView`, `SyncType`, `SyncEvent`.
 ## Failure behaviour
 
 **Expensive log arguments are built only when the line is enabled.** A call site whose arguments
-cost real work (a UTF-8 body decode plus truncation, a `LongAdder.sum()` walk) gates them on
+cost real work (a `LongAdder.sum()` walk, a diagnostics string built from a frame) gates them on
 `log.isDebugEnabled()`; otherwise a storm of failures that only produces DEBUG lines still pays the
-decode on every message. The line itself is plain SLF4J — no admission window owns the level.
+work on every message. The line itself is plain SLF4J — no admission window owns the level.
 
 **A static misconfiguration warns once; transient malformed input logs at DEBUG.** A node-id
 collision is a deployment error that cannot heal without a restart, so one WARN plus the cumulative
@@ -6804,24 +7469,19 @@ malformed batch body is transient (a foreign or hostile peer) and repeats for ev
 broken sender, so it logs at DEBUG — a single early occurrence must not silence the rest of the
 process lifetime.
 
-**The AMQP ack runs outside the processing catch.** `AmqpConsume.ackOrNack` wraps only the
-plane's `body.run()` in the failure catch and calls `channel.basicAck(tag, false)` after it.
-An ack failure is a channel failure, not a processing failure: it must propagate to the Spring
-listener container, which owns channel recovery, and it must not be converted into a nack of a
-delivery whose body already ran. The rejected shape kept `basicAck` inside the try, so an
-`IOException` or a runtime `AlreadyClosedException` from the ack entered the catch: the
-delivery was logged as a `{} processing failed` line with the body and the cause, and
-`basicNack` was then attempted on the same broken channel. The observable symptoms were a
-misleading ERROR that blamed the payload for a channel loss, and a delivery that had already
-been applied being settled as failed (discarded or dead-lettered) instead of acked; when the
-nack also threw, the nack's exception replaced the ack's, so the container saw the wrong
-failure and could not attribute it to the channel. Owner: `AmqpConsume.ackOrNack`,
-`CacheSyncListener.onMessage`, `WorkerListener.onMessage`.
+**There is no ack to attribute.** A frame is settled structurally: the uplink hands each frame to its
+tag's handler inside one guard, counts it only when the handler returns, and on a handler exception
+logs one WARN naming the tag and drops that frame. No `basicAck`/`basicNack` exists to be mistaken
+for a processing failure, because the broker's ack and the Spring listener container that owned
+channel recovery were removed with it. What the old rule protected is preserved: the plane's `run()`
+is the only thing inside the catch, so a transport-level failure is never reported as a payload
+failure and a frame whose body already ran is never counted as failed. Owner:
+`GrpcWorkerServer.uplink`, `CacheSyncListener.onFrame`, `WorkerListener.onFrame`.
 
 | Failure                             | Effect                                                                                                 | Recovery                                                                                                 |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| RabbitMQ down (App)                 | reports/sync sends fail or drop, counted; reads unaffected                                             | connection recovery; next tide/write re-sends                                                            |
-| RabbitMQ down (Worker)              | decisions buffered then dropped on saturation, counted; App state not rolled back                      | key converges through the App's hot hard TTL / local TopK authority; undelivered HOTs return their seats |
+| Stream down (App)                   | reports/sync frames fail or drop for that session, counted; reads unaffected                           | reconnect backoff; next tide/write re-sends                                                              |
+| Stream down (Worker)                | decisions dropped once a session queue saturates, counted; App state not rolled back                   | key converges through the App's hot hard TTL / local TopK authority; undelivered HOTs return their seats |
 | Worker cluster below health gate    | local TopK promotes COOL; reporter keeps counting                                                      | next heartbeat restores Worker authority                                                                 |
 | One Worker dead                     | its keys re-hash to survivors                                                                          | ring rebuild from heartbeats                                                                             |
 | Worker restarted                    | higher epoch accepted; old decisions demoted on next read                                              | next broadcasts re-stamp entries                                                                         |
@@ -6904,17 +7564,13 @@ ring's own API. _Ruled out:_ the SRE adaptive limiter (`SreRateLimiter`, 2026-10
 HOT-promotion throttling added a gate, an accounting path and five properties for backpressure
 the report path already applies through its bounded queue.
 
-**The consumer-plane configuration is one abstract field base.** `AmqpConsumerProperties` carries
-everything the two AMQP listener planes build their container and jitter scheduler from — exchange,
-queue prefix, consumer concurrency, prefetch, scheduler pool size and auto-startup — so
-`SyncConfiguration` and `WorkerListenerConfiguration` share one builder and a change to the
-container contract cannot drift between them. The per-instance queue name is composed by the
-auto-configuration from that prefix and the injected `NodeIdentity`, so the configuration object
-never derives identity. `CacheSyncProperties` and `WorkerListenerProperties` extend the abstract
-base, set only their exchange, queue prefix and plane-specific defaults, and keep their own knobs.
-A separate read-only interface mirrored the same nine getters and had no second implementer; the
-abstract class is the one shape both the binder and the auto-configuration need. Owner:
-`AmqpConsumerProperties`, `ZetaAmqpAutoConfiguration`.
+**The inbound-plane configuration is one abstract field base.** `ConsumerProperties` carries what
+both listener planes share — enablement, the start-jitter bound, the ordered dispatcher's pending
+budget and the jitter scheduler's pool size — so `CacheSyncProperties` and `WorkerListenerProperties`
+cannot drift on those four knobs. It carries nothing about the wire: the transport owns frame
+limits, per-session bounds and keep-alive, and a plane that grows a transport-specific field would
+give the App two places to configure one bound. Owner: `ConsumerProperties`,
+`ZetaClusterAutoConfiguration`.
 
 **Published strategy SPIs stay interfaces.** `SyncPolicy` and `HotKeyHandler` are
 documented in the README as caller-replaceable: the interface's default methods are the standard
@@ -6927,9 +7583,9 @@ doubles, benchmark stubs or caller-supplied loaders).
 **Small helpers live with their only caller.** The TTL-jitter arithmetic lives in `TtlPolicy`; a
 helper with one call site is a method with a name, not a file.
 
-**AMQP message plumbing is one type.** `AmqpMessageReader` holds the numeric-header/body readers
-and the nested `AppIsolationFilter` used by both listeners. The old split into
-`util.AmqpMessageReader` and `sync.AppIsolationFilter` bought nothing: both are message plumbing
+**Wire message plumbing is one type.** `Messages` holds the numeric-header/string readers
+and the nested `AppIsolationFilter` used by both listeners. The old split into a `util` reader
+and `sync.AppIsolationFilter` bought nothing: both are message plumbing
 with no independent lifecycle, and the duplicated foreign-app predicate had already diverged
 (`equals` vs `contentEquals`). One type keeps the predicate, drop counter and DEBUG log line
 shared. _Ruled out:_ keeping the two helpers in separate files.
@@ -6953,13 +7609,13 @@ outlive any realistic in-flight read by orders of
 magnitude; the knobs exist so a mass-invalidation workload can trade guard window for guard
 memory instead of letting the size cap start evicting recent tombstones.
 
-**The ring is rebuilt, never patched.** `HashRing` publishes a fresh `(hashes, nodes)` snapshot
+**The ring is rebuilt, never patched.** `ConsistentHashRing` publishes a fresh `(hashes, nodes)` snapshot
 through one `AtomicReference`; readers binary-search it and walk at most one full cycle looking
 for a live node. A live-set change rebuilds; an unchanged set only republishes nothing. The hash
 is the pinned 32-bit mixed hash — changing it reshuffles every key.
 
 Owner: `circuitbreaker`, `EntryLifecycle`, `HealthView`, `ConsistentHashRing`,
-`ReportFeedLoop`, `TtlPolicy`, `AmqpMessageReader`.
+`ReportFeedLoop`, `TtlPolicy`, `Messages`.
 
 ---
 
@@ -6967,6 +7623,19 @@ Owner: `circuitbreaker`, `EntryLifecycle`, `HealthView`, `ConsistentHashRing`,
 
 Each entry was implemented, measured or reasoned about, then removed. Do not re-propose one
 without new evidence.
+
+**A typed header map as the wire contract.** Every frame carried a topic string plus a
+`Map<String,Object>` whose values were tagged (`VAL_STRING`, `VAL_LONG`, `VAL_FALSE`, …) so a plane
+could read a number "the same way on any transport". It cost a `HashMap`, boxed `Long`s and six
+serialized key names per message on both ends, and the receiving side paid for defence against
+shapes the sender could not actually produce: a broker had delivered text headers as `LongString`, so
+a node id read with `instanceof String` fell back to the body — which a heartbeat leaves empty — and
+dropped a live Worker; `Messages.readString` existed only to paper over that, and the type
+discriminator had the same failure mode under any other `CharSequence`, which silently dropped every
+heartbeat before the health update and made the ghost-COOL guard see every Worker as dead. One direct
+stream between two copies of this library makes the sender and its value types known, so the envelope
+was replaced by a fixed field layout per plane and the readers were deleted rather than kept as a
+compatibility layer. Owner: `WireFrame`, `WireCodec`.
 
 **A policy cache for the accepted ledger.** `Caffeine` with `maximumSize` and a state-dependent
 `Expiry` held the per-key wire records. Both facts it expressed were right — the cap for a COOL lost
@@ -7021,14 +7690,14 @@ so a reader that sampled the old table stamp and then the post-clear empty map o
 that never existed and admitted a stamp both watermarks refused — a deleted entry resurrected in
 L1. The table stamp and the prefix map now publish as one immutable snapshot behind a single
 volatile reference, which also removes one volatile read from the write hot path. Owner:
-`EntryLifecycleImpl`.
+`EntryLifecycle`.
 
 **`CompletableFuture.join()` for a follower.** It ignores interrupts, so a follower of an inline
 leader — the path with no timeout budget — could not respond to shutdown or request cancellation.
 The join uses `get()` and restores only the waiting thread's flag; the reader's flag is restored
 by the thread that observed the interrupt. The reader-failure tag is a plain `RuntimeException`
 for the same reason: `get()` unwraps a `CompletionException` and would lose the tag. Owner:
-`LoadFlights.settle`, `runInline`, `loadIsolated`.
+`SingleFlight.settle`, `runInline`, `loadIsolated`.
 
 **A `cacheNull` annotation flag with a `NullValue` sentinel.** Caching a null as an internal
 marker would have broken the engine-wide "null is never stored" contract for one annotation
@@ -7051,7 +7720,7 @@ replay harmless, but the send was wasted and the long hot episode lost its order
 watermark. A record whose last wire state is HOT is retained until a COOL reaches the wire, a COOL
 publish fails or the COOL expires; only a COOL-state record keeps the queue-age bound. The expiry
 distinguishes the wire-state HOT bit from the retention bit, so a lost COOL can shorten retention
-without lying about the last state that reached the broker. Owner:
+without lying about the last state that reached the transport. Owner:
 `WorkerBroadcaster.AcceptedDecision`.
 
 **Reserving a tombstone replacement directly from the hard ledger.** A window sampled as
@@ -7241,7 +7910,7 @@ CPU derating and a downstream-yield step. The estimate measures the publish conc
 already achieves, not the capacity of the publish pool: at the default cadence and millisecond
 publishes it reads below 1, so `minInFlight = ring.nodeCount()` decided every admission and the
 window, bucket, CPU and cooldown knobs changed none. That floor is one flush's fan-out, not the
-consumer count, so a slow broker capped in-flight below the number of publishing threads and whole
+consumer count, so a slow transport capped in-flight below the number of publishing threads and whole
 flush cycles were dropped that the queue would have absorbed. The bounded queue already bounds the
 backlog in count (`queue-capacity`) and in age (5 s staleness). Removed with its interface, six
 properties and eight meters. _Ruled out, too:_ the separate sampled CPU monitor
@@ -7249,10 +7918,11 @@ properties and eight meters. _Ruled out, too:_ the separate sampled CPU monitor
 two tuning knobs for a signal that was never on the admission path's critical resource. Owner:
 `KeyReporterImpl`, `ZetaProperties`.
 
-**A second `RabbitAdmin` to pre-declare exchanges.** Boot's admin is `@ConditionalOnMissingBean`
-on the `AmqpAdmin` return type, so a second admin silently switches it off and leaves every
-exchange, queue and binding undeclared. The control-plane exchange is declared from the
-publishing template instead.
+**A second `RabbitAdmin` to pre-declare exchanges.** Boot's admin was `@ConditionalOnMissingBean`
+on the `AmqpAdmin` return type, so a second admin silently switched it off and left every
+exchange, queue and binding undeclared. The control-plane exchange was declared from the
+publishing template instead. Both are gone with the broker: a session registers itself, so there is
+no topology to declare.
 
 **`CALLER_RUNS` on the load or send pool.** A correctness bug, not back-pressure.
 
@@ -7268,7 +7938,7 @@ wait-free.
 write targets the one live bucket — padding cannot reduce that contention, while it taxed every
 rate scan with a cache miss per bucket and cost 16× the memory. The only cross-bucket writer is
 the rotation's reset of the bucket it enters, too rare to justify the layout. Replaced by a plain
-contiguous `long[]` (2026-10). Owner: `SlidingWindowBreaker`.
+contiguous `long[]` (2026-10). Owner: `CircuitBreaker`.
 
 **A monitor per breaker bucket.** Each time slice carried its own `Bucket` monitor, on the premise
 that ten buckets spread settlement contention across the window. They do not: the buckets are clock
@@ -7276,14 +7946,14 @@ slices, not thread shards, so every concurrent settlement of the live slice targ
 monitor while the other nine sit read-only until the clock reaches them. The monitor also made the
 rate scan take one lock per bucket. Replaced by one packed `window | failures | successes` word in
 an `AtomicLongArray`: the rotation is one CAS, the scan is one atomic read per bucket, and the ten
-objects disappear (2026-11, design decisions: load protection). Owner: `SlidingWindowBreaker`.
+objects disappear (2026-11, design decisions: load protection). Owner: `CircuitBreaker`.
 
 **Folding the breaker's `Epoch` into one `long`.** All nine fields fit the bit budget only after
 truncating the generation and the timestamp precision, and the premise was that CLOSED traffic pays
 for them. It does not: the CLOSED path only reads the immutable reference, and a new `Epoch` is
 allocated a handful of times per HALF_OPEN episode — a few objects per recovery, not per request.
 Trading timestamp wraparound and generation truncation for those allocations is a negative-return
-optimisation, so the reference stays (2026-11). Owner: `SlidingWindowBreaker`.
+optimisation, so the reference stays (2026-11). Owner: `CircuitBreaker`.
 
 **A versioned success watermark in front of the breaker's success sweep.** The trip gate packed a
 16-bit window version above a 48-bit success total so a steady-failure window could skip the
@@ -7295,7 +7965,7 @@ rotation calls `evaluateThreshold` last, on the same shared thread, so the spin 
 only thread that could have advanced the version — a permanent livelock of the failing request and
 of every shard's window, with the breaker still `CLOSED`. Deleted rather than repaired: the volume
 floor alone is an exact gate, needs no cross-window state, and leaves nothing to keep in sync
-(2026-10). Owner: `SlidingWindowBreaker`.
+(2026-10). Owner: `CircuitBreaker`.
 
 **A separate `lastHalfOpenAttempt` gate, and episode retirement by zeroing the quota.** Two fields
 and a packed `probeState` for one state machine, and every gap between them was reachable. The
@@ -7308,19 +7978,20 @@ write landed: it admitted a probe into the episode that had just failed, which c
 and pay the credit penalty a second time, or close the breaker just before the reopening thread
 overwrote it. Both windows are gone once state, generation, quota, credit and timer are one immutable
 `Epoch` swapped by one CAS (2026-10, design decisions: load protection). Owner:
-`SlidingWindowBreaker`.
+`CircuitBreaker`.
 
 **One merged per-key state object across the window table and the HOT registry.** Tempting on
 paper — one map lookup and one monitor per report instead of a window probe plus a registry entry —
 and rejected on the evidence: the two tables have different shapes, lifetimes and admission
-policies. The detector's entry is a `2W`-slot `int[]` whose slice crossing is serialized on the
-entry monitor while its adds stay lock-free; the registry entry is the lifecycle record guarded by
-a stripe and linked into the timer wheel. Merging would move the detector's add under the
-registry's monitor, which is the one lock the design keeps out of the report path. Owner:
-`SlidingWindowDetector`, `HotKeyRegistry`.
+policies. The detector's entry is a `2W`-slot `int[]` whose slice crossing is one `lastSlice` CAS
+while its adds stay lock-free; the registry entry is the lifecycle record guarded by a stripe and
+linked into the timer wheel. Merging would move the detector's add under the registry's monitor,
+which is the one lock the design keeps out of the report path. Owner: `SlidingWindowDetector`,
+`HotKeyRegistry`.
 
-**Micro-batching decisions into one AMQP message.** `DecisionDispatcher` sends one decision per
-`rabbitTemplate.send`. Draining with `queue.drainTo(batch)` and aggregating a chunk into one message
+**Micro-batching decisions into one frame.** `DecisionDispatcher` sends one decision per
+`WorkerBroadcaster.send`, which encodes exactly one frame. Draining with `queue.drainTo(batch)` and
+aggregating a chunk into one frame
 would cut frames and syscalls by one to two orders of magnitude during a mass-heat event — and it
 would also break the unit the rest of the plane is built on: the per-decision result is what the
 dropped-decision counter and the supersede check key on, and the receiver's `decisionVersion >=`
@@ -7383,7 +8054,7 @@ untouched: the sender's own broadcast came back and deleted the entry it had jus
 It also re-invalidated the key's SingleFlight at a stamp the sender had already covered, discarding
 the fill of a read that started afterwards, and fired `SyncPolicy.admit`/`SyncHook.afterInvalidate`
 on the sender for an event it had already applied. The filter now drops every self-originated
-message after app isolation, and `ignoresSelf` is gone. Owner: `CacheSyncListener.onMessage`.
+message after app isolation, and `ignoresSelf` is gone. Owner: `CacheSyncListener.onFrame`.
 
 **A `-1` tombstone without an entry monitor.** A marker alone cannot close the fast-path lost-add
 race: a thread reads `lastAccessTime` in the gate and writes its slot after, so a retirement
@@ -7460,7 +8131,7 @@ version guard, folding the run into its two locals; mixed-node or anonymous runs
 Owner: `WorkerListener.dispatchBatch`.
 
 **Folding `closed` and the pending budget into one `AtomicLong`.** The budget deliberately uses a
-striped `LongAdder`: every submission adds to it, and `sum()` with the two or three AMQP consumer
+striped `LongAdder`: every submission adds to it, and `sum()` with the two or three sync-consumer
 threads that submit is a base-field read, not a cell walk. A single word would put every submitter
 on one cache line and make settlement vulnerable to a borrow that clears the closed bit when the
 budget is discharged after `close()`. The separate volatile `closed` read is cheaper than that
@@ -7512,7 +8183,7 @@ between a promotion and its submission. Owner: `DecisionDispatcher`, `WorkerBroa
 sized for O(1) applies, so putting the blocking `loader.load` on it made a slow source or a
 REFRESH storm occupy every scheduler thread; INVALIDATE, PUT and CLEAR sat behind the load and a
 cross-node invalidation could miss its hard-TTL window. The fallback then moved refused messages
-onto the AMQP consumer thread, exactly the path the dispatcher exists to keep free. The dedicated
+onto the sync consumer thread, exactly the path the dispatcher exists to keep free. The dedicated
 refresh executor keeps one active load and one parked replacement per key; the cost is a second
 pool and a per-key slot table, and the benefit is that backpressure on loads cannot delay a
 removal. Owner: `DefaultSyncContext`.
@@ -7587,3 +8258,117 @@ would be expanded into those maps one call later, so the allocation would move f
 and no end-to-end reduction. The snapshot stays a `Map`; the memory reductions that do reach the
 whole path (the adder-pool removal, the compact selection buffer, the merged scan arrays) are in
 place. Owner: `WaveCounter.tideWatcher`, `AccessCounter.onTide`, `KeyReporter.publishBatch`.
+
+**A monitor on each `KeyWindow` for the slice advance.** _Ruled out._ `synchronized (window)` guarded
+one `long` (`lastSlice`) for both the advance and the tombstone. On a hot key every report consumer
+reaches the same slice boundary at once, so two threads overlap and HotSpot inflates the window's
+monitor; the periodic sweep over up to a million tracked keys then takes the same monitor on every
+candidate, including those a live add is refreshing. The `VarHandle` CAS expresses the same
+single-writer transition, keeps the absorbing tombstone and the exactly-once seat release, and adds
+no object header or inflation path. Owner: `SlidingWindowDetector.advance`,
+`SlidingWindowDetector.removeIfStale`.
+
+**Starting the Worker's wheel and drain threads from their constructors.** _Ruled out._ It made the
+components runnable before the context had published the meter binder and the rest of the Worker,
+could leave those threads running through a failed refresh, and broke restart: `start()` was empty
+while the stopped threads were gone, so a container pause/resume silently disabled cooling and
+delivery. Both components now create their
+threads in `start()` and stop them once in `shutdown()`, which is also what keeps a blocked transport
+call from being joined twice on close. Owner: `CoolingScheduler`, `DecisionDispatcher`.
+
+**Snapshotting array arguments before every `zeta.get`.** _Ruled out._ It is the only safe point
+when a soft window may arm a refresh, because a soft-expired hit never calls the loader. It is pure
+cost when `softTtl = -1` disables every refresh: a hit cannot retain or run the loader, so the copy
+buys nothing. `CachePlan.Read` now records `snapshotBeforeGet` and `snapshotOnMiss`, and the latter
+copies in `load` just before `proceed()`. Owner: `CachePlan.Read.of`,
+`ZetaCacheInterceptor.ReadLoader.load`.
+
+**Inheritance-boundary pads for the counter's reference fields.** _Ruled out._ A five-class split
+(`LeadPad → HotRoFields → HotPad → HotRwFields → HotPad → WaveCounter`) was proposed to put the
+routing references (`beacon`, `hotLocals`) and the deliverer-written ones (`reservoir`, `shutdown`)
+on separate lines. JOL on the built class shows it does not: HotSpot lays the hierarchy out in one
+pass and groups equal-width fields across it, so `reservoir` landed at offset 172, four bytes after
+`hotLocals` at 168 — same line — while the object grew by ~250 bytes. The pads earn their place where
+the zones on either side happen to fall into different width groups (`Ceils`, measured: writer slot
+arrays at 144-167, deliverer `drained[]`/`lock` at 428-435). Isolating `reservoir` from the beacon
+would spare the beacon line one invalidation per rotation — 20/s at the default cadence — and every
+cold add must read the reservoir line anyway, so the split bought a larger object and no separation.
+Owner: `WaveCounterHotFields/HotPad`, `WaveCounterHotPad`.
+
+**Removing a session by `(appName, instanceId)` value.** _Ruled out._ The index was a set per app and
+deregistration iterated it for the matching instance id, so a late cancel from a displaced stream
+removed the replacement that had just been installed under the same id: the new connection stayed at
+HTTP/2 and silently received no decision. The empty-set removal was also a check-then-act race — a
+concurrent `open` could add to the set between `isEmpty()` and `remove(appName, sessions)` — and
+closing a displaced session inside the map's `compute` inverted the lock order against the
+broadcast's session write. The index is now `app -> instance -> session`, removal is
+`remove(instanceId, session)` identity-checked, and close hooks run outside every bin lock. Owner:
+`SessionRegistry`.
+
+**Resetting the reconnect attempt when `open()` returns.** _Ruled out._ `open()` starts asynchronous
+calls and returns before the connection verdict arrives, so an unreachable Worker's `onError` found
+the counter already at zero: every retry used the 250 ms floor, and every App multiplied the load on
+the failed node. The counter now advances per scheduled retry and resets only on a delivered
+downlink frame. Owner: `GrpcTransport`.
+
+**Sweeping a clear on every forwarded copy.** _Ruled out._ The per-key tombstone has no equivalent for
+a table-wide or prefix clear, so W Workers meant W full-table sweeps, W `SingleFlight` invalidations
+and W `afterClear` callbacks for one logical operation. The receiver now records the effective clear
+watermarks it already applied and settles a later copy as a skip. Owner:
+`DefaultSyncContext.applyClearBatch`.
+
+**Re-stamping every refused copy of a peer version independently.** _Ruled out._ A clock-ahead
+peer's version is refused on every delivery, and minting a fresh local stamp per copy produced a
+monotonically increasing sequence for one old frame: a REFRESH reloaded the source once per Worker,
+and a local write that landed between two copies was overwritten by the second copy's higher stamp.
+The re-stamp is cached per peer version for a short bounded window. Owner:
+`DefaultSyncContext.resolveEffectiveVersion`.
+
+## One model per plane
+
+The de-abstraction of the cluster-communication seams: the sync plane carries one event type, the
+Worker's senders encode their own frames, and the four single-implementation interfaces are
+concrete classes. Each entry below states what the removed seam cost and what now holds the
+invariant it used to hold.
+
+**The sync plane has one event type.** A wire frame decodes straight into the `SyncEvent` that
+`SyncPolicy`, `SyncHook` and `DefaultSyncContext` consume; the transport shape (`SyncMessage`) is
+gone. _The failure it removes:_ the two records were isomorphic except for how a table-wide clear
+named its target — `"*"` in the transport shape, `null` in the event — so every path between the
+decoder and the context had to translate, and a clear that missed a translation point carried a
+literal `"*"` key into the L1 sweep. Applying a batch also re-allocated an event per covered message
+(`SyncEvent.from(...)`) on the steady-state path. _What holds it now:_ the decoder is the single
+translation boundary — it emits `key = null` for `INVALIDATE_ALL` — and `SyncEvent.withVersion`
+returns `this` when no re-stamp happened, so the common path allocates nothing beyond what the
+decoder already built. The batch-entry pair keeps its own small record (`SyncEntry`) because a
+framed batch is the one shape that is not an event. Owner: `WireCodec.decodeSync`, `SyncEvent`,
+`Batch`.
+
+**The Worker's senders encode their own frames.** `WorkerBroadcaster` and `WorkerHeartbeatProducer`
+hold a `Consumer<WireFrame>` and encode the bytes themselves; the `DecisionSink` / `MembershipSink`
+interfaces and their two gRPC adapters are gone. _The failure it removes:_ both adapters were pure
+pass-throughs — one built a `DecisionStamp` and a `WorkerDecision` per broadcast before calling the
+encoder, the other forwarded a single line — so a decision cost two temporary objects and a second
+method hop with no policy in between, and a policy that has to be added later had no obvious home.
+_What holds it now:_ the broadcaster owns the decision ledger and the debounce and is the only
+component that knows how a decision reaches the wire; the transport owns the fan-out behind one
+shared lambda (`frame -> server.broadcast(appName, frame)`), which is also the seam a unit test
+replaces. The App-side `ReportSink` and `SyncSink` stay interfaces: they carry routing, target
+rotation and failover, and they gate the single-node and cluster bean graphs. Owner:
+`WorkerBroadcaster`, `WorkerHeartbeatProducer`,
+`WorkerAutoConfiguration.GrpcWorkerTransportConfiguration`.
+
+**Four single-implementation seams are concrete classes.** `EntryLifecycle`, `ConsistentHashRing`,
+`CircuitBreaker` and `SingleFlight` are classes with the implementation folded in; their `*Impl`
+partners are gone. _The failure it removes:_ with one implementation each, the interface was a
+second copy of every signature and every Javadoc paragraph, and its `default` methods were
+load-bearing traps — `SingleFlight.loadAsync` blocked the calling thread and the batch `load`
+degenerated into a serial loop, so a new implementation that forgot to override them silently
+violated the engine's contract. `CircuitBreakerRegistry` also hard-coded the only implementation, so
+the seam could never be injected through anyway. _What holds it now:_ each class keeps its
+`@ConditionalOnMissingBean` replaceability by being non-final with overridable methods, the tests
+that need a controlled collaborator subclass it (the refresh test blocks the first staleness check
+that way), and no dead `default` remains to be inherited by accident. `HealthView` and
+`EntryDraft.ExpiryArithmetic` stay interfaces: one is the boundary a lightweight routing stub
+implements, the other keeps `EntryDraft` off `ZetaProperties`. Owner: `EntryLifecycle`,
+`ConsistentHashRing`, `CircuitBreaker`, `SingleFlight`.

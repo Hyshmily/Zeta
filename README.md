@@ -15,11 +15,11 @@
 
 [**中文**](README.zh.md)
 
-Zeta is a local-first, multi-instance caching and real-time hot-key management framework for Spring Boot. Requiring no external coordination stores such as Redis or ZooKeeper, it relies solely on message broadcasting to deliver end-to-end hot-key detection, prewarming and keep-warm renewal, versioned multi-instance synchronization, and graceful degradation at minimal overhead—with zero per-key pre-registration.
+Zeta is a local-first, multi-instance caching and real-time hot-key management framework for Spring Boot. Requiring no external coordination stores such as Redis, ZooKeeper or a message broker, it relies solely on direct gRPC streams between the Apps and the Worker cluster to deliver end-to-end hot-key detection, prewarming and keep-warm renewal, versioned multi-instance synchronization, and graceful degradation at minimal overhead—with zero per-key pre-registration.
 
 > [!NOTE]
 >
-> Zeta 1.2.0 is coming soon.
+> Zeta 2.0.0 is coming soon.
 
 ## How it works
 
@@ -40,15 +40,15 @@ Product cached = zeta.peek("product:123");
 ```
 
 - **Local layer (on by default):** every instance runs a HeavyKeeper Top-K sketch. A key that enters the Top-K set becomes **local-hot**: it is its own evidence for background keep-warm renewal and it is reported as heat for observability. Local heat never rewrites the TTL the caller declared. An L1 miss coalesces concurrent requests; a soft-expired entry serves the stale value while refreshing in the background.
-- **Cluster layer (optional):** per-instance counts reach RabbitMQ through the consistent-hash ring and are evaluated by a Worker cluster. The Worker keeps a sliding window per key and compares its sum with the governing rule's `hotCount` / `coolCount` (`EXACT` / `PREFIX` / `REGEX`, precedence-ordered; a matching exact rule decides on its own threshold, everything else is gated by the promotion floor). HOT/COOL decisions are broadcast back to every instance of that application through a direct exchange. They install or revoke a **cluster heat lease** — permission to spend an opt-in prewarm or renewal — and never rewrite a cache entry or its TTL.
+- **Cluster layer (optional):** per-instance counts reach the Worker cluster over the stream transport, routed by the consistent-hash ring and are evaluated by a Worker cluster. The Worker keeps a sliding window per key and compares its sum with the governing rule's `hotCount` / `coolCount` (`EXACT` / `PREFIX` / `REGEX`, precedence-ordered; a matching exact rule decides on its own threshold, everything else is gated by the promotion floor). HOT/COOL decisions are broadcast back to every instance of that application over the same streams. They install or revoke a **cluster heat lease** — permission to spend an opt-in prewarm or renewal — and never rewrite a cache entry or its TTL.
 
 ## Multi-node cache coherence
 
-Much like a primary/replica database syncing writes through a log-replication protocol, Zeta propagates cache changes between application instances over a RabbitMQ publish-subscribe channel:
+Much like a primary/replica database syncing writes through a log-replication protocol, Zeta propagates cache changes between application instances over one stream per Worker:
 
 - a cluster-synced write (`put(key, value, PutPolicy.synced())`) or an invalidation allocates a monotonic `dataVersion` from the node-local lock-free `StampClock`;
 - `BroadcastBuffer` coalesces write fan-out inside a short deferral window and cancels buffered writes for older versions before an `INVALIDATE` leaves (causal cancellation);
-- a synced write carries the serialized value (oversized or non-serializable values degrade to `REFRESH`); peers reduce each key's batch in order through `KeyDispatcher`, compare versions and apply directly with no read-back — one broadcast converges the whole cluster;
+- a synced write carries no value: it broadcasts a versioned `INVALIDATE`, and a `refresh(..., sync = true)` broadcasts a `REFRESH` hint; peers reduce each key's batch in order through `KeyDispatcher`, compare versions, then drop the entry or reload it through their own loader;
 - version comparison, invalidation tombstones and hard TTLs deliver eventual consistency without the cost of Paxos or Raft.
 
 Benchmarks (`HotHitBenchmark`, Intel Ultra 9 285H, JDK 26):
@@ -57,7 +57,15 @@ Benchmarks (`HotHitBenchmark`, Intel Ultra 9 285H, JDK 26):
 - `get` (L1 hit) **~40M ops/s** single-threaded (25.3 ns/op), **~99M ops/s** aggregated over 8 threads (80.8 ns/op; the full path including TopK and reporter)
 - `get` (L1 hit, 1 KB String value) **~39M ops/s** (25.9 ns/op)
 
-HotKey is inspired by JD's [hotkey](https://gitee.com/jd-platform-opensource/hotkey); the algorithms come from [Aegis](https://github.com/go-kratos/aegis) and [neural](https://github.com/yu120/neural/tree/master).
+Cluster plane, event → effect (2 Apps + 2 Workers on one host, loopback, poll 2 ms, ms):
+
+| event → effect                         |   n | p50 | p90 | p99 | max |
+| -------------------------------------- | --: | --: | --: | --: | --: |
+| traffic burst → HOT lease on both Apps |   8 |  77 | 122 | 122 | 122 |
+| synced write → peer copy removed       |  20 |   7 |  17 |  18 |  18 |
+| `REFRESH` → peer reloaded              |  20 |  28 |  45 |  58 |  58 |
+
+Zeta is inspired by JD's [hotkey](https://gitee.com/jd-platform-opensource/hotkey); the algorithms come from [Aegis](https://github.com/go-kratos/aegis) and [neural](https://github.com/yu120/neural/tree/master).
 
 ## Configuration
 
@@ -69,11 +77,11 @@ Java 17 and Spring Boot 3.5.x are required.
 <dependency>
   <groupId>io.github.hyshmily</groupId>
   <artifactId>zeta</artifactId>
-  <version>1.2.0</version>
+  <version>2.0.0</version>
 </dependency>
 ```
 
-`zeta.report.enabled` defaults to `true`, but it is inert at this step: without `spring-boot-starter-amqp` there is no `RabbitTemplate`, so the reporter is never wired.
+`zeta.report.enabled` defaults to `true`, but it is inert at this step: without `zeta-transport-grpc` there is no connection, so the reporter is never wired.
 
 ```yaml
 zeta:
@@ -111,73 +119,104 @@ Every property, default and tuning note lives in [CONFIG.md](docs/CONFIG.md) (§
 
 ### Clustered App
 
-Add the AMQP starter on top of the standalone setup:
+Add the stream transport module on top of the standalone setup:
 
 ```xml
 <dependency>
-  <groupId>org.springframework.boot</groupId>
-  <artifactId>spring-boot-starter-amqp</artifactId>
+  <groupId>io.github.hyshmily</groupId>
+  <artifactId>zeta-transport-grpc</artifactId>
+  <version>2.0.0</version>
 </dependency>
 ```
 
-Then point the App at the broker and enable the paths you need:
+Then declare the Workers this instance dials and enable the paths you need:
 
 ```yaml
-spring:
-  rabbitmq:
-    host: ${RABBITMQ_HOST:localhost}
-    port: 5672
-    username: ${RABBITMQ_USER:zeta}
-    password: ${RABBITMQ_PASSWORD:zeta}
-
 zeta:
-  app-name: order # tenancy key + decision routing key, must match the Worker; [A-Za-z0-9_-]+
+  app-name: order # tenancy key; must match the Worker
   report:
     enabled: true # the default
   worker-listener:
-    enabled: true # heartbeat + HOT/COOL
+    enabled: true # HOT/COOL decisions + heartbeats
   sync:
-    enabled: true # optional: cross-instance PUT/REFRESH/INVALIDATE
+    enabled: true # optional: cross-instance INVALIDATE/REFRESH
   local:
-    instance-id: ${HOSTNAME}-1 # unique per instance (add replica/port when several share a host)
+    instance-id: ${HOSTNAME}-1 # unique per instance
     node-id: 1 # unique per instance; defaults to the CRC32 of instance-id
+  transport:
+    discovery: static # the declared list; see below for the Kubernetes default
+    workers:
+      - node-id: zeta-worker-0 # must match that Worker's zeta.worker.node-id
+        address: zeta-worker-0.zeta-worker:9090
+      - node-id: zeta-worker-1
+        address: zeta-worker-1.zeta-worker:9090
 ```
 
-Every property of each path is listed in [CONFIG.md](docs/CONFIG.md) (§6 report queue, §7 Worker listener and cluster health, §8 cache sync); endpoint fields are in [MONITOR.md](docs/MONITOR.md).
+On Kubernetes, discovery is the default and no list is needed: the Worker ships as a StatefulSet
+whose pod name is its node id, so the headless Service's SRV records carry both the address and
+the identity:
+
+```yaml
+zeta:
+  transport:
+    discovery: dns
+    dns:
+      service: zeta-worker.order.svc.cluster.local
+      port-name: stream
+      refresh-interval: 30s
+```
 
 ### Worker
 
-**Option A — compose, broker included**
+**Option A — compose**
 
 ```bash
 mvn clean package -pl worker -am # the image copies the packaged JAR
 docker compose -f worker/docker-compose.yml up -d --build
 ```
 
-compose reads `worker/.env` automatically. `ZETA_APP_NAME` must match the App's `zeta.app-name` — it decides which application's reports this Worker consumes, and it is the **routing key** of the decisions it broadcasts: the Worker publishes to the direct exchange `zeta.send.exchange` under `send.<app-name>`, and each App instance binds its queue under the same key.
+The stack publishes the stream port `9090` and keeps the management port `8080` internal. Set
+`ZETA_APP_NAME` in `worker/.env` to the same value as the App's `zeta.app-name` — every decision and
+heartbeat is scoped to it. The compose file also pins `ZETA_WORKER_NODE_ID=worker-1`; it must match
+the `node-id` in the App's `workers[]`.
 
-```dotenv
-ZETA_APP_NAME=myapp
-ZETA_WORKER_TAG=1.2.0
-RABBITMQ_USER=zeta
-RABBITMQ_PASSWORD=change-me
-```
-
-**Option B — standalone container against your own broker**
+**Option B — standalone container**
 
 ```bash
 docker run -d --name zeta-worker \
-  -p 127.0.0.1:8080:8080 \
-  -e SPRING_RABBITMQ_HOST=<rabbitmq-host> \
-  -e SPRING_RABBITMQ_USERNAME=<user> \
-  -e SPRING_RABBITMQ_PASSWORD=<password> \
+  -p 9090:9090 \
+  -e ZETA_WORKER_ENABLED=true \
   -e ZETA_APP_NAME=myapp \
+  -e ZETA_WORKER_NODE_ID=worker-1 \
   -e ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch \
   -v zeta_worker_epoch:/var/lib/zeta \
-  ghcr.io/hyshmily/zeta-worker:1.2.0
+  ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-**Option C — build your own Worker process**
+`ZETA_WORKER_NODE_ID` must equal the `node-id` in the App's `workers[]`. Without it the Worker tries
+`INSTANCE_ID`, then `zeta.local.instance-id`, and finally generates a random id on every start: a
+statically configured App can never match it, and the epoch-file name changes with the id.
+
+**Option C — Kubernetes**
+
+```bash
+kubectl apply -f worker/kubernetes.yaml
+```
+
+The manifest creates a Namespace, a ConfigMap, a headless Service, a StatefulSet and a NetworkPolicy
+in the `order` namespace. A StatefulSet rather than a Deployment: each replica needs a stable node id
+and its own epoch volume, and the App addresses it by pod name (`zeta-worker-0.zeta-worker:9090`).
+The manifest uses `metadata.name` as `zeta.worker.node-id`, so with `discovery: dns` (the default)
+scaling out needs no App change; only `discovery: static` requires another `workers[]` entry.
+
+Detection rules and thresholds live in the `zeta-worker-config` ConfigMap, mounted at `/etc/zeta` and
+loaded through `SPRING_CONFIG_ADDITIONAL_LOCATION=file:/etc/zeta/`, which overrides the packaged
+`application.yml`. To change a rule, run `kubectl -n order edit configmap zeta-worker-config` and then
+`kubectl -n order rollout restart statefulset/zeta-worker`; no image rebuild. `detection.defaults`
+(`hot-qps` + `cool`) must be complete while detection is enabled — the ConfigMap carries a working
+baseline — and per-namespace or per-prefix overrides go in `detection.rules`.
+
+**Option D — build your own Worker process**
 
 ```java
 @SpringBootApplication(scanBasePackages = { "com.example.worker", "io.github.hyshmily.zeta.worker" })
@@ -198,7 +237,7 @@ zeta:
     enabled: false # a Worker-only node does not report
   worker:
     enabled: true
-    node-id: worker-1 # stable id; queue + epoch-file names must survive restarts
+    node-id: worker-1 # stable id; the epoch-file name derives from it
     epoch-file: /var/lib/zeta/epoch # must survive restarts
     detection:
       defaults:
@@ -207,16 +246,12 @@ zeta:
           strategy: COOL_FOR_LOW_QPS
           cool-qps: 100
           low-qps-for: 30s
-
-management:
-  endpoints:
-    web:
-      exposure:
-        include: health
-  endpoint:
-    health:
-      probes:
-        enabled: true
+  transport:
+    port: 9090
+    max-inbound-message-bytes: 8388608
+    outbound-queue: 256
+    outbound-queue-bytes: 1048576 # per-session sync-queue payload bound
+    keep-alive-time: 30s # set the same value on the App side
 ```
 
 The shipped Worker exposes only `health`. The read-only detection view is opt-in: add
@@ -225,22 +260,18 @@ The shipped Worker exposes only `health`. The read-only detection view is opt-in
 `/actuator/hotkey-worker` (Boot 3.5 requires alphanumeric endpoint ids). A self-built Worker uses
 the same opt-in.
 
-Every Worker-side property is listed in [CONFIG.md](docs/CONFIG.md) (§10 messaging ingress, §11 detection, §12 scheduling); runtime endpoints are in [MONITOR.md](docs/MONITOR.md) (§4 worker state).
+Every Worker-side property is listed in [CONFIG.md](docs/CONFIG.md) (§6 transport, §10 worker basics, §11 detection, §12 scheduling); runtime endpoints are in [MONITOR.md](docs/MONITOR.md) (§4 worker state).
 
 ### Verification
 
-**1. Broker topology.** The Worker declares one durable report queue per shard,
-`zeta.reportToWorker.<appName>.<workerNodeId>`:
+**1. The Worker is listening.** Its start line names the bound port:
 
 ```bash
-docker compose -f worker/docker-compose.yml exec rabbitmq rabbitmqctl list_queues name consumers messages
-docker compose -f worker/docker-compose.yml exec rabbitmq \
-  rabbitmqctl list_bindings source_name destination_name routing_key
+docker compose -f worker/docker-compose.yml logs worker | grep "stream endpoint listening"
 ```
 
-The queue should show `zeta.worker.report-consumer.concurrent-consumers` consumers (8 by default) and
-a growing message count. Its binding must name `zeta.reportToWorker.exchange` as the source; otherwise
-check the two `report-exchange` settings in [CONFIG.md §10](docs/CONFIG.md#10-worker-basics-and-messaging-ingress).
+The port must also answer a TCP connect from the App's network namespace; a `NetworkPolicy` that
+allows only `8080` is the usual reason it does not.
 
 **2. The App can see the Worker:**
 
@@ -248,7 +279,9 @@ check the two `report-exchange` settings in [CONFIG.md §10](docs/CONFIG.md#10-w
 curl -s localhost:8080/actuator/hotkey | jq '.worker'
 ```
 
-`health` should be `healthy` and `msSinceLastAnyHeartbeat` should sit near 1000. A value of `-1` means no heartbeat has ever arrived: wrong broker, wrong `app-name`, or `worker-listener.enabled=false`.
+`health` should be `healthy` and `msSinceLastAnyHeartbeat` should sit near 1000. A value of `-1`
+means no heartbeat has ever arrived: wrong `address`, wrong `app-name`, or
+`worker-listener.enabled=false`.
 
 **3. The Worker can see reports** (with the opt-in `hotkeyworker` exposure enabled):
 
@@ -303,11 +336,11 @@ CacheLoader<String, User> userLoader = new CacheLoader<>() {
 User user = zeta.get("user:1", userLoader);
 ```
 
-| Consumer                                                    | Uses it to                                                | Without it                                                                     |
-| ----------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `HotKeyHandler` prewarm (`prewarmIfAbsent` / `prewarmWith`) | load a missing entry on a valid HOT lease                 | no prewarm; the HOT only reaches business `onHot`                              |
-| `CacheSyncListener` → `DefaultSyncContext`                  | reload after a peer `REFRESH`                             | degrades to a local invalidation — the next read goes back through your reader |
-| the same context's value-carrying `PUT`                     | validate the value carried on the wire with `isCacheable` | no loader, no validation: the carried value is applied as-is                   |
+| Consumer                                                    | Uses it to                                  | Without it                                                                     |
+| ----------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------ |
+| `HotKeyHandler` prewarm (`prewarmIfAbsent` / `prewarmWith`) | load a missing entry on a valid HOT lease   | no prewarm; the HOT only reaches business `onHot`                              |
+| `CacheSyncListener` → `DefaultSyncContext`                  | reload after a peer `REFRESH`               | degrades to a local invalidation — the next read goes back through your reader |
+| the same context's `SyncPolicy.settle` hook                 | rewrite the value a peer `REFRESH` resolved | the resolved value is written as-is; `isCacheable` still gates it              |
 
 ### Programmatic registration
 
@@ -447,17 +480,17 @@ public class ZetaObserverConfiguration {
 }
 ```
 
-| Listener         | Method                            | Fires when                                                                                                                                                                                                                               |
-| ---------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HotKeyListener` | `onHot(decision, newlyHot)`       | a valid HOT lease was granted (`newlyHot` is false for a repeat broadcast)                                                                                                                                                               |
-| `HotKeyListener` | `onCool(lease, reason)`           | a live HOT lease ended: `COOL`, `INCARNATION_DEAD`, `EVICTED`, `EXPIRED`                                                                                                                                                                 |
-| `HotKeyListener` | `onHotSkipped(decision, reason)`  | a HOT was refused (`VERSION_STALE`, `COVERED_BY_NEWER_DECISION`)                                                                                                                                                                         |
-| `HotKeyListener` | `onCoolSkipped(decision, reason)` | a COOL was refused (`VERSION_STALE`, `GHOST_COOL`, `COVERED_BY_NEWER_DECISION`)                                                                                                                                                          |
-| `SyncHook`       | `afterValueApplied`               | a peer `REFRESH` read-back or a value-carrying `PUT` was written                                                                                                                                                                         |
-| `SyncHook`       | `afterValueDegraded`              | a value event was applied as a local invalidation (`VALUE_NOT_FOUND`, `PAYLOAD_UNREADABLE`, `VALUE_DECLINED_BY_LOADER`, `DEGRADED_TO_INVALIDATE`, `ABSENT_NOT_PREWARMABLE`, `TTL_NOT_PREWARMABLE`, `REFRESH_REJECTED`, `REFRESH_FAILED`) |
-| `SyncHook`       | `afterInvalidate`                 | a peer `INVALIDATE` was applied                                                                                                                                                                                                          |
-| `SyncHook`       | `afterClear`                      | a granted clear batch completed its one coalesced sweep                                                                                                                                                                                  |
-| `SyncHook`       | `onSkipped`                       | an event produced no effect (`VERSION_STALE`, `INVALIDATION_TOMBSTONE`, `COVERED_BY_NEWER_EVENT`, `POLICY_REJECTED`, `POLICY_FAILED`)                                                                                                    |
+| Listener         | Method                            | Fires when                                                                                                                                                                                                         |
+| ---------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `HotKeyListener` | `onHot(decision, newlyHot)`       | a valid HOT lease was granted (`newlyHot` is false for a repeat broadcast)                                                                                                                                         |
+| `HotKeyListener` | `onCool(lease, reason)`           | a live HOT lease ended: `COOL`, `INCARNATION_DEAD`, `EVICTED`, `EXPIRED`                                                                                                                                           |
+| `HotKeyListener` | `onHotSkipped(decision, reason)`  | a HOT was refused (`VERSION_STALE`, `COVERED_BY_NEWER_DECISION`)                                                                                                                                                   |
+| `HotKeyListener` | `onCoolSkipped(decision, reason)` | a COOL was refused (`VERSION_STALE`, `GHOST_COOL`, `COVERED_BY_NEWER_DECISION`)                                                                                                                                    |
+| `SyncHook`       | `afterValueApplied`               | a peer `REFRESH` reloaded a value and it was written                                                                                                                                                               |
+| `SyncHook`       | `afterValueDegraded`              | a value event was applied as a local invalidation (`VALUE_NOT_FOUND`, `VALUE_DECLINED_BY_LOADER`, `DEGRADED_TO_INVALIDATE`, `ABSENT_NOT_PREWARMABLE`, `TTL_NOT_PREWARMABLE`, `REFRESH_REJECTED`, `REFRESH_FAILED`) |
+| `SyncHook`       | `afterInvalidate`                 | a peer `INVALIDATE` was applied                                                                                                                                                                                    |
+| `SyncHook`       | `afterClear`                      | a granted clear batch completed its one coalesced sweep                                                                                                                                                            |
+| `SyncHook`       | `onSkipped`                       | an event produced no effect (`VERSION_STALE`, `INVALIDATION_TOMBSTONE`, `COVERED_BY_NEWER_EVENT`, `POLICY_REJECTED`, `POLICY_FAILED`)                                                                              |
 
 ### Replace the default heat action and sync policy
 
@@ -617,8 +650,11 @@ public class DetailedProductService extends BaseProductService {
 }
 ```
 
-A method that names a different `cache` inherits neither this class's `keyFormat` nor its TTLs: those
-defaults belong to another namespace.
+A method that names a different `cache` does not inherit this class's `keyFormat`, `prewarm` or
+`keepWarm` while the class names one: those defaults belong to that namespace. TTLs are not part of
+that rule — `hardTtl`/`softTtl` inherit regardless of the namespace. A class block that names no
+`cache` is a default for every namespace the type declares, so `@ZetaConfig(keyFormat = PLAIN)` alone
+applies to all of them.
 
 ### Composed annotations
 

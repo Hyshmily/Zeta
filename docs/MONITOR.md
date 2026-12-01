@@ -42,9 +42,9 @@ management:
         enabled: true
       group:
         liveness:
-          include: livenessState,ping # no RabbitMQ
+          include: livenessState,ping
         readiness:
-          include: readinessState,rabbit
+          include: readinessState
 
 # Opt-in only: change the include above to `health,hotkeyworker`, then add:
 # management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker
@@ -53,11 +53,10 @@ management:
 
 > The official `zeta-worker` distribution (jar/image) exposes only `health`. The detection view is opt-in: add `hotkeyworker` to the include and set the path mapping (and, with Spring Security, the endpoint role). Boot 3.5 requires an alphanumeric endpoint id, so the id is `hotkeyworker` while the public URL stays `/actuator/hotkey-worker`. Apps always configure their own include.
 
-**Worker health is two probes, split by dependency.** Liveness (`/actuator/health/liveness`)
-covers `livenessState,ping` and deliberately excludes RabbitMQ, so a broker outage cannot restart
-a Worker — a restart drops its in-memory windows and bumps its epoch. Readiness
-(`/actuator/health/readiness`) adds the `rabbit` indicator: `DOWN` there means the Worker cannot
-consume reports and should be taken out of service, while liveness stays `UP`. The shipped
+**Worker health is two probes.** Both read the context state: the stream endpoint binds during
+refresh, so a Worker that cannot accept streams fails startup instead of reporting ready. Liveness
+(`/actuator/health/liveness`) covers `livenessState,ping`; readiness
+(`/actuator/health/readiness`) adds `readinessState`. The shipped
 `zeta-worker` image's `HEALTHCHECK` calls `/actuator/health/liveness`; an orchestrator or load
 balancer should probe `/actuator/health/readiness`. The aggregate `/actuator/health` is not the
 container probe.
@@ -157,7 +156,7 @@ their component is absent (see §2.4).
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
 | `reportQueueDepth`         | Batches waiting in the reporter dispatch queue. A rising depth means the reporter is falling behind.                                                                                                                                  | [§6](CONFIG.md#6-report-queue)      |
 | `reportQueueFullCount`     | Cumulative batches not accepted by the dispatcher: the shared offer budget expired, the queue stayed full past it, the dispatcher was already closed, the batch was withdrawn during shutdown, or the consumer's health probe failed. | [§6](CONFIG.md#6-report-queue)      |
-| `reportPublishFailedCount` | Cumulative batches whose publisher call threw (broker error, publish timeout). A rising value while the queue still has room means the broker, not the reporter, is the bottleneck.                                                   | [§6](CONFIG.md#6-report-queue)      |
+| `reportPublishFailedCount` | Cumulative batches whose publisher call threw (transport error, publish timeout). A rising value while the queue still has room means the connection, not the reporter, is the bottleneck.                                              | [§6](CONFIG.md#6-report-queue)      |
 | `reportPendingKeys`        | Keys currently buffered in the shared access counter, waiting for the next tide.                                                                                                                                                      | [§5](CONFIG.md#5-reporting-cadence) |
 
 **Local: refresh and version**
@@ -193,7 +192,7 @@ their component is absent (see §2.4).
 | `local`                                                              | At least one App-side component exists (absent on a Worker-only process)                   |
 | `local.topK`, `local.totalRequests`                                  | App-side TopK exists (`zeta.worker.enabled=false`)                                         |
 | `local.cacheSize` / `local.inFlightSize`                             | L1 cache / SingleFlight exists                                                             |
-| `local.reportQueueDepth`, `reportQueueFullCount`                     | Reporter is wired (`zeta.report.enabled=true`, RabbitMQ on the classpath, not Worker-only) |
+| `local.reportQueueDepth`, `reportQueueFullCount`                     | Reporter is wired (`zeta.report.enabled=true`, stream transport on the classpath, not Worker-only) |
 | `local.reportPendingKeys`                                            | Shared access counter exists (reporter fallback otherwise)                                 |
 | `local.refreshPoolAvailable`                                         | Background refresher exists                                                                |
 | `worker.health`, `worker.msSinceLastAnyHeartbeat`                    | `HealthView` exists (always; meaningful on an App)                                         |
@@ -247,7 +246,7 @@ Example responses:
 
 ## 4. Worker Detection Runtime: `/actuator/hotkey-worker`
 
-**Gate.** Worker mode (`zeta.worker.enabled=true`, which requires RabbitMQ on the classpath),
+**Gate.** Worker mode (`zeta.worker.enabled=true`, with the stream transport on the classpath),
 Actuator on the classpath, and an explicit opt-in: the shipped Worker exposes only `health`.
 Add `hotkeyworker` to the web exposure include and set
 `management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker` to publish the endpoint.
@@ -385,14 +384,14 @@ Caffeine metrics use Micrometer's standard `cache.*` namespace, tagged `cache=ze
 | ------------------------------------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `zeta.reporter.queue.depth`                | Gauge           | Batches waiting in the reporter dispatch queue                                                                                                                           |
 | `zeta.reporter.queue.dropped.total`        | FunctionCounter | Cumulative batches dropped because the queue was full, withdrawn during dispatcher shutdown, or rejected after a failed health probe                                     |
-| `zeta.reporter.publish.failed.total`       | FunctionCounter | Cumulative batches whose publisher call threw (broker error, publish timeout)                                                                                            |
+| `zeta.reporter.publish.failed.total`       | FunctionCounter | Cumulative batches whose publisher call threw (transport error, publish timeout)                                                                                         |
 | `zeta.reporter.queue.expired.dead.total`   | FunctionCounter | Expired batches whose target Worker was no longer alive                                                                                                                  |
 | `zeta.reporter.queue.expired.stale.total`  | FunctionCounter | Expired batches that waited more than 5 s in the queue                                                                                                                   |
 | `zeta.reporter.pending.keys`               | Gauge           | Keys buffered in the shared access counter                                                                                                                               |
 | `zeta.reporter.feedloop.interval`          | Gauge           | Feed-loop base flush interval in ms; in `shadow` mode this is the trajectory that _would_ be applied (registered only when `report-interval-tuning != off`)              |
 | `zeta.reporter.feedloop.score`             | Gauge           | Feed-loop score in basis points — smoothed arrival rate projected onto the interval in force for the measured window, compared with the target (`10000` means on target) |
 | `zeta.reporter.feedloop.batch`             | Gauge           | Projected keys per flush at the interval that produced the score                                                                                                         |
-| `zeta.stall.broadcast_storm.stopped.total` | FunctionCounter | Put/refresh broadcasts lost to broker errors or a saturated send executor                                                                                                |
+| `zeta.stall.broadcast_storm.stopped.total` | FunctionCounter | Put/refresh broadcasts lost to transport errors or a saturated send executor                                                                                             |
 | `zeta.sync.invalidate.dropped.total`       | FunctionCounter | INVALIDATE-family messages dropped because the send executor refused them; counted per message, not per carried key                                                      |
 
 ### 5.5 Refresh, version and sync
@@ -416,9 +415,9 @@ Caffeine metrics use Micrometer's standard `cache.*` namespace, tagged `cache=ze
 | `zeta.worker.hot.active`                              | Gauge                 | Keys currently holding a HOT seat                                                                                                                                                                            |
 | `zeta.worker.hot.capacity`                            | Gauge                 | Seat capacity (`detection.limits.max-active-hot-keys`)                                                                                                                                                       |
 | `zeta.worker.hot.rejected`                            | FunctionCounter       | Promotions refused at the seat cap (read from the registry's LongAdder)                                                                                                                                      |
-| `zeta.worker.hot.aborted`                             | Counter               | Promotions whose HOT never reached the broker; the seat was returned                                                                                                                                         |
-| `zeta.worker.decisions.hot` / `.cool`                 | Counter               | Decisions handed to the AMQP client without an exception; no publisher confirm is requested                                                                                                                  |
-| `zeta.worker.decisions.dropped`                       | Counter, tag `type`   | Decisions lost without reaching the broker (publish failure, queue saturation, unexpected drain failure, shutdown)                                                                                           |
+| `zeta.worker.hot.aborted`                             | Counter               | Promotions whose HOT never reached the transport; the seat was returned                                                                                                                                      |
+| `zeta.worker.decisions.hot` / `.cool`                 | Counter               | Decisions handed to the transport without an exception; the stream transport has no publisher confirm                                                                                                     |
+| `zeta.worker.decisions.dropped`                       | Counter, tag `type`   | Decisions lost without reaching the transport send (publish failure, queue saturation, unexpected drain failure, shutdown)                                                                                   |
 | `zeta.worker.decisions.elided`                        | Counter, tag `type`   | Decisions elided as no-ops: same type inside the 100 ms debounce, or a replay of the exact accepted version; a newer COOL is never elided by the last wire state                                             |
 | `zeta.worker.decisions.superseded`                    | Counter, tag `type`   | Decisions dropped because a strictly newer version for the key was already queued or accepted, or because the registry no longer holds the HOT's promotion                                                   |
 | `zeta.worker.decisions.expired`                       | Counter, tag `type`   | Decisions that would have been sent but exceeded `max-decision-age-ms`; a decision the funnel elides or supersedes is counted there, not here                                                                |

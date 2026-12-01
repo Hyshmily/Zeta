@@ -38,9 +38,9 @@ management:
         enabled: true
       group:
         liveness:
-          include: livenessState,ping # 不含 RabbitMQ
+          include: livenessState,ping # 不含外部依赖
         readiness:
-          include: readinessState,rabbit
+          include: readinessState
 
 # 仅按需开启：把上面的 include 改为 `health,hotkeyworker`，再添加：
 # management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker
@@ -50,9 +50,9 @@ management:
 > `zeta-worker` 发行包（jar/镜像）默认只暴露 `health`。检测视图需要显式开启：将 `hotkeyworker` 加入 include、配置路径映射（使用 Spring Security 时再配置端点角色）。Boot 3.5 要求端点 id 为字母数字，因此 id 是 `hotkeyworker`，公开 URL 仍为 `/actuator/hotkey-worker`。应用侧始终需要自己配置 include。
 
 **Worker 的健康检查分为两个探针，按依赖切分。** liveness（`/actuator/health/liveness`）只包含
-`livenessState,ping`，刻意排除 RabbitMQ，因此 broker 断连不会重启 Worker——重启会丢掉它的内存窗口并抬高
-epoch。readiness（`/actuator/health/readiness`）额外包含 `rabbit` 指标：它为 `DOWN` 表示 Worker 无法消费
-上报、应被摘出服务，此时 liveness 仍为 `UP`。`zeta-worker` 镜像的 `HEALTHCHECK` 调用
+`livenessState,ping`，刻意排除外部依赖，因此一次传输故障不会重启 Worker——重启会丢掉它的内存窗口并抬高
+epoch。readiness（`/actuator/health/readiness`）就是上下文状态：流端口在 refresh 阶段绑定，绑定失败会直接
+启动失败，所以一个能报告就绪的 Worker 必然能接受流。`zeta-worker` 镜像的 `HEALTHCHECK` 调用
 `/actuator/health/liveness`；编排器或负载均衡器应探测 `/actuator/health/readiness`。聚合的
 `/actuator/health` 不是容器探针。
 
@@ -147,7 +147,7 @@ curl -s "$APP/actuator/hotkey" \
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
 | `reportQueueDepth`         | Reporter 分发队列中等待的批次数。持续上升说明 Reporter 正在落后。                                                                  | [§6](CONFIG.zh.md#6-上报队列) |
 | `reportQueueFullCount`     | dispatcher 未接受的累计批次数：整次 flush 的 offer 预算耗尽、队列持续满超过该预算、dispatcher 已停机、停机时撤回，或健康探针失败。 | [§6](CONFIG.zh.md#6-上报队列) |
-| `reportPublishFailedCount` | publisher 调用抛异常的累计批次数（broker 错误、发布超时）。队列仍有空间时该值上升，说明瓶颈在 broker 而非 reporter。               | [§6](CONFIG.zh.md#6-上报队列) |
+| `reportPublishFailedCount` | publisher 调用抛异常的累计批次数（传输错误、发布超时）。队列仍有空间时该值上升，说明瓶颈在传输而非 reporter。                         | [§6](CONFIG.zh.md#6-上报队列) |
 | `reportPendingKeys`        | 共享访问计数器中缓冲、等待下一轮 tide 的 key 数。                                                                                  | [§5](CONFIG.zh.md#5-上报节拍) |
 
 **本地：刷新与版本**
@@ -183,7 +183,7 @@ curl -s "$APP/actuator/hotkey" \
 | `local`                                                              | 至少存在一个应用端组件（纯 Worker 进程没有）                                        |
 | `local.topK`、`local.totalRequests`                                  | 存在应用端 TopK（`zeta.worker.enabled=false`）                                      |
 | `local.cacheSize` / `local.inFlightSize`                             | 存在 L1 缓存 / SingleFlight                                                         |
-| `local.reportQueueDepth`、`reportQueueFullCount`                     | Reporter 已接线（`zeta.report.enabled=true`、classpath 中有 RabbitMQ、非纯 Worker） |
+| `local.reportQueueDepth`、`reportQueueFullCount`                     | Reporter 已接线（`zeta.report.enabled=true`、classpath 中有流传输、非纯 Worker）    |
 | `local.reportPendingKeys`                                            | 存在共享访问计数器（否则回退到 Reporter）                                           |
 | `local.refreshPoolAvailable`                                         | 存在后台刷新器                                                                      |
 | `worker.health`、`worker.msSinceLastAnyHeartbeat`                    | 存在 `HealthView`（始终存在；在应用侧才有意义）                                     |
@@ -230,7 +230,7 @@ curl -s "$APP/actuator/hotkeyring/api/v1/product:42" | jq
 
 ## 4. Worker 检测运行时：`/actuator/hotkey-worker`
 
-**前提。** Worker 模式（`zeta.worker.enabled=true`，需 classpath 上有 RabbitMQ）、引入 Actuator，
+**前提。** Worker 模式（`zeta.worker.enabled=true`，classpath 上有流传输）、引入 Actuator，
 并显式开启：发行包默认只暴露 `health`。将 `hotkeyworker` 加入 web exposure include 并设置
 `management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker` 后才会发布该端点。只读：
 检测配置在启动时一次性校验，没有运行时写入口。
@@ -355,14 +355,14 @@ Zeta 的 L1 始终启用 `recordStats()`；自定义缓存 Bean 若未开启，�
 | ------------------------------------------ | --------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `zeta.reporter.queue.depth`                | Gauge           | Reporter 分发队列中等待的批次数                                                                                  |
 | `zeta.reporter.queue.dropped.total`        | FunctionCounter | 因队列满、dispatcher 停机时撤回，或健康探针失败而丢弃的累计批次数                                                |
-| `zeta.reporter.publish.failed.total`       | FunctionCounter | publisher 调用抛异常（broker 错误、发布超时）的累计批次数                                                        |
+| `zeta.reporter.publish.failed.total`       | FunctionCounter | publisher 调用抛异常（传输错误、发布超时）的累计批次数                                                          |
 | `zeta.reporter.queue.expired.dead.total`   | FunctionCounter | 目标 Worker 已死亡的过期批次数                                                                                   |
 | `zeta.reporter.queue.expired.stale.total`  | FunctionCounter | 在队列中等待超过 5 秒而过期的批次数                                                                              |
 | `zeta.reporter.pending.keys`               | Gauge           | 共享访问计数器中缓冲的 key 数                                                                                    |
 | `zeta.reporter.feedloop.interval`          | Gauge           | feed-loop 基准上报间隔（毫秒）；`shadow` 模式下这是"将要应用"的轨迹（仅 `report-interval-tuning != off` 时注册） |
 | `zeta.reporter.feedloop.score`             | Gauge           | feed-loop 得分（bp）——平滑到达率投影到测量窗口所用的间隔后相对目标（`10000` 表示正中目标）                       |
 | `zeta.reporter.feedloop.batch`             | Gauge           | 按产生该得分的间隔投影的每批 key 数                                                                              |
-| `zeta.stall.broadcast_storm.stopped.total` | FunctionCounter | 因 Broker 错误或发送线程池饱和而丢失的 PUT/刷新广播数                                                            |
+| `zeta.stall.broadcast_storm.stopped.total` | FunctionCounter | 因传输错误或发送线程池饱和而丢失的 PUT/刷新广播数                                                            |
 | `zeta.sync.invalidate.dropped.total`       | FunctionCounter | 因发送线程池拒绝而丢弃的 INVALIDATE 族消息数；按消息计数，不按携带的 key 数                                      |
 
 ### 5.5 刷新、版本与同步
@@ -386,9 +386,9 @@ Zeta 的 L1 始终启用 `recordStats()`；自定义缓存 Bean 若未开启，�
 | `zeta.worker.hot.active`                              | Gauge                 | 当前持有 HOT 名额的 key 数                                                                                                             |
 | `zeta.worker.hot.capacity`                            | Gauge                 | 名额容量（`detection.limits.max-active-hot-keys`）                                                                                     |
 | `zeta.worker.hot.rejected`                            | FunctionCounter       | 满员时被拒绝的晋升（读取注册表的 LongAdder）                                                                                           |
-| `zeta.worker.hot.aborted`                             | Counter               | HOT 未到达 broker 而被撤销的晋升（名额已归还）                                                                                         |
-| `zeta.worker.decisions.hot` / `.cool`                 | Counter               | 已交给 AMQP 客户端且未抛异常的决策；未启用 publisher confirm                                                                           |
-| `zeta.worker.decisions.dropped`                       | Counter，tag `type`   | 未到达 broker 即丢失的决策（发送失败、队列饱和、drain 异常、停机）                                                                     |
+| `zeta.worker.hot.aborted`                             | Counter               | HOT 未到达传输层而被撤销的晋升（名额已归还）                                                                                           |
+| `zeta.worker.decisions.hot` / `.cool`                 | Counter               | 已交给传输且未抛异常的决策；流传输没有 publisher confirm                                                                         |
+| `zeta.worker.decisions.dropped`                       | Counter，tag `type`   | 未到达传输发送即丢失的决策（发送失败、队列饱和、drain 异常、停机）                                                                     |
 | `zeta.worker.decisions.elided`                        | Counter，tag `type`   | 无状态变化、在内存中省略的决策：100ms 同类型去抖，或已接受版本的精确重放；新的 COOL 不会因上次线上状态为 COOL 而被省略                 |
 | `zeta.worker.decisions.superseded`                    | Counter，tag `type`   | 已有严格更新的版本排队或已被接受，或 registry 已不再持有该 HOT 的晋升，旧决策被淘汰                                                    |
 | `zeta.worker.decisions.expired`                       | Counter，tag `type`   | 本应下发但超过 `max-decision-age-ms` 的决策；被漏斗省略或取代的决策计入对应指标，不计入此处                                            |
