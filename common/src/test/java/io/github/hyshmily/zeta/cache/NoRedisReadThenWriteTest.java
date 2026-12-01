@@ -33,7 +33,7 @@ class NoRedisReadThenWriteTest {
   @DisplayName("get -> put -> get reads the written value")
   void readThenWrite_thenReadSeesTheWrite() {
     try (StampTestSupport support = new StampTestSupport()) {
-      GetPolicy options = GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH);
+      GetPolicy options = GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH);
 
       assertThat((Object) support.cache.get("k", () -> "v1", options)).isEqualTo("v1");
       support.cache.putThrough("k", "v2", 0L, 0L);

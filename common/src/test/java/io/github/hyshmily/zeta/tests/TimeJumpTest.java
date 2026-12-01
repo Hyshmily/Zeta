@@ -144,4 +144,35 @@ class TimeJumpTest {
     TimeSource.setTimeOffsetForTest(-60_000, 10_000);
     assertThat(view.getAliveWorkerIds()).doesNotContain("w1");
   }
+
+  /**
+   * Verifies that a monotonic axis anchored below zero still answers readiness and liveness
+   * correctly, and that the cached cluster verdict expires there. The record packs the readiness
+   * flag and the evidence instant into one word, and the health cache stores its computation
+   * instant against this view's own base: a negative sample must neither flip the two readings nor
+   * pin a stale "healthy" answer for the life of the process.
+   */
+  @Test
+  void negativeMonotonicAxis_shouldKeepReadinessAndTheHealthCacheHonest() {
+    long base = -TimeSource.monotonicMillis() - 1_000L;
+    TimeSource.setTimeOffsetForTest(0, base);
+
+    HealthView view = new ClusterHealth(5_000);
+    view.onHeartbeat(heartbeat("ready", 1L));
+    view.onHeartbeat(notReady("warming", 1L));
+
+    assertThat(view.getAliveWorkerIds()).as("a negative instant is not a readiness flag").containsExactly("ready");
+    assertThat(view.isClusterHealthy()).isTrue();
+
+    TimeSource.setTimeOffsetForTest(0, base + 7_000L);
+
+    assertThat(view.getAliveWorkerIds()).as("the heartbeat window elapsed").doesNotContain("ready");
+    assertThat(view.isClusterHealthy())
+      .as("a cached verdict expires after its TTL on a negative axis instead of pinning itself")
+      .isFalse();
+  }
+
+  private static WorkerHeartbeatMessage notReady(String workerId, long epoch) {
+    return new WorkerHeartbeatMessage(0L, workerId, epoch, false, null);
+  }
 }

@@ -25,7 +25,6 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycleImpl;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -49,7 +48,7 @@ class RemoteInvalidationTransactionTest {
   void setUp() {
     Cache<String, CacheEntry> table = Caffeine.newBuilder().maximumSize(10).build();
     ZetaProperties properties = new ZetaProperties();
-    EntryLifecycle lifecycle = new EntryLifecycleImpl(table, properties);
+    EntryLifecycle lifecycle = new EntryLifecycle(table, properties);
     broadcastBuffer = mock(BroadcastBuffer.class);
     cache = new HotKeyCache(
       table,

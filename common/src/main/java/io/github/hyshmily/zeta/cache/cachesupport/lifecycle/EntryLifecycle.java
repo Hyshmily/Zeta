@@ -15,114 +15,259 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.lifecycle;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.TimeSource;
+import io.github.hyshmily.zeta.util.clock.StampClock;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The stateful side of the {@link CacheEntry} lifecycle: TOCTOU invalidation guards and the entry
- * factory.
+ * The stateful side of the {@link CacheEntry} lifecycle: logical-expiry eviction, TOCTOU
+ * invalidation guards (per-key tombstones, bounded prefix clear watermarks, and table-wide clear
+ * watermarks), and the entry factory.
  *
- * <p>Every creation and modification flows through the single {@link EntryDraft} API obtained
- * here. All stateless TTL arithmetic lives in {@link TtlPolicy}, exposed via
- * {@link #ttlPolicy()}.
+ * <p>Every creation and modification flows through the single {@link EntryDraft} API obtained here.
+ * All stateless TTL arithmetic lives in {@link TtlPolicy}, exposed via {@link #ttlPolicy()}.
+ *
+ * <p>A subclass may replace this bean ({@code @ConditionalOnMissingBean}); the class is not final
+ * and the public methods are overridable for that reason.
  */
+@Slf4j
 @Internal
-public interface EntryLifecycle {
+public class EntryLifecycle {
+
+  /** Upper bound on live prefix watermarks before expired pruning or table-wide folding. */
+  private static final int MAX_PREFIX_WATERMARKS = 64;
+
+  private final Cache<String, CacheEntry> caffeineCache;
+  private final ZetaProperties.CacheConfig cacheConfig;
+  private final TtlPolicy ttlPolicy;
+  private final Object watermarkLock = new Object();
+  private final Cache<String, Long> invalidatedAt;
+  private volatile ClearWatermarks watermarks = ClearWatermarks.EMPTY;
+
+  /**
+   * Creates an entry lifecycle manager bound to the given L1 cache and configuration properties.
+   *
+   * @param caffeineCache the L1 Caffeine cache
+   * @param ttlConfig     root Zeta properties supplying TTL and tombstone configuration
+   */
+  public EntryLifecycle(Cache<String, CacheEntry> caffeineCache, ZetaProperties ttlConfig) {
+    this.caffeineCache = caffeineCache;
+    this.cacheConfig = ttlConfig.getCache();
+    this.ttlPolicy = new TtlPolicy(ttlConfig);
+    this.invalidatedAt = Caffeine.newBuilder()
+      .maximumSize(cacheConfig.getTombstoneMaximumSize())
+      .expireAfterWrite(cacheConfig.getTombstoneTtlSeconds(), TimeUnit.SECONDS)
+      .ticker(() -> TimeUnit.MILLISECONDS.toNanos(TimeSource.monotonicMillis()))
+      .build();
+  }
+
   /**
    * The pure TTL and expiry policy backing this lifecycle: every stateless computation
    * (override-vs-default resolution, expire timestamps, jitter, expiry predicates) is performed
    * through this module.
    *
-   * @return the TTL policy; never null
+   * @return the TTL policy
    */
-  TtlPolicy ttlPolicy();
+  public TtlPolicy ttlPolicy() {
+    return ttlPolicy;
+  }
 
   /**
    * Judges hard expiry and removes the supplied snapshot only when it is still the resident.
    *
-   * <p>A concurrent replacement is returned live: its expiry is not this caller's judgment, so
-   * the read path must classify the replacement rather than treating the key as a miss. The
-   * removal and the re-judgment happen in one bin-lock compute, so a caller never has to re-check
-   * the replacement.
+   * <p>A concurrent replacement is returned live: its expiry is not this caller's judgment, so the
+   * read path must classify the replacement rather than treating the key as a miss. The removal and
+   * the re-judgment happen in one bin-lock compute, so a caller never has to re-check the
+   * replacement.
    *
    * @param cacheKey the cache key
    * @param raw      the entry the caller read, or {@code null}
    * @param now      the per-call monotonic-millis sample
    * @return the surviving resident, or {@code null} when the key is absent
    */
-  @Nullable
-  CacheEntry evictIfExpired(String cacheKey, @Nullable CacheEntry raw, long now);
+  @SuppressWarnings("all")
+  public @Nullable CacheEntry evictIfExpired(String cacheKey, @Nullable CacheEntry raw, long now) {
+    if (raw == null || !ttlPolicy.isLogicallyExpired(raw, now)) {
+      return raw;
+    }
+    CacheEntry live = caffeineCache
+      .asMap()
+      .computeIfPresent(cacheKey, (key, existing) ->
+        existing == raw || ttlPolicy.isLogicallyExpired(existing, now) ? null : existing
+      );
+    if (live == null) {
+      log.debug("Cache entry logically expired during processing, reloading: {}", cacheKey);
+    }
+    return live;
+  }
 
   /**
    * Whether a write at {@code version} loses to an invalidation this node already applied — the
    * single anti-resurrection guard shared by every L1 write path and by the sync receiver.
    *
    * <p>The tombstones are core L1 state, not a sync-plane detail: an in-flight read that started
-   * before an {@code INVALIDATE}/{@code clearAll} holds an older stamp, and on an absent entry
-   * the resident guard accepts any stamp — this predicate is what refuses it. Every removal path
-   * must record here, or a slow read pins the pre-invalidation value back into L1 for its whole
-   * TTL.
+   * before an {@code INVALIDATE}/{@code clearAll} holds an older stamp, and on an absent entry the
+   * resident guard accepts any stamp — this predicate is what refuses it. Every removal path must
+   * record here, or a slow read pins the pre-invalidation value back into L1 for its whole TTL.
    *
-   * <p>A version-less write ({@code <= 0}) is outside the stamp order: only the per-key
-   * tombstone is consulted, because the clear and prefix watermarks never expire and ordering an
-   * unstamped write against them would refuse every such fill for the rest of the process.
+   * <p>Checks the table-wide clear watermark first, then the bounded prefix snapshot, and finally
+   * the per-key tombstone. A version-less write ({@code <= 0}) is outside the stamp order and
+   * consults only the per-key tombstone: the clear and prefix watermarks never expire, and ordering
+   * an unstamped write against them would refuse every such fill for the rest of the process.
    *
-   * @param cacheKey the key being written
-   * @param version  the stamp the write would store
+   * @param key     the key being written
+   * @param version the stamp the write would store
    * @return {@code true} when the write predates an applied invalidation
    */
-  boolean staleAgainstInvalidation(String cacheKey, long version);
+  public boolean staleAgainstInvalidation(String key, long version) {
+    if (version <= 0L) {
+      return invalidatedAt.getIfPresent(key) != null;
+    }
+    ClearWatermarks snapshot = watermarks;
+    if (version <= snapshot.clearStamp()) {
+      return true;
+    }
+    if (version <= snapshot.maxPrefixStamp()) {
+      for (Map.Entry<String, Long> mark : snapshot.prefixes().entrySet()) {
+        if (version <= mark.getValue() && key.startsWith(mark.getKey())) {
+          return true;
+        }
+      }
+    }
+    Long tombstone = invalidatedAt.getIfPresent(key);
+    return tombstone != null && version <= tombstone;
+  }
 
   /**
-   * Records a per-key invalidation at {@code version}: writes at or below it are refused from
-   * now on.
+   * Records a per-key invalidation at {@code version}: writes at or below it are refused from now
+   * on.
    *
-   * <p>The tombstone is bounded in time and size — it only has to outlive in-flight reads, not
-   * the entry's hard TTL. A non-positive stamp records nothing: treating it as "invalidated
-   * forever" would block every later fill for the tombstone's whole lifetime.
+   * <p>The tombstone is bounded in time and size — it only has to outlive in-flight reads, not the
+   * entry's hard TTL. A non-positive stamp records nothing: treating it as "invalidated forever"
+   * would block every later fill for the tombstone's whole lifetime.
    *
-   * @param cacheKey the invalidated key
-   * @param version  the invalidation stamp ({@code <= 0} records nothing)
+   * @param key     the invalidated key
+   * @param version the invalidation stamp ({@code <= 0} records nothing)
    */
-  void recordInvalidation(String cacheKey, long version);
+  public void recordInvalidation(String key, long version) {
+    if (version <= 0L) {
+      return;
+    }
+    Long prev = invalidatedAt.getIfPresent(key);
+    if (prev != null && prev >= version) {
+      return;
+    }
+    invalidatedAt.asMap().merge(key, version, Math::max);
+  }
 
   /**
-   * Records a table-wide clear: every write stamped at or below {@code clearStamp} is refused
-   * from now on, whichever key it targets.
+   * Records a table-wide clear: every write stamped at or below {@code clearStamp} is refused from
+   * now on, whichever key it targets.
    *
-   * <p>A version-less write is outside that order and can only be refused by a per-key
-   * tombstone. The table stamp and the bounded prefix snapshot must publish together, or a
-   * reader could observe a new table stamp with an old prefix map.
+   * <p>A version-less write is outside that order and can only be refused by a per-key tombstone.
+   * The table stamp and the bounded prefix snapshot must publish together, or a reader could observe
+   * a new table stamp with an old prefix map — hence the single volatile snapshot swapped under
+   * {@link #watermarkLock}.
    *
    * @param clearStamp the clear stamp ({@code <= 0} records nothing)
    */
-  void recordClear(long clearStamp);
+  public void recordClear(long clearStamp) {
+    if (clearStamp <= 0L || clearStamp <= watermarks.clearStamp()) {
+      return;
+    }
+    synchronized (watermarkLock) {
+      ClearWatermarks snapshot = watermarks;
+      if (clearStamp <= snapshot.clearStamp()) {
+        return;
+      }
+      Map<String, Long> current = snapshot.prefixes();
+      if (current.isEmpty() || clearStamp >= snapshot.maxPrefixStamp()) {
+        watermarks = ClearWatermarks.tableOnly(clearStamp);
+        return;
+      }
+      Map<String, Long> pruned = new HashMap<>(current);
+      if (!pruned.values().removeIf(stamp -> stamp <= clearStamp)) {
+        watermarks = new ClearWatermarks(clearStamp, current, snapshot.maxPrefixStamp());
+        return;
+      }
+      watermarks = ClearWatermarks.of(clearStamp, pruned);
+    }
+  }
 
   /**
    * Records a namespace clear: every write at or below {@code clearStamp} whose key starts with
    * {@code prefix} is refused from now on.
    *
-   * <p>The prefix must be namespace-complete (it ends with the delimiter): a bare name would
-   * also refuse writes to sibling namespaces. Prefix watermarks are bounded and self-pruning;
-   * past the cap the live set folds into the table-wide watermark at the highest stamp involved,
-   * a safe over-approximation.
+   * <p>The prefix must be namespace-complete (it ends with the delimiter): a bare name would also
+   * refuse writes to sibling namespaces. Prefix watermarks are bounded and self-pruning; past the
+   * cap the live set folds into the table-wide watermark at the highest stamp involved, a safe
+   * over-approximation.
    *
    * @param prefix     the namespace-complete prefix
    * @param clearStamp the clear stamp ({@code <= 0} records nothing)
    */
-  void recordPrefixClear(String prefix, long clearStamp);
+  public void recordPrefixClear(String prefix, long clearStamp) {
+    ClearWatermarks snapshot = watermarks;
+    if (prefix == null || prefix.isEmpty() || clearStamp <= snapshot.clearStamp()) {
+      return;
+    }
+    Long prev = snapshot.prefixes().get(prefix);
+    if (prev != null && prev >= clearStamp) {
+      return;
+    }
+    recordPrefixClears(Map.of(prefix, clearStamp));
+  }
 
   /**
-   * Batch form of {@link #recordPrefixClear(String, long)}: applies every prefix as one snapshot
-   * swap, so a reader never observes a half-applied clear and the cap is enforced once per batch.
+   * Batch form of {@link #recordPrefixClear(String, long)}: applies every prefix as one immutable
+   * snapshot swap, so a reader never observes a half-applied clear and {@link #MAX_PREFIX_WATERMARKS}
+   * is enforced at most once per batch.
    *
-   * @param clears merged prefix to clear stamp
+   * @param clears map from physical prefix to clear stamp
    */
-  default void recordPrefixClears(Map<String, Long> clears) {
-    clears.forEach(this::recordPrefixClear);
+  public void recordPrefixClears(Map<String, Long> clears) {
+    if (clears.isEmpty()) {
+      return;
+    }
+    synchronized (watermarkLock) {
+      ClearWatermarks snapshot = watermarks;
+      long tableWatermark = snapshot.clearStamp();
+      Map<String, Long> previous = snapshot.prefixes();
+      Map<String, Long> updated = new HashMap<>(previous);
+      boolean changed = updated.values().removeIf(stamp -> stamp <= tableWatermark);
+      changed |= mergePrefixClears(updated, clears, tableWatermark);
+      if (!changed) {
+        return;
+      }
+
+      if (updated.size() > MAX_PREFIX_WATERMARKS) {
+        pruneExpiredPrefixes(updated, previous, clears, tableWatermark);
+        if (updated.size() > MAX_PREFIX_WATERMARKS) {
+          long foldStamp = maxStamp(updated.values(), tableWatermark);
+          watermarks = ClearWatermarks.tableOnly(Math.max(tableWatermark, foldStamp));
+          log.debug(
+            "Prefix clear watermarks saturated at {} with {} still live; folding into the table-wide watermark at stamp {}",
+            MAX_PREFIX_WATERMARKS,
+            updated.size(),
+            foldStamp
+          );
+          return;
+        }
+      }
+
+      watermarks = ClearWatermarks.of(tableWatermark, updated);
+    }
   }
 
   /**
@@ -131,7 +276,9 @@ public interface EntryLifecycle {
    *
    * @return a blank draft with TTL arithmetic attached
    */
-  EntryDraft newEntry();
+  public EntryDraft newEntry() {
+    return EntryDraft.blank(ttlPolicy);
+  }
 
   /**
    * Creates an {@link EntryDraft} seeded from an existing entry — the single copy-on-write
@@ -140,14 +287,16 @@ public interface EntryLifecycle {
    * @param source the entry to modify (not changed itself)
    * @return a seeded draft with TTL arithmetic attached
    */
-  EntryDraft editEntry(CacheEntry source);
+  public EntryDraft editEntry(CacheEntry source) {
+    return EntryDraft.of(source, ttlPolicy);
+  }
 
   /**
    * Builds a value entry under the caller's resolved TTLs.
    *
-   * <p>A new value starts its own lifetime, re-arming both windows from this call; no heat
-   * decision participates. An expired resident is treated as absent and never hands its dead
-   * deadline to the new value.
+   * <p>A new value starts its own lifetime, re-arming both windows from this call; no heat decision
+   * participates. An expired resident is treated as absent and never hands its dead deadline to the
+   * new value.
    *
    * @param value     the value to store
    * @param version   the data stamp
@@ -155,5 +304,115 @@ public interface EntryLifecycle {
    * @param softTtlMs the resolved soft TTL
    * @return the entry to store
    */
-  CacheEntry writeValue(Object value, long version, long hardTtlMs, long softTtlMs);
+  public CacheEntry writeValue(Object value, long version, long hardTtlMs, long softTtlMs) {
+    return newEntry().value(value).version(version).ttl(hardTtlMs, softTtlMs).build();
+  }
+
+  /**
+   * Merges incoming prefix clear stamps into {@code target}, ignoring blank prefixes, stamps
+   * already covered by {@code tableWatermark}, and non-advancing stamps.
+   *
+   * @param target         the mutable prefix map being updated
+   * @param clears         the incoming batch of prefix clears
+   * @param tableWatermark the current table-wide clear watermark
+   * @return {@code true} if at least one entry in {@code target} was inserted or advanced
+   */
+  private static boolean mergePrefixClears(Map<String, Long> target, Map<String, Long> clears, long tableWatermark) {
+    boolean changed = false;
+    for (Map.Entry<String, Long> clear : clears.entrySet()) {
+      String prefix = clear.getKey();
+      Long clearStamp = clear.getValue();
+      if (prefix == null || prefix.isEmpty() || clearStamp == null || clearStamp <= tableWatermark) {
+        continue;
+      }
+      Long existing = target.get(prefix);
+      if (existing != null && existing >= clearStamp) {
+        continue;
+      }
+      target.put(prefix, clearStamp);
+      changed = true;
+    }
+    return changed;
+  }
+
+  /**
+   * Removes prefix watermarks older than the tombstone TTL window, preserving any entries that were
+   * freshly inserted or advanced by the current {@code clears} batch.
+   *
+   * @param updated        the candidate prefix map exceeding {@link #MAX_PREFIX_WATERMARKS}
+   * @param previous       the prefix map prior to this batch
+   * @param clears         the current batch of prefix clears
+   * @param tableWatermark the current table-wide clear watermark
+   */
+  private void pruneExpiredPrefixes(
+    Map<String, Long> updated,
+    Map<String, Long> previous,
+    Map<String, Long> clears,
+    long tableWatermark
+  ) {
+    long expireAtMs = TimeSource.currentTimeMillis() - TimeUnit.SECONDS.toMillis(cacheConfig.getTombstoneTtlSeconds());
+    updated
+      .entrySet()
+      .removeIf(mark -> {
+        Long recorded = clears.get(mark.getKey());
+        boolean recordedHere =
+          recorded != null && recorded > tableWatermark && recorded > previous.getOrDefault(mark.getKey(), 0L);
+        return !recordedHere && StampClock.timestampOf(mark.getValue()) <= expireAtMs;
+      });
+  }
+
+  /**
+   * Returns the maximum stamp in {@code stamps}, or {@code defaultValue} if the collection is empty.
+   *
+   * @param stamps       the stamps to inspect
+   * @param defaultValue the fallback value when {@code stamps} is empty
+   * @return the maximum stamp value
+   */
+  private static long maxStamp(Collection<Long> stamps, long defaultValue) {
+    if (stamps.isEmpty()) {
+      return defaultValue;
+    }
+    long max = Long.MIN_VALUE;
+    for (Long stamp : stamps) {
+      if (stamp > max) {
+        max = stamp;
+      }
+    }
+    return max;
+  }
+
+  /**
+   * Immutable snapshot of table-wide and prefix-scoped clear watermarks.
+   *
+   * @param clearStamp     table-wide clear stamp ({@code 0} when none recorded)
+   * @param prefixes       immutable map of live prefix watermarks strictly greater than {@code clearStamp}
+   * @param maxPrefixStamp highest stamp present in {@code prefixes}, or {@code 0} when empty
+   */
+  private record ClearWatermarks(long clearStamp, Map<String, Long> prefixes, long maxPrefixStamp) {
+    static final ClearWatermarks EMPTY = new ClearWatermarks(0L, Map.of(), 0L);
+
+    /**
+     * Creates a watermark snapshot carrying only a table-wide clear stamp and no prefix entries.
+     *
+     * @param clearStamp the table-wide clear stamp
+     * @return {@link #EMPTY} when {@code clearStamp == 0L}, otherwise a table-only snapshot
+     */
+    private static ClearWatermarks tableOnly(long clearStamp) {
+      return clearStamp == 0L ? EMPTY : new ClearWatermarks(clearStamp, Map.of(), 0L);
+    }
+
+    /**
+     * Creates an immutable watermark snapshot from a table-wide stamp and a map of live prefixes.
+     *
+     * @param clearStamp the table-wide clear stamp
+     * @param prefixes   the live prefix watermarks
+     * @return the immutable {@link ClearWatermarks} snapshot
+     */
+    private static ClearWatermarks of(long clearStamp, Map<String, Long> prefixes) {
+      if (prefixes.isEmpty()) {
+        return tableOnly(clearStamp);
+      }
+      return new ClearWatermarks(clearStamp, Map.copyOf(prefixes), maxStamp(prefixes.values(), 0L));
+    }
+  }
 }

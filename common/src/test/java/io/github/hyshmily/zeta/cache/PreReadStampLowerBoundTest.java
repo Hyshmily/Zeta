@@ -45,7 +45,7 @@ class PreReadStampLowerBoundTest {
           support.cache.putThrough("k", "written", 0L, 0L);
           return "loaded";
         },
-        GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH)
+        GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)
       );
 
       assertThat(served).isEqualTo("loaded");

@@ -22,16 +22,17 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlig
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.sync.local.Batch;
 import io.github.hyshmily.zeta.sync.local.DefaultSyncContext;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.sync.local.SyncHook;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
 import io.github.hyshmily.zeta.sync.local.SyncPolicy;
 import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.util.List;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Test facade over {@link DefaultSyncContext} that keeps the per-message call shape the
- * semantic tests read best with. Every method wraps its message in the matching one-element
+ * semantic tests read best with. Every method wraps its event in the matching one-element
  * batch and calls the framework's default {@link SyncPolicy}.
  */
 final class TestSync {
@@ -46,20 +47,7 @@ final class TestSync {
     EntryLifecycle lifecycle,
     List<SyncHook> hooks
   ) {
-    this.context = new DefaultSyncContext(
-      cache,
-      loader,
-      lifecycle,
-      hooks,
-      null,
-      null,
-      Runnable::run,
-      Runnable::run,
-      null,
-      null,
-      null,
-      null
-    );
+    this(cache, loader, lifecycle, hooks, null, null);
   }
 
   TestSync(
@@ -67,7 +55,28 @@ final class TestSync {
     @Nullable CacheLoader<String, Object> loader,
     EntryLifecycle lifecycle,
     List<SyncHook> hooks,
-    SingleFlight singleFlight
+    @Nullable SingleFlight singleFlight
+  ) {
+    this(cache, loader, lifecycle, hooks, singleFlight, null);
+  }
+
+  static TestSync withClock(
+    Cache<String, CacheEntry> cache,
+    @Nullable CacheLoader<String, Object> loader,
+    EntryLifecycle lifecycle,
+    List<SyncHook> hooks,
+    StampClock stampClock
+  ) {
+    return new TestSync(cache, loader, lifecycle, hooks, null, stampClock);
+  }
+
+  private TestSync(
+    Cache<String, CacheEntry> cache,
+    @Nullable CacheLoader<String, Object> loader,
+    EntryLifecycle lifecycle,
+    List<SyncHook> hooks,
+    @Nullable SingleFlight singleFlight,
+    @Nullable StampClock stampClock
   ) {
     this.context = new DefaultSyncContext(
       cache,
@@ -75,37 +84,36 @@ final class TestSync {
       lifecycle,
       hooks,
       singleFlight,
-      null,
       Runnable::run,
       Runnable::run,
-      null,
+      stampClock,
       null,
       null,
       null
     );
   }
 
-  void handleRefresh(SyncMessage message) {
-    context.apply(value(message), policy);
+  void handleRefresh(SyncEvent event) {
+    context.apply(value(event), policy);
   }
 
-  void handlePut(SyncMessage message) {
-    context.apply(value(message), policy);
+  void handlePut(SyncEvent event) {
+    context.apply(value(event), policy);
   }
 
-  void handleLocalInvalidate(SyncMessage message) {
-    context.apply(value(message), policy);
+  void handleLocalInvalidate(SyncEvent event) {
+    context.apply(value(event), policy);
   }
 
   void handleClearAll(long stamp) {
-    context.apply(new Batch.Clear(List.of(new SyncMessage(0L, "clear-all", SyncType.INVALIDATE_ALL, stamp))), policy);
+    context.apply(new Batch.Clear(List.of(new SyncEvent(0L, null, SyncType.INVALIDATE_ALL, stamp))), policy);
   }
 
   void handleClearPrefix(String prefix, long stamp) {
-    context.apply(new Batch.Clear(List.of(new SyncMessage(0L, prefix, SyncType.INVALIDATE_PREFIX, stamp))), policy);
+    context.apply(new Batch.Clear(List.of(new SyncEvent(0L, prefix, SyncType.INVALIDATE_PREFIX, stamp))), policy);
   }
 
-  private static Batch.Value value(SyncMessage message) {
-    return new Batch.Value(message, List.of(), null);
+  private static Batch.Value value(SyncEvent event) {
+    return new Batch.Value(event, List.of(), null);
   }
 }

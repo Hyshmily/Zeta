@@ -17,11 +17,14 @@ package io.github.hyshmily.zeta.cache;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.lang.reflect.Field;
@@ -59,6 +62,51 @@ class AccessCounterTideTest {
     return snapshot;
   }
 
+  /** Builds the counter's flat tide snapshot from a boxed map (test convenience). */
+  private static TideSnapshot snap(Map<String, Long> counts, long windowMs) {
+    String[] keys = new String[counts.size()];
+    long[] values = new long[counts.size()];
+    int size = 0;
+    long sum = 0L;
+    for (Map.Entry<String, Long> entry : counts.entrySet()) {
+      keys[size] = entry.getKey();
+      values[size] = entry.getValue();
+      if (values[size] > 0L) {
+        sum += values[size];
+      }
+      size++;
+    }
+    return new TideSnapshot(keys, values, size, sum, windowMs);
+  }
+
+  /**
+   * Records every sketch ingest, whichever shape the counter hands over: the deferred accumulator
+   * flushes as a map, a direct tide (no reporter, or a cap-sized snapshot) as flat arrays.
+   */
+  private static List<Map<String, Long>> captureIngest(HotKeyDetector detector) {
+    List<Map<String, Long>> ingested = new java.util.ArrayList<>();
+    org.mockito.Mockito.doAnswer(invocation -> {
+      ingested.add(new HashMap<>(invocation.getArgument(0)));
+      return null;
+    })
+      .when(detector)
+      .ingest(any());
+    org.mockito.Mockito.doAnswer(invocation -> {
+      String[] keys = invocation.getArgument(0);
+      long[] counts = invocation.getArgument(1);
+      int size = invocation.getArgument(2);
+      Map<String, Long> batch = new HashMap<>(Math.max(16, size * 2));
+      for (int i = 0; i < size; i++) {
+        batch.put(keys[i], counts[i]);
+      }
+      ingested.add(batch);
+      return null;
+    })
+      .when(detector)
+      .ingest(any(String[].class), any(long[].class), anyInt());
+    return ingested;
+  }
+
   private static AccessCounter counterFor(HotKeyDetector detector) {
     // The reporter is what makes the tide cadence shorter than the detector cadence, so the
     // accumulator under test only exists in this shape.
@@ -74,11 +122,14 @@ class AccessCounterTideTest {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     AccessCounter counter = new AccessCounter(detector, null, mock(ScheduledExecutorService.class), 50L, 500L);
 
-    counter.onTide(Map.of("k", 1L), 500L);
+    counter.onTide(snap(Map.of("k", 1L), 500L));
 
-    ArgumentCaptor<Map<String, Long>> ingested = ArgumentCaptor.forClass(Map.class);
-    verify(detector, times(1)).ingest(ingested.capture());
-    assertThat(ingested.getValue()).containsExactly(Map.entry("k", 1L));
+    // No reporter: the snapshot goes straight to the sketch in its flat form — no intermediate map.
+    ArgumentCaptor<String[]> keys = ArgumentCaptor.forClass(String[].class);
+    ArgumentCaptor<long[]> counts = ArgumentCaptor.forClass(long[].class);
+    verify(detector, times(1)).ingest(keys.capture(), counts.capture(), eq(1));
+    assertThat(keys.getValue()[0]).isEqualTo("k");
+    assertThat(counts.getValue()[0]).isEqualTo(1L);
   }
 
   /**
@@ -91,9 +142,9 @@ class AccessCounterTideTest {
     AccessCounter counter = counterFor(detector);
     Map<String, Long> hot = hotSet("k", HOT_SET);
 
-    counter.onTide(hot, 50L);
-    counter.onTide(hot, 50L);
-    counter.onTide(hot, 50L);
+    counter.onTide(snap(hot, 50L));
+    counter.onTide(snap(hot, 50L));
+    counter.onTide(snap(hot, 50L));
 
     verify(detector, times(0)).ingest(any());
   }
@@ -107,21 +158,15 @@ class AccessCounterTideTest {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     // The accumulator is reused and cleared after ingest, so capture a copy at
     // call time instead of holding the live map reference.
-    List<Map<String, Long>> ingested = new java.util.ArrayList<>();
-    org.mockito.Mockito.doAnswer(invocation -> {
-      ingested.add(new HashMap<>(invocation.getArgument(0)));
-      return null;
-    })
-      .when(detector)
-      .ingest(any());
+    List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
     Map<String, Long> hot = hotSet("k", HOT_SET);
 
-    counter.onTide(hot, 50L);
-    counter.onTide(hot, 50L);
-    counter.onTide(hot, 50L);
-    counter.onTide(hotSet("n", AccessCounter.DEFAULT_MAX_ACCUMULATED_KEYS - HOT_SET + 1), 50L);
+    counter.onTide(snap(hot, 50L));
+    counter.onTide(snap(hot, 50L));
+    counter.onTide(snap(hot, 50L));
+    counter.onTide(snap(hotSet("n", AccessCounter.DEFAULT_MAX_ACCUMULATED_KEYS - HOT_SET + 1), 50L));
 
     assertThat(ingested).hasSize(1);
     assertThat(ingested.get(0))
@@ -137,17 +182,11 @@ class AccessCounterTideTest {
   @Test
   void snapshotAtCap_isIngestedSeparatelyFromResidual() {
     HotKeyDetector detector = mock(HotKeyDetector.class);
-    List<Map<String, Long>> ingested = new java.util.ArrayList<>();
-    org.mockito.Mockito.doAnswer(invocation -> {
-      ingested.add(new HashMap<>(invocation.getArgument(0)));
-      return null;
-    })
-      .when(detector)
-      .ingest(any());
+    List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
-    counter.onTide(hotSet("k", 100), 50L);
-    counter.onTide(hotSet("n", AccessCounter.DEFAULT_MAX_ACCUMULATED_KEYS), 50L);
+    counter.onTide(snap(hotSet("k", 100), 50L));
+    counter.onTide(snap(hotSet("n", AccessCounter.DEFAULT_MAX_ACCUMULATED_KEYS), 50L));
 
     assertThat(ingested).hasSize(2);
     assertThat(ingested.get(0)).as("the residual batch first").hasSize(100).containsEntry("k0", 1L);
@@ -164,20 +203,14 @@ class AccessCounterTideTest {
   @Test
   void dueTide_mergesIntoTheResidualBeforeIngest() {
     HotKeyDetector detector = mock(HotKeyDetector.class);
-    List<Map<String, Long>> ingested = new java.util.ArrayList<>();
-    org.mockito.Mockito.doAnswer(invocation -> {
-      ingested.add(new HashMap<>(invocation.getArgument(0)));
-      return null;
-    })
-      .when(detector)
-      .ingest(any());
+    List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
     Map<String, Long> hot = hotSet("k", 10);
-    counter.onTide(hot, 50L);
+    counter.onTide(snap(hot, 50L));
     try {
       TimeSource.setTimeOffsetForTest(0L, 600L);
-      counter.onTide(hot, 50L);
+      counter.onTide(snap(hot, 50L));
     } finally {
       TimeSource.setTimeOffsetForTest(0L, 0L);
     }
@@ -194,21 +227,15 @@ class AccessCounterTideTest {
   @Test
   void emptyTideAtCadenceBoundary_doesNotAdvanceTheDetectorAnchor() {
     HotKeyDetector detector = mock(HotKeyDetector.class);
-    List<Map<String, Long>> ingested = new java.util.ArrayList<>();
-    org.mockito.Mockito.doAnswer(invocation -> {
-      ingested.add(new HashMap<>(invocation.getArgument(0)));
-      return null;
-    })
-      .when(detector)
-      .ingest(any());
+    List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
     try {
       TimeSource.setTimeOffsetForTest(0L, 600L);
-      counter.onTide(Map.of(), 50L);
+      counter.onTide(snap(Map.of(), 50L));
 
       TimeSource.setTimeOffsetForTest(0L, 650L);
-      counter.onTide(Map.of("k", 1L), 50L);
+      counter.onTide(snap(Map.of("k", 1L), 50L));
     } finally {
       TimeSource.setTimeOffsetForTest(0L, 0L);
     }
@@ -224,19 +251,13 @@ class AccessCounterTideTest {
   @Test
   void emptyTideAtCadenceBoundary_drainsTheResidual() {
     HotKeyDetector detector = mock(HotKeyDetector.class);
-    List<Map<String, Long>> ingested = new java.util.ArrayList<>();
-    org.mockito.Mockito.doAnswer(invocation -> {
-      ingested.add(new HashMap<>(invocation.getArgument(0)));
-      return null;
-    })
-      .when(detector)
-      .ingest(any());
+    List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
-    counter.onTide(Map.of("k", 1L), 50L);
+    counter.onTide(snap(Map.of("k", 1L), 50L));
     try {
       TimeSource.setTimeOffsetForTest(0L, 600L);
-      counter.onTide(Map.of(), 50L);
+      counter.onTide(snap(Map.of(), 50L));
     } finally {
       TimeSource.setTimeOffsetForTest(0L, 0L);
     }
@@ -249,21 +270,15 @@ class AccessCounterTideTest {
   @Test
   void staleDetectorFlush_doesNotDrainTheReplacementSchedule() throws Exception {
     HotKeyDetector detector = mock(HotKeyDetector.class);
-    List<Map<String, Long>> ingested = new java.util.ArrayList<>();
-    org.mockito.Mockito.doAnswer(invocation -> {
-      ingested.add(new HashMap<>(invocation.getArgument(0)));
-      return null;
-    })
-      .when(detector)
-      .ingest(any());
+    List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
-    counter.onTide(Map.of("first", 1L), 50L);
+    counter.onTide(snap(Map.of("first", 1L), 50L));
     long firstGeneration = detectorFlushGeneration(counter);
     runDetectorFlush(counter, firstGeneration);
     assertThat(ingested).hasSize(1);
 
-    counter.onTide(Map.of("second", 1L), 50L);
+    counter.onTide(snap(Map.of("second", 1L), 50L));
     long secondGeneration = detectorFlushGeneration(counter);
     runDetectorFlush(counter, firstGeneration);
     assertThat(ingested).as("the stale task must not consume the new accumulation").hasSize(1);

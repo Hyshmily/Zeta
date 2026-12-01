@@ -28,6 +28,10 @@ import java.util.function.LongSupplier;
  * instead of a silent no-op. The write side is {@link PutPolicy}, the
  * invalidation side {@link InvalidatePolicy}.
  *
+ * <p>Knobs are replaced through copy setters ({@link #setHardTtl(long)} and friends): each returns
+ * a new instance and leaves the receiver unchanged, so a prebuilt policy stays safe to share across
+ * calls and threads.
+ *
  * <p>The data source travels <b>outside</b> this record, as an explicit
  * call parameter: either a plain {@link java.util.function.Supplier} reader
  * (everything non-{@code null} is cached) or a
@@ -150,8 +154,8 @@ public record GetPolicy(
    *                      {@code null} = unspecified (engine default)
    * @return a new options instance
    */
-  public static GetPolicy of(long hardTtlMs, long softTtlMs, boolean reportEnabled, StalePolicy stalePolicy) {
-    return of(hardTtlMs, softTtlMs, reportEnabled, stalePolicy, false);
+  public static GetPolicy create(long hardTtlMs, long softTtlMs, boolean reportEnabled, StalePolicy stalePolicy) {
+    return create(hardTtlMs, softTtlMs, reportEnabled, stalePolicy, false);
   }
 
   /**
@@ -168,7 +172,7 @@ public record GetPolicy(
    * @param callerRunsLoader whether the loader must execute on the calling thread
    * @return a new options instance
    */
-  public static GetPolicy of(
+  public static GetPolicy create(
     long hardTtlMs,
     long softTtlMs,
     boolean reportEnabled,
@@ -182,12 +186,91 @@ public record GetPolicy(
    * Returns the shared all-defaults options: no TTL override, reporting
    * enabled, and the engine's own stale policy ({@link StalePolicy#SOFT_REFRESH})
    * materialized. This is the concrete default a facade call uses; {@code null}
-   * remains available on {@link #of} for an advice layer that wants to merge a
+   * remains available on {@link #create} for an advice layer that wants to merge a
    * caller-unspecified policy with its own configuration.
    *
    * @return the default options singleton
    */
   public static GetPolicy defaults() {
     return DEFAULTS;
+  }
+
+  /**
+   * Copy setter: a new policy with the hard TTL replaced by a static value; this instance is
+   * unchanged.
+   *
+   * @param hardTtlMs hard TTL override ({@code 0}/{@code -1} = configured default;
+   *                  {@link Long#MAX_VALUE} for a permanent entry)
+   * @return a new policy carrying every other knob unchanged
+   * @throws IllegalArgumentException when the value is negative other than {@code -1}, or above the
+   *                                  packed maximum other than {@link Long#MAX_VALUE}
+   */
+  public GetPolicy setHardTtl(long hardTtlMs) {
+    return new GetPolicy(ttlSupplier(hardTtlMs), softTtlMs, stalePolicy, report, callerRunsLoader);
+  }
+
+  /**
+   * Copy setter for a lazy hard TTL supplier; this instance is unchanged.
+   *
+   * @param hardTtlMs the lazy override, or {@code null} for no override
+   * @return a new policy carrying every other knob unchanged
+   */
+  public GetPolicy setHardTtl(LongSupplier hardTtlMs) {
+    return new GetPolicy(hardTtlMs, softTtlMs, stalePolicy, report, callerRunsLoader);
+  }
+
+  /**
+   * Copy setter: a new policy with the soft TTL replaced by a static value; this instance is
+   * unchanged.
+   *
+   * @param softTtlMs soft TTL override ({@code 0} = configured default, {@code -1} = disabled)
+   * @return a new policy carrying every other knob unchanged
+   * @throws IllegalArgumentException when the value is negative other than {@code -1}, or above the
+   *                                  packed maximum other than {@link Long#MAX_VALUE}
+   */
+  public GetPolicy setSoftTtl(long softTtlMs) {
+    return new GetPolicy(hardTtlMs, softTtlSupplier(softTtlMs), stalePolicy, report, callerRunsLoader);
+  }
+
+  /**
+   * Copy setter for a lazy soft TTL supplier; this instance is unchanged.
+   *
+   * @param softTtlMs the lazy override, or {@code null} for no override
+   * @return a new policy carrying every other knob unchanged
+   */
+  public GetPolicy setSoftTtl(LongSupplier softTtlMs) {
+    return new GetPolicy(hardTtlMs, softTtlMs, stalePolicy, report, callerRunsLoader);
+  }
+
+  /**
+   * Copy setter: a new policy with the stale policy replaced; this instance is unchanged.
+   *
+   * @param stalePolicy what to do on a soft-expired entry, or {@code null} for unspecified (the
+   *                    enclosing advice decides)
+   * @return a new policy carrying every other knob unchanged
+   */
+  public GetPolicy setStalePolicy(StalePolicy stalePolicy) {
+    return new GetPolicy(hardTtlMs, softTtlMs, stalePolicy, report, callerRunsLoader);
+  }
+
+  /**
+   * Copy setter: a new policy with the reporting flag replaced; this instance is unchanged.
+   *
+   * @param report whether this read feeds the Worker detection plane
+   * @return a new policy carrying every other knob unchanged
+   */
+  public GetPolicy setReport(boolean report) {
+    return new GetPolicy(hardTtlMs, softTtlMs, stalePolicy, report, callerRunsLoader);
+  }
+
+  /**
+   * Copy setter: a new policy with the loader-thread requirement replaced; this instance is
+   * unchanged.
+   *
+   * @param callerRunsLoader whether the loader must execute on the calling thread
+   * @return a new policy carrying every other knob unchanged
+   */
+  public GetPolicy setCallerRunsLoader(boolean callerRunsLoader) {
+    return new GetPolicy(hardTtlMs, softTtlMs, stalePolicy, report, callerRunsLoader);
   }
 }

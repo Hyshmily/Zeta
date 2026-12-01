@@ -120,9 +120,8 @@ public interface CacheLoader<K, V> {
    * <ul>
    *   <li>a foreground load or a background refresh, before the read path
    *       stores the returned value;</li>
-   *   <li>Worker HOT warm-up and a peer {@code REFRESH} through the cluster
-   *       loader, and a peer {@code PUT}'s carried value when a cluster loader
-   *       bean is registered.</li>
+   *   <li>Worker HOT warm-up and a peer {@code REFRESH} resolved through the
+   *       cluster loader.</li>
    * </ul>
    *
    * <p>{@code false} still serves the value to the caller but skips the L1
@@ -140,7 +139,7 @@ public interface CacheLoader<K, V> {
    * arguments and the result instead.
    *
    * <p><b>Threading and cost.</b> Runs on whichever thread is about to store
-   * the value: the read path's load thread, an AMQP listener thread, or a
+   * the value: the read path's load thread, a decision listener thread, or a
    * key's ordered sync dispatcher. Implementations must be thread-safe, cheap,
    * non-blocking, side-effect free and independent of caller thread state —
    * this is a predicate, not a second data-source call. An exception thrown

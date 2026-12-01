@@ -71,9 +71,6 @@ class ZetaTest {
     hotKeyCache = mock(HotKeyCache.class);
     appDetector = mock(TopK.class);
     heatView = mock(HeatView.class);
-    // Mirror the real TTL resolution so a lazily supplied Long.MAX_VALUE, and a
-    // configuration that resolves to permanent, both reach requireSyncable.
-    when(hotKeyCache.resolveSyncableHardTtl(anyLong())).thenAnswer(invocation -> invocation.getArgument(0));
     zeta = new DefaultZeta(hotKeyCache, appDetector, null, null, null, heatView);
   }
 
@@ -113,7 +110,7 @@ class ZetaTest {
   @Test
   void get_withTtl_shouldDelegateToCache() {
     when(hotKeyCache.get(anyString(), any(Supplier.class), any(GetPolicy.class))).thenReturn("v");
-    assertThat(zeta.get("key1", () -> "loaded", GetPolicy.of(1000L, 100L, true, StalePolicy.SOFT_REFRESH))).isEqualTo(
+    assertThat(zeta.get("key1", () -> "loaded", GetPolicy.create(1000L, 100L, true, StalePolicy.SOFT_REFRESH))).isEqualTo(
       "v"
     );
     verify(hotKeyCache).get(anyString(), any(Supplier.class), any(GetPolicy.class));
@@ -133,7 +130,7 @@ class ZetaTest {
   @Test
   void get_withStalePolicy_shouldCarryIt() {
     when(hotKeyCache.get(anyString(), any(Supplier.class), any(GetPolicy.class))).thenReturn("v");
-    zeta.get("key1", () -> "loaded", GetPolicy.of(0L, 0L, true, StalePolicy.RETURN));
+    zeta.get("key1", () -> "loaded", GetPolicy.create(0L, 0L, true, StalePolicy.RETURN));
     verify(hotKeyCache).get(eq("key1"), any(Supplier.class), argThat(o -> o.stalePolicy() == StalePolicy.RETURN));
   }
 
@@ -282,7 +279,7 @@ class ZetaTest {
 
   @Test
   void put_withTtl_shouldDelegateWithTtl() {
-    zeta.put("key1", "value", PutPolicy.of(2000L, 200L, false));
+    zeta.put("key1", "value", PutPolicy.create(2000L, 200L, false));
     verify(hotKeyCache).putLocal("key1", "value", 2000L, 200L);
   }
 
@@ -293,51 +290,10 @@ class ZetaTest {
 
   @Test
   void put_shouldRejectNegativeHardTtlOtherThanTheInheritSentinel() {
-    assertThatThrownBy(() -> zeta.put("k", "v", PutPolicy.of(-2L, 0L, false))).isInstanceOf(
+    assertThatThrownBy(() -> zeta.put("k", "v", PutPolicy.create(-2L, 0L, false))).isInstanceOf(
       IllegalArgumentException.class
     );
-    assertThatCode(() -> zeta.put("k", "v", PutPolicy.of(-1L, 0L, false))).doesNotThrowAnyException();
-  }
-
-  @Test
-  void put_syncWithLazilySuppliedPermanentTtl_shouldBeRejectedAtResolution() {
-    // The canonical record constructor takes suppliers, so this bypasses the
-    // static factory's check; the resolved value must be rejected before the
-    // write reaches the cache.
-    PutPolicy options = new PutPolicy(() -> Long.MAX_VALUE, null, true);
-
-    assertThatThrownBy(() -> zeta.put("k", "v", options))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
-  }
-
-  @Test
-  void put_syncWithConfiguredPermanentTtl_shouldBeRejectedBeforeTheWrite() {
-    when(hotKeyCache.resolveSyncableHardTtl(anyLong())).thenReturn(Long.MAX_VALUE);
-
-    assertThatThrownBy(() -> zeta.put("k", "v", PutPolicy.synced()))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
-    verify(hotKeyCache, never()).putThrough(anyString(), any(), anyLong(), anyLong());
-  }
-
-  @Test
-  void refresh_syncWithConfiguredPermanentTtl_shouldBeRejectedBeforeTheLoad() {
-    when(hotKeyCache.resolveSyncableHardTtl(anyLong())).thenReturn(Long.MAX_VALUE);
-
-    assertThatThrownBy(() -> zeta.refresh("k", () -> "v", true))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
-    verify(hotKeyCache, never()).refresh(anyString(), any(Supplier.class), anyBoolean());
-  }
-
-  @Test
-  void refreshAll_shouldRejectAConfiguredPermanentDefault() {
-    when(hotKeyCache.resolveSyncableHardTtl(anyLong())).thenReturn(Long.MAX_VALUE);
-
-    assertThatThrownBy(() -> zeta.refreshAll(Map.of("k", (Supplier<?>) () -> "v"), true))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
+    assertThatCode(() -> zeta.put("k", "v", PutPolicy.create(-1L, 0L, false))).doesNotThrowAnyException();
   }
 
   @Test
@@ -424,16 +380,6 @@ class ZetaTest {
   }
 
   @Test
-  void putAll_syncWithConfiguredPermanentTtl_shouldBeRejectedBeforeTheBatch() {
-    when(hotKeyCache.resolveSyncableHardTtl(anyLong())).thenReturn(Long.MAX_VALUE);
-
-    assertThatThrownBy(() -> zeta.putAll(Map.of("k", "v"), PutPolicy.synced()))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
-    verify(hotKeyCache, never()).putAll(anyMap(), anyLong(), anyLong(), anyBoolean());
-  }
-
-  @Test
   void putAll_empty_shouldBeANoOp() {
     zeta.putAll(Map.of(), PutPolicy.synced());
 
@@ -459,24 +405,6 @@ class ZetaTest {
     assertThatThrownBy(() -> zeta.putAll(Map.of(), unencodable))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("out of range");
-  }
-
-  @Test
-  void putAll_emptyWithAnUnsyncablePermanentDefault_shouldStillReject() {
-    when(hotKeyCache.resolveSyncableHardTtl(anyLong())).thenReturn(Long.MAX_VALUE);
-
-    assertThatThrownBy(() -> zeta.putAll(Map.of(), PutPolicy.synced()))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
-  }
-
-  @Test
-  void refreshAll_emptyWithAnUnsyncablePermanentDefault_shouldStillReject() {
-    when(hotKeyCache.resolveSyncableHardTtl(anyLong())).thenReturn(Long.MAX_VALUE);
-
-    assertThatThrownBy(() -> zeta.refreshAll(Map.<String, Supplier<?>>of(), true))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
   }
 
   @Test

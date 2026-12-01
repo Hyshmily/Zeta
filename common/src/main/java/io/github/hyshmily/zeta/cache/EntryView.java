@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.cache;
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.QuietCache;
 import io.github.hyshmily.zeta.util.TimeSource;
 import org.jspecify.annotations.Nullable;
 
@@ -33,14 +32,15 @@ import org.jspecify.annotations.Nullable;
  * <p><b>The two deadline components are node-local monotonic instants</b> (the axis
  * {@code TtlPolicy} stamps and judges): compare or subtract them against
  * {@link TimeSource#monotonicMillis()} only. They are not epoch milliseconds, they are meaningless
- * on another node or after a restart, and {@code 0} means the soft window is disabled while
- * {@link Long#MAX_VALUE} means the entry is permanent. For "is it still servable" and "is it stale"
- * use {@link #logicallyExpired()}, {@link #softExpired()} and {@link #isLive(EntryView)} instead of
- * comparing a deadline yourself.
+ * on another node or after a restart, and {@link Long#MAX_VALUE} means the soft window never
+ * closes while {@code 0} soft duration means it is disabled. For "is it still servable" and "is it
+ * stale" use {@link #logicallyExpired()}, {@link #softExpired()} and {@link #isLive(EntryView)}
+ * instead of comparing a deadline yourself.
  *
  * @param value             the cached value, or {@code null} when the entry carries none
  * @param dataVersion       the data stamp ({@code 0} = unknown)
- * @param softExpireAtMs    the node-local monotonic soft-expiry instant, {@code 0} when disabled
+ * @param softExpireAtMs    the node-local monotonic soft-expiry instant, {@link Long#MAX_VALUE} when
+ *                          the window never closes
  * @param hardExpireAtMs    the node-local monotonic hard-expiry instant
  * @param softExpired       whether the soft window was closed at snapshot time
  * @param logicallyExpired  whether the hard expiry had passed at snapshot time
@@ -86,7 +86,7 @@ public record EntryView(
    * @return the snapshot, or {@code null} when the key is absent
    */
   public static @Nullable EntryView snapshot(Cache<String, CacheEntry> cache, String key, TtlPolicy ttlPolicy) {
-    return of(QuietCache.getIfPresent(cache, key), ttlPolicy, TimeSource.monotonicMillis());
+    return of(cache.policy().getIfPresentQuietly(key), ttlPolicy, TimeSource.monotonicMillis());
   }
 
   /**

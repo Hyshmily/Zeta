@@ -34,10 +34,8 @@ import ch.qos.logback.core.AppenderBase;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
-import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.SlidingWindowBreaker;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoadStatus;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.LoadFlights;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -76,7 +74,7 @@ class SingleFlightTest {
   @BeforeEach
   void setUp() {
     executor = Executors.newCachedThreadPool();
-    disabledBreaker = new SlidingWindowBreaker(new ZetaProperties.CircuitBreaker());
+    disabledBreaker = new CircuitBreaker(new ZetaProperties.CircuitBreaker());
     singleFlight = new TestSingleFlight(1000, 10, 5, executor, registryOf(disabledBreaker));
   }
 
@@ -648,7 +646,7 @@ class SingleFlightTest {
     cfg.setEnabled(true);
     cfg.setFailThreshold(0.1);
     cfg.setRequestVolumeThreshold(1);
-    SlidingWindowBreaker breaker = new SlidingWindowBreaker(cfg);
+    CircuitBreaker breaker = new CircuitBreaker(cfg);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
     assertThat(sf.loadOutcome("key", () -> "val").status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
@@ -693,7 +691,7 @@ class SingleFlightTest {
     cfg.setEnabled(true);
     cfg.setFailThreshold(0.1);
     cfg.setRequestVolumeThreshold(1);
-    SlidingWindowBreaker breaker = new SlidingWindowBreaker(cfg);
+    CircuitBreaker breaker = new CircuitBreaker(cfg);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
 
@@ -783,7 +781,7 @@ class SingleFlightTest {
   @Test
   void loadCollection_timeout_shouldResolveEmptyAndRetry() throws Exception {
     CountDownLatch slowReader = new CountDownLatch(1);
-    CircuitBreaker breaker = new SlidingWindowBreaker(new ZetaProperties.CircuitBreaker());
+    CircuitBreaker breaker = new CircuitBreaker(new ZetaProperties.CircuitBreaker());
     TestSingleFlight shortTimeout = new TestSingleFlight(1000, 10, 1, executor, registryOf(breaker)); // 1s timeout
 
     Map<String, LoaderOutcome<String>> outcomes = shortTimeout.loadOutcome(List.of("slow", "fast"), key -> {
@@ -867,7 +865,7 @@ class SingleFlightTest {
     cfg.setEnabled(true);
     cfg.setFailThreshold(0.1);
     cfg.setRequestVolumeThreshold(1);
-    SlidingWindowBreaker breaker = new SlidingWindowBreaker(cfg);
+    CircuitBreaker breaker = new CircuitBreaker(cfg);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
 
@@ -1166,33 +1164,6 @@ class SingleFlightTest {
   }
 
   /**
-   * Illegal construction fails at construction. The three bounds are Caffeine's
-   * own requirements and an {@code executor}/{@code registry} of {@code null}
-   * would otherwise surface as an opaque failure inside a production read.
-   */
-  @Test
-  void constructor_shouldRejectIllegalBoundsAndNullCollaborators() {
-    assertThatThrownBy(() -> new TestSingleFlight(0, 10, 5, executor, registryOf(disabledBreaker))).isInstanceOf(
-      IllegalArgumentException.class
-    );
-    assertThatThrownBy(() -> new TestSingleFlight(1000, 0, 5, executor, registryOf(disabledBreaker))).isInstanceOf(
-      IllegalArgumentException.class
-    );
-    assertThatThrownBy(() -> new TestSingleFlight(1000, 10, 0, executor, registryOf(disabledBreaker))).isInstanceOf(
-      IllegalArgumentException.class
-    );
-    assertThatThrownBy(() -> new TestSingleFlight(-1, 10, 5, executor, registryOf(disabledBreaker))).isInstanceOf(
-      IllegalArgumentException.class
-    );
-    assertThatThrownBy(() -> new TestSingleFlight(1000, 10, 5, null, registryOf(disabledBreaker))).isInstanceOf(
-      NullPointerException.class
-    );
-    assertThatThrownBy(() -> new TestSingleFlight(1000, 10, 5, executor, (CircuitBreakerRegistry) null)).isInstanceOf(
-      NullPointerException.class
-    );
-  }
-
-  /**
    * The high-water line must fire on the submission that <em>crosses</em> the
    * threshold, not on the next one. It is evaluated during admission, before
    * this load's own increment, so a load arriving exactly at the threshold read
@@ -1205,7 +1176,7 @@ class SingleFlightTest {
     ExecutorService pool = Executors.newFixedThreadPool(8);
     CollectingAppender appender = new CollectingAppender();
     ch.qos.logback.classic.Logger logger = ((LoggerContext) LoggerFactory.getILoggerFactory()).getLogger(
-      LoadFlights.class
+      SingleFlight.class
     );
     Level originalLevel = logger.getLevel();
     logger.setLevel(Level.DEBUG);

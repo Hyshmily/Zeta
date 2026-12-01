@@ -18,8 +18,9 @@ package io.github.hyshmily.zeta.cache;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
+
 import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -37,7 +38,7 @@ class ZeroStampAcceptsAnyTest {
       support.l1.put("k", StampTestSupport.entry("old", 0L));
       TestSync handler = new TestSync(support.l1, key -> "fresh", support.lifecycle, List.of(), null);
 
-      handler.handleRefresh(new SyncMessage(1L, "k", SyncType.REFRESH, 7L));
+      handler.handleRefresh(new SyncEvent(1L, "k", SyncType.REFRESH, 7L));
 
       CacheEntry updated = (CacheEntry) support.l1.getIfPresent("k");
       assertThat(updated.getValue()).isEqualTo("fresh");

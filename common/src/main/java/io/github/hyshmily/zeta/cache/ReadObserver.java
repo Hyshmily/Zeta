@@ -15,20 +15,21 @@
  */
 package io.github.hyshmily.zeta.cache;
 
-import java.util.Set;
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 
 /**
  * Receives the keys a completed access-counter tide observed as actually read. The counter owns
- * the cadence; a consumer must only read the set and must not retain it.
+ * the cadence; a consumer must only read the snapshot and must not retain it.
  */
 @FunctionalInterface
 public interface ReadObserver {
   /**
-   * @param keys       the keys read in the tide
-   * @param nowMonoMs  one monotonic sample for the whole tide
+   * @param reads     the tide's counted keys and their counts (borrowed; valid over
+   *                  {@code [0, size)}; must not be mutated or retained)
+   * @param nowMonoMs one monotonic sample for the whole tide
    */
-  void onReads(Set<String> keys, long nowMonoMs);
+  void onReads(TideSnapshot reads, long nowMonoMs);
 
   /** A no-op observer for deployments without a warm scheduler. */
-  ReadObserver NONE = (keys, nowMonoMs) -> {};
+  ReadObserver NONE = (reads, nowMonoMs) -> {};
 }

@@ -28,8 +28,8 @@ import java.util.function.Supplier;
  * refresh) so the stamped version is a lower bound: any write allocated after
  * the load began carries a strictly greater stamp and therefore applies.
  *
- * @param value       the loaded value; may be {@code null} (reader returned
- *                    null — a null result is never cached)
+ * @param value       the loaded value; never {@code null} — a reader that returns null yields no
+ *                    {@code VersionedValue} at all, because a null result is never cached
  * @param dataVersion the pre-read stamp; {@code 0} means unknown and makes the
  *                    weakest claim (accepts any real stamp)
  */

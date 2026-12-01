@@ -18,8 +18,8 @@ package io.github.hyshmily.zeta.policy;
 /**
  * The public startup hook for programmatic background warming.
  *
- * <p>Every bean is collected once, after all singletons exist and before the AMQP listeners
- * start. The declarations are merged with the annotation contracts and frozen; a namespace that
+ * <p>Every bean is collected once, after all singletons exist and before the listeners start.
+ * The declarations are merged with the annotation contracts and frozen; a namespace that
  * enables a trigger without a loader fails startup instead of silently skipping every load.
  *
  * <p>A declaration is for the lifetime of the context. It is not a runtime registry: a dynamic

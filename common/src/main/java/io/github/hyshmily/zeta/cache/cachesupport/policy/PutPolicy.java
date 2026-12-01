@@ -28,10 +28,12 @@ import java.util.function.LongSupplier;
  * {@link GetPolicy}, the invalidation side {@link InvalidatePolicy}.
  *
  * <h2>Sync semantics</h2>
- * {@code sync} controls cross-instance synchronization of this write
- * (fire-and-forget fan-out, lost messages tolerated by TTL convergence —
- * never a blocking wait for peer acknowledgement). It is <b>not</b> a local
- * per-key mutex around concurrent loads.
+ * {@code sync} controls whether peers are told to drop their copy of the key
+ * (fire-and-forget fan-out, lost messages tolerated by TTL convergence — never
+ * a blocking wait for peer acknowledgement). The value never travels: a peer
+ * removes the entry at the write's {@code dataVersion} and reloads it through
+ * its own loader on the next read, so a local-only writer is the only node
+ * allowed to hold a value the loader would not produce.
  *
  * <p>A {@code put} is pure cache maintenance: it carries no business writer.
  * "Mutate the source, then update the cache" orchestration belongs to the
@@ -42,7 +44,7 @@ import java.util.function.LongSupplier;
  *                  configured default); evaluated at most once per cache call
  * @param softTtlMs lazy soft TTL override in milliseconds ({@code 0} = use the configured default,
  *                  {@code -1} = disabled); evaluated at most once per cache call
- * @param sync      whether this write is synchronized to peer instances
+ * @param sync      whether peers are told to invalidate this key
  */
 public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean sync) {
   /** Singleton carrying all-default semantics (no TTL override, local-only). */
@@ -70,8 +72,8 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
   }
 
   /**
-   * Returns the shared cluster-sync options: no TTL override, synchronized to
-   * peer instances. Named {@code synced()} because the record component
+   * Returns the shared cluster-sync options: no TTL override, peers told to
+   * invalidate the key. Named {@code synced()} because the record component
    * {@code sync} already claims the {@code sync()} accessor name.
    *
    * @return the sync options singleton
@@ -87,41 +89,71 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    * @param hardTtlMs hard TTL override ({@code 0}/{@code -1} = configured default;
    *                  {@link Long#MAX_VALUE} for permanent entry)
    * @param softTtlMs soft TTL override ({@code 0} = configured default, {@code -1} = disabled)
-   * @param sync      whether this write is synchronized to peer instances
+   * @param sync      whether peers are told to invalidate this key
    * @return a new options instance
-   * @throws IllegalArgumentException when a permanent hard TTL is combined with
-   *                                  {@code sync}: peers can only drop an entry
-   *                                  through its hard TTL, so a permanent synced
-   *                                  entry pins a stale value on every peer
    */
-  public static PutPolicy of(long hardTtlMs, long softTtlMs, boolean sync) {
+  public static PutPolicy create(long hardTtlMs, long softTtlMs, boolean sync) {
     if (hardTtlMs == 0L && softTtlMs == 0L) {
-      // The all-default pair is one of the two shared instances; there is nothing to validate
-      // (a permanent hard TTL is the only sync conflict and 0 is not one) and nothing to build.
+      // The all-default pair is one of the two shared instances; nothing to build.
       return sync ? SYNC : DEFAULTS;
     }
-    requireSyncable(hardTtlMs, sync);
     return new PutPolicy(GetPolicy.ttlSupplier(hardTtlMs), GetPolicy.softTtlSupplier(softTtlMs), sync);
   }
 
   /**
-   * Validates the permanent-entry/sync combination without building options.
-   * The annotation layer calls this before a write body runs, so a dynamic
-   * hard TTL that resolves to {@link Long#MAX_VALUE} fails before the business
-   * side effect rather than after the transaction committed.
+   * Copy setter: a new policy with the hard TTL replaced by a static value; this instance is
+   * unchanged.
    *
    * @param hardTtlMs hard TTL override ({@code 0}/{@code -1} = configured default;
-   *                  {@link Long#MAX_VALUE} for permanent entry)
-   * @param sync      whether this write is synchronized to peer instances
-   * @throws IllegalArgumentException when a permanent hard TTL is combined with
-   *                                  {@code sync}
+   *                  {@link Long#MAX_VALUE} for a permanent entry)
+   * @return a new policy carrying the other knobs unchanged
+   * @throws IllegalArgumentException when the value is negative other than {@code -1}, or above the
+   *                                  packed maximum other than {@link Long#MAX_VALUE}
    */
-  public static void requireSyncable(long hardTtlMs, boolean sync) {
-    if (sync && hardTtlMs == Long.MAX_VALUE) {
-      throw new IllegalArgumentException(
-        "A permanent entry cannot be synced: peers expire entries by hard TTL, so a broadcast permanent " +
-          "entry leaves every peer holding it forever"
-      );
-    }
+  public PutPolicy setHardTtl(long hardTtlMs) {
+    return new PutPolicy(GetPolicy.ttlSupplier(hardTtlMs), softTtlMs, sync);
+  }
+
+  /**
+   * Copy setter for a lazy hard TTL supplier; this instance is unchanged.
+   *
+   * @param hardTtlMs the lazy override, or {@code null} for no override
+   * @return a new policy carrying the other knobs unchanged
+   */
+  public PutPolicy setHardTtl(LongSupplier hardTtlMs) {
+    return new PutPolicy(hardTtlMs, softTtlMs, sync);
+  }
+
+  /**
+   * Copy setter: a new policy with the soft TTL replaced by a static value; this instance is
+   * unchanged.
+   *
+   * @param softTtlMs soft TTL override ({@code 0} = configured default, {@code -1} = disabled)
+   * @return a new policy carrying the other knobs unchanged
+   * @throws IllegalArgumentException when the value is negative other than {@code -1}, or above the
+   *                                  packed maximum other than {@link Long#MAX_VALUE}
+   */
+  public PutPolicy setSoftTtl(long softTtlMs) {
+    return new PutPolicy(hardTtlMs, GetPolicy.softTtlSupplier(softTtlMs), sync);
+  }
+
+  /**
+   * Copy setter for a lazy soft TTL supplier; this instance is unchanged.
+   *
+   * @param softTtlMs the lazy override, or {@code null} for no override
+   * @return a new policy carrying the other knobs unchanged
+   */
+  public PutPolicy setSoftTtl(LongSupplier softTtlMs) {
+    return new PutPolicy(hardTtlMs, softTtlMs, sync);
+  }
+
+  /**
+   * Copy setter: a new policy with the cluster-sync flag replaced; this instance is unchanged.
+   *
+   * @param sync whether peers are told to invalidate this key
+   * @return a new policy carrying the TTL overrides unchanged
+   */
+  public PutPolicy setSync(boolean sync) {
+    return new PutPolicy(hardTtlMs, softTtlMs, sync);
   }
 }

@@ -95,7 +95,7 @@ public final class NamespacePolicyRegistry {
    * @param globalLoader the optional deployment-wide warmable loader
    */
   public NamespacePolicyRegistry(ZetaProperties properties, @Nullable CacheLoader<String, Object> globalLoader) {
-    this.properties = Objects.requireNonNull(properties, "properties");
+    this.properties = properties;
     this.globalLoader = globalLoader;
     this.yamlOverrides = buildOverrides(properties.getWarm().getOverrides());
   }
@@ -120,7 +120,6 @@ public final class NamespacePolicyRegistry {
     @Nullable HeatTrigger prewarm,
     @Nullable HeatTrigger keepWarm
   ) {
-    Assert.hasText(namespace, "namespace must not be blank");
     if (frozen != null) {
       log.warn("Annotated namespace registered after freeze, ignored: namespace='{}'", displayNamespace(namespace));
       return;
@@ -151,7 +150,7 @@ public final class NamespacePolicyRegistry {
       // Declarations are compared by their effective TTL values, so an empty attribute and an
       // explicit value equal to the global default agree; any real disagreement is dynamic.
       TtlContract mergedTtl =
-        existing == null || existing.ttl().equals(candidateTtl)
+        existing == null || candidateTtl.equals(existing.ttl())
           ? candidateTtl
           : new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), true);
       return new AnnotationPolicy(mergedPrewarm, mergedKeepWarm, mergedTtl, false);
@@ -174,7 +173,6 @@ public final class NamespacePolicyRegistry {
     @Nullable HeatTrigger keepWarm,
     @Nullable CacheLoader<String, ?> loader
   ) {
-    Assert.hasText(namespace, "namespace must not be blank");
     Assert.isTrue(CacheKeysPolicy.hasTrailingDelimiter(namespace), "namespace must end with a key delimiter");
     assertNotFrozen("register namespace '" + displayNamespace(namespace) + "'");
     programmaticWarms.compute(namespace, (key, existing) -> {
@@ -359,7 +357,7 @@ public final class NamespacePolicyRegistry {
     // the resident's stored durations.
     TtlContract ttl =
       annotation != null
-        ? annotation.ttl()
+        ? Objects.requireNonNull(annotation.ttl(), "an annotation declaration carries a TTL contract")
         : new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), false);
 
     TriggerChoice prewarm = resolveTrigger(

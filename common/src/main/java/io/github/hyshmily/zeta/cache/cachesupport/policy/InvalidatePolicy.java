@@ -122,4 +122,25 @@ public record InvalidatePolicy(Scope scope, boolean immediate) {
   public boolean sync() {
     return scope.remote();
   }
+
+  /**
+   * Copy setter: a new policy with the scope replaced; this instance is unchanged.
+   *
+   * @param scope where the invalidation applies (never {@code null})
+   * @return a new policy carrying the timing flag unchanged
+   * @throws NullPointerException when {@code scope} is {@code null}
+   */
+  public InvalidatePolicy setScope(Scope scope) {
+    return new InvalidatePolicy(scope, immediate);
+  }
+
+  /**
+   * Copy setter: a new policy with the transaction timing replaced; this instance is unchanged.
+   *
+   * @param immediate whether the removal bypasses the active-transaction after-commit deferral
+   * @return a new policy carrying the scope unchanged
+   */
+  public InvalidatePolicy setImmediate(boolean immediate) {
+    return new InvalidatePolicy(scope, immediate);
+  }
 }

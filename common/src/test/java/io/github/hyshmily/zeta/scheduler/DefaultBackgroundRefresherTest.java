@@ -21,14 +21,11 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycleImpl;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.util.TimeSource;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -63,7 +60,7 @@ class DefaultBackgroundRefresherTest {
     refresher = new DefaultBackgroundRefresher(
       cache,
       executor,
-      new EntryLifecycleImpl(cache, properties),
+      new EntryLifecycle(cache, properties),
       1,
       properties.getRefreshTimeoutMs()
     );
@@ -198,23 +195,22 @@ class DefaultBackgroundRefresherTest {
     }
   }
 
+  /** A lifecycle that blocks the first staleness check, so a write can be observed mid-freeze. */
   private EntryLifecycle blockingLifecycle(CountDownLatch entered, CountDownLatch release, AtomicBoolean blockOnce) {
-    EntryLifecycle delegate = new EntryLifecycleImpl(cache, new ZetaProperties());
-    return (EntryLifecycle) Proxy.newProxyInstance(
-      getClass().getClassLoader(),
-      new Class<?>[] { EntryLifecycle.class },
-      (proxy, method, args) -> {
-        if (method.getName().equals("staleAgainstInvalidation") && blockOnce.compareAndSet(true, false)) {
+    return new EntryLifecycle(cache, new ZetaProperties()) {
+      @Override
+      public boolean staleAgainstInvalidation(String key, long version) {
+        if (blockOnce.compareAndSet(true, false)) {
           entered.countDown();
-          release.await(5, TimeUnit.SECONDS);
+          try {
+            release.await(5, TimeUnit.SECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
         }
-        try {
-          return method.invoke(delegate, args);
-        } catch (InvocationTargetException e) {
-          throw e.getCause();
-        }
+        return super.staleAgainstInvalidation(key, version);
       }
-    );
+    };
   }
 
   private void runSubmitted() {

@@ -63,7 +63,7 @@ public class CacheEntry {
    * reachable through direct low-level construction.
    */
   @ToString.Exclude
-  private final Object value;
+  private final @Nullable Object value;
 
   /**
    * A positive data stamp allocated by the node-local {@code StampClock}. {@code > 0} is a real
@@ -84,7 +84,7 @@ public class CacheEntry {
   @ToString.Exclude
   private final int softTtlMs;
 
-  /** Absolute monotonic soft deadline; {@code 0} means the window is disabled. */
+  /** Absolute monotonic soft deadline; {@link Long#MAX_VALUE} means the window never closes. */
   private final long softExpireAtMs;
 
   /**
@@ -119,9 +119,9 @@ public class CacheEntry {
     requireEncodableTtl(softTtlMs, "softTtlMs");
     this.value = value;
     this.dataVersion = dataVersion;
-    this.hardTtlMs = encodeTtl(hardTtlMs, "hardTtlMs");
+    this.hardTtlMs = encodeTtl(hardTtlMs);
     this.hardExpireAtMs = hardExpireAtMs;
-    this.softTtlMs = encodeTtl(softTtlMs, "softTtlMs");
+    this.softTtlMs = encodeTtl(softTtlMs);
     this.softExpireAtMs = softExpireAtMs;
   }
 
@@ -134,14 +134,14 @@ public class CacheEntry {
    * falls below the request — the safe direction for a nominal TTL — and decoding then
    * re-encoding is a no-op. {@link Long#MAX_VALUE} maps to the permanent sentinel.
    *
-   * @param ttlMs     the TTL duration in milliseconds
-   * @param fieldName the field name for an error message
+   * <p>The caller has already validated the duration ({@link #requireResolvedHardTtl} or
+   * {@link #requireEncodableTtl}), so this method only packs.
+   *
+   * @param ttlMs the TTL duration in milliseconds
    * @return the packed encoding
-   * @throws IllegalArgumentException for a negative or out-of-range value
    */
   @SuppressWarnings("all")
-  private static int encodeTtl(long ttlMs, String fieldName) {
-    requireEncodableTtl(ttlMs, fieldName);
+  private static int encodeTtl(long ttlMs) {
     if (ttlMs == Long.MAX_VALUE) {
       return TTL_ENCODE_INFINITE;
     }
@@ -230,7 +230,7 @@ public class CacheEntry {
   }
 
   /**
-   * Reverses {@link #encodeTtl(long, String)}. Non-negative encodings are millisecond magnitudes;
+   * Reverses {@link #encodeTtl(long)}. Non-negative encodings are millisecond magnitudes;
    * the high bit marks a second-based magnitude, and the sentinel decodes back to
    * {@link Long#MAX_VALUE}. Round-tripping an encodable duration through both methods is lossless
    * at millisecond precision or rounds up to the next whole second.

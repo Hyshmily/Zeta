@@ -25,9 +25,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycleImpl;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.LoadFlights;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
@@ -88,7 +86,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
       new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 64)
     );
     scheduler = Executors.newSingleThreadScheduledExecutor();
-    EntryLifecycle lifecycle = new EntryLifecycleImpl(l1, props);
+    EntryLifecycle lifecycle = new EntryLifecycle(l1, props);
     return new HotKeyCache(
       l1,
       singleFlight,
@@ -144,8 +142,8 @@ class HotKeyCacheSingleFlightLifecycleTest {
       }
     };
 
-    String first = hotKeyCache.get("k", loader, GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH));
-    String second = hotKeyCache.get("k", loader, GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH));
+    String first = hotKeyCache.get("k", loader, GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH));
+    String second = hotKeyCache.get("k", loader, GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH));
 
     assertThat(first).isEqualTo("v1");
     assertThat(second).isEqualTo("v2");
@@ -173,7 +171,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
     String first = shortLived.get(
       "k",
       key -> "v" + calls.incrementAndGet(),
-      GetPolicy.of(0L, 0L, true, StalePolicy.RETURN)
+      GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)
     );
     assertThat(first).isEqualTo("v1");
 
@@ -185,7 +183,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
     String second = shortLived.get(
       "k",
       key -> "v" + calls.incrementAndGet(),
-      GetPolicy.of(0L, 0L, true, StalePolicy.RETURN)
+      GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)
     );
     assertThat(second).as("the expired entry's completed future must not be replayed").isEqualTo("v2");
     assertThat(calls.get()).isEqualTo(2);
@@ -226,7 +224,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
             }
             return "v" + calls.incrementAndGet();
           },
-          GetPolicy.of(0L, 0L, true, StalePolicy.RETURN)
+          GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)
         )
       );
       assertThat(loadEntered.await(5, TimeUnit.SECONDS))
@@ -248,7 +246,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
       String next = hotKeyCache.get(
         "guarded",
         () -> "w" + calls.incrementAndGet(),
-        GetPolicy.of(0L, 0L, true, StalePolicy.RETURN)
+        GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)
       );
       assertThat(next).isEqualTo("w2");
       assertThat(calls.get()).isEqualTo(2);
@@ -300,7 +298,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
             }
             return "v";
           },
-          GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH)
+          GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)
         )
       );
       assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
@@ -312,7 +310,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
             entered2.countDown();
             return "v-duplicate";
           },
-          GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH)
+          GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)
         )
       );
       // Deterministic merge precondition: T2's get() must reach the dedup
@@ -338,7 +336,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
           calls.incrementAndGet();
           return "v-reload";
         },
-        GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH)
+        GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)
       );
       assertThat(third).isEqualTo("v");
       assertThat(calls.get()).as("T3 must hit L1, not re-invoke the loader").isEqualTo(1);

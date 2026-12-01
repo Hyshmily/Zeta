@@ -17,12 +17,10 @@ package io.github.hyshmily.zeta.util.version;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.QuietCache;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.util.Internal;
-import java.util.Objects;
 import java.util.concurrent.atomic.LongAdder;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -45,9 +43,10 @@ import org.jspecify.annotations.Nullable;
  * <p>All methods are thread-safe and keep no instance state; the utility class must never
  * be instantiated.
  *
- * <p><b>Incoming stamps are validated at the wire boundary.</b> {@code WorkerDecision.from}
- * and {@code SyncMessage.from} drop a non-positive stamp, so every method here assumes a
- * positive incoming value and does not re-check it (one rule, one owner).
+ * <p><b>Incoming stamps are validated at the wire boundary.</b> The frame decoders
+ * ({@code WireCodec.decodeDecision}, {@code WireCodec.decodeSync}) drop a non-positive stamp, so
+ * every method here assumes a positive incoming value and does not re-check it (one rule, one
+ * owner).
  *
  * @see WorkerListener
  * @see CacheSyncListener
@@ -108,11 +107,6 @@ public final class VersionGuard {
    * @return true if the incoming decision should be skipped, false if it should be applied
    */
   public static boolean shouldSkipForWorker(@Nullable DecisionStamp resident, DecisionStamp incoming) {
-    Objects.requireNonNull(incoming, "incoming must not be null");
-    return shouldSkipDecision(resident, incoming);
-  }
-
-  private static boolean shouldSkipDecision(@Nullable DecisionStamp resident, DecisionStamp incoming) {
     if (resident == null) {
       return false;
     }
@@ -166,7 +160,7 @@ public final class VersionGuard {
    * @return {@code true} if the incoming update should be skipped;
    *         {@code false} if it should be applied
    */
-  public static boolean shouldSkipForSync(CacheEntry existing, long incomingDataVersion) {
+  public static boolean shouldSkipForSync(@Nullable CacheEntry existing, long incomingDataVersion) {
     return skip(existing, incomingDataVersion, false);
   }
 
@@ -186,7 +180,7 @@ public final class VersionGuard {
    * @return {@code true} if the incoming refresh should be skipped (existing entry is
    *         strictly newer); {@code false} if it should be applied
    */
-  public static boolean shouldSkipForRefresh(CacheEntry existing, long incomingDataVersion) {
+  public static boolean shouldSkipForRefresh(@Nullable CacheEntry existing, long incomingDataVersion) {
     return skip(existing, incomingDataVersion, true);
   }
 
@@ -202,7 +196,7 @@ public final class VersionGuard {
    *                     skips
    * @return {@code true} if the incoming message should be skipped; {@code false} if it should be applied
    */
-  private static boolean skip(CacheEntry entry, long incoming, boolean equalApplies) {
+  private static boolean skip(@Nullable CacheEntry entry, long incoming, boolean equalApplies) {
     if (entry == null) {
       return false;
     }
@@ -223,7 +217,7 @@ public final class VersionGuard {
    * check (DCL pattern). A second guard inside the {@code compute} block is still
    * needed for correctness.
    *
-   * <p>The lookup is a quiet probe ({@link QuietCache#getIfPresent(Cache, Object)}): a
+   * <p>The lookup is a policy-quiet probe ({@code Cache#policy().getIfPresentQuietly}): a
    * sync-plane pre-check is not a caller read, so it records no hit/miss and offers nothing to
    * Caffeine's read buffer or frequency sketch. A replacement {@link Cache} that rejects
    * {@code policy()} falls back to {@link Cache#asMap()}, which is stats-quiet but
@@ -241,6 +235,6 @@ public final class VersionGuard {
     String cacheKey,
     long incomingDataVersion
   ) {
-    return shouldSkipForRefresh(QuietCache.getIfPresent(cache, cacheKey), incomingDataVersion);
+    return shouldSkipForRefresh(cache.policy().getIfPresentQuietly(cacheKey), incomingDataVersion);
   }
 }

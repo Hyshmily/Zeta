@@ -21,8 +21,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
+
 import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -44,7 +45,7 @@ class InvalidationTombstoneTest {
 
   /** Options with reporting off — keeps the harness free of Worker wiring. */
   private static GetPolicy options() {
-    return GetPolicy.of(0L, 0L, false, StalePolicy.SOFT_REFRESH);
+    return GetPolicy.create(0L, 0L, false, StalePolicy.SOFT_REFRESH);
   }
 
   @Test
@@ -124,7 +125,7 @@ class InvalidationTombstoneTest {
       String served = s.cache.get(
         "k",
         () -> {
-          handler.handleLocalInvalidate(new SyncMessage(1L, "k", SyncType.INVALIDATE, s.stamps.incrementAndGet()));
+          handler.handleLocalInvalidate(new SyncEvent(1L, "k", SyncType.INVALIDATE, s.stamps.incrementAndGet()));
           return "pre-invalidate-value";
         },
         options()

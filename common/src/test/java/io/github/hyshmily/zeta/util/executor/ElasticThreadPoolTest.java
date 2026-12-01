@@ -642,14 +642,6 @@ class ElasticThreadPoolTest {
   }
 
   @Test
-  void queue_attachNullExecutor_shouldThrowNpe() {
-    // Locks in the attach contract: a null executor is rejected eagerly instead of
-    // surfacing later as an NPE from offer().
-    var queue = new ElasticTaskQueue();
-    assertThatThrownBy(() -> queue.attach(null)).isInstanceOf(NullPointerException.class);
-  }
-
-  @Test
   void queue_reattach_shouldThrowIllegalState() {
     // Locks in the single-use attach contract: silently re-attaching to another
     // executor would mix two executors' state.

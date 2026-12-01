@@ -18,7 +18,8 @@ package io.github.hyshmily.zeta.cache;
 import static org.mockito.Mockito.*;
 
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
+import io.github.hyshmily.zeta.sync.local.SyncEntry;
+
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -66,8 +67,8 @@ class BroadcastBufferMergeTest {
   @Test
   void record_outOfOrderRecords_shouldKeepNewestVersion() {
     BroadcastBuffer buf = buffer();
-    buf.record("key", 6L, null, null);
-    buf.record("key", 5L, null, null);
+    buf.record("key", 6L, null);
+    buf.record("key", 5L, null);
     buf.flush();
 
     verify(publisher).broadcastRefresh("key", 6L);
@@ -78,9 +79,9 @@ class BroadcastBufferMergeTest {
   @Test
   void record_ascendingRecords_shouldKeepNewestVersion() {
     BroadcastBuffer buf = buffer();
-    buf.record("key", 5L, null, null);
-    buf.record("key", 6L, null, null);
-    buf.record("key", 7L, null, null);
+    buf.record("key", 5L, null);
+    buf.record("key", 6L, null);
+    buf.record("key", 7L, null);
     buf.flush();
 
     verify(publisher).broadcastRefresh("key", 7L);
@@ -91,52 +92,11 @@ class BroadcastBufferMergeTest {
   @Test
   void record_identicalRecords_shouldFlushOnce() {
     BroadcastBuffer buf = buffer();
-    buf.record("key", 5L, null, null);
-    buf.record("key", 5L, null, null);
+    buf.record("key", 5L, null);
+    buf.record("key", 5L, null);
     buf.flush();
 
     verify(publisher, times(1)).broadcastRefresh("key", 5L);
-  }
-
-  // ------------------------------------------------------------------
-  // Value-carrying PUT records
-  // ------------------------------------------------------------------
-
-  /** A PUT record flushes as broadcastPut with its payload — no broadcastRefresh on the side. */
-  @Test
-  void record_withPayload_flushSendsBroadcastPut() {
-    BroadcastBuffer buf = buffer();
-    byte[] payload = "value-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    buf.record("key", 6L, payload, null);
-    buf.flush();
-
-    verify(publisher).broadcastPut("key", 6L, payload);
-    verify(publisher, never()).broadcastRefresh(anyString(), anyLong());
-  }
-
-  /** The payload travels with its version: an older version-only record cannot displace a newer PUT. */
-  @Test
-  void record_payloadNewerThanRefresh_keepsPayload() {
-    BroadcastBuffer buf = buffer();
-    byte[] payload = "p6".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    buf.record("key", 6L, payload, null);
-    buf.record("key", 5L, null, null);
-    buf.flush();
-
-    verify(publisher).broadcastPut("key", 6L, payload);
-    verifyNoMoreInteractions(publisher);
-  }
-
-  /** A newer version-only REFRESH displaces an older PUT — payload merges together with its version. */
-  @Test
-  void record_newerRefreshDisplacesOlderPut() {
-    BroadcastBuffer buf = buffer();
-    buf.record("key", 5L, "p5".getBytes(java.nio.charset.StandardCharsets.UTF_8), null);
-    buf.record("key", 7L, null, null);
-    buf.flush();
-
-    verify(publisher).broadcastRefresh("key", 7L);
-    verifyNoMoreInteractions(publisher);
   }
 
   // ------------------------------------------------------------------
@@ -151,8 +111,8 @@ class BroadcastBufferMergeTest {
   @Test
   void invalidate_cancelsOldRecordsOnly() {
     BroadcastBuffer buf = buffer();
-    buf.record("old", 5L, null, null);
-    buf.record("new", 7L, null, null);
+    buf.record("old", 5L, null);
+    buf.record("new", 7L, null);
 
     buf.invalidate("old", 5L);
     buf.invalidate("absent", 10L);
@@ -170,9 +130,9 @@ class BroadcastBufferMergeTest {
   @Test
   void invalidateBatch_cancelsOldRecords() {
     BroadcastBuffer buf = buffer();
-    buf.record("a", 1L, null, null);
-    buf.record("b", 9L, null, null);
-    List<SyncMessage.Entry> entries = List.of(new SyncMessage.Entry("a", 1L), new SyncMessage.Entry("b", 9L));
+    buf.record("a", 1L, null);
+    buf.record("b", 9L, null);
+    List<SyncEntry> entries = List.of(new SyncEntry("a", 1L), new SyncEntry("b", 9L));
 
     buf.invalidateBatch(entries);
     buf.flush();
@@ -186,9 +146,9 @@ class BroadcastBufferMergeTest {
   @Test
   void invalidatePrefix_removesOnlyMatchingOldRecords() {
     BroadcastBuffer buf = buffer();
-    buf.record("ns:a", 3L, null, null);
-    buf.record("ns:b", 9L, null, null);
-    buf.record("other", 1L, null, null);
+    buf.record("ns:a", 3L, null);
+    buf.record("ns:b", 9L, null);
+    buf.record("other", 1L, null);
 
     buf.invalidatePrefix("ns:", 5L);
     buf.flush();
@@ -203,8 +163,8 @@ class BroadcastBufferMergeTest {
   @Test
   void invalidateAll_cancelsEveryOldRecord() {
     BroadcastBuffer buf = buffer();
-    buf.record("ns:a", 3L, null, null);
-    buf.record("ns:b", 9L, null, null);
+    buf.record("ns:a", 3L, null);
+    buf.record("ns:b", 9L, null);
 
     buf.invalidateAll(5L);
     buf.flush();
@@ -219,31 +179,29 @@ class BroadcastBufferMergeTest {
   // ------------------------------------------------------------------
 
   /**
-   * The serialize-then-record guard: a record its currentness predicate refuses never
-   * enters the buffer, so an invalidation that landed while the payload was being built
-   * cannot be re-warmed by the flush.
+   * The record-time guard: a record its currentness predicate refuses never enters the buffer,
+   * so an invalidation that landed while the record was being prepared cannot be re-warmed by
+   * the flush.
    */
   @Test
   void record_stillCurrentRefuses_shouldNotFlush() {
     BroadcastBuffer buf = buffer();
-    byte[] payload = "p6".getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
-    buf.record("key", 6L, payload, version -> false);
+    buf.record("key", 6L, version -> false);
     buf.flush();
 
     verifyNoInteractions(publisher);
   }
 
-  /** An accepting predicate admits the record unchanged, payload included. */
+  /** An accepting predicate admits the record unchanged. */
   @Test
   void record_stillCurrentAccepts_shouldFlushTheRecord() {
     BroadcastBuffer buf = buffer();
-    byte[] payload = "p6".getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
-    buf.record("key", 6L, payload, version -> version == 6L);
+    buf.record("key", 6L, version -> version == 6L);
     buf.flush();
 
-    verify(publisher).broadcastPut("key", 6L, payload);
+    verify(publisher).broadcastRefresh("key", 6L);
     verifyNoMoreInteractions(publisher);
   }
 
@@ -254,10 +212,9 @@ class BroadcastBufferMergeTest {
   @Test
   void record_tombstoneAfterPreMergeCheck_shouldRemoveItself() {
     BroadcastBuffer buf = buffer();
-    byte[] payload = "p6".getBytes(java.nio.charset.StandardCharsets.UTF_8);
     AtomicBoolean current = new AtomicBoolean(true);
 
-    buf.record("key", 6L, payload, version -> current.getAndSet(false));
+    buf.record("key", 6L, version -> current.getAndSet(false));
 
     buf.flush();
     verifyNoInteractions(publisher);

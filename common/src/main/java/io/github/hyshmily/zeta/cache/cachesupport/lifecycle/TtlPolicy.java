@@ -20,7 +20,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
-import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jspecify.annotations.Nullable;
 
@@ -54,7 +53,7 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    * @param ttlConfig the live configuration supplying global TTL and jitter defaults
    */
   public TtlPolicy(ZetaProperties ttlConfig) {
-    this.ttlConfig = Objects.requireNonNull(ttlConfig, "ttlConfig must not be null");
+    this.ttlConfig = ttlConfig;
   }
 
   /**
@@ -76,7 +75,6 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    * @return {@code true} if the hard deadline is finite and {@code now >= hardExpireAtMs}
    */
   public boolean isLogicallyExpired(CacheEntry entry, long now) {
-    Objects.requireNonNull(entry, "entry must not be null");
     long hardExpireAtMs = entry.getHardExpireAtMs();
     return hardExpireAtMs != Long.MAX_VALUE && now >= hardExpireAtMs;
   }
@@ -108,6 +106,11 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
   /**
    * Checks whether {@code cacheEntry} is absent or its soft-refresh window has expired at {@code now}.
    *
+   * <p>Only {@link Long#MAX_VALUE} means "no soft window": it is the one deadline that can never be
+   * reached on the monotonic axis. Every other stored deadline is compared as-is, so a negative or
+   * zero instant — a negative-offset clock, a test clock, or a deadline forced to the sample
+   * immediately before it — still reads as expired.
+   *
    * @param cacheEntry the cache entry to inspect, or {@code null}
    * @param now        the per-call monotonic-millisecond timestamp
    * @return {@code true} if {@code cacheEntry} is {@code null} or its soft window is enabled and
@@ -118,7 +121,7 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
       return true;
     }
     long softExpireAtMs = cacheEntry.getSoftExpireAtMs();
-    return softExpireAtMs > 0L && softExpireAtMs <= now;
+    return softExpireAtMs != Long.MAX_VALUE && softExpireAtMs <= now;
   }
 
   /**
@@ -197,7 +200,6 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    * @return the effective soft TTL in milliseconds, or {@code 0} when disabled
    */
   public long resolveRefreshSoftTtl(CacheEntry entry, long softTtlOverrideMs) {
-    Objects.requireNonNull(entry, "entry must not be null");
     if (softTtlOverrideMs != INHERIT) {
       return resolveSoftTtl(softTtlOverrideMs);
     }
@@ -225,14 +227,12 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    * one-sided subtractive jitter.
    *
    * @param softTtlMs the resolved soft TTL in milliseconds ({@code <= 0} means disabled)
-   * @return the absolute monotonic-millisecond soft deadline, or {@code 0} when disabled
+   * @return the absolute monotonic-millisecond soft deadline, or {@link Long#MAX_VALUE} when the
+   *         window is disabled or never closes
    */
   @Override
   public long softExpireAt(long softTtlMs) {
-    if (softTtlMs <= 0L) {
-      return 0L;
-    }
-    if (softTtlMs == Long.MAX_VALUE) {
+    if (softTtlMs <= 0L || softTtlMs == Long.MAX_VALUE) {
       return Long.MAX_VALUE;
     }
     return expireAtFromNow(softTtlMs, jitterOffset(softTtlMs));

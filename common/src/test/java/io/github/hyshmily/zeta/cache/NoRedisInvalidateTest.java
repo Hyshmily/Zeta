@@ -34,7 +34,7 @@ class NoRedisInvalidateTest {
   @DisplayName("get -> invalidate -> get reloads from the source")
   void invalidate_thenReadReloads() {
     try (StampTestSupport support = new StampTestSupport()) {
-      GetPolicy options = GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH);
+      GetPolicy options = GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH);
       AtomicInteger reads = new AtomicInteger();
 
       assertThat((Object) support.cache.get("k", () -> "v" + reads.incrementAndGet(), options)).isEqualTo("v1");

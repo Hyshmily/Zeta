@@ -18,8 +18,9 @@ package io.github.hyshmily.zeta.cache;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
+
 import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -37,14 +38,14 @@ class StaleBroadcastRejectedTest {
       support.l1.put("k", StampTestSupport.entry("old", 10L));
       TestSync handler = new TestSync(support.l1, key -> "fresh", support.lifecycle, List.of(), null);
 
-      handler.handleRefresh(new SyncMessage(1L, "k", SyncType.REFRESH, 5L));
+      handler.handleRefresh(new SyncEvent(1L, "k", SyncType.REFRESH, 5L));
 
       CacheEntry kept = (CacheEntry) support.l1.getIfPresent("k");
       assertThat(kept.getValue()).isEqualTo("old");
       assertThat(kept.getDataVersion()).isEqualTo(10L);
 
       // A genuinely newer broadcast still applies.
-      handler.handleRefresh(new SyncMessage(2L, "k", SyncType.REFRESH, 15L));
+      handler.handleRefresh(new SyncEvent(2L, "k", SyncType.REFRESH, 15L));
       assertThat(((CacheEntry) support.l1.getIfPresent("k")).getValue()).isEqualTo("fresh");
     }
   }

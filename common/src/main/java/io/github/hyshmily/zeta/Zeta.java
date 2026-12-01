@@ -38,9 +38,9 @@ import org.jspecify.annotations.Nullable;
  * (<b>get / put / invalidate</b>), each with one closed options record
  * ({@link GetPolicy}, {@link PutPolicy},
  * {@link InvalidatePolicy}), their batch forms ({@code getAll}, {@code putAll},
- * the collection and clear invalidations), plus the value-only renewal verbs
- * ({@code refresh} / {@code refreshAll}), a peek probe and the low-frequency
- * administrative views.
+ * the collection and clear invalidations), the value-only renewal verbs
+ * ({@code refresh} / {@code refreshAll}), the stats-quiet {@code peek} probe
+ * and the low-frequency administrative views.
  *
  * <ul>
  *   <li><b>Data plane</b> (this interface): reads return the generic value
@@ -209,13 +209,17 @@ public interface Zeta {
   }
 
   /**
-   * Look up a cached value without loading or triggering hot-key detection.
-   * {@code null} = miss (same contract as {@link #get}).
+   * Inspect the resident L1 value without loading, refreshing, counting a request or feeding
+   * hot-key detection — the diagnostic counterpart of {@link #get}.
+   *
+   * <p>A soft-expired entry is served as-is: no refresh is armed and no request is counted. A
+   * hard-expired entry is evicted and answers {@code null}, as does an absent key. A request path
+   * uses {@link #get}.
    *
    * @param cacheKey the key to look up
    * @param <T>      the value type
-   * @return the cached value, or {@code null} on a miss
-   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @return the resident value, or {@code null} when none is servable
+   * @throws ZetaModeException when no cache is available (Worker-only mode)
    */
   <T> @Nullable T peek(String cacheKey);
 
@@ -226,6 +230,13 @@ public interface Zeta {
    * is derived from the loader's {@code isCacheable}, so a caller cannot
    * override it through the read options; {@code GetPolicy} carries no
    * filter at all.
+   *
+   * <p><b>No cache-only form.</b> There is no {@code get(key)} overload: a lookup that must not
+   * load or refresh is {@link #peek}, which is a diagnostic probe — it counts no request and feeds
+   * no detection, so it must not serve a request path either (a hot key read only through it would
+   * cool while still hot). A request read carries its source so a miss can be answered under
+   * SingleFlight, the pre-read version stamp and the loader's admission, none of which a bare
+   * lookup can provide.
    *
    * <p>The engine calls {@link CacheLoader#reload} (not {@link CacheLoader#load})
    * for its background refresh.
@@ -348,13 +359,11 @@ public interface Zeta {
    * source, then update the cache" orchestration belongs to the caller.
    * The default is local-only;
    * {@link PutPolicy#synced()} upgrades the call to a version-stamped
-   * cluster write: the writer bumps a {@code dataVersion} and broadcasts the
-   * value in a fire-and-forget PUT, which peers apply version-guarded without
-   * reloading. Values that are not remotely
-   * serializable or exceed {@code zeta.sync.put-max-bytes} degrade to a
-   * value-less REFRESH inside the same broadcast.
-   * Transaction-aware: inside a Spring transaction the write waits for
-   * commit (rollback drops it).
+   * cluster write: the writer bumps a {@code dataVersion}, applies the value
+   * locally, and tells peers to <b>drop</b> the key at that version. The value
+   * never travels — a peer removes its copy and reloads the key through its own
+   * loader on the next read. Transaction-aware: inside a Spring transaction the
+   * write waits for commit (rollback drops it).
    *
    * <p>
    * {@code put(key, null)} throws {@link NullPointerException} — null is
@@ -368,9 +377,7 @@ public interface Zeta {
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
    * @throws NullPointerException     when value is {@code null} (null is never
    *                                  cached)
-   * @throws IllegalArgumentException when a TTL is negative, or an effective
-   *                                  permanent hard TTL ({@link Long#MAX_VALUE})
-   *                                  is combined with sync
+   * @throws IllegalArgumentException when a TTL is negative
    */
   void put(String cacheKey, Object value, @Nullable PutPolicy options);
 
@@ -405,11 +412,13 @@ public interface Zeta {
    * chunk stamp or newer than every one), never interleaved. Use a surrounding
    * transaction when all-or-nothing is required.
    *
-   * <p>{@code sync} broadcasts each applied value independently. There is no
-   * batch PUT wire message; a large batch therefore produces one PUT per key.
-   * The entries are copied into an insertion-ordered snapshot while they are
-   * validated, so a concurrent mutation of the caller's map is not observed and
-   * cannot inject an unchecked row into the write.
+   * <p>{@code sync} announces the applied entries to peers as value-less
+   * {@code INVALIDATE_BATCH} frames, one per stamp chunk (up to
+   * {@link io.github.hyshmily.zeta.sync.local.SyncEntry#MAX_BATCH_ENTRIES}
+   * keys per frame); peers drop those keys and reload them on demand. No value
+   * ever crosses the wire. The entries are copied into an insertion-ordered
+   * snapshot while they are validated, so a concurrent mutation of the caller's
+   * map is not observed and cannot inject an unchecked row into the write.
    *
    * @param entries the keys and values to write; every key must be non-blank and
    *                every value non-null
@@ -417,8 +426,7 @@ public interface Zeta {
    *                {@link PutPolicy#defaults()})
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
    * @throws IllegalArgumentException when a key is null/blank or a TTL is
-   *                                  negative, or a synced write resolves to a
-   *                                  permanent hard TTL
+   *                                  negative
    * @throws NullPointerException     when the map or a value is null
    */
   void putAll(Map<String, ?> entries, @Nullable PutPolicy options);
@@ -622,11 +630,10 @@ public interface Zeta {
    * @param cacheKey the key to refresh
    * @param reader   the value supplier, run on the caller thread (or the
    *                 after-commit thread inside a transaction)
-   * @param sync     whether to broadcast the applied value to peers
+   * @param sync     whether to broadcast a REFRESH hint so peers reload the key
    * @param <V>      the value type
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
-   * @throws IllegalArgumentException when the key is blank, or a synced refresh
-   *                                  resolves to a permanent hard TTL
+   * @throws IllegalArgumentException when the key is blank
    * @throws NullPointerException     when the reader is null
    */
   <V> void refresh(String cacheKey, Supplier<V> reader, boolean sync);
@@ -645,11 +652,10 @@ public interface Zeta {
    *
    * @param cacheKey the key to refresh
    * @param loader   the loader whose {@code reload} produces the value
-   * @param sync     whether to broadcast the applied value to peers
+   * @param sync     whether to broadcast a REFRESH hint so peers reload the key
    * @param <V>      the value type
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
-   * @throws IllegalArgumentException when the key is blank, or a synced refresh
-   *                                  resolves to a permanent hard TTL
+   * @throws IllegalArgumentException when the key is blank
    * @throws NullPointerException     when the loader is null
    */
   <V> void refresh(String cacheKey, CacheLoader<String, V> loader, boolean sync);

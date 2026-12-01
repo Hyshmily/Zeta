@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
-import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.SlidingWindowBreaker;
+import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.io.IOException;
 import java.io.Serializable;
@@ -35,21 +35,21 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests for {@link SlidingWindowBreaker} covering all state transitions,
+ * Tests for {@link CircuitBreaker} covering all state transitions,
  * backoff scenarios and the disabled path.
  *
  * <p>Admission is explicit-stamp only: every {@code tryAcquireStamp} result
  * is settled exactly once with its own stamp — batch (one thread, many keys)
  * and nested calls can never cross-consume probes.
  */
-class SlidingWindowBreakerTest {
+class CircuitBreakerTest {
 
   /** Exception type exercising the direct-interface filter walk: {@code Serializable} is only on this class. */
   @SuppressWarnings("serial")
   private static final class SerializableRuntimeException extends RuntimeException implements Serializable {}
 
   private ZetaProperties.CircuitBreaker config;
-  private SlidingWindowBreaker breaker;
+  private CircuitBreaker breaker;
 
   @BeforeEach
   void setUp() {
@@ -61,13 +61,13 @@ class SlidingWindowBreakerTest {
     config.setWindowBuckets(10);
     config.setSingleTestIntervalMs(100);
     config.setLogEnabled(false);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
   }
 
   @Test
   void tryAcquireStamp_whenDisabled_shouldReturnClosed() {
     config.setEnabled(false);
-    SlidingWindowBreaker cb = new SlidingWindowBreaker(config);
+    CircuitBreaker cb = new CircuitBreaker(config);
     assertThat(cb.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_CLOSED);
   }
 
@@ -94,7 +94,7 @@ class SlidingWindowBreakerTest {
   @Test
   void onSuccess_whenDisabled_shouldDoNothing() {
     config.setEnabled(false);
-    SlidingWindowBreaker cb = new SlidingWindowBreaker(config);
+    CircuitBreaker cb = new CircuitBreaker(config);
     cb.onSuccess(CircuitBreaker.STAMP_CLOSED);
     assertThat(cb.isOpen()).isFalse();
   }
@@ -103,7 +103,7 @@ class SlidingWindowBreakerTest {
   void onSuccess_whenClosed_shouldIncrementSuccess() throws Exception {
     config.setFailThreshold(0.4);
     config.setRequestVolumeThreshold(3);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     breaker.onSuccess(CircuitBreaker.STAMP_CLOSED);
     breaker.onSuccess(CircuitBreaker.STAMP_CLOSED);
     failClosedThrice(breaker);
@@ -130,7 +130,7 @@ class SlidingWindowBreakerTest {
   void halfOpenProbeQuota_notLeakedByTransitionerOnSuccess() throws Exception {
     config.setHalfOpenMaxProbes(2);
     config.setConsecutiveSuccessThreshold(100); // stay HALF_OPEN for the whole test
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
     Thread.sleep(config.getSingleTestIntervalMs() + 50);
 
@@ -153,7 +153,7 @@ class SlidingWindowBreakerTest {
   void halfOpenStamps_settleIndependentlyOnOneThread() throws Exception {
     config.setHalfOpenMaxProbes(2);
     config.setConsecutiveSuccessThreshold(100); // stay HALF_OPEN for the whole test
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
     Thread.sleep(config.getSingleTestIntervalMs() + 50);
 
@@ -176,7 +176,7 @@ class SlidingWindowBreakerTest {
   void halfOpenStamps_staleGeneration_isIgnored() throws Exception {
     config.setHalfOpenMaxProbes(1);
     config.setConsecutiveSuccessThreshold(100);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
     Thread.sleep(config.getSingleTestIntervalMs() + 50);
 
@@ -202,7 +202,7 @@ class SlidingWindowBreakerTest {
   @Test
   void onFailure_whenDisabled_shouldDoNothing() {
     config.setEnabled(false);
-    SlidingWindowBreaker cb = new SlidingWindowBreaker(config);
+    CircuitBreaker cb = new CircuitBreaker(config);
     cb.onFailure(new RuntimeException("ignored"), CircuitBreaker.STAMP_CLOSED);
   }
 
@@ -215,7 +215,7 @@ class SlidingWindowBreakerTest {
   @Test
   void isOpen_whenDisabled_shouldReturnFalse() {
     config.setEnabled(false);
-    SlidingWindowBreaker cb = new SlidingWindowBreaker(config);
+    CircuitBreaker cb = new CircuitBreaker(config);
     cb.onFailure(new RuntimeException("x"), CircuitBreaker.STAMP_CLOSED);
     cb.onFailure(new RuntimeException("x"), CircuitBreaker.STAMP_CLOSED);
     assertThat(cb.isOpen()).isFalse();
@@ -281,7 +281,7 @@ class SlidingWindowBreakerTest {
     config.setLogEnabled(true);
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
-    SlidingWindowBreaker cb = new SlidingWindowBreaker(config);
+    CircuitBreaker cb = new CircuitBreaker(config);
 
     cb.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
     // tryAcquireStamp on open breaker triggers log in half-open path
@@ -299,7 +299,7 @@ class SlidingWindowBreakerTest {
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
     config.setIncludeExceptions(List.of("java.lang.RuntimeException"));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     breaker.onFailure(new NullPointerException("boom"), CircuitBreaker.STAMP_CLOSED);
 
@@ -310,7 +310,7 @@ class SlidingWindowBreakerTest {
   @Test
   void onFailure_includeUnrelated_shouldTreatAsIgnorable() {
     config.setIncludeExceptions(List.of("java.lang.IllegalStateException"));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     breaker.onFailure(new NullPointerException("unrelated"), CircuitBreaker.STAMP_CLOSED);
 
@@ -323,7 +323,7 @@ class SlidingWindowBreakerTest {
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
     config.setIncludeExceptions(List.of(Serializable.class.getName()));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     // Serializable is not on RuntimeException's superclass chain — only the
     // direct-interface walk can match it.
@@ -338,7 +338,7 @@ class SlidingWindowBreakerTest {
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
     config.setIncludeExceptions(List.of("java.io.IOException"));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     breaker.onFailure(new RuntimeException("wrapped", new IOException("root")), CircuitBreaker.STAMP_CLOSED);
 
@@ -357,7 +357,7 @@ class SlidingWindowBreakerTest {
     // must COUNT the failure, and the depth cap must terminate the walk even
     // though the cycle a → b → a never produces a new node.
     config.setIncludeExceptions(List.of("java.lang.RuntimeException"));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     RuntimeException a = new RuntimeException("a");
     RuntimeException b = new RuntimeException("b");
@@ -373,7 +373,7 @@ class SlidingWindowBreakerTest {
   @Test
   void onFailure_excludeMatched_shouldBeIgnorable() {
     config.setExcludeExceptions(List.of("java.lang.IllegalStateException"));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     for (int i = 0; i < 5; i++) {
       breaker.onFailure(new IllegalStateException("ignored"), CircuitBreaker.STAMP_CLOSED);
@@ -389,7 +389,7 @@ class SlidingWindowBreakerTest {
     config.setRequestVolumeThreshold(1);
     config.setExcludeExceptions(List.of("java.io.IOException"));
     config.setIncludeExceptions(List.of("java.lang.Exception"));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     // Excluded wins: IOException ⊂ Exception, but the exclude list matched first.
     breaker.onFailure(new IOException("excluded"), CircuitBreaker.STAMP_CLOSED);
@@ -410,7 +410,7 @@ class SlidingWindowBreakerTest {
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
     config.setIncludeExceptions(List.of("com.missing.DoesNotExist", "java.lang.IllegalStateException"));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     // Unrelated to the only resolvable include name → ignorable.
     breaker.onFailure(new NullPointerException("unrelated"), CircuitBreaker.STAMP_CLOSED);
@@ -432,7 +432,7 @@ class SlidingWindowBreakerTest {
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
     config.setIncludeExceptions(List.of("com.missing.DoesNotExist"));
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     breaker.onFailure(new NullPointerException("any"), CircuitBreaker.STAMP_CLOSED);
     assertThat(breaker.isOpen()).isFalse();
@@ -450,7 +450,7 @@ class SlidingWindowBreakerTest {
   void probeCredit_failedEpisodes_tightenQuota() throws Exception {
     config.setHalfOpenMaxProbes(2);
     config.setConsecutiveSuccessThreshold(100); // stay HALF_OPEN for the whole test
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
 
     // Episode 1: the transitioner probe fails → credit 1.0 → 0.8.
@@ -484,7 +484,7 @@ class SlidingWindowBreakerTest {
   void probeCredit_probeSuccessDoesNotWidenQuotaMidEpisode() throws Exception {
     config.setHalfOpenMaxProbes(3);
     config.setConsecutiveSuccessThreshold(100); // stay HALF_OPEN for the whole test
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
 
     // Episode 1 fails: credit 1.0 → 0.8, so the next quota is (int) (3 × 0.8) = 2.
@@ -513,7 +513,7 @@ class SlidingWindowBreakerTest {
   void probeCredit_failedEpisodePenalizesOnce() throws Exception {
     config.setHalfOpenMaxProbes(3);
     config.setConsecutiveSuccessThreshold(100);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
 
     Thread.sleep(150);
@@ -545,7 +545,7 @@ class SlidingWindowBreakerTest {
     config.setHalfOpenMaxProbes(2);
     config.setConsecutiveSuccessThreshold(1);
     config.setSingleTestIntervalMs(40);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
 
     // Episode 1 fails → credit 0.8, quota (int) (2 × 0.8) = 1.
@@ -587,7 +587,7 @@ class SlidingWindowBreakerTest {
   void onSuccess_withRejectedStamp_shouldNotPolluteWindow() {
     config.setFailThreshold(0.4);
     config.setRequestVolumeThreshold(1);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     breaker.onSuccess(CircuitBreaker.STAMP_REJECTED);
     breaker.onSuccess(CircuitBreaker.STAMP_REJECTED);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
@@ -602,7 +602,7 @@ class SlidingWindowBreakerTest {
   @Test
   void onSuccess_staleProbeStampInClosed_shouldNotPolluteWindow() throws Exception {
     config.setFailThreshold(0.4);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
     assertThat(breaker.isOpen()).isTrue();
@@ -634,7 +634,7 @@ class SlidingWindowBreakerTest {
     config.setWindowTimeMs(200);
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
     assertThat(breaker.isOpen()).isTrue();
 
@@ -654,7 +654,7 @@ class SlidingWindowBreakerTest {
     config.setHalfOpenMaxProbes(1);
     config.setConsecutiveSuccessThreshold(100); // stay HALF_OPEN for the whole test
     config.setSingleTestIntervalMs(80);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
 
     Thread.sleep(150);
@@ -682,7 +682,7 @@ class SlidingWindowBreakerTest {
     config.setHalfOpenMaxProbes(2);
     config.setConsecutiveSuccessThreshold(100); // stay HALF_OPEN for the whole test
     config.setSingleTestIntervalMs(80);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
 
     try {
@@ -708,15 +708,11 @@ class SlidingWindowBreakerTest {
     }
   }
 
-  /** Bucket/window validation fails fast before any array or division happens. */
+  /** Bucket validation fails fast before any array or division happens. */
   @Test
   void constructor_rejectsInvalidWindowConfig() {
     config.setWindowBuckets(0);
-    assertThatThrownBy(() -> new SlidingWindowBreaker(config)).isInstanceOf(IllegalArgumentException.class);
-
-    config.setWindowBuckets(10);
-    config.setWindowTimeMs(5); // < window-buckets
-    assertThatThrownBy(() -> new SlidingWindowBreaker(config)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> new CircuitBreaker(config)).isInstanceOf(IllegalArgumentException.class);
   }
 
   // ── Window accounting ──
@@ -739,7 +735,7 @@ class SlidingWindowBreakerTest {
 
     for (long success : successes) {
       for (long failure : failures) {
-        SlidingWindowBreaker cb = new SlidingWindowBreaker(config);
+        CircuitBreaker cb = new CircuitBreaker(config);
         for (long i = 0; i < success; i++) {
           cb.onSuccess(CircuitBreaker.STAMP_CLOSED);
         }
@@ -770,7 +766,7 @@ class SlidingWindowBreakerTest {
     long[][] rows = { { 1, 19 }, { 19, 20 }, { 20, 101 }, { 100, 101 } };
 
     for (long[] row : rows) {
-      SlidingWindowBreaker cb = new SlidingWindowBreaker(config);
+      CircuitBreaker cb = new CircuitBreaker(config);
       for (long i = 0; i < row[0]; i++) {
         cb.onSuccess(CircuitBreaker.STAMP_CLOSED);
       }
@@ -794,7 +790,7 @@ class SlidingWindowBreakerTest {
     config.setWindowBuckets(4);
     config.setFailThreshold(0.5);
     config.setRequestVolumeThreshold(2);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     for (int i = 0; i < 3; i++) {
       breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
@@ -818,7 +814,7 @@ class SlidingWindowBreakerTest {
   @Test
   void bucketIdlePastHalfTheWindowRange_stillCountsTheNextSettlement() {
     config.setRequestVolumeThreshold(1);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     // Default slide is 1 s; move the monotonic clock a little past 2^23 slices.
     long offsetMs = ((1L << 23) + 1_000L) * 1_000L;
     TimeSource.setTimeOffsetForTest(0L, offsetMs);
@@ -839,7 +835,7 @@ class SlidingWindowBreakerTest {
   void reEnabledBreaker_doesNotTripFromTheDisabledWindow() throws Exception {
     config.setFailThreshold(0.5);
     config.setRequestVolumeThreshold(20);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
 
     for (int i = 0; i < 30; i++) {
       breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
@@ -872,7 +868,7 @@ class SlidingWindowBreakerTest {
     config.setConsecutiveSuccessThreshold(2);
     config.setSingleTestIntervalMs(1);
     config.setLogEnabled(false);
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     triggerOpen();
 
     int threads = 4;
@@ -938,7 +934,7 @@ class SlidingWindowBreakerTest {
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
     // Re-create with new config
-    breaker = new SlidingWindowBreaker(config);
+    breaker = new CircuitBreaker(config);
     breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
     Thread.sleep(50);
   }

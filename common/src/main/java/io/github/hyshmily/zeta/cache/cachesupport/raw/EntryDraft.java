@@ -40,8 +40,9 @@ import org.jspecify.annotations.Nullable;
  * {@link #softExpiryAt} / {@link #expiryAt}.
  *
  * <p>A draft that never declares a TTL is permanent: its blank defaults are
- * {@link Long#MAX_VALUE} for the hard duration and {@code 0} for the soft one, so a built entry
- * is never in an "unset" state.
+ * {@link Long#MAX_VALUE} for the hard duration and {@code 0} (disabled) for the soft one, with both
+ * deadlines at {@link Long#MAX_VALUE}, so a built entry is never in an "unset" state and a blank
+ * soft deadline can never read as already expired.
  *
  * <p>The draft is single-threaded by contract: create, shape, build on one thread.
  */
@@ -61,7 +62,7 @@ public final class EntryDraft {
 
     /**
      * @param softTtlMs the resolved soft TTL duration ({@code 0} = disabled)
-     * @return absolute monotonic-ms soft expiry, or {@code 0}
+     * @return absolute monotonic-ms soft expiry, or {@link Long#MAX_VALUE} when disabled
      */
     long softExpireAt(long softTtlMs);
   }
@@ -75,10 +76,7 @@ public final class EntryDraft {
 
     @Override
     public long softExpireAt(long softTtlMs) {
-      if (softTtlMs == Long.MAX_VALUE) {
-        return Long.MAX_VALUE;
-      }
-      return softTtlMs > 0 ? fromNow(softTtlMs) : 0L;
+      return softTtlMs <= 0L || softTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : fromNow(softTtlMs);
     }
 
     /**
@@ -98,7 +96,7 @@ public final class EntryDraft {
 
   private @Nullable Object value;
   private long hardExpireAtMs = Long.MAX_VALUE;
-  private long softExpireAtMs;
+  private long softExpireAtMs = Long.MAX_VALUE;
   private long dataVersion;
   private long hardTtlMs = Long.MAX_VALUE;
   private long softTtlMs;
@@ -218,7 +216,8 @@ public final class EntryDraft {
   }
 
   /**
-   * @param softExpireAtMs the absolute soft deadline
+   * @param softExpireAtMs the absolute soft deadline; {@link Long#MAX_VALUE} leaves the soft window
+   *                       permanently closed
    * @return this draft
    */
   public EntryDraft softExpiryAt(long softExpireAtMs) {
@@ -228,7 +227,8 @@ public final class EntryDraft {
 
   /**
    * @param hardExpireAtMs the absolute hard deadline
-   * @param softExpireAtMs the absolute soft deadline
+   * @param softExpireAtMs the absolute soft deadline; {@link Long#MAX_VALUE} leaves the soft window
+   *                       permanently closed
    * @return this draft
    */
   public EntryDraft expiryAt(long hardExpireAtMs, long softExpireAtMs) {

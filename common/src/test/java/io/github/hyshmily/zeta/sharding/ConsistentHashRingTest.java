@@ -41,7 +41,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void emptyRing_shouldRouteToNull() {
-    ConsistentHashRing ring = new HashRing(1);
+    ConsistentHashRing ring = new ConsistentHashRing(1);
     assertThat(ring.locateNode("any-key", s -> true)).isNull();
     assertThat(ring.getNodes()).isEmpty();
   }
@@ -51,7 +51,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void singleNode_shouldRouteAllKeysToIt() {
-    ConsistentHashRing ring = new HashRing(1);
+    ConsistentHashRing ring = new ConsistentHashRing(1);
     ring.rebuild(Set.of("node-a"));
     assertThat(ring.getNodes()).containsExactly("node-a");
     for (int i = 0; i < 100; i++) {
@@ -65,7 +65,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void locateNode_withoutPredicate_shouldMatchTheAllAliveRoute() {
-    ConsistentHashRing ring = new HashRing(100);
+    ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("node-a", "node-b", "node-c"));
 
     for (int i = 0; i < 100; i++) {
@@ -79,7 +79,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void multiNode_shouldDistributeKeys() {
-    ConsistentHashRing ring = new HashRing(100);
+    ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("node-a", "node-b", "node-c"));
 
     Map<String, Integer> distribution = new HashMap<>();
@@ -97,7 +97,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void removeNode_shouldOnlyAffectKeysThatBelongedToIt() {
-    ConsistentHashRing ring = new HashRing(100);
+    ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("node-a", "node-b", "node-c"));
 
     String[] testKeys = IntStream.range(0, 500)
@@ -132,7 +132,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void addNode_shouldNotChangeExistingNodeAssignments() {
-    ConsistentHashRing ring = new HashRing(100);
+    ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("node-a", "node-b"));
 
     String[] testKeys = IntStream.range(0, 500)
@@ -163,7 +163,7 @@ class ConsistentHashRingTest {
   @Test
   void rebuild_placesBothNodesWhenStringHashCodesCollide() {
     assertThat("Aa".hashCode()).isEqualTo("BB".hashCode());
-    ConsistentHashRing ring = new HashRing(500);
+    ConsistentHashRing ring = new ConsistentHashRing(500);
     ring.rebuild(Set.of("Aa", "BB"));
 
     Map<String, Integer> distribution = new HashMap<>();
@@ -181,7 +181,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void locateNode_shouldBeDeterministic() {
-    ConsistentHashRing ring = new HashRing(100);
+    ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("node-a", "node-b"));
 
     String first = ring.locateNode("some-test-key", s -> true);
@@ -195,7 +195,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void rebuild_emptySet_shouldClearRing() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     ring.rebuild(Set.of("node-a"));
     assertThat(ring.getNodes()).containsExactly("node-a");
 
@@ -209,7 +209,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void getNodes_shouldReturnLiveNodesForSharding() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     ring.rebuild(Set.of("node-a", "node-b", "node-c"));
     assertThat(ring.getNodes()).containsExactlyInAnyOrder("node-a", "node-b", "node-c");
   }
@@ -219,7 +219,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void getNodes_shouldReturnPhysicalNodeCount() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     ring.rebuild(Set.of("a", "b", "c"));
     assertThat(ring.getNodes()).hasSize(3);
   }
@@ -229,7 +229,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void rebuild_sameNodes_shouldNotAffectRouting() {
-    ConsistentHashRing ring = new HashRing(100);
+    ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("a", "b"));
     String before = ring.locateNode("key", s -> true);
 
@@ -242,7 +242,7 @@ class ConsistentHashRingTest {
    */
   @Test
   void noDuplicateKeys_underConcurrentAccess() throws Exception {
-    ConsistentHashRing ring = new HashRing(100);
+    ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("node-a", "node-b", "node-c"));
 
     java.util.concurrent.Executors.newFixedThreadPool(10).invokeAll(
@@ -266,7 +266,7 @@ class ConsistentHashRingTest {
     view.onHeartbeat(heartbeat("node-a"));
     view.onHeartbeat(heartbeat("node-b"));
     view.onHeartbeat(heartbeat("node-c"));
-    ConsistentHashRing ring = new HashRing(100);
+    ConsistentHashRing ring = new ConsistentHashRing(100);
     assertThat(ring.rebuildIfPossible(view)).containsExactlyInAnyOrder("node-a", "node-b", "node-c");
 
     for (int i = 0; i < 500; i++) {
@@ -290,21 +290,21 @@ class ConsistentHashRingTest {
 
   @Test
   void allNodesDead_shouldReturnNull() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     ring.rebuild(Set.of("node-a", "node-b"));
     assertThat(ring.locateNode("any-key", s -> false)).isNull();
   }
 
   @Test
   void locateNode_withNullKey_shouldThrowNullPointer() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     ring.rebuild(Set.of("node-a"));
     assertThatNullPointerException().isThrownBy(() -> ring.locateNode(null, s -> true));
   }
 
   @Test
   void locateNode_withNullPredicate_shouldThrowNullPointer() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     ring.rebuild(Set.of("node-a"));
     assertThatNullPointerException().isThrownBy(() ->
       ring.locateNode("key", (java.util.function.Predicate<String>) null)
@@ -313,7 +313,7 @@ class ConsistentHashRingTest {
 
   @Test
   void singleVirtualNode_shouldStillRouteConsistently() {
-    ConsistentHashRing ring = new HashRing(1);
+    ConsistentHashRing ring = new ConsistentHashRing(1);
     ring.rebuild(Set.of("node-a"));
     for (int i = 0; i < 100; i++) {
       assertThat(ring.locateNode("key-" + i, s -> true)).isEqualTo("node-a");
@@ -322,19 +322,19 @@ class ConsistentHashRingTest {
 
   @Test
   void getNodes_onEmptyRing_shouldBeEmpty() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     assertThat(ring.getNodes()).isEmpty();
   }
 
   @Test
   void rebuild_withNull_shouldThrowNullPointer() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     assertThatNullPointerException().isThrownBy(() -> ring.rebuild(null));
   }
 
   @Test
   void largeRing_shouldRouteAllKeys() {
-    ConsistentHashRing ring = new HashRing(50);
+    ConsistentHashRing ring = new ConsistentHashRing(50);
     Set<String> nodes = IntStream.range(0, 100)
       .mapToObj(i -> "node-" + i)
       .collect(java.util.stream.Collectors.toSet());
@@ -346,7 +346,7 @@ class ConsistentHashRingTest {
 
   @Test
   void locateNode_withoutNodes_shouldReturnNull() {
-    ConsistentHashRing ring = new HashRing(10);
+    ConsistentHashRing ring = new ConsistentHashRing(10);
     assertThat(ring.getNodes()).isEmpty();
     assertThat(ring.locateNode("key")).isNull();
   }
@@ -359,12 +359,12 @@ class ConsistentHashRingTest {
   void probeExhaustion_logsPerKeyAtDebugOnly() {
     // A large ring makes the exhaustion path reachable for every key: the probe
     // walk completes exactly one full cycle before reporting exhaustion.
-    ConsistentHashRing ring = new HashRing(1000);
+    ConsistentHashRing ring = new ConsistentHashRing(1000);
     ring.rebuild(Set.of("node-a"));
 
     CollectingAppender appender = new CollectingAppender();
     LoggerContext context = (LoggerContext) LoggerFactory.getILoggerFactory();
-    ch.qos.logback.classic.Logger logbackLogger = context.getLogger(HashRing.class);
+    ch.qos.logback.classic.Logger logbackLogger = context.getLogger(ConsistentHashRing.class);
     // The DEBUG assertion below requires DEBUG to actually be emitted — pin the
     // level for the duration of the test (the effective level may be INFO).
     Level originalLevel = logbackLogger.getLevel();

@@ -19,8 +19,7 @@ import static io.github.hyshmily.zeta.constants.ZetaConstants.NO_SYNC_PUBLISHER_
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
-import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.*;
 import java.util.concurrent.*;
@@ -33,18 +32,18 @@ import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.DisposableBean;
 
 /**
- * Single send outlet of the sync plane: a lossy deferred buffer for PUT/REFRESH broadcasts and an
+ * Single send outlet of the sync plane: a lossy deferred buffer for REFRESH broadcasts and an
  * immediate dispatch path for the INVALIDATE family.
  *
- * <p><b>Causal cancellation.</b> Every INVALIDATE operation cancels buffered PUT/REFRESH records
- * for affected keys at or below the invalidation version before publishing, ensuring superseded
- * updates never ship after an invalidation and re-warm deleted data on peers.
+ * <p><b>Causal cancellation.</b> Every INVALIDATE operation cancels buffered REFRESH records for
+ * affected keys at or below the invalidation version before publishing, ensuring a superseded
+ * reload request never ships after an invalidation and re-warms deleted data on peers.
  *
  * <p><b>Version-ordered merging and deferral.</b> Concurrent records for the same key merge so the
- * strictly newest version (and its optional immutable serialized payload) always wins. The first
- * record after an idle period schedules one one-shot flush after {@code flushDelayMs}; the window
- * never slides, so a record waits at most that delay. Crossing {@value #MAX_PENDING_ENTRIES}
- * entries or {@code maxPendingPayloadBytes} expedites the armed flush instead of waiting it out.
+ * strictly newest version always wins. The first record after an idle period schedules one one-shot
+ * flush after {@code flushDelayMs}; the window never slides, so a record waits at most that delay.
+ * Crossing {@value #MAX_PENDING_ENTRIES} entries expedites the armed flush instead of waiting it
+ * out.
  *
  * <p><b>Isolation and shutdown.</b> When a dedicated {@code sendExecutor} is wired, flushed chunks
  * and invalidations run off the shared scheduler thread; without one, sends run inline. On
@@ -55,9 +54,6 @@ import org.springframework.beans.factory.DisposableBean;
 @Internal
 public class BroadcastBuffer implements DisposableBean {
 
-  /** Default cap (64 MiB) on total pending serialized value payload bytes. */
-  public static final long DEFAULT_MAX_PENDING_PAYLOAD_BYTES = 64L * 1024 * 1024;
-
   /** Soft cap on pending entries before forcing an immediate scheduled flush. */
   static final int MAX_PENDING_ENTRIES = 100_000;
 
@@ -66,7 +62,6 @@ public class BroadcastBuffer implements DisposableBean {
 
   private final @Nullable CacheSyncPublisher publisher;
   private final ScheduledExecutorService scheduler;
-  private final long maxPendingPayloadBytes;
   private final @Nullable Executor sendExecutor;
   private final long flushDelayMs;
 
@@ -80,38 +75,34 @@ public class BroadcastBuffer implements DisposableBean {
   /** Serializes flush scheduling and cancellation. */
   private final Object scheduleLock = new Object();
 
-  /** Approximate total serialized payload bytes currently buffered in {@link #pending}. */
-  private final AtomicLong pendingPayloadBytesApprox = new AtomicLong();
-
   /** Approximate entry count of {@link #pending} to avoid {@code ConcurrentHashMap.size()} scans. */
   private final AtomicLong pendingSizeApprox = new AtomicLong();
 
-  /** Cumulative put/refresh broadcasts dropped due to send-executor rejection. */
+  /** Cumulative REFRESH broadcasts dropped due to send-executor rejection. */
   private final AtomicLong saturationDropCounter = new AtomicLong();
 
   /** Cumulative INVALIDATE-family messages dropped due to send-executor rejection. */
   private final AtomicLong invalidatesDropped = new AtomicLong();
 
-  /** Cumulative put/refresh broadcasts that failed at the publisher layer. */
+  /** Cumulative REFRESH broadcasts that failed at the publisher layer. */
   private final AtomicLong sendFailureCounter = new AtomicLong();
 
   /** Published under {@link #swapLock}'s write lock during {@link #destroy()} to halt new records. */
   private volatile boolean closed;
 
   @GuardedBy("swapLock")
-  private ConcurrentHashMap<String, VersionInfo> pending = new ConcurrentHashMap<>();
+  private ConcurrentHashMap<String, Long> pending = new ConcurrentHashMap<>();
 
   /** Armed deferred flush future, or {@code null} when idle; mutated only under {@link #scheduleLock}. */
   private volatile @Nullable ScheduledFuture<?> scheduledFlush;
 
   /**
-   * Creates a {@link BroadcastBuffer} with the default pending payload byte cap
-   * ({@value #DEFAULT_MAX_PENDING_PAYLOAD_BYTES}).
+   * Creates a {@link BroadcastBuffer}.
    *
    * @param scheduler    the shared scheduler driving deferred flushes; must not be {@code null}
    * @param publisher    the optional sync publisher, or {@code null} in local-only mode
    * @param flushDelayMs deferral delay in milliseconds before a scheduled flush fires
-   * @param sendExecutor optional dedicated executor for broker sends, or {@code null} for inline sends
+   * @param sendExecutor optional dedicated executor for transport sends, or {@code null} for inline sends
    */
   public BroadcastBuffer(
     ScheduledExecutorService scheduler,
@@ -119,58 +110,36 @@ public class BroadcastBuffer implements DisposableBean {
     long flushDelayMs,
     @Nullable Executor sendExecutor
   ) {
-    this(scheduler, publisher, flushDelayMs, sendExecutor, DEFAULT_MAX_PENDING_PAYLOAD_BYTES);
-  }
-
-  /**
-   * Creates a {@link BroadcastBuffer} with an explicit pending payload byte cap.
-   *
-   * @param scheduler              the shared scheduler driving deferred flushes; must not be {@code null}
-   * @param publisher              the optional sync publisher, or {@code null} in local-only mode
-   * @param flushDelayMs           deferral delay in milliseconds before a scheduled flush fires
-   * @param sendExecutor           optional dedicated executor for broker sends, or {@code null} for inline sends
-   * @param maxPendingPayloadBytes soft cap on total pending serialized payload bytes
-   */
-  public BroadcastBuffer(
-    ScheduledExecutorService scheduler,
-    @Nullable CacheSyncPublisher publisher,
-    long flushDelayMs,
-    @Nullable Executor sendExecutor,
-    long maxPendingPayloadBytes
-  ) {
-    this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
+    this.scheduler = scheduler;
     this.publisher = publisher;
     this.flushDelayMs = flushDelayMs;
     this.sendExecutor = sendExecutor;
-    this.maxPendingPayloadBytes = maxPendingPayloadBytes;
     if (publisher != null && sendExecutor == null) {
       log.warn(
         "BroadcastBuffer created without a send executor while a sync publisher is present: " +
-          "put/refresh sends run synchronously on the calling thread (design decisions: buffering and ordering). " +
-          "Supply an executor to isolate AMQP sends from the shared scheduler."
+          "refresh sends run synchronously on the calling thread (design decisions: buffering and ordering). " +
+          "Supply an executor to isolate transport sends from the shared scheduler."
       );
     }
   }
 
   /**
-   * Buffers a PUT or REFRESH record, merging by strictly newest version per key and scheduling (or
+   * Buffers a REFRESH record, merging by strictly newest version per key and scheduling (or
    * forcing) a deferred flush.
    *
    * <p>When {@code stillCurrent} is provided, it is checked under the swap read lock both before
-   * and after merging to close the serialize-then-record race against concurrent invalidations.
+   * and after merging to close the record-then-cancel race against concurrent invalidations.
    *
    * @param key          the physical cache key
    * @param version      the data version stamp to broadcast
-   * @param payload      immutable serialized value bytes for PUT, or {@code null} for REFRESH
    * @param stillCurrent predicate verifying {@code version} has not been superseded, or {@code null}
    */
-  public void record(String key, long version, byte@Nullable [] payload, @Nullable LongPredicate stillCurrent) {
+  public void record(String key, long version, @Nullable LongPredicate stillCurrent) {
     if (publisher == null || closed) {
       return;
     }
 
     long sizeAfter;
-    long bytesAfter;
     swapLock.readLock().lock();
     try {
       if (closed) {
@@ -179,20 +148,19 @@ public class BroadcastBuffer implements DisposableBean {
       if (stillCurrent != null && !stillCurrent.test(version)) {
         return;
       }
-      mergeInto(key, version, payload);
+      mergeInto(key, version);
       // Re-check after publishing into pending to pair with invalidation's tombstone-then-cancel order.
       if (stillCurrent != null && !stillCurrent.test(version)) {
         cancelInBin(key, version);
         return;
       }
       sizeAfter = pendingSizeApprox.get();
-      bytesAfter = pendingPayloadBytesApprox.get();
     } finally {
       swapLock.readLock().unlock();
     }
 
     try {
-      ensureFlushScheduled(sizeAfter > MAX_PENDING_ENTRIES || bytesAfter > maxPendingPayloadBytes);
+      ensureFlushScheduled(sizeAfter > MAX_PENDING_ENTRIES);
     } catch (RejectedExecutionException ignored) {
       log.debug("Scheduler rejected flush scheduling, flushing synchronously (key={})", key);
       flush();
@@ -200,28 +168,7 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Serializes {@code value} on the calling thread and buffers a value-carrying PUT broadcast
-   * (degrading to a version-only {@link SyncType#REFRESH} when serialization is skipped or exceeds
-   * the payload limit).
-   *
-   * @param key          the physical cache key
-   * @param value        the non-null value written locally
-   * @param version      the data version allocated for the write
-   * @param stillCurrent predicate verifying {@code version} is still current, or {@code null}
-   */
-  public void put(String key, Object value, long version, @Nullable LongPredicate stillCurrent) {
-    if (closed) {
-      return;
-    }
-    CacheSyncPublisher pub = publisherFor("PUT");
-    if (pub == null || (stillCurrent != null && !stillCurrent.test(version))) {
-      return;
-    }
-    record(key, version, pub.serializePutPayload(value), stillCurrent);
-  }
-
-  /**
-   * Cancels any buffered PUT/REFRESH for {@code key} at or below {@code version} and broadcasts a
+   * Cancels any buffered REFRESH for {@code key} at or below {@code version} and broadcasts a
    * single-key INVALIDATE message immediately.
    *
    * @param key     the affected physical cache key
@@ -237,13 +184,12 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Cancels any buffered PUT/REFRESH records superseded by {@code entries} and broadcasts one
-   * batched invalidation message.
+   * Cancels any buffered REFRESH records superseded by {@code entries} and broadcasts one batched
+   * invalidation message.
    *
    * @param entries non-null key/version pairs to invalidate
    */
-  public void invalidateBatch(List<SyncMessage.Entry> entries) {
-    Objects.requireNonNull(entries, "entries must not be null");
+  public void invalidateBatch(List<SyncEntry> entries) {
     CacheSyncPublisher pub = publisherFor("INVALIDATE_BATCH");
     if (pub == null) {
       return;
@@ -253,7 +199,7 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Cancels buffered PUT/REFRESH records under {@code prefix} at or below {@code clearStamp} and
+   * Cancels buffered REFRESH records under {@code prefix} at or below {@code clearStamp} and
    * broadcasts a prefix-scoped invalidation message.
    *
    * @param prefix     the physical key prefix (ignored when {@code null} or empty)
@@ -272,7 +218,7 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Cancels all buffered PUT/REFRESH records at or below {@code clearStamp} and broadcasts a
+   * Cancels all buffered REFRESH records at or below {@code clearStamp} and broadcasts a
    * table-wide invalidation message.
    *
    * @param clearStamp the clear's data version stamp
@@ -287,8 +233,8 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Swaps out and flushes all pending PUT/REFRESH records, handing chunks off to
-   * {@link #sendExecutor} when configured or sending inline otherwise.
+   * Swaps out and flushes all pending REFRESH records, handing chunks off to {@link #sendExecutor}
+   * when configured or sending inline otherwise.
    */
   public void flush() {
     drain(true, false);
@@ -304,8 +250,7 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Returns the cumulative count of put/refresh broadcasts that failed at the publisher since
-   * startup.
+   * Returns the cumulative count of REFRESH broadcasts that failed at the publisher since startup.
    *
    * @return total publisher send failures
    */
@@ -314,10 +259,10 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Returns the cumulative count of put/refresh broadcasts dropped because {@link #sendExecutor}
+   * Returns the cumulative count of REFRESH broadcasts dropped because {@link #sendExecutor}
    * refused a chunk since startup.
    *
-   * @return total put/refresh executor drops
+   * @return total refresh executor drops
    */
   public long saturationDrops() {
     return saturationDropCounter.get();
@@ -387,48 +332,40 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Cancels any pending PUT/REFRESH for {@code key} whose version is at or below {@code version}.
+   * Cancels any pending REFRESH for {@code key} whose version is at or below {@code version}.
    *
    * @param key     the physical cache key
    * @param version the invalidation version stamp
    */
   private void cancel(String key, long version) {
-    if (version <= 0L) {
-      return;
-    }
     withReadLock(() -> cancelEntry(key, version));
   }
 
   /**
-   * Cancels all pending PUT/REFRESH entries superseded by a batch of invalidation entries under a
+   * Cancels all pending REFRESH entries superseded by a batch of invalidation entries under a
    * single swap read-lock acquisition.
    *
    * @param entries the invalidation entries
    */
-  private void cancelBatch(List<SyncMessage.Entry> entries) {
+  private void cancelBatch(List<SyncEntry> entries) {
     if (entries.isEmpty()) {
       return;
     }
     withReadLock(() -> {
-      for (SyncMessage.Entry entry : entries) {
-        if (entry.version() > 0L) {
-          cancelEntry(entry.key(), entry.version());
-        }
+      for (SyncEntry entry : entries) {
+        cancelEntry(entry.key(), entry.version());
       }
     });
   }
 
   /**
-   * Cancels all pending PUT/REFRESH entries matching {@code prefix} (or all entries when
+   * Cancels all pending REFRESH entries matching {@code prefix} (or all entries when
    * {@code prefix} is {@code null}) at or below {@code clearStamp}.
    *
    * @param prefix     the physical key prefix, or {@code null} for the entire buffer
    * @param clearStamp the clear's version stamp
    */
   private void cancelMatching(@Nullable String prefix, long clearStamp) {
-    if (clearStamp <= 0L) {
-      return;
-    }
     withReadLock(() -> cancelWhere(prefix, clearStamp));
   }
 
@@ -454,8 +391,8 @@ public class BroadcastBuffer implements DisposableBean {
    * @param version the invalidation version stamp
    */
   private void cancelEntry(String key, long version) {
-    VersionInfo current = pending.get(key);
-    if (current == null || current.version() > version) {
+    Long current = pending.get(key);
+    if (current == null || current > version) {
       return;
     }
     cancelInBin(key, version);
@@ -463,21 +400,17 @@ public class BroadcastBuffer implements DisposableBean {
 
   /**
    * Removes {@code key} from {@link #pending} inside the bin lock if its live version is at or
-   * below {@code version}, updating the approximate entry and byte counters atomically with removal.
+   * below {@code version}, updating the approximate entry counter atomically with removal.
    *
    * @param key     the physical cache key
    * @param version the invalidation version stamp
    */
   private void cancelInBin(String key, long version) {
     pending.computeIfPresent(key, (k, old) -> {
-      if (old.version() > version) {
+      if (old > version) {
         return old;
       }
       pendingSizeApprox.decrementAndGet();
-      int bytes = payloadBytes(old);
-      if (bytes != 0) {
-        pendingPayloadBytesApprox.addAndGet(-bytes);
-      }
       return null;
     });
   }
@@ -490,61 +423,28 @@ public class BroadcastBuffer implements DisposableBean {
    * @param version the clear's version stamp
    */
   private void cancelWhere(@Nullable String prefix, long version) {
-    for (Map.Entry<String, VersionInfo> entry : pending.entrySet()) {
-      if (entry.getValue().version() <= version && (prefix == null || entry.getKey().startsWith(prefix))) {
+    for (Map.Entry<String, Long> entry : pending.entrySet()) {
+      if (entry.getValue() <= version && (prefix == null || entry.getKey().startsWith(prefix))) {
         cancelInBin(entry.getKey(), version);
       }
     }
   }
 
   /**
-   * Merges a single {@code (version, payload)} record into {@link #pending} under the bin lock and
-   * updates the approximate entry-count and payload-byte counters.
+   * Merges a single {@code (key, version)} record into {@link #pending} under the bin lock and
+   * updates the approximate entry-count counter.
    *
    * @param key     the physical cache key
    * @param version the data version stamp
-   * @param payload the serialized value payload, or {@code null} for REFRESH
    */
-  private void mergeInto(String key, long version, byte@Nullable [] payload) {
+  private void mergeInto(String key, long version) {
     pending.compute(key, (k, old) -> {
       if (old == null) {
         pendingSizeApprox.incrementAndGet();
+        return version;
       }
-      int oldBytes = payloadBytes(old);
-      VersionInfo merged = mergeVersion(old, version, payload);
-      int mergedBytes = payloadBytes(merged);
-      if (mergedBytes != oldBytes) {
-        pendingPayloadBytesApprox.addAndGet(mergedBytes - oldBytes);
-      }
-      return merged;
+      return version > old ? version : old;
     });
-  }
-
-  /**
-   * Merges a candidate {@code (version, payload)} against an existing pending record so only a
-   * strictly newer version replaces the entry and its payload.
-   *
-   * @param old     the existing pending record, or {@code null}
-   * @param version the incoming version stamp
-   * @param payload the incoming serialized payload, or {@code null}
-   * @return the winning {@link VersionInfo}
-   */
-  private static VersionInfo mergeVersion(@Nullable VersionInfo old, long version, byte@Nullable [] payload) {
-    return (old == null || version > old.version()) ? new VersionInfo(version, payload) : old;
-  }
-
-  /**
-   * Returns the serialized payload length in bytes of {@code info}, or {@code 0} when absent.
-   *
-   * @param info the pending record, or {@code null}
-   * @return payload byte length, or {@code 0}
-   */
-  private static int payloadBytes(@Nullable VersionInfo info) {
-    if (info == null) {
-      return 0;
-    }
-    byte[] payload = info.payload();
-    return payload == null ? 0 : payload.length;
   }
 
   /**
@@ -552,7 +452,7 @@ public class BroadcastBuffer implements DisposableBean {
    * deferral window is measured from the record that armed it; {@code immediate} cancels and replaces
    * it with a zero-delay task only when it has not fired yet.
    *
-   * @param immediate {@code true} when a pending entry or payload cap was crossed
+   * @param immediate {@code true} when the pending entry cap was crossed
    * @throws RejectedExecutionException if {@link #scheduler} rejects the flush task
    */
   private void ensureFlushScheduled(boolean immediate) {
@@ -603,7 +503,7 @@ public class BroadcastBuffer implements DisposableBean {
    * @param close {@code true} to set {@link #closed} under {@link #swapLock}'s write lock
    */
   private void drain(boolean async, boolean close) {
-    ConcurrentHashMap<String, VersionInfo> toFlush;
+    ConcurrentHashMap<String, Long> toFlush;
     synchronized (scheduleLock) {
       // Cancel before swapping so any record landing in the fresh map arms a successor flush.
       cancelScheduledFlush();
@@ -614,7 +514,6 @@ public class BroadcastBuffer implements DisposableBean {
           closed = true;
         }
         pendingSizeApprox.set(0L);
-        pendingPayloadBytesApprox.set(0L);
         if (pending.isEmpty()) {
           return;
         }
@@ -639,9 +538,9 @@ public class BroadcastBuffer implements DisposableBean {
    * @param snapshot the quiescent swapped map
    * @return detached list of {@link SendItem}s
    */
-  private static List<SendItem> detach(Map<String, VersionInfo> snapshot) {
+  private static List<SendItem> detach(Map<String, Long> snapshot) {
     List<SendItem> items = new ArrayList<>(snapshot.size());
-    snapshot.forEach((key, info) -> items.add(new SendItem(key, info)));
+    snapshot.forEach((key, version) -> items.add(new SendItem(key, version)));
     return items;
   }
 
@@ -654,10 +553,10 @@ public class BroadcastBuffer implements DisposableBean {
    * @param executor the dedicated send executor
    */
   @SuppressWarnings("all")
-  private void submitSendChunks(Map<String, VersionInfo> toFlush, Executor executor) {
+  private void submitSendChunks(Map<String, Long> toFlush, Executor executor) {
     int remaining = toFlush.size();
     List<SendItem> chunk = new ArrayList<>(Math.min(SEND_CHUNK_SIZE, remaining));
-    for (Map.Entry<String, VersionInfo> entry : toFlush.entrySet()) {
+    for (Map.Entry<String, Long> entry : toFlush.entrySet()) {
       chunk.add(new SendItem(entry.getKey(), entry.getValue()));
       remaining--;
       if (chunk.size() == SEND_CHUNK_SIZE) {
@@ -700,14 +599,8 @@ public class BroadcastBuffer implements DisposableBean {
     long failed = 0L;
     RuntimeException firstError = null;
     for (SendItem item : toFlush) {
-      VersionInfo info = item.info();
-      byte[] payload = info.payload();
       try {
-        boolean sent =
-          payload != null
-            ? pub.broadcastPut(item.key(), info.version(), payload)
-            : pub.broadcastRefresh(item.key(), info.version());
-        if (!sent) {
+        if (!pub.broadcastRefresh(item.key(), item.version())) {
           failed++;
         }
       } catch (RuntimeException e) {
@@ -721,10 +614,10 @@ public class BroadcastBuffer implements DisposableBean {
     if (failed > 0L) {
       sendFailureCounter.addAndGet(failed);
       log.warn(
-        "Failed to send {} of {} put/refresh broadcasts: {}",
+        "Failed to send {} of {} refresh broadcasts: {}",
         failed,
         toFlush.size(),
-        firstError != null ? firstError.toString() : "broker send failed"
+        firstError != null ? firstError.toString() : "transport send failed"
       );
     }
   }
@@ -732,29 +625,20 @@ public class BroadcastBuffer implements DisposableBean {
   /**
    * Records and logs a chunk dropped by {@link #sendExecutor}.
    *
-   * @param dropped the number of dropped put/refresh items
+   * @param dropped the number of dropped refresh items
    * @param cause   the exception thrown by the send executor
    */
   private void logExecutorDrop(int dropped, RuntimeException cause) {
     saturationDropCounter.addAndGet(dropped);
-    log.debug("Send executor refused the batch, dropping {} put/refresh broadcasts", dropped, cause);
+    log.debug("Send executor refused the batch, dropping {} refresh broadcasts", dropped, cause);
   }
 
   /**
-   * Detached broadcast item carrying a key and its newest {@link VersionInfo} without retaining
-   * a reference to the swapped {@link ConcurrentHashMap}.
+   * Detached broadcast item carrying a key and its newest version without retaining a reference to
+   * the swapped {@link ConcurrentHashMap}.
    *
-   * @param key  the physical cache key
-   * @param info the newest version and optional payload snapshot
+   * @param key     the physical cache key
+   * @param version the newest version snapshot
    */
-  private record SendItem(String key, VersionInfo info) {}
-
-  /**
-   * Pending sync record storing the newest version for a key and an optional immutable serialized
-   * value payload snapshot ({@code null} for version-only REFRESH broadcasts).
-   *
-   * @param version the data version stamp
-   * @param payload the serialized value bytes for PUT, or {@code null} for REFRESH
-   */
-  record VersionInfo(long version, byte@Nullable [] payload) {}
+  private record SendItem(String key, long version) {}
 }

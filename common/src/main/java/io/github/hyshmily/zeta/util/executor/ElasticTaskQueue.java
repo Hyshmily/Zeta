@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import java.util.Objects;
 import java.util.concurrent.LinkedTransferQueue;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 import org.springframework.util.Assert;
 
 /**
@@ -63,18 +64,16 @@ public class ElasticTaskQueue extends LinkedTransferQueue<Runnable> {
    * Owning executor. Written once by {@link #attach} and read lock-free by {@link #offer}; volatile
    * so a thread that attaches after construction is still seen by an unsynchronized offer.
    */
-  private volatile ElasticThreadPool executor;
+  private volatile @Nullable ElasticThreadPool executor;
 
   /**
    * Attaches this queue to its executor. The queue is single-use: a second attach — even
    * to the same executor — throws.
    *
-   * @param executor the owning executor; must not be {@code null}
-   * @throws NullPointerException  if {@code executor} is {@code null}
+   * @param executor the owning executor
    * @throws IllegalStateException if the queue is already attached to an executor
    */
   public synchronized void attach(ElasticThreadPool executor) {
-    Objects.requireNonNull(executor, "executor must not be null");
     Assert.state(
       this.executor == null,
       "ElasticTaskQueue is already attached to " + this.executor + "; queues are single-use"
@@ -152,7 +151,7 @@ public class ElasticTaskQueue extends LinkedTransferQueue<Runnable> {
    */
   @Override
   public boolean offer(@NonNull Runnable task) {
-    ElasticThreadPool owner = executor;
+    ElasticThreadPool owner = Objects.requireNonNull(executor, "queue is not attached to an executor");
     int submitted = owner.getSubmittedTasksCount();
     // ThreadPoolExecutor.execute reaches workQueue.offer only when workerCount is already at
     // least corePoolSize, so fewer outstanding tasks than core threads means an idle core

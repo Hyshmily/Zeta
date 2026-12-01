@@ -22,6 +22,7 @@ import java.lang.invoke.VarHandle;
 import java.util.List;
 import java.util.concurrent.*;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 import org.springframework.util.Assert;
 
 /**
@@ -282,7 +283,7 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
      * {@code schedule()} returns; a fast run that schedules its successor therefore cannot be
      * overwritten by the previous link's scheduler.
      */
-    private volatile ScheduledFuture<?> current;
+    private volatile @Nullable ScheduledFuture<?> current;
 
     /**
      * Absolute slot of the next run, in {@link System#nanoTime()} scale. Only meaningful in rate

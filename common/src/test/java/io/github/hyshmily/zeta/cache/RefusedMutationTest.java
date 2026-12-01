@@ -45,7 +45,7 @@ import org.junit.jupiter.api.Test;
 class RefusedMutationTest {
 
   private static GetPolicy options() {
-    return GetPolicy.of(0L, 0L, false, StalePolicy.SOFT_REFRESH);
+    return GetPolicy.create(0L, 0L, false, StalePolicy.SOFT_REFRESH);
   }
 
   /** A clock returning {@code 6, 7, 7, 8, ...}: the caller fixes the stamp under test. */

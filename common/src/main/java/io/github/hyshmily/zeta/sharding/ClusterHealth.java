@@ -79,12 +79,20 @@ public class ClusterHealth implements HealthView {
   private final ConcurrentMap<String, WorkerHealthRecord> records = new ConcurrentHashMap<>();
 
   /**
-   * One packed cluster-health judgment: bit 0 is the verdict, bits 1..42 the biased
-   * computation instant (zero means invalid), bits 43..63 the invalidation generation.
-   * Cached for at most {@link #healthCacheTtlMs}; a mutation that can change the verdict
-   * invalidates it (design decisions: heartbeat and health).
+   * One packed cluster-health judgment: bit 0 is the verdict, bits 1..42 the biased computation
+   * instant as an offset from {@link #baseMonoMs} (zero means invalid), bits 43..63 the
+   * invalidation generation. Cached for at most {@link #healthCacheTtlMs}; a mutation that can
+   * change the verdict invalidates it (design decisions: heartbeat and health).
    */
   private final AtomicLong healthCache = new AtomicLong(0L);
+
+  /**
+   * The monotonic instant this view was created at. The cached judgment stores the offset from it
+   * rather than the sample itself, so the packed timestamp stays a small non-negative number on any
+   * clock anchor — a wall-clock-anchored axis, a zero base or a negative one — instead of spending
+   * the field's range on the epoch and wrapping when the sample is negative.
+   */
+  private final long baseMonoMs = TimeSource.monotonicMillis();
 
   /**
    * Serializes every record mutation: creation, epoch replacement, heartbeat updates and
@@ -114,7 +122,6 @@ public class ClusterHealth implements HealthView {
    *                           {@code adaptiveTimeout} is off ({@code 0})
    * @param minAliveWorkers    minimum alive Workers for a healthy cluster; {@code <= 0}
    *                           restores the records-derived one-third threshold
-   * @throws IllegalArgumentException when the timeout is non-positive or the cache TTL is negative
    */
   public ClusterHealth(
     long heartbeatTimeoutMs,
@@ -123,12 +130,6 @@ public class ClusterHealth implements HealthView {
     long adaptiveFloorMs,
     int minAliveWorkers
   ) {
-    if (heartbeatTimeoutMs <= 0L) {
-      throw new IllegalArgumentException("heartbeatTimeoutMs must be > 0, but got: " + heartbeatTimeoutMs);
-    }
-    if (healthCacheTtlMs < 0L) {
-      throw new IllegalArgumentException("healthCacheTtlMs must be >= 0, but got: " + healthCacheTtlMs);
-    }
     this.healthCacheTtlMs = healthCacheTtlMs;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
     this.adaptiveFloorMs = adaptiveTimeout ? Math.max(1L, adaptiveFloorMs) : 0L;
@@ -217,15 +218,17 @@ public class ClusterHealth implements HealthView {
       lastAnyHeartbeatTime = now;
     }
 
+    // Publish the verdict before logging: a slow appender must not delay a health flip that the
+    // next COOL-key check will read.
+    if (invalidate) {
+      invalidateHealthCache();
+    }
     // Logged after the lock so a slow appender cannot delay heartbeats. The decision was
     // made under the lock, which keeps a join/re-join report exactly-once under races.
     if (joined) {
       log.info("Worker joined cluster: {} (epoch={})", hb.workerId(), hb.epoch());
     } else if (rejoined) {
       log.info("Worker re-joined with new epoch: {} (epoch {} -> {})", hb.workerId(), previousEpoch, hb.epoch());
-    }
-    if (invalidate) {
-      invalidateHealthCache();
     }
   }
 
@@ -276,9 +279,17 @@ public class ClusterHealth implements HealthView {
     // when the cache TTL elapsed — health is a seconds-level signal, so a
     // stale judgment inside the TTL window is never observable in practice.
     long now = TimeSource.monotonicMillis();
+    if (healthCacheTtlMs == 0L) {
+      return computeClusterHealthy(now);
+    }
+    long rel = now - baseMonoMs;
     long cached = healthCache.get();
-    long computedMs = ((cached >>> 1) & HEALTH_TS_MASK) - 1L;
-    if (computedMs >= 0L && now - computedMs < healthCacheTtlMs) {
+    long computedRel = ((cached >>> 1) & HEALTH_TS_MASK) - 1L;
+    long elapsed = rel - computedRel;
+    // Both sides are offsets from the same anchor, so a clock anchored at zero or below it cannot
+    // turn a fresh entry into a permanent hit: the age is a plain subtraction of non-negative
+    // numbers, and a sample that fell behind the anchor simply misses.
+    if (computedRel >= 0L && elapsed >= 0L && elapsed < healthCacheTtlMs) {
       return (cached & 1L) != 0L;
     }
 
@@ -286,8 +297,10 @@ public class ClusterHealth implements HealthView {
     // Publish only against the generation this computation started from: an
     // invalidation advances the generation, so this CAS fails rather than overwriting
     // it. A failed publish still returns the freshly computed verdict.
-    long next = (cached & ~HEALTH_LOW_MASK) | (((now + 1L) & HEALTH_TS_MASK) << 1) | (healthy ? 1L : 0L);
-    healthCache.compareAndSet(cached, next);
+    if (rel >= 0L && rel < HEALTH_TS_MASK) {
+      long next = (cached & ~HEALTH_LOW_MASK) | ((rel + 1L) << 1) | (healthy ? 1L : 0L);
+      healthCache.compareAndSet(cached, next);
+    }
     return healthy;
   }
 
@@ -466,10 +479,10 @@ public class ClusterHealth implements HealthView {
     public final long epoch;
 
     /**
-     * Sign bit encodes readiness, the magnitude the last alive-evidence instant:
-     * non-negative means ready and holds the monotonic timestamp; negative means
-     * not ready and holds {@code ~timestamp}. One volatile write updates both, so
-     * a reader can never pair a stale flag with a newer timestamp.
+     * Bit 0 carries the readiness flag, bits 63..1 the last alive-evidence instant as a signed
+     * monotonic value. One volatile write updates both, so a reader can never pair a stale flag
+     * with a newer timestamp. The flag owns its own bit rather than borrowing the timestamp's sign,
+     * so every instant — negative, zero or positive — round-trips with its readiness intact.
      */
     private volatile long aliveState;
 
@@ -495,13 +508,24 @@ public class ClusterHealth implements HealthView {
     public WorkerHealthRecord(String workerId, long epoch, long now, boolean ready) {
       this.epoch = epoch;
       this.workerId = workerId;
-      this.aliveState = ready ? now : ~now;
+      this.aliveState = packAliveState(now, ready);
     }
 
     /** The last heartbeat arrival instant, independent of the readiness flag. */
     public long getLastAliveEvidenceTime() {
-      long state = aliveState;
-      return state >= 0L ? state : ~state;
+      return aliveState >> 1;
+    }
+
+    /**
+     * Packs readiness and a monotonic instant into one word: bit 0 is the flag, the signed
+     * timestamp occupies bits 63..1, which an arithmetic right shift restores exactly.
+     *
+     * @param now   the monotonic instant of the evidence
+     * @param ready the readiness flag carried by that heartbeat
+     * @return the packed state word
+     */
+    private static long packAliveState(long now, boolean ready) {
+      return (now << 1) | (ready ? 1L : 0L);
     }
 
     /**
@@ -538,7 +562,7 @@ public class ClusterHealth implements HealthView {
         long state = estimateOrWarmup;
         estimateOrWarmup = state < -1L ? state + 1L : srttMs + rttVar4xMs;
       }
-      aliveState = ready ? now : ~now;
+      aliveState = packAliveState(now, ready);
     }
 
     /**
@@ -559,7 +583,7 @@ public class ClusterHealth implements HealthView {
      */
     public boolean isAlive(long now, long timeoutMs, long floorMs) {
       long state = aliveState;
-      return state >= 0L && now - state < effectiveTimeoutMs(timeoutMs, floorMs);
+      return (state & 1L) != 0L && now - (state >> 1) < effectiveTimeoutMs(timeoutMs, floorMs);
     }
 
     /**

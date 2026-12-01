@@ -54,7 +54,7 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
 
   private final Cache<String, CircuitBreaker> breakers;
   private final ZetaProperties.CircuitBreaker config;
-  private final SlidingWindowBreaker.Spec spec;
+  private final CircuitBreaker.Spec spec;
 
   /**
    * Sharded registry: one breaker per key prefix, up to {@code maxPrefixes}.
@@ -68,7 +68,7 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    */
   public CircuitBreakerRegistry(ZetaProperties.CircuitBreaker config, int maxPrefixes) {
     this.config = config;
-    this.spec = new SlidingWindowBreaker.Spec(config);
+    this.spec = new CircuitBreaker.Spec(config);
     this.breakers = Caffeine.newBuilder()
       .maximumSize(Math.max(1, maxPrefixes))
       .expireAfterAccess(30, TimeUnit.MINUTES)
@@ -82,10 +82,7 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    * @return the responsible breaker (never {@code null})
    */
   public CircuitBreaker breakerFor(String cacheKey) {
-    return breakers.get(
-      CacheKeysPolicy.prefixOf(cacheKey, DEFAULT_BUCKET),
-      prefix -> new SlidingWindowBreaker(config, spec)
-    );
+    return breakers.get(CacheKeysPolicy.prefixOf(cacheKey, DEFAULT_BUCKET), prefix -> new CircuitBreaker(config, spec));
   }
 
   /**

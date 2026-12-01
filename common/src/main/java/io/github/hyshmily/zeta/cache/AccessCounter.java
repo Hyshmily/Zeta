@@ -19,6 +19,7 @@ import static io.github.hyshmily.zeta.constants.ZetaConstants.TOPK_INCR;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.counter.WaveCounter;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
@@ -28,7 +29,6 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -137,8 +137,8 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     long reportIntervalMs,
     long detectorIntervalMs
   ) {
-    this.detector = Objects.requireNonNull(detector, "detector must not be null");
-    this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
+    this.detector = detector;
+    this.scheduler = scheduler;
     this.reporter = reporter;
     this.maxAccumulatedKeys = DEFAULT_MAX_ACCUMULATED_KEYS;
     // Anchor at construction time so the first tide accumulates normally instead of flushing early.
@@ -192,10 +192,9 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    *
    * @param cacheKey the accessed physical key
    * @param count    the positive number of accesses to record
-   * @param mode     the pipeline routing mode; must not be {@code null}
+   * @param mode     the pipeline routing mode, as validated by the facade
    */
   public void record(String cacheKey, long count, Zeta.TagMode mode) {
-    Objects.requireNonNull(mode, "mode must not be null");
     switch (mode) {
       case RECORD -> counter.count(cacheKey, count);
       case DETECT_ONLY -> addDetection(cacheKey, count);
@@ -209,12 +208,10 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   /**
    * Records weighted accesses for a batch of keys under one shared {@link Zeta.TagMode}.
    *
-   * @param keyCounts validated map from physical key to positive access count; must not be {@code null}
-   * @param mode      the pipeline routing mode; must not be {@code null}
+   * @param keyCounts validated map from physical key to positive access count
+   * @param mode      the pipeline routing mode, as validated by the facade
    */
   public void recordAll(Map<String, Long> keyCounts, Zeta.TagMode mode) {
-    Objects.requireNonNull(keyCounts, "keyCounts must not be null");
-    Objects.requireNonNull(mode, "mode must not be null");
     switch (mode) {
       case RECORD -> keyCounts.forEach(counter::count);
       case DETECT_ONLY -> ingestSafely(keyCounts);
@@ -253,23 +250,22 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   }
 
   /**
-   * Consumes one merged tide snapshot from {@link WaveCounter}: feeds the local detector leg first
+   * Consumes one tide snapshot from {@link WaveCounter}: feeds the local detector leg first
    * (under monitor), notifies {@link #readObserver}, and publishes to {@link #reporter} outside
    * the monitor so remote backpressure cannot block detector flushes or shutdown draining.
    *
-   * @param snapshot the immutable tide snapshot of key counts (may be empty)
-   * @param windowMs measured monotonic accumulation window in milliseconds
+   * @param snapshot the borrowed flat tide snapshot (may be empty; must not be retained)
    */
-  void onTide(Map<String, Long> snapshot, long windowMs) {
+  void onTide(TideSnapshot snapshot) {
     mergeIntoSketches(snapshot);
     try {
-      readObserver.onReads(snapshot.keySet(), TimeSource.monotonicMillis());
+      readObserver.onReads(snapshot, TimeSource.monotonicMillis());
     } catch (RuntimeException e) {
       log.debug("Read observer failed for a tide of {} keys", snapshot.size(), e);
     }
     if (reporter != null) {
       // Deliver empty snapshots too so the reporter's feed loop observes idle windows.
-      reporter.publishBatch(snapshot, windowMs);
+      reporter.publishBatch(snapshot);
     }
   }
 
@@ -317,9 +313,9 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * <p>Synchronized so a final drain during {@link #destroy()} never overlaps an in-flight tide on
    * the scheduler thread.
    *
-   * @param snapshot the immutable tide snapshot of key counts (may be empty)
+   * @param snapshot the borrowed flat tide snapshot (may be empty)
    */
-  private synchronized void mergeIntoSketches(Map<String, Long> snapshot) {
+  private synchronized void mergeIntoSketches(TideSnapshot snapshot) {
     HashMap<String, Long> accumulator = detectorAccumulator;
     if (accumulator == null) {
       // No reporter: the tide interval already is the detector interval, so nothing needs merging.
@@ -350,7 +346,12 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       return;
     }
 
-    snapshot.forEach((key, count) -> accumulator.merge(key, count, Long::sum));
+    String[] keys = snapshot.keys();
+    long[] counts = snapshot.counts();
+    int size = snapshot.size();
+    for (int i = 0; i < size; i++) {
+      accumulator.merge(keys[i], counts[i], Long::sum);
+    }
     if (due || accumulator.size() >= maxAccumulatedKeys) {
       flushNow(now);
     } else {
@@ -442,8 +443,25 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   }
 
   /**
-   * Passes a non-empty batch to {@link HotKeyDetector#ingest(Map)}, isolating runtime failures so
-   * the tide loop is never disrupted.
+   * Passes a non-empty tide to {@link HotKeyDetector#ingest(String[], long[], int)}, isolating
+   * runtime failures so the tide loop is never disrupted.
+   *
+   * @param batch the borrowed flat batch to ingest
+   */
+  private void ingestSafely(TideSnapshot batch) {
+    if (batch.isEmpty()) {
+      return;
+    }
+    try {
+      detector.ingest(batch.keys(), batch.counts(), batch.size());
+    } catch (RuntimeException e) {
+      log.debug("Detector ingest failed for a batch of {} keys", batch.size(), e);
+    }
+  }
+
+  /**
+   * Passes a non-empty caller-supplied batch to {@link HotKeyDetector#ingest(Map)}, isolating
+   * runtime failures so the tide loop is never disrupted.
    *
    * @param batch the batch of key counts to ingest
    */

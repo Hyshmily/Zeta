@@ -20,14 +20,12 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.QuietCache;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.InterruptingAsync;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
@@ -96,10 +94,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * @param caffeineCache    the L1 Caffeine cache
    * @param executor         the interruptible executor running background loads
    * @param entryLifecycle   entry draft factory and invalidation guard manager
-   * @param refreshMaxPools  maximum concurrent refreshes allowed across all keys; must be positive
-   * @param refreshTimeoutMs per-refresh execution timeout in milliseconds; must be positive
-   * @throws IllegalArgumentException if {@code refreshMaxPools} or {@code refreshTimeoutMs} is non-positive
-   * @throws NullPointerException     if any required collaborator is {@code null}
+   * @param refreshMaxPools  maximum concurrent refreshes allowed across all keys
+   * @param refreshTimeoutMs per-refresh execution timeout in milliseconds
    */
   public DefaultBackgroundRefresher(
     Cache<String, CacheEntry> caffeineCache,
@@ -108,15 +104,9 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     int refreshMaxPools,
     long refreshTimeoutMs
   ) {
-    this.cache = Objects.requireNonNull(caffeineCache, "caffeineCache must not be null");
-    this.executor = Objects.requireNonNull(executor, "executor must not be null");
-    this.entryLifecycle = Objects.requireNonNull(entryLifecycle, "entryLifecycle must not be null");
-    if (refreshMaxPools <= 0) {
-      throw new IllegalArgumentException("refreshMaxPools must be positive, but got: " + refreshMaxPools);
-    }
-    if (refreshTimeoutMs <= 0L) {
-      throw new IllegalArgumentException("refreshTimeoutMs must be positive, but got: " + refreshTimeoutMs);
-    }
+    this.cache = caffeineCache;
+    this.executor = executor;
+    this.entryLifecycle = entryLifecycle;
     this.ttlPolicy = entryLifecycle.ttlPolicy();
     this.limiter = new Semaphore(refreshMaxPools);
     this.refreshTimeoutMs = refreshTimeoutMs;
@@ -236,7 +226,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * @return the live {@link CacheEntry}, or {@code null}
    */
   private @Nullable CacheEntry liveSnapshot(String cacheKey) {
-    CacheEntry snapshot = QuietCache.getIfPresent(cache, cacheKey);
+    CacheEntry snapshot = cache.policy().getIfPresentQuietly(cacheKey);
     return snapshot == null || ttlPolicy.isLogicallyExpired(snapshot) ? null : snapshot;
   }
 

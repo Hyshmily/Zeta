@@ -46,10 +46,14 @@ import org.jspecify.annotations.Nullable;
  * plain hit allocates neither the context nor the adapter.
  *
  * <p>
- * One instance per read call. The mutable memoization is confined to the
- * calling thread; a scheduled background refresh consumes only the reload source
- * and the immutable loader admission predicate, never the memoized TTLs (which
- * are resolved before scheduling).
+ * One instance per read call, consumed by whichever thread commits the value
+ * that creates an entry. A single-key read commits on the invocation thread; a
+ * batch read commits each landed key on the thread that ran its loader — the
+ * caller for a caller-affine batch, several pool threads at once otherwise — so
+ * the memo is published through volatile fields and resolved once under the
+ * instance monitor. The loaded value and the loader admission predicate stay
+ * the immutable inputs a scheduled background refresh captures; a refresh never
+ * reads the memoized TTLs, which are consumed before it is scheduled.
  */
 @Internal
 public final class ReadContext {
@@ -74,8 +78,11 @@ public final class ReadContext {
   private final boolean callerRunsLoader;
   private final boolean report;
 
-  private long hardTtl = UNRESOLVED;
-  private long softTtl = UNRESOLVED;
+  /** Memoized hard TTL override; written once under {@code this}, read lock-free. */
+  private volatile long hardTtl = UNRESOLVED;
+
+  /** Memoized soft TTL override; written once under {@code this}, read lock-free. */
+  private volatile long softTtl = UNRESOLVED;
 
   private ReadContext(
     @Nullable CacheLoader<String, Object> loader,
@@ -194,9 +201,14 @@ public final class ReadContext {
   public long hardTtlMs() {
     long resolved = hardTtl;
     if (resolved == UNRESOLVED) {
-      long value = rawHardTtlMs.getAsLong();
-      CacheEntry.requireDeclaredTtl(value, "hardTtlMs");
-      hardTtl = resolved = value;
+      synchronized (this) {
+        resolved = hardTtl;
+        if (resolved == UNRESOLVED) {
+          long value = rawHardTtlMs.getAsLong();
+          CacheEntry.requireDeclaredTtl(value, "hardTtlMs");
+          hardTtl = resolved = value;
+        }
+      }
     }
     return resolved;
   }
@@ -213,9 +225,14 @@ public final class ReadContext {
   public long softTtlMs() {
     long resolved = softTtl;
     if (resolved == UNRESOLVED) {
-      long value = rawSoftTtlMs.getAsLong();
-      CacheEntry.requireDeclaredTtl(value, "softTtlMs");
-      softTtl = resolved = value;
+      synchronized (this) {
+        resolved = softTtl;
+        if (resolved == UNRESOLVED) {
+          long value = rawSoftTtlMs.getAsLong();
+          CacheEntry.requireDeclaredTtl(value, "softTtlMs");
+          softTtl = resolved = value;
+        }
+      }
     }
     return resolved;
   }

@@ -26,7 +26,6 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycleImpl;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -34,7 +33,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
+import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -46,7 +45,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.function.Supplier;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Minimal {@link HotKeyCache} harness for the semantics tests (design decisions: version stamps).
@@ -66,7 +67,11 @@ final class StampTestSupport implements AutoCloseable {
   final ScheduledExecutorService scheduler;
   final HotKeyCache cache;
   /** Every INVALIDATE_BATCH wire entry the cache broadcast (with a null publisher the buffer drops them). */
-  final List<SyncMessage.Entry> batchedInvalidations = new ArrayList<>();
+  final List<SyncEntry> batchedInvalidations = new ArrayList<>();
+  /** Every single-key INVALIDATE the cache broadcast. */
+  final List<SyncEntry> invalidations = new ArrayList<>();
+  /** Every REFRESH hint the cache recorded, as {@code [key, version]} pairs. */
+  final List<SyncEntry> refreshRecords = new ArrayList<>();
 
   StampTestSupport() {
     this(null);
@@ -133,7 +138,7 @@ final class StampTestSupport implements AutoCloseable {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     when(detector.contains(anyString())).thenReturn(false);
     ZetaProperties props = new ZetaProperties();
-    lifecycle = new EntryLifecycleImpl(l1, props);
+    lifecycle = new EntryLifecycle(l1, props);
     // The shared access counter owns the read path's counting (design decisions: access counting);
     // a null reporter keeps the harness detection-only.
     AccessCounter accessCounter = new AccessCounter(
@@ -162,8 +167,18 @@ final class StampTestSupport implements AutoCloseable {
     }
 
     @Override
-    public void invalidateBatch(List<SyncMessage.Entry> entries) {
+    public void invalidateBatch(List<SyncEntry> entries) {
       batchedInvalidations.addAll(entries);
+    }
+
+    @Override
+    public void invalidate(String key, long version) {
+      invalidations.add(new SyncEntry(key, version));
+    }
+
+    @Override
+    public void record(String key, long version, @Nullable LongPredicate stillCurrent) {
+      refreshRecords.add(new SyncEntry(key, version));
     }
   }
 

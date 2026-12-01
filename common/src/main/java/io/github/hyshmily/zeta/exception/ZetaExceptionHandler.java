@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.exception;
 
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Failures raised by tasks running on a Zeta executor are reported here, never rethrown on the
@@ -43,7 +44,7 @@ public final class ZetaExceptionHandler {
   private static final ThreadLocal<Handler> THREAD_LOCAL_HANDLER = new ThreadLocal<>();
 
   @SuppressWarnings("java:S3077") // a single reference; volatile is enough, no AtomicReference needed
-  private static volatile Handler defaultHandler;
+  private static volatile @Nullable Handler defaultHandler;
 
   private ZetaExceptionHandler() {
     // utility class, not meant to be instantiated
@@ -84,7 +85,7 @@ public final class ZetaExceptionHandler {
    *
    * @param exceptionHandler the default handler, or {@code null} to fall back to the WARN log
    */
-  public static void setDefaultExceptionHandler(Handler exceptionHandler) {
+  public static void setDefaultExceptionHandler(@Nullable Handler exceptionHandler) {
     defaultHandler = exceptionHandler;
   }
 
@@ -120,7 +121,7 @@ public final class ZetaExceptionHandler {
    *
    * @return the resolved handler, or {@code null} when none is configured
    */
-  private static Handler currentHandler() {
+  private static @Nullable Handler currentHandler() {
     Handler handler = THREAD_LOCAL_HANDLER.get();
     if (handler != null) {
       return handler;

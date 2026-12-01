@@ -21,8 +21,8 @@ import io.github.hyshmily.zeta.cache.ReadObserver;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.QuietCache;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
@@ -32,7 +32,6 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.Set;
 import java.util.concurrent.*;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.DisposableBean;
@@ -99,7 +98,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     this.ttlPolicy = ttlPolicy;
     this.config = properties.getWarm();
     if (scheduler instanceof ScheduledThreadPoolExecutor stpe) {
-      // A write, a peer PUT, a soft refresh or an invalidation replaces the task; without this the
+      // A write, a peer REFRESH, a soft refresh or an invalidation replaces the task; without this the
       // cancelled future, its task and its key stay in the delay queue until the original deadline.
       stpe.setRemoveOnCancelPolicy(true);
     }
@@ -264,12 +263,12 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    * peer write can replace the entry with a shorter TTL while the old task still waits for the old
    * deadline; re-arming is the only point that sees the new version before that deadline.
    *
-   * @param keys      the keys read in the tide
+   * @param reads     the tide's counted keys (borrowed; valid over {@code [0, size)})
    * @param nowMonoMs one monotonic sample for the tide
    */
   @Override
-  public void onReads(Set<String> keys, long nowMonoMs) {
-    if (inactive() || keys.isEmpty()) {
+  public void onReads(TideSnapshot reads, long nowMonoMs) {
+    if (inactive() || reads.isEmpty()) {
       return;
     }
     // Do not return on an empty task map or a missing cluster lease: a resident key can be read
@@ -279,13 +278,15 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     // One size sample per tide; the loop maintains an approximation and every schedule still
     // re-checks the real bound under the map's bin lock.
     int approxSize = tasks.size();
-    for (String key : keys) {
+    String[] keys = reads.keys();
+    for (int k = 0, n = reads.size(); k < n; k++) {
+      String key = keys[k];
       WarmTask task = tasks.get(key);
       if (task != null) {
         // One sample serves the whole tide, so a task re-armed mid-walk can already hold a newer
         // read; the evidence only ever moves forward.
         task.recordRead(nowMonoMs);
-        CacheEntry raw = QuietCache.getIfPresent(cache, key);
+        CacheEntry raw = cache.policy().getIfPresentQuietly(key);
         if (raw == null) {
           // The resident is gone; a task bound to it has nothing left to renew.
           if (tasks.remove(key, task)) {
@@ -437,7 +438,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    * expired.
    */
   private @Nullable CacheEntry liveResident(String key) {
-    CacheEntry resident = QuietCache.getIfPresent(cache, key);
+    CacheEntry resident = cache.policy().getIfPresentQuietly(key);
     return ttlPolicy.isLive(resident) ? resident : null;
   }
 
@@ -457,7 +458,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
   private long computeDelayMs(CacheEntry entry, long nowMono) {
     long hardDeadline = entry.getHardExpireAtMs();
     long softDeadline = entry.getSoftExpireAtMs();
-    if (hardDeadline == Long.MAX_VALUE && softDeadline <= 0L) {
+    if (hardDeadline == Long.MAX_VALUE && softDeadline == Long.MAX_VALUE) {
       return -1L;
     }
     long minWindow = config.getKeepWarm().getMinWindowMs();
@@ -465,7 +466,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     // window. A short soft TTL (2 s against a 5 s floor) must not make a long hard TTL
     // unrenewable: fall back to the hard deadline, which is the expiry that would actually miss.
     long deadline =
-      softDeadline > 0L && softDeadline < hardDeadline && softDeadline - nowMono >= minWindow
+      softDeadline != Long.MAX_VALUE && softDeadline < hardDeadline && softDeadline - nowMono >= minWindow
         ? softDeadline
         : hardDeadline;
     if (deadline == Long.MAX_VALUE) {

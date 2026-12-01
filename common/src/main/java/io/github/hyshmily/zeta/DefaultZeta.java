@@ -197,7 +197,7 @@ public class DefaultZeta implements Zeta {
     Objects.requireNonNull(value, "value must not be null: put(key, null) is rejected (null is never cached)");
     PutPolicy opts = orDefault(options, PutPolicy.defaults());
     ResolvedTtls ttls = ResolvedTtls.of(opts);
-    HotKeyCache cache = requireWritableCache("put", opts.sync(), ttls.hardMs());
+    HotKeyCache cache = requireAppCache("put");
     if (opts.sync()) {
       cache.putThrough(cacheKey, value, ttls.hardMs(), ttls.softMs());
     } else {
@@ -210,10 +210,9 @@ public class DefaultZeta implements Zeta {
     Objects.requireNonNull(entries, "entries must not be null");
     PutPolicy opts = orDefault(options, PutPolicy.defaults());
     ResolvedTtls ttls = ResolvedTtls.of(opts);
-    // Mode, TTL and syncability validation precedes the empty short-circuit: invalid options are
-    // caller errors even when the batch carries no entries, and Worker-only deployments throw for
-    // every data-plane call.
-    HotKeyCache cache = requireWritableCache("putAll", opts.sync(), ttls.hardMs());
+    // The mode check precedes the empty short-circuit: Worker-only deployments throw for every
+    // data-plane call, even one that carries no entries.
+    HotKeyCache cache = requireAppCache("putAll");
     if (entries.isEmpty()) {
       return;
     }
@@ -294,7 +293,7 @@ public class DefaultZeta implements Zeta {
     GetPolicy batch =
       opts == GetPolicy.defaults()
         ? opts
-        : GetPolicy.of(ttls.hardMs(), ttls.softMs(), opts.report(), opts.stalePolicy(), opts.callerRunsLoader());
+        : GetPolicy.create(ttls.hardMs(), ttls.softMs(), opts.report(), opts.stalePolicy(), opts.callerRunsLoader());
     HotKeyCache cache = requireAppCache("getAll");
     // An invalid key cannot be a map key and is a miss by definition: dropped
     // here, so the engine's batch read assumes valid keys.
@@ -305,7 +304,7 @@ public class DefaultZeta implements Zeta {
   public <V> void refresh(String cacheKey, Supplier<V> reader, boolean sync) {
     requireKey(cacheKey);
     Objects.requireNonNull(reader, "reader must not be null");
-    HotKeyCache cache = requireWritableCache("refresh", sync, 0L);
+    HotKeyCache cache = requireAppCache("refresh");
     // Bump-before-load ordering lives in HotKeyCache#refresh: a concurrent
     // synced put during the load holds the newer version and the stale apply
     // is skipped instead of regressing it.
@@ -316,7 +315,7 @@ public class DefaultZeta implements Zeta {
   public <V> void refresh(String cacheKey, CacheLoader<String, V> loader, boolean sync) {
     requireKey(cacheKey);
     Objects.requireNonNull(loader, "loader must not be null");
-    HotKeyCache cache = requireWritableCache("refresh", sync, 0L);
+    HotKeyCache cache = requireAppCache("refresh");
     cache.refresh(cacheKey, loader, sync);
   }
 
@@ -324,10 +323,9 @@ public class DefaultZeta implements Zeta {
   @SuppressWarnings("all")
   public void refreshAll(Map<String, Supplier<?>> loaders, boolean sync) {
     Objects.requireNonNull(loaders, "loaders must not be null");
-    // Mode and sync-configuration validation precedes the empty short-circuit: an invalid
-    // configuration is a caller error even when there is nothing to refresh, and Worker-only
-    // deployments throw for every data-plane call.
-    HotKeyCache cache = requireWritableCache("refreshAll", sync, 0L);
+    // The mode check precedes the empty short-circuit: Worker-only deployments throw for every
+    // data-plane call, even one that carries no loaders.
+    HotKeyCache cache = requireAppCache("refreshAll");
     if (loaders.isEmpty()) {
       return;
     }
@@ -498,23 +496,6 @@ public class DefaultZeta implements Zeta {
   }
 
   /**
-   * The write-side entry guard: resolve the cache and, for a synced write,
-   * reject a hard TTL the sync plane cannot honour before any state changes.
-   *
-   * @param operation the facade verb, for the mode error
-   * @param sync      whether the write is broadcast to peers
-   * @param hardMs    the resolved hard TTL of the write
-   * @return the app-side cache
-   */
-  private HotKeyCache requireWritableCache(String operation, boolean sync, long hardMs) {
-    HotKeyCache cache = requireAppCache(operation);
-    if (sync) {
-      PutPolicy.requireSyncable(cache.resolveSyncableHardTtl(hardMs), true);
-    }
-    return cache;
-  }
-
-  /**
    * The facade's single-key contract: every public data-plane method rejects a
    * null/blank key here, and the engine below assumes validity instead of
    * re-checking it. The batch read and invalidate paths filter elements through
@@ -640,7 +621,11 @@ public class DefaultZeta implements Zeta {
     public ResolvedNamespacePolicy resolve(String cacheKey) {
       requireKey(cacheKey);
       requireAppCache("resolve");
-      return policies.resolve(cacheKey);
+      NamespacePolicyRegistry registry = Objects.requireNonNull(
+        policies,
+        "warmPolicies() is only exposed when the namespace policy registry is wired"
+      );
+      return registry.resolve(cacheKey);
     }
   }
 }

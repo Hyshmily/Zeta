@@ -27,6 +27,7 @@ import static org.mockito.Mockito.when;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
@@ -146,7 +147,7 @@ class KeepWarmTest {
 
     shortSoft.scheduleIfEligible(KEY, shortWindow, WarmSignal.HEAT);
     assertThat(fire.get()).isNotNull();
-    shortSoft.onReads(Set.of(KEY), TimeSource.monotonicMillis() + 1L);
+    shortSoft.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
     fire.get().run();
 
     assertThat(refresher.renewals).isEqualTo(1);
@@ -156,7 +157,7 @@ class KeepWarmTest {
   void aDisabledScheduler_shouldNotProbeHeatOnTheTide() {
     props.getWarm().setEnabled(false);
 
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis() + 1L);
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
 
     verifyNoInteractions(detector);
   }
@@ -178,7 +179,7 @@ class KeepWarmTest {
     grantClusterLease();
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis() + 1L);
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
 
     scheduled.get().run();
     assertThat(refresher.renewals).isEqualTo(1);
@@ -216,7 +217,7 @@ class KeepWarmTest {
     grantClusterLease();
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis() + 1L);
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
     cluster.revoke(new WorkerDecision(2L, KEY, DecisionStamp.cool(2L, NODE, 1L)));
 
     keepWarm.cancelIfCold(KEY);
@@ -272,7 +273,7 @@ class KeepWarmTest {
     grantClusterLease();
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis());
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
 
     CacheEntry version2 = EntryDraft.blank(new TtlPolicy(props)).value("v2").version(2L).ttl(60_000L, 30_000L).build();
     cache.put(KEY, version2);
@@ -300,7 +301,7 @@ class KeepWarmTest {
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.WRITE);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.READ);
 
-    keepWarm.onReads(Set.of(KEY), tideSample);
+    keepWarm.onReads(reads(KEY), tideSample);
     scheduled.get().run();
 
     assertThat(refresher.renewals).isEqualTo(1);
@@ -314,7 +315,7 @@ class KeepWarmTest {
 
     CacheEntry version2 = EntryDraft.blank(new TtlPolicy(props)).value("v2").version(2L).ttl(60_000L, 30_000L).build();
     cache.put(KEY, version2);
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis());
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
     scheduled.get().run();
 
     assertThat(refresher.renewals).isEqualTo(1);
@@ -325,7 +326,7 @@ class KeepWarmTest {
     grantClusterLease();
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis() + 1L);
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
     Runnable fire = scheduled.get();
 
     keepWarm.cancel(KEY);
@@ -349,7 +350,7 @@ class KeepWarmTest {
     grantClusterLease();
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis() + 1L);
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
     Runnable oldFire = scheduled.get();
 
     CacheEntry permanent = EntryDraft.blank(new TtlPolicy(props))
@@ -370,7 +371,7 @@ class KeepWarmTest {
     grantClusterLease();
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis() + 1L);
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
     refresher.manual = true;
 
     scheduled.get().run();
@@ -389,7 +390,7 @@ class KeepWarmTest {
     CacheEntry shortSoft = EntryDraft.blank(new TtlPolicy(props)).value("v").version(1L).ttl(60_000L, 300L).build();
     cache.put(KEY, shortSoft);
     keepWarm.scheduleIfEligible(KEY, shortSoft, WarmSignal.HEAT);
-    keepWarm.onReads(Set.of(KEY), TimeSource.monotonicMillis());
+    keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
     Thread.sleep(400L);
 
     CacheEntry version2 = EntryDraft.blank(new TtlPolicy(props)).value("v2").version(2L).ttl(60_000L, 300L).build();
@@ -436,4 +437,10 @@ class KeepWarmTest {
       return limiter;
     }
   }
+
+  /** A one-key tide snapshot, the counter's delivery shape. */
+  private static TideSnapshot reads(String key) {
+    return new TideSnapshot(new String[] { key }, new long[] { 1L }, 1, 1L, 500L);
+  }
+
 }

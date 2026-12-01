@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.util;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
@@ -61,7 +60,6 @@ public final class InterruptingAsync {
    * @param <T>      the result type
    * @return a future completing with the supplier's result, {@link TimeoutException},
    *         {@link CancellationException}, or the supplier's failure
-   * @throws NullPointerException       if {@code supplier}, {@code executor}, or {@code unit} is {@code null}
    * @throws IllegalArgumentException   if {@code timeout <= 0}
    * @throws RejectedExecutionException if {@code executor} rejects the task
    */
@@ -71,10 +69,6 @@ public final class InterruptingAsync {
     long timeout,
     TimeUnit unit
   ) {
-    // Validate synchronously at submission, matching CompletableFuture.supplyAsync semantics.
-    Objects.requireNonNull(supplier, "supplier must not be null");
-    Objects.requireNonNull(executor, "executor must not be null");
-    Objects.requireNonNull(unit, "unit must not be null");
     if (timeout <= 0L) {
       throw new IllegalArgumentException("timeout must be > 0, got " + timeout);
     }

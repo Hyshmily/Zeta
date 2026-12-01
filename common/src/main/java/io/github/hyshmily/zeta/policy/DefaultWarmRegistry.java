@@ -43,8 +43,8 @@ public final class DefaultWarmRegistry implements WarmRegistry {
   private final List<Registration<?>> pending = new ArrayList<>();
 
   DefaultWarmRegistry(NamespaceKeys keys, NamespacePolicyRegistry policies) {
-    this.keys = Objects.requireNonNull(keys, "keys");
-    this.policies = Objects.requireNonNull(policies, "policies");
+    this.keys = keys;
+    this.policies = policies;
   }
 
   /**

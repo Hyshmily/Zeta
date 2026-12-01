@@ -20,8 +20,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
+
 import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
+import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -54,7 +55,7 @@ class BatchStampRangeTest {
       // adjacency to the seed is not asserted — the wall clock may open a fresh
       // window between the two calls.
       assertThat(support.batchedInvalidations).hasSize(keys.size());
-      List<Long> sorted = support.batchedInvalidations.stream().map(SyncMessage.Entry::version).sorted().toList();
+      List<Long> sorted = support.batchedInvalidations.stream().map(SyncEntry::version).sorted().toList();
       for (int i = 1; i < sorted.size(); i++) {
         assertThat(sorted.get(i)).as("block stamps are contiguous").isEqualTo(sorted.get(i - 1) + 1);
       }
