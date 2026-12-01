@@ -76,7 +76,7 @@ public class WaveCounterBenchmark {
 
   @Setup(Level.Trial)
   public void setup() {
-    counter = new WaveCounter((batch, windowMs) -> {});
+    counter = new WaveCounter(snapshot -> {});
     counter.afterPropertiesSet();
     keys = new String[keySpace];
     for (int k = 0; k < keySpace; k++) {

@@ -23,7 +23,6 @@ import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycleImpl;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -206,7 +205,7 @@ public class HitPathAuditBenchmark {
       true
     );
     HotKeyDetector detector = new HotKeyDetector(sketch);
-    EntryLifecycle entryLifecycle = new EntryLifecycleImpl(caffeine, props);
+    EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, props);
     BackgroundRefresher refresher = new DefaultBackgroundRefresher(
       caffeine,
       refreshPool,

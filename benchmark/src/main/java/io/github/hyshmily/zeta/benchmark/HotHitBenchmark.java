@@ -20,8 +20,8 @@ import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
+import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycleImpl;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
@@ -31,14 +31,13 @@ import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
-import io.github.hyshmily.zeta.reporting.ReportPublisher;
 import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
-import io.github.hyshmily.zeta.sharding.HashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
+import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
 import java.util.concurrent.Executors;
@@ -100,8 +99,20 @@ public class HotHitBenchmark {
     throw new AssertionError("reader invoked on an L1 hit");
   }
 
-  /** Hit path never touches dedup; a miss would be a setup bug, fail loudly. */
-  static final class PassThroughFlight implements SingleFlight {
+  /**
+   * Hit path never touches dedup; a miss would be a setup bug, fail loudly. It extends the real
+   * coordinator so the cache under test receives the production type, and overrides every entry
+   * point with a tripwire.
+   */
+  static final class PassThroughFlight extends SingleFlight {
+
+    PassThroughFlight() {
+      super(1, 1, 1, Runnable::run, outOfProcessBreakers());
+    }
+
+    private static CircuitBreakerRegistry outOfProcessBreakers() {
+      return new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 1);
+    }
 
     @Override
     public boolean isBreakerOpen() {
@@ -144,12 +155,8 @@ public class HotHitBenchmark {
     public void invalidateAll() {}
   }
 
-  /** Publisher sink: drops every batch (no broker in benchmarks). */
-  static final class DropPublisher extends ReportPublisher {
-
-    DropPublisher() {
-      super(null, "bench", "benchApp");
-    }
+  /** Report sink: drops every batch (no cluster in benchmarks). */
+  static final class DropPublisher implements ReportSink {
 
     @Override
     public void publish(String target, ReportMessage message) {}
@@ -194,7 +201,7 @@ public class HotHitBenchmark {
       true
     );
     this.detector = new HotKeyDetector(sketch);
-    EntryLifecycle entryLifecycle = new EntryLifecycleImpl(caffeine, zetaProps);
+    EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, zetaProps);
     BackgroundRefresher refresher = new DefaultBackgroundRefresher(
       caffeine,
       Runnable::run,
@@ -203,7 +210,7 @@ public class HotHitBenchmark {
       zetaProps.getRefreshTimeoutMs()
     );
     BroadcastBuffer broadcast = new BroadcastBuffer(scheduler, null, 500, null);
-    ConsistentHashRing ring = new HashRing(150);
+    ConsistentHashRing ring = new ConsistentHashRing(150);
     KeyReporter reporter = new KeyReporterImpl(new DropPublisher(), "bench", 1000, 100, 1, ring, healthView);
     reporter.start();
     this.reporter = reporter;
