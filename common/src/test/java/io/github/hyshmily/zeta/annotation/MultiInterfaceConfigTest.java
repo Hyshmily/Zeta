@@ -26,8 +26,11 @@ import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.support.DefaultKey;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.HeatTrigger;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -54,7 +57,7 @@ class MultiInterfaceConfigTest {
   void setUp() {
     zeta = mock(Zeta.class);
     resolver = new PlanResolver(null);
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver);
     when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
@@ -310,6 +313,91 @@ class MultiInterfaceConfigTest {
       .hasMessageContaining(OrderReader.class.getName());
   }
 
+  static class CombinedView implements LeftView, RightView {
+
+    @Override
+    public String unrelated() {
+      return "unrelated";
+    }
+
+    @Override
+    public String load(String id) {
+      return id;
+    }
+
+    @ZetaCached(cache = "combined", key = "#id")
+    public String findLocal(String id) {
+      return id;
+    }
+  }
+
+  @Test
+  @DisplayName("a class-only method that names its own cache still needs one owner for two sibling namespaces")
+  void aClassOnlyMethodCannotPickOneOfTwoSiblingNamespaces() {
+    Throwable thrown = catchThrowable(() -> classProxy(new CombinedView()).findLocal("9"));
+
+    assertThat(rootCause(thrown))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("conflicting @ZetaConfig")
+      .hasMessageContaining(LeftView.class.getName())
+      .hasMessageContaining(RightView.class.getName());
+  }
+
+  @ZetaConfig(cache = "combined")
+  static class SettledCombinedView implements LeftView, RightView {
+
+    @Override
+    public String unrelated() {
+      return "unrelated";
+    }
+
+    @Override
+    public String load(String id) {
+      return id;
+    }
+
+    @ZetaCached(cache = "combined", key = "#id")
+    public String findLocal(String id) {
+      return id;
+    }
+  }
+
+  @Test
+  @DisplayName("a @ZetaConfig on the implementing type settles two sibling namespaces")
+  void classConfigSettlesSiblingNamespaces() {
+    SettledCombinedView service = classProxy(new SettledCombinedView());
+
+    assertThat(service.findLocal("9")).isEqualTo("9");
+    verify(zeta).get(eq(key("combined", "9")), any(CacheLoader.class), any(GetPolicy.class));
+  }
+
+  @ZetaConfig(cache = "combined")
+  static class CrossInvalidator implements UserReader, OrderReader {
+
+    @Override
+    public String findUser(String id) {
+      return "user-" + id;
+    }
+
+    @Override
+    public String findOrder(String id) {
+      return "order-" + id;
+    }
+
+    @ZetaInvalidate(cache = "combined", key = "#id")
+    public void evict(String id) {}
+  }
+
+  @Test
+  @DisplayName("an invalidation runs under the class config that settles the sibling TTL defaults")
+  void anInvalidationRunsUnderTheSettlingClassConfig() {
+    CrossInvalidator service = classProxy(new CrossInvalidator());
+
+    service.evict("7");
+
+    verify(zeta).invalidate(eq(key("combined", "7")), any(InvalidatePolicy.class));
+  }
+
   interface CrudView<T, ID> {
     T findById(ID id);
   }
@@ -332,6 +420,35 @@ class MultiInterfaceConfigTest {
     assertThat(plan).isSameAs(resolver.lookupPlanForMethod(child, UserView.class));
     assertThat(plan).isInstanceOf(CachePlan.Read.class);
     assertThat(((CachePlan.Read) plan).key().resolve(new Object[] { 42L }, null)).isEqualTo(key("users", 42L));
+  }
+
+  interface KeyedView {
+    @ZetaCached(cache = "chosen", key = "#id")
+    String find(String id);
+  }
+
+  @ZetaConfig(cache = "other", prewarm = HeatTrigger.Option.LOCAL)
+  interface OtherNamespaceView extends KeyedView {}
+
+  @ZetaConfig(cache = "chosen")
+  interface ChosenNamespaceView extends KeyedView {}
+
+  @ZetaConfig(cache = "chosen")
+  static class TwoNamespaceReader implements OtherNamespaceView, ChosenNamespaceView {
+
+    @Override
+    public String find(String id) {
+      return "v-" + id;
+    }
+  }
+
+  @Test
+  @DisplayName("a sibling that owns another namespace cannot fail the method or lend it its warming")
+  void aSiblingOfAnotherNamespaceIsNotAttributedTheMethodsNamespace() {
+    TwoNamespaceReader service = classProxy(new TwoNamespaceReader());
+
+    assertThat(service.find("1")).isEqualTo("v-1");
+    verify(zeta).get(eq(key("chosen", "1")), any(CacheLoader.class), any(GetPolicy.class));
   }
 
   @ZetaConfig(cache = "inherited", hardTtl = "60000")

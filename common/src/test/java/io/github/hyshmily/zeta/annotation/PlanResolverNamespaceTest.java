@@ -140,6 +140,62 @@ class PlanResolverNamespaceTest {
     }
   }
 
+  @ZetaConfig(keyFormat = KeyFormat.Option.PLAIN)
+  static final class SharedFormatService {
+
+    @ZetaCached(cache = "sharedUsers", key = "#id")
+    public String users(Long id) {
+      return String.valueOf(id);
+    }
+
+    @ZetaCached(cache = "sharedOrders", key = "#id")
+    public String orders(Long id) {
+      return String.valueOf(id);
+    }
+  }
+
+  @Test
+  void aClassLevelFormatWithoutACacheAppliesToEveryNamespaceTheTypeDeclares() throws Exception {
+    Method users = SharedFormatService.class.getDeclaredMethod("users", Long.class);
+    Method orders = SharedFormatService.class.getDeclaredMethod("orders", Long.class);
+
+    assertThat(resolver.matches(users, SharedFormatService.class)).isTrue();
+    assertThat(resolver.matches(orders, SharedFormatService.class)).isTrue();
+
+    assertThat(keys.formats())
+      .as("a type-level format with no namespace of its own is not silently dropped")
+      .containsEntry("sharedUsers", KeyFormat.PLAIN)
+      .containsEntry("sharedOrders", KeyFormat.PLAIN);
+  }
+
+  @ZetaConfig(cache = "scopedUsers", keyFormat = KeyFormat.Option.PLAIN)
+  static final class ScopedFormatService {
+
+    @ZetaCached(cache = "scopedUsers", key = "#id")
+    public String users(Long id) {
+      return String.valueOf(id);
+    }
+
+    @ZetaCached(cache = "scopedOrders", key = "#id")
+    public String orders(Long id) {
+      return String.valueOf(id);
+    }
+  }
+
+  @Test
+  void aClassLevelCacheKeepsItsFormatToItsOwnNamespace() throws Exception {
+    Method users = ScopedFormatService.class.getDeclaredMethod("users", Long.class);
+    Method orders = ScopedFormatService.class.getDeclaredMethod("orders", Long.class);
+
+    assertThat(resolver.matches(users, ScopedFormatService.class)).isTrue();
+    assertThat(resolver.matches(orders, ScopedFormatService.class)).isTrue();
+
+    assertThat(keys.formats())
+      .as("the class format stays with the namespace it names")
+      .containsEntry("scopedUsers", KeyFormat.PLAIN)
+      .containsEntry("scopedOrders", KeyFormat.TYPED);
+  }
+
   @ZetaConfig(cache = "dup")
   static final class FirstLoader {
 

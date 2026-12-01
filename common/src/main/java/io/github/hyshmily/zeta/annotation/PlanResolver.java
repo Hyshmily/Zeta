@@ -129,10 +129,17 @@ public final class PlanResolver {
   private final Map<Class<?>, PlanTable> classPlans = new ConcurrentHashMap<>();
 
   /**
-   * Reflective target methods keyed by {@code (plan method, target class)}. A proxy or repository
-   * hit asks the same question on every call, and the answer is a pure function of that pair.
+   * Single-flight locks, one per receiver class currently being scanned. An entry exists only while
+   * a scan runs, so the map never retains a scanned class beyond the work it guards.
    */
-  private final Map<MethodTargetKey, Optional<Method>> invocableMethods = new ConcurrentHashMap<>();
+  private final Map<Class<?>, Object> scanLocks = new ConcurrentHashMap<>();
+
+  /**
+   * Reflective target methods keyed by {@code (plan method, target class)}. A proxy or repository
+   * hit asks the same question on every call, and the answer — including the packed signature — is a
+   * pure function of that pair.
+   */
+  private final Map<MethodTargetKey, Optional<InvocableMethod>> invocableMethods = new ConcurrentHashMap<>();
 
   /**
    * Warmed methods keyed by physical namespace prefix; guarded by {@code synchronized (warmSpecs)}.
@@ -168,8 +175,8 @@ public final class PlanResolver {
     Supplier<@Nullable NamespacePolicyRegistry> contracts,
     Supplier<@Nullable NamespaceKeys> keys
   ) {
-    this.contractsSupplier = Objects.requireNonNull(contracts, "contracts must not be null");
-    this.keysSupplier = Objects.requireNonNull(keys, "keys must not be null");
+    this.contractsSupplier = contracts;
+    this.keysSupplier = keys;
     this.beanFactory = beanFactory instanceof ConfigurableBeanFactory configurable ? configurable : null;
     this.beanResolver = beanFactory == null ? null : new BeanFactoryResolver(beanFactory);
     ClassLoader classLoader = resolveClassLoader(this.beanFactory);
@@ -254,8 +261,20 @@ public final class PlanResolver {
       args,
       plan.bindings(),
       beanResolver,
-      expressionSupport
+      expressionSupport,
+      plan.needsRoot()
     );
+  }
+
+  /**
+   * Builds a context whose only invocation input is {@code #result}, for a background warm loader
+   * whose {@code unless} is validated to read nothing else.
+   *
+   * @param result the method return value, which may be {@code null}
+   * @return a result-only evaluation context
+   */
+  ZetaEvaluationContext createResultContext(@Nullable Object result) {
+    return ZetaEvaluationContext.forResult(result, expressionSupport);
   }
 
   /**
@@ -278,8 +297,6 @@ public final class PlanResolver {
    * @return the most-specific matching business interface, or {@code null} if none matches
    */
   public static @Nullable Class<?> mostSpecificInterface(Class<?>[] interfaces, Class<?> declaring) {
-    Objects.requireNonNull(interfaces, "interfaces must not be null");
-    Objects.requireNonNull(declaring, "declaring must not be null");
     Class<?> view = null;
     for (Class<?> candidate : interfaces) {
       if (
@@ -422,18 +439,36 @@ public final class PlanResolver {
   }
 
   /**
+   * Returns whether {@code type} is a plain bean class: neither a Spring AOP proxy (CGLIB or JDK), a
+   * target-aware proxy, nor a bare JDK dynamic proxy.
+   *
+   * <p>The interceptor's hot path reads this fact from the published table instead of testing an
+   * instance on every call, and the table's runtime-class key makes it a property of the class.
+   *
+   * @param type the receiver class to test
+   * @return {@code true} when instances of {@code type} are bodies rather than proxies
+   */
+  static boolean isPlain(Class<?> type) {
+    return (
+      !SpringProxy.class.isAssignableFrom(type) &&
+      !TargetClassAware.class.isAssignableFrom(type) &&
+      !Proxy.class.isAssignableFrom(type)
+    );
+  }
+
+  /**
    * Resolves the concrete reflective {@link Method} to invoke on {@code target} during background
    * refresh, falling back to an erased supertype implementation when necessary, and makes it
    * accessible.
    *
    * @param specific the plan's most-specific method
    * @param target   the unwrapped invocation target
-   * @return an accessible {@link Method} invocable on {@code target}
+   * @return the accessible method and its packed signature, invocable on {@code target}
    * @throws IllegalStateException if no compatible method exists on {@code target}
    */
-  Method targetMethod(Method specific, Object target) {
+  InvocableMethod targetMethod(Method specific, Object target) {
     Class<?> targetType = target.getClass();
-    Method method = resolveInvocable(specific, targetType);
+    InvocableMethod method = resolveInvocable(specific, targetType);
     if (method == null) {
       throw new IllegalStateException(
         "no method on " + targetType.getName() + " can invoke " + specific + " for a reflective refresh"
@@ -447,13 +482,15 @@ public final class PlanResolver {
    *
    * @param specific   the plan's most-specific method
    * @param targetType the runtime class of the invocation target
-   * @return the accessible method, or {@code null} if the target cannot invoke it
+   * @return the accessible method with its resolved signature, or {@code null} if the target cannot
+   *         invoke it
    */
-  private @Nullable Method resolveInvocable(Method specific, Class<?> targetType) {
+  private @Nullable InvocableMethod resolveInvocable(Method specific, Class<?> targetType) {
     return invocableMethods
-      .computeIfAbsent(new MethodTargetKey(specific, targetType), key ->
-        Optional.ofNullable(findInvocableMethod(key.method(), key.targetType()))
-      )
+      .computeIfAbsent(new MethodTargetKey(specific, targetType), key -> {
+        Method found = findInvocableMethod(key.method(), key.targetType());
+        return found == null ? Optional.empty() : Optional.of(InvocableMethod.of(found));
+      })
       .orElse(null);
   }
 
@@ -502,7 +539,36 @@ public final class PlanResolver {
     if (userClass != targetClass) {
       return register(targetClass, userClass, lookupOrScanPlanTable(userClass).plans());
     }
-    return Proxy.isProxyClass(userClass) ? scanProxy(userClass) : register(userClass, userClass, scanClass(userClass));
+    return Proxy.isProxyClass(userClass) ? scanProxy(userClass) : scanUnderLock(userClass, Set.of(userClass));
+  }
+
+  /**
+   * Scans one receiver class once, serializing concurrent first callers on a transient per-class
+   * lock.
+   *
+   * <p>Two threads that miss the table at the same time would otherwise both walk the interface
+   * graph, both compile every expression and both publish the same warm specs and key-format
+   * declarations — duplicated startup work, and a second scan racing the first one's publication.
+   * The lock is dropped as soon as the table is published, so it lives only as long as the scan it
+   * guards.
+   *
+   * @param receiverClass the class the table is published under
+   * @param roots         the scan roots
+   * @return the published {@link PlanTable}
+   */
+  private PlanTable scanUnderLock(Class<?> receiverClass, Set<Class<?>> roots) {
+    Object lock = scanLocks.computeIfAbsent(receiverClass, key -> new Object());
+    synchronized (lock) {
+      try {
+        PlanTable existing = classPlans.get(receiverClass);
+        if (existing != null) {
+          return existing;
+        }
+        return register(receiverClass, receiverClass, scanRoots(roots));
+      } finally {
+        scanLocks.remove(receiverClass, lock);
+      }
+    }
   }
 
   /**
@@ -515,7 +581,7 @@ public final class PlanResolver {
    * @return the published {@link PlanTable}
    */
   private PlanTable register(Class<?> targetClass, Class<?> userClass, Map<Method, CachePlan> plans) {
-    PlanTable created = new PlanTable(userClass, plans);
+    PlanTable created = PlanTable.of(targetClass, userClass, plans);
     PlanTable existing = classPlans.putIfAbsent(targetClass, created);
     return existing != null ? existing : created;
   }
@@ -552,17 +618,7 @@ public final class PlanResolver {
       Class<?> single = roots.get(0);
       return register(proxyClass, single, lookupOrScanPlanTable(single).plans());
     }
-    return register(proxyClass, proxyClass, scanRoots(new LinkedHashSet<>(roots)));
-  }
-
-  /**
-   * Scans a single concrete or interface root type.
-   *
-   * @param root the user class to scan
-   * @return the immutable plan map
-   */
-  private Map<Method, CachePlan> scanClass(Class<?> root) {
-    return scanRoots(Set.of(root));
+    return scanUnderLock(proxyClass, new LinkedHashSet<>(roots));
   }
 
   /**
@@ -570,7 +626,8 @@ public final class PlanResolver {
    * signature group and publishing any validated {@link WarmSpec} declarations.
    *
    * <p>Orchestration delegates to {@link #collectScanClasses}, {@link #groupViewsBySignature},
-   * {@link #buildPlansForGroups}, {@link #publishWarmSpecs} and the key-format staging commit.
+   * {@link #buildPlansForGroups} and {@link #commitScanState}, which publishes the warm specs and
+   * the key-format declarations together.
    *
    * @param roots the root classes or business interfaces to scan
    * @return an immutable plan map keyed by every view of each cached method group
@@ -589,8 +646,7 @@ public final class PlanResolver {
     BuiltPlans built = buildPlansForGroups(roots, groups, keyStaging);
     // Nothing is published until every group in this scan has validated: when a later method fails,
     // an earlier method's TTL, trigger or key-format declaration must not survive in the registry.
-    publishWarmSpecs(built.warmed());
-    keyStaging.commit();
+    commitScanState(built.warmed(), keyStaging);
     for (PendingContract contract : built.contracts()) {
       registerContract(contract.prefix(), contract.hard(), contract.soft(), contract.prewarm(), contract.keepWarm());
     }
@@ -705,7 +761,7 @@ public final class PlanResolver {
     for (Map.Entry<MethodSignature, Set<Method>> entry : groups.viewsBySignature().entrySet()) {
       Method specific = Objects.requireNonNull(
         groups.specificBySignature().get(entry.getKey()),
-        "missing specific method for signature"
+        "every signature group has a specific view"
       );
       Set<Method> views = entry.getValue();
       Verb verb = resolveVerb(specific, views);
@@ -748,35 +804,41 @@ public final class PlanResolver {
     List<PendingContract> contracts
   ) {
     String[] parameterNames = parameterNames(verb.view(), specific, views);
-    ParameterBindings bindings = ParameterBindings.of(specific, parameterNames);
+    ParameterBindings bindings = ParameterBindings.of(beanClass, specific, parameterNames);
     MethodResolution resolution = new MethodResolution(beanClass, specific, bindings, config, keyStaging);
 
     if (verb instanceof Verb.Read read) {
       return resolution.readPlan(read.annotation(), warmed, contracts);
-    } else if (verb instanceof Verb.Write write) {
+    }
+    if (verb instanceof Verb.Write write) {
       return resolution.writePlan(write.annotation(), contracts);
-    } else if (verb instanceof Verb.Invalidate invalidate) {
-      List<ZetaInvalidate> annotations = invalidate.annotations();
-      List<CachePlan.Invalidate.Operation> operations = new ArrayList<>(annotations.size());
-      for (ZetaInvalidate annotation : annotations) {
-        operations.add(resolution.invalidateOperation(annotation));
-      }
-
-      return CachePlan.Invalidate.of(specific, bindings, operations, returnsOptional(beanClass, specific));
+    }
+    // Verb is sealed to exactly these three declarations, so the remaining one is the invalidation.
+    List<ZetaInvalidate> annotations = ((Verb.Invalidate) verb).annotations();
+    List<CachePlan.Invalidate.Operation> operations = new ArrayList<>(annotations.size());
+    for (ZetaInvalidate annotation : annotations) {
+      operations.add(resolution.invalidateOperation(annotation));
     }
 
-    throw new IllegalArgumentException("Unsupported verb: " + verb);
+    return CachePlan.Invalidate.of(specific, bindings, operations, returnsOptional(beanClass, specific));
   }
 
   /**
-   * Atomically validates an entire batch of {@link WarmSpec} entries against both the batch itself
-   * and previously published loaders before registering them.
+   * Publishes one scan's warm specifications and key-format declarations as one step: the batch is
+   * first validated against itself and the loaders already published, then the key-format staging is
+   * committed, and only then are the warm specs merged. A commit failure therefore leaves neither a
+   * warm loader nor a namespace format behind, which is the publication contract the scan guard
+   * promises. The lock order is {@code warmSpecs} → {@code NamespaceKeys}; no path takes them in the
+   * other order.
    *
-   * @param warmed the warm specifications collected from one scan
-   * @throws IllegalStateException if two distinct loaders claim the same physical namespace
+   * @param warmed     the warm specifications collected from one scan
+   * @param keyStaging the same scan's provisional key-format declarations
+   * @throws IllegalStateException if two distinct loaders claim the same physical namespace or the
+   *                               key-format commit fails
    */
-  private void publishWarmSpecs(List<WarmSpec> warmed) {
+  private void commitScanState(List<WarmSpec> warmed, NamespaceKeys.Staging keyStaging) {
     if (warmed.isEmpty()) {
+      keyStaging.commit();
       return;
     }
     synchronized (warmSpecs) {
@@ -804,6 +866,7 @@ public final class PlanResolver {
         }
         batch.merge(prefix, spec, PlanResolver::moreSpecificWarmSpec);
       }
+      keyStaging.commit();
       batch.forEach((prefix, spec) -> warmSpecs.merge(prefix, spec, PlanResolver::moreSpecificWarmSpec));
     }
   }
@@ -970,7 +1033,7 @@ public final class PlanResolver {
     if (put != null) {
       return new Verb.Write(method, put);
     }
-    return new Verb.Invalidate(method, List.copyOf(new LinkedHashSet<>(Objects.requireNonNull(invalidates))));
+    return new Verb.Invalidate(method, List.copyOf(new LinkedHashSet<>(invalidates)));
   }
 
   /**
@@ -990,11 +1053,12 @@ public final class PlanResolver {
     A candidate,
     Method method
   ) {
-    return Merge.mergeOrThrow(
+    A merged = Merge.mergeOrThrow(
       current,
       candidate,
       () -> "conflicting " + role + " declarations on " + method + ": " + current + " vs " + candidate
     );
+    return Objects.requireNonNull(merged, "mergeAnnotation always receives a candidate declaration");
   }
 
   /**
@@ -1032,19 +1096,20 @@ public final class PlanResolver {
   /**
    * Resolves the {@link ZetaConfig} defaults for one method group.
    *
-   * <p>A class root merges its superclass chain nearest first and then only the interfaces that
-   * carry the group's views, so a sibling interface that declares none of the group's methods can
-   * never lend its namespace or TTLs to another view's method. A method declared on the class alone
-   * has no interface view, so every implemented interface contributes as a fallback under the
-   * class's own attributes.
+   * <p>A class root merges its superclass chain nearest first. That chain is the whole answer as
+   * soon as one of its types declares {@link ZetaConfig}: an explicit declaration on the
+   * implementing type owns the bean's defaults, so two interfaces it implements may declare
+   * different configurations without failing this type's startup. Only a class that declares none
+   * takes its defaults from the interfaces that carry the group's views, so a sibling interface that
+   * declares none of the group's methods can never lend its namespace or TTLs to another view's
+   * method. A method declared on the class alone has no interface view, so every implemented
+   * interface competes.
    *
    * <p>A JDK proxy has several roots and no implementing type, so every root related to the group's
    * views competes under the same rule: the first root is only the name in the diagnostics, never
-   * the sole source of the defaults. Letting {@link #selectBeanClass} collapse the roots first made
-   * the result depend on the proxy's interface order — two sibling interfaces with different
-   * {@code cache} attributes silently took the first one's namespace instead of failing, and a
-   * first sibling without a declaration reported a blank cache name while the same proxy with the
-   * order reversed started.
+   * the sole source of the defaults. The result therefore never depends on the proxy's interface
+   * order: two sibling interfaces that disagree fail, and one without a declaration contributes
+   * nothing.
    *
    * @param roots         the scan roots: the bean class, or the business interfaces of a JDK proxy
    * @param beanClass     the root selected for class defaults and warm bean lookup
@@ -1052,7 +1117,7 @@ public final class PlanResolver {
    * @param directConfigs per-scan cache of each type's own declaration
    * @return the merged {@link ClassConfig}, or {@code null} when no declaration applies
    */
-  private static @Nullable ClassConfig resolveConfig(
+  private @Nullable ClassConfig resolveConfig(
     Set<Class<?>> roots,
     Class<?> beanClass,
     Set<Method> views,
@@ -1074,7 +1139,7 @@ public final class PlanResolver {
           interfaceRoots = List.of(beanClass);
         }
       }
-      return resolveInterfaceConfig(interfaceRoots, beanClass, null, directConfigs);
+      return resolveInterfaceConfig(interfaceRoots, beanClass, directConfigs);
     }
 
     ClassConfig classConfig = null;
@@ -1087,6 +1152,9 @@ public final class PlanResolver {
         }
       }
     }
+    if (classConfig != null) {
+      return classConfig;
+    }
 
     List<Class<?>> viewInterfaces = viewInterfaces(views);
     List<Class<?>> interfaceRoots = new ArrayList<>(implemented.size());
@@ -1095,7 +1163,7 @@ public final class PlanResolver {
         interfaceRoots.add(ifc);
       }
     }
-    return mergeConfig(classConfig, resolveInterfaceConfig(interfaceRoots, beanClass, classConfig, directConfigs));
+    return resolveInterfaceConfig(interfaceRoots, beanClass, directConfigs);
   }
 
   /**
@@ -1142,22 +1210,22 @@ public final class PlanResolver {
    * Merges the {@link ZetaConfig} declarations reachable from {@code roots} through the interface
    * graph.
    *
-   * <p>Only maximal declarations compete: a sub-interface dominates its parents, and its
-   * attributes win over theirs. Several maximal declarations that resolve to different effective
-   * configuration are an ambiguity rather than a scan-order decision, so they fail startup; two
-   * that agree describe one configuration and merge normally.
+   * <p>Only maximal declarations compete: a sub-interface dominates its parents, and its attributes
+   * win over theirs. Several maximal declarations that resolve to different configuration are an
+   * ambiguity rather than a scan-order decision, so they fail startup; two that agree describe one
+   * configuration and merge normally. A disagreement is a property of the type graph, not of one
+   * method: no method attribute can hide it, because the same type pair would then mean different
+   * things for two methods.
    *
    * @param roots         the interface roots to search
    * @param owner         the bean class or interface named in conflict errors
-   * @param base          the defaults resolved outside the interface graph, or {@code null}
    * @param directConfigs per-scan cache of each type's own declaration
    * @return the merged configuration, or {@code null} when no interface declares one
-   * @throws IllegalStateException when two maximal interfaces disagree after {@code base} applies
+   * @throws IllegalStateException when two maximal interfaces disagree
    */
-  private static @Nullable ClassConfig resolveInterfaceConfig(
+  private @Nullable ClassConfig resolveInterfaceConfig(
     List<Class<?>> roots,
     Class<?> owner,
-    @Nullable ClassConfig base,
     Map<Class<?>, Optional<ClassConfig>> directConfigs
   ) {
     if (roots.isEmpty()) {
@@ -1168,22 +1236,34 @@ public final class PlanResolver {
       return null;
     }
     List<Class<?>> maximal = maximalInterfaces(annotated);
-    ClassConfig first = interfaceConfig(maximal.get(0), owner, base, directConfigs);
+    ClassConfig merged = interfaceConfig(maximal.get(0), owner, directConfigs);
     for (int i = 1; i < maximal.size(); i++) {
-      ClassConfig other = interfaceConfig(maximal.get(i), owner, base, directConfigs);
-      if (!Objects.equals(mergeConfig(base, first), mergeConfig(base, other))) {
-        throw new IllegalStateException(
-          "conflicting @ZetaConfig declarations on sibling interfaces " +
-            maximal.get(0).getName() +
-            " and " +
-            maximal.get(i).getName() +
-            " for " +
-            owner.getName() +
-            "; declare @ZetaConfig on the implementing type or the attribute on the method"
-        );
+      ClassConfig other = interfaceConfig(maximal.get(i), owner, directConfigs);
+      if (!merged.equals(other)) {
+        throw siblingConfigConflict(maximal.get(0), maximal.get(i), owner);
       }
     }
-    return first;
+    return merged;
+  }
+
+  /**
+   * Builds the one failure two sibling interfaces raise when their declarations cannot both apply.
+   *
+   * @param first  the first competing interface
+   * @param second the second competing interface
+   * @param owner  the bean class or interface the method belongs to
+   * @return the exception to throw
+   */
+  private static IllegalStateException siblingConfigConflict(Class<?> first, Class<?> second, Class<?> owner) {
+    return new IllegalStateException(
+      "conflicting @ZetaConfig declarations on sibling interfaces " +
+        first.getName() +
+        " and " +
+        second.getName() +
+        " for " +
+        owner.getName() +
+        "; declare @ZetaConfig on the type whose methods they serve, so the defaults have one owner"
+    );
   }
 
   /**
@@ -1191,22 +1271,19 @@ public final class PlanResolver {
    *
    * @param iface         the interface whose declaration to resolve
    * @param owner         the bean class or interface named in conflict errors
-   * @param base          the defaults already resolved outside this interface, or {@code null}
    * @param directConfigs per-scan cache of each type's own declaration
    * @return the merged configuration of this interface and its parents
    */
-  private static ClassConfig interfaceConfig(
+  private ClassConfig interfaceConfig(
     Class<?> iface,
     Class<?> owner,
-    @Nullable ClassConfig base,
     Map<Class<?>, Optional<ClassConfig>> directConfigs
   ) {
     ClassConfig direct = directConfigOn(iface, directConfigs);
     Class<?>[] parents = iface.getInterfaces();
-    ClassConfig inherited = parents.length == 0
-      ? null
-      : resolveInterfaceConfig(List.of(parents), owner, mergeConfig(base, direct), directConfigs);
-    return mergeConfig(direct, inherited);
+    ClassConfig inherited = parents.length == 0 ? null : resolveInterfaceConfig(List.of(parents), owner, directConfigs);
+    ClassConfig merged = mergeConfig(direct, inherited);
+    return Objects.requireNonNull(merged, "interfaceConfig is only called for an interface that declares @ZetaConfig");
   }
 
   /**
@@ -1295,14 +1372,79 @@ public final class PlanResolver {
       RepeatableContainers.none(),
       AnnotationFilter.PLAIN
     );
-    if (!annotations.isPresent(ZetaConfig.class)) {
-      return Optional.empty();
+    ClassConfig single = null;
+    int singleDistance = -1;
+    Map<Integer, ClassConfig> byDistance = null;
+    for (MergedAnnotation<Annotation> annotation : annotations) {
+      if (!ZetaConfig.class.equals(annotation.getType())) {
+        continue;
+      }
+      ClassConfig candidate = toClassConfig((ZetaConfig) annotation.synthesize());
+      int distance = annotation.getDistance();
+      if (byDistance == null) {
+        if (single == null) {
+          single = candidate;
+          singleDistance = distance;
+          continue;
+        }
+        byDistance = new TreeMap<>();
+        byDistance.put(singleDistance, single);
+      }
+      byDistance.merge(distance, candidate, (first, second) -> mergeSameDistance(type, first, second));
+    }
+    if (byDistance == null) {
+      return Optional.ofNullable(single);
     }
     ClassConfig merged = null;
-    for (MergedAnnotation<ZetaConfig> annotation : annotations.stream(ZetaConfig.class).toList()) {
-      merged = mergeConfig(merged, toClassConfig(annotation.synthesize()));
+    for (ClassConfig level : byDistance.values()) {
+      merged = mergeConfig(merged, level);
     }
     return Optional.ofNullable(merged);
+  }
+
+  /**
+   * Merges two {@code @ZetaConfig} declarations found at the same meta-distance: an attribute set by
+   * both must agree, while one that only one declares is kept. Two composed annotations that
+   * disagree are an ambiguity, not a scan-order choice.
+   *
+   * @param type  the declaring type named in the error
+   * @param first the first declaration
+   * @param second the second declaration
+   * @return the agreeing attribute set
+   * @throws IllegalStateException when both declare one attribute with different values
+   */
+  private static ClassConfig mergeSameDistance(Class<?> type, ClassConfig first, ClassConfig second) {
+    return new ClassConfig(
+      mergeAttr(type, "cache", first.cache(), second.cache()),
+      mergeAttr(type, "hardTtl", first.hardTtl(), second.hardTtl()),
+      mergeAttr(type, "softTtl", first.softTtl(), second.softTtl()),
+      mergeAttr(type, "prewarm", first.prewarm(), second.prewarm()),
+      mergeAttr(type, "keepWarm", first.keepWarm(), second.keepWarm()),
+      mergeAttr(type, "keyFormat", first.keyFormat(), second.keyFormat())
+    );
+  }
+
+  /**
+   * Merges one attribute of two same-distance declarations.
+   *
+   * @param type the declaring type named in the error
+   * @param name the attribute name
+   * @param first the first value, or {@code null}
+   * @param second the second value, or {@code null}
+   * @param <T> the attribute type
+   * @return the declared value
+   * @throws IllegalStateException when both values are present and differ
+   */
+  private static <T> @Nullable T mergeAttr(Class<?> type, String name, @Nullable T first, @Nullable T second) {
+    if (first == null) {
+      return second;
+    }
+    if (second == null || first.equals(second)) {
+      return first;
+    }
+    throw new IllegalStateException(
+      "conflicting @ZetaConfig." + name + " declarations on " + type.getName() + ": " + first + " vs " + second
+    );
   }
 
   private static ClassConfig toClassConfig(ZetaConfig candidate) {
@@ -1701,7 +1843,7 @@ public final class PlanResolver {
     if (first.equals(second)) {
       return true;
     }
-    
+
     Class<?> firstOwner = first.getDeclaringClass();
     Class<?> secondOwner = second.getDeclaringClass();
     if (targetClass != null && firstOwner.isAssignableFrom(targetClass) && secondOwner.isAssignableFrom(targetClass)) {
@@ -1900,9 +2042,23 @@ public final class PlanResolver {
    * Immutable plan table for one resolved class along with its authoritative user class.
    *
    * @param userClass the user class that the plans belong to
+   * @param plain     whether the receiver class this table is published under is a plain bean, so
+   *                  the interceptor can skip proxy classification on a hit
    * @param plans     the immutable map from every method view to its {@link CachePlan}
    */
-  record PlanTable(Class<?> userClass, Map<Method, CachePlan> plans) {}
+  record PlanTable(Class<?> userClass, boolean plain, Map<Method, CachePlan> plans) {
+    /**
+     * Builds a table for one published receiver class.
+     *
+     * @param receiverClass the class the table is published under
+     * @param userClass     the resolved user class
+     * @param plans         the plan map
+     * @return the immutable table
+     */
+    static PlanTable of(Class<?> receiverClass, Class<?> userClass, Map<Method, CachePlan> plans) {
+      return new PlanTable(userClass, isPlain(receiverClass), plans);
+    }
+  }
 
   /**
    * One proxied receiver resolved to its invocation target, with the advice layers it hides.
@@ -1920,6 +2076,55 @@ public final class PlanResolver {
    * @param targetType the runtime class of the invocation target
    */
   private record MethodTargetKey(Method method, Class<?> targetType) {}
+
+  /**
+   * A reflective target method with the signature its argument packing needs, resolved once per
+   * {@code (plan method, target class)}.
+   *
+   * <p>A background refresh runs once per elapsed window for every warmed key, so it must not pay a
+   * {@code getParameterTypes()} clone and a varargs check per call. {@code mayNeedAdapt} is {@code
+   * false} only when the signature can neither be varargs nor declare an array parameter; an
+   * argument array of the right length is then already the packed shape and is invoked as-is.
+   *
+   * @param method          the accessible method to invoke
+   * @param parameterTypes  the declared parameter types
+   * @param varArgs         whether the method is varargs
+   * @param mayNeedAdapt    whether packing can change the argument array
+   */
+  record InvocableMethod(Method method, Class<?>[] parameterTypes, boolean varArgs, boolean mayNeedAdapt) {
+    /**
+     * Resolves the signture facts of one target method.
+     *
+     * @param method the accessible method
+     * @return the resolved form
+     */
+    static InvocableMethod of(Method method) {
+      Class<?>[] types = method.getParameterTypes();
+      boolean varArgs = method.isVarArgs();
+      boolean adapt = varArgs;
+      if (!adapt) {
+        for (Class<?> type : types) {
+          if (type.isArray()) {
+            adapt = true;
+            break;
+          }
+        }
+      }
+      return new InvocableMethod(method, types, varArgs, adapt);
+    }
+
+    /**
+     * Packs an argument array into the shape {@link Method#invoke} requires.
+     *
+     * @param args the reported invocation arguments
+     * @return {@code args} itself when already packed, otherwise a packed copy
+     */
+    Object[] packArgs(Object[] args) {
+      return !mayNeedAdapt && args.length == parameterTypes.length
+        ? args
+        : ParameterBindings.pack(parameterTypes, varArgs, args);
+    }
+  }
 
   /**
    * Grouped method views produced by one class scan and the canonical owner of each signature.
@@ -2103,31 +2308,49 @@ public final class PlanResolver {
    */
   private record TtlPair(CachePlan.Ttl hard, CachePlan.Ttl soft) {
     /**
-     * Returns whether both TTLs folded to compile-time constants.
+     * Returns whether both TTLs are folded constants, so a policy can hold their values instead of
+     * re-evaluating them.
      *
-     * @return {@code true} if neither TTL requires per-invocation evaluation
+     * @return {@code true} if neither TTL is a dynamic expression
      */
     boolean bothConstant() {
       return hard.isConstant() && soft.isConstant();
     }
 
     /**
-     * Builds the precomputed {@link GetPolicy} for constant read TTLs.
+     * Returns whether both TTLs evaluate without a per-invocation context, so a read policy can
+     * prebuild its lazy suppliers rather than allocating a context-bound supplier per miss.
+     *
+     * @return {@code true} if neither TTL reads invocation state
+     */
+    boolean bothContextFree() {
+      return !hard.needsContext() && !soft.needsContext();
+    }
+
+    /**
+     * Builds the precomputed {@link GetPolicy} for context-free read TTLs. The suppliers stay lazy:
+     * a dynamic expression is re-evaluated on each miss that actually creates an entry.
      *
      * @return the prebuilt read policy
      */
     GetPolicy readPolicy() {
-      return CachePlan.readPolicy(hard.constantSupplier(), soft.constantSupplier());
+      return CachePlan.readPolicy(
+        Objects.requireNonNull(hard.staticSupplier(), "a static hard TTL has a supplier"),
+        Objects.requireNonNull(soft.staticSupplier(), "a static soft TTL has a supplier"),
+        soft.isDisabled()
+      );
     }
 
     /**
-     * Builds the precomputed {@link PutPolicy} for constant write TTLs.
+     * Builds the precomputed {@link PutPolicy} for constant write TTLs. A dynamic expression is
+     * never folded here: its value must be read per write, so {@code CachePlan.Write.policy}
+     * evaluates it against the post-body context instead.
      *
      * @param sync whether the write synchronizes across peers
      * @return the prebuilt write policy
      */
     PutPolicy writePolicy(boolean sync) {
-      return PutPolicy.of(hard.evaluate(null), soft.evaluate(null), sync);
+      return PutPolicy.create(hard.evaluate(null), soft.evaluate(null), sync);
     }
   }
 
@@ -2244,7 +2467,7 @@ public final class PlanResolver {
 
       NamespaceRef ns = namespace(read.cache(), true);
       TtlPair ttls = ttls(read.hardTtl(), read.softTtl(), false);
-      CachePlan.Read plan = new CachePlan.Read(
+      CachePlan.Read plan = CachePlan.Read.of(
         specific,
         bindings,
         key(ns, read.key(), false),
@@ -2252,7 +2475,7 @@ public final class PlanResolver {
         compiled(read.unless(), "unless", true),
         ttls.hard(),
         ttls.soft(),
-        ttls.bothConstant() ? ttls.readPolicy() : null,
+        ttls.bothContextFree() ? ttls.readPolicy() : null,
         returnsOptional(beanClass, specific)
       );
 
@@ -2275,8 +2498,8 @@ public final class PlanResolver {
     }
 
     /**
-     * Resolves a {@link ZetaPut} annotation into a {@link CachePlan.Write}, rejecting synced
-     * permanent entries and deferring the namespace contract to the enclosing scan.
+     * Resolves a {@link ZetaPut} annotation into a {@link CachePlan.Write}, deferring the namespace
+     * contract to the enclosing scan.
      *
      * @param write     the synthesized {@link ZetaPut} annotation
      * @param contracts accumulator for the namespace contract, published once the scan validates
@@ -2288,14 +2511,6 @@ public final class PlanResolver {
 
       NamespaceRef ns = namespace(write.cache(), true);
       TtlPair ttls = ttls(write.hardTtl(), write.softTtl(), true);
-      if (write.sync() && ttls.hard().isPermanent()) {
-        throw new IllegalStateException(
-          ZETA_PUT +
-            " sync=true cannot write a permanent entry (hardTtl = Long.MAX_VALUE): peers expire entries " +
-            "only through the hard TTL, so the value would stay stale on every peer: " +
-            specific
-        );
-      }
 
       CachePlan.Write plan = CachePlan.Write.of(
         specific,
@@ -2495,6 +2710,11 @@ public final class PlanResolver {
      * Returns whether the resolved cache name inherits or matches the class-level default so
      * class-level key format and warming options apply.
      *
+     * <p>A class-level block that names no {@code cache} is a default for every namespace the type
+     * declares, so its {@code keyFormat}, {@code prewarm} and {@code keepWarm} reach each method.
+     * When it does name one, it belongs to that namespace alone: a method that selects a different
+     * cache must not lend this type's format to another namespace.
+     *
      * @param resolvedCache the validated cache name
      * @param rawCache      the raw method-level {@code cache} attribute, or {@code null}
      * @return {@code true} if class-level namespace settings apply
@@ -2506,7 +2726,7 @@ public final class PlanResolver {
       if (rawCache == null || rawCache.isBlank()) {
         return true;
       }
-      return config.cache() != null && resolvedCache.equals(resolvePlaceholders("cache name", config.cache(), null));
+      return config.cache() == null || resolvedCache.equals(resolvePlaceholders("cache name", config.cache(), null));
     }
 
     /**

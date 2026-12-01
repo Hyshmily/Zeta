@@ -36,7 +36,7 @@ class ParameterBindingsTest {
   void ownPositionalNameIsLegal() throws NoSuchMethodException {
     Method method = ParameterBindingsTest.class.getDeclaredMethod("ownPosition", String.class);
 
-    ParameterBindings bindings = ParameterBindings.of(method, names(method));
+    ParameterBindings bindings = ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
 
     assertThat(bindings.slotOf("p0")).isZero();
     assertThat(bindings.resolve("p0", new Object[] { "v" })).isEqualTo("v");
@@ -47,7 +47,7 @@ class ParameterBindingsTest {
   void positionalAliasWinsOverAParameterName() throws NoSuchMethodException {
     Method method = ParameterBindingsTest.class.getDeclaredMethod("shadowedPositions", String.class, String.class);
 
-    ParameterBindings bindings = ParameterBindings.of(method, names(method));
+    ParameterBindings bindings = ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
 
     assertThat(bindings.slotOf("p0")).isZero();
     assertThat(bindings.slotOf("p1")).isEqualTo(1);
@@ -60,7 +60,7 @@ class ParameterBindingsTest {
   void outOfRangePositionalNameIsReserved() throws NoSuchMethodException {
     Method method = ParameterBindingsTest.class.getDeclaredMethod("conflictingPosition", String.class);
 
-    ParameterBindings bindings = ParameterBindings.of(method, names(method));
+    ParameterBindings bindings = ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
 
     assertThat(bindings.slotOf("p1")).isEqualTo(-1);
     assertThat(bindings.slotOf("p0")).isZero();
@@ -72,7 +72,7 @@ class ParameterBindingsTest {
     Method method = ParameterBindingsTest.class.getDeclaredMethod("reservedNames", String.class, String.class);
     Object[] args = { "root-value", "result-value" };
 
-    ParameterBindings bindings = ParameterBindings.of(method, names(method));
+    ParameterBindings bindings = ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
 
     assertThat(bindings.slotOf("root")).isEqualTo(-1);
     assertThat(bindings.slotOf("result")).isEqualTo(-1);
@@ -136,14 +136,38 @@ class ParameterBindingsTest {
     assertThat(bindingsOf("objectArg").mayContainArray()).isTrue();
     assertThat(bindingsOf("cloneableArg").mayContainArray()).isTrue();
     assertThat(bindingsOf("serializableArg").mayContainArray()).isTrue();
-    assertThat(bindingsOf("nestedVarargs").mayContainArray()).as("a varargs tail is declared as its array")
-      .isTrue();
+    assertThat(bindingsOf("nestedVarargs").mayContainArray()).as("a varargs tail is declared as its array").isTrue();
+  }
+
+  interface GenericParent<ID> {
+    void find(ID id);
+  }
+
+  static final class LongParent implements GenericParent<Long> {
+
+    @Override
+    public void find(Long id) {}
+  }
+
+  static final class ObjectParent implements GenericParent<Object> {
+
+    @Override
+    public void find(Object id) {}
+  }
+
+  @Test
+  @DisplayName("a type variable resolved to a scalar is not mistaken for an array-bearing parameter")
+  void genericScalarSpecializationIsNotArrayBearing() throws NoSuchMethodException {
+    Method method = GenericParent.class.getDeclaredMethod("find", Object.class);
+
+    assertThat(ParameterBindings.of(LongParent.class, method, names(method)).mayContainArray()).isFalse();
+    assertThat(ParameterBindings.of(ObjectParent.class, method, names(method)).mayContainArray()).isTrue();
   }
 
   private ParameterBindings bindingsOf(String name) {
     for (Method method : ParameterBindingsTest.class.getDeclaredMethods()) {
       if (method.getName().equals(name)) {
-        return ParameterBindings.of(method, names(method));
+        return ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
       }
     }
     throw new AssertionError("no such method: " + name);

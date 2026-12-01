@@ -60,6 +60,14 @@ sealed interface CachePlan {
    */
   boolean needsPreContext();
 
+  /**
+   * Whether any expression evaluated for this plan reads {@code #root}. When {@code false}, the
+   * per-invocation context can skip the root object and its {@link org.springframework.expression.TypedValue}.
+   *
+   * @return {@code true} when a root object must be built
+   */
+  boolean needsRoot();
+
   /** Whether the annotated method returns {@link Optional}, so its result must be unwrapped. */
   boolean optional();
 
@@ -71,15 +79,7 @@ sealed interface CachePlan {
    * @return the contained value, or {@code null} when absent or empty
    */
   default @Nullable Object unwrapResult(@Nullable Object value) {
-    return optional() ? unwrap(value) : value;
-  }
-
-  /**
-   * @param value the raw return value, which may be {@code null} or an {@link Optional}
-   * @return the contained value, or {@code null}
-   */
-  static @Nullable Object unwrap(@Nullable Object value) {
-    return value instanceof Optional<?> optional ? optional.orElse(null) : value;
+    return optional() && value instanceof Optional<?> optional ? optional.orElse(null) : value;
   }
 
   /**
@@ -95,11 +95,73 @@ sealed interface CachePlan {
     Ttl hardTtl,
     Ttl softTtl,
     @Nullable GetPolicy prebuiltPolicy,
+    boolean needsRoot,
+    boolean snapshotBeforeGet,
+    boolean snapshotOnMiss,
     boolean optional
   ) implements CachePlan {
+    /**
+     * Builds a read plan and settles its argument-snapshot policy.
+     *
+     * <p>A soft window may hand the retained loader to a background refresh after the caller
+     * returns, so array arguments must be copied before {@code zeta.get} when a soft window can be
+     * armed. A constant {@code softTtl = -1} guarantees no refresh, so the copy can wait until a
+     * foreground miss and be skipped entirely on a hit. On a miss it still precedes the body: only
+     * then can a post-body {@code unless} or dynamic hard TTL read the pre-body array after the body
+     * mutated it in place.
+     *
+     * @param specific        the group's most-specific method
+     * @param bindings        the parameter slot table
+     * @param key             the resolved key shape
+     * @param condition       the admission guard
+     * @param unless          the veto guard
+     * @param hardTtl         the hard TTL
+     * @param softTtl         the soft TTL
+     * @param prebuiltPolicy  the constant read policy, or {@code null}
+     * @param optional        whether the method returns {@link Optional}
+     * @return the read plan
+     */
+    static Read of(
+      Method specific,
+      ParameterBindings bindings,
+      Key key,
+      CompiledExpression condition,
+      CompiledExpression unless,
+      Ttl hardTtl,
+      Ttl softTtl,
+      @Nullable GetPolicy prebuiltPolicy,
+      boolean optional
+    ) {
+      boolean needsRoot =
+        condition.referencesRoot() ||
+        key.referencesRoot() ||
+        unless.referencesRoot() ||
+        hardTtl.referencesRoot() ||
+        softTtl.referencesRoot();
+      boolean mayArray = bindings.mayContainArray();
+      boolean softDisabled = softTtl.isDisabled();
+      boolean snapshotBeforeGet = mayArray && !softDisabled;
+      boolean snapshotOnMiss =
+        mayArray && softDisabled && (unless.referencesInvocationContext() || hardTtl.needsContext());
+      return new Read(
+        specific,
+        bindings,
+        key,
+        condition,
+        unless,
+        hardTtl,
+        softTtl,
+        prebuiltPolicy,
+        needsRoot,
+        snapshotBeforeGet,
+        snapshotOnMiss,
+        optional
+      );
+    }
+
     @Override
     public boolean needsPreContext() {
-      return condition.needsContext() || key.needsContext();
+      return condition.needsGuardContext() || key.needsContext();
     }
 
     boolean hasUnless() {
@@ -122,9 +184,10 @@ sealed interface CachePlan {
     Ttl softTtl,
     @Nullable PutPolicy prebuiltPolicy,
     boolean sync,
-    boolean preflightHard,
+    boolean needsRoot,
     boolean needsPreContext,
     boolean needsPostContext,
+    boolean snapshotBeforeBody,
     boolean optional
   ) implements CachePlan {
     static Write of(
@@ -140,16 +203,21 @@ sealed interface CachePlan {
       @Nullable PutPolicy prebuiltPolicy,
       boolean optional
     ) {
-      boolean preflight = sync && !hardTtl.isConstant() && !hardTtl.resultDependent();
-      boolean preContext =
-        condition.needsContext() ||
-        (!key.resultDependent() && key.needsContext()) ||
-        (preflight && hardTtl.needsContext());
+      boolean preContext = condition.needsGuardContext() || (!key.resultDependent() && key.needsContext());
       boolean postContext =
-        unless.needsContext() ||
-        key.resultDependent() ||
-        (!hardTtl.isConstant() && !preflight && hardTtl.needsContext()) ||
-        (!softTtl.isConstant() && softTtl.needsContext());
+        unless.needsGuardContext() || key.resultDependent() || hardTtl.needsContext() || softTtl.needsContext();
+      boolean needsRoot =
+        condition.referencesRoot() ||
+        key.referencesRoot() ||
+        unless.referencesRoot() ||
+        hardTtl.referencesRoot() ||
+        softTtl.referencesRoot();
+      boolean snapshotBeforeBody =
+        bindings.mayContainArray() &&
+        (unless.referencesInvocationContext() ||
+          (key.resultDependent() && key.readsArguments()) ||
+          hardTtl.needsContext() ||
+          softTtl.needsContext());
       return new Write(
         specific,
         cache,
@@ -161,44 +229,25 @@ sealed interface CachePlan {
         softTtl,
         prebuiltPolicy,
         sync,
-        preflight,
+        needsRoot,
         preContext,
         postContext,
+        snapshotBeforeBody,
         optional
       );
     }
 
     /**
-     * Evaluate the hard TTL that must be validated before the body, or {@code 0} when there is
-     * none. A synced permanent result cannot be broadcast, so the rejection precedes the business
-     * side effect.
-     *
-     * @param context the pre-body context, or {@code null} when the evaluation reads no arguments
-     * @return the evaluated hard TTL, or {@code 0}
-     */
-    long preflightHardTtl(@Nullable ZetaEvaluationContext context) {
-      if (!preflightHard) {
-        return 0L;
-      }
-      long hardMs = hardTtl.evaluate(context);
-      PutPolicy.requireSyncable(hardMs, sync);
-      return hardMs;
-    }
-
-    /**
      * The write policy: the prebuilt one, else the TTLs evaluated against the post-body context.
      *
-     * @param preflightHardMs the value already evaluated before the body, or {@code 0}
-     * @param context         the post-body context, or {@code null} when no expression needs one
+     * @param context the post-body context, or {@code null} when no expression needs one
      * @return the write policy
      */
-    PutPolicy policy(long preflightHardMs, @Nullable ZetaEvaluationContext context) {
+    PutPolicy policy(@Nullable ZetaEvaluationContext context) {
       if (prebuiltPolicy != null) {
         return prebuiltPolicy;
       }
-      long hardMs = preflightHard ? preflightHardMs : hardTtl.evaluate(context);
-      long softMs = softTtl.evaluate(context);
-      return PutPolicy.of(hardMs, softMs, sync);
+      return PutPolicy.create(hardTtl.evaluate(context), softTtl.evaluate(context), sync);
     }
   }
 
@@ -212,10 +261,12 @@ sealed interface CachePlan {
     Method specific,
     ParameterBindings bindings,
     List<Operation> operations,
+    boolean needsRoot,
     boolean needsPreContext,
     boolean needsPostContext,
     boolean hasPrePhase,
     boolean hasPostPhase,
+    boolean snapshotBeforeBody,
     boolean optional
   ) implements CachePlan {
     public Invalidate {
@@ -223,17 +274,32 @@ sealed interface CachePlan {
     }
 
     static Invalidate of(Method specific, ParameterBindings bindings, List<Operation> operations, boolean optional) {
+      boolean needsRoot = false;
       boolean preContext = false;
       boolean postContext = false;
       boolean prePhase = false;
       boolean postPhase = false;
+      boolean postReadsArguments = false;
       for (Operation operation : operations) {
+        needsRoot |= operation.referencesRoot();
         preContext |= operation.needsPreContext();
         postContext |= operation.needsPostContext();
         prePhase |= operation.phase() != Phase.AFTER_BODY;
         postPhase |= operation.phase() != Phase.BEFORE_BODY;
+        postReadsArguments |= operation.phase() == Phase.AFTER_BODY && operation.readsArgumentsAfterBody();
       }
-      return new Invalidate(specific, bindings, operations, preContext, postContext, prePhase, postPhase, optional);
+      return new Invalidate(
+        specific,
+        bindings,
+        operations,
+        needsRoot,
+        preContext,
+        postContext,
+        prePhase,
+        postPhase,
+        postReadsArguments && bindings.mayContainArray(),
+        optional
+      );
     }
 
     /** The execution stage of one removal, decided once at resolution. */
@@ -296,16 +362,30 @@ sealed interface CachePlan {
         return new Operation(cache, policy, condition, phase, target);
       }
 
+      boolean referencesRoot() {
+        return condition.referencesRoot() || target.referencesRoot();
+      }
+
       boolean needsPreContext() {
         return switch (phase) {
-          case BEFORE_BODY -> condition.needsContext() || target.needsContext();
+          case BEFORE_BODY -> condition.needsGuardContext() || target.needsContext();
           case PRE_RESOLVE_POST_APPLY -> target.needsContext();
           case AFTER_BODY -> false;
         };
       }
 
       boolean needsPostContext() {
-        return phase == Phase.AFTER_BODY && (condition.needsContext() || target.needsContext());
+        return phase == Phase.AFTER_BODY && (condition.needsGuardContext() || target.needsContext());
+      }
+
+      /**
+       * Whether the after-body work reads the invocation arguments, so the arguments must be copied
+       * before the body can rewrite them in place.
+       *
+       * @return {@code true} when this operation reads an argument after the body returns
+       */
+      boolean readsArgumentsAfterBody() {
+        return condition.referencesInvocationContext() || target.readsArguments();
       }
 
       /**
@@ -352,10 +432,28 @@ sealed interface CachePlan {
       /** The mutually exclusive removal shapes one declaration can name. */
       sealed interface Target permits Target.All, Target.Single, Target.Each {
         /** Whether the target reads {@code #result}, so its phase cannot precede the body. */
-        boolean resultDependent();
+        default boolean resultDependent() {
+          return false;
+        }
 
         /** Whether resolving the target reads invocation state. */
-        boolean needsContext();
+        default boolean needsContext() {
+          return false;
+        }
+
+        /** Whether resolving the target reads {@code #root}. */
+        default boolean referencesRoot() {
+          return false;
+        }
+
+        /**
+         * Whether resolving the target reads the invocation arguments.
+         *
+         * @return {@code true} when the target reads at least one argument
+         */
+        default boolean readsArguments() {
+          return false;
+        }
 
         /**
          * Resolves the removal at one phase.
@@ -378,16 +476,6 @@ sealed interface CachePlan {
         /** The table-wide clear: every entry of the namespace. */
         enum All implements Target {
           INSTANCE;
-
-          @Override
-          public boolean resultDependent() {
-            return false;
-          }
-
-          @Override
-          public boolean needsContext() {
-            return false;
-          }
 
           @Override
           public Object resolve(
@@ -418,6 +506,16 @@ sealed interface CachePlan {
           }
 
           @Override
+          public boolean referencesRoot() {
+            return key.referencesRoot();
+          }
+
+          @Override
+          public boolean readsArguments() {
+            return key.readsArguments();
+          }
+
+          @Override
           public @Nullable Object resolve(
             Method specific,
             Object[] args,
@@ -445,6 +543,16 @@ sealed interface CachePlan {
           @Override
           public boolean needsContext() {
             return slot < 0 && expression.needsContext();
+          }
+
+          @Override
+          public boolean referencesRoot() {
+            return slot < 0 && expression.referencesRoot();
+          }
+
+          @Override
+          public boolean readsArguments() {
+            return slot >= 0 || expression.referencesInvocationContext();
           }
 
           @Override
@@ -479,6 +587,10 @@ sealed interface CachePlan {
            * resulting batch is stable. The cap turns an unbounded SpEL result into a fail-fast
            * declaration error instead of a large invalidation burst.
            *
+           * <p>An array is read reflectively, one element per removal: this runs once per declared
+           * batch invalidation, never on a read path, so the boxing {@link Array#get} charges per
+           * element buys one loop over every array shape.
+           *
            * @param encoding the namespace encoder
            * @param value    the array or iterable of raw keys
            * @param specific the method named in errors
@@ -487,51 +599,72 @@ sealed interface CachePlan {
            */
           private static List<String> expand(KeyEncoding encoding, Object value, Method specific) {
             if (value instanceof Iterable<?> iterable) {
-              Iterator<?> elements = iterable.iterator();
-              if (!elements.hasNext()) {
-                return List.of();
-              }
-              Object first = elements.next();
-              if (!elements.hasNext()) {
-                return first == null ? List.of() : List.of(encoding.encodeSingle(first));
-              }
-              Set<String> keys = new LinkedHashSet<>(
-                iterable instanceof Collection<?> collection
-                  ? CollectionSizing.capacity(Math.min(collection.size(), MAX_EACH_KEYS))
-                  : 16
-              );
-              if (first != null) {
-                keys.add(encoding.encodeSingle(first));
-              }
-              while (elements.hasNext()) {
-                Object element = elements.next();
-                if (element != null && keys.add(encoding.encodeSingle(element)) && keys.size() > MAX_EACH_KEYS) {
-                  throw tooManyKeys(specific);
-                }
-              }
-              return List.copyOf(keys);
+              return expandIterable(encoding, iterable, specific);
             }
             if (!value.getClass().isArray()) {
               throw new IllegalStateException(
                 "eachKey requires an array or Iterable, got " + value.getClass().getName()
               );
             }
-            int length = Array.getLength(value);
+            return expandArray(encoding, value, specific);
+          }
+
+          private static List<String> expandIterable(KeyEncoding encoding, Iterable<?> iterable, Method specific) {
+            Iterator<?> elements = iterable.iterator();
+            if (!elements.hasNext()) {
+              return List.of();
+            }
+            Object first = elements.next();
+            if (!elements.hasNext()) {
+              return first == null ? List.of() : List.of(encoding.encodeSingle(first));
+            }
+            Set<String> keys = new LinkedHashSet<>(
+              iterable instanceof Collection<?> collection
+                ? CollectionSizing.capacity(Math.min(collection.size(), MAX_EACH_KEYS))
+                : 16
+            );
+            addKey(keys, encoding, first, specific);
+            while (elements.hasNext()) {
+              addKey(keys, encoding, elements.next(), specific);
+            }
+            return List.copyOf(keys);
+          }
+
+          private static List<String> expandArray(KeyEncoding encoding, Object array, Method specific) {
+            int length = Array.getLength(array);
             if (length == 0) {
               return List.of();
             }
+            Object first = Array.get(array, 0);
             if (length == 1) {
-              Object element = Array.get(value, 0);
-              return element == null ? List.of() : List.of(encoding.encodeSingle(element));
+              return first == null ? List.of() : List.of(encoding.encodeSingle(first));
             }
             Set<String> keys = new LinkedHashSet<>(CollectionSizing.capacity(Math.min(length, MAX_EACH_KEYS)));
-            for (int i = 0; i < length; i++) {
-              Object element = Array.get(value, i);
-              if (element != null && keys.add(encoding.encodeSingle(element)) && keys.size() > MAX_EACH_KEYS) {
-                throw tooManyKeys(specific);
-              }
+            addKey(keys, encoding, first, specific);
+            for (int i = 1; i < length; i++) {
+              addKey(keys, encoding, Array.get(array, i), specific);
             }
             return List.copyOf(keys);
+          }
+
+          /**
+           * Adds one expanded key, skipping a null element and failing once the batch exceeds the cap.
+           *
+           * @param keys     the accumulating distinct keys
+           * @param encoding the namespace encoder
+           * @param element  the raw element, or {@code null}
+           * @param specific the method named in the error
+           * @throws IllegalStateException when the batch exceeds {@link #MAX_EACH_KEYS}
+           */
+          private static void addKey(
+            Set<String> keys,
+            KeyEncoding encoding,
+            @Nullable Object element,
+            Method specific
+          ) {
+            if (element != null && keys.add(encoding.encodeSingle(element)) && keys.size() > MAX_EACH_KEYS) {
+              throw tooManyKeys(specific);
+            }
           }
 
           private static IllegalStateException tooManyKeys(Method specific) {
@@ -548,9 +681,25 @@ sealed interface CachePlan {
    * The one read-policy shape every annotation read uses. {@code callerRunsLoader} keeps the
    * elected first-miss leader on the invocation thread, so {@code MethodInvocation.proceed()}
    * preserves the caller's transaction, security context and MDC.
+   *
+   * <p>A disabled soft window makes the stale policy {@link StalePolicy#RETURN}: the entry is
+   * served, but no load is scheduled. {@link StalePolicy#SOFT_REFRESH} would hand this method's
+   * loader to the refresh thread, and the method body may depend on the caller's transaction,
+   * security context or {@code ThreadLocal} — the exact state a background thread does not have.
+   *
+   * @param hardTtlMs    the lazy hard TTL override
+   * @param softTtlMs    the lazy soft TTL override
+   * @param softDisabled whether the declaration disabled the soft window outright
+   * @return the read policy
    */
-  static GetPolicy readPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs) {
-    return new GetPolicy(hardTtlMs, softTtlMs, StalePolicy.SOFT_REFRESH, true, true);
+  static GetPolicy readPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean softDisabled) {
+    return new GetPolicy(
+      hardTtlMs,
+      softTtlMs,
+      softDisabled ? StalePolicy.RETURN : StalePolicy.SOFT_REFRESH,
+      true,
+      true
+    );
   }
 
   /**
@@ -564,10 +713,29 @@ sealed interface CachePlan {
      * before the body, so a deferred removal that uses one runs after the body and against the one
      * post-body context instead of a pre-body snapshot.
      */
-    boolean resultDependent();
+    default boolean resultDependent() {
+      return false;
+    }
 
     /** Whether resolution needs a SpEL context. */
-    boolean needsContext();
+    default boolean needsContext() {
+      return false;
+    }
+
+    /** Whether resolving this key reads {@code #root}. */
+    default boolean referencesRoot() {
+      return false;
+    }
+
+    /**
+     * Whether resolving this key reads the invocation arguments, so a deferred resolution must see
+     * the caller's values rather than an array the method body may have rewritten in place.
+     *
+     * @return {@code true} when the key reads at least one argument
+     */
+    default boolean readsArguments() {
+      return false;
+    }
 
     /**
      * The physical key, or {@code null} when the selected value is {@code null}.
@@ -587,6 +755,15 @@ sealed interface CachePlan {
     String resolve(Object[] args, @Nullable ZetaEvaluationContext context);
 
     static Key of(KeyEncoding encoding, Method method, CompiledExpression compiled, ParameterBindings bindings) {
+      if (encoding.format() == KeyFormat.PLAIN && (compiled.absent() || compiled.wholeRootArgs())) {
+        throw new IllegalStateException(
+          "PLAIN namespace '" +
+            encoding.namespace() +
+            "' cannot use a default key on " +
+            method +
+            "; declare one explicit key or use TYPED"
+        );
+      }
       String constantKey = constantKeyOf(encoding, method, compiled);
       if (constantKey != null) {
         return new Constant(constantKey);
@@ -596,20 +773,6 @@ sealed interface CachePlan {
         return new SingleArgument(encoding, method, index, compiled);
       }
       if (compiled.absent() || compiled.wholeRootArgs()) {
-        if (encoding.format() == KeyFormat.PLAIN) {
-          String reason = method.isVarArgs()
-            ? "cannot encode a varargs argument list"
-            : "cannot use a multi-argument default key";
-          throw new IllegalStateException(
-            "PLAIN namespace '" +
-              encoding.namespace() +
-              "' " +
-              reason +
-              " on " +
-              method +
-              "; declare one explicit key or use TYPED"
-          );
-        }
         return new DefaultArguments(encoding, method, compiled);
       }
       return new Expression(encoding, method, compiled);
@@ -658,16 +821,6 @@ sealed interface CachePlan {
     /** A physical key folded once at resolution. */
     record Constant(String physicalKey) implements Key {
       @Override
-      public boolean resultDependent() {
-        return false;
-      }
-
-      @Override
-      public boolean needsContext() {
-        return false;
-      }
-
-      @Override
       public @Nullable String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
         return physicalKey;
       }
@@ -686,13 +839,8 @@ sealed interface CachePlan {
       CompiledExpression expression
     ) implements Key {
       @Override
-      public boolean resultDependent() {
-        return false;
-      }
-
-      @Override
-      public boolean needsContext() {
-        return false;
+      public boolean readsArguments() {
+        return true;
       }
 
       @Override
@@ -720,22 +868,14 @@ sealed interface CachePlan {
     /** The canonical argument-list key: every parameter contributes, in order. */
     record DefaultArguments(KeyEncoding encoding, Method method, CompiledExpression expression) implements Key {
       @Override
-      public boolean resultDependent() {
-        return false;
-      }
-
-      @Override
-      public boolean needsContext() {
-        return false;
+      public boolean readsArguments() {
+        return true;
       }
 
       @Override
       public @Nullable String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
-        for (Object argument : args) {
-          if (argument == null) {
-            return null;
-          }
-        }
+        // One pass encodes the arguments and reports a null top-level element; only the failure
+        // path re-scans to name the offending position.
         return encoding.encodeArgs(args);
       }
 
@@ -764,6 +904,16 @@ sealed interface CachePlan {
       @Override
       public boolean needsContext() {
         return expression.needsContext();
+      }
+
+      @Override
+      public boolean referencesRoot() {
+        return expression.referencesRoot();
+      }
+
+      @Override
+      public boolean readsArguments() {
+        return expression.referencesInvocationContext();
       }
 
       @Override
@@ -797,20 +947,44 @@ sealed interface CachePlan {
     /** The disable sentinel: a soft window is skipped where allowed, otherwise the default is used. */
     long DISABLE = -1L;
 
-    boolean isConstant();
+    default boolean isConstant() {
+      return false;
+    }
 
     /** Whether evaluating this TTL reads invocation state, so a phase context is required. */
-    boolean needsContext();
+    default boolean needsContext() {
+      return false;
+    }
 
-    /** Whether this is the constant {@link Long#MAX_VALUE} (permanent). */
-    boolean isPermanent();
+    /** Whether evaluating this TTL reads {@code #root}. */
+    default boolean referencesRoot() {
+      return false;
+    }
+
+    /**
+     * Whether this TTL is the constant {@link #DISABLE} sentinel. A dynamic expression may still
+     * evaluate to it, so only a folded constant answers {@code true}.
+     *
+     * @return {@code true} for a constant {@code -1}
+     */
+    default boolean isDisabled() {
+      return false;
+    }
 
     /** Whether this TTL reads {@code #result}. */
-    boolean resultDependent();
+    default boolean resultDependent() {
+      return false;
+    }
 
-    /** This instance when it is constant, else {@code null}. */
+    /**
+     * This TTL as a supplier evaluated without a per-invocation context, or {@code null} when the
+     * expression reads invocation state. A constant always answers itself, so a plan whose TTLs are
+     * context-free can prebuild its policy instead of allocating a context-bound supplier.
+     *
+     * @return the context-free supplier, or {@code null}
+     */
     @Nullable
-    LongSupplier constantSupplier();
+    LongSupplier staticSupplier();
 
     /**
      * Evaluate this TTL against the context of the current phase. A constant returns its folded
@@ -963,22 +1137,12 @@ sealed interface CachePlan {
       }
 
       @Override
-      public boolean needsContext() {
-        return false;
+      public boolean isDisabled() {
+        return millis == DISABLE;
       }
 
       @Override
-      public boolean isPermanent() {
-        return millis == Long.MAX_VALUE;
-      }
-
-      @Override
-      public boolean resultDependent() {
-        return false;
-      }
-
-      @Override
-      public @Nullable LongSupplier constantSupplier() {
+      public @Nullable LongSupplier staticSupplier() {
         return this;
       }
 
@@ -994,20 +1158,20 @@ sealed interface CachePlan {
     }
 
     /** A compiled expression evaluated lazily against the current phase's context. */
-    record Dynamic(CompiledExpression expression, String role, Method method, boolean disableAllowed) implements Ttl {
-      @Override
-      public boolean isConstant() {
-        return false;
-      }
-
+    record Dynamic(
+      CompiledExpression expression,
+      String role,
+      Method method,
+      boolean disableAllowed
+    ) implements Ttl, LongSupplier {
       @Override
       public boolean needsContext() {
         return expression.needsContext();
       }
 
       @Override
-      public boolean isPermanent() {
-        return false;
+      public boolean referencesRoot() {
+        return expression.referencesRoot();
       }
 
       @Override
@@ -1016,13 +1180,18 @@ sealed interface CachePlan {
       }
 
       @Override
-      public @Nullable LongSupplier constantSupplier() {
-        return null;
+      public @Nullable LongSupplier staticSupplier() {
+        return expression.needsContext() ? null : this;
+      }
+
+      @Override
+      public long getAsLong() {
+        return evaluate(null);
       }
 
       @Override
       public long evaluate(@Nullable ZetaEvaluationContext context) {
-        Number value = expression.getValue(context, Number.class);
+        Number value = expression.getNumber(context);
         return value == null ? 0L : toMillis(value);
       }
 
@@ -1033,7 +1202,7 @@ sealed interface CachePlan {
        * @return the folded millisecond value
        */
       long foldValue() {
-        Number value = expression.getValue(null, Number.class);
+        Number value = expression.getNumber(null);
         if (value == null) {
           throw invalidValue("null", "must be an integral number of milliseconds");
         }

@@ -61,6 +61,75 @@ class CompiledExpressionTest {
     return result;
   }
 
+  @SuppressWarnings("unused")
+  private String flagged(String id, boolean flag) {
+    return id;
+  }
+
+  @SuppressWarnings("unused")
+  private String boxedFlagged(String id, Boolean flag) {
+    return id;
+  }
+
+  @Test
+  @DisplayName("a parameter null check answers from the argument slot without a guard context")
+  void parameterNullCheckIsDirect() {
+    CompiledExpression guard = compiled("#id != null");
+
+    assertThat(guard.needsGuardContext()).isFalse();
+    assertThat(guard.evalAdmission(new Object[] { "x" }, null)).isTrue();
+    assertThat(guard.evalAdmission(new Object[] { null }, null)).isFalse();
+    assertThat(guard.evalVeto(new Object[] { "x" }, null)).isTrue();
+    assertThat(guard.evalVeto(new Object[] { null }, null)).isFalse();
+  }
+
+  @Test
+  @DisplayName("a parameter equality check admits exactly the null argument")
+  void parameterNullEqualityIsDirect() {
+    CompiledExpression guard = compiled("#p0 == null");
+
+    assertThat(guard.needsGuardContext()).isFalse();
+    assertThat(guard.evalAdmission(new Object[] { null }, null)).isTrue();
+    assertThat(guard.evalAdmission(new Object[] { "x" }, null)).isFalse();
+  }
+
+  @Test
+  @DisplayName("a boolean parameter guard and its negation answer from the argument slot")
+  void booleanParameterGuardIsDirect() {
+    CompiledExpression positive = on("#flag", flaggedMethod());
+    CompiledExpression negative = on("!#flag", flaggedMethod());
+    CompiledExpression conjunctive = on("#flag && #id != null", flaggedMethod());
+
+    assertThat(positive.needsGuardContext()).isFalse();
+    assertThat(positive.evalAdmission(new Object[] { "x", true }, null)).isTrue();
+    assertThat(positive.evalAdmission(new Object[] { "x", false }, null)).isFalse();
+
+    assertThat(negative.needsGuardContext()).isFalse();
+    assertThat(negative.evalAdmission(new Object[] { "x", false }, null)).isTrue();
+    assertThat(negative.evalAdmission(new Object[] { "x", true }, null)).isFalse();
+
+    assertThat(conjunctive.needsGuardContext()).isFalse();
+    assertThat(conjunctive.evalAdmission(new Object[] { "x", true }, null)).isTrue();
+    assertThat(conjunctive.evalAdmission(new Object[] { null, true }, null)).isFalse();
+    assertThat(conjunctive.evalAdmission(new Object[] { "x", false }, null)).isFalse();
+  }
+
+  @Test
+  @DisplayName("a guard outside the parameter-comparison shapes keeps the SpEL path")
+  void otherGuardsStayOnSpel() {
+    assertThat(compiled("#id.length() > 0").needsGuardContext()).isTrue();
+    assertThat(compiled("#id != null && #id.length() > 0").needsGuardContext()).isTrue();
+    assertThat(compiled("true").needsGuardContext()).isFalse();
+  }
+
+  @Test
+  @DisplayName("a numeric result is read without a type-descriptor conversion")
+  void numberResultIsReadDirectly() {
+    assertThat(compiled("1000").getNumber(null).longValue()).isEqualTo(1_000L);
+    assertThat(compiled("'2000'").getNumber(null).longValue()).isEqualTo(2_000L);
+    assertThat(CompiledExpression.ABSENT.getNumber(null)).isNull();
+  }
+
   @Test
   @DisplayName("a null, empty or whitespace-only attribute is absent, not a parse failure")
   void emptyIsAbsent() {
@@ -198,7 +267,7 @@ class CompiledExpressionTest {
         SUPPORT.emptyContext(),
         "key",
         method,
-        ParameterBindings.of(method, null),
+        ParameterBindings.of(method.getDeclaringClass(), method, null),
         true
       )
     )
@@ -213,7 +282,7 @@ class CompiledExpressionTest {
         SUPPORT.emptyContext(),
         "key",
         method,
-        ParameterBindings.of(method, null),
+        ParameterBindings.of(method.getDeclaringClass(), method, null),
         true
       ).absent()
     ).isFalse();
@@ -224,7 +293,7 @@ class CompiledExpressionTest {
         SUPPORT.emptyContext(),
         "key",
         method,
-        ParameterBindings.of(method, null),
+        ParameterBindings.of(method.getDeclaringClass(), method, null),
         true
       ).absent()
     ).isFalse();
@@ -235,10 +304,21 @@ class CompiledExpressionTest {
         SUPPORT.emptyContext(),
         "unless",
         method,
-        ParameterBindings.of(method, null),
+        ParameterBindings.of(method.getDeclaringClass(), method, null),
         true
       ).absent()
     ).isFalse();
+  }
+
+  @Test
+  @DisplayName("only expressions that read the invocation root ask for a root object")
+  void rootReferenceIsRecordedForTheAllocationFastPath() {
+    assertThat(compiled("#p0").referencesRoot()).isFalse();
+    assertThat(compiled("#p0.length()").referencesRoot()).isFalse();
+    assertThat(compiled("#root.args").referencesRoot()).isTrue();
+    assertThat(compiled("#this").referencesRoot()).isTrue();
+    assertThat(compiled("id").referencesRoot()).isTrue();
+    assertThat(compiled("#p0").referencesInvocationContext()).as("a parameter still needs a context").isTrue();
   }
 
   @Test
@@ -378,7 +458,19 @@ class CompiledExpressionTest {
   }
 
   private ParameterBindings bindings(Method target) {
-    return ParameterBindings.of(target, parameterNames.getParameterNames(target));
+    return ParameterBindings.of(target.getDeclaringClass(), target, parameterNames.getParameterNames(target));
+  }
+
+  private Method flaggedMethod() {
+    try {
+      return CompiledExpressionTest.class.getDeclaredMethod("flagged", String.class, boolean.class);
+    } catch (NoSuchMethodException missing) {
+      throw new AssertionError(missing);
+    }
+  }
+
+  private CompiledExpression on(String raw, Method target) {
+    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "condition", target, bindings(target), false);
   }
 
   private CompiledExpression compiled(String raw) {

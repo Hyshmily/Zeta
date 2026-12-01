@@ -72,7 +72,7 @@ class ZetaEvaluationContextTest {
   }
 
   private ParameterBindings bindings(Method method) {
-    return ParameterBindings.of(method, parameterNames.getParameterNames(method));
+    return ParameterBindings.of(Fixture.class, method, parameterNames.getParameterNames(method));
   }
 
   private ZetaEvaluationContext context() {
@@ -80,7 +80,11 @@ class ZetaEvaluationContextTest {
   }
 
   private ZetaEvaluationContext context(Method method, Object[] args, ZetaEvaluationContext.ExpressionSupport support) {
-    return ZetaEvaluationContext.create(target, Fixture.class, method, args, bindings(method), null, support);
+    return ZetaEvaluationContext.create(target, Fixture.class, method, args, bindings(method), null, support, true);
+  }
+
+  private static ZetaEvaluationContext.Root root(ZetaEvaluationContext context) {
+    return (ZetaEvaluationContext.Root) context.getRootObject().getValue();
   }
 
   private Object evaluate(String expression) {
@@ -98,7 +102,7 @@ class ZetaEvaluationContextTest {
     assertThat(parser.parseExpression("#root.args[1]").getValue(context)).isEqualTo(7);
     assertThat(parser.parseExpression("#root.target").getValue(context)).isSameAs(target);
     assertThat(parser.parseExpression("#root.targetClass").getValue(context)).isSameAs(Fixture.class);
-    assertThat(context.root()).isSameAs(context.getRootObject().getValue());
+    assertThat(root(context)).isSameAs(context.getRootObject().getValue());
   }
 
   @Test
@@ -113,21 +117,50 @@ class ZetaEvaluationContextTest {
   }
 
   @Test
-  @DisplayName("withResult binds #result without replacing the root")
+  @DisplayName("bindResult binds #result without replacing the root")
   void bindResultBindsResult() {
-    ZetaEvaluationContext context = context().withResult("loaded");
+    ZetaEvaluationContext context = context().bindResult("loaded");
 
     assertThat(parser.parseExpression("#result").getValue(context)).isEqualTo("loaded");
     assertThat(parser.parseExpression("#root.methodName").getValue(context)).isEqualTo("find");
   }
 
   @Test
-  @DisplayName("withResult(null) binds a null result")
+  @DisplayName("bindResult(null) binds a null result")
   void bindResultBindsNull() {
-    ZetaEvaluationContext context = context().withResult(null);
+    ZetaEvaluationContext context = context().bindResult(null);
 
     assertThat(parser.parseExpression("#result").getValue(context)).isNull();
     assertThat(parser.parseExpression("#root.methodName").getValue(context)).isEqualTo("find");
+  }
+
+  @Test
+  @DisplayName("a context that needs no root reports TypedValue.NULL and still resolves parameters")
+  void rootIsOmittedWhenNoExpressionReadsIt() {
+    ZetaEvaluationContext context = ZetaEvaluationContext.create(
+      target,
+      Fixture.class,
+      method,
+      arguments,
+      bindings(method),
+      null,
+      support,
+      false
+    );
+
+    assertThat(context.getRootObject()).isSameAs(org.springframework.expression.TypedValue.NULL);
+    assertThat(parser.parseExpression("#id").getValue(context)).isEqualTo("ACME");
+    assertThat(parser.parseExpression("#result").getValue(context)).isNull();
+  }
+
+  @Test
+  @DisplayName("a result-only context resolves #result and leaves every other variable unbound")
+  void resultOnlyContextResolvesTheResult() {
+    ZetaEvaluationContext context = ZetaEvaluationContext.forResult("loaded", support);
+
+    assertThat(parser.parseExpression("#result").getValue(context)).isEqualTo("loaded");
+    assertThat(parser.parseExpression("#id").getValue(context)).isNull();
+    assertThat(context.getRootObject()).isSameAs(org.springframework.expression.TypedValue.NULL);
   }
 
   @Test
@@ -168,13 +201,13 @@ class ZetaEvaluationContextTest {
   void getArgsReturnsACopy() {
     ZetaEvaluationContext context = context();
 
-    Object[] exposed = context.root().getArgs();
+    Object[] exposed = root(context).getArgs();
     assertThat(exposed).isNotSameAs(arguments);
 
     exposed[0] = "mutated";
 
     assertThat(arguments[0]).isEqualTo("ACME");
-    assertThat(context.root().getArgs()[0]).isEqualTo("ACME");
+    assertThat(root(context).getArgs()[0]).isEqualTo("ACME");
   }
 
   @Test
@@ -184,7 +217,7 @@ class ZetaEvaluationContextTest {
     Object[] noArgs = new Object[0];
     ZetaEvaluationContext context = context(empty, noArgs, support);
 
-    assertThat(context.root().getArgs()).isSameAs(noArgs);
+    assertThat(root(context).getArgs()).isSameAs(noArgs);
   }
 
   @Test
@@ -247,9 +280,10 @@ class ZetaEvaluationContextTest {
       Fixture.class,
       join,
       args,
-      ParameterBindings.of(join, names),
+      ParameterBindings.of(Fixture.class, join, names),
       null,
-      support
+      support,
+      true
     );
   }
 }

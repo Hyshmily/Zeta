@@ -26,6 +26,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
@@ -73,7 +74,7 @@ class ZetaCacheAdvisorTest {
   void setUp() {
     zeta = mock(Zeta.class);
     resolver = new PlanResolver(null);
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver);
     advisor = new ZetaCacheAdvisor(resolver);
     advisor.setAdvice(interceptor);
   }

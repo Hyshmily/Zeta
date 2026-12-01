@@ -32,6 +32,7 @@ import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.support.DefaultKey;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
@@ -67,7 +68,7 @@ class AnnotationExtensionsTest {
   void setUp() {
     zeta = mock(Zeta.class);
     resolver = new PlanResolver(null);
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver);
     when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
@@ -617,6 +618,36 @@ class AnnotationExtensionsTest {
     assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(60_000L);
   }
 
+  @Target(ElementType.TYPE)
+  @Retention(RetentionPolicy.RUNTIME)
+  @ZetaConfig(cache = "first")
+  @interface FirstConfig {}
+
+  @Target(ElementType.TYPE)
+  @Retention(RetentionPolicy.RUNTIME)
+  @ZetaConfig(cache = "second")
+  @interface SecondConfig {}
+
+  @FirstConfig
+  @SecondConfig
+  static class ConflictingComposedConfig {
+
+    @ZetaCached(key = "#p0")
+    public String load(String id) {
+      return id;
+    }
+  }
+
+  @Test
+  @DisplayName("two composed @ZetaConfig declarations at the same distance must agree")
+  void conflictingComposedConfigsFail() {
+    Throwable thrown = catchThrowable(() -> proxy(new ConflictingComposedConfig()));
+
+    assertThat(rootCause(thrown))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("conflicting @ZetaConfig.cache");
+  }
+
   @ZetaConfig(cache = "class-cache", hardTtl = "60000")
   static class MethodOverrideService {
 
@@ -774,7 +805,7 @@ class AnnotationExtensionsTest {
   @DisplayName("a put failure after the body is logged and the value is returned")
   void putFailureDoesNotFailTheCaller() {
     doThrow(new IllegalStateException("cache down")).when(zeta).put(anyString(), any(), any(PutPolicy.class));
-    PutFailureService service = proxy(new PutFailureService(), new ZetaCacheInterceptor(zeta, resolver));
+    PutFailureService service = proxy(new PutFailureService(), new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver));
 
     assertThat(service.save("42")).isEqualTo("saved-42");
   }

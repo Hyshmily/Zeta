@@ -15,19 +15,20 @@
  */
 package io.github.hyshmily.zeta.annotation.support;
 
-import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import java.io.Serializable;
 import java.lang.reflect.Array;
 import java.lang.reflect.Method;
 import java.util.*;
 import org.jspecify.annotations.Nullable;
+import org.springframework.core.ResolvableType;
 
 /**
  * Immutable parameter slot table that a plan's SpEL lookups resolve against, mapping every legal
  * variable name to its zero-based argument index.
  *
- * <p>The table is built once per plan. A lookup is a single map read, and a varargs tail is read
+ * <p>The table is built once per plan. A lookup is one probe into a power-of-two open-addressed
+ * array — no {@code Map} indirection and no {@code Integer} boxing — and a varargs tail is read
  * back as the array type declared by the method so a key written against {@code #ids} sees every
  * element rather than only the first one.
  *
@@ -44,9 +45,21 @@ public final class ParameterBindings {
 
   /** The shared zero-argument array used where an invocation has no arguments. */
   public static final Object[] EMPTY_ARGS = new Object[0];
-  private static final ParameterBindings EMPTY = new ParameterBindings(Map.of(), 0, false, null, false);
+  private static final String[] EMPTY_NAMES = new String[0];
+  private static final int[] EMPTY_INDICES = new int[0];
+  private static final ParameterBindings EMPTY = new ParameterBindings(
+    EMPTY_NAMES,
+    EMPTY_INDICES,
+    0,
+    0,
+    false,
+    null,
+    false
+  );
 
-  private final Map<String, Integer> slots;
+  private final String[] slotNames;
+  private final int[] slotIndices;
+  private final int slotMask;
   private final int parameterCount;
   private final boolean hasParameterNames;
 
@@ -59,20 +72,26 @@ public final class ParameterBindings {
   /**
    * Creates an immutable parameter binding table.
    *
-   * @param slots             the immutable map from variable name to zero-based slot index
+   * @param slotNames         the open-addressed name array, a {@code null} element marking a free slot
+   * @param slotIndices       the slot index parallel to {@code slotNames}
+   * @param slotMask          {@code slotNames.length - 1}, or {@code 0} for the empty table
    * @param parameterCount    the number of declared method parameters
    * @param hasParameterNames whether discovered parameter names were available
    * @param varargsTailType   the declared array type of the varargs tail, or {@code null}
    * @param mayContainArray   whether a declared parameter type can receive an array argument
    */
   private ParameterBindings(
-    Map<String, Integer> slots,
+    String[] slotNames,
+    int[] slotIndices,
+    int slotMask,
     int parameterCount,
     boolean hasParameterNames,
     @Nullable Class<?> varargsTailType,
     boolean mayContainArray
   ) {
-    this.slots = slots;
+    this.slotNames = slotNames;
+    this.slotIndices = slotIndices;
+    this.slotMask = slotMask;
     this.parameterCount = parameterCount;
     this.hasParameterNames = hasParameterNames;
     this.varargsTailType = varargsTailType;
@@ -84,23 +103,35 @@ public final class ParameterBindings {
    *
    * <p>The declared parameter types also decide whether an argument can ever be an array: an array
    * is assignable to another array type, {@link Object}, {@link Cloneable} or {@link Serializable}
-   * and to nothing else, so any other declared type rules it out. Erasure makes this exact in both
-   * directions — a type variable widens to its bound (usually {@code Object}), and a varargs tail
-   * is declared as its component array.
+   * and to nothing else, so any other declared type rules it out. Erasure alone is too coarse for an
+   * inherited method declared with a type variable: a {@code findById(ID)} on a generic parent
+   * erases to {@code Object} even when every implementation specializes it to {@code Long}. A
+   * parameter erased to one of the three array-compatible types is therefore resolved against
+   * {@code beanClass}, and only an array (or an unresolved type variable) marks the signature as
+   * possibly carrying an array.
    *
+   * @param beanClass      the class whose type arguments resolve the method's generic parameters
    * @param method         the group's most-specific method
    * @param parameterNames the discovered parameter names, or {@code null} when unavailable
    * @return the immutable slot table
    */
-  public static ParameterBindings of(Method method, String@Nullable [] parameterNames) {
-    Objects.requireNonNull(method, "method must not be null");
+  public static ParameterBindings of(Class<?> beanClass, Method method, String@Nullable [] parameterNames) {
     int count = method.getParameterCount();
     if (count == 0) {
       return EMPTY;
     }
 
-    // Writes are at most the discovered name plus #pN and #aN for each parameter.
-    Map<String, Integer> slots = new HashMap<>(CollectionSizing.capacity(count * (parameterNames != null ? 3 : 2)));
+    // Writes are at most the discovered name plus #pN and #aN for each parameter. The table stays
+    // at most half full, so a probe for an absent name always meets a free slot.
+    int maxEntries = count * (parameterNames != null ? 3 : 2);
+    int capacity = 1;
+    while (capacity < maxEntries * 2) {
+      capacity <<= 1;
+    }
+    String[] names = new String[capacity];
+    int[] indices = new int[capacity];
+    int mask = capacity - 1;
+
     if (parameterNames != null) {
       int limit = Math.min(count, parameterNames.length);
       for (int i = 0; i < limit; i++) {
@@ -111,25 +142,56 @@ public final class ParameterBindings {
         if (name == null || isContextVariable(name) || CompiledExpression.argumentIndex(name) >= 0) {
           continue;
         }
-        slots.put(name, i);
+        putSlot(names, indices, mask, name, i);
       }
     }
     for (int i = 0; i < count; i++) {
-      Integer slot = i;
-      slots.put("p" + i, slot);
-      slots.put("a" + i, slot);
+      putSlot(names, indices, mask, "p" + i, i);
+      putSlot(names, indices, mask, "a" + i, i);
     }
 
     Class<?>[] parameterTypes = method.getParameterTypes();
     boolean mayContainArray = false;
-    for (Class<?> type : parameterTypes) {
-      if (type.isArray() || type == Object.class || type == Cloneable.class || type == Serializable.class) {
+    for (int i = 0; i < count; i++) {
+      Class<?> type = parameterTypes[i];
+      if (type.isArray()) {
         mayContainArray = true;
         break;
       }
+      if (type == Object.class || type == Cloneable.class || type == Serializable.class) {
+        Class<?> resolved = ResolvableType.forMethodParameter(method, i, beanClass).resolve(type);
+        if (
+          resolved.isArray() ||
+          resolved == Object.class ||
+          resolved == Cloneable.class ||
+          resolved == Serializable.class
+        ) {
+          mayContainArray = true;
+          break;
+        }
+      }
     }
     Class<?> tailType = method.isVarArgs() ? parameterTypes[count - 1] : null;
-    return new ParameterBindings(Map.copyOf(slots), count, parameterNames != null, tailType, mayContainArray);
+    return new ParameterBindings(names, indices, mask, count, parameterNames != null, tailType, mayContainArray);
+  }
+
+  /**
+   * Enters one name in the open-addressed table, probing until the name or a free slot is found.
+   *
+   * @param names   the name array
+   * @param indices the parallel slot-index array
+   * @param mask    {@code names.length - 1}
+   * @param name    the variable name
+   * @param slot    the zero-based parameter index it addresses
+   */
+  private static void putSlot(String[] names, int[] indices, int mask, String name, int slot) {
+    int hash = name.hashCode();
+    int index = (hash ^ (hash >>> 16)) & mask;
+    while (names[index] != null && !names[index].equals(name)) {
+      index = (index + 1) & mask;
+    }
+    names[index] = name;
+    indices[index] = slot;
   }
 
   /**
@@ -169,9 +231,21 @@ public final class ParameterBindings {
    * @return the zero-based slot index, or {@code -1} if unbound
    */
   public int slotOf(String variable) {
-    Objects.requireNonNull(variable, "variable must not be null");
-    Integer slot = slots.get(variable);
-    return slot != null ? slot : -1;
+    if (slotNames.length == 0) {
+      return -1;
+    }
+    int hash = variable.hashCode();
+    int index = (hash ^ (hash >>> 16)) & slotMask;
+    while (true) {
+      String candidate = slotNames[index];
+      if (candidate == null) {
+        return -1;
+      }
+      if (candidate == variable || candidate.equals(variable)) {
+        return slotIndices[index];
+      }
+      index = (index + 1) & slotMask;
+    }
   }
 
   /**
@@ -182,13 +256,11 @@ public final class ParameterBindings {
    * @return the resolved argument value, or {@code null} if unbound or absent
    */
   public @Nullable Object resolve(String variable, Object[] args) {
-    Objects.requireNonNull(variable, "variable must not be null");
-    Objects.requireNonNull(args, "args must not be null");
-    Integer slot = slots.get(variable);
-    if (slot == null) {
+    int slot = slotOf(variable);
+    if (slot < 0) {
       return null;
     }
-    
+
     Class<?> tailType = varargsTailType;
     if (tailType != null && slot == parameterCount - 1) {
       return varargsTail(tailType, parameterCount, args, slot);
@@ -206,16 +278,26 @@ public final class ParameterBindings {
    * @return {@code args} unchanged when already packed, otherwise a packed copy
    */
   public static Object[] pack(Method method, Object[] args) {
-    Objects.requireNonNull(method, "method must not be null");
-    Objects.requireNonNull(args, "args must not be null");
+    return pack(method.getParameterTypes(), method.isVarArgs(), args);
+  }
 
-    int count = method.getParameterCount();
+  /**
+   * Adapts an invocation argument array to the packed shape required by {@link Method#invoke} using
+   * a signature already resolved by the caller, so a repeated refresh pays neither the
+   * {@code getParameterTypes()} clone nor the varargs check.
+   *
+   * @param types   the declared parameter types
+   * @param varArgs whether the method is varargs
+   * @param args    the invocation arguments as reported by the proxy
+   * @return {@code args} unchanged when already packed, otherwise a packed copy
+   */
+  public static Object[] pack(Class<?>[] types, boolean varArgs, Object[] args) {
+    int count = types.length;
     if (count == 0) {
       return args.length == 0 ? args : EMPTY_ARGS;
     }
 
-    Class<?>[] types = method.getParameterTypes();
-    if (!method.isVarArgs()) {
+    if (!varArgs) {
       if (args.length == count) {
         return adaptFixed(args, types, count);
       }
@@ -247,7 +329,6 @@ public final class ParameterBindings {
    * @return the argument in the declared array shape, or {@code arg} unchanged if no adaptation applies
    */
   public static @Nullable Object adaptArgument(Class<?> expectedType, @Nullable Object arg) {
-    Objects.requireNonNull(expectedType, "expectedType must not be null");
     if (arg == null || !expectedType.isArray() || expectedType.isInstance(arg) || !(arg instanceof Object[] erased)) {
       return arg;
     }
@@ -282,7 +363,6 @@ public final class ParameterBindings {
    * @return {@code args} unchanged when no array element is present, otherwise a defensive snapshot
    */
   public static Object[] snapshot(Object[] args) {
-    Objects.requireNonNull(args, "args must not be null");
     boolean arrayPresent = false;
     boolean nested = false;
     for (Object argument : args) {

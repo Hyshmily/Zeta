@@ -180,6 +180,64 @@ class KeyEncodingTest {
     assertThat(decoder.decode("other:42")).isNull();
   }
 
+  @Test
+  @DisplayName("only the canonical text the encoder writes decodes")
+  void nonCanonicalScalarsAreRejected() {
+    String prefix = "cache\u0000";
+
+    assertThat(typed(int.class).decode(prefix + "[I:+5]")).isNull();
+    assertThat(typed(int.class).decode(prefix + "[I:05]")).isNull();
+    assertThat(typed(int.class).decode(prefix + "[I:-0]")).isNull();
+    assertThat(typed(int.class).decode(prefix + "[I:2147483648]")).isNull();
+    assertThat(typed(long.class).decode(prefix + "[J:1_000]")).isNull();
+    assertThat(typed(long.class).decode(prefix + "[J:9223372036854775808]")).isNull();
+    assertThat(typed(long.class).decode(prefix + "[J:-9223372036854775809]")).isNull();
+    assertThat(typed(short.class).decode(prefix + "[S:40000]")).isNull();
+    assertThat(typed(BigInteger.class).decode(prefix + "[N:+1]")).isNull();
+    assertThat(typed(BigInteger.class).decode(prefix + "[N:-0]")).isNull();
+    assertThat(typed(BigDecimal.class).decode(prefix + "[E:1e3]")).isNull();
+    assertThat(typed(BigDecimal.class).decode(prefix + "[E:+1]")).isNull();
+    assertThat(
+      typed(UUID.class).decode(prefix + "[U:" + UUID_VALUE.toString().toUpperCase(java.util.Locale.ROOT) + "]")
+    ).isNull();
+    assertThat(typed(String.class).decode(prefix + "[s05:abcde]")).isNull();
+  }
+
+  @Test
+  @DisplayName("the canonical extremes still round-trip")
+  void canonicalExtremesRoundTrip() {
+    assertRoundTrip(long.class, Long.MIN_VALUE);
+    assertRoundTrip(long.class, Long.MAX_VALUE);
+    assertRoundTrip(int.class, Integer.MIN_VALUE);
+    assertRoundTrip(int.class, 0);
+    assertThat(typed(long.class).decode("cache\u0000[J:-0]")).isNull();
+    assertThat(typed(char.class).decode("cache\u0000[c1:ab]")).isNull();
+  }
+
+  @Test
+  @DisplayName("a PLAIN single value appends the scalar text without a type tag")
+  void plainSingleScalar() {
+    KeyEncoding plain = new KeyEncoding("users", KeyFormat.PLAIN);
+    KeyEncoding typed = new KeyEncoding("users", KeyFormat.TYPED);
+
+    assertThat(plain.encodeSingle(42L)).isEqualTo("users:42");
+    assertThat(plain.encodeSingle(42)).isEqualTo("users:42");
+    assertThat(plain.encodeSingle("42")).isEqualTo("users:42");
+    assertThat(typed.encodeSingle(42L)).isEqualTo("users\u0000[J:42]");
+    assertThat(typed.encodeSingle(42)).isEqualTo("users\u0000[I:42]");
+  }
+
+  @Test
+  @DisplayName("a PLAIN single value that is an array keys by content, not by identity hash")
+  void plainArrayKeyIsContentBased() {
+    KeyEncoding users = new KeyEncoding("users", KeyFormat.PLAIN);
+
+    assertThat(users.encodeSingle(new int[] { 1, 2 })).isEqualTo("users:[aI[I:1,I:2]]");
+    assertThat(users.encodeSingle(new int[] { 1, 2 })).isEqualTo(users.encodeSingle(new int[] { 1, 2 }));
+    assertThat(users.encodeSingle(new int[] { 1, 2 })).isNotEqualTo(users.encodeSingle(new int[] { 2, 1 }));
+    assertThat(users.encodeSingle("42")).isEqualTo("users:42");
+  }
+
   /** A user-defined value a default key can only render through its {@code toString()}. */
   private record Dto(int id) {}
 

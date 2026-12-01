@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.annotation;
 
 import io.github.hyshmily.zeta.annotation.support.CompiledExpression;
 import io.github.hyshmily.zeta.annotation.support.KeyEncoding;
-import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
@@ -90,9 +89,9 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
     PlanResolver resolver,
     NamespacePolicyRegistry policies
   ) {
-    this.beanFactory = Objects.requireNonNull(beanFactory, "beanFactory must not be null");
-    this.resolver = Objects.requireNonNull(resolver, "resolver must not be null");
-    this.policies = Objects.requireNonNull(policies, "policies must not be null");
+    this.beanFactory = beanFactory;
+    this.resolver = resolver;
+    this.policies = policies;
   }
 
   /**
@@ -121,12 +120,12 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
 
     Class<?> targetClass = PlanResolver.resolveTargetClass(target, spec.specific().getDeclaringClass());
     warnUnhonouredAdvice(spec, chain, target, targetClass);
-    Method invocable = resolver.targetMethod(spec.specific(), target);
+    PlanResolver.InvocableMethod invocable = resolver.targetMethod(spec.specific(), target);
     policies.registerProgrammaticNamespace(
       spec.encoding().physicalPrefix(),
       null,
       null,
-      new AnnotatedWarmLoader(spec, target, targetClass, invocable, resolver)
+      new AnnotatedWarmLoader(spec, target, invocable, resolver)
     );
   }
 
@@ -406,10 +405,6 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
      *                               context in {@code unless}, or has a non-invertible key
      */
     static WarmSpec of(Class<?> beanClass, KeyEncoding encoding, CachePlan.Read plan) {
-      Objects.requireNonNull(beanClass, "beanClass must not be null");
-      Objects.requireNonNull(encoding, "encoding must not be null");
-      Objects.requireNonNull(plan, "plan must not be null");
-
       Method specific = plan.specific();
       if (!plan.condition().absent()) {
         throw new IllegalStateException(SELF_WARM_ANNOTATION + " on " + specific + " cannot combine with condition");
@@ -510,17 +505,15 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
    * any result-only {@code unless} guard. Because the loader is retained by the warm scheduler for
    * the full TTL window, it must never retain an invocation, transaction, or security context.
    *
-   * @param spec        the validated warm specification
-   * @param target      the unwrapped target bean instance
-   * @param targetClass the resolved user class of {@code target}
-   * @param invocable   the concrete method to invoke reflectively on {@code target}
-   * @param resolver    the plan resolver used to build {@code unless} evaluation contexts
+   * @param spec      the validated warm specification
+   * @param target    the unwrapped target bean instance
+   * @param invocable the concrete method and its packed signature to invoke on {@code target}
+   * @param resolver  the plan resolver used to build {@code unless} evaluation contexts
    */
   private record AnnotatedWarmLoader(
     WarmSpec spec,
     Object target,
-    Class<?> targetClass,
-    Method invocable,
+    PlanResolver.InvocableMethod invocable,
     PlanResolver resolver
   ) implements CacheLoader<String, Object> {
     /**
@@ -568,9 +561,7 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
       if (unless.absent()) {
         return true;
       }
-      ZetaEvaluationContext context = unless.needsContext()
-        ? resolver.createContext(plan, target, targetClass, ParameterBindings.EMPTY_ARGS).withResult(value)
-        : null;
+      ZetaEvaluationContext context = unless.needsContext() ? resolver.createResultContext(value) : null;
       return !unless.evalVeto(context);
     }
   }

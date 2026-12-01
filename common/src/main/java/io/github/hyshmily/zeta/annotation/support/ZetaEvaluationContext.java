@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.annotation.support;
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
 import java.util.List;
-import java.util.Objects;
 import lombok.Getter;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
@@ -39,11 +38,14 @@ import org.springframework.util.ClassUtils;
  * <p><b>Root object.</b> {@code #root} is a {@link Root} rather than the target bean, exposing
  * {@code methodName}, {@code args}, {@code method}, {@code target}, and {@code targetClass}.
  * {@link Root#getArgs()} returns a defensive copy so expressions cannot mutate invocation state.
+ * The root and its {@link TypedValue} are built only when the plan's expressions reference it; a
+ * parameter-only or {@code @bean} expression leaves {@link #getRootObject()} at
+ * {@link TypedValue#NULL} and pays no root allocation.
  *
- * <p><b>One context per phase.</b> Instances are immutable: the pre-body phase uses a result-free
- * context created via {@link #create}, and {@link #withResult(Object)} derives a post-body context
- * sharing the same {@link Root}, {@link TypedValue}, and {@link ExpressionSupport}. Each context is
- * confined to the thread that creates it.
+ * <p><b>One context per phase.</b> The pre-body phase uses a result-free context created via
+ * {@link #create}; {@link #bindResult(Object)} binds the method result on the same instance instead
+ * of deriving a second context. Each context is confined to the thread that creates it, so the
+ * binding is a plain field write.
  *
  * <p><b>Shared reflection caches.</b> Rather than creating fresh reflective accessors and resolvers
  * per evaluation phase, each interceptor owns one {@link ExpressionSupport} instance whose
@@ -56,35 +58,35 @@ public final class ZetaEvaluationContext implements EvaluationContext {
   private static final TypeDescriptor ROOT_TYPE = TypeDescriptor.valueOf(Root.class);
   private static final Object NO_RESULT = new Object();
 
-  private final Root root;
   private final TypedValue rootValue;
-  private final ParameterBindings bindings;
+  private final Object[] args;
+  private final @Nullable ParameterBindings bindings;
   private final @Nullable BeanResolver beanResolver;
   private final ExpressionSupport support;
 
   /** The bound {@code #result} value, or {@link #NO_RESULT} during a pre-body phase. */
-  private final @Nullable Object result;
+  private @Nullable Object result;
 
   /**
-   * Creates an immutable evaluation context for one invocation phase.
+   * Creates an evaluation context for one invocation phase.
    *
-   * @param root         the {@code #root} metadata object
-   * @param rootValue    the pre-wrapped {@link TypedValue} for {@code root}
-   * @param bindings     the plan's parameter slot table
+   * @param rootValue    the pre-wrapped {@code #root}, or {@link TypedValue#NULL} when unused
+   * @param args         the invocation arguments
+   * @param bindings     the plan's parameter slot table, or {@code null} for a result-only context
    * @param beanResolver the resolver backing {@code @beanName}, or {@code null}
    * @param support      the reflection machinery shared by the interceptor
    * @param result       the bound {@code #result}, or {@link #NO_RESULT} when unbound
    */
   private ZetaEvaluationContext(
-    Root root,
     TypedValue rootValue,
-    ParameterBindings bindings,
+    Object[] args,
+    @Nullable ParameterBindings bindings,
     @Nullable BeanResolver beanResolver,
     ExpressionSupport support,
     @Nullable Object result
   ) {
-    this.root = root;
     this.rootValue = rootValue;
+    this.args = args;
     this.bindings = bindings;
     this.beanResolver = beanResolver;
     this.support = support;
@@ -101,6 +103,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
    * @param bindings     the plan's parameter slot table
    * @param beanResolver the resolver backing {@code @beanName}, or {@code null}
    * @param support      the reflection machinery shared by the interceptor
+   * @param needsRoot    whether any expression of the phase reads {@code #root}
    * @return a fresh pre-body evaluation context
    */
   public static ZetaEvaluationContext create(
@@ -110,46 +113,42 @@ public final class ZetaEvaluationContext implements EvaluationContext {
     Object[] args,
     ParameterBindings bindings,
     @Nullable BeanResolver beanResolver,
-    ExpressionSupport support
+    ExpressionSupport support,
+    boolean needsRoot
   ) {
-    Root root = new Root(
-      target,
-      Objects.requireNonNull(targetClass, "targetClass must not be null"),
-      Objects.requireNonNull(method, "method must not be null"),
-      Objects.requireNonNull(args, "args must not be null")
-    );
-    return new ZetaEvaluationContext(
-      root,
-      new TypedValue(root, ROOT_TYPE),
-      Objects.requireNonNull(bindings, "bindings must not be null"),
-      beanResolver,
-      Objects.requireNonNull(support, "support must not be null"),
-      NO_RESULT
-    );
+    TypedValue rootValue = needsRoot
+      ? new TypedValue(new Root(target, targetClass, method, args), ROOT_TYPE)
+      : TypedValue.NULL;
+    return new ZetaEvaluationContext(rootValue, args, bindings, beanResolver, support, NO_RESULT);
   }
 
   /**
-   * Returns a derived context with {@code #result} bound to {@code result}, leaving this context
-   * unchanged and reusing its {@link Root}, {@link TypedValue}, and {@link ExpressionSupport}.
+   * Creates a context for a phase whose only invocation input is {@code #result}. Used by the
+   * background warm loader, whose {@code unless} is validated to read nothing else.
+   *
+   * @param result  the method return value, which may be {@code null}
+   * @param support the reflection machinery shared by the interceptor
+   * @return a result-only evaluation context
+   */
+  public static ZetaEvaluationContext forResult(@Nullable Object result, ExpressionSupport support) {
+    return new ZetaEvaluationContext(TypedValue.NULL, ParameterBindings.EMPTY_ARGS, null, null, support, result);
+  }
+
+  /**
+   * Binds {@code #result} on this context and returns it. The context is confined to one invocation
+   * and one thread, so no derived instance is needed.
    *
    * @param result the method return value, which may be {@code null}
-   * @return a post-body evaluation context with {@code #result} bound
+   * @return this context with {@code #result} bound
    */
-  public ZetaEvaluationContext withResult(@Nullable Object result) {
-    return new ZetaEvaluationContext(root, rootValue, bindings, beanResolver, support, result);
+  public ZetaEvaluationContext bindResult(@Nullable Object result) {
+    this.result = result;
+    return this;
   }
 
   /**
-   * Returns the {@link Root} object backing {@code #root} for diagnostics and testing.
-   *
-   * @return the root metadata object
-   */
-  public Root root() {
-    return root;
-  }
-
-  /**
-   * Returns the {@link TypedValue} wrapping {@link #root()}.
+   * Returns the {@link TypedValue} carrying {@code #root}, or {@link TypedValue#NULL} when no
+   * expression evaluated with this context reads the root.
    *
    * @return the typed root object
    */
@@ -273,7 +272,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
     if (result != NO_RESULT && "result".equals(name)) {
       return result;
     }
-    return bindings.resolve(name, root.args);
+    return bindings != null ? bindings.resolve(name, args) : null;
   }
 
   /**
@@ -301,15 +300,24 @@ public final class ZetaEvaluationContext implements EvaluationContext {
      * @param classLoader the class loader used by {@code T(...)} type resolution
      */
     public ExpressionSupport(ClassLoader classLoader) {
-      ClassLoader loader = Objects.requireNonNull(classLoader, "classLoader must not be null");
       this.propertyAccessors = List.of(new ReflectivePropertyAccessor(false));
       this.methodResolvers = List.of(new ReflectiveMethodResolver());
       this.constructorResolvers = List.of(new ReflectiveConstructorResolver());
-      this.typeLocator = new StandardTypeLocator(loader);
+      this.typeLocator = new StandardTypeLocator(classLoader);
       this.typeConverter = new StandardTypeConverter();
       this.typeComparator = new StandardTypeComparator();
       this.operatorOverloader = new StandardOperatorOverloader();
-      this.emptyContext = new EmptyEvaluationContext(this);
+      // A read-only instance of this same context: no root, no arguments, no bean resolver and no
+      // bound result, so every lookup answers null and every mutation is rejected. It is created
+      // once here and published through a final field, so the shared instance is safely published.
+      this.emptyContext = new ZetaEvaluationContext(
+        TypedValue.NULL,
+        ParameterBindings.EMPTY_ARGS,
+        null,
+        null,
+        this,
+        NO_RESULT
+      );
     }
 
     /**
@@ -339,72 +347,6 @@ public final class ZetaEvaluationContext implements EvaluationContext {
         classLoader = ClassLoader.getSystemClassLoader();
       }
       return new ExpressionSupport(classLoader);
-    }
-
-    /**
-     * The context-free phase context: it exposes this support's components and no root, variable or
-     * bean state. Every mutator rejects, so a context-free expression cannot write.
-     */
-    private record EmptyEvaluationContext(ExpressionSupport support) implements EvaluationContext {
-      @Override
-      public @NonNull TypedValue getRootObject() {
-        return TypedValue.NULL;
-      }
-
-      @Override
-      public @NonNull List<PropertyAccessor> getPropertyAccessors() {
-        return support.propertyAccessors;
-      }
-
-      @Override
-      public @NonNull List<ConstructorResolver> getConstructorResolvers() {
-        return support.constructorResolvers;
-      }
-
-      @Override
-      public @NonNull List<MethodResolver> getMethodResolvers() {
-        return support.methodResolvers;
-      }
-
-      @Override
-      public @Nullable BeanResolver getBeanResolver() {
-        return null;
-      }
-
-      @Override
-      public @NonNull TypeLocator getTypeLocator() {
-        return support.typeLocator;
-      }
-
-      @Override
-      public @NonNull TypeConverter getTypeConverter() {
-        return support.typeConverter;
-      }
-
-      @Override
-      public @NonNull TypeComparator getTypeComparator() {
-        return support.typeComparator;
-      }
-
-      @Override
-      public @NonNull OperatorOverloader getOperatorOverloader() {
-        return support.operatorOverloader;
-      }
-
-      @Override
-      public void setVariable(@NonNull String name, @Nullable Object value) {
-        throw new UnsupportedOperationException("cache expressions are read-only: cannot assign #" + name);
-      }
-
-      @Override
-      public boolean isAssignmentEnabled() {
-        return false;
-      }
-
-      @Override
-      public @Nullable Object lookupVariable(@NonNull String name) {
-        return null;
-      }
     }
   }
 

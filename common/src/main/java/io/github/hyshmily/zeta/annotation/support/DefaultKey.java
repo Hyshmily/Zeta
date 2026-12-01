@@ -45,6 +45,8 @@ import org.jspecify.annotations.Nullable;
  * part(Boolean)      ::= "Z:" text
  * part(Iterable)     ::= "l[" (part ("," part)*)? "]"
  * part(Set)          ::= "t[" (sorted-part ("," sorted-part)*)? "]"
+ * part(Map)          ::= "m[" (sorted-entry ("," sorted-entry)*)? "]"
+ * sorted-entry       ::= part "=" part
  * part(array)        ::= "a" component "[" (part ("," part)*)? "]"
  * part(other)        ::= "o" length ":" text      (the value's String.valueOf)
  * </pre>
@@ -53,8 +55,10 @@ import org.jspecify.annotations.Nullable;
  * for a reference array and the JVM primitive letter ({@code B S I J F D C Z}) for a primitive
  * array. Every part is self-delimiting so no delimiter inside a value can shift an argument
  * boundary, and type tags keep {@code Integer 1}, {@code Long 1}, and {@code String "1"} distinct.
- * A {@link Set} is canonicalized by sorting its encoded elements, whereas a {@link List} or any
- * other {@link Iterable} preserves iteration order.
+ * A {@link Set} is canonicalized by sorting its encoded element text and a {@link Map} by sorting
+ * its encoded entries, whereas a {@link List} or any other {@link Iterable} preserves iteration
+ * order. Map entries carry their own {@code =}, so a key or value that renders as another entry's
+ * text cannot be mistaken for it.
  *
  * <p><b>Limits.</b> A container is rejected above {@value #MAX_ELEMENTS} total elements or
  * {@value #MAX_DEPTH} nesting levels so malformed or unbounded arguments fail fast instead of
@@ -67,7 +71,6 @@ public final class DefaultKey {
 
   private static final int MAX_DEPTH = 16;
   private static final int MAX_ELEMENTS = 1024;
-  private static final int SINGLE_BUFFER_SLACK = 24;
 
   /** Prevents instantiation of this utility class. */
   private DefaultKey() {
@@ -77,13 +80,12 @@ public final class DefaultKey {
   /**
    * Encodes one invocation's arguments without a key prefix.
    *
-   * @param args the invocation arguments; must not be {@code null} and must not contain
-   *             {@code null} top-level elements
-   * @return the canonical key string
+   * @param args the invocation arguments; must not be {@code null}
+   * @return the canonical key string, or {@code null} when a top-level element is {@code null}
    * @throws IllegalStateException if container depth exceeds {@value #MAX_DEPTH} or total elements
    *                               exceed {@value #MAX_ELEMENTS}
    */
-  public static String encode(Object[] args) {
+  public static @Nullable String encode(Object[] args) {
     return encode("", args);
   }
 
@@ -91,87 +93,118 @@ public final class DefaultKey {
    * Encodes one invocation's arguments under an already resolved key prefix.
    *
    * @param prefix the physical namespace prefix ({@code cache + delimiter}); must not be {@code null}
-   * @param args   the invocation arguments; must not be {@code null} and must not contain
-   *               {@code null} top-level elements
-   * @return the physical key string
+   * @param args   the invocation arguments; must not be {@code null}
+   * @return the physical key string, or {@code null} when a top-level element is {@code null}
    * @throws IllegalStateException if container depth exceeds {@value #MAX_DEPTH} or total elements
    *                               exceed {@value #MAX_ELEMENTS}
    */
-  public static String encode(String prefix, Object[] args) {
+  public static @Nullable String encode(String prefix, Object[] args) {
     Objects.requireNonNull(prefix, "prefix must not be null");
     Objects.requireNonNull(args, "args must not be null");
 
-    if (args.length == 0) {
+    int length = args.length;
+    if (length == 0) {
       return prefix + "[]";
     }
-    if (args.length == 1) {
-      return encodeSingle(prefix, args[0]);
+    if (length == 1) {
+      Object only = args[0];
+      return only == null ? null : encodeSingle(prefix, only);
     }
 
-    StringBuilder key = new StringBuilder(estimateMultiCapacity(prefix, args)).append(prefix).append('[');
-    Encoder encoder = new Encoder();
-    for (int i = 0; i < args.length; i++) {
+    StringBuilder key = new StringBuilder(prefix.length() + length * 24 + 8).append(prefix).append('[');
+    Encoder encoder = null;
+    for (int i = 0; i < length; i++) {
       if (i > 0) {
         key.append(',');
       }
-      encoder.appendPart(key, args[i], 0);
-    }
-    return key.append(']').toString();
-  }
-
-  /**
-   * Estimates the buffer size for a multi-argument key: the prefix, the delimiters, and one
-   * allowance per argument, with a text argument contributing its full length.
-   *
-   * <p>The estimate only has to avoid the growth copy on the common hit path; an under-estimate
-   * costs one {@link StringBuilder} expansion, never correctness.
-   *
-   * @param prefix the physical namespace prefix
-   * @param args   the invocation arguments
-   * @return the initial buffer capacity
-   */
-  private static int estimateMultiCapacity(String prefix, Object[] args) {
-    int capacity = prefix.length() + 2 + args.length * 8;
-    for (Object arg : args) {
-      if (arg instanceof CharSequence text) {
-        capacity += text.length() + 8;
-      } else if (arg instanceof UUID) {
-        capacity += 40;
-      } else {
-        capacity += 24;
+      Object argument = args[i];
+      if (argument == null) {
+        return null;
+      }
+      if (!appendFastScalar(key, argument)) {
+        if (encoder == null) {
+          encoder = new Encoder();
+        }
+        encoder.appendPart(key, argument, 0);
       }
     }
-    return capacity;
+    return key.append(']').toString();
   }
 
   /**
    * Encodes one explicitly selected value under an already resolved key prefix.
    *
    * @param prefix the physical namespace prefix ({@code cache + delimiter}); must not be {@code null}
-   * @param value  the value to encode; never {@code null}
+   * @param value  the value to encode; {@code null} encodes as the null part
    * @return the physical key string
    * @throws IllegalStateException if container depth exceeds {@value #MAX_DEPTH} or total elements
    *                               exceed {@value #MAX_ELEMENTS}
    */
-  public static String encodeSingle(String prefix, Object value) {
+  public static String encodeSingle(String prefix, @Nullable Object value) {
     Objects.requireNonNull(prefix, "prefix must not be null");
 
-    if (value instanceof String string) {
+    if (value == null) {
+      return prefix + "[n]";
+    }
+    Class<?> clazz = value.getClass();
+    if (clazz == String.class) {
+      String string = (String) value;
       return prefix + "[s" + string.length() + ':' + string + ']';
     }
-    if (value instanceof Long longValue) {
-      return prefix + "[J:" + longValue + ']';
+    if (clazz == Long.class) {
+      // The cast keeps the concat on the (String, long) recipe: a boxed Object argument would
+      // allocate a temporary String through String.valueOf(Object).
+      return prefix + "[J:" + ((Long) value).longValue() + ']';
     }
-    if (value instanceof Integer integer) {
-      return prefix + "[I:" + integer + ']';
+    if (clazz == Integer.class) {
+      return prefix + "[I:" + ((Integer) value).intValue() + ']';
     }
-    if (value instanceof UUID uuid) {
-      return prefix + "[U:" + uuid + ']';
+    if (clazz == UUID.class) {
+      return prefix + "[U:" + value + ']';
+    }
+    if (clazz == Boolean.class) {
+      return (Boolean) value ? prefix + "[Z:true]" : prefix + "[Z:false]";
     }
 
-    StringBuilder key = new StringBuilder(prefix.length() + SINGLE_BUFFER_SLACK).append(prefix).append('[');
+    StringBuilder key = new StringBuilder(prefix.length() + 32).append(prefix).append('[');
     new Encoder().appendPart(key, value, 0);
     return key.append(']').toString();
+  }
+
+  /**
+   * Appends the encoding of a value whose part needs no traversal state: the five reference types
+   * with a fixed tag, and nothing else.
+   *
+   * <p>{@code null} is encoded as the null part by {@link #appendPart} before this method runs;
+   * only non-null values arrive here.
+   *
+   * @param target the destination buffer
+   * @param value  the non-null value to encode
+   * @return {@code true} when the value was written
+   */
+  private static boolean appendFastScalar(StringBuilder target, Object value) {
+    Class<?> clazz = value.getClass();
+    if (clazz == String.class) {
+      appendText(target, 's', (String) value);
+      return true;
+    }
+    if (clazz == Long.class) {
+      target.append("J:").append(((Long) value).longValue());
+      return true;
+    }
+    if (clazz == Integer.class) {
+      target.append("I:").append(((Integer) value).intValue());
+      return true;
+    }
+    if (clazz == UUID.class) {
+      target.append("U:").append(value);
+      return true;
+    }
+    if (clazz == Boolean.class) {
+      target.append((Boolean) value ? "Z:true" : "Z:false");
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -194,10 +227,10 @@ public final class DefaultKey {
     private int remainingElements = MAX_ELEMENTS;
 
     /** The depth-1 container, recorded without allocating an ancestor stack. */
-    private Object rootContainer;
+    private @Nullable Object rootContainer;
 
     /** Containers at depth {@code >= 2}, allocated only when the traversal actually nests. */
-    private Object[] ancestors;
+    private Object @Nullable [] ancestors;
 
     /**
      * Appends the canonical encoding of a single value to {@code target}.
@@ -209,53 +242,52 @@ public final class DefaultKey {
     private void appendPart(StringBuilder target, @Nullable Object value, int depth) {
       if (value == null) {
         target.append('n');
-      } else if (value instanceof String string) {
-        appendText(target, 's', string);
-      } else if (value instanceof Integer integer) {
-        appendInt(target, integer);
-      } else if (value instanceof Long longValue) {
-        appendLong(target, longValue);
-      } else if (value instanceof Boolean bool) {
-        appendBoolean(target, bool);
-      } else if (value instanceof Double doubleValue) {
-        appendDouble(target, doubleValue);
-      } else if (value instanceof Float floatValue) {
-        appendFloat(target, floatValue);
-      } else if (value instanceof Short shortValue) {
-        appendShort(target, shortValue);
-      } else if (value instanceof Byte byteValue) {
-        appendByte(target, byteValue);
-      } else if (value instanceof BigInteger integer) {
-        target.append("N:").append(integer);
-      } else if (value instanceof BigDecimal decimal) {
-        target.append("E:").append(decimal);
-      } else if (value instanceof UUID uuid) {
-        target.append("U:").append(uuid);
-      } else if (value instanceof Character character) {
-        appendChar(target, character);
-      } else if (value instanceof CharSequence sequence) {
-        appendText(target, 'q', sequence);
-      } else if (value instanceof Set<?> set) {
+        return;
+      }
+      if (appendFastScalar(target, value)) {
+        return;
+      }
+      if (value instanceof Set<?> set) {
         appendSet(target, set, depth + 1);
+      } else if (value instanceof Map<?, ?> map) {
+        appendMap(target, map, depth + 1);
       } else if (value instanceof Iterable<?> iterable) {
         appendIterable(target, iterable, depth + 1);
       } else if (value.getClass().isArray()) {
         appendArray(target, value, depth + 1);
       } else {
-        appendText(target, 'o', String.valueOf(value));
+        appendColdPart(target, value);
       }
     }
 
-    private static void appendInt(StringBuilder target, int value) {
-      target.append("I:").append(value);
-    }
-
-    private static void appendLong(StringBuilder target, long value) {
-      target.append("J:").append(value);
-    }
-
-    private static void appendBoolean(StringBuilder target, boolean value) {
-      target.append(value ? "Z:true" : "Z:false");
+    /**
+     * Appends every scalar whose tag is not on the hot path, plus the {@code CharSequence} and
+     * {@code Object} fallbacks.
+     *
+     * @param target the destination buffer
+     * @param value  the non-null value to encode
+     */
+    private static void appendColdPart(StringBuilder target, Object value) {
+      Class<?> clazz = value.getClass();
+      if (clazz == Double.class) {
+        appendDouble(target, (Double) value);
+      } else if (clazz == Float.class) {
+        appendFloat(target, (Float) value);
+      } else if (clazz == Short.class) {
+        target.append("S:").append(((Short) value).shortValue());
+      } else if (clazz == Byte.class) {
+        target.append("B:").append(((Byte) value).byteValue());
+      } else if (clazz == BigInteger.class) {
+        target.append("N:").append(value);
+      } else if (clazz == BigDecimal.class) {
+        target.append("E:").append(value);
+      } else if (clazz == Character.class) {
+        target.append("c1:").append(((Character) value).charValue());
+      } else if (value instanceof CharSequence sequence) {
+        appendText(target, 'q', sequence);
+      } else {
+        appendText(target, 'o', String.valueOf(value));
+      }
     }
 
     private static void appendDouble(StringBuilder target, double value) {
@@ -268,23 +300,14 @@ public final class DefaultKey {
       target.append("F:").append(value == 0.0f ? 0.0f : value);
     }
 
-    private static void appendShort(StringBuilder target, short value) {
-      target.append("S:").append(value);
-    }
-
-    private static void appendByte(StringBuilder target, byte value) {
-      target.append("B:").append(value);
-    }
-
-    private static void appendChar(StringBuilder target, char value) {
-      target.append("c1:").append(value);
-    }
-
     /**
      * Appends an order-independent encoding of a {@link Set} by sorting its encoded element parts.
      *
      * <p>The size is checked before the first element is encoded: a set larger than the remaining
-     * budget can never fit, whatever its elements encode to.
+     * budget can never fit, whatever its elements encode to. Sorting the encoded text — never the
+     * elements themselves — keeps one canonical order for every element type: two encoders, or an
+     * encoding rebuilt by another process, must agree that {@code Set.of(2L, 10L)} renders as
+     * {@code t[J:10,J:2]}.
      *
      * @param target the destination buffer
      * @param set    the set to encode
@@ -301,29 +324,70 @@ public final class DefaultKey {
         target.append("t[]");
         return;
       }
-      if (size == 1) {
-        consumeElements(1);
-        target.append("t[");
-        appendPart(target, set.iterator().next(), depth);
-        target.append(']');
+      consumeElements(size);
+      List<String> encoded = new ArrayList<>(size);
+      StringBuilder buffer = new StringBuilder();
+      for (Object element : set) {
+        buffer.setLength(0);
+        appendPart(buffer, element, depth);
+        encoded.add(buffer.toString());
+      }
+      encoded.sort(null);
+      appendSortedParts(target, 't', encoded);
+    }
+
+    /**
+     * Appends an order-independent encoding of a {@link Map}: every entry is rendered as {@code
+     * key=value} and the encoded entries are sorted.
+     *
+     * <p>Without this shape a map would fall through to {@link String#valueOf(Object)}, whose text
+     * is neither order-independent nor type-preserving: {@code Map.of("a", 1)} and {@code Map.of("a",
+     * "1")} would share one entry, and two JVMs could disagree about the entry order of the same
+     * immutable map, so a synced put and a cross-node invalidation would address different keys.
+     *
+     * @param target the destination buffer
+     * @param map    the map to encode
+     * @param depth  the nesting depth of this map
+     */
+    private void appendMap(StringBuilder target, Map<?, ?> map, int depth) {
+      checkDepth(depth);
+      pushContainer(map, depth);
+      int size = map.size();
+      if (size > remainingElements) {
+        throw tooManyElements();
+      }
+      if (size == 0) {
+        target.append("m[]");
         return;
       }
-      List<String> encodedElements = new ArrayList<>(size);
-      StringBuilder elementBuffer = new StringBuilder();
-      for (Object element : set) {
-        consumeElements(1);
-        elementBuffer.setLength(0);
-        appendPart(elementBuffer, element, depth);
-        encodedElements.add(elementBuffer.toString());
+      consumeElements(size);
+      List<String> encoded = new ArrayList<>(size);
+      StringBuilder buffer = new StringBuilder();
+      for (Map.Entry<?, ?> entry : map.entrySet()) {
+        buffer.setLength(0);
+        appendPart(buffer, entry.getKey(), depth);
+        buffer.append('=');
+        appendPart(buffer, entry.getValue(), depth);
+        encoded.add(buffer.toString());
       }
-      encodedElements.sort(null);
+      encoded.sort(null);
+      appendSortedParts(target, 'm', encoded);
+    }
 
-      target.append("t[");
-      for (int i = 0; i < encodedElements.size(); i++) {
+    /**
+     * Appends a sorted container body as {@code <tag>[part,part,...]}.
+     *
+     * @param target  the destination buffer
+     * @param tag     the container tag ({@code 't'} for a set, {@code 'm'} for a map)
+     * @param encoded the sorted element texts
+     */
+    private static void appendSortedParts(StringBuilder target, char tag, List<String> encoded) {
+      target.append(tag).append('[');
+      for (int i = 0, size = encoded.size(); i < size; i++) {
         if (i > 0) {
           target.append(',');
         }
-        target.append(encodedElements.get(i));
+        target.append(encoded.get(i));
       }
       target.append(']');
     }
@@ -344,14 +408,24 @@ public final class DefaultKey {
         throw tooManyElements();
       }
       target.append("l[");
-      boolean first = true;
-      for (Object element : iterable) {
-        consumeElements(1);
-        if (!first) {
-          target.append(',');
+      if (iterable instanceof List<?> list && iterable instanceof RandomAccess) {
+        for (int i = 0, size = list.size(); i < size; i++) {
+          consumeElements(1);
+          if (i > 0) {
+            target.append(',');
+          }
+          appendPart(target, list.get(i), depth);
         }
-        first = false;
-        appendPart(target, element, depth);
+      } else {
+        boolean first = true;
+        for (Object element : iterable) {
+          consumeElements(1);
+          if (!first) {
+            target.append(',');
+          }
+          first = false;
+          appendPart(target, element, depth);
+        }
       }
       target.append(']');
     }
@@ -422,7 +496,7 @@ public final class DefaultKey {
         if (i > 0) {
           target.append(',');
         }
-        appendInt(target, values[i]);
+        target.append("I:").append(values[i]);
       }
     }
 
@@ -431,7 +505,7 @@ public final class DefaultKey {
         if (i > 0) {
           target.append(',');
         }
-        appendLong(target, values[i]);
+        target.append("J:").append(values[i]);
       }
     }
 
@@ -440,7 +514,7 @@ public final class DefaultKey {
         if (i > 0) {
           target.append(',');
         }
-        appendByte(target, values[i]);
+        target.append("B:").append(values[i]);
       }
     }
 
@@ -449,7 +523,7 @@ public final class DefaultKey {
         if (i > 0) {
           target.append(',');
         }
-        appendShort(target, values[i]);
+        target.append("S:").append(values[i]);
       }
     }
 
@@ -476,7 +550,7 @@ public final class DefaultKey {
         if (i > 0) {
           target.append(',');
         }
-        appendChar(target, values[i]);
+        target.append("c1:").append(values[i]);
       }
     }
 
@@ -485,14 +559,15 @@ public final class DefaultKey {
         if (i > 0) {
           target.append(',');
         }
-        appendBoolean(target, values[i]);
+        target.append(values[i] ? "Z:true" : "Z:false");
       }
     }
 
     /**
      * Records one container as an ancestor for cycle detection. The depth-1 container is kept in a
-     * plain field, so a flat array, set or iterable allocates nothing; the ancestor array is created
-     * on the first nested container and each depth slot is overwritten by the next sibling subtree.
+     * plain field, so a flat array, set, map or iterable allocates nothing; the ancestor array is
+     * created on the first nested container and each depth slot is overwritten by the next sibling
+     * subtree.
      *
      * @param container the container being entered
      * @param depth     its nesting depth ({@code >= 1})
@@ -503,18 +578,20 @@ public final class DefaultKey {
         rootContainer = container;
         return;
       }
-      if (ancestors == null) {
-        ancestors = new Object[MAX_DEPTH + 1];
+      Object[] stack = ancestors;
+      if (stack == null) {
+        stack = new Object[MAX_DEPTH + 1];
+        ancestors = stack;
       }
       if (container == rootContainer) {
         throw selfReference();
       }
       for (int i = 2; i < depth; i++) {
-        if (ancestors[i] == container) {
+        if (stack[i] == container) {
           throw selfReference();
         }
       }
-      ancestors[depth] = container;
+      stack[depth] = container;
     }
 
     private static IllegalStateException selfReference() {

@@ -20,8 +20,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
@@ -129,6 +131,14 @@ class DefaultKeyTest {
   @DisplayName("a null array element encodes as n")
   void nullArrayElement() {
     assertThat(DefaultKey.encode(new Object[] { new Object[] { "a", null } })).isEqualTo("[aO[s1:a,n]]");
+  }
+
+  @Test
+  @DisplayName("a null top-level argument yields no key while a nested null still encodes as n")
+  void nullTopLevelArgumentYieldsNoKey() {
+    assertThat(DefaultKey.encode(new Object[] { "a", null })).isNull();
+    assertThat(DefaultKey.encode(new Object[] { (Object) null })).isNull();
+    assertThat(DefaultKey.encode(new Object[] { new Object[] { null } })).isEqualTo("[aO[n]]");
   }
 
   @Test
@@ -332,6 +342,97 @@ class DefaultKeyTest {
     assertThat(DefaultKey.encode(new Object[] { first })).isEqualTo("[t[s1:a,s1:b]]");
     assertThat(DefaultKey.encode(new Object[] { second })).isEqualTo("[t[s1:a,s1:b]]");
     assertThat(DefaultKey.encode(new Object[] { first })).isEqualTo(DefaultKey.encode(new Object[] { second }));
+  }
+
+  @Test
+  @DisplayName("a Set sorts its encoded parts, not the element values")
+  void setSortsEncodedParts() {
+    assertThat(DefaultKey.encode(new Object[] { Set.of(2L, 10L) })).isEqualTo("[t[J:10,J:2]]");
+    assertThat(DefaultKey.encode(new Object[] { Set.of(2, 10) })).isEqualTo("[t[I:10,I:2]]");
+    assertThat(DefaultKey.encode(new Object[] { Set.of("b", "aa") })).isEqualTo("[t[s1:b,s2:aa]]");
+    assertThat(DefaultKey.encode(new Object[] { Set.of(2L, "2") })).isEqualTo("[t[J:2,s1:2]]");
+  }
+
+  @Test
+  @DisplayName("a Map is encoded by its entries, never by its toString")
+  void mapUsesItsOwnTag() {
+    assertThat(DefaultKey.encode(new Object[] { Map.of("a", 1) })).isEqualTo("[m[s1:a=I:1]]");
+    assertThat(DefaultKey.encode(new Object[] { Map.of("a", "1") })).isEqualTo("[m[s1:a=s1:1]]");
+    assertThat(DefaultKey.encode(new Object[] { Map.of("a", 1) })).isNotEqualTo(
+      DefaultKey.encode(new Object[] { Map.of("a", "1") })
+    );
+  }
+
+  @Test
+  @DisplayName("a Map is canonicalised across iteration order")
+  void mapIsCanonicalised() {
+    Map<String, Integer> first = new LinkedHashMap<>();
+    first.put("a", 1);
+    first.put("b", 2);
+    Map<String, Integer> second = new LinkedHashMap<>();
+    second.put("b", 2);
+    second.put("a", 1);
+
+    assertThat(DefaultKey.encode(new Object[] { first })).isEqualTo("[m[s1:a=I:1,s1:b=I:2]]");
+    assertThat(DefaultKey.encode(new Object[] { first })).isEqualTo(DefaultKey.encode(new Object[] { second }));
+  }
+
+  @Test
+  @DisplayName("a delimiter inside a map key or value cannot shift an entry boundary")
+  void mapEntryBoundariesAreUnambiguous() {
+    String commaInsideValue = DefaultKey.encode(new Object[] { Map.of("a", "1, b=2") });
+    String twoEntries = DefaultKey.encode(new Object[] { Map.of("a", "1", "b", "2") });
+    String equalsInsideKey = DefaultKey.encode(new Object[] { Map.of("a=1", "2") });
+    String equalsInsideValue = DefaultKey.encode(new Object[] { Map.of("a", "1=2") });
+
+    assertThat(commaInsideValue).isNotEqualTo(twoEntries);
+    assertThat(equalsInsideKey).isNotEqualTo(equalsInsideValue);
+  }
+
+  @Test
+  @DisplayName("a nested Map and a Map inside a List recurse with the same part rules")
+  void nestedMap() {
+    assertThat(DefaultKey.encode(new Object[] { Map.of("k", List.of(1)) })).isEqualTo("[m[s1:k=l[I:1]]]");
+    assertThat(DefaultKey.encode(new Object[] { List.of(Map.of("k", "v")) })).isEqualTo("[l[m[s1:k=s1:v]]]");
+  }
+
+  @Test
+  @DisplayName("a self-referential Map is rejected instead of overflowing the stack")
+  void selfReferentialMapIsRejected() {
+    Map<String, Object> self = new LinkedHashMap<>();
+    self.put("self", self);
+
+    assertThatThrownBy(() -> DefaultKey.encode(new Object[] { self }))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("self-referential")
+      .hasMessageContaining("explicit key");
+  }
+
+  @Test
+  @DisplayName("a two-hop cycle through a Map is rejected")
+  void mapCycleThroughListIsRejected() {
+    Map<String, Object> map = new LinkedHashMap<>();
+    List<Object> list = new ArrayList<>();
+    map.put("list", list);
+    list.add(map);
+
+    assertThatThrownBy(() -> DefaultKey.encode(new Object[] { map }))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("self-referential");
+  }
+
+  @Test
+  @DisplayName("a Map above the element cap is rejected before building a giant key")
+  void mapElementCapIsEnforced() {
+    Map<String, Integer> values = new LinkedHashMap<>();
+    for (int i = 0; i < 1025; i++) {
+      values.put("k" + i, i);
+    }
+
+    assertThatThrownBy(() -> DefaultKey.encode(new Object[] { values }))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("exceeds 1024 elements")
+      .hasMessageContaining("explicit key");
   }
 
   @Test

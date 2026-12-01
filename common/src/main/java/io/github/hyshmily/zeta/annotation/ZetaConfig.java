@@ -37,13 +37,22 @@ import java.lang.annotation.Target;
  * <p>
  * Class declarations merge attribute by attribute, nearest first: a subclass may override only
  * {@code hardTtl} and inherit the parent's {@code cache}. A blank attribute inherits the next
- * declaration outward. A class root merges its superclass chain first and then the interfaces that
- * declare the method: a sibling interface never lends its namespace or TTLs to another interface's
- * method, while a method only the class declares falls back to every interface the class
- * implements. Within that interface graph a sub-interface overrides its parents, and two interfaces
- * that disagree on an attribute fail startup instead of one winning by scan order. A JDK proxy
- * resolves against its business interface hierarchy the same way. A composed config annotation is
- * discovered through its meta-annotation and {@code @AliasFor} overrides.
+ * declaration outward. The nearest declaration that sets an attribute owns it: once a type in the
+ * implemented class chain declares {@code @ZetaConfig}, that merged chain is the bean's whole
+ * default set and the interfaces it implements contribute nothing.
+ *
+ * <p>
+ * Only a class that declares none takes its defaults from the interfaces: the ones that declare the
+ * method supply them, so a sibling interface never lends its namespace or TTLs to another
+ * interface's method, while a method only the class declares falls back to every interface the
+ * class implements. Within that interface graph a sub-interface overrides its parents, and two
+ * interfaces that disagree fail startup instead of one winning by scan order. No method attribute
+ * hides such a disagreement — the pair would then mean different things for two methods of one
+ * type — so declare {@code @ZetaConfig} on the type whose methods they serve when the split is
+ * intended. Two composed declarations at the same meta-distance merge by the same rule; a
+ * disagreement on one attribute fails startup. A JDK proxy resolves against its business interface
+ * hierarchy the same way. A composed config annotation is discovered through its meta-annotation
+ * and {@code @AliasFor} overrides.
  */
 @Target({ ElementType.TYPE, ElementType.ANNOTATION_TYPE })
 @Retention(RetentionPolicy.RUNTIME)
@@ -88,9 +97,11 @@ public @interface ZetaConfig {
   HeatTrigger.Option keepWarm() default HeatTrigger.Option.INHERIT;
 
   /**
-   * The physical key format for the namespaces this type declares. It is inherited by a method
-   * only when that method also inherits {@link #cache()}: a method that names its own cache must
-   * not silently lend this type's format to another namespace.
+   * The physical key format for the namespaces this type declares. It is inherited by a method that
+   * inherits {@link #cache()}, and by every method of the type when this declaration names no cache:
+   * a block with no namespace of its own is a default for the namespaces its methods select. A
+   * method that names its own cache under a declaration that names one must not silently lend this
+   * type's format to another namespace.
    *
    * <p>{@link KeyFormat.Option#PLAIN} prints a single scalar key value directly after the
    * delimiter without type tags and forbids a default key, so every key-bearing declaration in a

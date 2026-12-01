@@ -164,6 +164,47 @@ class CachePlanTest {
     assertThat(key.resolve(new Object[0], null)).isEqualTo("users:global");
   }
 
+  static final class PlainSingleArgument {
+
+    @SuppressWarnings("unused")
+    private void load(String id) {}
+  }
+
+  @Test
+  @DisplayName("a PLAIN namespace rejects a default key even on a single-argument method")
+  void plainNamespaceRejectsASingleArgumentDefaultKey() throws NoSuchMethodException {
+    Method method = PlainSingleArgument.class.getDeclaredMethod("load", String.class);
+    KeyEncoding encoding = encoding(method, KeyFormat.PLAIN);
+    ParameterBindings bindings = ParameterBindings.of(PlainSingleArgument.class, method, null);
+
+    assertThatThrownBy(() -> CachePlan.Key.of(encoding, method, CompiledExpression.ABSENT, bindings))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("cannot use a default key");
+
+    CompiledExpression rootArgs = CompiledExpression.of(
+      "#root.args",
+      PARSER,
+      SUPPORT.emptyContext(),
+      "cache key",
+      method,
+      bindings,
+      false
+    );
+    assertThatThrownBy(() -> CachePlan.Key.of(encoding, method, rootArgs, bindings))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("cannot use a default key");
+  }
+
+  @Test
+  @DisplayName("the disable sentinel is recognized on a folded constant, not on a dynamic expression")
+  void theDisableSentinelIsRecognizedOnlyOnConstants() {
+    Method method = method("noArgs");
+
+    assertThat(ttl("softTtl", "-1", method, true).isDisabled()).isTrue();
+    assertThat(ttl("softTtl", "-1 + 0", method, true).isDisabled()).as("a folded expression is a constant").isTrue();
+    assertThat(ttl("hardTtl", "-1", method, false).isDisabled()).as("a hard TTL cannot be disabled").isFalse();
+  }
+
   @Test
   @DisplayName("a literal key folds even when the method has parameters")
   void literalKeyFoldsWithParameters() {
@@ -260,7 +301,7 @@ class CachePlanTest {
   }
 
   private static ParameterBindings bindings(Method method) {
-    return ParameterBindings.of(method, null);
+    return ParameterBindings.of(Fixture.class, method, null);
   }
 
   private static Method method(String name, Class<?>... parameterTypes) {

@@ -17,9 +17,9 @@ package io.github.hyshmily.zeta.annotation.support;
 
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
-import java.util.Objects;
 import lombok.Getter;
 import org.jspecify.annotations.Nullable;
+import org.springframework.core.convert.TypeDescriptor;
 import org.springframework.expression.EvaluationContext;
 import org.springframework.expression.Expression;
 import org.springframework.expression.spel.SpelNode;
@@ -39,9 +39,20 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
  * references are rejected while parsing — the contexts this layer evaluates with are read-only and
  * register no functions — so a state-mutating typo fails bean creation instead of the first call.
  * Runtime failures propagate to the caller instead of being swallowed into default answers.
+ *
+ * <p>A guard whose whole AST compares one parameter ({@code #id != null}, {@code #id == null},
+ * {@code #flag}, {@code !#flag}, or an {@code &&} chain of those) compiles to a {@link
+ * DirectPredicate}: the check reads one argument slot and answers a boolean, without building an
+ * evaluation context, walking the AST, or coercing a value. A boxed {@code Boolean} qualifies only
+ * as the whole guard, where a {@code null} argument answers {@code false} exactly as the top-level
+ * SpEL evaluation does; as an operand of {@code &&} it stays on the interpreter, which fails on a
+ * {@code null} operand instead of answering {@code false}.
  */
 @Internal
 public final class CompiledExpression {
+
+  private static final TypeDescriptor BOOLEAN_TYPE = TypeDescriptor.valueOf(Boolean.class);
+  private static final TypeDescriptor NUMBER_TYPE = TypeDescriptor.valueOf(Number.class);
 
   /** The shared absent expression marker. */
   public static final CompiledExpression ABSENT = new CompiledExpression(
@@ -52,6 +63,8 @@ public final class CompiledExpression {
     false,
     false,
     false,
+    false,
+    null,
     null
   );
 
@@ -63,6 +76,9 @@ public final class CompiledExpression {
 
   private final boolean referencesResult;
   private final boolean referencesInvocationContext;
+
+  /** Whether the AST reaches {@code #root}/{@code #this} explicitly or through an implicit member access. */
+  private final boolean referencesRoot;
 
   /** Whether the AST is free of every node that can only be evaluated at runtime.
    * -- GETTER --
@@ -79,6 +95,12 @@ public final class CompiledExpression {
   private final @Nullable String singleVariable;
 
   /**
+   * The argument-only form of this guard when the whole AST is a parameter comparison, or {@code
+   * null} when the guard must be evaluated by SpEL.
+   */
+  private final @Nullable DirectPredicate directPredicate;
+
+  /**
    * Creates a compiled expression instance with precomputed static analysis facts.
    *
    * @param raw                         the stripped expression text, or {@code null} when absent
@@ -87,10 +109,13 @@ public final class CompiledExpression {
    *                                    for {@link #ABSENT}
    * @param referencesResult            whether {@code #result} is referenced
    * @param referencesInvocationContext whether non-result invocation state or beans are referenced
+   * @param referencesRoot              whether {@code #root}/{@code #this} is referenced, explicitly
+   *                                    or through an implicit root member access
    * @param pureConstant                whether the AST holds only literals and operators
    * @param wholeRootArgs               whether the entire AST is exactly {@code #root.args}
    * @param singleVariable              the variable name if the entire AST is a single variable
    *                                    reference, or {@code null} otherwise
+   * @param directPredicate             the argument-only guard form, or {@code null}
    */
   private CompiledExpression(
     @Nullable String raw,
@@ -98,18 +123,22 @@ public final class CompiledExpression {
     @Nullable EvaluationContext emptyContext,
     boolean referencesResult,
     boolean referencesInvocationContext,
+    boolean referencesRoot,
     boolean pureConstant,
     boolean wholeRootArgs,
-    @Nullable String singleVariable
+    @Nullable String singleVariable,
+    @Nullable DirectPredicate directPredicate
   ) {
     this.raw = raw;
     this.expression = expression;
     this.emptyContext = emptyContext;
     this.referencesResult = referencesResult;
     this.referencesInvocationContext = referencesInvocationContext;
+    this.referencesRoot = referencesRoot;
     this.pureConstant = pureConstant;
     this.wholeRootArgs = wholeRootArgs;
     this.singleVariable = singleVariable;
+    this.directPredicate = directPredicate;
   }
 
   /**
@@ -134,12 +163,6 @@ public final class CompiledExpression {
     ParameterBindings bindings,
     boolean resultAllowed
   ) {
-    Objects.requireNonNull(parser, "parser must not be null");
-    Objects.requireNonNull(emptyContext, "emptyContext must not be null");
-    Objects.requireNonNull(role, "role must not be null");
-    Objects.requireNonNull(method, "method must not be null");
-    Objects.requireNonNull(bindings, "bindings must not be null");
-
     String text = raw == null ? null : raw.strip();
     if (text == null || text.isEmpty()) {
       return ABSENT;
@@ -153,20 +176,24 @@ public final class CompiledExpression {
       String singleVariable = root instanceof VariableReference ref ? variableName(ref) : null;
       boolean pure =
         !inspector.referencesResult && !inspector.referencesInvocationContext && !inspector.referencesRuntimeCall;
+      DirectPredicate predicate =
+        inspector.referencesResult || inspector.referencesRoot ? null : extractPredicate(root, method, bindings, true);
       return new CompiledExpression(
         text,
         expression,
         emptyContext,
         inspector.referencesResult,
         inspector.referencesInvocationContext,
+        inspector.referencesRoot,
         pure,
         isWholeRootArgs(root),
-        singleVariable
+        singleVariable,
+        predicate
       );
     }
 
     // Non-SpelExpression fallback: conservatively assume invocation context is required.
-    return new CompiledExpression(text, expression, emptyContext, false, true, false, false, null);
+    return new CompiledExpression(text, expression, emptyContext, false, true, true, false, false, null, null);
   }
 
   /**
@@ -207,6 +234,20 @@ public final class CompiledExpression {
   }
 
   /**
+   * Returns whether evaluating this guard needs a per-invocation context: the expression is present,
+   * reads invocation state, and has no {@link DirectPredicate} that answers from the arguments
+   * alone.
+   *
+   * <p>A condition-only guard such as {@code #id != null} reports {@code false}, so a cache read
+   * resolves its key without building a root, a context or a {@code TypedValue}.
+   *
+   * @return {@code true} if a guard evaluation must run through SpEL with a context
+   */
+  public boolean needsGuardContext() {
+    return directPredicate == null && needsContext();
+  }
+
+  /**
    * Returns whether this expression references {@code #result}.
    *
    * @return {@code true} if {@code #result} appears in the AST
@@ -224,6 +265,18 @@ public final class CompiledExpression {
    */
   public boolean referencesInvocationContext() {
     return referencesInvocationContext;
+  }
+
+  /**
+   * Returns whether evaluating this expression needs the {@code #root} object, either because it
+   * names {@code #root}/{@code #this} or because it accesses a member of the implicit root. A
+   * parameter-only or {@code @bean} expression answers {@code false}, so its evaluation context can
+   * omit the root and the {@code TypedValue} wrapper entirely.
+   *
+   * @return {@code true} if the expression reads the invocation root
+   */
+  public boolean referencesRoot() {
+    return referencesRoot;
   }
 
   /**
@@ -281,16 +334,23 @@ public final class CompiledExpression {
   }
 
   /**
-   * Evaluates this expression and coerces the result to the required type.
+   * Evaluates this expression and reads the result as a number, converting only when the value is
+   * not already one.
    *
    * @param context the phase context, or {@code null} when the expression reads no invocation state
-   * @param type    the required result type
-   * @param <T>     the result type
-   * @return the evaluated value, or {@code null} if absent or the expression evaluates to {@code null}
+   * @return the evaluated number, or {@code null} if absent or the expression evaluates to {@code null}
    */
-  public <T> @Nullable T getValue(@Nullable EvaluationContext context, Class<T> type) {
+  public @Nullable Number getNumber(@Nullable EvaluationContext context) {
     Expression expr = this.expression;
-    return expr == null ? null : expr.getValue(resolveContext(context), type);
+    if (expr == null) {
+      return null;
+    }
+    EvaluationContext ctx = resolveContext(context);
+    Object value = expr.getValue(ctx);
+    if (value == null || value instanceof Number) {
+      return (Number) value;
+    }
+    return (Number) ctx.getTypeConverter().convertValue(value, TypeDescriptor.forObject(value), NUMBER_TYPE);
   }
 
   /**
@@ -301,6 +361,23 @@ public final class CompiledExpression {
    * @return {@code true} if the guarded operation may proceed
    */
   public boolean evalAdmission(@Nullable EvaluationContext context) {
+    Expression expr = this.expression;
+    return expr == null || evaluatesTrue(expr, context);
+  }
+
+  /**
+   * Evaluates an admission guard against the invocation arguments, answering from the compiled
+   * predicate when the whole guard is a parameter comparison.
+   *
+   * @param args    the invocation arguments
+   * @param context the phase context, or {@code null} when the guard reads no invocation state
+   * @return {@code true} if the guarded operation may proceed
+   */
+  public boolean evalAdmission(Object[] args, @Nullable EvaluationContext context) {
+    DirectPredicate predicate = this.directPredicate;
+    if (predicate != null) {
+      return predicate.test(args);
+    }
     Expression expr = this.expression;
     return expr == null || evaluatesTrue(expr, context);
   }
@@ -318,6 +395,23 @@ public final class CompiledExpression {
   }
 
   /**
+   * Evaluates a veto guard against the invocation arguments, answering from the compiled predicate
+   * when the whole guard is a parameter comparison.
+   *
+   * @param args    the invocation arguments
+   * @param context the phase context, or {@code null} when the guard reads no invocation state
+   * @return {@code true} if the guard vetoes the operation
+   */
+  public boolean evalVeto(Object[] args, @Nullable EvaluationContext context) {
+    DirectPredicate predicate = this.directPredicate;
+    if (predicate != null) {
+      return predicate.test(args);
+    }
+    Expression expr = this.expression;
+    return expr != null && evaluatesTrue(expr, context);
+  }
+
+  /**
    * Evaluates a non-null expression as a boolean condition.
    *
    * @param expression the parsed expression to evaluate
@@ -326,7 +420,17 @@ public final class CompiledExpression {
    * @return {@code true} only if the expression evaluates to {@link Boolean#TRUE}
    */
   private boolean evaluatesTrue(Expression expression, @Nullable EvaluationContext context) {
-    return Boolean.TRUE.equals(expression.getValue(resolveContext(context), Boolean.class));
+    EvaluationContext ctx = resolveContext(context);
+    Object value = expression.getValue(ctx);
+    if (value instanceof Boolean bool) {
+      return bool;
+    }
+    if (value == null) {
+      return false;
+    }
+    return Boolean.TRUE.equals(
+      ctx.getTypeConverter().convertValue(value, TypeDescriptor.forObject(value), BOOLEAN_TYPE)
+    );
   }
 
   /**
@@ -336,7 +440,14 @@ public final class CompiledExpression {
    * @return a non-null evaluation context
    */
   private EvaluationContext resolveContext(@Nullable EvaluationContext context) {
-    return context != null ? context : Objects.requireNonNull(emptyContext, "emptyContext must not be null");
+    if (context != null) {
+      return context;
+    }
+    EvaluationContext fallback = emptyContext;
+    if (fallback == null) {
+      throw new IllegalStateException("no evaluation context is available for this expression");
+    }
+    return fallback;
   }
 
   /**
@@ -405,6 +516,136 @@ public final class CompiledExpression {
   }
 
   /**
+   * Compiles a guard AST whose entire form is a parameter comparison into a predicate over the
+   * argument array.
+   *
+   * <p>Only shapes whose SpEL answer equals a direct argument test are recognized: {@code #x !=
+   * null}, {@code #x == null}, a {@code boolean} parameter on its own, a boxed {@code Boolean}
+   * parameter that is the whole guard, the negation of a {@code boolean} parameter, and {@code &&}
+   * combinations of those. Everything else answers {@code null} and keeps the SpEL path, so a
+   * recognized predicate can never change the guard's meaning.
+   *
+   * @param node     the guard's root AST node
+   * @param method   the annotated method
+   * @param bindings the method's parameter slot table
+   * @param topLevel whether {@code node} is the whole guard rather than an operand of {@code &&}
+   * @return the predicate, or {@code null} when the guard is not a parameter comparison
+   */
+  private static @Nullable DirectPredicate extractPredicate(
+    SpelNode node,
+    Method method,
+    ParameterBindings bindings,
+    boolean topLevel
+  ) {
+    if (node instanceof OpNE && node.getChildCount() == 2) {
+      int slot = nullComparedSlot(node.getChild(0), node.getChild(1), method, bindings);
+      return slot >= 0 ? args -> slot < args.length && args[slot] != null : null;
+    }
+    if (node instanceof OpEQ && node.getChildCount() == 2) {
+      int slot = nullComparedSlot(node.getChild(0), node.getChild(1), method, bindings);
+      return slot >= 0 ? args -> slot >= args.length || args[slot] == null : null;
+    }
+    if (node instanceof VariableReference reference) {
+      int slot = booleanSlot(reference, method, bindings, topLevel);
+      return slot >= 0 ? args -> slot < args.length && Boolean.TRUE.equals(args[slot]) : null;
+    }
+    if (
+      node instanceof OperatorNot &&
+      node.getChildCount() == 1 &&
+      node.getChild(0) instanceof VariableReference reference
+    ) {
+      int slot = booleanSlot(reference, method, bindings, false);
+      return slot >= 0 ? args -> slot < args.length && Boolean.FALSE.equals(args[slot]) : null;
+    }
+    if (node instanceof OpAnd && node.getChildCount() == 2) {
+      // An operand is never the whole guard: SpEL's && fails on a null operand, so only a
+      // primitive boolean may answer a direct test here.
+      DirectPredicate left = extractPredicate(node.getChild(0), method, bindings, false);
+      if (left == null) {
+        return null;
+      }
+      DirectPredicate right = extractPredicate(node.getChild(1), method, bindings, false);
+      return right != null ? args -> left.test(args) && right.test(args) : null;
+    }
+    return null;
+  }
+
+  /**
+   * Returns the parameter slot one side of a {@code #x != null} comparison addresses.
+   *
+   * @param first    the left operand
+   * @param second   the right operand
+   * @param method   the annotated method
+   * @param bindings the method's parameter slot table
+   * @return the slot, or {@code -1} when the comparison is not a parameter null check
+   */
+  private static int nullComparedSlot(SpelNode first, SpelNode second, Method method, ParameterBindings bindings) {
+    VariableReference reference =
+      first instanceof VariableReference ref && second instanceof NullLiteral
+        ? ref
+        : second instanceof VariableReference ref && first instanceof NullLiteral
+          ? ref
+          : null;
+    if (reference == null) {
+      return -1;
+    }
+    return directSlot(reference, method, bindings);
+  }
+
+  /**
+   * Returns the parameter slot a variable reference addresses when the proxy reports that argument
+   * as one position.
+   *
+   * @param reference the variable reference
+   * @param method    the annotated method
+   * @param bindings  the method's parameter slot table
+   * @return the slot, or {@code -1} when the variable is unbound or is the varargs tail (whose
+   *         arguments the proxy reports as one array, not as the value SpEL sees)
+   */
+  private static int directSlot(VariableReference reference, Method method, ParameterBindings bindings) {
+    int slot = bindings.slotOf(variableName(reference));
+    return slot >= 0 && (!method.isVarArgs() || slot != method.getParameterCount() - 1) ? slot : -1;
+  }
+
+  /**
+   * Returns the parameter slot a variable reference addresses when that parameter is a boolean.
+   *
+   * @param reference the variable reference
+   * @param method    the annotated method
+   * @param bindings  the method's parameter slot table
+   * @param boxed     whether a {@code Boolean} parameter is accepted as well as a {@code boolean}
+   *                  one, which only the whole guard may do: a top-level {@code null} answers
+   *                  {@code false} like any other non-true guard, while a {@code null} operand of
+   *                  {@code &&} must keep failing in SpEL
+   * @return the slot, or {@code -1} when the variable is not a boolean parameter
+   */
+  private static int booleanSlot(
+    VariableReference reference,
+    Method method,
+    ParameterBindings bindings,
+    boolean boxed
+  ) {
+    int slot = directSlot(reference, method, bindings);
+    if (slot < 0) {
+      return -1;
+    }
+    Class<?> type = method.getParameterTypes()[slot];
+    return type == boolean.class || (boxed && type == Boolean.class) ? slot : -1;
+  }
+
+  /** A guard form that answers directly from the invocation arguments. */
+  @FunctionalInterface
+  private interface DirectPredicate {
+    /**
+     * Tests one invocation's arguments.
+     *
+     * @param args the invocation arguments
+     * @return the guard's answer
+     */
+    boolean test(Object[] args);
+  }
+
+  /**
    * Traverses a SpEL AST to validate variable references and record context dependency facts.
    */
   private static final class AstInspector {
@@ -417,6 +658,7 @@ public final class CompiledExpression {
 
     private boolean referencesResult;
     private boolean referencesInvocationContext;
+    private boolean referencesRoot;
     private boolean referencesRuntimeCall;
 
     /**
@@ -478,10 +720,12 @@ public final class CompiledExpression {
         referencesRuntimeCall = true;
         if (!inElement && !onReceiver && appliesToRoot(node)) {
           referencesInvocationContext = true;
+          referencesRoot = true;
         }
       } else if (!inElement && !onReceiver && appliesToRoot(node)) {
         // An unqualified property/method/indexer/selection/projection targets #root.
         referencesInvocationContext = true;
+        referencesRoot = true;
       }
 
       boolean compound = node instanceof CompoundExpression;
@@ -497,6 +741,7 @@ public final class CompiledExpression {
      * @param reference the variable reference AST node
      * @param inElement whether the reference occurs inside a selection or projection
      */
+    @SuppressWarnings("all")
     private void inspectVariable(VariableReference reference, boolean inElement) {
       String variable = variableName(reference);
       if ("result".equals(variable)) {
@@ -510,6 +755,7 @@ public final class CompiledExpression {
         // Inside a selection or projection, #this denotes the current element rather than #root.
       } else if ("root".equals(variable) || "this".equals(variable)) {
         referencesInvocationContext = true;
+        referencesRoot = true;
       } else {
         referencesInvocationContext = true;
         if (bindings.slotOf(variable) < 0) {

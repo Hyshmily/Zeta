@@ -22,6 +22,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import java.util.concurrent.atomic.AtomicReference;
@@ -48,7 +49,7 @@ class InterfaceViewPrecedenceTest {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
-    return new ZetaCacheInterceptor(zeta, resolver);
+    return new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver);
   }
 
   private String call(ZetaCacheInterceptor interceptor, Class<?> first, Class<?> second) {

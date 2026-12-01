@@ -33,6 +33,7 @@ import static org.mockito.Mockito.when;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.support.DefaultKey;
 import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.*;
 import io.github.hyshmily.zeta.policy.KeyFormat;
@@ -80,6 +81,7 @@ class ZetaCacheInterceptorTest {
   }
 
   private Zeta zeta;
+  private HotKeyCache cache;
   private PlanResolver resolver;
   private ZetaCacheInterceptor interceptor;
 
@@ -101,8 +103,9 @@ class ZetaCacheInterceptorTest {
   @BeforeEach
   void setUp() {
     zeta = mock(Zeta.class);
+    cache = mock(HotKeyCache.class);
     resolver = new PlanResolver(null);
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
       lastKey = invocation.getArgument(0);
       lastLoader = invocation.getArgument(1);
@@ -223,6 +226,27 @@ class ZetaCacheInterceptorTest {
     assertThat(proxy(target).load("42")).isEqualTo("cached-42");
     assertThat(target.calls).hasValue(0);
     assertThat(lastKey).isEqualTo(key("users", "42"));
+  }
+
+  @Test
+  @DisplayName("a fresh hit is served before a loader, its snapshot or its TTL suppliers exist")
+  void freshHitSkipsTheLoader() {
+    UserReader target = new UserReader();
+    when(cache.getIfFresh(key("users", "42"))).thenReturn("probe-42");
+
+    assertThat(proxy(target).load("42")).isEqualTo("probe-42");
+    assertThat(target.calls).hasValue(0);
+    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
+  }
+
+  @Test
+  @DisplayName("a fresh hit of an Optional method is rewrapped exactly once")
+  void freshHitOfAnOptionalMethodWrapsOnce() {
+    NestedOptionalReader service = proxy(new NestedOptionalReader());
+    when(cache.getIfFresh(key("users", "42"))).thenReturn(Optional.of("v-42"));
+
+    assertThat(service.load("42")).isEqualTo(Optional.of(Optional.of("v-42")));
+    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
   }
 
   static class TtlService {
@@ -726,7 +750,7 @@ class ZetaCacheInterceptorTest {
     StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
     beanFactory.addBean("keys", new KeyHelper());
     resolver = new PlanResolver(beanFactory);
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     missRunsBody();
 
     proxy(new BeanReferenceKey()).load("42");
@@ -2247,6 +2271,49 @@ class ZetaCacheInterceptorTest {
     assertThat(lastShouldCache).isTrue();
   }
 
+  static class MutatingRefreshService {
+
+    @ZetaCached(cache = "users", key = "'k'")
+    public String load(int[] ids) {
+      int first = ids[0];
+      ids[0] = 99;
+      return String.valueOf(first);
+    }
+  }
+
+  @Test
+  @DisplayName("a refresh body that rewrites its array cannot poison the retained snapshot")
+  void aRefreshBodyCannotPoisonTheRetainedSnapshot() {
+    MutatingRefreshService service = proxy(new MutatingRefreshService());
+
+    missRunsBody();
+    assertThat(service.load(new int[] { 1 })).isEqualTo("1");
+    CacheLoader<String, Object> refresh = lastLoader;
+
+    assertThat(refresh.reload(key("users", "k"))).isEqualTo("1");
+    assertThat(refresh.reload(key("users", "k"))).as("the second refresh still sees the pre-call value").isEqualTo("1");
+  }
+
+  static class DisabledSoftMutatingService {
+
+    @ZetaCached(cache = "users", key = "#p0[0]", unless = "#p0[0] < 0", softTtl = "-1")
+    public String load(int[] ids) {
+      ids[0] = -ids[0];
+      return "body";
+    }
+  }
+
+  @Test
+  @DisplayName("a disabled soft window still snapshots before the body on a miss")
+  void disabledSoftWindowSnapshotsBeforeTheBody() {
+    DisabledSoftMutatingService service = proxy(new DisabledSoftMutatingService());
+
+    missRunsBody();
+    assertThat(service.load(new int[] { 7 })).isEqualTo("body");
+    assertThat(lastKey).isEqualTo(key("users", 7));
+    assertThat(lastShouldCache).isTrue();
+  }
+
   interface ParentRepository<T, ID> {
     T find(ID id);
   }
@@ -2535,7 +2602,7 @@ class ZetaCacheInterceptorTest {
     CachePlan plan = resolver.lookupPlanForMethod(reported, target.getClass());
     assertThat(plan).isNotNull();
     CachePlan.Read read = (CachePlan.Read) plan;
-    assertThat(resolver.targetMethod(read.specific(), target).getName()).isEqualTo("load");
+    assertThat(resolver.targetMethod(read.specific(), target).method().getName()).isEqualTo("load");
   }
 
   /** Run one cached call and return what its background refresh produces. */
@@ -3079,6 +3146,53 @@ class ZetaCacheInterceptorTest {
     assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(-1L);
   }
 
+  @Test
+  @DisplayName("a disabled soft window serves the stale entry instead of arming a background refresh")
+  void disabledSoftWindowNeverRefreshes() {
+    DisabledSoftTtlReader service = proxy(new DisabledSoftTtlReader());
+    missRunsBody();
+    service.load("42");
+
+    assertThat(lastOptions.stalePolicy()).isEqualTo(StalePolicy.RETURN);
+  }
+
+  @Test
+  @DisplayName("a live soft window still refreshes behind the caller")
+  void liveSoftWindowRefreshes() {
+    proxy(new SoftWindowReader()).load("42");
+
+    assertThat(lastOptions.stalePolicy()).isEqualTo(StalePolicy.SOFT_REFRESH);
+  }
+
+  static class SoftWindowReader {
+
+    @ZetaCached(cache = "users", key = "#p0", softTtl = "5000")
+    public String load(String id) {
+      return "v";
+    }
+  }
+
+  static class DynamicHardTtlDisabledSoftReader {
+
+    @ZetaCached(cache = "users", key = "#p0", hardTtl = "#p1", softTtl = "-1")
+    public String load(String id, int ttl) {
+      return "v";
+    }
+  }
+
+  @Test
+  @DisplayName("a policy built per call still reports the disabled soft window")
+  void lazilyBuiltPolicyKeepsTheDisabledSoftWindow() {
+    DynamicHardTtlDisabledSoftReader service = proxy(new DynamicHardTtlDisabledSoftReader());
+    missRunsBody();
+    service.load("42", 5_000);
+
+    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(-1L);
+    assertThat(lastOptions.stalePolicy())
+      .as("a context-bound TTL must not lose the disable sentinel on the way to the engine")
+      .isEqualTo(StalePolicy.RETURN);
+  }
+
   static class DisabledSoftTtlLongLiteralReader {
 
     @ZetaCached(cache = "users", key = "#p0", softTtl = "-1L")
@@ -3276,7 +3390,7 @@ class ZetaCacheInterceptorTest {
       throw new IllegalArgumentException("missing property");
     });
     resolver = new PlanResolver(beanFactory);
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
 
     assertRejectedAtStartup(() -> proxy(new ThrowingPlaceholderReader()), "cache name", "could not be resolved");
   }
@@ -3297,7 +3411,7 @@ class ZetaCacheInterceptorTest {
       value.replace("${users.cache}", "users").replace("${users.hardTtl}", "60000").replace("${users.softTtl}", "5000")
     );
     resolver = new PlanResolver(beanFactory);
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     missRunsBody();
 
     proxy(new PlaceholderReader()).load("42");
@@ -3460,6 +3574,40 @@ class ZetaCacheInterceptorTest {
     verify(zeta).put(eq(key("users", "42")), eq("saved-42"), any(PutPolicy.class));
   }
 
+  interface ArrayGuardWriter {
+    @ZetaPut(cache = "counts", key = "'k:' + #id", unless = "#counts[0] == 5")
+    String save(String id, int[] counts);
+  }
+
+  static class MutatingArrayGuardWriter implements ArrayGuardWriter {
+
+    @Override
+    public String save(String id, int[] counts) {
+      counts[0] = 0;
+      return "saved-" + id;
+    }
+  }
+
+  @Test
+  @DisplayName("a post-body unless reads the array the caller passed, not the one the body rewrote")
+  void postBodyUnlessSeesTheCallerArray() {
+    ArrayGuardWriter service = proxy(new MutatingArrayGuardWriter());
+
+    assertThat(service.save("1", new int[] { 5 })).isEqualTo("saved-1");
+
+    verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
+  }
+
+  @Test
+  @DisplayName("the same post-body unless still admits a write the caller's array allows")
+  void postBodyUnlessAdmitsTheCallerArray() {
+    ArrayGuardWriter service = proxy(new MutatingArrayGuardWriter());
+
+    assertThat(service.save("2", new int[] { 0 })).isEqualTo("saved-2");
+
+    verify(zeta).put(eq(key("counts", "k:2")), eq("saved-2"), any(PutPolicy.class));
+  }
+
   static class TtlWriter {
 
     @ZetaPut(cache = "users", key = "#p0", hardTtl = "60000", softTtl = "5000", sync = false)
@@ -3495,6 +3643,36 @@ class ZetaCacheInterceptorTest {
     assertThat(options.getValue().softTtlMs().getAsLong()).isEqualTo(5_000L);
   }
 
+  static class TypeReferenceTtlWriter {
+
+    @ZetaPut(
+      cache = "users",
+      key = "#p0",
+      hardTtl = "T(io.github.hyshmily.zeta.annotation.TtlSourceFixture).next()",
+      sync = false
+    )
+    public String save(String id) {
+      return "v";
+    }
+  }
+
+  @Test
+  @DisplayName("a context-free expression that is not a constant is evaluated on every write")
+  void typeReferenceWriteTtlIsEvaluatedOnEveryWrite() {
+    TtlSourceFixture.reset();
+    ArgumentCaptor<PutPolicy> options = ArgumentCaptor.forClass(PutPolicy.class);
+    TypeReferenceTtlWriter service = proxy(new TypeReferenceTtlWriter());
+
+    service.save("1");
+    service.save("2");
+
+    verify(zeta, times(2)).put(anyString(), any(), options.capture());
+    assertThat(options.getAllValues().get(0).hardTtlMs().getAsLong()).isEqualTo(1_000L);
+    assertThat(options.getAllValues().get(1).hardTtlMs().getAsLong())
+      .as("a type-reference TTL is read where the write happens, not folded when the bean is proxied")
+      .isEqualTo(2_000L);
+  }
+
   static class DynamicTtlWriter {
 
     final List<String> events = new ArrayList<>();
@@ -3523,41 +3701,6 @@ class ZetaCacheInterceptorTest {
     assertThat(target.events).containsExactly("body", "ttl");
     assertThat(options.getValue().sync()).isFalse();
     assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(1000L);
-  }
-
-  static class PermanentSyncedWriter {
-
-    final AtomicInteger calls = new AtomicInteger();
-
-    @ZetaPut(cache = "users", key = "#p0", hardTtl = "9223372036854775807")
-    public String save(String id) {
-      calls.incrementAndGet();
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("@ZetaPut rejects a permanent synced TTL at resolution, before the body runs")
-  void permanentSyncedTtlIsRejectedAtResolution() {
-    PermanentSyncedWriter target = new PermanentSyncedWriter();
-
-    assertRejectedAtStartup(() -> proxy(target), "permanent");
-    assertThat(target.calls).hasValue(0);
-    verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
-  }
-
-  static class PermanentSyncedSuffixedWriter {
-
-    @ZetaPut(cache = "users", key = "#p0", hardTtl = "9223372036854775807L")
-    public String save(String id) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("a suffixed permanent synced TTL is rejected at resolution")
-  void suffixedPermanentSyncedTtlIsRejectedAtResolution() {
-    assertRejectedAtStartup(() -> proxy(new PermanentSyncedSuffixedWriter()), "permanent");
   }
 
   static class NullWriter {
@@ -3652,61 +3795,6 @@ class ZetaCacheInterceptorTest {
     verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
   }
 
-  static class DynamicPermanentWriter {
-
-    final AtomicInteger calls = new AtomicInteger();
-    final AtomicInteger ttlEvaluations = new AtomicInteger();
-
-    @ZetaPut(cache = "users", key = "#p0", hardTtl = "#root.target.nextTtl(#p0)")
-    public String save(String id) {
-      calls.incrementAndGet();
-      return "v-" + id;
-    }
-
-    public long nextTtl(String id) {
-      ttlEvaluations.incrementAndGet();
-      return "permanent".equals(id) ? Long.MAX_VALUE : 5L;
-    }
-  }
-
-  @Test
-  @DisplayName("a result-independent dynamic permanent TTL fails before the body runs, and its value is reused")
-  void resultIndependentDynamicPermanentTtlFailsBeforeTheBody() {
-    DynamicPermanentWriter target = new DynamicPermanentWriter();
-    DynamicPermanentWriter service = proxy(target);
-
-    assertThatThrownBy(() -> service.save("permanent"))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
-    assertThat(target.calls).hasValue(0);
-    verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
-
-    assertThat(service.save("ordinary")).isEqualTo("v-ordinary");
-    assertThat(target.calls).hasValue(1);
-    assertThat(target.ttlEvaluations).as("each call evaluates its hard TTL exactly once").hasValue(2);
-  }
-
-  record PermanentResult(long ttl) {}
-
-  static class ResultPermanentWriter {
-
-    @ZetaPut(cache = "users", key = "#p0", hardTtl = "#result.ttl")
-    public PermanentResult save(String id) {
-      return new PermanentResult(Long.MAX_VALUE);
-    }
-  }
-
-  @Test
-  @DisplayName("a result-dependent permanent synced TTL propagates after the body instead of being logged away")
-  void resultDependentPermanentTtlPropagates() {
-    ResultPermanentWriter service = proxy(new ResultPermanentWriter());
-
-    assertThatThrownBy(() -> service.save("42"))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
-    verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
-  }
-
   static class SyncedWriter {
 
     @ZetaPut(cache = "users", key = "#p0", sync = true)
@@ -3716,32 +3804,19 @@ class ZetaCacheInterceptorTest {
   }
 
   /**
-   * A configuration rejection from the facade is not a cache-engine failure: it must reach the
+   * A caller rejection from the facade is not a cache-engine failure: it must reach the
    * caller instead of being logged away as a failed write.
    */
   @Test
-  @DisplayName("a synced write's configuration rejection propagates to the caller")
-  void syncedWriteConfigurationFailurePropagates() {
-    doThrow(new IllegalArgumentException("A permanent entry cannot be synced"))
+  @DisplayName("a synced write's caller rejection propagates to the caller")
+  void syncedWriteCallerRejectionPropagates() {
+    doThrow(new IllegalArgumentException("cacheKey must not be null or blank"))
       .when(zeta)
       .put(anyString(), any(), any(PutPolicy.class));
 
     assertThatThrownBy(() -> proxy(new SyncedWriter()).save("u1"))
       .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("permanent entry cannot be synced");
-  }
-
-  /** A Worker-only deployment is a mode error, not a cache-engine failure. */
-  @Test
-  @DisplayName("a Worker-only mode rejection propagates to the caller")
-  void workerOnlyModeFailurePropagates() {
-    doThrow(new io.github.hyshmily.zeta.exception.ZetaModeException("put", "Worker-only mode", "App-mode cache"))
-      .when(zeta)
-      .put(anyString(), any(), any(PutPolicy.class));
-
-    assertThatThrownBy(() -> proxy(new SyncedWriter()).save("u1")).isInstanceOf(
-      io.github.hyshmily.zeta.exception.ZetaModeException.class
-    );
+      .hasMessageContaining("cacheKey must not be null or blank");
   }
 
   static class MutableEntity {
@@ -4213,7 +4288,7 @@ class ZetaCacheInterceptorTest {
   @DisplayName("a PLAIN namespace encodes namespace:value")
   void plainKeyEncoding() {
     resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     PlainReader target = new PlainReader();
     missRunsBody();
 
@@ -4235,7 +4310,7 @@ class ZetaCacheInterceptorTest {
   @DisplayName("PLAIN infers the key type from a single-argument key")
   void plainInfersType() {
     resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     missRunsBody();
 
     proxy(new PlainInferredReader()).load(42L);
@@ -4253,15 +4328,12 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a one-argument method with no key attribute uses the single-argument shape in PLAIN")
-  void plainDefaultKeyUsesSingleArgumentShape() {
+  @DisplayName("PLAIN rejects a single-argument default key at startup instead of printing an identity hash")
+  void plainDefaultKeyIsRejectedAtStartup() {
     resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
-    missRunsBody();
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
 
-    proxy(new PlainDefaultReader()).load(42L);
-
-    assertThat(lastKey).isEqualTo("plainDefault:42");
+    assertRejectedAtStartup(() -> proxy(new PlainDefaultReader()), "cannot use a default key");
   }
 
   @ZetaConfig(cache = "plainRepeated", keyFormat = KeyFormat.Option.PLAIN)
@@ -4277,7 +4349,7 @@ class ZetaCacheInterceptorTest {
   @DisplayName("a method that repeats the class cache name inherits its format and key type")
   void repeatedCacheNameInheritsTheClassFormat() {
     resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     missRunsBody();
 
     proxy(new PlainRepeatedReader()).load(42L);
@@ -4296,7 +4368,7 @@ class ZetaCacheInterceptorTest {
   @DisplayName("eachKey in a PLAIN namespace infers the Iterable element type")
   void plainEachKeyUsesTheElementType() {
     resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
 
     proxy(new PlainBatchInvalidator()).delete(List.of(1L, 2L));
 
@@ -4316,9 +4388,9 @@ class ZetaCacheInterceptorTest {
   @DisplayName("PLAIN refuses a multi-argument default key at startup")
   void plainMultiArgFailsStartup() {
     resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
 
-    assertRejectedAtStartup(() -> proxy(new PlainMultiReader()), "multi-argument default key");
+    assertRejectedAtStartup(() -> proxy(new PlainMultiReader()), "cannot use a default key");
   }
 
   @ZetaConfig(cache = "plainUnknown", keyFormat = KeyFormat.Option.PLAIN)
@@ -4335,7 +4407,7 @@ class ZetaCacheInterceptorTest {
   void plainUnknownTypeIsAccepted() {
     NamespaceKeys keys = new NamespaceKeys(KeyFormat.TYPED);
     resolver = new PlanResolver(null, () -> null, () -> keys);
-    interceptor = new ZetaCacheInterceptor(zeta, resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     proxy(new PlainUnknownReader());
 
     assertThat(keys.formats()).containsEntry("plainUnknown", KeyFormat.PLAIN);

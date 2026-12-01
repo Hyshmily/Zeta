@@ -23,7 +23,7 @@ import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Function;
+import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -32,13 +32,16 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>A {@link KeyFormat#TYPED} key delegates to {@link DefaultKey}; a {@link KeyFormat#PLAIN} key
  * appends the single scalar text directly after the delimiter without type locking, so two
- * declarations that produce the same text share one entry by design.
+ * declarations that produce the same text share one entry by design. An array has no text form of
+ * its own, so a PLAIN single value that is an array keeps the type-locked content encoding: the
+ * identity hash {@code Object.toString()} would otherwise mint a different key per JVM.
  *
- * <p>{@link ScalarType} defines the closed set of types a default key can round-trip. Any type
- * whose text representation is unambiguous within a part is reversible: {@code String}, primitive
- * and boxed integral types, {@code Boolean}, {@code Character}, {@code BigInteger},
- * {@code BigDecimal}, and {@code UUID}. Floating-point keys are excluded because {@code -0.0} and
- * {@code 0.0} share an encoding and {@code NaN} has no useful cache identity.
+ * <p>{@link ScalarType} defines the closed set of types a default key can round-trip, and each
+ * type accepts exactly the text its encoder writes. Any type whose text representation is
+ * unambiguous within a part is reversible: {@code String}, primitive and boxed integral types,
+ * {@code Boolean}, {@code Character}, {@code BigInteger}, {@code BigDecimal}, and {@code UUID}.
+ * Floating-point keys are excluded because {@code -0.0} and {@code 0.0} share an encoding and
+ * {@code NaN} has no useful cache identity.
  */
 @Internal
 public final class KeyEncoding {
@@ -56,8 +59,8 @@ public final class KeyEncoding {
    * @param format    the resolved key format
    */
   KeyEncoding(String namespace, KeyFormat format) {
-    this.namespace = Objects.requireNonNull(namespace, "namespace must not be null");
-    this.format = Objects.requireNonNull(format, "format must not be null");
+    this.namespace = namespace;
+    this.format = format;
     this.physicalPrefix = namespace + format.delimiter();
   }
 
@@ -99,18 +102,28 @@ public final class KeyEncoding {
     if (format == KeyFormat.TYPED) {
       return DefaultKey.encodeSingle(physicalPrefix, value);
     }
-    return value instanceof String string ? physicalPrefix.concat(string) : physicalPrefix + value;
+    if (value instanceof String string) {
+      return physicalPrefix.concat(string);
+    }
+    if (value instanceof Long number) {
+      // The cast keeps the PLAIN text on the (String, long) concat recipe instead of boxing the
+      // value into a temporary String through String.valueOf(Object).
+      return physicalPrefix + number.longValue();
+    }
+    if (value instanceof Integer number) {
+      return physicalPrefix + number.intValue();
+    }
+    return value.getClass().isArray() ? DefaultKey.encodeSingle(physicalPrefix, value) : physicalPrefix + value;
   }
 
   /**
    * Encodes an invocation's full argument list as a default key under this namespace's prefix.
    *
    * @param args the non-null invocation arguments
-   * @return the physical cache key
+   * @return the physical cache key, or {@code null} when a top-level argument is {@code null}
    * @throws IllegalStateException if this namespace uses {@link KeyFormat#PLAIN}
    */
-  public String encodeArgs(Object[] args) {
-    Objects.requireNonNull(args, "args must not be null");
+  public @Nullable String encodeArgs(Object[] args) {
     if (format == KeyFormat.PLAIN) {
       throw new IllegalStateException(
         "PLAIN namespace '" + namespace + "' cannot use a default key; declare one explicit key or use TYPED"
@@ -127,7 +140,6 @@ public final class KeyEncoding {
    * @return a decoder that yields an empty argument array on an exact match
    */
   public Decoder constantDecoder(String physicalKey) {
-    Objects.requireNonNull(physicalKey, "physicalKey must not be null");
     return key -> physicalKey.equals(key) ? EMPTY_ARGS : null;
   }
 
@@ -155,7 +167,6 @@ public final class KeyEncoding {
    *                               type is not a reversible {@link ScalarType}
    */
   public Decoder argumentsDecoder(Class<?>[] parameterTypes) {
-    Objects.requireNonNull(parameterTypes, "parameterTypes must not be null");
     if (format == KeyFormat.PLAIN) {
       throw new IllegalStateException("PLAIN namespace '" + namespace + "' cannot decode a multi-argument key");
     }
@@ -176,11 +187,11 @@ public final class KeyEncoding {
    * @param scalar      the expected scalar type
    * @return a one-element argument array, or {@code null} if the prefix or value does not match
    */
-  private @Nullable Object[] decodePlainSingle(String physicalKey, ScalarType scalar) {
+  private Object @Nullable [] decodePlainSingle(String physicalKey, ScalarType scalar) {
     if (!physicalKey.startsWith(physicalPrefix)) {
       return null;
     }
-    Object value = scalar.parse(physicalKey.substring(physicalPrefix.length()));
+    Object value = scalar.parseSlice(physicalKey, physicalPrefix.length(), physicalKey.length());
     return value == null ? null : new Object[] { value };
   }
 
@@ -195,26 +206,110 @@ public final class KeyEncoding {
      * @param physicalKey the physical key to decode
      * @return the invocation arguments, or {@code null} when the key does not belong to this method
      */
-    @Nullable
-    Object[] decode(String physicalKey);
+    Object @Nullable [] decode(String physicalKey);
   }
 
   /**
    * The closed set of scalar types that a default key can encode and reversibly decode.
+   *
+   * <p>Each constant parses a slice of the physical key rather than a copied token, and each
+   * accepts only canonical text: no leading {@code +}, no leading zero, no {@code -0}, no
+   * alternate spelling of {@code true}/{@code false}, and a value inside the declared type's
+   * range. A decoder that accepted more than the encoder writes would let a background load mint a
+   * physical key that {@code @ZetaInvalidate} can never reproduce.
    */
   public enum ScalarType {
-    STRING('s', String.class, null, token -> token),
-    CHAR('c', Character.class, char.class, token -> token.length() == 1 ? token.charAt(0) : null),
-    BOOLEAN('Z', Boolean.class, boolean.class, token ->
-      "true".equals(token) ? Boolean.TRUE : "false".equals(token) ? Boolean.FALSE : null
-    ),
-    INT('I', Integer.class, int.class, Integer::valueOf),
-    LONG('J', Long.class, long.class, Long::valueOf),
-    SHORT('S', Short.class, short.class, Short::valueOf),
-    BYTE('B', Byte.class, byte.class, Byte::valueOf),
-    BIG_INTEGER('N', BigInteger.class, null, BigInteger::new),
-    BIG_DECIMAL('E', BigDecimal.class, null, BigDecimal::new),
-    UUID('U', java.util.UUID.class, null, java.util.UUID::fromString);
+    STRING('s', String.class, null) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        return text.substring(start, end);
+      }
+    },
+    CHAR('c', Character.class, char.class) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        return end - start == 1 ? text.charAt(start) : null;
+      }
+    },
+    BOOLEAN('Z', Boolean.class, boolean.class) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        int length = end - start;
+        if (length == 4 && text.regionMatches(start, "true", 0, 4)) {
+          return Boolean.TRUE;
+        }
+        if (length == 5 && text.regionMatches(start, "false", 0, 5)) {
+          return Boolean.FALSE;
+        }
+        return null;
+      }
+    },
+    INT('I', Integer.class, int.class) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        Long value = CanonicalInt.parseSignedLong(text, start, end);
+        return value != null && value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? value.intValue() : null;
+      }
+    },
+    LONG('J', Long.class, long.class) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        return CanonicalInt.parseSignedLong(text, start, end);
+      }
+    },
+    SHORT('S', Short.class, short.class) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        Long value = CanonicalInt.parseSignedLong(text, start, end);
+        return value != null && value >= Short.MIN_VALUE && value <= Short.MAX_VALUE ? value.shortValue() : null;
+      }
+    },
+    BYTE('B', Byte.class, byte.class) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        Long value = CanonicalInt.parseSignedLong(text, start, end);
+        return value != null && value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE ? value.byteValue() : null;
+      }
+    },
+    BIG_INTEGER('N', BigInteger.class, null) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        return CanonicalInt.isCanonicalSignedDecimal(text, start, end)
+          ? new BigInteger(text.substring(start, end))
+          : null;
+      }
+    },
+    BIG_DECIMAL('E', BigDecimal.class, null) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        if (start >= end) {
+          return null;
+        }
+        String token = text.substring(start, end);
+        try {
+          BigDecimal value = new BigDecimal(token);
+          return value.toString().equals(token) ? value : null;
+        } catch (NumberFormatException invalid) {
+          return null;
+        }
+      }
+    },
+    UUID('U', java.util.UUID.class, null) {
+      @Override
+      @Nullable
+      Object parseSlice(String text, int start, int end) {
+        return parseCanonicalUuid(text, start, end);
+      }
+    };
 
     private static final Map<Class<?>, ScalarType> BY_TYPE;
 
@@ -232,7 +327,6 @@ public final class KeyEncoding {
     private final char tag;
     private final Class<?> boxedType;
     private final @Nullable Class<?> primitiveType;
-    private final Function<String, @Nullable Object> parser;
 
     /**
      * Creates a scalar type descriptor.
@@ -240,18 +334,11 @@ public final class KeyEncoding {
      * @param tag           the single-character part prefix used by {@link DefaultKey}
      * @param boxedType     the wrapper or reference class representing values at runtime
      * @param primitiveType the corresponding primitive class, or {@code null} if none exists
-     * @param parser        the parser converting raw token text to a value of {@code boxedType}
      */
-    ScalarType(
-      char tag,
-      Class<?> boxedType,
-      @Nullable Class<?> primitiveType,
-      Function<String, @Nullable Object> parser
-    ) {
+    ScalarType(char tag, Class<?> boxedType, @Nullable Class<?> primitiveType) {
       this.tag = tag;
       this.boxedType = boxedType;
       this.primitiveType = primitiveType;
-      this.parser = parser;
     }
 
     /**
@@ -264,18 +351,24 @@ public final class KeyEncoding {
     }
 
     /**
-     * Parses one part's raw text into a value of this scalar type.
+     * Parses one complete part's raw text into a value of this scalar type.
      *
      * @param token the text following the type tag and separator
-     * @return the parsed value, or {@code null} if {@code token} is not a valid value of this type
+     * @return the parsed value, or {@code null} if {@code token} is not a canonical value
      */
     public @Nullable Object parse(String token) {
-      try {
-        return parser.apply(token);
-      } catch (IllegalArgumentException invalid) {
-        return null;
-      }
+      return parseSlice(token, 0, token.length());
     }
+
+    /**
+     * Parses {@code text[start, end)} as a canonical value of this scalar type.
+     *
+     * @param text  the containing text
+     * @param start the first character of the token
+     * @param end   the exclusive end of the token
+     * @return the parsed value, or {@code null} if the slice is not a canonical value
+     */
+    abstract @Nullable Object parseSlice(String text, int start, int end);
 
     /**
      * Resolves the {@link ScalarType} for a declared Java type.
@@ -295,12 +388,65 @@ public final class KeyEncoding {
      * @throws IllegalStateException if {@code type} is not a reversible scalar type
      */
     public static ScalarType require(Class<?> type) {
-      Objects.requireNonNull(type, "type must not be null");
       ScalarType scalar = of(type);
       if (scalar == null) {
         throw new IllegalStateException("unsupported reversible scalar key type: " + type.getName());
       }
       return scalar;
+    }
+
+    /**
+     * Parses the canonical lowercase hyphenated form {@link UUID#toString()} produces.
+     *
+     * @param text  the containing text
+     * @param start the first character of the token
+     * @param end   the exclusive end of the token
+     * @return the UUID, or {@code null} when the slice is not the canonical form
+     */
+    private static @Nullable UUID parseCanonicalUuid(String text, int start, int end) {
+      if (
+        end - start != 36 ||
+        text.charAt(start + 8) != '-' ||
+        text.charAt(start + 13) != '-' ||
+        text.charAt(start + 18) != '-' ||
+        text.charAt(start + 23) != '-'
+      ) {
+        return null;
+      }
+      long most = parseHex(text, start, start + 8);
+      long second = parseHex(text, start + 9, start + 13);
+      long third = parseHex(text, start + 14, start + 18);
+      long fourth = parseHex(text, start + 19, start + 23);
+      long least = parseHex(text, start + 24, start + 36);
+      if ((most | second | third | fourth | least) < 0L) {
+        return null;
+      }
+      return new UUID((most << 32) | (second << 16) | third, (fourth << 48) | least);
+    }
+
+    /**
+     * Parses lowercase hexadecimal digits, rejecting every other character.
+     *
+     * @param text  the containing text
+     * @param start the first digit
+     * @param end   the exclusive end
+     * @return the value, or {@code -1} when a character is not a lowercase hex digit
+     */
+    private static long parseHex(String text, int start, int end) {
+      long value = 0L;
+      for (int i = start; i < end; i++) {
+        char ch = text.charAt(i);
+        int nibble;
+        if (ch >= '0' && ch <= '9') {
+          nibble = ch - '0';
+        } else if (ch >= 'a' && ch <= 'f') {
+          nibble = ch - ('a' - 10);
+        } else {
+          return -1L;
+        }
+        value = (value << 4) | nibble;
+      }
+      return value;
     }
   }
 
@@ -331,7 +477,7 @@ public final class KeyEncoding {
      * @return the decoded argument array, or {@code null} if the key does not match
      */
     @Override
-    public @Nullable Object[] decode(String physicalKey) {
+    public Object @Nullable [] decode(String physicalKey) {
       if (!physicalKey.startsWith(openingPrefix)) {
         return null;
       }
@@ -396,7 +542,7 @@ public final class KeyEncoding {
       if (colon < 0) {
         return -1;
       }
-      int length = parseLength(key, cursor + 1, colon);
+      int length = CanonicalInt.parse(key, cursor + 1, colon);
       int valueStart = colon + 1;
       if (length < 0 || length > key.length() - valueStart) {
         return -1;
@@ -443,25 +589,12 @@ public final class KeyEncoding {
       if (delimiter < 0) {
         return -1;
       }
-      Object parsed = type.parse(key.substring(valueStart, delimiter));
+      Object parsed = type.parseSlice(key, valueStart, delimiter);
       if (parsed == null) {
         return -1;
       }
       values[index] = parsed;
       return delimiter;
-    }
-
-    /**
-     * Parses a canonical non-negative decimal length from {@code key[start..end)}.
-     *
-     * @param key   the source key string
-     * @param start the inclusive start index of the digits
-     * @param end   the exclusive end index of the digits
-     * @return the non-negative length, or {@code -1} if empty, non-numeric, has leading zeros,
-     *         or overflows {@code int}
-     */
-    private static int parseLength(String key, int start, int end) {
-      return CanonicalInt.parse(key, start, end);
     }
 
     /**
