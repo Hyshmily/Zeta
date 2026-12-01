@@ -2,24 +2,63 @@ name: CI
 on:
   push:
     branches: [main, master]
-    tags: ['v*']
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.gitignore'
+    tags: ["v*"]
   pull_request:
     branches: [main, master]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Docs-only changes skip the heavy jobs, but the workflow still runs and reports:
+  # a path filter on the trigger would leave a required check pending instead of
+  # signalling success, and the pull request could never be merged.
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Decide whether this run has code to build
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BEFORE: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # A release tag always builds: its artifacts are what the tag promises.
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            range="${BASE_SHA}...HEAD"
+          elif [ -n "$BEFORE" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            range="${BEFORE}..HEAD"
+          else
+            range=""
+          fi
+
+          # No usable base (first push, force push, shallow history) fails open:
+          # an undecidable diff runs the build rather than skipping it.
+          if [ -z "$range" ] \
+            || ! git diff --quiet "$range" -- . ':(exclude)*.md' ':(exclude)docs/**' ':(exclude)LICENSE'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Compile
+    needs: changes
+    # Runs unless the diff is documentation only; a failed detection keeps it running.
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,13 +121,11 @@ jobs:
 
   finish:
     name: Coveralls Parallel Finish
-    needs: test
-    if: always()
+    needs: [changes, test]
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: coverallsapp/github-action@v2
         with:
           parallel-finished: true
           carryforward: "common,transport-grpc,worker"
-
-
