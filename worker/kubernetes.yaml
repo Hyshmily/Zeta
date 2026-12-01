@@ -149,13 +149,13 @@ spec:
                   fieldPath: metadata.name
             - name: ZETA_WORKER_EPOCH_FILE
               value: /var/lib/zeta/epoch
-            - name: ZETA_TRANSPORT_GRPC_PORT
+            - name: ZETA_TRANSPORT_PORT
               value: "9090"
             # 必须与 App 侧 zeta.transport.keep-alive-time 一致：客户端 ping 快于服务端许可会收到
             # GOAWAY too_many_pings。
             # Must match the App's zeta.transport.keep-alive-time: a client ping faster than the
             # server's permit is answered with GOAWAY too_many_pings.
-            - name: ZETA_TRANSPORT_GRPC_KEEP_ALIVE_TIME
+            - name: ZETA_TRANSPORT_KEEP_ALIVE_TIME
               value: 30s
             # 覆盖镜像内置的 application.yml；目录必须以 / 结尾。
             # Overrides the packaged application.yml; a directory location must end with /.
