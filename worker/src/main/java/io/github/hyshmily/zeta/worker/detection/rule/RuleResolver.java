@@ -18,10 +18,7 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
@@ -29,15 +26,16 @@ import org.jspecify.annotations.Nullable;
  * Publishes one {@link RuleSet} at a time and caches the per-key resolution.
  *
  * <p>
- * The cache holds the resolved rule binding, default included; effective {@code EXACT} keys are
- * served from their own index and never enter it. The cache is bounded because a per-key cache that
- * grows with key cardinality would be a second {@code windows} table: the tracked-key cap is the
- * survival boundary, and a miss after eviction simply re-scans.
+ * The cache holds the resolved rule binding for the rules that need a pattern scan, default included;
+ * neither effective {@code EXACT} keys nor the leading {@code NAMESPACE} segment enter it. The cache
+ * is bounded because a per-key cache that grows with key cardinality would be a second
+ * {@code windows} table: the tracked-key cap is the survival boundary, and a miss after eviction
+ * simply re-scans.
  *
  * <p>
- * The rule set, its match cache, its exact index, its bindings and its non-{@code EXACT} scan array
- * are one {@link Snapshot} behind a single volatile reference. Its maps and array are immutable, so
- * a reader never sees a new rule set with an old cache or index.
+ * The rule set, its match cache, its exact index, its namespace table, its bindings and its
+ * non-{@code EXACT} scan array are one {@link Snapshot} behind a single volatile reference. Its maps
+ * and arrays are immutable, so a reader never sees a new rule set with an old cache or index.
  *
  * <p>
  * design decisions: worker detection
@@ -67,7 +65,7 @@ public class RuleResolver {
    */
   public RuleResolver(RuleSet ruleSet, int maxActiveHotKeys, WorkerDetectionMetrics metrics) {
     this.metrics = metrics;
-    this.cacheSize = Math.max((long) MIN_CACHE_SIZE, 4L * Math.max(1, maxActiveHotKeys));
+    this.cacheSize = Math.max(MIN_CACHE_SIZE, 4L * Math.max(1, maxActiveHotKeys));
     publish(ruleSet);
   }
 
@@ -98,9 +96,6 @@ public class RuleResolver {
    * @param next the new snapshot
    */
   public synchronized void publish(RuleSet next) {
-    if (next == null) {
-      throw new IllegalArgumentException("rule set must not be null");
-    }
     Snapshot current = published;
     if (current != null && current.hash().equals(next.hash()) && current.ruleSet().equals(next)) {
       return;
@@ -165,16 +160,16 @@ public class RuleResolver {
   }
 
   /**
-   * Resolves the rule for one report, applying the promotion floor and the exact
-   * index against the
-   * same published snapshot.
+   * Resolves the rule for one report, applying the promotion gates, the exact index and the
+   * namespace table against the same published snapshot.
    *
    * <p>
    * An effective exact rule is authoritative for its key, so its own threshold
    * decides here,
    * before the match cache: a cold report for a special key must not occupy a
    * cache slot or run the
-   * scan. Every other rule is checked against its own {@code hotCount} after the
+   * scan. A namespace rule is served from the snapshot's namespace table, also without the cache.
+   * Every other rule is checked against its own {@code hotCount} after the
    * cache resolves it,
    * not only against the global floor, so the caller receives a binding that is
    * already eligible
@@ -220,21 +215,25 @@ public class RuleResolver {
    * no per-call
    * function.
    *
-   * <p>The match cache exists only when a non-{@code EXACT} rule can match by pattern. A
-   * default-only rule set (and one whose remaining rules are all {@code EXACT}) resolves every key
-   * to the same binding, so a cache would only pay a hash lookup and retain up to
-   * {@code 4 * maxActiveHotKeys} key strings to answer a constant.
+   * <p>The match cache exists only when a rule needs a pattern scan. A default-only rule set, one
+   * whose remaining rules are all {@code EXACT}, and one whose pattern rules are all
+   * {@code NAMESPACE} resolve every key without a scan — the last through the namespace table — so a
+   * cache would only pay a hash lookup and retain up to {@code 4 * maxActiveHotKeys} key strings to
+   * answer a constant or an equality test.
    */
   public static final class Snapshot implements Function<String, RuleBinding> {
 
     private final Map<String, RuleBinding> bindingsById;
     private final @Nullable Cache<String, RuleBinding> matchCache;
     private final @Nullable Map<String, RuleBinding> exactRules;
+    private final @Nullable NamespaceTable namespaceRules;
     private final List<RuleBinding> bindings;
     private final RuleBinding[] scanBindings;
     private final RuleBinding defaultBinding;
     private final RuleSet ruleSet;
     private final long minHotCount;
+    private final long scanFloor;
+    private final long nsFloor;
     private final long globalFloor;
 
     private Snapshot(
@@ -247,51 +246,58 @@ public class RuleResolver {
       this.bindings = List.copyOf(ordered);
       this.bindingsById = Map.copyOf(bindingsById);
       this.defaultBinding = this.bindings.get(0);
-      this.scanBindings = buildScanBindings(this.bindings);
+      this.minHotCount = ruleSet.minHotCount();
       Map<String, RuleBinding> exact = buildExactRules(ruleSet, this.bindingsById);
       this.exactRules = exact.isEmpty() ? null : exact;
-      this.minHotCount = ruleSet.minHotCount();
-      this.globalFloor = computeGlobalFloor(this.minHotCount, this.exactRules);
-      this.matchCache = this.scanBindings.length == 0 ? null : Caffeine.newBuilder().maximumSize(cacheSize).build();
-    }
 
-    /**
-     * The lowest {@code hotCount} any rule can promote at. {@link RuleSet#minHotCount()} covers the
-     * rules the floor gates, so the only rule that can undercut it is an effective {@code EXACT} one,
-     * which is indexed and checked before the floor. A report below this value cannot be eligible for
-     * any rule, which makes the whole resolution a single comparison.
-     *
-     * @param minHotCount the rule set's promotion floor
-     * @param exactRules  the effective exact index, or {@code null} when there is none
-     * @return the lowest promotable window sum
-     */
-    private static long computeGlobalFloor(long minHotCount, @Nullable Map<String, RuleBinding> exactRules) {
-      long floor = minHotCount;
-      if (exactRules != null) {
-        for (RuleBinding binding : exactRules.values()) {
+      // Split the non-EXACT rules at the first pattern rule. Everything before it is a namespace
+      // pattern, and nothing after it can be answered by the namespace table: a prefix or regex rule
+      // that precedes a namespace rule shadows it for some keys, so those namespaces must stay in the
+      // precedence scan.
+      List<RuleBinding> namespace = new ArrayList<>();
+      List<RuleBinding> scan = new ArrayList<>();
+      Set<String> seenNamespaces = new HashSet<>();
+      boolean patternRuleSeen = false;
+      for (int i = 1; i < this.bindings.size(); i++) {
+        RuleBinding binding = this.bindings.get(i);
+        MatchType type = binding.rule().type();
+        if (type == MatchType.EXACT) {
+          // An exact rule is either indexed, and consulted before this walk, or shadowed by a rule
+          // that already matches its key; either way it is never the first match here.
+          continue;
+        }
+        if (!patternRuleSeen && type == MatchType.NAMESPACE) {
+          // Each key matches at most one namespace pattern, so the first rule for a pattern is the
+          // only one that can win — the same rule the scan would return.
+          if (seenNamespaces.add(binding.rule().pattern())) {
+            namespace.add(binding);
+          }
+        } else {
+          patternRuleSeen = true;
+          scan.add(binding);
+        }
+      }
+      this.namespaceRules = namespace.isEmpty() ? null : new NamespaceTable(namespace);
+      this.scanBindings = scan.toArray(RuleBinding[]::new);
+
+      // The three gates the resolution walks, each the minimum over the rules still reachable at that
+      // point: a report below a gate cannot be eligible for any rule that gate protects.
+      long floor = this.defaultBinding.rule().hotCount();
+      for (RuleBinding binding : this.scanBindings) {
+        floor = Math.min(floor, binding.rule().hotCount());
+      }
+      this.scanFloor = floor;
+      for (RuleBinding binding : namespace) {
+        floor = Math.min(floor, binding.rule().hotCount());
+      }
+      this.nsFloor = floor;
+      if (this.exactRules != null) {
+        for (RuleBinding binding : this.exactRules.values()) {
           floor = Math.min(floor, binding.rule().hotCount());
         }
       }
-      return floor;
-    }
-
-    /**
-     * The flat scan array for a match-cache miss. The default binding is element
-     * {@code 0} of the
-     * ordered view and is returned directly when nothing matches, so the scan
-     * starts at 1. An
-     * {@code EXACT} rule is skipped: an effective one was already consulted through
-     * the exact index
-     * before the cache, and a shadowed one can never be the first match for any key
-     * because the rule
-     * that shadows it also matches its pattern.
-     */
-    private static RuleBinding[] buildScanBindings(List<RuleBinding> ordered) {
-      return ordered
-        .stream()
-        .skip(1)
-        .filter(binding -> binding.rule().type() != MatchType.EXACT)
-        .toArray(RuleBinding[]::new);
+      this.globalFloor = floor;
+      this.matchCache = this.scanBindings.length == 0 ? null : Caffeine.newBuilder().maximumSize(cacheSize).build();
     }
 
     /**
@@ -316,12 +322,13 @@ public class RuleResolver {
 
     /**
      * Resolves one report against this snapshot; the public
-     * {@link RuleResolver#resolveIfEligible(String, long)} documents the floor, the exact index and
-     * the match counter.
+     * {@link RuleResolver#resolveIfEligible(String, long)} documents the three gates, the exact index,
+     * the namespace table and the match counter.
      *
-     * <p>The {@code globalFloor} test runs first: a report below the lowest threshold any rule can
-     * promote at cannot be eligible, so a cold key — the bulk of a long-tail distribution — costs one
-     * comparison instead of an index lookup, a match-cache lookup and its own threshold test.
+     * <p>The gates run in the order the resolution walks them, so each one protects the index or table
+     * behind it. A low-threshold namespace rule raises neither {@code scanFloor} nor the match cache
+     * cap: a warm key of another namespace stops at {@code windowSum < scanFloor} after an
+     * allocation-free table probe instead of occupying a cache slot.
      *
      * @param key       the cache key
      * @param windowSum the reported window sum
@@ -338,7 +345,16 @@ public class RuleResolver {
           return eligible(exact, windowSum);
         }
       }
-      if (windowSum < minHotCount) {
+      if (windowSum < nsFloor) {
+        return null;
+      }
+      if (namespaceRules != null) {
+        RuleBinding namespace = namespaceRules.get(key);
+        if (namespace != null) {
+          return eligible(namespace, windowSum);
+        }
+      }
+      if (windowSum < scanFloor) {
         return null;
       }
       RuleBinding binding = matchCache == null ? defaultBinding : matchCache.get(key, this);
@@ -390,23 +406,28 @@ public class RuleResolver {
     /**
      * The rule that governs one key, resolved exactly as the report path resolves
      * it: the exact
-     * index first, then the precedence scan with the default as the fallback.
-     * Eligibility and the
-     * match counter are report-path concerns and stay out of this read-only view.
+     * index, then the namespace table, then the precedence scan with the default as
+     * the fallback.
+     * Eligibility and the match counter are report-path concerns and stay out of
+     * this read-only view.
      *
      * @param key the cache key
      * @return the governing rule; never {@code null}
      */
     public HotKeyRule resolveRule(String key) {
       RuleBinding exact = exactRules == null ? null : exactRules.get(key);
-      return (exact != null ? exact : apply(key)).rule();
+      if (exact != null) {
+        return exact.rule();
+      }
+      RuleBinding namespace = namespaceRules == null ? null : namespaceRules.get(key);
+      return (namespace != null ? namespace : apply(key)).rule();
     }
 
     /**
-     * The match-cache loader: scans the non-{@code EXACT} rules in precedence order
-     * and falls back
-     * to the default binding. Invoked only on a cache miss, once per distinct key
-     * per publication.
+     * The match-cache loader: scans the pattern rules in precedence order and falls
+     * back to the default binding. Invoked only on a cache miss, once per distinct
+     * key per publication. The leading namespace segment and the exact rules are not
+     * in the scan; they are resolved by the table and the index before it.
      *
      * @param key the cache key
      * @return the governing binding; never {@code null}
@@ -419,6 +440,87 @@ public class RuleResolver {
         }
       }
       return defaultBinding;
+    }
+
+    /**
+     * The leading {@code NAMESPACE} segment of the precedence order, compiled into one immutable
+     * open-addressing table keyed by the namespace name.
+     *
+     * <p>A {@code NAMESPACE} pattern is a bare cache name — the rule constructor rejects one carrying
+     * ':' or U+0000 — and a key matches it only when the character after the pattern is that
+     * delimiter. The namespace of a key is therefore the substring before its first delimiter, and at
+     * most one pattern can equal it: the patterns' key sets are disjoint, so a table hit is the rule a
+     * precedence scan would return, and the segment's order cannot change the answer.
+     *
+     * <p>The lookup walks the key once, hashing the name with {@link String#hashCode()}'s polynomial
+     * and stopping at the first delimiter. It allocates no substring, takes no lock and never touches
+     * the match cache, so a low-threshold namespace rule cannot pull the keys of other namespaces into
+     * a bounded per-key cache.
+     */
+    private static final class NamespaceTable {
+
+      private final String[] patterns;
+      private final RuleBinding[] bindings;
+      private final int mask;
+      private final int maxLength;
+
+      NamespaceTable(List<RuleBinding> entries) {
+        // Load factor at most one half, so the probe always meets an empty slot.
+        int capacity = Math.max(2, Integer.highestOneBit(entries.size() * 2 - 1) << 1);
+        this.patterns = new String[capacity];
+        this.bindings = new RuleBinding[capacity];
+        this.mask = capacity - 1;
+        int longest = 0;
+        for (RuleBinding binding : entries) {
+          String pattern = binding.rule().pattern();
+          longest = Math.max(longest, pattern.length());
+          int slot = spread(pattern.hashCode()) & mask;
+          while (patterns[slot] != null) {
+            slot = (slot + 1) & mask;
+          }
+          patterns[slot] = pattern;
+          bindings[slot] = binding;
+        }
+        this.maxLength = longest;
+      }
+
+      /**
+       * @param key the cache key
+       * @return the rule for the key's namespace, or {@code null} when no pattern names it
+       */
+      @Nullable
+      RuleBinding get(String key) {
+        // A pattern needs its delimiter inside the scan, so the longest pattern bounds the walk.
+        int limit = Math.min(key.length(), maxLength + 1);
+        int hash = 0;
+        int separator = -1;
+        for (int i = 0; i < limit; i++) {
+          char c = key.charAt(i);
+          if (c == ':' || c == '\u0000') {
+            separator = i;
+            break;
+          }
+          hash = 31 * hash + c;
+        }
+        if (separator <= 0) {
+          // No delimiter, or an empty namespace: no pattern can be a strict prefix of the key.
+          return null;
+        }
+        for (int slot = spread(hash) & mask; ; slot = (slot + 1) & mask) {
+          String pattern = patterns[slot];
+          if (pattern == null) {
+            return null;
+          }
+          if (pattern.length() == separator && key.regionMatches(0, pattern, 0, separator)) {
+            return bindings[slot];
+          }
+        }
+      }
+
+      /** The same fold the registry applies to a key hash, so both indexes spread alike. */
+      private static int spread(int hash) {
+        return hash ^ (hash >>> 16);
+      }
     }
   }
 }

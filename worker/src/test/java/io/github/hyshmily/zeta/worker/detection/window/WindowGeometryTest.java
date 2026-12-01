@@ -20,25 +20,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.junit.jupiter.api.Test;
 
-/** The public constructor must uphold the mask invariants the detector relies on. */
+/** The factory aligns the slice count and derives the effective window from it. */
 class WindowGeometryTest {
-
-  @Test
-  void theCanonicalConstructorRejectsAValueTheFactoryNeverProduces() {
-    assertThatThrownBy(() -> new WindowGeometry(3, 1, 3, 3))
-      .as("a non-power-of-two slice count breaks the ring mask")
-      .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new WindowGeometry(0, 1, 0, 1)).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new WindowGeometry(4, 0, 0, 4))
-      .as("a zero slice would divide by zero")
-      .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new WindowGeometry(4, 1, 5, 5))
-      .as("the effective window is derived from the aligned slices")
-      .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new WindowGeometry(2, Long.MAX_VALUE, -2L, 0L))
-      .as("an overflowing effective window cannot be published")
-      .isInstanceOf(IllegalArgumentException.class);
-  }
 
   @Test
   void aConsistentGeometryIsAccepted() {
@@ -46,5 +29,25 @@ class WindowGeometryTest {
 
     assertThat(geometry.alignedSlices()).isEqualTo(4);
     assertThat(geometry.windowMs()).isEqualTo(8L);
+  }
+
+  @Test
+  void ofAlignsTheSliceCountAndKeepsTheConfiguredDuration() {
+    WindowGeometry geometry = WindowGeometry.of(1_000L, 10);
+
+    assertThat(geometry.alignedSlices()).isEqualTo(16);
+    assertThat(geometry.sliceMs()).isEqualTo(62L);
+    assertThat(geometry.windowMs()).isEqualTo(992L);
+    assertThat(geometry.configuredMs()).isEqualTo(1_000L);
+    assertThat(geometry.exact()).isFalse();
+  }
+
+  @Test
+  void ofRejectsASliceCountTheRingCannotHold() {
+    assertThatThrownBy(() -> WindowGeometry.of(1_000L, 0)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> WindowGeometry.of(1_000L, (1 << 16) + 1)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> WindowGeometry.of(4L, 16))
+      .as("a duration shorter than the aligned slice count would divide by zero")
+      .isInstanceOf(IllegalArgumentException.class);
   }
 }

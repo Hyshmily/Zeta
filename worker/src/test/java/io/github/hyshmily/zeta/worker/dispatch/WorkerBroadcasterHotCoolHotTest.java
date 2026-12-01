@@ -16,20 +16,15 @@
 package io.github.hyshmily.zeta.worker.dispatch;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
 
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
+import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
+import io.github.hyshmily.zeta.worker.transport.RecordingDecisionSink;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import org.junit.jupiter.api.Test;
-import org.springframework.amqp.core.Message;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 /**
  * The 100 ms debounce is keyed by decision type: a {@code HOT -> COOL -> HOT} flip inside the
@@ -38,15 +33,17 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
  */
 class WorkerBroadcasterHotCoolHotTest {
 
+  /** The node id and epoch every broadcast frame is stamped with. */
+  private static final WorkerIdentity IDENTITY = new WorkerIdentity("worker-1", 7L);
+
   /** A type change inside the debounce window is not a duplicate. */
   @Test
   void hotCoolHotInsideTheDebounceWindowIsSentThreeTimes() {
-    RabbitTemplate rabbitTemplate = mock(RabbitTemplate.class);
+    RecordingDecisionSink sink = new RecordingDecisionSink();
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
-      rabbitTemplate,
-      "zeta.send.exchange",
-      "testApp",
-      new WorkerIdentity("test-node", 0L),
+      sink,
+      IDENTITY,
+      "order",
       new WorkerDetectionMetrics(null),
       30_000L,
       65_536L
@@ -56,7 +53,7 @@ class WorkerBroadcasterHotCoolHotTest {
     broadcaster.send(ZetaDecision.cool("k", 2L), Long.MAX_VALUE);
     broadcaster.send(ZetaDecision.hot("k", 3L), Long.MAX_VALUE);
 
-    verify(rabbitTemplate, times(3)).send(any(String.class), any(String.class), any(Message.class));
+    assertThat(sink.sent()).hasSize(3);
   }
 
   /**
@@ -70,12 +67,11 @@ class WorkerBroadcasterHotCoolHotTest {
    */
   @Test
   void anElidedHotRestoresTheRetentionAnExpiredCoolGaveUp() throws Exception {
-    RabbitTemplate rabbitTemplate = mock(RabbitTemplate.class);
+    RecordingDecisionSink sink = new RecordingDecisionSink();
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
-      rabbitTemplate,
-      "zeta.send.exchange",
-      "testApp",
-      new WorkerIdentity("test-node", 0L),
+      sink,
+      IDENTITY,
+      "order",
       new WorkerDetectionMetrics(null),
       90L,
       65_536L
@@ -91,7 +87,7 @@ class WorkerBroadcasterHotCoolHotTest {
 
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(3L);
     assertThat(hotRetained(wireRecord(broadcaster, "k"))).as("an elided HOT still holds the seat").isTrue();
-    verify(rabbitTemplate, times(1)).send(any(String.class), any(String.class), any(Message.class));
+    assertThat(sink.sent()).hasSize(1);
   }
 
   /** Applies one terminal outcome through the private funnel, as {@code send} would. */

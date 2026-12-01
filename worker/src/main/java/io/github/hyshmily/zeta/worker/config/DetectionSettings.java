@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.worker.config;
 
+import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
@@ -139,17 +140,16 @@ public record DetectionSettings(
         errors.add("detection.rules must not be null; use an empty list");
         configuredRules = List.of();
       }
-      if (cooling.getThreads() < 1 || cooling.getThreads() > 128) {
-        errors.add("detection.cooling.threads must be 1..128");
-      }
-      if (limits.getMaxActiveHotKeys() < 1) {
-        errors.add("detection.limits.max-active-hot-keys must be >= 1");
-      }
-      if (limits.getMaxHotBroadcastsPerSecond() < 1) {
-        errors.add("detection.limits.max-hot-broadcasts-per-second must be >= 1");
-      }
-      if (limits.getMaxCoolBroadcastsPerSecond() < 1) {
-        errors.add("detection.limits.max-cool-broadcasts-per-second must be >= 1");
+      // The bounds this block used to re-check (cooling.threads 1..128, every limit >= 1) are the
+      // bean-validation constraints on WorkerProperties, so binding already rejected them.
+      int coolingThreads = CoolingWheels.alignPowerOfTwo(cooling.getThreads());
+      if (coolingThreads != cooling.getThreads()) {
+        log.warn(
+          "detection.cooling.threads ({}) is aligned up to {} wheels: a power-of-two wheel count keeps every cooling " +
+            "thread on its own hash stripes instead of sharing registry locks with another wheel",
+          cooling.getThreads(),
+          coolingThreads
+        );
       }
       boolean lowQps = usesLowQps(configuredRules);
       // The re-check period only governs LOW_QPS rules. An EXPIRE-only configuration must not be
@@ -181,7 +181,7 @@ public record DetectionSettings(
         ruleSet,
         retentionMs,
         sweepIntervalMs,
-        cooling.getThreads(),
+        coolingThreads,
         limits.getMaxActiveHotKeys(),
         limits.getMaxHotBroadcastsPerSecond(),
         limits.getMaxCoolBroadcastsPerSecond()
@@ -653,9 +653,11 @@ public record DetectionSettings(
   /**
    * Warns when the configured key cap projects a window table larger than half the heap.
    *
-   * <p>Each tracked key holds a doubled ring of two {@code long} slots per slice plus one window
-   * object, a concurrent-map node and the key string. The estimate is deliberately coarse; it
-   * catches the common failure of keeping the 1M default on a sub-gigabyte container.
+   * <p>The estimate is the worst case, one ring per tracked key: two {@code long} slots per slice,
+   * plus the window object, a concurrent-map node and the key string. A key that only ever appears in
+   * one slice carries a single count instead of the ring, so the real table is smaller — but the bound
+   * has to hold for the flood that makes every key span slices. It is deliberately coarse; it catches
+   * the common failure of keeping the 1M default on a sub-gigabyte container.
    *
    * @param maxTrackedKeys the configured cap ({@code 0} disables the check)
    */

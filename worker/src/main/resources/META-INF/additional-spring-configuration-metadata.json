@@ -15,7 +15,7 @@
     {
       "name": "zeta.worker.node-id",
       "type": "java.lang.String",
-      "description": "Explicit Worker node id used in report queue names and the default epoch file name. When blank, INSTANCE_ID then zeta.local.instance-id are tried; an auto-generated id is used only when all are blank and a WARN is logged because epoch persistence and queue names then change on every restart.",
+      "description": "Explicit Worker node id stamped on decisions and heartbeats and used in the default epoch file name. When blank, INSTANCE_ID then zeta.local.instance-id are tried; an auto-generated id is used only when all are blank and a WARN is logged because epoch persistence then changes on every restart.",
       "defaultValue": ""
     },
     {
@@ -31,52 +31,10 @@
       "defaultValue": "default"
     },
     {
-      "name": "zeta.worker.messaging.report-exchange",
-      "type": "java.lang.String",
-      "description": "Direct exchange name for app-to-Worker report messages.",
-      "defaultValue": "zeta.reportToWorker.exchange"
-    },
-    {
-      "name": "zeta.worker.messaging.broadcast-exchange",
-      "type": "java.lang.String",
-      "description": "Direct exchange name for Worker-to-app HOT/COOL decisions.",
-      "defaultValue": "zeta.send.exchange"
-    },
-    {
-      "name": "zeta.worker.messaging.heartbeat-exchange",
-      "type": "java.lang.String",
-      "description": "Topic exchange name for Worker heartbeats.",
-      "defaultValue": "zeta.heartbeat.exchange"
-    },
-    {
-      "name": "zeta.worker.report-consumer.concurrent-consumers",
-      "type": "java.lang.Integer",
-      "description": "Consumer threads on the report queue.",
-      "defaultValue": 8
-    },
-    {
-      "name": "zeta.worker.report-consumer.prefetch-count",
-      "type": "java.lang.Integer",
-      "description": "Unacknowledged messages allowed per report consumer, between 1 and 65535 (AMQP 0-9-1 basicQos).",
-      "defaultValue": 50
-    },
-    {
       "name": "zeta.worker.report-consumer.staleness-threshold-ms",
       "type": "java.lang.Long",
-      "description": "Optional consumer-side staleness filter in milliseconds; 0 disables it and leaves staleness to the queue's x-message-ttl.",
+      "description": "Optional consumer-side staleness filter in milliseconds; 0 disables it. The stream transport has no queue TTL, so enabling it opts into a cross-host wall-clock comparison.",
       "defaultValue": 0
-    },
-    {
-      "name": "zeta.worker.report-queue.max-length",
-      "type": "java.lang.Long",
-      "description": "Maximum messages buffered in the report queue before drop-head applies.",
-      "defaultValue": 10000
-    },
-    {
-      "name": "zeta.worker.report-queue.message-ttl-ms",
-      "type": "java.lang.Long",
-      "description": "Per-message TTL inside the report queue.",
-      "defaultValue": 60000
     },
     {
       "name": "zeta.worker.heartbeat.ping-interval-ms",

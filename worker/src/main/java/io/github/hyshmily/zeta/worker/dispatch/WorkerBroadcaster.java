@@ -15,36 +15,29 @@
  */
 package io.github.hyshmily.zeta.worker.dispatch;
 
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.*;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Routing.PREFIX_DECISION;
-
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
-import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import lombok.Getter;
+import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
-import org.springframework.amqp.core.Message;
-import org.springframework.amqp.core.MessageProperties;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 /**
- * Publishes HOT and COOL decisions to all application instances via the configured RabbitMQ
- * {@code broadcastExchange}.
+ * Publishes HOT and COOL decisions to all application instances as encoded frames.
  *
  * <p>Each message carries a monotonically increasing <b>decision version</b> allocated upstream under
  * the per-key lock that performed the transition (see {@link #send(ZetaDecision, long)}), so version
- * order is causal, not the order threads reached the wire. Messages reach every instance through a
- * <b>direct</b> exchange with the routing key {@code send.<appName>}, which keeps the fan-out inside
- * one application even when several share a broker; the receiver still checks the type and
- * {@code appName} headers.
+ * order is causal, not the order threads reached the wire. The frame is stamped with this process's
+ * node id and epoch and addressed to one application; the receiver still checks the tenant the frame
+ * declares.
  *
  * <p><b>The accepted record is wire truth, not a guess about the cluster.</b> It stores the last
  * decision that reached the wire, plus the version watermark advanced by an elided decision. Only an
@@ -74,8 +67,8 @@ public class WorkerBroadcaster {
    */
   enum Delivery {
     /**
-     * Handed to the AMQP client without an exception. No publisher confirm is requested, so this is
-     * not a broker acknowledgement.
+     * Handed to the transport without an exception. The stream transport has no publisher confirm,
+     * so this is not a peer acknowledgement.
      */
     SENT,
     /**
@@ -118,7 +111,7 @@ public class WorkerBroadcaster {
     private static final int HOT_RETENTION_BIT = 1 << 2;
 
     /**
-     * Records a decision that reached the AMQP client.
+     * Records a decision that reached the transport.
      *
      * @param version   the causal decision version
      * @param hot       whether the decision was HOT
@@ -132,7 +125,7 @@ public class WorkerBroadcaster {
 
     /**
      * Advances the version watermark without asserting a new wire state. Called for an elided
-     * decision, which never touched the broker.
+     * decision, which never touched the wire.
      *
      * <p>A debounced HOT is a real re-promotion that only the 100 ms window kept off the wire: the
      * Worker holds an active HOT seat again, so the long retention has to come back even when an
@@ -150,7 +143,7 @@ public class WorkerBroadcaster {
 
     /**
      * Clears the confirmation and debounce anchor while keeping the last confirmed version and wire
-     * type. Called when a publish throws: the broker may or may not have received the failed
+     * type. Called when a publish throws: the transport may or may not have received the failed
      * decision, so it cannot become wire truth, but the version it was ordered against must stay
      * suppressed. The long HOT retention is cleared too: the failed transition may be the one whose
      * seat the dispatcher returns, so the record only needs the queue-residency bound to keep its
@@ -354,68 +347,37 @@ public class WorkerBroadcaster {
    */
   private final WorkerDetectionMetrics metrics;
 
-  /** RabbitMQ template for HOT/COOL decisions and heartbeats. */
-  private final RabbitTemplate rabbitTemplate;
+  /** The encoded-frame fan-out channel owned by the transport. */
+  private final Consumer<WireFrame> sender;
 
-  /** Target exchange name for all send messages (typically {@code zeta.send.exchange}). */
-  private final String broadcastExchange;
-
-  /**
-   * This Worker incarnation's node identity and epoch, stamped on every send header. The epoch
-   * lets receivers detect a Worker restart; the node id scopes cross-Worker version tracking in
-   * {@code VersionGuard}.
-   */
-  @Getter
+  /** This process's node id and epoch, stamped on every decision. */
   private final WorkerIdentity identity;
 
-  /** Precomputed {@code send.<appName>}; the value is fixed for the lifetime of the bean. */
-  private final String routingKey;
-
-  /**
-   * Headers fixed for the process: the node id, epoch and application name. Built once because the
-   * drain thread is the only publisher and none of the values can change after construction.
-   */
-  private final Map<String, Object> baseHeaders;
+  /** This application's tenant key, stamped so another App on the transport can drop the frame. */
+  private final @Nullable String appName;
 
   /**
    * Constructs a broadcaster that sends each decision once.
    *
-   * @param rabbitTemplate    the template that publishes messages
-   * @param broadcastExchange the direct decision exchange name
-   * @param appName           the application name carried in the send header
-   * @param identity          this process's immutable node id and epoch
+   * @param sender            hands one encoded frame to every connected instance of the tenant
+   * @param identity          this process's node id and epoch
+   * @param appName           the tenant the frame is addressed to, or {@code null} for no stamp
    * @param metrics           the emission counters (a meter-less instance is a no-op)
    * @param maxDecisionAgeMs  the queue-residency bound whose double sizes the COOL retention
    * @param maxAcceptedEntries the hard cap on retained per-key records
    */
   public WorkerBroadcaster(
-    RabbitTemplate rabbitTemplate,
-    String broadcastExchange,
-    String appName,
+    Consumer<WireFrame> sender,
     WorkerIdentity identity,
+    @Nullable String appName,
     WorkerDetectionMetrics metrics,
     long maxDecisionAgeMs,
     long maxAcceptedEntries
   ) {
-    if (maxDecisionAgeMs <= 0L) {
-      throw new IllegalArgumentException("maxDecisionAgeMs must be positive, got " + maxDecisionAgeMs);
-    }
-    if (maxAcceptedEntries <= 0L) {
-      throw new IllegalArgumentException("maxAcceptedEntries must be positive, got " + maxAcceptedEntries);
-    }
-    this.metrics = metrics;
+    this.sender = sender;
     this.identity = identity;
-    this.rabbitTemplate = rabbitTemplate;
-    this.broadcastExchange = broadcastExchange;
-    this.routingKey = PREFIX_DECISION + appName;
-    this.baseHeaders = Map.of(
-      HEADER_NODE_ID,
-      identity.nodeId(),
-      HEADER_EPOCH,
-      identity.epoch(),
-      HEADER_APP_NAME,
-      appName
-    );
+    this.appName = appName;
+    this.metrics = metrics;
     long retentionMs = maxDecisionAgeMs > Long.MAX_VALUE / 2L ? Long.MAX_VALUE : 2L * maxDecisionAgeMs;
     this.accepted = new AcceptedStore(maxAcceptedEntries, retentionMs);
   }
@@ -444,8 +406,8 @@ public class WorkerBroadcaster {
    * is sent. The age bound is applied by {@link #decide} only after the state machine proves a send
    * is required, so a decision that cannot change the cluster's state is never reported expired.
    *
-   * <p>The caller guarantees a non-{@code NONE} decision with a positive causal version:
-   * {@link DecisionDispatcher#submit} is the single boundary that rejects those.
+   * <p>The caller guarantees a positive causal version:
+   * {@link DecisionDispatcher#submit} is the single boundary that rejects an unversioned one.
    *
    * @param decision    the decision to publish
    * @param expiresAtMs the first monotonic instant at which queue residency has expired, or a value
@@ -475,24 +437,33 @@ public class WorkerBroadcaster {
    * @return {@link Delivery#SENT} or {@link Delivery#FAILED}
    */
   private Delivery emit(ZetaDecision decision, String key, long sentAtMs, @Nullable AcceptedDecision prev) {
-    ZetaDecision.DecisionType type = decision.type();
+    DecisionKind kind = decision.kind();
     long version = decision.decisionVersion();
-    String typeCode = messageType(type);
     try {
-      publish(key, typeCode, version);
+      sender.accept(
+        WireCodec.encodeDecision(
+          key,
+          kind,
+          version,
+          identity.epoch(),
+          TimeSource.currentTimeMillis(),
+          identity.nodeId(),
+          appName
+        )
+      );
     } catch (RuntimeException e) {
       if (prev != null) {
         accepted.put(key, prev.unconfirmed(sentAtMs), sentAtMs);
       }
-      metrics.countDroppedDecision(type);
+      metrics.countDroppedDecision(kind);
       if (log.isDebugEnabled()) {
-        log.debug("Failed to broadcast {} decision for key={}: {}", typeCode, key, e.toString());
+        log.debug("Failed to broadcast {} decision for key={}: {}", kind, key, e.toString());
       }
       return Delivery.FAILED;
     }
 
-    accepted.put(key, AcceptedDecision.confirmed(version, type == ZetaDecision.DecisionType.HOT, sentAtMs), sentAtMs);
-    metrics.countSentDecision(type);
+    accepted.put(key, AcceptedDecision.confirmed(version, kind == DecisionKind.HOT, sentAtMs), sentAtMs);
+    metrics.countSentDecision(kind);
     return Delivery.SENT;
   }
 
@@ -545,19 +516,21 @@ public class WorkerBroadcaster {
         // A COOL that expired before it could be sent is the last evidence the Worker held the
         // key hot. Drop the long retention so a one-off key cannot pin its record forever;
         // the wire state and watermark stay untouched because the cluster may still be hot.
-        if (prev != null && prev.hotRetained() && decision.type() == ZetaDecision.DecisionType.COOL) {
+        if (prev != null && prev.hotRetained() && decision.kind() == DecisionKind.COOL) {
           accepted.put(decision.cacheKey(), prev.retentionLimited(nowMs), nowMs);
         }
       }
+      // An elision is only ever classified against a live record, so the predecessor is present.
       case ELIDED -> {
-        AcceptedDecision record = Objects.requireNonNull(prev, "elision requires a predecessor");
-        boolean retainHot =
-          decision.type() == ZetaDecision.DecisionType.HOT && decision.decisionVersion() > record.version();
-        accepted.put(decision.cacheKey(), record.advance(decision.decisionVersion(), retainHot, nowMs), nowMs);
-        metrics.countElidedDecision(decision.type());
+        AcceptedDecision live = Objects.requireNonNull(prev, "ELIDED is only classified against a live record");
+        boolean retainHot = decision.kind() == DecisionKind.HOT && decision.decisionVersion() > live.version();
+        accepted.put(decision.cacheKey(), live.advance(decision.decisionVersion(), retainHot, nowMs), nowMs);
+        metrics.countElidedDecision(decision.kind());
       }
-      case SUPERSEDED -> metrics.countSupersededDecision(decision.type());
-      default -> throw new IllegalArgumentException("Unexpected in-memory outcome: " + outcome);
+      case SUPERSEDED -> metrics.countSupersededDecision(decision.kind());
+      // SENT and FAILED are settled by the send path, never classified as terminal in memory.
+      case SENT, FAILED -> {
+      }
     }
     return outcome;
   }
@@ -591,39 +564,10 @@ public class WorkerBroadcaster {
       return prevVersion == dv ? Delivery.ELIDED : Delivery.SUPERSEDED;
     }
 
-    boolean hot = decision.type() == ZetaDecision.DecisionType.HOT;
+    boolean hot = decision.kind() == DecisionKind.HOT;
     if (prev.debounced(hot, nowMs)) {
       return Delivery.ELIDED;
     }
     return nowMs >= expiresAtMs ? Delivery.EXPIRED : null;
-  }
-
-  private static String messageType(ZetaDecision.DecisionType type) {
-    return type == ZetaDecision.DecisionType.HOT ? DecisionKind.HOT.code() : DecisionKind.COOL.code();
-  }
-
-  /**
-   * Common publish helper for HOT/COOL decisions.
-   *
-   * @param cacheKey the key the decision is about
-   * @param type     the message type ({@link DecisionKind#HOT} or
-   *                 {@link DecisionKind#COOL})
-   * @param version  the monotonically increasing decision version for ordering
-   */
-  private void publish(String cacheKey, String type, long version) {
-    MessageProperties props = new MessageProperties();
-    props.getHeaders().putAll(baseHeaders);
-    props.setHeader(HEADER_TYPE, type);
-    props.setHeader(HEADER_VERSION, version);
-    // design decisions: sync messages — the routing key ({@code send.<appName>}) is what keeps
-    // decisions inside one application on a shared broker; the header repeats the address for
-    // the receiver's own boundary check.
-    // Trace-only ID (no plane compares it for ordering): the cached TimeSource
-    // read keeps it time-sortable without contending the data-version clock or
-    // burning a sequence number of the shared 4096/ms stamp window.
-    props.setHeader(HEADER_MESSAGE_ID, TimeSource.currentTimeMillis());
-
-    Message msg = new Message(cacheKey.getBytes(StandardCharsets.UTF_8), props);
-    rabbitTemplate.send(broadcastExchange, routingKey, msg);
   }
 }

@@ -16,7 +16,7 @@
 package io.github.hyshmily.zeta.worker.metrics;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.micrometer.core.instrument.Counter;
@@ -81,9 +81,9 @@ public class WorkerDetectionMetrics {
   public static final String METRIC_HOT_REJECTED = "zeta.worker.hot.rejected";
   /** Counter: promotions whose HOT decision never reached delivery; the seat was returned. */
   public static final String METRIC_HOT_ABORTED = "zeta.worker.hot.aborted";
-  /** Counter: HOT decisions handed to the AMQP client (no publisher confirm). */
+  /** Counter: HOT decisions handed to the transport without an exception. */
   public static final String METRIC_DECISIONS_HOT = "zeta.worker.decisions.hot";
-  /** Counter: COOL decisions handed to the AMQP client (no publisher confirm). */
+  /** Counter: COOL decisions handed to the transport without an exception. */
   public static final String METRIC_DECISIONS_COOL = "zeta.worker.decisions.cool";
   /** Counter: decisions that entered delivery and never reached the send call. */
   public static final String METRIC_DECISIONS_DROPPED = "zeta.worker.decisions.dropped";
@@ -124,11 +124,10 @@ public class WorkerDetectionMetrics {
 
   /** The two series behind one delivery-outcome counter, selected by decision type. */
   private record DecisionCounters(Counter hot, Counter cool) {
-    private void increment(ZetaDecision.DecisionType type) {
-      switch (type) {
+    private void increment(DecisionKind kind) {
+      switch (kind) {
         case HOT -> hot.increment();
         case COOL -> cool.increment();
-        case NONE -> throw new IllegalArgumentException("NONE never enters delivery");
       }
     }
   }
@@ -161,8 +160,8 @@ public class WorkerDetectionMetrics {
     this.registry = registry != null ? registry : new CompositeMeterRegistry();
     MeterRegistry reg = this.registry;
     this.sentDecisions = new DecisionCounters(
-      counter(reg, METRIC_DECISIONS_HOT, "HOT decisions handed to the AMQP client"),
-      counter(reg, METRIC_DECISIONS_COOL, "COOL decisions handed to the AMQP client")
+      counter(reg, METRIC_DECISIONS_HOT, "HOT decisions handed to the transport"),
+      counter(reg, METRIC_DECISIONS_COOL, "COOL decisions handed to the transport")
     );
     this.droppedDecisions = decisionCounters(
       reg,
@@ -210,7 +209,7 @@ public class WorkerDetectionMetrics {
       "Report batches dropped by the staleness filter"
     );
     this.reportEval = Timer.builder(METRIC_REPORT_EVAL)
-      .description("Per-report-batch evaluation latency, monotonic nanoseconds, excluding AMQP queue wait")
+      .description("Per-report-batch evaluation latency, monotonic nanoseconds, excluding transport queue wait")
       .register(reg);
     this.coolingLateness = Timer.builder(METRIC_COOLING_LATENESS)
       .description("How late a due cool-down check was processed")
@@ -286,53 +285,53 @@ public class WorkerDetectionMetrics {
   }
 
   /**
-   * Counts one decision handed to the AMQP client. Every other delivery outcome already selects its
+   * Counts one decision handed to the transport. Every other delivery outcome already selects its
    * series by decision type; the send success does too, instead of leaving the caller to branch and
    * call one of two methods.
    *
-   * @param type the decision type
+   * @param kind the decision kind
    */
-  public void countSentDecision(ZetaDecision.DecisionType type) {
-    sentDecisions.increment(type);
+  public void countSentDecision(DecisionKind kind) {
+    sentDecisions.increment(kind);
   }
 
   /**
    * Counts one decision lost in delivery: a failed publish, a saturation refusal or the shutdown
    * drain.
    *
-   * @param type the decision type
+   * @param kind the decision kind
    */
-  public void countDroppedDecision(ZetaDecision.DecisionType type) {
-    droppedDecisions.increment(type);
+  public void countDroppedDecision(DecisionKind kind) {
+    droppedDecisions.increment(kind);
   }
 
   /**
    * Counts one decision elided in memory because the cluster's state would not change: a replay of
    * the exact accepted version or a same-type decision inside the debounce window.
    *
-   * @param type the decision type
+   * @param kind the decision kind
    */
-  public void countElidedDecision(ZetaDecision.DecisionType type) {
-    elidedDecisions.increment(type);
+  public void countElidedDecision(DecisionKind kind) {
+    elidedDecisions.increment(kind);
   }
 
   /**
    * Counts one decision dropped because a newer version for the key was already queued or
    * accepted.
    *
-   * @param type the decision type
+   * @param kind the decision kind
    */
-  public void countSupersededDecision(ZetaDecision.DecisionType type) {
-    supersededDecisions.increment(type);
+  public void countSupersededDecision(DecisionKind kind) {
+    supersededDecisions.increment(kind);
   }
 
   /**
    * Counts one decision dropped for exceeding the maximum queue residency.
    *
-   * @param type the decision type
+   * @param kind the decision kind
    */
-  public void countExpiredDecision(ZetaDecision.DecisionType type) {
-    expiredDecisions.increment(type);
+  public void countExpiredDecision(DecisionKind kind) {
+    expiredDecisions.increment(kind);
   }
 
   /** Counts one promotion whose HOT decision never reached delivery. */

@@ -22,22 +22,46 @@ package io.github.hyshmily.zeta.worker.detection.lifecycle;
  * <p>A key is assigned to a wheel by its hash, so scheduling and evaluation of one key are always
  * serialized by that wheel while different wheels advance in parallel. Each wheel owns its share of
  * the links, locks and wakeups; there is no shared queue (design decisions: worker cooling).
+ *
+ * <p>The wheel count is a power of two, so the selection is a mask and — because the registry's
+ * stripe array is a larger power of two — a wheel's keys all fall on one stripe. Two cooling threads
+ * therefore never contend for the same stripe lock, and a key's slot in the hash space decides both
+ * its wheel and its stripe consistently.
  */
 public final class CoolingWheels {
 
+  /** Most wheels a configuration may ask for; keeps the alignment bounded. */
+  private static final int MAX_WHEELS = 128;
+
   private final TimerWheel[] wheels;
+  private final int mask;
 
   /**
-   * Creates the striped wheels.
+   * Creates the striped wheels over the aligned wheel count.
    *
    * @param count number of advancing threads (one wheel each), at least 1
    */
   public CoolingWheels(int count) {
-    int wheelCount = Math.max(1, count);
+    int wheelCount = alignPowerOfTwo(count);
     this.wheels = new TimerWheel[wheelCount];
     for (int i = 0; i < wheelCount; i++) {
       wheels[i] = new TimerWheel();
     }
+    this.mask = wheelCount - 1;
+  }
+
+  /**
+   * Rounds a configured wheel count up to the next power of two within {@code [1, 128]}. Masked
+   * selection is what keeps the wheels disjoint from each other on the registry's stripe locks: a
+   * non-power-of-two count needs a modulo, and its residues do not line up with the stripe's low
+   * hash bits, so two wheels would share a stripe.
+   *
+   * @param count the configured wheel count
+   * @return the aligned count, a power of two
+   */
+  public static int alignPowerOfTwo(int count) {
+    int clamped = Math.max(1, Math.min(MAX_WHEELS, count));
+    return (clamped & (clamped - 1)) == 0 ? clamped : Integer.highestOneBit(clamped - 1) << 1;
   }
 
   /**
@@ -47,7 +71,7 @@ public final class CoolingWheels {
    * @return the owning wheel
    */
   TimerWheel select(int spreadHash) {
-    return wheels[(spreadHash & 0x7fffffff) % wheels.length];
+    return wheels[spreadHash & mask];
   }
 
   /**

@@ -92,15 +92,16 @@ public class DetectionPipeline {
    *
    * <p>
    * The caller owns the enablement gate: {@code ReportConsumer} calls this only while {@link #enabled()} is
-   * {@code true}, so the report path pays no second switch.
+   * {@code true}, so the report path pays no second switch. The promotion instant is not the batch
+   * sample: {@link HotKeyRegistry#promote} reads the clock under its stripe lock, so a large batch or
+   * a pause during the walk cannot backdate an entry's lifetime.
    *
    * @param key      the cache key
    * @param count    the accesses reported for it; callers drop non-positive
    *                 counts before this point
-   * @param nowMs    the batch's monotonic sample
-   * @param nowSlice the slice derived from {@code nowMs} once for the whole batch
+   * @param nowSlice the slice sampled once for the whole batch
    */
-  public void onReport(String key, long count, long nowMs, long nowSlice) {
+  public void onReport(String key, long count, long nowSlice) {
     if (registry.isHot(key)) {
       // The count still feeds the cool-down window; the sum is re-read under the key
       // lock when the cooling check runs,
@@ -119,10 +120,10 @@ public class DetectionPipeline {
     if (binding == null) {
       return;
     }
-    HE promoted = registry.promote(key, binding, nowMs);
+    HE promoted = registry.promote(key, binding);
     if (promoted != null) {
       // From here the dispatcher owns delivery and returns the seat if the HOT is refused, dropped
-      // before it reaches the broker, or the submission itself fails (design decisions: decision
+      // before it reaches the wire, or the submission itself fails (design decisions: decision
       // delivery). The entry carries the key and version, so the decision needs no second map lookup.
       dispatcher.submit(promoted);
     }

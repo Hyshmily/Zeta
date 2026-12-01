@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.metrics;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
@@ -69,12 +70,12 @@ class WorkerDetectionMetricsTest {
 
   @Test
   void countsEveryDeliveryOutcomeUnderItsOwnNameAndType() {
-    metrics.countSentDecision(ZetaDecision.DecisionType.HOT);
-    metrics.countSentDecision(ZetaDecision.DecisionType.COOL);
-    metrics.countDroppedDecision(ZetaDecision.DecisionType.HOT);
-    metrics.countElidedDecision(ZetaDecision.DecisionType.COOL);
-    metrics.countSupersededDecision(ZetaDecision.DecisionType.HOT);
-    metrics.countExpiredDecision(ZetaDecision.DecisionType.COOL);
+    metrics.countSentDecision(DecisionKind.HOT);
+    metrics.countSentDecision(DecisionKind.COOL);
+    metrics.countDroppedDecision(DecisionKind.HOT);
+    metrics.countElidedDecision(DecisionKind.COOL);
+    metrics.countSupersededDecision(DecisionKind.HOT);
+    metrics.countExpiredDecision(DecisionKind.COOL);
     metrics.countAbortedPromotion();
     metrics.countRecheck();
     metrics.countDisabledReport(3L);
@@ -154,7 +155,7 @@ class WorkerDetectionMetricsTest {
       io.github.hyshmily.zeta.util.TimeSource.setTimeOffsetForTest(0, 0);
     }
 
-    HotKeyRegistry hot = new HotKeyRegistry(4, metrics, new AtomicLong(), detector::windowSum, new CoolingWheels(1));
+    HotKeyRegistry hot = new HotKeyRegistry(4, metrics, new AtomicLong(), detector::windowSumAt, new CoolingWheels(1));
 
     metrics.bindMeters(detector, hot, () -> 2, () -> 3, () -> 4);
 

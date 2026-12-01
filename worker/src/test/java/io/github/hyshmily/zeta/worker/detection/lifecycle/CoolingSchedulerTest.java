@@ -25,6 +25,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
@@ -75,7 +76,7 @@ class CoolingSchedulerTest {
     wheels = new CoolingWheels(1);
     rule = new HotKeyRule("expire", MatchType.PREFIX, "k", 0, 0, 1, 0L, 0L, 50L, null);
     binding = binding(rule);
-    registry = new HotKeyRegistry(4, metrics, new AtomicLong(), key -> 0, wheels);
+    registry = new HotKeyRegistry(4, metrics, new AtomicLong(), (key, now) -> 0, wheels);
     dispatcher = mock(DecisionDispatcher.class);
   }
 
@@ -96,11 +97,12 @@ class CoolingSchedulerTest {
   @Test
   void aDueCheckIsEvaluatedOnceAndItsCoolIsSubmitted() {
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
-    assertThat(registry.promote("k1", binding, TimeSource.monotonicMillis())).isNotNull();
+    scheduler.start();
+    assertThat(registry.promote("k1", binding)).isNotNull();
     assertThat(scheduler.scheduled()).isEqualTo(1);
 
     verify(dispatcher, timeout(2_000)).submit(
-      argThat((ZetaDecision cool) -> cool != null && cool.type() == ZetaDecision.DecisionType.COOL)
+      argThat((ZetaDecision cool) -> cool != null && cool.kind() == DecisionKind.COOL)
     );
     assertThat(registry.isHot("k1")).isFalse();
     assertThat(scheduler.scheduled()).isZero();
@@ -121,7 +123,7 @@ class CoolingSchedulerTest {
       4,
       metrics,
       new AtomicLong(),
-      key -> {
+      (key, now) -> {
         if (failed.compareAndSet(false, true)) {
           throw new AssertionError("poisoned window read");
         }
@@ -131,9 +133,10 @@ class CoolingSchedulerTest {
     );
     dispatcher = mock(DecisionDispatcher.class);
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
+    scheduler.start();
 
-    assertThat(registry.promote("k1", lowBinding, TimeSource.monotonicMillis())).isNotNull();
-    assertThat(registry.promote("k2", lowBinding, TimeSource.monotonicMillis())).isNotNull();
+    assertThat(registry.promote("k1", lowBinding)).isNotNull();
+    assertThat(registry.promote("k2", lowBinding)).isNotNull();
 
     verify(dispatcher, timeout(2_000)).submit(argThat(CoolingSchedulerTest::isCool));
     assertThat(registry.size()).as("the poisoned key stays hot and the other cooled").isEqualTo(1);
@@ -148,13 +151,14 @@ class CoolingSchedulerTest {
     wheels = new CoolingWheels(1);
     HotKeyRule low = new HotKeyRule("low", MatchType.PREFIX, "k", 0, 0, 5, 1, 0L, 50L, null);
     RuleBinding lowBinding = binding(low);
-    registry = new HotKeyRegistry(4, metrics, new AtomicLong(), key -> 0, wheels);
+    registry = new HotKeyRegistry(4, metrics, new AtomicLong(), (key, now) -> 0, wheels);
     dispatcher = mock(DecisionDispatcher.class);
     doThrow(new AssertionError("poisoned submission")).doReturn(false).when(dispatcher).submit(any(ZetaDecision.class));
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
+    scheduler.start();
 
-    assertThat(registry.promote("k1", lowBinding, TimeSource.monotonicMillis())).isNotNull();
-    assertThat(registry.promote("k2", lowBinding, TimeSource.monotonicMillis())).isNotNull();
+    assertThat(registry.promote("k1", lowBinding)).isNotNull();
+    assertThat(registry.promote("k2", lowBinding)).isNotNull();
 
     verify(dispatcher, timeout(2_000).times(2)).submit(any(ZetaDecision.class));
   }
@@ -173,7 +177,7 @@ class CoolingSchedulerTest {
       4,
       metrics,
       new AtomicLong(),
-      key -> {
+      (key, now) -> {
         if (interrupted.compareAndSet(false, true)) {
           Thread.currentThread().interrupt();
         }
@@ -183,13 +187,14 @@ class CoolingSchedulerTest {
     );
     dispatcher = mock(DecisionDispatcher.class);
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
+    scheduler.start();
 
-    assertThat(registry.promote("k1", lowBinding, TimeSource.monotonicMillis())).isNotNull();
+    assertThat(registry.promote("k1", lowBinding)).isNotNull();
     verify(dispatcher, timeout(2_000)).submit(argThat(CoolingSchedulerTest::isCool));
 
     // Let the owner reach the wait and observe the interrupt before the next key becomes due.
     Thread.sleep(100L);
-    assertThat(registry.promote("k2", lowBinding, TimeSource.monotonicMillis())).isNotNull();
+    assertThat(registry.promote("k2", lowBinding)).isNotNull();
     verify(dispatcher, timeout(2_000).times(2)).submit(argThat(CoolingSchedulerTest::isCool));
   }
 
@@ -197,6 +202,7 @@ class CoolingSchedulerTest {
   @Test
   void shutdownWakesAnIdleThread() {
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
+    scheduler.start();
 
     long start = System.nanoTime();
     scheduler.shutdown();
@@ -206,6 +212,6 @@ class CoolingSchedulerTest {
   }
 
   private static boolean isCool(ZetaDecision decision) {
-    return decision != null && decision.type() == ZetaDecision.DecisionType.COOL;
+    return decision != null && decision.kind() == DecisionKind.COOL;
   }
 }

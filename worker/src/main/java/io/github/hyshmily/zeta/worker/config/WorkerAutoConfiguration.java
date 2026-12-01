@@ -15,12 +15,13 @@
  */
 package io.github.hyshmily.zeta.worker.config;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import io.github.hyshmily.zeta.autoconfigure.ZetaAmqpAutoConfiguration;
 import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
-import io.github.hyshmily.zeta.constants.ZetaConstants;
+import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
+import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.executor.PeriodicScheduler;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -41,6 +42,7 @@ import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.HotKeyEndpoint;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -48,14 +50,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.amqp.core.*;
-import org.springframework.amqp.rabbit.config.SimpleRabbitListenerContainerFactory;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
-import org.springframework.amqp.support.converter.MessageConverter;
-import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -71,15 +68,16 @@ import org.springframework.context.annotation.Configuration;
 /**
  * Auto-configuration for the standalone hot-key Worker.
  *
- * <p>Activates when {@code zeta.worker.enabled=true} and RabbitMQ is on the classpath. The Worker
+ * <p>Activates when {@code zeta.worker.enabled=true}. The Worker
  * consumes per-key access counts reported by application instances, evaluates them against one
  * sliding window and an ordered rule set, and broadcasts HOT / COOL decisions back to every
  * instance (design decisions: worker pipeline).
  */
-@AutoConfiguration(after = ZetaAmqpAutoConfiguration.class)
-@ConditionalOnClass(name = "org.springframework.amqp.rabbit.core.RabbitTemplate")
+@AutoConfiguration
 @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "true")
-@EnableConfigurationProperties({ WorkerProperties.class, ZetaAppProperties.class, ZetaProperties.class })
+@EnableConfigurationProperties(
+  { WorkerProperties.class, ZetaAppProperties.class, ZetaProperties.class, TransportProperties.class }
+)
 @RequiredArgsConstructor
 @Slf4j
 public class WorkerAutoConfiguration {
@@ -209,7 +207,7 @@ public class WorkerAutoConfiguration {
     SlidingWindowDetector detector,
     CoolingWheels wheels
   ) {
-    return new HotKeyRegistry(settings.maxActiveHotKeys(), metrics, decisionVersion, detector::windowSum, wheels);
+    return new HotKeyRegistry(settings.maxActiveHotKeys(), metrics, decisionVersion, detector::windowSumAt, wheels);
   }
 
   /**
@@ -329,11 +327,12 @@ public class WorkerAutoConfiguration {
   }
 
   /**
-   * Report consumer – the main AMQP entry point.
+   * Report consumer – the report ingest entry point.
    *
    * @param pipeline      the detection entry point
    * @param identity      this process's immutable node id and epoch
    * @param metrics       detection meters
+   * @param appProperties the tenant this Worker serves
    * @return a new {@link ReportConsumer}
    */
   @Bean
@@ -341,13 +340,15 @@ public class WorkerAutoConfiguration {
   public ReportConsumer reportConsumer(
     DetectionPipeline pipeline,
     WorkerIdentity identity,
-    WorkerDetectionMetrics metrics
+    WorkerDetectionMetrics metrics,
+    ZetaAppProperties appProperties
   ) {
     return new ReportConsumer(
       pipeline,
       identity.epoch(),
       properties.getReportConsumer().getStalenessThresholdMs(),
-      metrics
+      metrics,
+      appProperties.getAppName()
     );
   }
 
@@ -386,40 +387,25 @@ public class WorkerAutoConfiguration {
   }
 
   /**
-   * Dedicated {@link RabbitTemplate} for HOT/COOL decision broadcasts.
-   *
-   * <p>The decision plane is data-plane traffic: it uses the report connection factory, never the
-   * dedicated heartbeat factory, so broker flow control on a broadcast burst cannot block the
-   * heartbeat channel and make the App drop a healthy Worker from the ring.
-   *
-   * @param beanFactory the bean factory used to resolve the data-plane connection factory
-   * @return a new {@link RabbitTemplate} for decision broadcasts
-   */
-  @Bean("zetaWorkerBroadcastRabbitTemplate")
-  @ConditionalOnMissingBean(name = "zetaWorkerBroadcastRabbitTemplate")
-  public RabbitTemplate workerBroadcastRabbitTemplate(ListableBeanFactory beanFactory) {
-    return new RabbitTemplate(ZetaAmqpAutoConfiguration.dataPlaneConnectionFactory(beanFactory));
-  }
-
-  /**
    * Publishes HOT / COOL decisions to all application instances.
    *
    * <p>One send per decision, fire-and-forget: no repeat chain and no periodic re-emission. A lost
    * decision is absorbed by the cluster's coarse backstops (the App's hard TTL, the local TopK's
    * TTL authority when the Worker is down), not repaired per key.
    *
-   * @param rabbitTemplate  the data-plane template used to publish decisions
-   * @param appProperties   shared {@code zeta.app-name} carried in the decision headers
-   * @param identity        this process's immutable node id and epoch
+   * @param frameSender     hands one encoded frame to the tenant's sessions
+   * @param identity        this process's node id and epoch, stamped on every decision
+   * @param appProperties   shared {@code zeta.app-name} the frame is addressed to
    * @param metrics         detection meters
+   * @param settings        the resolved detection settings
    * @return a new {@link WorkerBroadcaster}
    */
   @Bean
   @ConditionalOnMissingBean
   public WorkerBroadcaster workerBroadcaster(
-    @Qualifier("zetaWorkerBroadcastRabbitTemplate") RabbitTemplate rabbitTemplate,
-    ZetaAppProperties appProperties,
+    Consumer<WireFrame> frameSender,
     WorkerIdentity identity,
+    ZetaAppProperties appProperties,
     WorkerDetectionMetrics metrics,
     DetectionSettings settings
   ) {
@@ -432,92 +418,13 @@ public class WorkerAutoConfiguration {
       properties.getBroadcast().getCoolQueueCapacity();
     long maxAcceptedEntries = Math.max(65_536L, 4L * liveCapacity);
     return new WorkerBroadcaster(
-      rabbitTemplate,
-      properties.getMessaging().getBroadcastExchange(),
-      appProperties.getAppName(),
+      frameSender,
       identity,
+      appProperties.getAppName(),
       metrics,
       properties.getBroadcast().getMaxDecisionAgeMs(),
       maxAcceptedEntries
     );
-  }
-
-  /**
-   * Direct exchange for broadcasting HOT/COOL decisions to the instances of one application.
-   *
-   * <p>App instances bind their per-instance queues with the routing key {@code send.<appName>};
-   * the Worker publishes under that same key. A different {@code appName} sharing the broker sees
-   * nothing, because none of its queues are bound to this key.
-   *
-   * <p><b>Upgrade note:</b> an exchange's type cannot be changed in place — a broker that still
-   * holds {@code zeta.send.exchange} as {@code fanout} answers {@code PRECONDITION_FAILED}. Delete
-   * the exchange (and the app queues bound to it) before rolling out, or point the property at a
-   * fresh name.
-   *
-   * @return a durable, non-auto-delete {@link DirectExchange}
-   */
-  @Bean
-  @ConditionalOnMissingBean(name = "broadcastExchange")
-  public DirectExchange broadcastExchange() {
-    return new DirectExchange(properties.getMessaging().getBroadcastExchange(), true, false);
-  }
-
-  /**
-   * Direct exchange to which clients publish report messages.
-   *
-   * @return a durable, non-auto-delete {@link DirectExchange}
-   */
-  @Bean
-  @ConditionalOnMissingBean(name = "reportExchange")
-  public DirectExchange reportExchange() {
-    return new DirectExchange(properties.getMessaging().getReportExchange(), true, false);
-  }
-
-  /**
-   * The queue this Worker binds to: {@code zeta.reportToWorker.<appName>.<nodeId>}, so a key
-   * always lands on the same Worker.
-   *
-   * <p>A 7-day idle expiry, plus {@code x-max-length} with drop-head and {@code x-message-ttl},
-   * bounds both broker memory and staleness when consumption stalls.
-   *
-   * <p><b>Upgrade note:</b> {@code x-*} arguments cannot be altered on an existing queue — delete
-   * the old queue before rolling out a change, otherwise re-declaration fails.
-   *
-   * @param appProperties shared {@code zeta.app-name} used in the queue name
-   * @param identity      this process's immutable identity; its node id is the shard
-   * @return a durable {@link Queue}
-   */
-  @Bean
-  @ConditionalOnMissingBean(name = "reportQueue")
-  public Queue reportQueue(ZetaAppProperties appProperties, WorkerIdentity identity) {
-    String queueName = ZetaConstants.Routing.QUEUE_PREFIX_REPORT + appProperties.getAppName() + "." + identity.nodeId();
-    return QueueBuilder.durable(queueName)
-      .withArgument("x-expires", 604_800_000)
-      .withArgument("x-max-length", properties.getReportQueue().getMaxLength())
-      .withArgument("x-overflow", "drop-head")
-      .withArgument("x-message-ttl", properties.getReportQueue().getMessageTtlMs())
-      .build();
-  }
-
-  /**
-   * Binds the report queue to the report exchange with the shard-specific routing key.
-   *
-   * @param reportQueue    the shard-specific queue
-   * @param reportExchange the report exchange
-   * @param appProperties  shared {@code zeta.app-name} used in the routing key
-   * @param identity       this process's immutable identity; its node id is the shard
-   * @return the binding
-   */
-  @Bean
-  @ConditionalOnMissingBean(name = "reportBinding")
-  public Binding reportBinding(
-    @Qualifier("reportQueue") Queue reportQueue,
-    @Qualifier("reportExchange") DirectExchange reportExchange,
-    ZetaAppProperties appProperties,
-    WorkerIdentity identity
-  ) {
-    String routingKey = ZetaConstants.Routing.KEY_REPORT + appProperties.getAppName() + "." + identity.nodeId();
-    return BindingBuilder.bind(reportQueue).to(reportExchange).with(routingKey);
   }
 
   /**
@@ -550,7 +457,7 @@ public class WorkerAutoConfiguration {
         // first sweep one full interval after startup, never during it
         new WorkerScheduling.Task(dataPlaneScheduler, sweepTask::sweep, sweepInterval, sweepInterval, false),
         // First heartbeat immediately: it anchors the ready grace and joins the ring without a
-        // one-interval delay. Fixed rate keeps AMQP send time out of the heartbeat period.
+        // one-interval delay. Fixed rate keeps the transport send out of the heartbeat period.
         new WorkerScheduling.Task(controlScheduler, heartbeatProducer::sendHeartbeat, 0L, heartbeatInterval, true)
       )
     );
@@ -659,17 +566,6 @@ public class WorkerAutoConfiguration {
   }
 
   /**
-   * Topic exchange for epoch-aware structured heartbeats from Workers.
-   *
-   * @return a durable, non-auto-delete {@link TopicExchange}
-   */
-  @Bean
-  @ConditionalOnMissingBean(name = "heartbeatExchange")
-  public TopicExchange heartbeatExchange() {
-    return new TopicExchange(properties.getMessaging().getHeartbeatExchange(), true, false);
-  }
-
-  /**
    * This process's immutable identity: the node id plus the restart-detection epoch, incremented on
    * every start and persisted in {@code zeta.worker.epoch-file}.
    *
@@ -746,94 +642,13 @@ public class WorkerAutoConfiguration {
   }
 
   /**
-   * Fallback report message converter. Active only when the common module's converter is absent
-   * (e.g. in tests). Jackson JSON only; unknown fields are ignored.
-   *
-   * @return a forward-compatible Jackson JSON converter
-   */
-  @Bean("reportMessageConverter")
-  @ConditionalOnMissingBean(name = "reportMessageConverter")
-  public MessageConverter reportMessageConverter() {
-    ObjectMapper mapper = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-    return new Jackson2JsonMessageConverter(mapper);
-  }
-
-  /**
-   * Container factory for {@link ReportConsumer}'s {@code @RabbitListener}.
-   *
-   * @param beanFactory            the bean factory used to resolve the data-plane connection factory
-   * @param reportMessageConverter the JSON message converter for report messages
-   * @return a configured {@link SimpleRabbitListenerContainerFactory}
-   */
-  @Bean
-  @ConditionalOnMissingBean(name = "reportListenerContainerFactory")
-  public SimpleRabbitListenerContainerFactory reportListenerContainerFactory(
-    ListableBeanFactory beanFactory,
-    @Qualifier("reportMessageConverter") MessageConverter reportMessageConverter
-  ) {
-    SimpleRabbitListenerContainerFactory factory = new SimpleRabbitListenerContainerFactory();
-    factory.setConnectionFactory(ZetaAmqpAutoConfiguration.dataPlaneConnectionFactory(beanFactory));
-    factory.setMessageConverter(reportMessageConverter);
-    factory.setConcurrentConsumers(properties.getReportConsumer().getConcurrentConsumers());
-    factory.setMaxConcurrentConsumers(properties.getReportConsumer().getConcurrentConsumers());
-    factory.setPrefetchCount(properties.getReportConsumer().getPrefetchCount());
-    factory.setAcknowledgeMode(AcknowledgeMode.AUTO);
-    factory.setDefaultRequeueRejected(false);
-    // A broker restart or a temporarily missing queue must not stop the report consumer forever.
-    factory.setMissingQueuesFatal(false);
-    // Start after the dispatcher (MAX_VALUE - 20) and the cooling scheduler (MAX_VALUE - 10), and
-    // stop before them while still stopping before WorkerScheduling's heartbeat (MAX_VALUE).
-    factory.setPhase(Integer.MAX_VALUE - 5);
-    return factory;
-  }
-
-  /**
-   * Dedicated {@link RabbitTemplate} for control-plane traffic (heartbeat), backed by
-   * the dedicated heartbeat connection factory.
-   *
-   * <p>Pre-declares the heartbeat exchange before the template is handed to any publisher: the
-   * exchange is otherwise declared lazily by {@code RabbitAdmin}, and that declaration is not
-   * ordered against the control-plane connection — on an empty broker a first publish can reach a
-   * not-yet-existing exchange, RabbitMQ answers {@code 404 NOT_FOUND}, closes the channel and that
-   * tick's heartbeat is lost.
-   *
-   * <p>A failure is non-fatal: the broker may legitimately be unreachable during context refresh,
-   * and {@code RabbitAdmin} declares the exchange on (re)connect.
-   *
-   * @param connectionFactory the dedicated heartbeat connection factory
-   * @return a new {@link RabbitTemplate} for control-plane messaging
-   */
-  @Bean("zetaHeartbeatRabbitTemplate")
-  @ConditionalOnMissingBean(name = "zetaHeartbeatRabbitTemplate")
-  public RabbitTemplate heartbeatRabbitTemplate(
-    @Qualifier("zetaHeartbeatConnectionFactory") ZetaAmqpAutoConfiguration.ControlPlaneConnectionFactory controlPlane
-  ) {
-    RabbitTemplate template = new RabbitTemplate(controlPlane.connectionFactory());
-    String exchange = properties.getMessaging().getHeartbeatExchange();
-    try {
-      template.execute(channel -> {
-        channel.exchangeDeclare(exchange, "topic", true);
-        return null;
-      });
-    } catch (Exception e) {
-      log.warn(
-        "Could not pre-declare heartbeat exchange {} on the control-plane connection; " +
-          "relying on RabbitAdmin to declare it on connect (early heartbeats may be dropped)",
-        exchange,
-        e
-      );
-    }
-    return template;
-  }
-
-  /**
    * Structured heartbeat producer: epoch and readiness.
    *
-   * <p>Reads the same immutable {@link WorkerIdentity} epoch as {@link WorkerBroadcaster}, so the
-   * values in the heartbeat and decision headers are identical, and sends on the
-   * heartbeat-dedicated template so a data-plane stall cannot delay it.
+   * <p>Reads the same immutable {@link WorkerIdentity} epoch that the broadcaster stamps, so the
+   * values in the heartbeat and decision headers are identical, and hands the frame to the transport
+   * so a data-plane stall cannot delay it.
    *
-   * @param rabbitTemplate  the heartbeat-dedicated RabbitMQ template
+   * @param frameSender     hands one encoded heartbeat to the tenant's sessions
    * @param registry        the HOT set for the ready-to-serve check
    * @param identity        this process's immutable node id and epoch
    * @param appProperties   shared {@code zeta.app-name} stamped on the heartbeat
@@ -842,18 +657,104 @@ public class WorkerAutoConfiguration {
   @Bean
   @ConditionalOnMissingBean
   public WorkerHeartbeatProducer workerHeartbeatProducer(
-    @Qualifier("zetaHeartbeatRabbitTemplate") RabbitTemplate rabbitTemplate,
+    Consumer<WireFrame> frameSender,
     HotKeyRegistry registry,
     WorkerIdentity identity,
     ZetaAppProperties appProperties
   ) {
     return new WorkerHeartbeatProducer(
-      rabbitTemplate,
-      properties.getMessaging().getHeartbeatExchange(),
+      frameSender,
       identity,
       registry,
       properties.getHeartbeat().getReadyGraceMs(),
       appProperties.getAppName()
     );
+  }
+
+  /**
+   * Stream transport wiring: the Worker listens for
+   * App uplinks and downlinks, dispatches reports to the detection pipeline, relays sync frames to
+   * the tenant's sessions, and broadcasts decisions and heartbeats over those sessions.
+   *
+   * <p>The server bean starts with the context and stops with it; a bound port is part of the
+   * Worker's readiness, so a failed bind fails startup rather than leaving a Worker that consumes
+   * nothing.
+   */
+  @Configuration(proxyBeanMethods = false)
+  static class GrpcWorkerTransportConfiguration {
+
+    /**
+     * Create and start the single-tenant stream endpoint.
+     *
+     * @param transport     the transport settings
+     * @param appProperties the tenant this Worker serves and stamps on broadcasts
+     * @return a started server
+     */
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean
+    public GrpcWorkerServer grpcWorkerServer(TransportProperties transport, ZetaAppProperties appProperties) {
+      return new GrpcWorkerServer(transport.getPort(), TransportTuning.of(transport), appProperties.getAppName());
+    }
+
+    /**
+     * Registers the plane handlers and binds the port once every singleton exists.
+     *
+     * <p>The handlers need {@link ReportConsumer}, which needs the decision funnel, which needs the
+     * frame channel over this server: registering after singleton instantiation breaks that cycle
+     * without lazy proxies, and starting here means no frame can arrive before its handler is
+     * registered.
+     *
+     * @param server        the unstarted endpoint
+     * @param consumer      the report consumer
+     * @param appProperties the tenant key stamped on relays
+     * @return the bootstrap hook
+     */
+    @Bean
+    public SmartInitializingSingleton grpcServerBootstrap(
+      GrpcWorkerServer server,
+      ReportConsumer consumer,
+      ZetaAppProperties appProperties
+    ) {
+      return () -> {
+        server.on(WireFrame.TAG_REPORT, consumer::onFrame);
+        // Sync is a peer fan-out, not a Worker-local operation: the receiving Worker relays the
+        // frame to its own sessions, which is how an App reaches instances connected to another
+        // Worker. The relay reads only the tenant and the sender, then forwards the same encoded
+        // bytes. The sender's own session is skipped: its local mutation already applied.
+        server.on(WireFrame.TAG_SYNC, frame -> {
+          WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
+          if (!appProperties.getAppName().equals(route.appName())) {
+            log.debug(
+              "Dropped sync frame for tenant '{}'; this Worker serves '{}'",
+              route.appName(),
+              appProperties.getAppName()
+            );
+            return;
+          }
+          server.broadcast(route.appName(), frame, route.originInstance());
+        });
+        try {
+          server.start();
+        } catch (IOException e) {
+          throw new IllegalStateException("Cannot bind the Worker stream port", e);
+        }
+      };
+    }
+
+    /**
+     * The outbound frame channel both Worker senders share: one encoded frame in, every session of
+     * the tenant out. A session whose outbound queue is full drops the frame rather than delaying
+     * the other sessions.
+     *
+     * @param server        the endpoint holding the sessions
+     * @param appProperties the tenant whose sessions receive the frames
+     * @return the fan-out channel
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public Consumer<WireFrame> frameSender(GrpcWorkerServer server, ZetaAppProperties appProperties) {
+      String appName = appProperties.getAppName();
+      return frame -> server.broadcast(appName, frame);
+    }
   }
 }

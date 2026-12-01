@@ -15,23 +15,23 @@
  */
 package io.github.hyshmily.zeta.worker.dispatch.connection;
 
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Routing.KEY_HEARTBEAT;
-
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 /**
  * Structured Worker heartbeat sender.
  *
- * <p>Each heartbeat carries the node id, this incarnation's epoch and the ready-to-serve flag on
- * the dedicated heartbeat exchange, plus the sender's tenant key when one is configured. The App's
- * health gate reads epoch and readiness; liveness is the heartbeat's own arrival cadence.
+ * <p>Each heartbeat carries the node id, this incarnation's epoch and the ready-to-serve flag, plus
+ * the sender's tenant key when one is configured. The App's health gate reads epoch and readiness;
+ * liveness is the heartbeat's own arrival cadence.
  *
  * <p>The epoch is node-local: {@code WorkerEpochStore} persists and increments it on each process
  * start, and the same value is stamped on this Worker's HOT/COOL decisions.
@@ -56,38 +56,35 @@ public class WorkerHeartbeatProducer {
   /**
    * First successful heartbeat instant (monotonic axis) anchoring the ready-to-serve grace period.
    * Anchoring at the first accepted send, not bean construction, counts only the time the Worker
-   * has actually been heartbeating; a slow context refresh or a broker outage before the first
+   * has actually been heartbeating; a slow context refresh or a transport outage before the first
    * send cannot consume the grace.
    */
+  @SuppressWarnings("all")
   private volatile long startTime = Long.MIN_VALUE;
 
-  private final RabbitTemplate rabbitTemplate;
+  /** Hands one encoded heartbeat to every connected instance of the tenant. */
+  private final Consumer<WireFrame> sender;
   /** The HOT set, read only for the ready-to-serve decision. */
   private final HotKeyRegistry hotRegistry;
-  private final String heartbeatExchange;
   /** This process's immutable node id and epoch. */
   private final WorkerIdentity identity;
-  /** Precomputed {@code heartbeat.<nodeId>}; the value is fixed for the lifetime of the bean. */
-  private final String routingKey;
   private final long readyGraceMs;
 
-  /** This application's tenant key, stamped so another App on the broker can drop the heartbeat. */
+  /** This application's tenant key, stamped so another App on the transport can drop the heartbeat. */
   @Nullable
   private final String appName;
 
   /**
    * Creates a producer that stamps its application name on every heartbeat.
    *
-   * @param rabbitTemplate    the heartbeat-dedicated RabbitMQ template
-   * @param heartbeatExchange the target exchange
+   * @param sender            hands one encoded heartbeat to every connected instance
    * @param identity          this process's immutable node id and epoch
    * @param hotRegistry       the HOT set for the ready-to-serve check
    * @param readyGraceMs      grace period before reporting ready with an empty HOT set
    * @param appName           the sending application name, or {@code null} for no stamp
    */
   public WorkerHeartbeatProducer(
-    RabbitTemplate rabbitTemplate,
-    String heartbeatExchange,
+    Consumer<WireFrame> sender,
     WorkerIdentity identity,
     HotKeyRegistry hotRegistry,
     long readyGraceMs,
@@ -97,9 +94,7 @@ public class WorkerHeartbeatProducer {
     this.identity = identity;
     this.hotRegistry = hotRegistry;
     this.readyGraceMs = readyGraceMs;
-    this.rabbitTemplate = rabbitTemplate;
-    this.heartbeatExchange = heartbeatExchange;
-    this.routingKey = KEY_HEARTBEAT + identity.nodeId();
+    this.sender = sender;
   }
 
   /**
@@ -120,10 +115,9 @@ public class WorkerHeartbeatProducer {
   /**
    * Builds and sends one heartbeat.
    *
-   * <p>Published to the heartbeat exchange with routing key {@code heartbeat.<workerId>}. A failure
-   * is logged at WARN and otherwise ignored (fire-and-forget). The first successful send anchors
-   * the ready grace, so a broker outage at startup does not consume it before the Worker can
-   * receive reports.
+   * <p>A failure is logged at WARN and otherwise ignored (fire-and-forget). The first successful
+   * send anchors the ready grace, so a transport outage at startup does not consume it before the
+   * Worker can receive reports.
    */
   public void sendHeartbeat() {
     try {
@@ -136,7 +130,7 @@ public class WorkerHeartbeatProducer {
         isReadyToServe(now, start),
         appName
       );
-      rabbitTemplate.send(heartbeatExchange, routingKey, hb.toMessage());
+      sender.accept(WireCodec.encodeHeartbeat(hb));
       if (start == Long.MIN_VALUE) {
         START_TIME.compareAndSet(this, Long.MIN_VALUE, now);
       }

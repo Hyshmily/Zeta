@@ -26,21 +26,28 @@ import org.jspecify.annotations.Nullable;
  * A sliding-window detector for real-time hot-key identification.
  *
  * <p>
- * Each key owns one {@link KeyWindow}: a doubled {@code long[]} of {@code 2 * windowSize} slots plus
- * the absolute slice of its last write. A slot packs its absolute slice tag in the high 32 bits and
- * its saturating count in the low 32 bits, so a late write from a previous rotation is skipped
- * instead of being summed as current traffic. Every slot is accessed through one static
- * {@link VarHandle}; reads and the sum use opaque mode, and the add is a CAS loop because the tag
- * and the count must change together.
+ * Each key owns one {@link KeyWindow}. A window starts <b>single-slice</b>: one count and the
+ * absolute slice it belongs to, no ring. Only a key that shows up in a second slice expands into the
+ * doubled {@code long[]} of {@code 2 * windowSize} slots, where each slot packs its absolute slice tag
+ * in the high 32 bits and its saturating count in the low 32 bits, so a late write from a previous
+ * rotation is skipped instead of being summed as current traffic.
  *
  * <p>
- * The slice number is written under the {@link KeyWindow} monitor. Eviction writes the tombstone
- * under that monitor and removes the mapping only after releasing it, with an identity-matched
- * {@code windows.remove}. Creation installs a fresh window with an atomic {@code putIfAbsent} and
- * advances an existing one outside the bin lock, so no path takes the bin lock while holding a
- * monitor; the only nesting is entry monitor → bin lock, and creation holds no monitor at all. The
- * cap-relief path takes the reclaimer lock outside every map lock. The slot add and the window-sum
- * read stay lock-free.
+ * The single-slice count is written with one {@link VarHandle} CAS; the expansion is a one-shot
+ * {@code synchronized} block per window that freezes the count with {@code getAndSet}, migrates it
+ * into the ring and only then publishes the array. A writer that loses the race observes the frozen
+ * sentinel, finds the published array and adds into it, so no count is lost and no reader ever sees a
+ * half-migrated ring. The expansion is the only place a monitor is taken, and no map operation runs
+ * inside it.
+ *
+ * <p>
+ * The slice number is advanced with one {@link VarHandle} CAS loop. Eviction writes the
+ * {@code EVICTED} tombstone with a CAS from the last observed slice, and only the winner removes the
+ * mapping with an identity-matched {@code windows.remove}; the tombstone is an absorbing state, so
+ * the seat is returned exactly once. Creation installs a fresh window with an atomic
+ * {@code putIfAbsent} and advances an existing one with the same CAS, so no path touches the map
+ * while advancing the slice. The cap-relief path takes the reclaimer lock outside every map lock.
+ * The slot add and the window-sum read stay lock-free.
  *
  * <p>
  * A write sums the {@code windowSize} slices ending at the slice it wrote plus one guard slice, so
@@ -66,11 +73,43 @@ public class SlidingWindowDetector {
   private static final VarHandle SLICES = MethodHandles.arrayElementVarHandle(long[].class);
 
   /**
+   * CAS access to {@link KeyWindow#lastSlice}: the advance and the tombstone are compare-and-exchange
+   * loops so a slice roll-over and an eviction can never interleave into a revived or double-released
+   * window.
+   */
+  private static final VarHandle LAST_SLICE;
+
+  /**
+   * CAS access to {@link KeyWindow#singleCount}: the inline count of a window that has not expanded,
+   * and the point at which {@link #inflate(KeyWindow)} freezes it into the ring.
+   */
+  private static final VarHandle SINGLE_COUNT;
+
+  static {
+    try {
+      MethodHandles.Lookup lookup = MethodHandles.lookup();
+      LAST_SLICE = lookup.findVarHandle(KeyWindow.class, "lastSlice", long.class);
+      SINGLE_COUNT = lookup.findVarHandle(KeyWindow.class, "singleCount", int.class);
+    } catch (ReflectiveOperationException e) {
+      throw new ExceptionInInitializerError(e);
+    }
+  }
+
+  /**
    * Number of live entries sampled when a new key arrives at the capacity cap. The relief path is
    * bounded to a handful of hash-bin visits; every eligible entry in the sample is reclaimed, so one
    * walk can release several seats for the admissions queued behind it.
    */
   private static final int EVICTION_SAMPLE = 32;
+
+  /**
+   * Seats the periodic sweep returns per atomic commit. The sweep and the report threads share the
+   * seat ledger's cache line, so one commit per reclaimed entry made a large sweep the busiest writer
+   * on it; batching keeps the ledger exact (the tail is committed in a {@code finally}) while cutting
+   * its read-modify-writes by this factor.
+   */
+  private static final int EVICTION_RELEASE_BATCH = 64;
+
   private final ConcurrentHashMap<String, KeyWindow> windows = new ConcurrentHashMap<>();
 
   /**
@@ -88,12 +127,18 @@ public class SlidingWindowDetector {
 
   private final long timeMillisPerSlice;
 
+  /** {@code log2(sliceMs)} when the slice is a power of two, {@code -1} otherwise. */
+  private final int sliceShift;
+
   private final int windowSize;
 
   /** Bitmask for the circular buffer index ({@code 2 * windowSize - 1}). */
   private final int lengthMask;
 
-  /** One key's window state: the doubled ring and the absolute slice of its last write. */
+  /**
+   * One key's window state: the inline single-slice count, or the doubled ring once the key spans
+   * slices, plus the absolute slice of its last write.
+   */
   static final class KeyWindow {
 
     /**
@@ -103,18 +148,20 @@ public class SlidingWindowDetector {
     private static final long EVICTED = Long.MIN_VALUE;
 
     /**
-     * Doubled circular buffer of packed per-slice slots ({@code 2 * windowSize}), accessed through
-     * {@link #SLICES}. A slot is reused only after {@code 2 * windowSize} slices, so the packed tag
-     * lets a late write detect the reuse and drop itself instead of replacing the newer count.
+     * Sentinel for {@link #singleCount}: the counts have moved into {@link #slices}. No count can be
+     * negative, so the state cannot be confused with a live count.
      */
-    final long[] slices;
+    private static final int INFLATED = -1;
+
+    /** Absolute slice the inline count belongs to; fixed for the window's whole life. */
+    final long firstSlice;
 
     /**
-     * Absolute slice number ({@code floorDiv(monotonicMillis, sliceMs)}) of the last write, written
-     * under this entry's monitor — at most once per slice on the fast path. Eviction sets
-     * {@link #EVICTED} under the same monitor before removing the mapping. {@code volatile} makes
-     * the lock-free eviction scan and diagnostics read harmless; the re-check under the monitor is
-     * authoritative.
+     * Absolute slice number ({@code floorDiv(monotonicMillis, sliceMs)}) of the last write,
+     * advanced by a CAS loop at most once per slice on the fast path. Eviction CASes
+     * {@link #EVICTED} from the last observed value; the tombstone is absorbing, so neither a later
+     * advance nor a second eviction can revive the entry or release its seat twice. The mapping is
+     * removed only after the winning CAS.
      *
      * <p>The tombstone is also the admission-seat state: {@code EVICTED} means the entry has
      * returned its seat, any other value means it owns one.
@@ -122,20 +169,31 @@ public class SlidingWindowDetector {
     volatile long lastSlice;
 
     /**
-     * Creates a window whose first slot already holds {@code initialCount} at {@code nowSlice}.
+     * Count of the writes whose slice is {@link #firstSlice}, while the window is single-slice.
+     * {@link #INFLATED} after {@link #inflate(KeyWindow)} froze it into the ring, and never written
+     * again.
+     */
+    volatile int singleCount;
+
+    /**
+     * The doubled ring ({@code 2 * windowSize}) once the key writes in a second slice, {@code null}
+     * while every write still belongs to {@link #firstSlice}. A slot is reused only after
+     * {@code 2 * windowSize} slices, so the packed tag lets a late write detect the reuse and drop
+     * itself instead of replacing the newer count. Published by one volatile write after the array is
+     * fully built.
+     */
+    volatile long@Nullable [] slices;
+
+    /**
+     * Creates a single-slice window holding {@code initialCount} at {@code nowSlice}.
      *
-     * <p>The slot is written before the window is published, so every thread that observes the
-     * window observes its first count and the install needs no post-publication CAS.
-     *
-     * @param capacity     the doubled ring length, {@code 2 * windowSize}
      * @param nowSlice     the absolute slice of the initial count
-     * @param slotIndex    the ring slot for {@code nowSlice}, {@code nowSlice & lengthMask}
      * @param initialCount the positive count already recorded at {@code nowSlice}
      */
-    KeyWindow(int capacity, long nowSlice, int slotIndex, int initialCount) {
-      this.slices = new long[capacity];
-      this.slices[slotIndex] = pack(nowSlice, initialCount);
+    KeyWindow(long nowSlice, int initialCount) {
+      this.firstSlice = nowSlice;
       this.lastSlice = nowSlice;
+      this.singleCount = initialCount;
     }
   }
 
@@ -148,6 +206,7 @@ public class SlidingWindowDetector {
   public SlidingWindowDetector(WindowGeometry geometry, long maxTrackedKeys) {
     this.windowSize = geometry.alignedSlices();
     this.timeMillisPerSlice = geometry.sliceMs();
+    this.sliceShift = Long.bitCount(timeMillisPerSlice) == 1 ? Long.numberOfTrailingZeros(timeMillisPerSlice) : -1;
     this.lengthMask = (geometry.alignedSlices() << 1) - 1;
     this.reclaimer = new SamplingReclaimer<>("detector", windows, EVICTION_SAMPLE, maxTrackedKeys);
   }
@@ -176,7 +235,7 @@ public class SlidingWindowDetector {
    *
    * <p>
    * A first access creates the window through the admission gate. The slice-gated fast path skips
-   * the entry monitor when the key's slice is not behind the caller's sample; eviction thresholds
+   * the last-slice CAS when the key's slice is not behind the caller's sample; eviction thresholds
    * are minutes against a slice of tens of milliseconds, so a window old enough for the evictor
    * always takes the slice-refreshing slow path. A first access returns the count that created the
    * window; an existing window walks the ring because concurrent adders share it, so a cached sum
@@ -226,12 +285,12 @@ public class SlidingWindowDetector {
    * Writes {@code delta} into the key's window and returns the sliding-window sum when requested.
    *
    * <p>A null mapping and a tombstone both need a window. The tombstone is already dead (its seat
-   * was returned when it was set), so it never takes its own monitor; both cases enter the
-   * admission path, which reserves a seat before the map operation and releases it when a
-   * concurrent admission published a live window first.
+   * was returned when it was set), so it cannot be advanced and both cases enter the admission path,
+   * which reserves a seat before the map operation and releases it when a concurrent admission
+   * published a live window first.
    *
    * <p>A resident window costs one slice read: a window at or ahead of the caller's sample takes the
-   * fast path, and a window behind it advances under its own monitor. The comparison is on SLICE
+   * fast path, and a window behind it advances through the last-slice CAS. The comparison is on SLICE
    * NUMBER, not raw elapsed time: {@code now - lastWrite >= sliceMs} disagrees with the bucket
    * arithmetic around boundaries (lastWrite=90 and now=180 with a 100ms slice are one bucket apart,
    * yet only 90ms elapsed). The add keeps the caller's slice; re-attributing it to a newer slice
@@ -268,6 +327,9 @@ public class SlidingWindowDetector {
    * when requested. The span test uses the slice the caller observed; a slot a newer rotation reused
    * is still rejected by its tag inside {@link #addToSlot}.
    *
+   * <p>A window that has not expanded takes the add inline when the caller writes at its only slice;
+   * any other slice needs the ring, which {@link #inflate(KeyWindow)} migrates the inline count into.
+   *
    * @param window    the key's live window
    * @param lastSlice the window's last-write slice observed by the caller
    * @param delta     the positive count to add
@@ -278,8 +340,19 @@ public class SlidingWindowDetector {
    */
   private long addToExisting(KeyWindow window, long lastSlice, int delta, long nowSlice, boolean needSum) {
     if (lastSlice - nowSlice <= windowSize) {
-      addToSlot(window, (int) (nowSlice & lengthMask), delta, nowSlice);
+      long[] slots = window.slices;
+      if (slots == null && nowSlice == window.firstSlice) {
+        int inlineCount = addToSingle(window, delta);
+        if (inlineCount >= 0) {
+          return needSum ? singleOrRangeSum(window, inlineCount, nowSlice) : 0L;
+        }
+        slots = inflate(window);
+      } else if (slots == null) {
+        slots = inflate(window);
+      }
+      addToSlot(window, slots, (int) (nowSlice & lengthMask), delta, nowSlice);
     }
+
     if (!needSum) {
       return 0L;
     }
@@ -290,18 +363,123 @@ public class SlidingWindowDetector {
     if (latest == KeyWindow.EVICTED) {
       return 0L;
     }
-    return sumRange(window.slices, Math.max(nowSlice, latest), windowSize + 1, lengthMask);
+
+    long[] slots = window.slices;
+    if (slots == null) {
+      int inlineCount = window.singleCount;
+      if (inlineCount >= 0) {
+        return inSingleSpan(window, Math.max(nowSlice, latest)) ? inlineCount : 0L;
+      }
+      slots = inflate(window);
+    }
+    return sumRange(slots, Math.max(nowSlice, latest), windowSize + 1, lengthMask);
   }
 
   /**
-   * Reserves one admission seat and installs a window whose first slot already holds {@code delta},
-   * or advances the window a concurrent admission published first.
+   * Adds {@code delta} to a window that still holds every count in its first slice.
+   *
+   * @param window the key's single-slice window
+   * @param delta  the positive count to add
+   * @return the count after the add (saturated at {@link Integer#MAX_VALUE}), or {@code -1} when the
+   *         window was inflated and the caller must write into the ring instead
+   */
+  private static int addToSingle(KeyWindow window, int delta) {
+    int current = window.singleCount;
+    while (current >= 0) {
+      if (current == Integer.MAX_VALUE) {
+        // Saturated: the packed word would be identical, and the CAS would only make every adder
+        // contend for the same cache line to write it back.
+        return Integer.MAX_VALUE;
+      }
+
+      int next = current >= Integer.MAX_VALUE - delta ? Integer.MAX_VALUE : current + delta;
+      int witness = (int) SINGLE_COUNT.compareAndExchange(window, current, next);
+      if (witness == current) {
+        return next;
+      }
+
+      current = witness;
+    }
+    return -1;
+  }
+
+  /**
+   * The window sum for a single-slice window, or the ring sum when a concurrent writer inflated it
+   * between the add and this read.
+   *
+   * @param window      the key's window
+   * @param inlineCount the count the caller's {@link #addToSingle} left in the window
+   * @param nowSlice    the caller's absolute slice number
+   * @return the sum the caller's add should report
+   */
+  private long singleOrRangeSum(KeyWindow window, int inlineCount, long nowSlice) {
+    long latest = window.lastSlice;
+    if (latest == KeyWindow.EVICTED) {
+      return 0L;
+    }
+
+    long[] slots = window.slices;
+    if (slots == null) {
+      return inSingleSpan(window, Math.max(nowSlice, latest)) ? inlineCount : 0L;
+    }
+
+    return sumRange(slots, Math.max(nowSlice, latest), windowSize + 1, lengthMask);
+  }
+
+  /** Whether the window's only slice still falls inside the {@code windowSize + 1} slot span. */
+  private boolean inSingleSpan(KeyWindow window, long anchorSlice) {
+    return anchorSlice - window.firstSlice <= windowSize;
+  }
+
+  /**
+   * Expands a single-slice window into its ring, migrating the inline count.
+   *
+   * <p>The freeze ({@code getAndSet(INFLATED)}) is the linearization point: an adder that wins its
+   * CAS before it is part of {@code migrated}, and an adder that arrives afterwards observes the
+   * sentinel and writes into the published ring, so no count is lost and none is counted twice. The
+   * array is fully built, including the migrated slot, before the volatile publication, so a reader
+   * that sees a non-null {@code slices} sees a complete ring. The monitor is entered at most once per
+   * window and no map operation runs inside it.
+   *
+   * @param window the window to expand
+   * @return the published ring
+   */
+  @SuppressWarnings("all")
+  long[] inflate(KeyWindow window) {
+    long[] slots = window.slices;
+    if (slots != null) {
+      return slots;
+    }
+
+    synchronized (window) {
+      slots = window.slices;
+      if (slots != null) {
+        return slots;
+      }
+
+      slots = new long[windowSize << 1];
+      int migrated = (int) SINGLE_COUNT.getAndSet(window, KeyWindow.INFLATED);
+      long latest = window.lastSlice;
+      // The migrated count is only readable while its slice is still inside the summation span; a
+      // window that advanced past it would never sum that slot.
+      if (migrated > 0 && latest != KeyWindow.EVICTED && inSingleSpan(window, latest)) {
+        slots[(int) (window.firstSlice & lengthMask)] = pack(window.firstSlice, migrated);
+      }
+
+      window.slices = slots;
+      return slots;
+    }
+  }
+
+  /**
+   * Reserves one admission seat and installs a window whose inline count is {@code delta}, or
+   * advances the window a concurrent admission published first.
    *
    * <p>The admission gate runs before the mapping is touched, because the sampling pass a refused
-   * seat triggers removes a different key and must not run inside a mapping replacement. The lock
-   * order stays reclaimer → entry monitor → bin lock. A fresh window is installed already carrying
-   * {@code delta}, so the call returns it directly; a live window found by a lost race receives the
-   * add once the surplus seat is returned.
+   * seat triggers removes a different key and must not run inside a mapping replacement. The order
+   * stays reclaimer → slice CAS → bin lock, with no object monitor. A fresh window is installed
+   * already carrying {@code delta}, so the call returns it directly; a live window found by a lost
+   * race receives the add once the surplus seat is returned.
    *
    * @param key        the key being admitted
    * @param delta      the positive count to record
@@ -323,6 +501,7 @@ public class SlidingWindowDetector {
       // admission: it must pass the same soft-cap sample and saturation gate as a first touch.
       return 0L;
     }
+
     KeyWindow existing;
     try {
       existing = publishOrGetExisting(key, delta, nowSlice);
@@ -332,10 +511,12 @@ public class SlidingWindowDetector {
       reclaimer.releaseSeat();
       throw e;
     }
+
     if (existing == null) {
-      // The fresh window was installed with `delta` in its initial slot; linearizable at publication.
+      // The fresh window was installed with `delta` in its inline count; linearizable at publication.
       return needSum ? delta : 0L;
     }
+
     long latest = existing.lastSlice;
     // A concurrent eviction between the lost race and this read returned the window's seat and
     // removed the mapping; there is no live window left to count against.
@@ -358,12 +539,12 @@ public class SlidingWindowDetector {
    * writer's {@code lastSlice} advance visible to the slot read that observed the new tag.
    *
    * @param window   the key's window, the source of the 64-bit last write
+   * @param slots    the window's published ring
    * @param index    the slot index, {@code addSlice & lengthMask}
    * @param delta    the positive count to add
    * @param addSlice the absolute slice of this add
    */
-  void addToSlot(KeyWindow window, int index, int delta, long addSlice) {
-    long[] slots = window.slices;
+  void addToSlot(KeyWindow window, long[] slots, int index, int delta, long addSlice) {
     long current = (long) SLICES.getOpaque(slots, index);
     for (;;) {
       int base = 0;
@@ -416,40 +597,39 @@ public class SlidingWindowDetector {
 
   /**
    * The reclaimer's per-candidate test: reclaim the sampled window when this pass is the one that
-   * tombstoned it. The re-check under the monitor is authoritative, so a concurrent periodic sweep
-   * makes this call return {@code false}; the reclaimer accounts for the reclaimed seat from that
-   * verdict.
+   * tombstoned it. The tombstone CAS is authoritative, so a concurrent periodic sweep makes this
+   * call return {@code false}; the reclaimer accounts for the reclaimed seat from that verdict.
    *
    * @param entry    the sampled entry
    * @param nowSlice the pass's absolute slice number
    * @return {@code true} when this call tombstoned and removed the entry
    */
   private boolean evictSampledIfStale(Map.Entry<String, KeyWindow> entry, long nowSlice) {
-    return removeIfStale(entry.getKey(), entry.getValue(), nowSlice, windowSize, false);
+    return removeIfStale(entry.getKey(), entry.getValue(), nowSlice, windowSize);
   }
 
   /**
-   * Advances a live resident window across a slice boundary under its own monitor. No map mutation
-   * happens, so a slice roll-over costs one monitor entry and no map operation.
+   * Advances a live resident window to the caller's slice with one CAS loop. No map mutation happens,
+   * so a slice roll-over costs one CAS and no bin lock. A tombstone seen before or by the CAS ends
+   * the call: the entry has returned its seat and must not be revived. A concurrent writer that
+   * already advanced the window past {@code nowSlice} leaves the later value in place, so this add
+   * keeps the slice it observed and the window keeps the newest write.
    *
    * @param window   the sampled live window
    * @param nowSlice the caller's absolute slice number
    * @return the window's last-write slice after the call, or {@link KeyWindow#EVICTED} when the
-   *         evictor tombstoned the sampled entry first
+   *         evictor tombstoned the entry
    */
-  @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
   private static long advance(KeyWindow window, long nowSlice) {
-    synchronized (window) {
-      long lastSlice = window.lastSlice;
-      if (lastSlice == KeyWindow.EVICTED) {
-        return KeyWindow.EVICTED;
-      }
-      if (lastSlice < nowSlice) {
-        window.lastSlice = nowSlice;
+    long lastSlice = window.lastSlice;
+    while (lastSlice != KeyWindow.EVICTED && lastSlice < nowSlice) {
+      long witness = (long) LAST_SLICE.compareAndExchange(window, lastSlice, nowSlice);
+      if (witness == lastSlice) {
         return nowSlice;
       }
-      return lastSlice;
+      lastSlice = witness;
     }
+    return lastSlice;
   }
 
   /**
@@ -458,30 +638,32 @@ public class SlidingWindowDetector {
    * returns it with {@code releaseSeat()} when it finds a live one.
    *
    * <p>An empty bin takes {@link ConcurrentHashMap#putIfAbsent}'s lock-free CAS path, so the common
-   * first-touch allocates neither the map's reservation node nor a capturing lambda. The ring
-   * allocation and the slice advance then happen outside the bin lock, which leaves the create path
-   * with no nested monitor at all. A tombstoned mapping is swapped atomically by
+   * first-touch allocates neither the map's reservation node nor a capturing lambda. The window
+   * build and the last-slice CAS then happen outside the bin lock, so the create path never holds a
+   * map lock while it builds or advances a window. A tombstoned mapping is swapped atomically by
    * {@link ConcurrentHashMap#replace}; when it is gone already, the next {@code putIfAbsent} retries
    * as a plain creation.
    *
    * @param key      the key being admitted
-   * @param delta    the positive count to place in a fresh window's first slot
+   * @param delta    the positive count to place in a fresh window's inline count
    * @param nowSlice the caller's absolute slice number
    * @return {@code null} when the fresh window was installed, or the live window that won the race
    */
   @Nullable
   private KeyWindow publishOrGetExisting(String key, int delta, long nowSlice) {
-    KeyWindow fresh = new KeyWindow(windowSize * 2, nowSlice, (int) (nowSlice & lengthMask), delta);
+    KeyWindow fresh = new KeyWindow(nowSlice, delta);
     for (;;) {
       KeyWindow existing = windows.putIfAbsent(key, fresh);
       if (existing == null) {
         return null;
       }
+
       if (advance(existing, nowSlice) != KeyWindow.EVICTED) {
         // A concurrent admission published the mapping: this thread's seat is surplus.
         reclaimer.releaseSeat();
         return existing;
       }
+
       if (windows.replace(key, existing, fresh)) {
         // The evictor tombstoned this mapping and is about to remove it; installing the fresh window
         // keeps the key live and consumes the caller's reserved seat.
@@ -491,52 +673,32 @@ public class SlidingWindowDetector {
   }
 
   /**
-   * Whether a window's last write is old enough to contribute zero to every reader. The boundary
-   * is the same slice boundary {@link #windowSum(String)} uses, so a capacity reclaim can never
-   * remove a guard slice a reader still covers. The lock-free read is a pre-check only: the
-   * authoritative test is repeated under the entry monitor.
+   * Tombstones one sampled victim with a CAS from the last observed slice and removes the mapping
+   * with an identity-matched remove after the CAS. The idle boundary is the same slice boundary
+   * {@link #windowSum(String)} uses, so a capacity reclaim can never remove a guard slice a reader
+   * still covers. Only the CAS winner reports {@code true}; the tombstone is absorbing, so the seat
+   * is released at most once even when the periodic sweep and a capacity sample race.
    *
-   * @param window     the candidate
+   * <p>The seat itself is returned by the caller: a capacity sample accounts for it in its own
+   * reservation, and the periodic sweep batches it, so this method must not touch the ledger.
+   *
+   * @param key        the candidate key
+   * @param window     the candidate window
    * @param nowSlice   current absolute slice number
    * @param idleSlices the idle bound in slices
-   * @return {@code true} when the window is outside every reader's summation range
-   */
-  private static boolean isStale(KeyWindow window, long nowSlice, long idleSlices) {
-    long lastSlice = window.lastSlice;
-    return lastSlice != KeyWindow.EVICTED && nowSlice - lastSlice > idleSlices;
-  }
-
-  /**
-   * Re-checks one sampled victim under its own monitor, tombstones it when it is still idle, and
-   * removes the mapping with an identity-matched remove. The monitor is released before the map's
-   * bin lock is taken. Only the call that writes the tombstone reports {@code true}; the periodic
-   * sweep returns the seat through {@link SamplingReclaimer#releaseSeat()}, the capacity sample
-   * leaves it to its own admission.
-   *
-   * @param key         the candidate key
-   * @param window      the candidate window
-   * @param nowSlice    current absolute slice number
-   * @param idleSlices  the idle bound in slices
-   * @param releaseSeat {@code true} for the periodic sweep, {@code false} for the capacity sample
    * @return {@code true} only when this call tombstoned a live window and removed its mapping
    */
-  @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
-  private boolean removeIfStale(String key, KeyWindow window, long nowSlice, long idleSlices, boolean releaseSeat) {
-    if (!isStale(window, nowSlice, idleSlices)) {
-      return false;
-    }
-    synchronized (window) {
-      long lastSlice = window.lastSlice;
-      if (lastSlice == KeyWindow.EVICTED || nowSlice - lastSlice <= idleSlices) {
-        return false;
+  private boolean removeIfStale(String key, KeyWindow window, long nowSlice, long idleSlices) {
+    long lastSlice = window.lastSlice;
+    while (lastSlice != KeyWindow.EVICTED && nowSlice - lastSlice > idleSlices) {
+      long witness = (long) LAST_SLICE.compareAndExchange(window, lastSlice, KeyWindow.EVICTED);
+      if (witness == lastSlice) {
+        windows.remove(key, window);
+        return true;
       }
-      window.lastSlice = KeyWindow.EVICTED;
-      if (releaseSeat) {
-        reclaimer.releaseSeat();
-      }
+      lastSlice = witness;
     }
-    windows.remove(key, window);
-    return true;
+    return false;
   }
 
   /**
@@ -577,6 +739,7 @@ public class SlidingWindowDetector {
         sum += count(packed);
       }
     }
+
     int remaining = slotCount - firstRun;
     for (int i = 0; i < remaining; i++, slice++) {
       long packed = (long) SLICES.getOpaque(slices, i);
@@ -590,14 +753,6 @@ public class SlidingWindowDetector {
   /**
    * Read-only window sum for the given key.
    *
-   * <p>The sum starts at the slice of the last write: later slices are empty, and the ring slot at
-   * the current index can still hold a write from two windows ago after the index wraps. Beyond one
-   * full window the key contributes zero and the buffer is not walked.
-   *
-   * <p>The cool-down path's only window read: {@code COOL_FOR_LOW_QPS} re-reads the sum under the key
-   * lock instead of reusing the sample a report carried. {@code addCountAtSlice} already returns the
-   * same quantity for the report it is judging, so the hot path does not call this.
-   *
    * @param key the cache key
    * @return the sliding-window sum at the current time, or {@code 0}
    */
@@ -606,12 +761,28 @@ public class SlidingWindowDetector {
     // pushes lastSlice past nowSlice, so the full range ends at that newer write instead of being
     // mistaken for a window of silence; the reverse order could pair an old slice with a new clock
     // reading and return zero for a key that is still receiving traffic.
-    return windowSumAtSlice(key, sliceIndex(TimeSource.monotonicMillis()));
+    return windowSumAt(key, TimeSource.monotonicMillis());
+  }
+
+  /**
+   * Read-only window sum taken at a caller-supplied monotonic instant. The cool-down path already
+   * holds the evaluation instant, so it reads the window without a second clock sample that could
+   * land in the next slice.
+   *
+   * @param key   the cache key
+   * @param nowMs the monotonic instant the sum is taken at
+   * @return the sliding-window sum at {@code nowMs}, or {@code 0}
+   */
+  public long windowSumAt(String key, long nowMs) {
+    return windowSumAtSlice(key, sliceIndex(nowMs));
   }
 
   /**
    * The shared read-only sum behind {@link #windowSum(String)} and a non-positive add: the same
    * last-write-anchored range, taken at the caller's slice without re-sampling the clock.
+   *
+   * <p>A window that has not expanded contributes its inline count while that count is still inside
+   * the range, and {@code 0} once the silence grew past it.
    *
    * @param key      the cache key
    * @param nowSlice the absolute slice the sum is taken at
@@ -634,22 +805,33 @@ public class SlidingWindowDetector {
     if (elapsedSlices > windowSize) {
       return 0L;
     }
+    
+    long[] slots = window.slices;
+    if (slots == null) {
+      int inlineCount = window.singleCount;
+      if (inlineCount >= 0) {
+        return inSingleSpan(window, Math.max(nowSlice, lastSlice)) ? inlineCount : 0L;
+      }
+      slots = inflate(window);
+    }
     // Slices after the last write are known empty, so the walk starts there rather than at the
     // current slice: the covered range is [nowSlice - windowSize, lastSlice], and its guard slot
     // drops out one slice at a time as the silence grows.
     long silenceSlices = Math.max(0L, elapsedSlices);
-    return sumRange(window.slices, lastSlice, (int) (windowSize + 1 - silenceSlices), lengthMask);
+    return sumRange(slots, lastSlice, (int) (windowSize + 1 - silenceSlices), lengthMask);
   }
 
   /**
    * The absolute slice a monotonic timestamp belongs to. {@code floorDiv}, not {@code /}: a negative
-   * monotonic axis must not put instants on opposite sides of the epoch into the same slice.
+   * monotonic axis must not put instants on opposite sides of the epoch into the same slice. A
+   * power-of-two slice length takes the equivalent arithmetic right shift, which floors the same way
+   * for every sign.
    *
    * @param timestampMillis monotonic milliseconds
    * @return the absolute slice number
    */
   public long sliceIndex(long timestampMillis) {
-    return Math.floorDiv(timestampMillis, timeMillisPerSlice);
+    return sliceShift >= 0 ? timestampMillis >> sliceShift : Math.floorDiv(timestampMillis, timeMillisPerSlice);
   }
 
   /**
@@ -664,36 +846,45 @@ public class SlidingWindowDetector {
    * Evicts stale tracking entries for keys idle longer than the given timeout.
    *
    * <p>The retention bound is the caller's explicit memory bound, independent of the summation
-   * range. Scan-then-recheck: a lock-free pass visits the entries, then each candidate is re-checked
-   * and removed under its entry monitor with an identity-matched map removal. Because
-   * {@link #addCountAtSlice} refreshes the slice under the same monitor, the two operations are
-   * serialized per key and no add is lost.
+   * range. The pass visits every entry; each candidate is tombstoned by a CAS and removed with an
+   * identity-matched map removal. A concurrent {@link #addCountAtSlice} that advances the slice
+   * first makes the CAS miss, so an idle scan cannot reclaim a mapping a live add just refreshed.
    *
    * <p>The duration is quantized to whole slices once per scan (at most one slice of error) and
    * floored at one slice: the slice a fast-path writer may still be adding to must never be
    * reclaimed as idle.
    *
    * @param staleAfterMs maximum idle time in milliseconds before a key is considered stale and
-   *                     evicted; must be non-negative, and at least one slice in effect
-   * @throws IllegalArgumentException when {@code staleAfterMs} is negative
+   *                     evicted, at least one slice in effect
    */
   public void evictStale(long staleAfterMs) {
-    if (staleAfterMs < 0L) {
-      throw new IllegalArgumentException("staleAfterMs must be non-negative, got " + staleAfterMs);
-    }
     evict(Math.max(1L, staleAfterMs / timeMillisPerSlice));
   }
 
-  /** Evicts every window outside the given slice-aligned idle bound. */
+  /**
+   * Evicts every window outside the given slice-aligned idle bound. The seats of the reclaimed
+   * windows are returned in batches, so one pass does not perform one atomic decrement per entry on
+   * a ledger the report threads are updating concurrently; the tail is committed in the
+   * {@code finally}, so an interrupted pass still returns exactly the seats it took.
+   */
   private void evict(long staleSlices) {
     long nowSlice = sliceIndex(TimeSource.monotonicMillis());
+    int released = 0;
 
-    // ConcurrentHashMap.forEach is weakly consistent, so removing an entry from the iteration is
-    // safe. The monitor re-check still guards against a concurrent add refreshing the slice,
-    // and the sweep allocates no candidate snapshot list.
+    // The iterator is weakly consistent, so removing an entry through the map while walking it is
+    // safe. The tombstone CAS still guards against a concurrent add refreshing the slice, and the
+    // walk allocates no candidate snapshot: `next()` returns the map's own node.
     try {
-      windows.forEach((key, window) -> removeIfStale(key, window, nowSlice, staleSlices, true));
+      for (Map.Entry<String, KeyWindow> entry : windows.entrySet()) {
+        if (removeIfStale(entry.getKey(), entry.getValue(), nowSlice, staleSlices)) {
+          if (++released == EVICTION_RELEASE_BATCH) {
+            reclaimer.releaseSeats(released);
+            released = 0;
+          }
+        }
+      }
     } finally {
+      reclaimer.releaseSeats(released);
       // Drop the hand after the walk, not before: a sample that starts during the sweep can
       // otherwise park a fresh iterator on a table sized for the burst the sweep just drained.
       reclaimer.releaseHand();

@@ -15,51 +15,33 @@
  */
 package io.github.hyshmily.zeta.worker.dispatch;
 
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.HEADER_APP_NAME;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.HEADER_HEARTBEAT_EPOCH;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.HEADER_HEARTBEAT_READY;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.HEADER_NODE_ID;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Routing.KEY_HEARTBEAT;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
 
+import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerHeartbeatProducer;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
+import io.github.hyshmily.zeta.worker.transport.RecordingMembershipSink;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
-import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.amqp.core.Message;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 /** Heartbeat payload: epoch and readiness. */
 @ExtendWith(MockitoExtension.class)
 class WorkerHeartbeatProducerTest {
 
   @Mock
-  private RabbitTemplate rabbitTemplate;
-
-  @Mock
   private HotKeyRegistry registry;
-
-  @Captor
-  private ArgumentCaptor<Message> messageCaptor;
 
   @Test
   void sendsEpochAndReadiness() {
+    RecordingMembershipSink sink = new RecordingMembershipSink();
     WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      rabbitTemplate,
-      "hb.exchange",
+      sink,
       new WorkerIdentity("worker-1", 7L),
       registry,
       0L,
@@ -68,33 +50,30 @@ class WorkerHeartbeatProducerTest {
 
     producer.sendHeartbeat();
 
-    verify(rabbitTemplate).send(eq("hb.exchange"), eq(KEY_HEARTBEAT + "worker-1"), messageCaptor.capture());
-    Message message = messageCaptor.getValue();
-    assertThat(message.getMessageProperties().getHeaders().get(HEADER_HEARTBEAT_EPOCH)).isEqualTo(7L);
-    assertThat(message.getMessageProperties().getHeaders().get(HEADER_HEARTBEAT_READY)).isEqualTo(true);
-    assertThat(message.getMessageProperties().getHeaders().get(HEADER_APP_NAME)).isEqualTo("tenant-a");
-    assertThat(message.getMessageProperties().getHeaders().get(HEADER_NODE_ID)).isEqualTo("worker-1");
-    assertThat(message.getBody()).as("the node id travels only in HEADER_NODE_ID").isEmpty();
+    WorkerHeartbeatMessage message = sink.only();
+    assertThat(message.epoch()).isEqualTo(7L);
+    assertThat(message.readyToServe()).isTrue();
+    assertThat(message.appName()).isEqualTo("tenant-a");
+    assertThat(message.workerId()).isEqualTo("worker-1");
+    assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(message)))
+      .as("the heartbeat survives its frame unchanged")
+      .isEqualTo(message);
   }
 
   /**
-   * A broker outage at startup must not consume the ready grace: the anchor moves only after a
-   * heartbeat actually reaches the template.
+   * A transport outage at startup must not consume the ready grace: the anchor moves only after a
+   * heartbeat actually reaches the sink.
    */
   @Test
   void anchorsTheGraceAtTheFirstSuccessfulSend() {
     AtomicInteger attempts = new AtomicInteger();
-    doAnswer(invocation -> {
+    RecordingMembershipSink sink = new RecordingMembershipSink().onSend(message -> {
       if (attempts.incrementAndGet() == 1) {
         throw new RuntimeException("broker down");
       }
-      return null;
-    })
-      .when(rabbitTemplate)
-      .send(anyString(), anyString(), any(Message.class));
+    });
     WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      rabbitTemplate,
-      "hb.exchange",
+      sink,
       new WorkerIdentity("worker-1", 7L),
       registry,
       10L,
@@ -106,10 +85,8 @@ class WorkerHeartbeatProducerTest {
       TimeSource.setTimeOffsetForTest(0, 100L);
       producer.sendHeartbeat();
 
-      verify(rabbitTemplate, times(2)).send(eq("hb.exchange"), eq(KEY_HEARTBEAT + "worker-1"), messageCaptor.capture());
-      assertThat(messageCaptor.getAllValues().get(1).getMessageProperties().getHeaders().get(HEADER_HEARTBEAT_READY))
-        .as("the failed first send did not anchor the grace")
-        .isEqualTo(false);
+      assertThat(sink.sent()).hasSize(2);
+      assertThat(sink.sent().get(1).readyToServe()).as("the failed first send did not anchor the grace").isFalse();
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
     }
@@ -117,9 +94,9 @@ class WorkerHeartbeatProducerTest {
 
   @Test
   void reportsNotReadyUntilTheGracePeriodElapsesOrAKeyIsHot() {
+    RecordingMembershipSink sink = new RecordingMembershipSink();
     WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      rabbitTemplate,
-      "hb.exchange",
+      sink,
       new WorkerIdentity("worker-1", 7L),
       registry,
       60_000L,
@@ -128,9 +105,6 @@ class WorkerHeartbeatProducerTest {
 
     producer.sendHeartbeat();
 
-    verify(rabbitTemplate).send(eq("hb.exchange"), eq(KEY_HEARTBEAT + "worker-1"), messageCaptor.capture());
-    assertThat(messageCaptor.getValue().getMessageProperties().getHeaders().get(HEADER_HEARTBEAT_READY)).isEqualTo(
-      false
-    );
+    assertThat(sink.only().readyToServe()).isFalse();
   }
 }

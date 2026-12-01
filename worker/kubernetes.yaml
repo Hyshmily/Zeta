@@ -1,0 +1,248 @@
+# Zeta Worker 的 Kubernetes 部署。
+# Zeta Worker on Kubernetes.
+#
+# 清单在 `order` 命名空间内创建 Worker 需要的全部对象：Namespace、ConfigMap、headless Service、
+# StatefulSet 和 NetworkPolicy。App 也部署在 `order` 时，README 里的 DNS 示例
+# `zeta-worker.order.svc.cluster.local` 才能解析到这里的 Service。
+# The manifest creates every object the Worker needs in the `order` namespace: Namespace, ConfigMap,
+# headless Service, StatefulSet and NetworkPolicy. The README's DNS example
+# `zeta-worker.order.svc.cluster.local` resolves here only when the App also runs in `order`.
+
+# 用 StatefulSet：每个副本都需要稳定的 node id 和自己的 epoch 文件，App 通过
+# headless Service 按 Pod 名（`zeta-worker-0`、`zeta-worker-1`）寻址。App 侧两种接法：
+#   静态：zeta.transport.workers[] 里逐台列出 node-id + address；
+#   发现：zeta.transport.discovery: dns + dns.service: zeta-worker.<ns>.svc.cluster.local，
+#         扩缩副本无需改 App 配置（要求 node-id == Pod 名，本清单用 metadata.name 保证）。
+# One StatefulSet rather than a Deployment: each replica needs a stable node id and its own epoch
+# file, and the App addresses a Worker by pod name (`zeta-worker-0`, `zeta-worker-1`) through the
+# headless Service. The App side has two wiring options:
+#   static: list every replica in zeta.transport.workers[];
+#   dns:    set zeta.transport.discovery: dns and dns.service: zeta-worker.<ns>.svc.cluster.local,
+#           and scale-out needs no App change (requires node-id == pod name, guaranteed by
+#           metadata.name below).
+
+#   kubectl apply -f worker/kubernetes.yaml
+
+# 镜像要先存在：先 `mvn clean package -pl worker -am`，再构建并推送 Dockerfile。
+# The image must exist first: `mvn clean package -pl worker -am`, then build/push the Dockerfile.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  # 示例租户命名空间；已存在时 apply 是空操作。App 也放在这里。
+  # Example tenant namespace; applying it when it already exists is a no-op. The App lives here too.
+  name: order
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zeta-worker-config
+  namespace: order
+data:
+  # 通过 SPRING_CONFIG_ADDITIONAL_LOCATION 加载，优先级高于镜像内置的 application.yml，
+  # 因此改规则不需要重打镜像；改完执行 `kubectl -n order rollout restart statefulset/zeta-worker`。
+  # Loaded through SPRING_CONFIG_ADDITIONAL_LOCATION with higher precedence than the packaged
+  # application.yml, so a rule change needs no image rebuild. After editing, run
+  # `kubectl -n order rollout restart statefulset/zeta-worker`; Spring does not hot-reload it.
+  application.yml: |
+    zeta:
+      worker:
+        detection:
+          # 检测开启时 defaults 必须完整（hot-qps + cool）。
+          # Required in full (hot-qps + cool) whenever detection is enabled.
+          defaults:
+            hot-qps: 1000
+            cool:
+              strategy: COOL_FOR_LOW_QPS
+              cool-qps: 100
+              low-qps-for: 30s
+          # 按缓存命名空间/前缀覆盖默认阈值；每条规则自成一体，不继承 defaults。
+          # Per-namespace/prefix overrides; every rule is complete and inherits nothing.
+          rules:
+            - id: users-namespace
+              match:
+                # 裸缓存名，匹配 `users:...`；不要写完整的 key。
+                # The bare cache name, matching `users:...`; never the full key.
+                type: namespace
+                key: users
+              priority: 10
+              hot-qps: 2000
+              cool:
+                strategy: COOL_FOR_LOW_QPS
+                cool-qps: 200
+                low-qps-for: 30s
+            - id: session-prefix
+              match:
+                type: prefix
+                key: "session:"
+              hot-qps: 500
+              cool:
+                strategy: COOL_FOR_EXPIRE
+                cool-after: 10m
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zeta-worker
+  namespace: order
+  labels:
+    app: zeta-worker
+spec:
+  # Headless：每个 Pod 拥有自己的 DNS 记录（zeta-worker-0.zeta-worker 等）
+  # Headless: gives every pod its own DNS record (zeta-worker-0.zeta-worker, …)
+  clusterIP: None
+  selector:
+    app: zeta-worker
+  ports:
+    - name: stream
+      port: 9090
+      targetPort: stream
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: zeta-worker
+  namespace: order
+spec:
+  serviceName: zeta-worker
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: zeta-worker
+  template:
+    metadata:
+      labels:
+        app: zeta-worker
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: worker
+          image: ghcr.io/hyshmily/zeta-worker:2.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: stream
+              containerPort: 9090
+            - name: management
+              containerPort: 8080
+          env:
+            # 显式激活 Worker，不依赖镜像内 application.yml 的默认值。
+            # Activate the Worker explicitly instead of relying on the image's application.yml.
+            - name: ZETA_WORKER_ENABLED
+              value: "true"
+            # 必须等于每个 App 的 zeta.app-name；Worker 按租户扇出决策。
+            # Must equal every App's zeta.app-name; the Worker fans decisions out per tenant.
+            - name: ZETA_APP_NAME
+              value: order
+            # Pod 名就是 node id：跨重启稳定，也是 App 里列出的那个值。
+            # The pod name is the node id: stable across restarts, and what the App lists.
+            - name: ZETA_WORKER_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ZETA_WORKER_EPOCH_FILE
+              value: /var/lib/zeta/epoch
+            - name: ZETA_TRANSPORT_GRPC_PORT
+              value: "9090"
+            # 必须与 App 侧 zeta.transport.keep-alive-time 一致：客户端 ping 快于服务端许可会收到
+            # GOAWAY too_many_pings。
+            # Must match the App's zeta.transport.keep-alive-time: a client ping faster than the
+            # server's permit is answered with GOAWAY too_many_pings.
+            - name: ZETA_TRANSPORT_GRPC_KEEP_ALIVE_TIME
+              value: 30s
+            # 覆盖镜像内置的 application.yml；目录必须以 / 结尾。
+            # Overrides the packaged application.yml; a directory location must end with /.
+            - name: SPRING_CONFIG_ADDITIONAL_LOCATION
+              value: file:/etc/zeta/
+            # 每个 App 实例对每台 Worker 各开一条流。
+            # One App instance opens one stream per Worker; leave room for the sessions' queues.
+            # 2Gi 限额下堆约 1.3Gi，其余留给 Netty Direct Memory、Metaspace 和线程栈；多会话/大帧时
+            # 监控堆外内存再决定是否继续下调。
+            # At a 2Gi limit the heap is ~1.3Gi and the rest covers Netty direct memory, metaspace and
+            # thread stacks; watch off-heap usage before lowering the share further.
+            - name: JAVA_OPTS
+              value: -XX:MaxRAMPercentage=65
+          volumeMounts:
+            - name: epoch
+              mountPath: /var/lib/zeta
+            - name: config
+              mountPath: /etc/zeta
+              readOnly: true
+          # 存活探针只读上下文状态：重启会丢弃内存窗口并抬高 epoch，所以不能因为进程自己能恢复的问题而重启。
+          # Liveness only reads the context state: a restart discards the in-memory windows and
+          # raises the epoch, so it must not fire for anything the process can recover from.
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: management
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+          # 就绪状态由上下文决定；流端口在 refresh 阶段绑定。
+          # Readiness is the context state; the stream port binds during refresh, so a Worker that
+          # cannot accept streams fails startup instead of reporting ready.
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: management
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              # 默认 100 万被跟踪 key 时，仅窗口表就约 350–400 MB。
+              # The window table alone projects ~350–400 MB at the default 1M tracked keys.
+              memory: 2Gi
+      volumes:
+        - name: config
+          configMap:
+            name: zeta-worker-config
+  volumeClaimTemplates:
+    - metadata:
+        name: epoch
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+
+---
+# 传输是明文 gRPC：只允许本命名空间内的 App Pod 访问流端口。`app: order` 是示例标签，
+# 必须改成 App Deployment 实际使用的标签；CNI 必须支持 NetworkPolicy（否则规则不生效）。
+# 有 Istio/Linkerd 时由网格提供 mTLS，这条 L4 隔离仍然值得保留。
+# The transport is plaintext gRPC: only App pods in this namespace may reach the stream port.
+# `app: order` is an example label; change it to the one the App Deployment actually carries. The
+# CNI must enforce NetworkPolicy (otherwise the rule is inert). With Istio/Linkerd the mesh provides
+# mTLS; this L4 isolation is still worth keeping.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: zeta-worker-ingress
+  namespace: order
+spec:
+  podSelector:
+    matchLabels:
+      app: zeta-worker
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: order
+          podSelector:
+            matchLabels:
+              app: order
+      ports:
+        - protocol: TCP
+          port: 9090

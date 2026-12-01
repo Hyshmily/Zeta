@@ -75,11 +75,9 @@ class DetectionPipelineTest {
   @Test
   void anAlreadyHotReportRecordsTheCountWithoutComputingTheWindowSum() {
     when(registry.isHot("hot")).thenReturn(true);
-    long batchSample = 1_234L;
     long batchSlice = 7L;
-    when(detector.sliceIndex(batchSample)).thenReturn(batchSlice);
 
-    pipeline(120_000L).onReport("hot", 5L, batchSample, batchSlice);
+    pipeline(120_000L).onReport("hot", 5L, batchSlice);
 
     verify(detector).recordCountAtSlice("hot", 5L, batchSlice);
     verify(detector, never()).addCountAtSlice(anyString(), anyLong(), anyLong());
@@ -90,33 +88,31 @@ class DetectionPipelineTest {
     ZetaDecision decision = ZetaDecision.hot("k", 42L);
     HE entry = stubPromotion(decision);
 
-    pipeline(120_000L).onReport("k", 2L, 1_234L, 7L);
+    pipeline(120_000L).onReport("k", 2L, 7L);
 
     verify(dispatcher).submit(entry);
   }
 
   @Test
   void aRefusedPromotionIsNeverHandedToTheDispatcher() {
-    when(detector.sliceIndex(1_234L)).thenReturn(7L);
     when(detector.addCountAtSlice("k", 2L, 7L)).thenReturn(9L);
     RuleBinding binding = mock(RuleBinding.class);
     when(rules.resolveIfEligible("k", 9L)).thenReturn(binding);
-    when(registry.promote("k", binding, 1_234L)).thenReturn(null);
+    when(registry.promote("k", binding)).thenReturn(null);
 
-    pipeline(120_000L).onReport("k", 2L, 1_234L, 7L);
+    pipeline(120_000L).onReport("k", 2L, 7L);
 
     verify(dispatcher, never()).submit(any(HE.class));
   }
 
   private HE stubPromotion(ZetaDecision decision) {
-    when(detector.sliceIndex(1_234L)).thenReturn(7L);
     when(detector.addCountAtSlice("k", 2L, 7L)).thenReturn(9L);
     RuleBinding binding = mock(RuleBinding.class);
     when(rules.resolveIfEligible("k", 9L)).thenReturn(binding);
     HE entry = mock(HE.class);
     when(entry.decision()).thenReturn(decision);
     when(entry.version()).thenReturn(decision.decisionVersion());
-    when(registry.promote("k", binding, 1_234L)).thenReturn(entry);
+    when(registry.promote("k", binding)).thenReturn(entry);
     return entry;
   }
 }

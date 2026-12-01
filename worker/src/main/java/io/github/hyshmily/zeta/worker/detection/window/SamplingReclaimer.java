@@ -33,9 +33,9 @@ import lombok.extern.slf4j.Slf4j;
  * One locked sampling pass decides admissions at the soft cap: {@link #tryAdmit} takes the sampler
  * lock with {@code tryLock} only when a new key reaches the cap, walks up to {@code sampleSize}
  * entries, and applies the caller's evictor inside that section. The evictor reports a removal
- * through its return value only; it must not touch this ledger. The lock order is reclaimer → entry
- * monitor for the guarded removal, with the map's bin lock taken after the entry monitor is
- * released; no path takes the reclaimer lock from inside a bin lock.
+ * through its return value only; it must not touch this ledger. The order is reclaimer → tombstone
+ * CAS, with the map's bin lock taken after the CAS; no path takes the reclaimer lock from inside a
+ * bin lock.
  *
  * <p>
  * The walk is a Clock-style sweep hand that resumes where the previous pass stopped. A
@@ -219,7 +219,7 @@ public final class SamplingReclaimer<V> {
       return true;
     }
 
-    if (tryReserveIfBelowCap(cap)) {
+    if (tryReserveBelow(cap)) {
       return true;
     }
     if (isSaturated()) {
@@ -227,7 +227,7 @@ public final class SamplingReclaimer<V> {
     }
     // Reserve before touching the sampler lock: a contender can take the last hard-headroom seat at any time, and
     // only the thread that already owns a seat is allowed to spend the walk.
-    if (reserveSeatIfBelowHardLimit()) {
+    if (tryReserveBelow(hardLimit)) {
       if (!lock.tryLock()) {
         // Another admission is sampling; the reservation is this admission's seat. The hard ledger still bounds
         // the bypass.
@@ -253,7 +253,7 @@ public final class SamplingReclaimer<V> {
       if (isSaturated()) {
         return reject(key);
       }
-      return tryRecycleAndAcquireSeat(nowSlice, evict, false) || reserveSeatIfBelowHardLimit() || reject(key);
+      return tryRecycleAndAcquireSeat(nowSlice, evict, false) || tryReserveBelow(hardLimit) || reject(key);
     } finally {
       lock.unlock();
     }
@@ -266,6 +266,10 @@ public final class SamplingReclaimer<V> {
    * to its admission and never exposed to a lock-free reservation while the pass runs. A pass that
    * reclaims nothing opens the saturation window while the table is still at the cap.
    *
+   * <p>The ledger is settled once, in a {@code finally}, so a walk that throws returns exactly the
+   * seats it took: the reclaimed ones, plus the caller's reservation when the caller ends up with no
+   * seat at all.
+   *
    * @param nowSlice the pass's clock sample, passed through to the evictor
    * @param evict    removes the candidate when it is still idle under its own guard
    * @param hasSeat  whether the caller reserved a seat before the pass
@@ -274,8 +278,8 @@ public final class SamplingReclaimer<V> {
   private boolean tryRecycleAndAcquireSeat(long nowSlice, IdleEvictor<V> evict, boolean hasSeat) {
     Iterator<Map.Entry<String, V>> it = cursor;
     int steps = Math.min(sampleSize, map.size());
-    boolean seated = hasSeat;
-    boolean reclaimed = false;
+    int reclaimed = 0;
+    boolean completed = false;
     try {
       for (int i = 0; i < steps; i++) {
         if (it == null || !it.hasNext()) {
@@ -286,38 +290,36 @@ public final class SamplingReclaimer<V> {
           }
           cursor = it;
         }
-        Map.Entry<String, V> entry = it.next();
-        if (evict.evictIfIdle(entry, nowSlice)) {
-          capacityEvictions.increment();
-          reclaimed = true;
-          if (seated) {
-            usedSeats.decrementAndGet();
-          } else {
-            seated = true;
-          }
+        if (evict.evictIfIdle(it.next(), nowSlice)) {
+          reclaimed++;
         }
       }
+      completed = true;
+    } finally {
+      if (reclaimed > 0) {
+        capacityEvictions.add(reclaimed);
+      }
+      // A completed pass hands its first reclaimed seat to an admission that held no reservation; a
+      // failed pass hands nothing back to its caller, so that seat and the caller's own reservation
+      // both return to the ledger.
+      int released = completed ? (hasSeat ? reclaimed : Math.max(0, reclaimed - 1)) : reclaimed + (hasSeat ? 1 : 0);
+      releaseSeats(released);
+    }
 
-      if (reclaimed) {
-        // Both writes are usually no-ops: the saturation window is normally closed, and the table is only still at
-        // the cap during a flood.
-        if (saturatedUntilMs.getOpaque() != Long.MIN_VALUE) {
-          saturatedUntilMs.set(Long.MIN_VALUE);
-        }
-        if (usedSeats.get() >= maxTrackedKeys) {
-          requestRelief();
-        }
-      } else if (usedSeats.get() >= maxTrackedKeys) {
-        saturatedUntilMs.set(TimeSource.monotonicMillis() + SATURATION_COOLDOWN_MS);
+    if (reclaimed > 0) {
+      // Both writes are usually no-ops: the saturation window is normally closed, and the table is only still at
+      // the cap during a flood.
+      if (saturatedUntilMs.getOpaque() != Long.MIN_VALUE) {
+        saturatedUntilMs.set(Long.MIN_VALUE);
+      }
+      if (usedSeats.get() >= maxTrackedKeys) {
         requestRelief();
       }
-      return seated;
-    } catch (RuntimeException | Error e) {
-      if (seated) {
-        releaseSeat();
-      }
-      throw e;
+    } else if (usedSeats.get() >= maxTrackedKeys) {
+      saturatedUntilMs.set(TimeSource.monotonicMillis() + SATURATION_COOLDOWN_MS);
+      requestRelief();
     }
+    return hasSeat || reclaimed > 0;
   }
 
   /**
@@ -333,13 +335,28 @@ public final class SamplingReclaimer<V> {
 
   /**
    * Releases one seat: a removed window's seat, or a reservation that lost the creation race. Must
-   * stay lock-free, because callers hold the entry monitor and sometimes the map's bin lock; taking
-   * the sampler lock here would invert the reclaimer → entry order. The tombstone or live-window
-   * re-check under that monitor makes the release exactly-once.
+   * stay lock-free, because a sampling pass calls it while it holds the sampler lock and a tombstone
+   * CAS precedes the map's bin lock; taking the sampler lock here would invert the reclaimer → map
+   * order. The absorbing tombstone CAS makes the release exactly-once.
    */
   public void releaseSeat() {
     if (maxTrackedKeys > 0L) {
       usedSeats.decrementAndGet();
+    }
+  }
+
+  /**
+   * Releases several seats in one atomic commit. The periodic sweep returns the seats of every
+   * window it removed; committing per entry made the sweep the busiest writer on a cache line the
+   * report threads update on every admission, and the sweep has no use for the intermediate values.
+   * Lock-free for the same reason as {@link #releaseSeat()}: a sampling pass may call it while it
+   * holds the sampler lock.
+   *
+   * @param count the number of seats to return; non-positive values are ignored
+   */
+  public void releaseSeats(int count) {
+    if (maxTrackedKeys > 0L && count > 0) {
+      usedSeats.addAndGet(-count);
     }
   }
 
@@ -353,36 +370,20 @@ public final class SamplingReclaimer<V> {
   }
 
   /**
-   * Reserves one seat from the hard headroom. The soft cap only decides when a sampling pass runs;
-   * the below-cap fast path uses {@link #tryReserveIfBelowCap(long)}, so this method never spends
-   * headroom on an admission the soft cap could have served.
+   * Reserves one seat only while the ledger is below {@code limit}.
    *
+   * <p>The admission path passes the soft cap, so a burst at the cap boundary cannot spend the
+   * sampling headroom without running a pass; the sampling path passes the hard limit, so only the
+   * arrivals that actually reach it may reserve above the cap. Bounding the CAS at the caller's
+   * limit is the whole difference between the two callers.
+   *
+   * @param limit the exclusive upper bound this reservation must stay below
    * @return {@code true} when this call added one reserved seat
    */
-  private boolean reserveSeatIfBelowHardLimit() {
+  private boolean tryReserveBelow(long limit) {
     for (;;) {
       long current = usedSeats.get();
-      if (current >= hardLimit) {
-        return false;
-      }
-      if (usedSeats.compareAndSet(current, current + 1)) {
-        return true;
-      }
-    }
-  }
-
-  /**
-   * Reserves one seat only while the ledger is below the soft cap. Bounding the CAS here keeps a
-   * burst at the cap boundary from spending the sampling headroom without running a pass: only the
-   * arrivals that actually reach the sampling path may reserve above the cap.
-   *
-   * @param cap the soft cap
-   * @return {@code true} when this call added one reserved seat below the cap
-   */
-  private boolean tryReserveIfBelowCap(long cap) {
-    for (;;) {
-      long current = usedSeats.get();
-      if (current >= cap) {
+      if (current >= limit) {
         return false;
       }
       if (usedSeats.compareAndSet(current, current + 1)) {
@@ -426,12 +427,12 @@ public final class SamplingReclaimer<V> {
     rejectedNewKeys.increment();
     if (log.isDebugEnabled()) {
       log.debug(
-      "New key rejected in {}: tracked-keys cap reached (maxTrackedKeys={}, cumulativeRejected={}, key={})",
-      componentName,
-      maxTrackedKeys,
-      rejectedNewKeys.sum(),
-      key
-    );
+        "New key rejected in {}: tracked-keys cap reached (maxTrackedKeys={}, cumulativeRejected={}, key={})",
+        componentName,
+        maxTrackedKeys,
+        rejectedNewKeys.sum(),
+        key
+      );
     }
     return false;
   }

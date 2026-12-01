@@ -25,7 +25,6 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.ToLongFunction;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -58,26 +57,11 @@ import org.jspecify.annotations.Nullable;
  */
 public class HotKeyRegistry {
 
-  /** What one due check decided; the caller owns the mutation and the metrics. */
-  private enum KeyStateTransition {
-    /** The rule cools on its fixed lifetime. */
-    TTL_EXPIRED,
-    /**
-     * The window rose back to the cool band; the dwell clock resets and the check
-     * re-arms.
-     */
-    QPS_RECOVERED,
-    /** The key stayed below the band for the whole dwell. */
-    QPS_EXHAUSTED,
-    /** Still below the band, but the dwell has not elapsed. */
-    PROBATION,
-  }
-
   /** Stripe bounds: a power of two so the index is a mask. */
   private static final int MIN_STRIPES = 256;
   private static final int MAX_STRIPES = 4_096;
 
-  private final ToLongFunction<String> windowSum;
+  private final WindowProbe windowProbe;
   private final WorkerDetectionMetrics metrics;
   private final AtomicLong decisionVersion;
   private final CoolingWheels wheels;
@@ -90,29 +74,41 @@ public class HotKeyRegistry {
   private final int capacity;
 
   /**
+   * The read-only window sum the LOW_QPS check needs, taken at the evaluation instant. The instant
+   * is a parameter rather than a second clock sample: the evaluation already read the clock for the
+   * deadline and the lateness metric, and a second reading can land in the next slice and answer a
+   * different window than the one the check was scheduled for.
+   */
+  @FunctionalInterface
+  public interface WindowProbe {
+    /**
+     * @param key   the cache key
+     * @param nowMs the monotonic instant the sum is taken at
+     * @return the key's sliding-window sum
+     */
+    long windowSumAt(String key, long nowMs);
+  }
+
+  /**
    * Creates the registry.
    *
    * @param capacity        HOT seats ({@code >= 1})
    * @param metrics         detection meters (a meter-less instance is a no-op)
    * @param decisionVersion Worker-wide causal version allocator
-   * @param windowSum       read-only window probe, normally
-   *                        {@code detector::windowSum}
+   * @param windowProbe     read-only window probe, normally {@code detector::windowSumAt}
    * @param wheels          the cool-down wheels the entries are scheduled on
    */
   public HotKeyRegistry(
     int capacity,
     WorkerDetectionMetrics metrics,
     AtomicLong decisionVersion,
-    ToLongFunction<String> windowSum,
+    WindowProbe windowProbe,
     CoolingWheels wheels
   ) {
-    if (capacity < 1) {
-      throw new IllegalArgumentException("max-active-hot-keys must be >= 1");
-    }
     this.wheels = wheels;
     this.metrics = metrics;
     this.capacity = capacity;
-    this.windowSum = windowSum;
+    this.windowProbe = windowProbe;
     this.decisionVersion = decisionVersion;
     this.permits = new Semaphore(capacity, false);
     // Size the stripe array to the seat count instead of leaving a 10k-seat
@@ -142,7 +138,7 @@ public class HotKeyRegistry {
   }
 
   /**
-   * Undoes a promotion whose HOT decision never reached the broker.
+   * Undoes a promotion whose HOT decision never reached the wire.
    *
    * <p>
    * A decision is produced under the stripe lock that performed its transition but submitted after
@@ -168,18 +164,36 @@ public class HotKeyRegistry {
    * re-resolves or re-binds a rule. The returned entry is the promotion: a caller that holds it marks
    * the promotion submitted and builds the HOT decision without a second map lookup.
    *
+   * <p>The promotion instant is sampled under the stripe lock, so the entry's lifetime and its first
+   * cool-down deadline start when the transition commits. A timestamp carried from the report batch
+   * would predate the promotion by the batch walk and any scheduling pause, shortening a
+   * {@code COOL_FOR_EXPIRE} lifetime or even putting the first check already due.
+   *
+   * <p>The exhausted-seat test runs before the stripe lock. A full seat table is the one state in
+   * which promotion is pointless work: without the pre-check every report thread of a heat wave
+   * queued on the same stripes the cooling thread needs to release those seats, so the recovery was
+   * delayed by exactly the traffic it was recovering from.
+   *
    * @param key     the cache key
    * @param binding the eligible rule binding the key was resolved under
-   * @param now     the monotonic sample the report batch was evaluated at
    * @return the committed entry, or {@code null} when the key is already hot or no seat is available
    */
   @Nullable
-  public HE promote(String key, RuleBinding binding, long now) {
+  public HE promote(String key, RuleBinding binding) {
+    if (permits.availablePermits() == 0) {
+      // No seat can be taken right now. A key that is already hot is not a rejection; any other key
+      // is refused without touching the stripe, and its next report retries once a cool-down frees a
+      // seat.
+      if (!hotKeys.containsKey(key)) {
+        rejected.increment();
+      }
+      return null;
+    }
     int hash = spread(key);
     ReentrantLock lock = stripe(hash);
     lock.lock();
     try {
-      return promoteLocked(key, binding, now, hash);
+      return promoteLocked(key, binding, hash);
     } finally {
       lock.unlock();
     }
@@ -196,13 +210,12 @@ public class HotKeyRegistry {
    *
    * @param key     the cache key
    * @param binding the eligible rule binding
-   * @param now     the monotonic sample
    * @param hash    the key's spread hash, reused for the wheel selection
    * @return the committed entry, or {@code null} when the key is already hot or
    *         no seat is available
    */
   @Nullable
-  private HE promoteLocked(String key, RuleBinding binding, long now, int hash) {
+  private HE promoteLocked(String key, RuleBinding binding, int hash) {
     if (hotKeys.containsKey(key)) {
       return null;
     }
@@ -215,7 +228,7 @@ public class HotKeyRegistry {
     TimerWheel wheel = wheels.select(hash);
     try {
       long version = decisionVersion.incrementAndGet();
-      entry = new HE(key, binding, now, version);
+      entry = new HE(key, binding, TimeSource.monotonicMillis(), version);
       wheel.schedule(entry);
       hotKeys.put(key, entry);
       binding.recordPromotion();
@@ -235,7 +248,7 @@ public class HotKeyRegistry {
   }
 
   /**
-   * Undoes a promotion whose HOT decision never reached the broker.
+   * Undoes a promotion whose HOT decision never reached the wire.
    *
    * <p>
    * Called for a synchronous enqueue refusal and for every terminal drop on the delivery path. The
@@ -294,8 +307,28 @@ public class HotKeyRegistry {
   @Nullable
   public ZetaDecision evaluate(HE fired) {
     int hash = spread(fired.key());
+    return evaluate(fired, hash, wheels.select(hash));
+  }
+
+  /**
+   * Evaluates one due check on the wheel that handed it over.
+   *
+   * <p>The cool-down owner already advances a specific wheel, so it passes that wheel instead of
+   * making the registry re-select it from the key's hash; the stripe is still derived from the hash,
+   * which is what makes the wheel's keys share this lock with nobody else.
+   *
+   * @param fired the entry the wheel fired
+   * @param wheel the wheel that detached it
+   * @return the COOL decision when this call released the seat, otherwise {@code null}
+   */
+  @Nullable
+  ZetaDecision evaluate(HE fired, TimerWheel wheel) {
+    return evaluate(fired, spread(fired.key()), wheel);
+  }
+
+  @Nullable
+  private ZetaDecision evaluate(HE fired, int hash, TimerWheel wheel) {
     ReentrantLock lock = stripe(hash);
-    TimerWheel wheel = wheels.select(hash);
     lock.lock();
     try {
       // The wheel handed the node over as DETACHED and left it that way: a concurrent repair must
@@ -320,51 +353,26 @@ public class HotKeyRegistry {
       // about to be replaced; a concurrent repair cannot move it under the same stripe lock.
       metrics.recordCoolingLateness(Math.max(0L, now - fired.nextCheckAt));
 
-      RuleBinding binding = fired.binding();
-      return switch (nextTransition(fired, binding, now)) {
-        case TTL_EXPIRED -> markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.EXPIRE);
-        case QPS_RECOVERED -> {
-          rearmNextProbe(wheel, fired, binding.rule().firstDue(now), HE.NOT_BELOW);
-          metrics.countRecheck();
-          yield null;
-        }
-        case QPS_EXHAUSTED -> markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.LOW_QPS);
-        case PROBATION -> {
-          long belowSince = fired.belowSince == HE.NOT_BELOW ? now : fired.belowSince;
-          rearmNextProbe(wheel, fired, binding.rule().nextDue(now, belowSince), belowSince);
-          yield null;
-        }
-      };
+      HotKeyRule rule = fired.binding().rule();
+      if (rule.isExpire()) {
+        return markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.EXPIRE);
+      }
+      // A recovered window re-arms from now and clears the dwell; a window still below the cool band
+      // keeps (or starts) the dwell and either re-arms it or cools on the deadline it just reached.
+      if (windowProbe.windowSumAt(fired.key(), now) >= rule.coolCount()) {
+        rearmNextProbe(wheel, fired, rule.firstDue(now), HE.NOT_BELOW);
+        metrics.countRecheck();
+        return null;
+      }
+      long belowSince = fired.belowSince == HE.NOT_BELOW ? now : fired.belowSince;
+      if (now - belowSince >= rule.lowQpsForMs()) {
+        return markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.LOW_QPS);
+      }
+      rearmNextProbe(wheel, fired, rule.nextDue(now, belowSince), belowSince);
+      return null;
     } finally {
       lock.unlock();
     }
-  }
-
-  /**
-   * Decides what a due check should do without mutating the entry. EXPIRE needs
-   * no window read; a LOW_QPS check reads
-   * the window once, and an unset dwell start is treated as "starts now" so the
-   * caller persists it only when the key
-   * actually stays hot.
-   *
-   * @param entry   the due entry
-   * @param binding the binding captured at promotion
-   * @param now     the monotonic sample
-   * @return the verdict the caller applies
-   */
-  private KeyStateTransition nextTransition(HE entry, RuleBinding binding, long now) {
-    HotKeyRule rule = binding.rule();
-    if (rule.isExpire()) {
-      return KeyStateTransition.TTL_EXPIRED;
-    }
-
-    long sum = windowSum.applyAsLong(entry.key());
-    if (sum >= rule.coolCount()) {
-      return KeyStateTransition.QPS_RECOVERED;
-    }
-
-    long belowSince = entry.belowSince == HE.NOT_BELOW ? now : entry.belowSince;
-    return now - belowSince >= rule.lowQpsForMs() ? KeyStateTransition.QPS_EXHAUSTED : KeyStateTransition.PROBATION;
   }
 
   /**
@@ -466,6 +474,10 @@ public class HotKeyRegistry {
    * node; a failed move restores both fields, so the entry stays unscheduled and overdue for the
    * repair pass instead of hiding behind a future deadline.
    *
+   * <p>The dwell start is written only when it changes: a key that stayed above its cool band
+   * already holds {@link HE#NOT_BELOW}, and rewriting it would publish a volatile store (and its
+   * fence) on every recovered check for no change in meaning.
+   *
    * @param wheel      the entry's wheel
    * @param entry      the entry
    * @param due        the next deadline, monotonic milliseconds
@@ -474,13 +486,18 @@ public class HotKeyRegistry {
   private void rearmNextProbe(TimerWheel wheel, HE entry, long due, long belowSince) {
     long previousDue = entry.nextCheckAt;
     long previousBelowSince = entry.belowSince;
+    boolean dwellChanged = previousBelowSince != belowSince;
     entry.nextCheckAt = due;
-    entry.belowSince = belowSince;
+    if (dwellChanged) {
+      entry.belowSince = belowSince;
+    }
     try {
       wheel.reschedule(entry);
     } catch (RuntimeException | Error e) {
       entry.nextCheckAt = previousDue;
-      entry.belowSince = previousBelowSince;
+      if (dwellChanged) {
+        entry.belowSince = previousBelowSince;
+      }
       throw e;
     }
   }

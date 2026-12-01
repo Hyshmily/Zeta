@@ -202,18 +202,17 @@ class DetectionSettingsTest {
       .hasMessageNotContaining("must be >= 1s");
   }
 
+  /**
+   * A cooling thread count that is not a power of two is aligned up, because masked wheel selection is
+   * what keeps two cooling threads on disjoint registry stripes; the settings report the count that
+   * is actually started.
+   */
   @Test
-  void rejectsACoolingThreadCountOutsideTheSupportedRange() {
+  void alignsTheCoolingThreadCountToAPowerOfTwo() {
     WorkerProperties properties = base(100, 50);
-    properties.getDetection().getCooling().setThreads(0);
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("detection.cooling.threads");
+    properties.getDetection().getCooling().setThreads(3);
 
-    properties.getDetection().getCooling().setThreads(129);
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("detection.cooling.threads");
+    assertThat(DetectionSettings.of(properties).coolingThreads()).isEqualTo(4);
   }
 
   @Test

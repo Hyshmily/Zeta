@@ -19,7 +19,6 @@ import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Comparator;
-import java.util.Objects;
 import java.util.regex.Pattern;
 
 /**
@@ -207,7 +206,6 @@ public record HotKeyRule(
   /** Compares rules by {@link #ORDER}. */
   @Override
   public int compareTo(@NonNull HotKeyRule other) {
-    Objects.requireNonNull(other, "other must not be null");
     return ORDER.compare(this, other);
   }
 

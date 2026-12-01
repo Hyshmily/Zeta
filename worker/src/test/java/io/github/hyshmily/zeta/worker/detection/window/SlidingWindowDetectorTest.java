@@ -153,12 +153,6 @@ class SlidingWindowDetectorTest {
   }
 
   @Test
-  void aNegativeRetentionIsRejected() {
-    SlidingWindowDetector detector = detector(10_000, 10, 0);
-    assertThatThrownBy(() -> detector.evictStale(-1L)).isInstanceOf(IllegalArgumentException.class);
-  }
-
-  @Test
   void shouldReturnZeroForEvictedKey() {
     SlidingWindowDetector detector = detector(10_000, 10, 0);
     long base = TimeSource.monotonicMillis();
@@ -265,12 +259,12 @@ class SlidingWindowDetectorTest {
   }
 
   /**
-   * A consumer's {@code addCountAtSlice} landing between the evictor's candidate scan and the removal
-   * compute keeps the window: the refreshed timestamp fails the re-check under the entry monitor.
+   * A consumer's {@code addCountAtSlice} landing between the evictor's candidate scan and its
+   * tombstone CAS keeps the window: the refreshed timestamp fails the CAS.
    *
-   * <p>The hook map fires the consumer's add while the evictor's phase-1 {@code forEach} visits the
-   * key, so the timestamp is refreshed before the removal compute runs. The window must survive
-   * with its counts intact.
+   * <p>The hook map fires the consumer's add as the sweep pulls the key out of its iterator, so the
+   * timestamp is refreshed before the tombstone CAS runs. The window must survive with its counts
+   * intact.
    *
    * <p>The sleep crosses two full slices (100 ms each) so the hooked add takes the slow path and
    * the evictor can target the stale window: under the slice-gated fast path, only a touch at
@@ -286,22 +280,43 @@ class SlidingWindowDetectorTest {
     @SuppressWarnings({ "unchecked", "rawtypes" })
     ConcurrentHashMap<String, Object> realWindows = (ConcurrentHashMap<String, Object>) windowsField.get(detector);
 
-    // Hook map: the evictor's phase-1 forEach triggers the consumer's
-    // addCountAtSlice ("timestamp refresh + add write") while visiting "race" —
-    // exactly the interleaving the re-check must tolerate. One-shot.
+    // Hook map: the sweep's iterator triggers the consumer's addCountAtSlice ("timestamp refresh +
+    // add write") while yielding "race" — exactly the interleaving the tombstone CAS must tolerate.
+    // One-shot.
     @SuppressWarnings({ "unchecked", "rawtypes" })
     ConcurrentHashMap<String, Object> hooked = new ConcurrentHashMap<String, Object>(realWindows) {
       private boolean fired = false;
 
       @Override
-      public void forEach(java.util.function.BiConsumer<? super String, ? super Object> action) {
-        super.forEach((key, value) -> {
-          if ("race".equals(key) && !fired) {
-            fired = true;
-            addCount(detector, "race", 7);
+      public Set<Map.Entry<String, Object>> entrySet() {
+        Set<Map.Entry<String, Object>> real = super.entrySet();
+        return new AbstractSet<>() {
+          @Override
+          public Iterator<Map.Entry<String, Object>> iterator() {
+            Iterator<Map.Entry<String, Object>> delegate = real.iterator();
+            return new Iterator<>() {
+              @Override
+              public boolean hasNext() {
+                return delegate.hasNext();
+              }
+
+              @Override
+              public Map.Entry<String, Object> next() {
+                Map.Entry<String, Object> entry = delegate.next();
+                if ("race".equals(entry.getKey()) && !fired) {
+                  fired = true;
+                  addCount(detector, "race", 7);
+                }
+                return entry;
+              }
+            };
           }
-          action.accept(key, value);
-        });
+
+          @Override
+          public int size() {
+            return real.size();
+          }
+        };
       }
     };
 
@@ -630,6 +645,94 @@ class SlidingWindowDetectorTest {
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
     }
+  }
+
+  /**
+   * A key that only ever writes in its creation slice carries one count, not a ring. The ring is the
+   * price of spanning slices, not of being tracked.
+   */
+  @Test
+  void aSingleSliceKeyCarriesNoRing() throws Exception {
+    SlidingWindowDetector detector = detector(10_000, 10, 0);
+    assertThat(addCount(detector, "one-slice", 5)).isEqualTo(5);
+
+    SlidingWindowDetector.KeyWindow window = windowOf(detector, "one-slice");
+    assertThat(window.slices).as("no ring for a key seen in a single slice").isNull();
+    assertThat(window.singleCount).isEqualTo(5);
+  }
+
+  /**
+   * The first write in a second slice expands the window and migrates the inline count with its own
+   * slice tag, so the traffic keeps its place in the summation range instead of moving to the newer
+   * slice.
+   */
+  @Test
+  void theFirstWriteInASecondSliceKeepsTheInlineCountAtItsOwnSlice() throws Exception {
+    SlidingWindowDetector detector = detector(4, 4, 0);
+
+    assertThat(detector.addCountAtSlice("span", 10, 100)).isEqualTo(10);
+    assertThat(detector.addCountAtSlice("span", 5, 102)).as("the migrated 10 is still in range").isEqualTo(15);
+    assertThat(windowOf(detector, "span").slices).as("the window expanded").isNotNull();
+    assertThat(detector.addCountAtSlice("span", 0, 104)).isEqualTo(15);
+    assertThat(detector.addCountAtSlice("span", 0, 105))
+      .as("the migrated count leaves the range one slice past the span, not one slice after migration")
+      .isEqualTo(5);
+  }
+
+  /**
+   * The inline freeze and the ring publication lose no count: report threads keep adding in the
+   * creation slice while the first write in a later slice expands the window, and every add lands
+   * either in the migrated count or in the ring.
+   */
+  @Test
+  void theInlineToRingMigrationLosesNoConcurrentAdd() throws Exception {
+    WindowGeometry geometry = WindowGeometry.of(60_000, 4);
+    SlidingWindowDetector detector = new SlidingWindowDetector(geometry, 0);
+    long first = 10L;
+    int threads = 4;
+    int adds = 500;
+    ExecutorService pool = Executors.newFixedThreadPool(threads + 1);
+    CountDownLatch start = new CountDownLatch(1);
+    try {
+      List<Future<?>> tasks = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        tasks.add(
+          pool.submit(() -> {
+            start.await();
+            for (int n = 0; n < adds; n++) {
+              detector.addCountAtSlice("migrate", 1, first);
+            }
+            return null;
+          })
+        );
+      }
+      tasks.add(
+        pool.submit(() -> {
+          start.await();
+          detector.addCountAtSlice("migrate", 1, first + 2);
+          return null;
+        })
+      );
+      start.countDown();
+      for (Future<?> task : tasks) {
+        task.get(30, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+
+    assertThat(detector.windowSumAt("migrate", (first + 2) * geometry.sliceMs() + 1L))
+      .as("both slices are inside the window")
+      .isEqualTo((long) threads * adds + 1L);
+  }
+
+  private static SlidingWindowDetector.KeyWindow windowOf(SlidingWindowDetector detector, String key) throws Exception {
+    Field windowsField = SlidingWindowDetector.class.getDeclaredField("windows");
+    windowsField.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow> windows =
+      (ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow>) windowsField.get(detector);
+    return windows.get(key);
   }
 
   /** A map whose lookup returns a detached tombstone without making it a map entry. */

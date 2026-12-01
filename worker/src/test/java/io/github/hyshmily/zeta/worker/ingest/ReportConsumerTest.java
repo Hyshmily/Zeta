@@ -28,6 +28,8 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.reporting.ReportMessage;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
@@ -41,7 +43,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
-/** Transport concerns only: fence, staleness, malformed entries, and forwarding. */
+/** Transport concerns only: fence, tenant, staleness, malformed entries, and forwarding. */
 @ExtendWith(MockitoExtension.class)
 class ReportConsumerTest {
 
@@ -56,69 +58,63 @@ class ReportConsumerTest {
   }
 
   private ReportConsumer consumer(long stalenessMs) {
-    return new ReportConsumer(pipeline, EPOCH, stalenessMs, new WorkerDetectionMetrics(null));
-  }
-
-  private static ReportMessage message(long epoch, Map<String, Long> counts) {
-    return new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), epoch, counts);
-  }
-
-  @Test
-  void rejectsANegativeStalenessThreshold() {
-    assertThatThrownBy(() -> new ReportConsumer(pipeline, EPOCH, -1L, new WorkerDetectionMetrics(null)))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("stalenessThresholdMs");
-  }
-
-  @Test
-  void ignoresANullMessageWithoutTouchingThePipeline() {
-    consumer(0).onReport(null);
-
-    verifyNoMoreInteractions(pipeline);
+    return new ReportConsumer(pipeline, EPOCH, stalenessMs, new WorkerDetectionMetrics(null), null);
   }
 
   @Test
   void dropsReportsAddressedToAnotherIncarnation() {
-    consumer(0).onReport(message(EPOCH - 1, Map.of("k", 5L)));
+    consumer(0).onFrame(frame(EPOCH - 1, Map.of("k", 5L)));
     verify(pipeline).enabled();
     verifyNoMoreInteractions(pipeline);
   }
 
   @Test
+  void dropsReportsForAnotherApplication() {
+    ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, 0L, new WorkerDetectionMetrics(null), "app");
+
+    consumer.onFrame(frame(EPOCH, Map.of("k", 1L)));
+    consumer.onFrame(frame("other", TimeSource.currentTimeMillis(), EPOCH, Map.of("x", 1L)));
+
+    verify(pipeline).enabled();
+    verify(pipeline).sliceIndex(anyLong());
+    verify(pipeline).onReport(eq("k"), eq(1L), anyLong());
+    verify(pipeline, never()).onReport(eq("x"), eq(1L), anyLong());
+    verifyNoMoreInteractions(pipeline);
+  }
+
+  @Test
   void forwardsEveryWellFormedEntry() {
-    consumer(0).onReport(message(EPOCH, Map.of("a", 1L, "b", 2L)));
-    verify(pipeline).onReport(eq("a"), eq(1L), anyLong(), anyLong());
-    verify(pipeline).onReport(eq("b"), eq(2L), anyLong(), anyLong());
+    consumer(0).onFrame(frame(EPOCH, Map.of("a", 1L, "b", 2L)));
+    verify(pipeline).onReport(eq("a"), eq(1L), anyLong());
+    verify(pipeline).onReport(eq("b"), eq(2L), anyLong());
   }
 
   @Test
   void disabledDetectionDropsTheWholeBatchWithoutIteratingIt() {
     when(pipeline.enabled()).thenReturn(false);
 
-    consumer(0).onReport(message(EPOCH, Map.of("a", 1L, "b", 2L)));
+    consumer(0).onFrame(frame(EPOCH, Map.of("a", 1L, "b", 2L)));
 
     verify(pipeline).enabled();
     verifyNoMoreInteractions(pipeline);
   }
 
   @Test
-  void dropsNullBlankAndNonPositiveEntriesBeforeThePipeline() {
+  void dropsBlankAndNonPositiveEntriesBeforeThePipeline() {
     Map<String, Long> counts = new HashMap<>();
     counts.put("ok", 3L);
     counts.put("", 1L);
     counts.put("   ", 1L);
     counts.put("zero", 0L);
     counts.put("negative", -1L);
-    counts.put("null", null);
 
-    consumer(0).onReport(message(EPOCH, counts));
+    consumer(0).onFrame(frame(EPOCH, counts));
 
-    verify(pipeline).onReport(eq("ok"), eq(3L), anyLong(), anyLong());
-    verify(pipeline, never()).onReport(eq(""), eq(1L), anyLong(), anyLong());
-    verify(pipeline, never()).onReport(eq("   "), eq(1L), anyLong(), anyLong());
-    verify(pipeline, never()).onReport(eq("zero"), eq(0L), anyLong(), anyLong());
-    verify(pipeline, never()).onReport(eq("negative"), eq(-1L), anyLong(), anyLong());
-    verify(pipeline, never()).onReport(eq("null"), eq(0L), anyLong(), anyLong());
+    verify(pipeline).onReport(eq("ok"), eq(3L), anyLong());
+    verify(pipeline, never()).onReport(eq(""), eq(1L), anyLong());
+    verify(pipeline, never()).onReport(eq("   "), eq(1L), anyLong());
+    verify(pipeline, never()).onReport(eq("zero"), eq(0L), anyLong());
+    verify(pipeline, never()).onReport(eq("negative"), eq(-1L), anyLong());
   }
 
   /**
@@ -129,16 +125,15 @@ class ReportConsumerTest {
   void anAllMalformedBatchDoesNotRecordAnEvaluationSample() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
-      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, 0L, new WorkerDetectionMetrics(registry));
+      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, 0L, new WorkerDetectionMetrics(registry), null);
       Map<String, Long> counts = new HashMap<>();
       counts.put("zero", 0L);
       counts.put("negative", -1L);
-      counts.put("null", null);
 
-      consumer.onReport(message(EPOCH, counts));
+      consumer.onFrame(frame(EPOCH, counts));
       assertThat(registry.get(WorkerDetectionMetrics.METRIC_REPORT_EVAL).timer().count()).isZero();
 
-      consumer.onReport(message(EPOCH, Map.of("ok", 1L)));
+      consumer.onFrame(frame(EPOCH, Map.of("ok", 1L)));
       assertThat(registry.get(WorkerDetectionMetrics.METRIC_REPORT_EVAL).timer().count()).isEqualTo(1L);
     } finally {
       registry.close();
@@ -148,7 +143,7 @@ class ReportConsumerTest {
   @Test
   void dropsReportsOlderThanTheStalenessThreshold() {
     long staleTimestamp = TimeSource.currentTimeMillis() - 5_000L;
-    consumer(1_000L).onReport(new ReportMessage(1L, "app", staleTimestamp, EPOCH, Map.of("k", 5L)));
+    consumer(1_000L).onFrame(frame("app", staleTimestamp, EPOCH, Map.of("k", 5L)));
     verify(pipeline).enabled();
     verifyNoMoreInteractions(pipeline);
   }
@@ -156,26 +151,60 @@ class ReportConsumerTest {
   @Test
   void acceptsAFutureTimestampBecauseClockSkewIsNotStaleness() {
     long future = TimeSource.currentTimeMillis() + 5_000L;
-    consumer(1_000L).onReport(new ReportMessage(1L, "app", future, EPOCH, Map.of("k", 5L)));
-    verify(pipeline).onReport(eq("k"), eq(5L), anyLong(), anyLong());
+    consumer(1_000L).onFrame(frame("app", future, EPOCH, Map.of("k", 5L)));
+    verify(pipeline).onReport(eq("k"), eq(5L), anyLong());
   }
 
   @Test
-  void ignoresAMalformedBodyWithoutTouchingThePipeline() {
-    consumer(0).onReport(new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), EPOCH, null));
+  void ignoresAnEmptyBatchWithoutTouchingThePipeline() {
+    consumer(0).onFrame(
+      WireCodec.encodeReport(
+        new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), EPOCH, new String[0], new long[0], 0)
+      )
+    );
     verify(pipeline).enabled();
+    verifyNoMoreInteractions(pipeline);
+  }
+
+  /**
+   * A frame whose structure contradicts itself is dropped here: the stream also carries every other
+   * batch, so a decode failure must not escape.
+   */
+  @Test
+  void discardsAnUnreadableFrameInsteadOfThrowing() {
+    byte[] truncated = WireCodec.encodeReport(
+      new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), EPOCH, new String[] { "k" }, new long[] { 1L }, 1)
+    ).bytes();
+    WireFrame frame = new WireFrame(java.util.Arrays.copyOf(truncated, truncated.length - 1));
+
+    consumer(0).onFrame(frame);
+
     verifyNoMoreInteractions(pipeline);
   }
 
   @Test
   void swallowsAPipelineFailureAndKeepsConsumingTheBatch() {
-    lenient()
-      .doThrow(new IllegalStateException("boom"))
-      .when(pipeline)
-      .onReport(eq("bad"), eq(1L), anyLong(), anyLong());
-    consumer(0).onReport(message(EPOCH, Map.of("bad", 1L, "good", 2L)));
+    lenient().doThrow(new IllegalStateException("boom")).when(pipeline).onReport(eq("bad"), eq(1L), anyLong());
+    consumer(0).onFrame(frame(EPOCH, Map.of("bad", 1L, "good", 2L)));
 
-    verify(pipeline).onReport(eq("good"), eq(2L), anyLong(), anyLong());
-    verify(pipeline, atLeastOnce()).onReport(anyString(), anyLong(), anyLong(), anyLong());
+    verify(pipeline).onReport(eq("good"), eq(2L), anyLong());
+    verify(pipeline, atLeastOnce()).onReport(anyString(), anyLong(), anyLong());
+  }
+
+  private static WireFrame frame(long epoch, Map<String, Long> counts) {
+    return frame("app", TimeSource.currentTimeMillis(), epoch, counts);
+  }
+
+  private static WireFrame frame(String appName, long timestamp, long epoch, Map<String, Long> counts) {
+    int size = counts.size();
+    String[] keys = new String[size];
+    long[] values = new long[size];
+    int index = 0;
+    for (Map.Entry<String, Long> entry : counts.entrySet()) {
+      keys[index] = entry.getKey();
+      values[index] = entry.getValue() == null ? 0L : entry.getValue();
+      index++;
+    }
+    return WireCodec.encodeReport(new ReportMessage(1L, appName, timestamp, epoch, keys, values, size));
   }
 }

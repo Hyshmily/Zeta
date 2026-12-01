@@ -20,12 +20,11 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
 import jakarta.annotation.PreDestroy;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.context.SmartLifecycle;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.SmartLifecycle;
 
 /**
  * Drives the cool-down checks: one thread per striped wheel, each advancing its wheel, draining the
@@ -36,6 +35,10 @@ import java.util.concurrent.TimeUnit;
  * {@link TimerWheel} is advanced by a single owner, so {@code detection.cooling.threads} splits the
  * key space into independent wheels instead of sizing a pool of pollers
  * (design decisions: worker cooling).
+ *
+ * <p>The owners start in {@link #start()} and stop exactly once in {@link #shutdown()}, so the
+ * container controls when a wheel begins to advance and a restart after a pause creates fresh
+ * owners.
  */
 @Slf4j
 public class CoolingScheduler implements SmartLifecycle {
@@ -46,10 +49,14 @@ public class CoolingScheduler implements SmartLifecycle {
 
   private final List<Thread> threads = new ArrayList<>();
 
-  private volatile boolean running = true;
+  private volatile boolean running;
+
+  /** Whether {@link #shutdown()} already ran; guards the single stop against {@code stop()} + {@code @PreDestroy}. */
+  private boolean stopped;
 
   /**
-   * Creates the scheduler and starts one advancing thread per wheel.
+   * Creates the scheduler. The advancing threads start with the context lifecycle, so no wheel is
+   * advanced while the remaining Worker beans are still being initialized.
    *
    * @param wheels     the striped cool-down wheels
    * @param registry   the HOT set the checks drive
@@ -59,20 +66,6 @@ public class CoolingScheduler implements SmartLifecycle {
     this.wheels = wheels;
     this.registry = registry;
     this.dispatcher = dispatcher;
-    ZetaThreadFactory factory = new ZetaThreadFactory("zeta-worker-cool");
-    try {
-      for (int i = 0; i < wheels.size(); i++) {
-        TimerWheel wheel = wheels.wheel(i);
-        Thread thread = factory.newThread(() -> loop(wheel));
-        threads.add(thread);
-        thread.start();
-      }
-    } catch (RuntimeException | Error e) {
-      // A failed start must not leave the earlier owners running: this bean never reaches
-      // @PreDestroy when its constructor throws.
-      shutdown();
-      throw e;
-    }
   }
 
   /**
@@ -92,7 +85,7 @@ public class CoolingScheduler implements SmartLifecycle {
         wheel.advance(TimeSource.monotonicMillis());
         HE entry;
         while (running && (entry = wheel.pollAndDetached()) != null) {
-          evaluate(entry);
+          evaluate(wheel, entry);
         }
         if (!running) {
           return;
@@ -118,16 +111,16 @@ public class CoolingScheduler implements SmartLifecycle {
    * every key on its wheel unscheduled until the App's hard TTL, and the repair pass cannot replace
    * the owner.
    *
-   * @param entry the due entry the wheel handed over
+   * @param wheel the wheel this owner advances and that handed the entry over
+   * @param entry the due entry
    */
   @SuppressWarnings("java:S1181")
-  private void evaluate(HE entry) {
-    // The registry resolves the entry's own wheel from the key's hash; the evaluation must not
-    // depend on which thread handed the entry over. A null decision means the check re-armed,
-    // recovered or found the entry already retired.
+  private void evaluate(TimerWheel wheel, HE entry) {
+    // The entry came off this owner's wheel, so the registry evaluates it on that same wheel
+    // instead of re-selecting one from the key's hash; the stripe lock is still the key's own.
     ZetaDecision decision;
     try {
-      decision = registry.evaluate(entry);
+      decision = registry.evaluate(entry, wheel);
     } catch (Throwable t) {
       log.warn("Cooling evaluation failed for key={}", entry.key(), t);
       return;
@@ -143,13 +136,38 @@ public class CoolingScheduler implements SmartLifecycle {
   }
 
   /**
-   * The advancing threads are started by the constructor, so the lifecycle start has nothing to do.
-   * Implemented so {@link #stop()} runs before singleton destruction; the dispatcher's final drain
-   * then starts only after these threads have stopped submitting.
+   * Starts one advancing thread per wheel after the context has published every bean. A restart
+   * after {@link #stop()} creates fresh threads; a previous owner that did not finish its bounded
+   * join is reported instead of being silently overwritten, because a wheel must never run two
+   * advancing threads at once.
    */
   @Override
-  public void start() {
-    // The constructor starts the advancing threads.
+  public synchronized void start() {
+    if (running) {
+      return;
+    }
+    for (Thread thread : threads) {
+      if (thread.isAlive()) {
+        throw new IllegalStateException("Previous cooling thread " + thread.getName() + " is still alive");
+      }
+    }
+    threads.clear();
+    running = true;
+    stopped = false;
+    ZetaThreadFactory factory = new ZetaThreadFactory("zeta-worker-cool");
+    try {
+      for (int i = 0; i < wheels.size(); i++) {
+        TimerWheel wheel = wheels.wheel(i);
+        Thread thread = factory.newThread(() -> loop(wheel));
+        threads.add(thread);
+        thread.start();
+      }
+    } catch (RuntimeException | Error e) {
+      // A failed start must not leave the earlier owners running: stop() may still be called, but
+      // this bean reports the failure now.
+      shutdown();
+      throw e;
+    }
   }
 
   @Override
@@ -171,16 +189,32 @@ public class CoolingScheduler implements SmartLifecycle {
     return Integer.MAX_VALUE - 10;
   }
 
+  /**
+   * Stops the wheel owners once, whether reached through {@link #stop()} or singleton destruction.
+   * A second call returns immediately, so a blocked send cannot make context close wait the
+   * same bounded join twice.
+   */
   @PreDestroy
   public void shutdown() {
-    running = false;
+    List<Thread> toJoin;
+    synchronized (this) {
+      if (threads.isEmpty() || stopped) {
+        running = false;
+        return;
+      }
+      running = false;
+      stopped = true;
+      toJoin = List.copyOf(threads);
+    }
+
     wheels.signalAll();
-    for (Thread thread : threads) {
+    for (Thread thread : toJoin) {
       thread.interrupt();
     }
+
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1L);
     boolean interrupted = false;
-    for (Thread thread : threads) {
+    for (Thread thread : toJoin) {
       long remaining = deadline - System.nanoTime();
       if (remaining <= 0L) {
         break;
@@ -191,10 +225,11 @@ public class CoolingScheduler implements SmartLifecycle {
         interrupted = true;
       }
     }
+    
     if (interrupted) {
       Thread.currentThread().interrupt();
     }
-    for (Thread thread : threads) {
+    for (Thread thread : toJoin) {
       if (thread.isAlive()) {
         log.warn(
           "Cooling thread {} did not stop within the shutdown join; it will discard further checks",

@@ -112,7 +112,7 @@ public final class RuleBinding {
     counters.promotion();
   }
 
-  /** Records one promotion whose HOT decision never reached the broker. */
+  /** Records one promotion whose HOT decision never reached the wire. */
   public void recordAbort() {
     counters.abort();
   }

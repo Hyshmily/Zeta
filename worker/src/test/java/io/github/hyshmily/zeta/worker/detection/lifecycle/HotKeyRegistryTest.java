@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.worker.detection.lifecycle;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
@@ -27,9 +28,11 @@ import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
@@ -58,7 +61,7 @@ class HotKeyRegistryTest {
   );
 
   private static HotKeyRegistry registry(int capacity, AtomicLong windowSum) {
-    return new HotKeyRegistry(capacity, METRICS, new AtomicLong(), key -> windowSum.get(), new CoolingWheels(1));
+    return new HotKeyRegistry(capacity, METRICS, new AtomicLong(), (key, now) -> windowSum.get(), new CoolingWheels(1));
   }
 
   private static RuleBinding binding(HotKeyRule rule) {
@@ -67,7 +70,7 @@ class HotKeyRegistryTest {
   }
 
   private static ZetaDecision promote(HotKeyRegistry registry, String key, HotKeyRule rule) {
-    HE entry = registry.promote(key, binding(rule), TimeSource.monotonicMillis());
+    HE entry = registry.promote(key, binding(rule));
     return entry == null ? null : entry.decision();
   }
 
@@ -79,13 +82,25 @@ class HotKeyRegistryTest {
     assertThat(registry.availableSeats() + registry.size()).isEqualTo(registry.capacity());
   }
 
+  /** The stripe lock a key's promotion would take. */
+  private static ReentrantLock stripeOf(HotKeyRegistry registry, String key) throws Exception {
+    Field stripesField = HotKeyRegistry.class.getDeclaredField("stripes");
+    stripesField.setAccessible(true);
+    ReentrantLock[] stripes = (ReentrantLock[]) stripesField.get(registry);
+    Field maskField = HotKeyRegistry.class.getDeclaredField("stripeMask");
+    maskField.setAccessible(true);
+    int mask = maskField.getInt(registry);
+    int hash = key.hashCode();
+    return stripes[(hash ^ (hash >>> 16)) & mask];
+  }
+
   @Test
   void promotesAnEligibleBinding() {
     HotKeyRule rule = lowQps(5, 2, 1_000);
     HotKeyRegistry registry = registry(2, new AtomicLong(0));
     ZetaDecision decision = promote(registry, "k1", rule);
     assertThat(decision).isNotNull();
-    assertThat(decision.type()).isEqualTo(ZetaDecision.DecisionType.HOT);
+    assertThat(decision.kind()).isEqualTo(DecisionKind.HOT);
     assertThat(decision.decisionVersion()).isEqualTo(1L);
     assertThat(registry.isHot("k1")).isTrue();
     assertConserved(registry);
@@ -162,7 +177,7 @@ class HotKeyRegistryTest {
       ZetaDecision second = registry.evaluate(entry);
 
       assertThat(first).isNotNull();
-      assertThat(first.type()).isEqualTo(ZetaDecision.DecisionType.COOL);
+      assertThat(first.kind()).isEqualTo(DecisionKind.COOL);
       assertThat(second).as("the entry is gone and the seat was released once").isNull();
       assertConserved(registry);
     } finally {
@@ -246,7 +261,7 @@ class HotKeyRegistryTest {
       TimeSource.setTimeOffsetForTest(0, -base + 1_200);
       ZetaDecision cool = registry.evaluate(entry);
       assertThat(cool).isNotNull();
-      assertThat(cool.type()).isEqualTo(ZetaDecision.DecisionType.COOL);
+      assertThat(cool.kind()).isEqualTo(DecisionKind.COOL);
       assertConserved(registry);
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
@@ -276,7 +291,7 @@ class HotKeyRegistryTest {
       TimeSource.setTimeOffsetForTest(0, -base - 8_900L);
       ZetaDecision cool = registry.evaluate(entry);
       assertThat(cool).isNotNull();
-      assertThat(cool.type()).isEqualTo(ZetaDecision.DecisionType.COOL);
+      assertThat(cool.kind()).isEqualTo(DecisionKind.COOL);
       assertConserved(registry);
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
@@ -373,7 +388,7 @@ class HotKeyRegistryTest {
       TimeSource.setTimeOffsetForTest(0, -base + 1_000);
       ZetaDecision cool = registry.evaluate(entry);
       assertThat(cool).isNotNull();
-      assertThat(cool.type()).isEqualTo(ZetaDecision.DecisionType.COOL);
+      assertThat(cool.kind()).isEqualTo(DecisionKind.COOL);
       assertConserved(registry);
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
@@ -395,9 +410,9 @@ class HotKeyRegistryTest {
       HotKeyRule rule = new HotKeyRule("expire", MatchType.PREFIX, "k", 0, 0, 5, 0L, 0L, 10_000L, null);
       RuleSet set = RuleSet.of(List.of(rule), DEFAULT);
       RuleBinding binding = Objects.requireNonNull(new RuleResolver(set, 2, metrics).binding("expire"));
-      HotKeyRegistry registry = new HotKeyRegistry(2, metrics, new AtomicLong(), key -> 0, new CoolingWheels(1));
-      assertThat(registry.promote("k1", binding, TimeSource.monotonicMillis())).isNotNull();
-      assertThat(registry.promote("k2", binding, TimeSource.monotonicMillis())).isNotNull();
+      HotKeyRegistry registry = new HotKeyRegistry(2, metrics, new AtomicLong(), (key, now) -> 0, new CoolingWheels(1));
+      assertThat(registry.promote("k1", binding)).isNotNull();
+      assertThat(registry.promote("k2", binding)).isNotNull();
       HE first = registry.entry("k1");
 
       TimeSource.setTimeOffsetForTest(0, -base + 10_050);
@@ -433,7 +448,7 @@ class HotKeyRegistryTest {
       HotKeyRule rule = lowQps(5, 3, 1_000);
       CoolingWheels wheels = new CoolingWheels(1);
       AtomicLong windowSum = new AtomicLong(1_000);
-      HotKeyRegistry registry = new HotKeyRegistry(2, METRICS, new AtomicLong(), key -> windowSum.get(), wheels);
+      HotKeyRegistry registry = new HotKeyRegistry(2, METRICS, new AtomicLong(), (key, now) -> windowSum.get(), wheels);
       assertThat(promote(registry, "k1", rule)).isNotNull();
       HE entry = registry.entry("k1");
       TimerWheel wheel = wheels.wheel(0);
@@ -472,7 +487,7 @@ class HotKeyRegistryTest {
         2,
         METRICS,
         new AtomicLong(),
-        key -> {
+        (key, now) -> {
           if (first.compareAndSet(true, false)) {
             throw new IllegalStateException("window read failed");
           }
@@ -538,5 +553,32 @@ class HotKeyRegistryTest {
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
     }
+  }
+
+  /**
+   * A full seat table refuses a promotion before the stripe lock. The cooling thread needs that same
+   * stripe to release a seat, so a refusal that queued on it would delay the recovery by exactly the
+   * traffic it was recovering from.
+   */
+  @Test
+  void aFullSeatTableRefusesWithoutTakingTheStripe() throws Exception {
+    HotKeyRule rule = lowQps(5, 2, 1_000);
+    HotKeyRegistry registry = registry(1, new AtomicLong(0));
+    assertThat(promote(registry, "resident", rule)).isNotNull();
+
+    ReentrantLock stripe = stripeOf(registry, "blocked");
+    stripe.lock();
+    try {
+      Thread promoter = new Thread(() -> registry.promote("blocked", binding(rule)));
+      promoter.start();
+      promoter.join(2_000L);
+      assertThat(promoter.isAlive()).as("the refusal did not queue on the stripe").isFalse();
+    } finally {
+      stripe.unlock();
+    }
+
+    assertThat(registry.rejected()).as("the refusal is counted").isEqualTo(1L);
+    assertThat(registry.isHot("blocked")).isFalse();
+    assertConserved(registry);
   }
 }

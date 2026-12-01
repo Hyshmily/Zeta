@@ -92,11 +92,12 @@ class SlidingWindowDetectorTaggedSlotTest {
     SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
     long stale = 1L;
     long newer = stale + 2L * WINDOW;
-    int index = (int) (stale & MASK);
-    SlidingWindowDetector.KeyWindow window = new SlidingWindowDetector.KeyWindow(2 * WINDOW, newer, index, 7);
+    int index = (int) (newer & MASK);
+    SlidingWindowDetector.KeyWindow window = new SlidingWindowDetector.KeyWindow(newer, 7);
+    long[] slots = detector.inflate(window);
 
-    detector.addToSlot(window, index, 100, stale);
+    detector.addToSlot(window, slots, index, 100, stale);
 
-    assertThat(window.slices[index]).isEqualTo(SlidingWindowDetector.pack(newer, 7));
+    assertThat(slots[index]).isEqualTo(SlidingWindowDetector.pack(newer, 7));
   }
 }

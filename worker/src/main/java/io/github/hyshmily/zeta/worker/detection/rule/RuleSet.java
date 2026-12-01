@@ -22,7 +22,6 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -92,7 +91,6 @@ public final class RuleSet {
    * @param rules       the configured rules, in any order
    * @param defaultRule the rule unmatched keys resolve to; always present
    * @return the immutable snapshot
-   * @throws NullPointerException     when {@code rules} is {@code null}
    * @throws IllegalArgumentException when the default is missing or two rules
    *                                  share an id
    */
@@ -100,7 +98,6 @@ public final class RuleSet {
     if (defaultRule == null) {
       throw new IllegalArgumentException("a rule set needs a default rule");
     }
-    Objects.requireNonNull(rules, "rules");
     List<HotKeyRule> ordered = new ArrayList<>(rules);
     ordered.sort(null);
     Set<String> ids = new HashSet<>(ordered.size() + 1);

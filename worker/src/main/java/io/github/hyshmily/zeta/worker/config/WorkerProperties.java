@@ -15,7 +15,6 @@
  */
 package io.github.hyshmily.zeta.worker.config;
 
-import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import jakarta.validation.Valid;
@@ -60,11 +59,10 @@ public class WorkerProperties {
   private long maxTrackedKeys = 1_000_000L;
 
   /**
-   * Explicit Worker node id used in report queue names and the default epoch file name. When
-   * blank, {@code INSTANCE_ID} then {@code zeta.local.instance-id} are tried; when all are blank
-   * an id is generated per start, so epoch persistence resets and the previous report queue is
-   * left to expire on its own. Set this (or one of the fallbacks) in every deployment that
-   * restarts.
+   * Explicit Worker node id: the identity stamped on decisions and heartbeats, matched by the App's
+   * {@code workers[].node-id}, and the default epoch file name. When blank, {@code INSTANCE_ID} then
+   * {@code zeta.local.instance-id} are tried; when all are blank an id is generated per start, so
+   * epoch persistence resets. Set this (or one of the fallbacks) in every deployment that restarts.
    */
   private String nodeId = "";
 
@@ -77,31 +75,16 @@ public class WorkerProperties {
   private String epochFile = "";
 
   @Valid
-  private Messaging messaging = new Messaging();
-
-  @Valid
   private Broadcast broadcast = new Broadcast();
 
   @Valid
   private ReportConsumer reportConsumer = new ReportConsumer();
 
   @Valid
-  private ReportQueue reportQueue = new ReportQueue();
-
-  @Valid
   private Heartbeat heartbeat = new Heartbeat();
 
   @Valid
   private Detection detection = new Detection();
-
-  /** AMQP exchange names for reports, decisions and heartbeats. */
-  @Data
-  public static class Messaging {
-
-    private String reportExchange = ZetaConstants.Exchange.REPORT;
-    private String broadcastExchange = ZetaConstants.Exchange.BROADCAST;
-    private String heartbeatExchange = ZetaConstants.Exchange.HEARTBEAT;
-  }
 
   /**
    * Decision delivery: two bounded queues drained by one thread under token buckets
@@ -141,40 +124,17 @@ public class WorkerProperties {
     private long maxDecisionAgeMs = 30_000L;
   }
 
-  /** Container tuning for the report listener. */
+  /** Bounds for the report ingest path. */
   @Data
   public static class ReportConsumer {
 
-    @Min(1)
-    private int concurrentConsumers = 8;
-
-    @Min(1)
-    @Max(65_535)
-    private int prefetchCount = 50;
-
     /**
-     * Optional consumer-side staleness filter (ms). {@code 0} disables it — staleness is then
-     * bounded by the queue's {@code x-message-ttl}, avoiding a cross-host wall-clock comparison
-     * that would silently blind an App whose clock lags.
+     * Optional consumer-side staleness filter (ms). {@code 0} disables it; the stream has no
+     * queue TTL, so enabling this opts into a cross-host wall-clock comparison that would silently
+     * blind an App whose clock lags.
      */
     @Min(0)
     private long stalenessThresholdMs = 0L;
-  }
-
-  /**
-   * Broker-side guardrails for the per-shard report queue.
-   *
-   * <p><b>Deployment note:</b> {@code x-*} queue arguments cannot be altered on an existing
-   * queue; changing these requires deleting the old queue first.
-   */
-  @Data
-  public static class ReportQueue {
-
-    @Min(1)
-    private long maxLength = 10_000;
-
-    @Min(1000)
-    private long messageTtlMs = 60_000;
   }
 
   /** Worker-to-Worker heartbeat. */

@@ -2,13 +2,6 @@ spring:
   application:
     name: zeta-worker
 
-  rabbitmq:
-    host: localhost
-    port: 5672
-    username: guest
-    password: guest
-    virtual-host: /
-
 server:
   # Management-only port: the Worker serves no business traffic.
   port: 8080
@@ -26,16 +19,15 @@ management:
         include: health
   endpoint:
     health:
-      # Liveness excludes RabbitMQ: a broker outage must not restart a healthy
-      # Worker. Readiness includes it, so an instance that cannot consume
-      # reports is taken out of service without being killed.
+      # Readiness is the context state: the stream endpoint binds during
+      # refresh, so a Worker that cannot accept streams fails startup instead.
       probes:
         enabled: true
       group:
         liveness:
           include: livenessState,ping
         readiness:
-          include: readinessState,rabbit
+          include: readinessState
 
 zeta:
   report:

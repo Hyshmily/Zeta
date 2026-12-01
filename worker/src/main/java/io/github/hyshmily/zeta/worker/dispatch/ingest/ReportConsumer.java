@@ -18,22 +18,24 @@ package io.github.hyshmily.zeta.worker.dispatch.ingest;
 import static io.github.hyshmily.zeta.util.TimeSource.currentTimeMillis;
 
 import io.github.hyshmily.zeta.reporting.ReportMessage;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
-import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Consumes batched per-key access counts reported by application instances.
  *
- * <p>The consumer owns transport concerns only: the incarnation fence, the optional staleness
- * filter, malformed-entry rejection, per-batch timing, and one error line per failed entry. Every
+ * <p>The consumer owns transport concerns only: single-tenant app isolation, the incarnation fence,
+ * the optional staleness filter, malformed-entry rejection, per-batch timing, and one error line per
+ * failed entry. Every
  * well-formed {@code (key, count)} pair is handed to {@link DetectionPipeline}, which owns the
  * window, the rules and the HOT set.
  *
- * <p>Malformed entries — a null or blank key, a null count, a non-positive count — are dropped before the
+ * <p>Malformed entries — a null or blank key, a non-positive count — are dropped before the
  * pipeline: a negative count would push negative mass into the sliding window and corrupt every
  * threshold downstream. Every report is fenced by incarnation: a durable queue or a bound App
  * dispatcher can outlive a Worker restart, and replaying pre-restart windows as current traffic
@@ -61,48 +63,50 @@ public class ReportConsumer {
    */
   private final long workerEpoch;
 
+  /** The single tenant this Worker serves, or {@code null} to accept every report. */
+  private final @Nullable String appName;
+
   /**
-   * Constructs a consumer.
+   * Constructs a single-tenant consumer.
    *
    * @param pipeline             the detection entry point
    * @param workerEpoch          this Worker incarnation's epoch
    * @param stalenessThresholdMs the optional report staleness threshold ({@code 0} disables it)
    * @param metrics              the detection-plane meters (a meter-less instance is a no-op)
-   * @throws IllegalArgumentException when {@code stalenessThresholdMs} is negative
+   * @param appName              the tenant this Worker serves, or {@code null} to accept every report
    */
   public ReportConsumer(
     DetectionPipeline pipeline,
     long workerEpoch,
     long stalenessThresholdMs,
-    WorkerDetectionMetrics metrics
+    WorkerDetectionMetrics metrics,
+    @Nullable String appName
   ) {
-    if (stalenessThresholdMs < 0L) {
-      throw new IllegalArgumentException("stalenessThresholdMs must be non-negative, got " + stalenessThresholdMs);
-    }
     this.metrics = metrics;
     this.pipeline = pipeline;
     this.workerEpoch = workerEpoch;
     this.stalenessThresholdMs = stalenessThresholdMs;
+    this.appName = appName;
   }
 
   /**
-   * Main entry point for batched report messages. A {@code null} message is ignored.
+   * Main entry point for one inbound report frame.
    *
-   * @param message the deserialized message containing counts for multiple keys
+   * <p>Decoding owns the tenant gate: the sender's application name is read first and a foreign
+   * sender's batch is dropped before its key and count arrays are allocated. An unreadable frame is
+   * discarded here rather than thrown, because the stream it arrived on also carries every other
+   * batch.
+   *
+   * @param frame the received frame, never {@code null}
    */
-  @RabbitListener(queues = "#{@reportQueue.name}", containerFactory = "reportListenerContainerFactory")
-  public void onReport(ReportMessage message) {
-    if (message == null) {
-      return;
-    }
+  public void onFrame(WireFrame frame) {
     try {
-      consume(message);
+      ReportMessage message = WireCodec.decodeReport(frame, this::acceptApp);
+      if (message != null) {
+        consume(message);
+      }
     } catch (Exception e) {
-      log.error(
-        "Uncaught exception in onReport, discarding message to prevent poison-message requeue loop: appName={}",
-        message.appName(),
-        e
-      );
+      log.error("Unreadable report frame discarded to keep the stream alive", e);
     }
   }
 
@@ -111,12 +115,12 @@ public class ReportConsumer {
    * staleness — then evaluates the batch with one monotonic sample and one window slice. Malformed
    * entries are counted and skipped; a per-entry failure is logged and does not abort the batch.
    *
-   * @param message the deserialized report batch
+   * @param message the decoded report batch
    */
   private void consume(ReportMessage message) {
+    int size = message.size();
     if (!pipeline.enabled()) {
-      Map<String, Long> skipped = message.counts();
-      metrics.countDisabledReport(skipped == null ? 0L : skipped.size());
+      metrics.countDisabledReport(size);
       return;
     }
 
@@ -140,49 +144,56 @@ public class ReportConsumer {
       }
     }
 
-    Map<String, Long> keyCounts = message.counts();
-    if (keyCounts == null || keyCounts.isEmpty()) {
+    if (size == 0) {
       return;
     }
 
     long evalStartNanos = metrics.startReportEval();
-    long nowMs = TimeSource.monotonicMillis();
-    long nowSlice = pipeline.sliceIndex(nowMs);
+    long nowSlice = pipeline.sliceIndex(TimeSource.monotonicMillis());
 
     int malformed = 0;
-    for (Map.Entry<String, Long> entry : keyCounts.entrySet()) {
+    String[] keys = message.keys();
+    long[] counts = message.counts();
+    for (int i = 0; i < size; i++) {
+      String key = keys[i];
+      long count = counts[i];
       try {
-        String key = entry.getKey();
-        Long count = entry.getValue();
-        if (key == null || key.isBlank() || count == null || count <= 0) {
+        if (key.isBlank() || count <= 0L) {
           malformed++;
           continue;
         }
 
-        pipeline.onReport(key, count, nowMs, nowSlice);
+        pipeline.onReport(key, count, nowSlice);
       } catch (Exception e) {
-        log.error(
-          "Error processing report entry: appName={}, key={}, count={}",
-          message.appName(),
-          entry.getKey(),
-          entry.getValue(),
-          e
-        );
+        log.error("Error processing report entry: appName={}, key={}, count={}", message.appName(), key, count, e);
       }
     }
 
     if (malformed > 0 && log.isDebugEnabled()) {
-      log.debug(
-        "Skipped {} malformed report entr(ies): appName={}, batchSize={}",
-        malformed,
-        message.appName(),
-        keyCounts.size()
-      );
+      log.debug("Skipped {} malformed report entr(ies): appName={}, batchSize={}", malformed, message.appName(), size);
     }
 
-    if (malformed < keyCounts.size()) {
+    if (malformed < size) {
       metrics.recordReportEval(evalStartNanos);
     }
+  }
+
+  /**
+   * The tenant gate passed to the decoder.
+   *
+   * <p>It stays on the report frame, not on the handshake: the uplink is a separate call and carries
+   * no {@code Hello}, so this comparison is the only boundary that keeps another application's
+   * counts out of this Worker's single-tenant detection window.
+   *
+   * @param senderApp the reporting application's name
+   * @return {@code true} when this Worker serves the sender
+   */
+  private boolean acceptApp(@Nullable String senderApp) {
+    if (appName != null && !appName.equals(senderApp)) {
+      log.debug("Dropped report for foreign application: expected={}, actual={}", appName, senderApp);
+      return false;
+    }
+    return true;
   }
 
   /**

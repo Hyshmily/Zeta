@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -396,5 +397,87 @@ class RuleResolverTest {
     )
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("non-regex");
+  }
+
+  /**
+   * A namespace rule is resolved by the snapshot's namespace table: it never occupies a match-cache
+   * slot, and a rule set made only of exact and namespace rules carries no cache at all.
+   */
+  @Test
+  void aNamespaceRuleIsServedByTheTableAndNotTheCache() throws Exception {
+    HotKeyRule namespace = new HotKeyRule("ns", MatchType.NAMESPACE, "users", 0, 0, 5, 0L, 0L, 60_000L, null);
+    defaults = new HotKeyRule("defaults", MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, 100, 0L, 0L, 60_000L, null);
+    RuleResolver namespaceAware = new RuleResolver(RuleSet.of(List.of(namespace), defaults), 4, metrics);
+
+    assertThat(namespaceAware.resolveIfEligible("users:42", 5).rule()).isSameAs(namespace);
+    assertThat(namespaceAware.resolveIfEligible("users\u0000[J:42]", 5).rule()).isSameAs(namespace);
+    assertThat(namespaceAware.resolveIfEligible("users:42", 4)).as("the rule's own threshold still gates it").isNull();
+    assertThat(namespaceAware.resolveIfEligible("users_profile:1", 100).rule().id()).isEqualTo("defaults");
+    assertThat(RuleResolverTest.matchCacheOf(namespaceAware.snapshot()))
+      .as("no rule needs a pattern scan, so no cache is built")
+      .isNull();
+  }
+
+  /**
+   * A namespace hit is served from the table even when a prefix rule keeps a match cache alive: the
+   * key must not be retained in that bounded cache, which is what a low-threshold namespace rule
+   * would otherwise flood with every other namespace's warm keys.
+   */
+  @Test
+  void aNamespaceHitNeverEntersTheMatchCache() throws Exception {
+    HotKeyRule namespace = new HotKeyRule("ns", MatchType.NAMESPACE, "seckill", 1, 0, 5, 0L, 0L, 60_000L, null);
+    HotKeyRule prefix = new HotKeyRule("feed", MatchType.PREFIX, "feed:", 0, 1, 1_000, 0L, 0L, 60_000L, null);
+    defaults = new HotKeyRule("defaults", MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, 1_000, 0L, 0L, 60_000L, null);
+    RuleResolver resolver = new RuleResolver(RuleSet.of(List.of(namespace, prefix), defaults), 4, metrics);
+
+    assertThat(resolver.resolveIfEligible("seckill:1", 5).rule()).isSameAs(namespace);
+    assertThat(resolver.resolveIfEligible("feed:1", 25)).as("25 is below the prefix rule's threshold").isNull();
+    assertThat(resolver.resolveIfEligible("feed:1", 1_000).rule()).isSameAs(prefix);
+
+    @SuppressWarnings("unchecked")
+    Cache<String, RuleBinding> cache = (Cache<String, RuleBinding>) matchCacheOf(resolver.snapshot());
+    assertThat(cache.getIfPresent("seckill:1")).as("the namespace key never entered the cache").isNull();
+    assertThat(cache.getIfPresent("feed:1")).as("the prefix key is cached").isNotNull();
+  }
+
+  /**
+   * The table only holds the leading namespace segment. A prefix rule that outranks a namespace rule
+   * keeps the precedence scan, so the shadowed namespace stays in it and still loses to the prefix.
+   */
+  @Test
+  void aPatternRuleAheadOfANamespaceRuleKeepsPrecedence() throws Exception {
+    HotKeyRule prefix = new HotKeyRule("prefix", MatchType.PREFIX, "user", 1, 0, 5, 0L, 0L, 60_000L, null);
+    HotKeyRule namespace = new HotKeyRule("namespace", MatchType.NAMESPACE, "users", 0, 1, 5, 0L, 0L, 60_000L, null);
+    HotKeyRule solo = new HotKeyRule("solo", MatchType.NAMESPACE, "items", 0, 2, 5, 0L, 0L, 60_000L, null);
+    defaults = new HotKeyRule("defaults", MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, 100, 0L, 0L, 60_000L, null);
+    RuleResolver resolver = new RuleResolver(RuleSet.of(List.of(prefix, namespace, solo), defaults), 4, metrics);
+
+    assertThat(resolver.resolveIfEligible("users:42", 5).rule()).isSameAs(prefix);
+    assertThat(resolver.snapshot().resolveRule("users:42")).isSameAs(prefix);
+    assertThat(resolver.resolveIfEligible("items:42", 5).rule()).isSameAs(solo);
+    assertThat(resolver.snapshot().resolveRule("items:42")).isSameAs(solo);
+  }
+
+  /**
+   * Two namespace patterns whose names share a prefix stay disjoint: the table matches the whole name
+   * before the delimiter, exactly like {@link MatchType#NAMESPACE}.
+   */
+  @Test
+  void aNamespaceLookupMatchesTheWholeNameBeforeTheDelimiter() throws Exception {
+    HotKeyRule user = new HotKeyRule("user", MatchType.NAMESPACE, "user", 0, 0, 5, 0L, 0L, 60_000L, null);
+    HotKeyRule users = new HotKeyRule("users", MatchType.NAMESPACE, "users", 0, 1, 5, 0L, 0L, 60_000L, null);
+    defaults = new HotKeyRule("defaults", MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, 100, 0L, 0L, 60_000L, null);
+    RuleResolver resolver = new RuleResolver(RuleSet.of(List.of(user, users), defaults), 4, metrics);
+
+    assertThat(resolver.resolveIfEligible("user:1", 5).rule()).isSameAs(user);
+    assertThat(resolver.resolveIfEligible("users:1", 5).rule()).isSameAs(users);
+    assertThat(resolver.resolveIfEligible("user_name:1", 5)).as("the sibling namespace is not in either").isNull();
+    assertThat(resolver.resolveIfEligible("user_name:1", 100).rule().id()).isEqualTo("defaults");
+  }
+
+  private static Object matchCacheOf(RuleResolver.Snapshot snapshot) throws Exception {
+    java.lang.reflect.Field field = RuleResolver.Snapshot.class.getDeclaredField("matchCache");
+    field.setAccessible(true);
+    return field.get(snapshot);
   }
 }

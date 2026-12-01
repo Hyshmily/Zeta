@@ -23,7 +23,8 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * Entry point for the standalone HotKey Worker server.
  *
  * <p>Listens for batched reports from application instances, evaluates the sliding window against
- * the configured rules, and broadcasts HOT/COOL decisions back to all connected apps via RabbitMQ.
+ * the configured rules, and broadcasts HOT/COOL decisions back to the tenant's connected apps over
+ * the stream transport.
  *
  * <p>The App-only {@code /actuator/hotkey} and {@code /actuator/hotkeyring} endpoint
  * auto-configuration is excluded: this process exposes health and, only when an operator opts in,
