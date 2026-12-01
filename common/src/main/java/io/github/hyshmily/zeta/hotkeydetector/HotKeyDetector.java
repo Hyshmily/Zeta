@@ -61,7 +61,7 @@ public class HotKeyDetector {
    * Receives keys that newly enter the TopK set. Registered by the cache layer;
    * the detector itself stays independent of the cache.
    */
-  private volatile Consumer<String> admittedSink;
+  private volatile @Nullable Consumer<String> admittedSink;
 
   /**
    * Creates the detector over the given sketch.
@@ -117,6 +117,21 @@ public class HotKeyDetector {
    */
   public void ingest(Map<String, Long> keyCounts) {
     heavyKeeper.ingestBatch(keyCounts);
+  }
+
+  /**
+   * Ingest one flushed counting batch from the shared access counter's tide, in the counter's flat
+   * structure-of-arrays form — the delivery path this class is wired to.
+   *
+   * <p>The arrays are borrowed over {@code [0, size)}: they are handed to the sketch unexamined
+   * (a null key is skipped rather than failing the flush) and must not be mutated or retained.
+   *
+   * @param keys   the batch's keys, valid over {@code [0, size)}
+   * @param counts the parallel counts, valid over {@code [0, size)}
+   * @param size   the number of valid entries
+   */
+  public void ingest(String[] keys, long[] counts, int size) {
+    heavyKeeper.ingestBatch(keys, counts, size);
   }
 
   /**

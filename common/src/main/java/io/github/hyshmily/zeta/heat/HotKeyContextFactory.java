@@ -21,7 +21,6 @@ import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.QuietCache;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import io.github.hyshmily.zeta.policy.ResolvedNamespacePolicy;
@@ -239,7 +238,7 @@ record DefaultContext(
    * access; {@code null} when absent or past its hard deadline.
    */
   private @Nullable CacheEntry liveResident(String key) {
-    CacheEntry resident = QuietCache.getIfPresent(cache.table(), key);
+    CacheEntry resident = cache.table().policy().getIfPresentQuietly(key);
     return ttlPolicy.isLive(resident) ? resident : null;
   }
 

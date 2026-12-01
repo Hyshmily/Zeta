@@ -67,19 +67,6 @@ class HeavyKeeperTest {
   }
 
   /**
-   * Verifies that the constructor rejects zero or negative values for topK.
-   */
-  @Test
-  void constructor_shouldRejectInvalidK() {
-    assertThatThrownBy(() -> new HeavyKeeper(0, WIDTH, DEPTH, DECAY, MIN_COUNT, 10_000, 3, false)).isInstanceOf(
-      IllegalArgumentException.class
-    );
-    assertThatThrownBy(() -> new HeavyKeeper(-1, WIDTH, DEPTH, DECAY, MIN_COUNT, 10_000, 3, false)).isInstanceOf(
-      IllegalArgumentException.class
-    );
-  }
-
-  /**
    * Verifies that adding a single key with sufficient add marks it as hot.
    */
   @Test
@@ -280,11 +267,6 @@ class HeavyKeeperTest {
     executor.shutdown();
     assertThat(errors.get()).isZero();
     assertThat(keeper.total()).isEqualTo((long) threadCount * iterations);
-  }
-
-  @Test
-  void addDirect_shouldThrowOnNullKey() {
-    assertThatThrownBy(() -> keeper.addDirect(null, 1)).isInstanceOf(NullPointerException.class);
   }
 
   @Test

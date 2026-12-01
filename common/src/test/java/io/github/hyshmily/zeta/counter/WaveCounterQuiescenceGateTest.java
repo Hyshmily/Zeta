@@ -41,11 +41,26 @@ import org.junit.jupiter.api.Test;
  */
 class WaveCounterQuiescenceGateTest {
 
+  /** Resolves a field on the type or any superclass (the cache-line pads split the field blocks). */
+  private static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
+    for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+      try {
+        Field field = c.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+      } catch (NoSuchFieldException ignored) {
+        // walk up
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
   private static boolean readFlag(WaveCounter c) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("coldWriteSeen");
+      Object reservoir = declaredField(WaveCounter.class, "reservoir").get(c);
+      Field f = reservoir.getClass().getDeclaredField("coldWriteSeen");
       f.setAccessible(true);
-      return (boolean) f.get(c);
+      return (boolean) f.get(reservoir);
     } catch (ReflectiveOperationException e) {
       throw new RuntimeException(e);
     }
@@ -64,10 +79,10 @@ class WaveCounterQuiescenceGateTest {
 
   private static void markHot(WaveCounter c, String key) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("beacon");
+      Field f = declaredField(WaveCounter.class, "beacon");
       f.setAccessible(true);
       long[] beacon = (long[]) f.get(c);
-      Field m = WaveCounter.class.getDeclaredField("beaconMask");
+      Field m = declaredField(WaveCounter.class, "beaconMask");
       m.setAccessible(true);
       int mask = (int) m.get(c);
       int h = mixHash(key.hashCode());
@@ -97,7 +112,7 @@ class WaveCounterQuiescenceGateTest {
 
   @Test
   void coldMiss_shouldSetFlag() {
-    WaveCounter c = new WaveCounter((m, windowMs) -> {});
+    WaveCounter c = new WaveCounter(m -> {});
     assertThat(readFlag(c)).isFalse();
     c.count("cold-0", 1);
     assertThat(readFlag(c)).isTrue();
@@ -106,7 +121,7 @@ class WaveCounterQuiescenceGateTest {
 
   @Test
   void hotLocalAccumulation_shouldNotSetFlag() {
-    WaveCounter c = new WaveCounter((m, windowMs) -> {});
+    WaveCounter c = new WaveCounter(m -> {});
     markHot(c, "hot-key");
     c.count("hot-key", 1);
     c.count("hot-key", 1);
@@ -119,21 +134,20 @@ class WaveCounterQuiescenceGateTest {
   }
 
   /**
-   * A hot-path MERGE marks the flag: once hot data is drained into the
-   * shared table its entries are visible to cold hit-writers, whose adds
-   * need the window's bound.  The local map fills at {@code opMaxCount}
-   * distinct keys (128), so the 128th add triggers the discharge.
+   * A sticky-full map keeps its claims on the write thread: the local map fills at
+   * {@code opMaxCount} distinct keys (256) and no bulk merge runs on the counted op, so nothing is
+   * visible to cold hit-writers until the tide drains the residual.
    */
   @Test
-  void hotMerge_shouldSetFlag() {
-    WaveCounter c = new WaveCounter((m, windowMs) -> {});
-    for (int i = 0; i < 128; i++) {
+  void hotFullMap_shouldBypassInsteadOfMergingOnTheWritePath() {
+    WaveCounter c = new WaveCounter(m -> {});
+    for (int i = 0; i < 256; i++) {
       markHot(c, "hot-" + i);
     }
-    for (int i = 0; i < 128; i++) {
+    for (int i = 0; i < 256; i++) {
       c.count("hot-" + i, 1);
     }
-    assertThat(readFlag(c)).isTrue();
+    assertThat(readFlag(c)).as("a full local map no longer merges on the counted op").isFalse();
     invokeDeliver(c);
     assertThat(readFlag(c)).isFalse();
     c.destroy();
@@ -143,7 +157,7 @@ class WaveCounterQuiescenceGateTest {
   void capacityDrop_shouldLeaveFlagUntouched() {
     ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
     try {
-      WaveCounter c = new WaveCounter((m, windowMs) -> {}, 1, sched, WaveCounter.DEFAULT_DELIVER_INTERVAL_MS);
+      WaveCounter c = new WaveCounter(m -> {}, 1, sched, WaveCounter.DEFAULT_DELIVER_INTERVAL_MS);
       c.count("a", 1);
       assertThat(readFlag(c)).isTrue();
       // Reach capacity: a new key past the cap must be dropped without
@@ -158,7 +172,7 @@ class WaveCounterQuiescenceGateTest {
 
   @Test
   void tide_shouldCaptureAndClearFlag() {
-    WaveCounter c = new WaveCounter((m, windowMs) -> {});
+    WaveCounter c = new WaveCounter(m -> {});
     c.count("cold-0", 1);
     assertThat(readFlag(c)).isTrue();
     invokeDeliver(c);
@@ -168,7 +182,7 @@ class WaveCounterQuiescenceGateTest {
 
   @Test
   void idleTides_shouldKeepFlagCleared() {
-    WaveCounter c = new WaveCounter((m, windowMs) -> {});
+    WaveCounter c = new WaveCounter(m -> {});
     invokeDeliver(c);
     assertThat(readFlag(c)).isFalse();
     invokeDeliver(c);
@@ -188,7 +202,7 @@ class WaveCounterQuiescenceGateTest {
   @Test
   void hotRacing_shouldBeExactUnderSkippedWindow() throws Exception {
     List<Map<String, Long>> captured = new ArrayList<>();
-    WaveCounter c = new WaveCounter((batch, windowMs) -> captured.add(batch));
+    WaveCounter c = new WaveCounter(batch -> captured.add(batch.toMap()));
     for (int i = 0; i < 32; i++) {
       markHot(c, "hot-" + i);
     }
@@ -252,7 +266,7 @@ class WaveCounterQuiescenceGateTest {
   @Test
   void coldRacingWithIdleGaps_shouldStayWithinApproximateWindow() throws Exception {
     List<Map<String, Long>> captured = new ArrayList<>();
-    WaveCounter c = new WaveCounter((batch, windowMs) -> captured.add(batch));
+    WaveCounter c = new WaveCounter(batch -> captured.add(batch.toMap()));
     Thread deliverer = new Thread(() -> {
       try {
         while (!Thread.currentThread().isInterrupted()) {

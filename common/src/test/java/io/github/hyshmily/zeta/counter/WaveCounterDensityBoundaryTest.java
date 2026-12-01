@@ -39,11 +39,25 @@ import org.junit.jupiter.api.Test;
  */
 class WaveCounterDensityBoundaryTest {
 
+  /** Resolves a field on the type or any superclass (the cache-line pads split the field blocks). */
+  private static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
+    for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+      try {
+        Field field = c.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+      } catch (NoSuchFieldException ignored) {
+        // walk up
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
   private WaveCounter counter;
 
   @BeforeEach
   void setUp() {
-    counter = new WaveCounter((ignored, windowMs) -> {});
+    counter = new WaveCounter(ignored -> {});
   }
 
   /**
@@ -203,10 +217,10 @@ class WaveCounterDensityBoundaryTest {
   }
 
   private static boolean isBeaconMember(WaveCounter c, String key) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(c);
-    Field m = WaveCounter.class.getDeclaredField("beaconMask");
+    Field m = declaredField(WaveCounter.class, "beaconMask");
     m.setAccessible(true);
     int mask = (int) m.get(c);
     int h = mixHash(key.hashCode());
@@ -220,7 +234,7 @@ class WaveCounterDensityBoundaryTest {
   }
 
   private static int activeBeaconSize(WaveCounter c) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(c);
     int active = 0;

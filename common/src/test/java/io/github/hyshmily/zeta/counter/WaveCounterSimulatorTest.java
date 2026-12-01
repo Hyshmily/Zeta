@@ -38,6 +38,20 @@ import org.junit.jupiter.api.Test;
  */
 class WaveCounterSimulatorTest {
 
+  /** Resolves a field on the type or any superclass (the cache-line pads split the field blocks). */
+  private static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
+    for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+      try {
+        Field field = c.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+      } catch (NoSuchFieldException ignored) {
+        // walk up
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
   private static final int HOT_LIMIT = 1024;
   private static final int BURST_KEYS = 25_000; // > EARLY_TIDE_THRESHOLD_KEYS (20k) → 50ms
   private static final int NOISE_KEYS = 1_000;
@@ -89,7 +103,7 @@ class WaveCounterSimulatorTest {
 
   private void newCounter() {
     batches = new ArrayList<>();
-    counter = new WaveCounter((batch, windowMs) -> batches.add(batch));
+    counter = new WaveCounter(batch -> batches.add(batch.toMap()));
   }
 
   // ---------------- workload 1: stable Zipfian universe ----------------
@@ -299,7 +313,7 @@ class WaveCounterSimulatorTest {
   }
 
   private static Object fieldOf(WaveCounter c, String name) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField(name);
+    Field f = declaredField(WaveCounter.class, name);
     f.setAccessible(true);
     return f.get(c);
   }
@@ -313,7 +327,7 @@ class WaveCounterSimulatorTest {
    */
   private static void invokeDeliver(WaveCounter c) {
     try {
-      Field lastSnapshot = WaveCounter.class.getDeclaredField("lastSnapshotAtMs");
+      Field lastSnapshot = declaredField(WaveCounter.class, "lastSnapshotAtMs");
       lastSnapshot.setAccessible(true);
       lastSnapshot.setLong(c, TimeSource.monotonicMillis() - SIMULATED_WINDOW_MS);
       Method m = WaveCounter.class.getDeclaredMethod("tide");

@@ -36,6 +36,20 @@ import org.junit.jupiter.api.Test;
  */
 class WaveCounterDecayPeriodTest {
 
+  /** Resolves a field on the type or any superclass (the cache-line pads split the field blocks). */
+  private static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
+    for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+      try {
+        Field field = c.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+      } catch (NoSuchFieldException ignored) {
+        // walk up
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
   private List<Map<String, Long>> batches;
   private WaveCounter.BatchConsumer consumer;
   private WaveCounter counter;
@@ -43,7 +57,7 @@ class WaveCounterDecayPeriodTest {
   @BeforeEach
   void setUp() {
     batches = new ArrayList<>();
-    consumer = (batch, windowMs) -> batches.add(batch);
+    consumer = batch -> batches.add(batch.toMap());
     counter = new WaveCounter(consumer);
   }
 
@@ -162,10 +176,10 @@ class WaveCounterDecayPeriodTest {
   }
 
   private static boolean isBeaconMember(WaveCounter c, String key) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(c);
-    Field m = WaveCounter.class.getDeclaredField("beaconMask");
+    Field m = declaredField(WaveCounter.class, "beaconMask");
     m.setAccessible(true);
     int mask = (int) m.get(c);
     int h = mixHash(key.hashCode());
@@ -180,7 +194,7 @@ class WaveCounterDecayPeriodTest {
 
   /** Write seed 2 to both role evidences of the key's two rooms. */
   private static void markHot(WaveCounter c, String key) throws Exception {
-    Field m = WaveCounter.class.getDeclaredField("beaconMask");
+    Field m = declaredField(WaveCounter.class, "beaconMask");
     m.setAccessible(true);
     int mask = (int) m.get(c);
     int h = mixHash(key.hashCode());
@@ -190,7 +204,7 @@ class WaveCounterDecayPeriodTest {
 
   /** Write a 2-bit role evidence (0-3) at the given offset of the room. */
   private static void setRole(WaveCounter c, int bit, int offset, int value) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(c);
     int idx = bit >>> 4;
@@ -199,20 +213,24 @@ class WaveCounterDecayPeriodTest {
   }
 
   private static int countActive(WaveCounter c) throws Exception {
-    Method m = WaveCounter.class.getDeclaredMethod("countActive", int.class);
-    m.setAccessible(true);
-    return (int) m.invoke(c, 1);
-  }
-
-  private static int decayCounts(WaveCounter c) throws Exception {
-    Method m = WaveCounter.class.getDeclaredMethod("decayCounts");
+    Method m = WaveCounter.class.getDeclaredMethod("countActive");
     m.setAccessible(true);
     return (int) m.invoke(c);
   }
 
+  private static int decayCounts(WaveCounter c) throws Exception {
+    Class<?> passType = Class.forName("io.github.hyshmily.zeta.counter.WaveCounter$PromotionPass");
+    var ctor = passType.getDeclaredConstructor();
+    ctor.setAccessible(true);
+    Object pass = ctor.newInstance();
+    Method m = WaveCounter.class.getDeclaredMethod("decayCounts", passType);
+    m.setAccessible(true);
+    return (int) m.invoke(c, pass);
+  }
+
   /** Ground truth: manual scan of the add lanes (mirrors decayCounts' consumers). */
   private static int activeBeaconSize(WaveCounter c) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(c);
     int active = 0;
@@ -237,7 +255,7 @@ class WaveCounterDecayPeriodTest {
   }
 
   private static int sweepCountdownOf(WaveCounter c) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("sweepCountdown");
+    Field f = declaredField(WaveCounter.class, "sweepCountdown");
     f.setAccessible(true);
     return f.getInt(c);
   }

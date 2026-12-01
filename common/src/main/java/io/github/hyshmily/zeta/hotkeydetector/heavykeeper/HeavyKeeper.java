@@ -182,7 +182,8 @@ public class HeavyKeeper implements TopK {
    * @param windowCount           time windows per slot (at least 2; rounded up to a power of two)
    * @param autoAlignWidth        {@code true} to round {@code width} up to a power of two for
    *                              bitmask indexing
-   * @throws IllegalArgumentException if any parameter violates bounds or geometry overflows
+   * @throws IllegalArgumentException if the sketch geometry overflows or the auto-aligned width
+   *                                  exceeds {@link #MAX_AUTO_ALIGN_WIDTH}
    */
   public HeavyKeeper(
     int k,
@@ -194,8 +195,6 @@ public class HeavyKeeper implements TopK {
     int windowCount,
     boolean autoAlignWidth
   ) {
-    validateConfig(k, width, depth, decay, minCount, expelledQueueCapacity, windowCount);
-
     if (autoAlignWidth && !isPowerOfTwo(width)) {
       Assert.isTrue(
         width <= MAX_AUTO_ALIGN_WIDTH,
@@ -269,13 +268,9 @@ public class HeavyKeeper implements TopK {
    * @param key   the non-null key to record
    * @param delta the access count to add
    * @return the {@link AddResult} describing hot-key status and any evicted key
-   * @throws NullPointerException if {@code key} is {@code null}
    */
   @Override
   public AddResult addDirect(String key, long delta) {
-    if (key == null) {
-      throw new NullPointerException("key must not be null");
-    }
     if (delta <= 0L) {
       return AddResult.cold();
     }
@@ -299,6 +294,35 @@ public class HeavyKeeper implements TopK {
       String key = entry.getKey();
       Long delta = entry.getValue();
       if (key == null || delta == null || delta <= 0L) {
+        continue;
+      }
+      long increment = saturateIncrement(delta);
+      batchTotal += increment;
+      addOne(key, increment, false);
+    }
+    if (batchTotal > 0L) {
+      total.add(batchTotal);
+    }
+  }
+
+  /**
+   * Ingests a batch already in flat structure-of-arrays form, without boxing or a per-key lookup
+   * in a hash table. Null keys and non-positive deltas are skipped; the batch sum is folded into
+   * one {@link #total} update.
+   *
+   * @param keys   the batch's keys, valid over {@code [0, size)}
+   * @param counts the parallel counts, valid over {@code [0, size)}
+   * @param size   the number of valid entries
+   */
+  public void ingestBatch(String[] keys, long[] counts, int size) {
+    if (keys == null || counts == null || size <= 0) {
+      return;
+    }
+    long batchTotal = 0L;
+    for (int i = 0; i < size; i++) {
+      String key = keys[i];
+      long delta = counts[i];
+      if (key == null || delta <= 0L) {
         continue;
       }
       long increment = saturateIncrement(delta);
@@ -1010,36 +1034,6 @@ public class HeavyKeeper implements TopK {
     } catch (RuntimeException e) {
       log.debug("Admission listener failed for key={}: {}", key, e.toString());
     }
-  }
-
-  /**
-   * Validates raw constructor parameters before alignment and allocation.
-   *
-   * @param k                     Top-K capacity
-   * @param width                 sketch width
-   * @param depth                 sketch depth
-   * @param decay                 collision-decay base
-   * @param minCount              admission floor
-   * @param expelledQueueCapacity expelled queue capacity
-   * @param windowCount           window ring depth
-   * @throws IllegalArgumentException if any parameter is out of range
-   */
-  private static void validateConfig(
-    int k,
-    int width,
-    int depth,
-    double decay,
-    int minCount,
-    int expelledQueueCapacity,
-    int windowCount
-  ) {
-    Assert.isTrue(k > 0, "k must be > 0, but got: " + k);
-    Assert.isTrue(width > 0, "width must be > 0, but got: " + width);
-    Assert.isTrue(depth > 0, "depth must be > 0, but got: " + depth);
-    Assert.isTrue(decay >= 0.0d && decay <= 1.0d, "decay must be in [0.0, 1.0], but got: " + decay);
-    Assert.isTrue(minCount >= 0, "minCount must be >= 0, but got: " + minCount);
-    Assert.isTrue(windowCount >= 2, "windowCount must be >= 2, but got: " + windowCount);
-    Assert.isTrue(expelledQueueCapacity > 0, "expelledQueueCapacity must be > 0, but got: " + expelledQueueCapacity);
   }
 
   /**

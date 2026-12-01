@@ -52,6 +52,20 @@ import org.junit.jupiter.api.Test;
  */
 class WaveCounterDrainRaceTest {
 
+  /** Resolves a field on the type or any superclass (the cache-line pads split the field blocks). */
+  private static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
+    for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+      try {
+        Field field = c.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+      } catch (NoSuchFieldException ignored) {
+        // walk up
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
   private List<Map<String, Long>> batches;
   private WaveCounter.BatchConsumer consumer;
   private WaveCounter counter;
@@ -59,7 +73,7 @@ class WaveCounterDrainRaceTest {
   @BeforeEach
   void setUp() {
     batches = new ArrayList<>();
-    consumer = (batch, windowMs) -> batches.add(batch);
+    consumer = batch -> batches.add(batch.toMap());
     counter = new WaveCounter(consumer);
   }
 
@@ -189,15 +203,17 @@ class WaveCounterDrainRaceTest {
       () -> {
         try {
           start.await();
-          ConcurrentHashMap<String, java.util.concurrent.atomic.LongAdder> table = reservoirMap(counter);
+          Object reservoir = reservoirOf(counter);
           Method drain = null;
           while (done.getCount() > 1) {
             for (Object ceils : registry(counter).values()) {
               if (drain == null || drain.getDeclaringClass() != ceils.getClass()) {
-                drain = ceils.getClass().getDeclaredMethod("tryDrainInto", WaveCounter.class, ConcurrentHashMap.class);
+                drain = ceils
+                  .getClass()
+                  .getDeclaredMethod("tryDrainInto", WaveCounter.class, WaveCounter.Reservoir.class);
                 drain.setAccessible(true);
               }
-              drain.invoke(ceils, counter, table);
+              drain.invoke(ceils, counter, reservoir);
             }
           }
         } catch (Throwable e) {
@@ -245,10 +261,10 @@ class WaveCounterDrainRaceTest {
   /** Write both beacon rooms (mirrors production's promotion). */
   private static void markHot(WaveCounter c, String key) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("beacon");
+      Field f = declaredField(WaveCounter.class, "beacon");
       f.setAccessible(true);
       long[] beacon = (long[]) f.get(c);
-      Field m = WaveCounter.class.getDeclaredField("beaconMask");
+      Field m = declaredField(WaveCounter.class, "beaconMask");
       m.setAccessible(true);
       int mask = (int) m.get(c);
       Method mix = WaveCounter.class.getDeclaredMethod("mixHash", int.class);
@@ -268,7 +284,7 @@ class WaveCounterDrainRaceTest {
   @SuppressWarnings("unchecked")
   private static ConcurrentHashMap<Thread, Object> registry(WaveCounter c) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("hotRegistry");
+      Field f = declaredField(WaveCounter.class, "hotRegistry");
       f.setAccessible(true);
       return (ConcurrentHashMap<Thread, Object>) f.get(c);
     } catch (ReflectiveOperationException e) {
@@ -279,7 +295,7 @@ class WaveCounterDrainRaceTest {
   @SuppressWarnings("unchecked")
   private static ConcurrentLinkedQueue<Object> pool(WaveCounter c) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("ceilPool");
+      Field f = declaredField(WaveCounter.class, "ceilPool");
       f.setAccessible(true);
       return (ConcurrentLinkedQueue<Object>) f.get(c);
     } catch (ReflectiveOperationException e) {
@@ -287,13 +303,16 @@ class WaveCounterDrainRaceTest {
     }
   }
 
+  /** The current reservoir (the deliverer's drain target). */
+  private static WaveCounter.Reservoir reservoirOf(WaveCounter c) throws Exception {
+    return (WaveCounter.Reservoir) declaredField(WaveCounter.class, "reservoir").get(c);
+  }
+
   /** The current shared accumulation table (the deliverer's drain target). */
   @SuppressWarnings("unchecked")
   private static ConcurrentHashMap<String, java.util.concurrent.atomic.LongAdder> reservoirMap(WaveCounter c)
     throws Exception {
-    Field reservoir = WaveCounter.class.getDeclaredField("reservoir");
-    reservoir.setAccessible(true);
-    Object r = reservoir.get(c);
+    Object r = reservoirOf(c);
     Field map = r.getClass().getDeclaredField("map");
     map.setAccessible(true);
     return (ConcurrentHashMap<String, java.util.concurrent.atomic.LongAdder>) map.get(r);

@@ -44,6 +44,20 @@ import org.junit.jupiter.api.Test;
  */
 class WaveCounterRecyclingTest {
 
+  /** Resolves a field on the type or any superclass (the cache-line pads split the field blocks). */
+  private static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
+    for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+      try {
+        Field field = c.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+      } catch (NoSuchFieldException ignored) {
+        // walk up
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
   private List<Map<String, Long>> batches;
   private WaveCounter.BatchConsumer consumer;
   private WaveCounter counter;
@@ -51,7 +65,7 @@ class WaveCounterRecyclingTest {
   @BeforeEach
   void setUp() {
     batches = new ArrayList<>();
-    consumer = (batch, windowMs) -> batches.add(batch);
+    consumer = batch -> batches.add(batch.toMap());
     counter = new WaveCounter(consumer);
   }
 
@@ -98,7 +112,7 @@ class WaveCounterRecyclingTest {
   void capacityGuard_approximateSize_shouldDropNewColdKeys() throws Exception {
     List<Map<String, Long>> captured = new ArrayList<>();
     WaveCounter c = new WaveCounter(
-      (batch, windowMs) -> captured.add(batch),
+      batch -> captured.add(batch.toMap()),
       3,
       null,
       WaveCounter.DEFAULT_DELIVER_INTERVAL_MS
@@ -211,7 +225,7 @@ class WaveCounterRecyclingTest {
    * Count of live 4-bit counting rooms (>= 1) — mirrors decayCounts().
    */
   private static int activeBeaconSize(WaveCounter c) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(c);
     int active = 0;
@@ -330,7 +344,7 @@ class WaveCounterRecyclingTest {
    */
   @Test
   void decay_swar_matchesPerLaneLadder() throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(counter);
     long word = 0;
@@ -342,9 +356,12 @@ class WaveCounterRecyclingTest {
     word |= 2L << 10; // room 2 trace: 2 → 1
     beacon[0] = word;
 
-    Method m = WaveCounter.class.getDeclaredMethod("decayCounts");
+    Class<?> passType = Class.forName("io.github.hyshmily.zeta.counter.WaveCounter$PromotionPass");
+    var ctor = passType.getDeclaredConstructor();
+    ctor.setAccessible(true);
+    Method m = WaveCounter.class.getDeclaredMethod("decayCounts", passType);
     m.setAccessible(true);
-    int active = (int) m.invoke(counter);
+    int active = (int) m.invoke(counter, ctor.newInstance());
 
     // rooms 0 (add 3→1) and 1 (add 2→1) live; room 2 (add 1→0) freed
     assertThat(active).as("post-decay active rooms").isEqualTo(2);
@@ -417,8 +434,7 @@ class WaveCounterRecyclingTest {
 
   /**
    * The final drain destroy() uses: {@code Ceils.drainFinal} merges the writer's published delta
-   * into the shared table and advances the drain baseline, so a second drain — and the tide's
-   * {@code hasPendingUpdates} skip test — sees nothing pending.
+   * into the shared table and advances the drain baseline, so a second drain merges nothing.
    */
   @Test
   void drainFinal_shouldMergeResidualAndComplete() throws Exception {
@@ -436,14 +452,13 @@ class WaveCounterRecyclingTest {
 
     @SuppressWarnings("unchecked")
     ConcurrentHashMap<String, LongAdder> table = reservoirMap(counter);
-    Method m = ceils.getClass().getDeclaredMethod("drainFinal", WaveCounter.class, ConcurrentHashMap.class);
+    Method m = ceils.getClass().getDeclaredMethod("drainFinal", WaveCounter.class, WaveCounter.Reservoir.class);
     m.setAccessible(true);
-    m.invoke(ceils, counter, table);
+    m.invoke(ceils, counter, reservoirOf(counter));
 
     assertThat(table.get("k").sum()).as("drainFinal merges the residual into the shared table").isEqualTo(1);
-    Method pending = ceils.getClass().getDeclaredMethod("hasPendingUpdates");
-    pending.setAccessible(true);
-    assertThat((boolean) pending.invoke(ceils)).as("baseline advanced to the published sequence").isFalse();
+    m.invoke(ceils, counter, reservoirOf(counter));
+    assertThat(table.get("k").sum()).as("the advanced baseline prevents a second merge").isEqualTo(1);
   }
 
   /**
@@ -463,26 +478,54 @@ class WaveCounterRecyclingTest {
     Object ceils = registry.get(Thread.currentThread());
     assertThat(ceils).as("current writer must be registered").isNotNull();
 
-    Field sizeField = ceils.getClass().getDeclaredField("size");
-    sizeField.setAccessible(true);
+    Field sizeField = ceilsField(ceils.getClass(), "size");
     int claimedSlots = (int) sizeField.get(ceils);
     assertThat(claimedSlots).as("precondition: local map non-empty").isPositive();
 
     @SuppressWarnings("unchecked")
     ConcurrentHashMap<String, LongAdder> table = reservoirMap(counter);
-    Method m = ceils.getClass().getDeclaredMethod("tryDrainInto", WaveCounter.class, ConcurrentHashMap.class);
+    Method m = ceils.getClass().getDeclaredMethod("tryDrainInto", WaveCounter.class, WaveCounter.Reservoir.class);
     m.setAccessible(true);
-    assertThat((boolean) m.invoke(ceils, counter, table)).as("tryLock drain should succeed").isTrue();
+    assertThat((boolean) m.invoke(ceils, counter, reservoirOf(counter))).as("tryLock drain should succeed").isTrue();
 
     assertThat(table.get("k").sum()).as("drained hot add must reach the shared table").isEqualTo(3);
-    Method pending = ceils.getClass().getDeclaredMethod("hasPendingUpdates");
-    pending.setAccessible(true);
-    assertThat((boolean) pending.invoke(ceils)).as("nothing pending after the drain").isFalse();
     assertThat((int) sizeField.get(ceils)).as("a drain keeps the writer's claimed slot").isEqualTo(claimedSlots);
 
     // A second drain must not merge the same delta twice.
-    assertThat((boolean) m.invoke(ceils, counter, table)).isTrue();
+    assertThat((boolean) m.invoke(ceils, counter, reservoirOf(counter))).isTrue();
     assertThat(table.get("k").sum()).as("the baseline prevents a double merge").isEqualTo(3);
+  }
+
+  /**
+   * Sticky-full reclaim: a map whose claimed slots stopped earning is handed back to its owner. The
+   * deliverer only raises {@code resetRequested}; the owner clears the map on its next slow-path
+   * add, so the write path never pays the bulk wipe.
+   */
+  @Test
+  void staleSet_shouldBeReclaimedByItsOwner() throws Exception {
+    markHot(counter, "k");
+    counter.count("k", 1);
+    @SuppressWarnings("unchecked")
+    ConcurrentHashMap<Thread, Object> registry = (ConcurrentHashMap<Thread, Object>) registryField(counter).get(
+      counter
+    );
+    Object ceils = registry.get(Thread.currentThread());
+    assertThat(ceils).as("the writing thread owns a local map").isNotNull();
+    Method requested = ceils.getClass().getDeclaredMethod("isResetRequested");
+    requested.setAccessible(true);
+    assertThat((boolean) requested.invoke(ceils)).as("a fresh map is not asked to reset").isFalse();
+
+    // One tide merges the residual; the next sees every slot untouched and asks for the map back.
+    invokeDeliver(counter);
+    invokeDeliver(counter);
+    assertThat((boolean) requested.invoke(ceils)).as("an idle claimed slot is stale").isTrue();
+
+    markHot(counter, "k2");
+    counter.count("k2", 1);
+    assertThat((boolean) requested.invoke(ceils)).as("the owner cleared the request").isFalse();
+    assertThat((int) ceilsField(ceils.getClass(), "size").get(ceils))
+      .as("the map was reclaimed before the claim")
+      .isEqualTo(1);
   }
 
   /**
@@ -552,7 +595,7 @@ class WaveCounterRecyclingTest {
   void capacityGuard_overshoot_admitsNewKeysWithinHeadroom() throws Exception {
     List<Map<String, Long>> captured = new ArrayList<>();
     WaveCounter c = new WaveCounter(
-      (batch, windowMs) -> captured.add(batch),
+      batch -> captured.add(batch.toMap()),
       100,
       null,
       WaveCounter.DEFAULT_DELIVER_INTERVAL_MS
@@ -565,7 +608,7 @@ class WaveCounterRecyclingTest {
 
     captured.clear();
     WaveCounter c2 = new WaveCounter(
-      (batch, windowMs) -> captured.add(batch),
+      batch -> captured.add(batch.toMap()),
       100,
       null,
       WaveCounter.DEFAULT_DELIVER_INTERVAL_MS
@@ -607,28 +650,44 @@ class WaveCounterRecyclingTest {
   }
 
   private static Object governorOf(WaveCounter c) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("moonsTidalForce");
+    Field f = declaredField(WaveCounter.class, "moonsTidalForce");
     f.setAccessible(true);
     return f.get(c);
   }
 
   private static java.lang.reflect.Field poolField(WaveCounter c) throws Exception {
-    java.lang.reflect.Field f = WaveCounter.class.getDeclaredField("ceilPool");
+    java.lang.reflect.Field f = declaredField(WaveCounter.class, "ceilPool");
     f.setAccessible(true);
     return f;
   }
 
   private static java.lang.reflect.Field registryField(WaveCounter c) throws Exception {
-    java.lang.reflect.Field f = WaveCounter.class.getDeclaredField("hotRegistry");
+    java.lang.reflect.Field f = declaredField(WaveCounter.class, "hotRegistry");
     f.setAccessible(true);
     return f;
   }
 
+  private static WaveCounter.Reservoir reservoirOf(WaveCounter counter) throws Exception {
+    return (WaveCounter.Reservoir) declaredField(WaveCounter.class, "reservoir").get(counter);
+  }
+
+  /** Resolves a field on the nested class or any superclass (the cache-line pads split the zones). */
+  private static Field ceilsField(Class<?> type, String name) throws NoSuchFieldException {
+    for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+      try {
+        Field field = c.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+      } catch (NoSuchFieldException ignored) {
+        // walk up
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
   @SuppressWarnings("unchecked")
   private static ConcurrentHashMap<String, LongAdder> reservoirMap(WaveCounter counter) throws Exception {
-    java.lang.reflect.Field reservoirField = WaveCounter.class.getDeclaredField("reservoir");
-    reservoirField.setAccessible(true);
-    Object reservoir = reservoirField.get(counter);
+    Object reservoir = reservoirOf(counter);
     java.lang.reflect.Field mapField = reservoir.getClass().getDeclaredField("map");
     mapField.setAccessible(true);
     return (ConcurrentHashMap<String, LongAdder>) mapField.get(reservoir);
@@ -689,10 +748,10 @@ class WaveCounterRecyclingTest {
 
   private static boolean isBeaconMember(WaveCounter c, String key) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("beacon");
+      Field f = declaredField(WaveCounter.class, "beacon");
       f.setAccessible(true);
       long[] beacon = (long[]) f.get(c);
-      Field m = WaveCounter.class.getDeclaredField("beaconMask");
+      Field m = declaredField(WaveCounter.class, "beaconMask");
       m.setAccessible(true);
       int mask = (int) m.get(c);
       int h = mixHash(key.hashCode());
@@ -710,7 +769,7 @@ class WaveCounterRecyclingTest {
 
   /** The two beacon rooms ({@code bit1}, {@code bit2}) a key maps to. */
   private static int[] beaconRooms(WaveCounter c, String key) throws Exception {
-    Field m = WaveCounter.class.getDeclaredField("beaconMask");
+    Field m = declaredField(WaveCounter.class, "beaconMask");
     m.setAccessible(true);
     int mask = (int) m.get(c);
     int h = mixHash(key.hashCode());
@@ -719,7 +778,7 @@ class WaveCounterRecyclingTest {
 
   /** Write a 2-bit role evidence (0-3) at the given offset of the room. */
   private static void setRole(WaveCounter c, int bit, int offset, int value) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(c);
     int idx = bit >>> 4;
@@ -729,7 +788,7 @@ class WaveCounterRecyclingTest {
 
   /** Read a 2-bit role evidence at the given offset of the room. */
   private static int getRole(WaveCounter c, int bit, int offset) throws Exception {
-    Field f = WaveCounter.class.getDeclaredField("beacon");
+    Field f = declaredField(WaveCounter.class, "beacon");
     f.setAccessible(true);
     long[] beacon = (long[]) f.get(c);
     return (int) ((beacon[bit >>> 4] >>> (((bit & 15) << 2) + offset)) & 0x3);
@@ -743,10 +802,10 @@ class WaveCounterRecyclingTest {
 
   private static void markHot(WaveCounter c, String key) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("beacon");
+      Field f = declaredField(WaveCounter.class, "beacon");
       f.setAccessible(true);
       long[] beacon = (long[]) f.get(c);
-      Field m = WaveCounter.class.getDeclaredField("beaconMask");
+      Field m = declaredField(WaveCounter.class, "beaconMask");
       m.setAccessible(true);
       int mask = (int) m.get(c);
       int h = mixHash(key.hashCode());

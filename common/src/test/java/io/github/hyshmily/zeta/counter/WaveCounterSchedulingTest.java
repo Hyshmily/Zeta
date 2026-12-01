@@ -44,7 +44,7 @@ class WaveCounterSchedulingTest {
   @BeforeEach
   void setUp() {
     scheduler = new RecordingScheduler();
-    counter = new WaveCounter((ignored, windowMs) -> {}, scheduler);
+    counter = new WaveCounter(ignored -> {}, scheduler);
   }
 
   /**
@@ -90,7 +90,7 @@ class WaveCounterSchedulingTest {
   @Test
   void tideFailure_chainReArmsOnEveryFailure() throws Exception {
     WaveCounter failing = new WaveCounter(
-      (ignored, windowMs) -> {
+      ignored -> {
         throw new IllegalStateException("boom");
       },
       scheduler

@@ -20,45 +20,132 @@
 package io.github.hyshmily.zeta.counter;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.PeriodicScheduler;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.InitializingBean;
-import org.springframework.util.Assert;
-
-import javax.security.auth.Destroyable;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import javax.security.auth.Destroyable;
+import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
+import org.springframework.beans.factory.InitializingBean;
+import org.springframework.util.Assert;
 
 /**
  * Per-key routing counter: aggregates high-frequency single-key increments and delivers them as
- * batched {@code Map<key, add>} snapshots, each paired with the monotonic window it accumulated
- * over (the denominator an arrival-rate controller needs).
+ * flat {@link TideSnapshot}s, each paired with the monotonic window it accumulated over (the
+ * denominator an arrival-rate controller needs).
  *
  * <p>Heat-aware routing (writer-local map for hot keys, direct shared-table increment for cold
  * keys), the exact-versus-approximate precision split, the promotion boundary and floor governor,
  * and the tide pacing are specified in {@code docs/design-decisions.md} (design decisions: counting
- * engine). This class owns the protocol: each {@code Ceils} slot has a single writer, the writer
- * publishes every increment through a monotonic sequence, a drain merges the difference against its
- * private {@code drained[]} baseline without touching the writer's slots, and the table swap is
- * serialized under {@code reservoirGate} and settled by the retired reservoir's in-flight counter.
+ * engine). This class owns the protocol: each {@code Ceils} slot has a single writer, which
+ * publishes a fresh claim with the slot's key, tag and initial count before setting the occupancy
+ * bit, and later increments as opaque stores; a drain merges the difference against its private
+ * {@code drained[]} baseline without touching the writer's slots, and the table rotation retires the
+ * outgoing reservoir through its own in-flight counter so a writer reserves either the outgoing
+ * table (and is waited for) or the fresh one.
  */
+abstract class WaveCounterHotFields {
+
+  /** Routing beacon: 2+2 bit role evidence over {@code hotLimit * 32} rooms, 4 bits per room. */
+  final long[] beacon;
+
+  /** Bit mask of the beacon's power-of-two room space. */
+  final int beaconMask;
+
+  /** Distinct local keys a writer accumulates before its bulk add. */
+  final int opMaxCount;
+
+  /** Maximum number of promoted hot keys. */
+  final int hotLimit;
+
+  /** Cold-path admission ceiling: the capacity plus headroom, or {@link Long#MAX_VALUE}. */
+  final long capacityLimit;
+
+  /** Whether {@link #capacityLimit} bounds admission at all. */
+  final boolean bounded;
+
+  /** Hash-sampling mask of the distinct-key estimate. */
+  final int approxSampleMask;
+
+  /** Add credited to the distinct-key estimate per sampled first insert. */
+  final long approxSampleStep;
+
+  /**
+   * The current accumulation table plus its in-flight merge counter. Replaced wholesale at every
+   * delivery: a writer either reserves on the table it read (and the rotation waits for it) or
+   * observes the replacement and reserves on the fresh table.
+   */
+  @SuppressWarnings("java:S3077")
+  volatile WaveCounter.Reservoir reservoir = new WaveCounter.Reservoir();
+
+  /**
+   * Lifecycle flag: {@code true} after {@link WaveCounter#destroy()}. The fast-path add does not
+   * test it (the local map is thread-private and its counts are dropped with the counter); the slow
+   * path and every deliverer/lifecycle access read it, the count path with the cheapest access mode
+   * that preserves the contract (OPAQUE).
+   */
+  @SuppressWarnings("unused")
+  boolean shutdown;
+
+  WaveCounterHotFields(
+    int opMaxCount,
+    int hotLimit,
+    long capacityLimit,
+    int approxSampleMask,
+    long approxSampleStep,
+    int beaconMask,
+    long[] beacon
+  ) {
+    this.opMaxCount = opMaxCount;
+    this.hotLimit = hotLimit;
+    this.capacityLimit = capacityLimit;
+    this.bounded = capacityLimit != Long.MAX_VALUE;
+    this.approxSampleMask = approxSampleMask;
+    this.approxSampleStep = approxSampleStep;
+    this.beaconMask = beaconMask;
+    this.beacon = beacon;
+  }
+}
+
+/**
+ * 128 bytes of padding after the routing block. HotSpot lays the whole hierarchy out in one pass,
+ * grouping fields by width, so this pad only guarantees that the deliverer's own bookkeeping in the
+ * subclass starts a full line-pair below the block — it does not separate fields of the same width
+ * across the inheritance boundary.
+ */
+@SuppressWarnings("unused")
+abstract class WaveCounterHotPad extends WaveCounterHotFields {
+
+  long p01, p02, p03, p04, p05, p06, p07, p08;
+  long p09, p10, p11, p12, p13, p14, p15, p16;
+
+  WaveCounterHotPad(
+    int opMaxCount,
+    int hotLimit,
+    long capacityLimit,
+    int approxSampleMask,
+    long approxSampleStep,
+    int beaconMask,
+    long[] beacon
+  ) {
+    super(opMaxCount, hotLimit, capacityLimit, approxSampleMask, approxSampleStep, beaconMask, beacon);
+  }
+}
 
 @Slf4j
 @Internal
-public class WaveCounter implements InitializingBean, Destroyable {
+public class WaveCounter extends WaveCounterHotPad implements InitializingBean, Destroyable {
 
   /**
    * Tide-pacer still band (WindowClimber's {@code stableBand}
@@ -210,18 +297,6 @@ public class WaveCounter implements InitializingBean, Destroyable {
   private static final long FLOOD_RATE_PER_SEC = 5_000;
 
   /**
-   * Workload-shift detection threshold (WindowClimber's
-   * {@code RESTART_THRESHOLD}): a single-tide move of the goal metric
-   * (renewal) at or above this announces a regime change — the governor
-   * re-learns its references from here instead of smoothing across the
-   * shift. The renewal is a per-tide ratio (one sample per promoted
-   * tide), noisier than Caffeine's request-aggregated hit rate, so the
-   * parked-state stand-down is the only consumer and the walk/retreat
-   * machinery — which expects renewal swings — is untouched.
-   */
-  private static final double RESTART_THRESHOLD = 0.05;
-
-  /**
    * Accumulated wall time the quiet condition must hold before the bypass
    * engages, and the high-volume condition before the floor returns: a
    * quiet REGIME lasts seconds, not 1-2 tides (at the 50ms burst cadence a
@@ -231,11 +306,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
   private static final long QUIET_CONFIRM_MS = 2_000;
 
   /**
-   * Default number of DISTINCT keys a writer's local map holds before it is bulk-added
-   * into the shared table (a slot-add batch trigger, not an increment add). Half of
+   * Default number of DISTINCT keys a writer's local map holds before it stops claiming: a new key
+   * past this bound bypasses to the shared table once instead of forcing a local wipe. Half of
    * {@link #LOCAL_CAPACITY} keeps the open-addressing probe from filling.
    */
-  public static final int DEFAULT_MAX_OPCOUNT = 128;
+  public static final int DEFAULT_MAX_OPCOUNT = 256;
 
   /**
    * Default maximum number of promoted hot keys. The counting beacon stays L2-resident
@@ -331,7 +406,14 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * Local map capacity (power of two); must be ≥ 2 × opMaxCount so probing never
    * fills it.
    */
-  private static final int LOCAL_CAPACITY = 256;
+  private static final int LOCAL_CAPACITY = 512;
+
+  /**
+   * Slots {@link Ceils#tryDirectHit} walks along the key's own probe chain before it gives up and
+   * consults the shared beacon. Four covers every key this writer claimed at the default load
+   * factor; a longer walk would spend the same L1 compares on keys the caller has never seen.
+   */
+  private static final int DIRECT_PROBE_LIMIT = 4;
 
   /**
    * Absolute floor for promotion: a key is never promoted
@@ -346,9 +428,6 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * floor is adaptive, never above {@link #FLOOR_MAX}.
    */
   private static final int PROMOTION_FLOOR = 10;
-
-  /** Per-stride cap while returning to the probe base. */
-  private static final int STEP_RETURN_MAX = 8;
 
   /**
    * Ceils-pool cap: the maximum number of drained per-writer hot maps
@@ -404,7 +483,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
   /**
    * Beacon decay sweep period (design decisions: counting engine): the halving decay runs once every
    * this many PROMOTED tides; on the intervening tides the evidence freezes
-   * and only the active size is counted (see {@link #countActive(int)}).
+   * and only the active size is counted (see {@link #countActive()}).
    * A period of 2 extends the 2-tide memory to 4 tides — a drifted-away key
    * survives up to three quiet tides before its slots free, which is the
    * designed cost that keeps periodic earners (earn/miss/miss patterns) on
@@ -469,18 +548,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
    */
   private static final int AUDIT_WAIT = 8;
 
-  /**
-   * Access handle for {@link #coldWriteSeen} (opaque read, release write, acquire
-   * read).
-   */
-  private static final VarHandle COLD_WRITE_SEEN;
-
-  /** Access handle for {@link #shutdown} (opaque on the count path). */
+  /** Access handle for the lifecycle flag (opaque on the count path). */
   private static final VarHandle SHUTDOWN;
 
   static {
-    SHUTDOWN = varHandle(WaveCounter.class, "shutdown", boolean.class);
-    COLD_WRITE_SEEN = varHandle(WaveCounter.class, "coldWriteSeen", boolean.class);
+    SHUTDOWN = varHandle(WaveCounterHotFields.class, "shutdown", boolean.class);
   }
 
   /**
@@ -501,7 +573,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
   }
 
   /** Executor for the self-rescheduling tide; shut down only when {@link #ownsScheduler}. */
-  private final ScheduledExecutorService scheduler;
+  private final @Nullable ScheduledExecutorService scheduler;
 
   /**
    * Receives every delivered snapshot; invoked on the deliverer thread, or on the caller's thread
@@ -510,22 +582,17 @@ public class WaveCounter implements InitializingBean, Destroyable {
   private final BatchConsumer batchConsumer;
 
   /**
-   * Distinct local keys (claimed slots) before a bulk add into the shared
-   * table (hot path). A slot-add trigger, not an increment add — see
-   * {@link #DEFAULT_MAX_OPCOUNT}.
-   */
-  private final int opMaxCount;
-
-  /**
-   * Maximum number of promoted hot keys (capped; further promotions are skipped).
-   */
-  private final int hotLimit;
-
-  /**
    * Writer registry for hot local maps, so the deliverer can add residual
    * data of dead writers (detected via {@link Thread#isAlive()}).
    */
   private final ConcurrentHashMap<Thread, Ceils> hotRegistry = new ConcurrentHashMap<>();
+
+  /**
+   * Number of registered writers ({@link #hotRegistry} entries), maintained as its own counter:
+   * {@link ConcurrentHashMap#size()} walks every counter cell, which a per-request thread churn
+   * would pay on every claim. Approximate at the cap — the check precedes the registration.
+   */
+  private final AtomicInteger hotWriterCount = new AtomicInteger();
 
   /**
    * Ceils recycling pool: a dead writer's fully drained map is reset and returned here
@@ -580,18 +647,12 @@ public class WaveCounter implements InitializingBean, Destroyable {
   /**
    * Serializes a whole tide body against {@link #destroy()}. The single-shot chain arms the next
    * tide from inside the running body, so without this lock a tide starting after {@code destroy()}
-   * entered its final drain could overlap the table swap, the promotion state and the consumer
-   * callback. The lock is outer to {@code reservoirGate}, the per-map {@code Ceils.lock} and
-   * {@code tideScheduleGate}, so its acquisition order cannot cycle with them.
+   * entered its final drain could overlap the table rotation, the promotion state and the consumer
+   * callback. The lock is outer to the per-map {@code Ceils.lock} and {@code tideScheduleGate}, so
+   * its acquisition order cannot cycle with them; it also owns {@link #lastSnapshotAtMs} (the
+   * rotation and its timestamp are one step under this lock).
    */
   private final ReentrantLock tideExecutionLock = new ReentrantLock();
-
-  /**
-   * Serializes the shared-table reference capture in {@link #discharge(Ceils)}
-   * against the wholesale swap in {@link #tide()} — a hot add can never
-   * capture the old reference while the deliverer swaps and snapshots it.
-   */
-  private final Object reservoirGate = new Object();
 
   /**
    * Pacing state for the adaptive tide cadence: EWMA-smoothed
@@ -601,69 +662,31 @@ public class WaveCounter implements InitializingBean, Destroyable {
    */
   private final TidePacer pacer = new TidePacer();
 
-  /** Bit mask for the routing beacon (power-of-two size minus one). */
-  private final int beaconMask;
-
   /** Whether this counter created the scheduler and therefore shuts it down in {@link #destroy()}. */
   private final boolean ownsScheduler;
 
-  /**
-   * Quiescence gate: set by every real shared-table insert BEFORE the entry becomes
-   * visible, cleared by the deliverer at table swap. When unset, no insert happened this
-   * cycle — the old table at the swap is empty and nothing can be lost — so the tide
-   * skips the 1 ms window. The store is read-gated (opaque read, then release write):
-   * the flag is monotonic within a cycle, so only the first mark pays. The deliverer
-   * captures and clears it with acquire/release inside the swap's gate.
-   *
-   * <p>Set by the cold-miss insert, every drain/reconcile merge, and the
-   * gate-protected writer-side merges. A hit on an entry inserted by ANY path is a cold
-   * write and needs the same window.
-   */
-  @SuppressWarnings("unused")
-  private boolean coldWriteSeen;
-
-  /**
-   * Lifecycle flag: {@code true} after {@link #destroy()}; new {@code count()} calls
-   * no-op. Read on every count, so it uses the cheapest access mode that preserves the
-   * destroy contract (OPAQUE via {@link #SHUTDOWN}). The contract is eventual
-   * visibility, not ordering; destroy/tide-path accesses stay volatile.
-   */
-  @SuppressWarnings("unused")
-  private boolean shutdown;
-
   /** The single pending one-shot tide. */
   @GuardedBy("tideScheduleGate")
-  private ScheduledFuture<?> pendingTide;
+  private @Nullable ScheduledFuture<?> pendingTide;
 
   /**
-   * Monotonic time of the last table swap (the deliverer and the teardown path;
-   * guarded by {@link #reservoirGate} so the swap and its timestamp are one
-   * atomic step). The delta to the next swap is the window the next snapshot
-   * accumulated over — the rate denominator the feed loop needs. {@code 0} =
-   * no swap yet; the first window falls back to the base.
+   * Monotonic time of the last table rotation (the deliverer and the teardown path, under
+   * {@link #tideExecutionLock}). The delta to the next rotation is the window the next snapshot
+   * accumulated over — the rate denominator the feed loop needs. {@code 0} = no rotation yet; the
+   * first window falls back to the base.
    */
-  @GuardedBy("reservoirGate")
+  @GuardedBy("tideExecutionLock")
   private long lastSnapshotAtMs;
-
-  /**
-   * O(1) distinct-key counter for the cold-path capacity guard; {@code CHM.size()}
-   * walks counter cells on every miss. Incremented once per real first insert into the
-   * current table (cold miss and hot-path drains), reset at every table swap. A separate
-   * {@link AtomicLong} keeps the high-cardinality first-insert write off the cache line holding
-   * the counter's read-only header and hot path fields; opaque reads and reset, release
-   * increment. Single-variable and approximate, so no cross-variable ordering is required.
-   */
-  private final AtomicLong approximateSize = new AtomicLong();
 
   /**
    * Tides until the next beacon decay sweep (design decisions: counting engine): the sweep clock
    * counts down from {@link #DECAY_PERIOD}; the tide on which it reads
    * {@code 1} runs the halving decay and the clock restarts at
    * {@link #DECAY_PERIOD}, and each intervening tide freezes the evidence
-   * and only counts the active size ({@code countActive(1)}). The
+   * and only counts the active size ({@code countActive()}). The
    * clock is advanced by the deliverer once per promoted tide, exactly
-   * where the decay gate chooses {@link #decayCounts()} vs
-   * {@code countActive(1)} — tides that skip the scan (empty,
+   * where the decay gate chooses {@link #decayCounts(PromotionPass)} vs
+   * {@code countActive()} — tides that skip the scan (empty,
    * sub-minimum) freeze the evidence AND do not advance the clock (the
    * decay-gate freeze extends to the sweep clock; design decisions: counting engine). Starts at
    * {@code 1} so the first promoted tide after construction runs the decay.
@@ -671,42 +694,16 @@ public class WaveCounter implements InitializingBean, Destroyable {
   private int sweepCountdown = 1;
 
   /**
-   * Admission ceiling of the cold-path capacity guard: new cold keys are
-   * admitted until the table reaches this many distinct keys. For a positive
-   * configured capacity it is the capacity plus a 10% overshoot headroom; an
-   * unbounded counter stores {@link Long#MAX_VALUE}. The guard exists to bound
-   * memory, not exactness, and the pacer keeps the steady-state reservoir ~5x
-   * below the cap — the headroom absorbs the remaining burst edge so the drop
-   * (whose policy biases against NEW cold keys, the worst case for burst
-   * detection) stays near-unreachable while the memory bound stays O(capacity).
-   * Pre-computed at construction so the miss path pays no per-admission branch
-   * and addition.
-   */
-  private final long capacityLimit;
-
-  /**
-   * Sum of the positive counts in the snapshot built by the last
-   * {@link #tideWatcher()} call (deliverer-only). The snapshot build
-   * dereferences every adder for {@code v.sum()} anyway, so the governor's
-   * volume signal is accumulated there for free instead of a second O(n) pass
-   * over the delivered map in {@link #promote(Map, long)} (the design decisions: counting engine
-   * "one extra O(n) value pass" accepted cost, eliminated). Consumed only by
-   * the immediately following {@code promote} of the same non-empty tide —
-   * an empty-snapshot return never reaches {@code promote}, so the
-   * field is written exactly where a consumer exists. The fold still happens
-   * BEFORE the scan gate in {@code promote} (the volume EWMA must fold on
-   * every non-empty tide, including sub-minimum ones).
-   */
-  private long lastSnapshotSum;
-
-  /**
-   * Previous tide's exact promotion boundary ({@code kth}), the
-   * kth-shortcut filter seed (design decisions: counting engine): the sweep collects every key at
-   * or above this value into {@link #aboveKthIdx}, and
+   * Previous tide's exact promotion boundary ({@code kth}) expressed in the
+   * {@link MoonsTidalForce#REF_WINDOW_MS} reference window — the kth-shortcut filter seed
+   * (design decisions: counting engine): the sweep scales it into the window it actually measured,
+   * collects every key at or above that value into {@link #aboveKthIdx}, and
    * {@link #selectBoundary} takes the exact selection over that list when
    * it provably holds this cycle's k-th largest — stable workloads skip
-   * the in-bucket quickselect entirely. {@code -1} = no previous boundary
-   * yet (the first scan tide pays the full path; a stale value never
+   * the in-bucket quickselect entirely. A raw per-window count would be priced against the
+   * previous cadence: after the pacer drops 500 ms to 50 ms, the remembered cutoff is ten times
+   * this window's counts, the list empties and the shortcut silently never fires. {@code -1} = no
+   * previous boundary yet (the first scan tide pays the full path; a stale value never
    * affects correctness — it merely widens or narrows the filter, see the
    * method's Javadoc). Deliverer-only; retained across tides like the
    * governor floor (an adaptive reference, never correctness).
@@ -714,17 +711,12 @@ public class WaveCounter implements InitializingBean, Destroyable {
   private long lastKth = -1;
 
   /**
-   * Shared table plus its in-flight merge count, swapped wholesale at every delivery. The
-   * {@code volatile} qualifier gives the <em>reference replacement</em> semantics (a writer
-   * either sees the old reservoir or the fresh one); the table's internal state is made safe by
-   * {@link ConcurrentHashMap} itself plus {@link #reservoirGate} around reference capture and
-   * swap. A rotation waits on the retired reservoir's own counter, so merges into the fresh table
-   * cannot extend the wait.
+   * Deliverer-private pseudo-random state seeding the boundary quickselect's pivot draw
+   * (deliverer-only). Seeded per instance, so two counters — or two process runs — never walk the
+   * same pivot sequence: a seed derived only from the input size is reproducible, and an adversarial
+   * key distribution can then be built to hit the partition's quadratic case on every tide.
    */
-  @SuppressWarnings("java:S3077")
-  // volatile reference: replacement semantics, state guarded by CHM +
-  // reservoirGate
-  private volatile Reservoir reservoir = new Reservoir();
+  private int selectPrngState = (int) (System.nanoTime() ^ System.identityHashCode(this)) | 1;
 
   /**
    * Whether {@link #afterPropertiesSet()} started the self-rescheduling delivery
@@ -829,7 +821,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * so the packing happens BEFORE the filter.
    *
    * <p>
-   * The saturated branch (see {@link #promote(Map, long)}) re-visits the whole
+   * The saturated branch (see {@link #promote(TideSnapshot)}) re-visits the whole
    * snapshot to add renewals and member earnings; the packed arrays give
    * it a tight two-array scan with the pass-1 hashes — one
    * {@code mixHash} per key per tide, never a re-avalanche. The values are
@@ -889,32 +881,18 @@ public class WaveCounter implements InitializingBean, Destroyable {
   private final PromotionPass pass = new PromotionPass();
 
   /**
-   * Promoted hot-key routing beacon: a compact 2+2 bit role-evidence array over
-   * {@code hotLimit × 32} rooms (rounded to a power of two), 4 bits per room. A key is
-   * a member when both role evidences are {@code >= 1}; the deliverer is the only
-   * writer, and routing readers use plain array loads — the beacon is routing-only, so
-   * a stale read merely routes a key cold, which is always correct.
-   *
-   * <p>Mechanism, decay period and the k=2 false-positive budget: design decisions:
-   * counting engine.
-   */
-  private final long[] beacon;
-
-  /**
-   * Receives one tide snapshot together with the window it accumulated over
-   * (previous swap → this swap; the base cadence before the first swap). The window — not the
-   * scheduled delay — is the denominator an arrival-rate controller needs:
-   * backlog pressure and the empty-tide ladder make the actual cadence differ
-   * from the base.
+   * Receives one tide snapshot. The snapshot carries the measured window it accumulated over
+   * (previous rotation → this rotation; the base cadence before the first) — not the scheduled
+   * delay, because backlog pressure and the empty-tide ladder make the actual cadence differ from
+   * the base, and the window is the denominator an arrival-rate controller needs.
    */
   @FunctionalInterface
   public interface BatchConsumer {
     /**
-     * @param snapshot merged per-key counts (never {@code null}; empty for an
-     *                 idle window; must not be mutated)
-     * @param windowMs measured accumulation window in ms, positive
+     * @param snapshot the counted keys of this window (never {@code null}; empty for an idle
+     *                 window; borrowed, must not be mutated or retained)
      */
-    void accept(Map<String, Long> snapshot, long windowMs);
+    void accept(TideSnapshot snapshot);
   }
 
   public WaveCounter(BatchConsumer batchConsumer) {
@@ -973,18 +951,26 @@ public class WaveCounter implements InitializingBean, Destroyable {
     long deliverIntervalMs,
     int hotLimit,
     boolean ownsScheduler,
-    ScheduledExecutorService scheduler,
+    @Nullable ScheduledExecutorService scheduler,
     int capacity
   ) {
-    Assert.notNull(batchConsumer, "batchConsumer must not be null");
+    super(
+      opMaxCount,
+      hotLimit,
+      capacityLimitOf(capacity),
+      approxSampleMaskOf(capacity),
+      approxSampleStepOf(capacity),
+      beaconMaskOf(hotLimit),
+      new long[beaconLongsOf(hotLimit)]
+    );
     // (parameter validation): the local map's open-addressing probe must
-    // never fill — the batch trigger discharges at opMaxCount, so at most
-    // that many slots are claimed, and LOCAL_CAPACITY / 2 keeps the probe
-    // distance bounded at a full batch (a claim for a new key past that
-    // point would loop forever over occupied slots). hotLimit is capped so
+    // never fill — at most opMaxCount slots are ever claimed, and
+    // LOCAL_CAPACITY / 2 keeps the probe distance bounded at a full map (a
+    // claim for a new key past that point would loop over occupied slots).
+    // hotLimit is capped so
     // the beacon room space (hotLimit * 32) stays at or below 2^30 rooms:
-    // MAX_HOT_LIMIT and the sizing loop both cap it there, so the mask stays
-    // a positive int.
+    // MAX_HOT_LIMIT and the sizing helpers both clamp there, so the mask
+    // stays a positive int.
     Assert.isTrue(
       opMaxCount > 0 && opMaxCount <= LOCAL_CAPACITY / 2,
       "opMaxCount must be in (0, " +
@@ -993,40 +979,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
     );
     Assert.isTrue(hotLimit >= 0 && hotLimit <= MAX_HOT_LIMIT, "hotLimit must be in [0, " + MAX_HOT_LIMIT + "]");
     this.batchConsumer = batchConsumer;
-    int cap = Math.max(0, capacity);
-    this.capacityLimit = cap > 0 ? cap + (cap / 10L) : Long.MAX_VALUE;
-    this.opMaxCount = opMaxCount;
     // deliverIntervalMs is clamped UP to the adaptive floor: scheduleTide
     // enforces that floor on every fire regardless, and an unclamped <= 0
     // value reaches the governor's rate normalization as a division by zero
     // (see the field doc).
     this.deliverIntervalMs = Math.max(EARLY_TIDE_MIN_INTERVAL_MS, deliverIntervalMs);
-    this.hotLimit = hotLimit;
-    // Counting/evidence beacon, sized hotLimit × 32 rooms rounded up to a
-    // power of two (~0.37% false-positive rate at full capacity; ~16 KB at
-    // the default 1024 limit). The power-of-two size keeps the room index
-    // a mask, and the size itself never changes, so promotion never resizes.
-    long wantBits = Math.max(1L, hotLimit * 32L);
-    long beaconBitCount;
-    if (wantBits <= 1) {
-      beaconBitCount = 1;
-    } else {
-      beaconBitCount = Long.highestOneBit(wantBits - 1) << 1;
-      if (beaconBitCount > (1L << 30) || beaconBitCount <= 0) {
-        beaconBitCount = 1L << 30;
-      }
-    }
-    this.beaconMask = (int) (beaconBitCount - 1);
-    // hotLimit == 0 would allocate a 0-length array (beaconBitCount == 1),
-    // turning every add() into an ArrayIndexOutOfBoundsException on the
-    // first roleGet. Clamp to one long: an empty beacon reads as 0 in
-    // every room, so every key routes cold — the exact semantics of "no
-    // hot set" (the promotion scan is gated by `promoted < hotLimit`, so
-    // nothing is ever promoted either).
-    // 16 rooms per long (4 bits per room, 2+2 roles), so the array needs
-    // exactly beaconBitCount >>> 4 longs — the mask's addressable space;
-    // a larger allocation would only be swept for nothing by decayCounts().
-    this.beacon = new long[Math.toIntExact(Math.max(1, beaconBitCount >>> 4))]; // 4 bits per room (2+2 roles)
     this.ownsScheduler = ownsScheduler;
     // Note: a null external scheduler is allowed at construction (a counter
     // that never starts delivery legitimately uses this shape) — the
@@ -1035,6 +992,85 @@ public class WaveCounter implements InitializingBean, Destroyable {
     this.scheduler = ownsScheduler
       ? new PeriodicScheduler(1, new ZetaThreadFactory("zeta-hot-route-counter-flusher"))
       : scheduler;
+  }
+
+  /**
+   * Admission ceiling for the configured capacity: the capacity plus 10% overshoot headroom, or
+   * {@link Long#MAX_VALUE} when unbounded. Pre-computed so the miss path pays no branch and
+   * addition, and so {@link WaveCounterHotFields#bounded} can skip the guard entirely.
+   *
+   * @param capacity the configured soft cap ({@code <= 0} means unbounded)
+   * @return the admission ceiling
+   */
+  private static long capacityLimitOf(int capacity) {
+    int cap = Math.max(0, capacity);
+    return cap > 0 ? cap + (cap / 10L) : Long.MAX_VALUE;
+  }
+
+  /**
+   * Sampling mask of the distinct-key estimate: 1 in {@code mask + 1} first inserts updates the
+   * estimate by {@code mask + 1}, so the atomically-credited average stays exact while the shared
+   * atomic sees 32x (or 8x) fewer writes. The sample is paid only by a counter that DECLARED a
+   * capacity: the guard is the estimate's only correctness consumer, and a small capacity keeps an
+   * exact count because its absolute error budget is tiny. An unbounded counter has no guard, so it
+   * keeps the exact count its callers report. For a capacity of 32k and above, the sampled
+   * half-width ({@code 2.576 * sqrt(step / n)}) stays inside the 10% admission headroom.
+   *
+   * @param capacity the configured soft cap
+   * @return the mask ({@code 31}, {@code 7} or {@code 0})
+   */
+  private static int approxSampleMaskOf(int capacity) {
+    int cap = Math.max(0, capacity);
+    if (cap == 0) {
+      return 0;
+    }
+    if (cap >= 32_768) {
+      return 31;
+    }
+    return cap >= 8_192 ? 7 : 0;
+  }
+
+  /**
+   * Add credited per sampled first insert: {@code mask + 1}, so the estimate is unbiased.
+   *
+   * @param capacity the configured soft cap
+   * @return the step ({@code 32}, {@code 8} or {@code 1})
+   */
+  private static long approxSampleStepOf(int capacity) {
+    return approxSampleMaskOf(capacity) + 1L;
+  }
+
+  /**
+   * Beacon mask for a hot limit: {@code hotLimit * 32} rooms rounded up to a power of two, capped
+   * at 2^30 rooms so the mask stays a positive int.
+   *
+   * @param hotLimit the configured hot-set capacity (clamped here, validated by the caller)
+   * @return the room mask
+   */
+  private static int beaconMaskOf(int hotLimit) {
+    long wantBits = Math.max(1L, Math.min(hotLimit, MAX_HOT_LIMIT) * 32L);
+    long bits;
+    if (wantBits <= 1L) {
+      bits = 1L;
+    } else {
+      bits = Long.highestOneBit(wantBits - 1) << 1;
+      if (bits > (1L << 30) || bits <= 0) {
+        bits = 1L << 30;
+      }
+    }
+    return (int) (bits - 1);
+  }
+
+  /**
+   * Beacon array length: 16 rooms per long (4 bits per room, 2+2 roles). At least one long, so
+   * {@code hotLimit == 0} still yields an addressable array in which every room reads 0 — every key
+   * routes cold, the exact semantics of "no hot set".
+   *
+   * @param hotLimit the configured hot-set capacity
+   * @return the array length
+   */
+  private static int beaconLongsOf(int hotLimit) {
+    return (int) Math.max(1L, (beaconMaskOf(hotLimit) + 1L) >>> 4);
   }
 
   /**
@@ -1049,11 +1085,10 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * path.
    * <ul>
    * <li><b>Hot path</b> — add into the thread-local map (zero shared
-   * access), and bulk-add into the shared table once the map holds
-   * {@code opMaxCount} distinct keys (a slot-add batch trigger, not an
-   * increment add: low-traffic residuals are drained by each tide
-   * instead of on a clock). Hot keys see the
-   * shared table once per batch instead of once per increment.</li>
+   * access); each tide bulk-adds the residuals, and a key the map has no
+   * slot for bypasses to the shared table once instead of clearing the map
+   * on the counted op. Hot keys see the shared table once per tide instead
+   * of once per increment.</li>
    * <li><b>Cold path</b> — direct lock-free {@code ConcurrentHashMap}
    * write: the cheapest possible path, no local layer, no per-op
    * protection (design decisions: counting engine).</li>
@@ -1065,16 +1100,14 @@ public class WaveCounter implements InitializingBean, Destroyable {
    *              and empty keys are silently ignored)
    */
   public void count(String key, long delta) {
-    if (key == null || key.isEmpty() || delta <= 0 || (boolean) SHUTDOWN.getOpaque(this)) {
-      // destroyed: drop silently (all counts were already drained)
+    if (key == null || delta <= 0L) {
       return;
     }
-
-    // (last-key cache first): the thread-private fast add precedes the
-    // beacon routing — a repeated add of the SAME key instance (the common
-    // hot-key pattern, see {@link Ceils#tryFastAdd}) is handled here
-    // without paying the beacon's two array loads and rehash (~3-5ns). A
-    // slot never changes keys except through a claim by this same writer,
+    // (last-key cache first): the thread-private MRU add precedes the beacon
+    // routing — a repeated add of one of the writer's two most recent keys
+    // (the common hot-key pattern, see {@link Ceils#tryFastAdd}) is handled
+    // here without paying the beacon's two array loads and rehash (~3-5ns).
+    // A slot never changes keys except through a claim by this same writer,
     // and every claim records the cache, so a hit can only target the key's
     // own live slot. A key whose beacon evidence decayed out of the hot set
     // still lands its counts in the shared table exactly on the next drain,
@@ -1083,69 +1116,116 @@ public class WaveCounter implements InitializingBean, Destroyable {
     // instead of the beacon test (a wash); hot workloads save the beacon
     // read on every repeated-key op.
     Ceils m = hotLocals.get();
-    if (m == null || !m.tryFastAdd(key, delta)) {
-      // The avalanched key hash is computed once and shared by the beacon
-      // routing check and the hot local map — one mixHash per add instead
-      // of three.
-      int h = mixHash(key.hashCode());
+    if (m != null && m.tryFastAdd(key, delta)) {
+      return;
+    }
+    countSlow(key, delta, m);
+  }
 
-      // A hot key is accumulated in this writer's private map; the shared
-      // table sees it once per batch instead of once per increment, so N
-      // writers never contend on the same shared entry.
-      // {@code acquireLocal()} returns null when the writer registry is at
-      // its cap (short-lived/virtual threads — see
-      // {@link #MAX_HOT_WRITERS}); the key then takes the cold path, which
-      // is what a thread that counts a handful of times would have cost
-      // anyway (its local data has to wait for a tide regardless).
-      if (isBeaconMember(h, 1) && (m != null || (m = acquireLocal()) != null)) {
-        m.add(this, key, delta, h);
-      } else {
-        // The cheapest possible path (plain CHM increment). A cold writer
-        // that captured the table reference just before the tide swap may
-        // write into the old table after the snapshot; the tide/destroy 1ms
-        // quiescence window bounds this to a preemption > 1ms (design decisions: counting engine).
-        // The shared-table reference is captured once into a local: the miss
-        // branch's merge must target the SAME table the get() probed, and
-        // a second volatile read of the field could observe the tide's swap
-        // in between — landing the insert in a different table than the one
-        // the membership check ran against. One volatile read instead of two
-        // also drops a per-miss acquire on weak memory models (AArch64:
-        // ldar → ldr for the cached local); a no-op on x86 (TSO).
-        ConcurrentHashMap<String, LongAdder> table = reservoir.map;
-        LongAdder cell = table.get(key);
-        if (cell == null) {
-          // Soft capacity guard: only NEW keys at capacity are dropped —
-          // keys already tracked keep counting, so the bound limits memory
-          // (key cardinality) without biasing established counters. The
-          // guard is paid only on the miss branch (get() returned null), so
-          // the steady-state hit path is a single table lookup plus a
-          // striped add. The capacity test uses the O(1) approximateSize
-          // instead of ConcurrentHashMap.size() (O(cores) counter-cell reads
-          // per miss); the get() above doubles as the membership check — a
-          // key inserted by another thread between the two reads at the
-          // capacity boundary is inside the documented "approximate (racy
-          // size check)" semantics. Keeping the guard BEFORE the flag/insert
-          // keeps the dominant drop path at one get + one atomic read.
-          if (approximateSize.getOpaque() >= capacityLimit) {
-            coldCapacityDrops.increment();
-            return;
-          }
-          // (quiescence-gate): only a real insert marks the flag — the capacity
-          // drop above returns first. The ordering (mark before visibility) and
-          // the read-gating live on markColdWrite; the flag itself on coldWriteSeen.
-          markColdWrite();
-          LongAdder fresh = new LongAdder();
-          LongAdder prev = table.putIfAbsent(key, fresh);
-          if (prev == null) {
-            approximateSize.getAndAdd(1L);
-            fresh.add(delta);
-          } else {
-            prev.add(delta);
-          }
-        } else {
-          cell.add(delta);
-        }
+  /**
+   * Everything the fast path does not cover: the empty-key and lifecycle checks, the writer-local
+   * direct probe, beacon routing and the shared-table fallback. Split out so {@link #count(String,
+   * long)} stays small enough for C2 to inline at every call site — the slow body carries the CHM
+   * lookup and the {@link LongAdder} allocation that would otherwise consume the caller's inlining
+   * budget.
+   *
+   * @param key   the accessed key
+   * @param delta the number of accesses (positive)
+   * @param m     the writer's local map, or {@code null} when it has none yet
+   */
+  private void countSlow(String key, long delta, Ceils m) {
+    if (key.isEmpty() || (boolean) SHUTDOWN.getOpaque(this)) {
+      // destroyed: drop silently (all counts were already drained)
+      return;
+    }
+    // The avalanched key hash is computed once and shared by the direct probe,
+    // the beacon routing check and the hot local map — one mixHash per add.
+    int h = mixHash(key.hashCode());
+    // (writer-local direct probe): one L1 array test covers every key this
+    // writer has claimed, so a 2-key ping-pong or a freshly built String for
+    // the same logical key never reaches the shared beacon.
+    if (m != null && m.tryDirectHit(key, delta, h)) {
+      return;
+    }
+    // A hot key is accumulated in this writer's private map; the shared
+    // table sees it once per batch instead of once per increment, so N
+    // writers never contend on the same shared entry.
+    // {@code acquireLocal()} returns null when the writer registry is at
+    // its cap (short-lived/virtual threads — see
+    // {@link #MAX_HOT_WRITERS}); the key then takes the cold path, which
+    // is what a thread that counts a handful of times would have cost
+    // anyway (its local data has to wait for a tide regardless).
+    if (isBeaconMember(h, 1) && (m != null || (m = acquireLocal()) != null)) {
+      // A stale set is reclaimed here, on the writer's own thread and off the counted op: the
+      // deliverer only raised the flag. Falling through on a full map is the single bypass — one
+      // shared merge instead of the {@code opMaxCount}-merge wipe the write path used to pay.
+      if (m.isResetRequested()) {
+        discharge(m);
       }
+      if (m.addOrBypass(this, key, delta, h)) {
+        return;
+      }
+    }
+    // The cheapest possible path (plain CHM increment). A cold writer
+    // that captured the table reference just before the rotation may
+    // write into the old table after the snapshot; the rotation's 1ms
+    // quiescence window bounds this to a preemption > 1ms (design decisions: counting engine).
+    // The reservoir is captured once into a local: the miss branch's merge
+    // must target the SAME table the get() probed, and a second volatile
+    // read of the field could observe the rotation in between — landing the
+    // insert in a different table than the one the membership check ran
+    // against. One volatile read instead of two also drops a per-miss
+    // acquire on weak memory models (AArch64: ldar → ldr for the cached
+    // local); a no-op on x86 (TSO).
+    Reservoir res = reservoir;
+    ConcurrentHashMap<String, LongAdder> table = res.map;
+    LongAdder cell = table.get(key);
+    if (cell != null) {
+      cell.add(delta);
+    } else {
+      coldInsert(res, table, key, delta, h);
+    }
+  }
+
+  /**
+   * First insert of a cold key into the current table: the soft capacity guard, the quiescence
+   * mark and the sampled distinct-key estimate. The caller already knows the key is absent (its
+   * {@code get} returned {@code null}), so the insert goes straight to {@code putIfAbsent}.
+   *
+   * @param res   the reservoir the caller probed
+   * @param table {@code res.map}
+   * @param key   the absent key
+   * @param delta the count to insert
+   * @param h     the avalanched key hash
+   */
+  private void coldInsert(Reservoir res, ConcurrentHashMap<String, LongAdder> table, String key, long delta, int h) {
+    // Soft capacity guard: only NEW keys at capacity are dropped — keys
+    // already tracked keep counting, so the bound limits memory (key
+    // cardinality) without biasing established counters. The guard is paid
+    // only on the miss branch (get() returned null), so the steady-state hit
+    // path is a single table lookup plus a striped add. The capacity test
+    // uses the O(1) sampled size instead of ConcurrentHashMap.size()
+    // (O(cores) counter-cell reads per miss); the get() at the call site
+    // doubles as the membership check — a key inserted by another thread
+    // between the two reads at the capacity boundary is inside the
+    // documented "approximate (racy size check)" semantics. Keeping the
+    // guard BEFORE the flag/insert keeps the dominant drop path at one get
+    // plus one atomic read, and the unbounded case skips it entirely.
+    if (bounded && res.approxSize() >= capacityLimit) {
+      coldCapacityDrops.increment();
+      return;
+    }
+    // (quiescence-gate): only a real insert marks the flag — the capacity
+    // drop above returns first. The ordering (mark before visibility) and
+    // the read-gating live on Reservoir#markColdWrite.
+    res.markColdWrite();
+    LongAdder fresh = new LongAdder();
+    LongAdder prev = table.putIfAbsent(key, fresh);
+    if (prev == null) {
+      res.countInsert(h, approxSampleMask, approxSampleStep);
+      fresh.add(delta);
+    } else {
+      prev.add(delta);
     }
   }
 
@@ -1174,10 +1254,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * @return the writer's local map, or {@code null} if the registry is at
    *         its cap (the caller then takes the cold path)
    */
-  private Ceils acquireLocal() {
+  private @Nullable Ceils acquireLocal() {
     // Check the registry cap before polling: a pooled map must not let the registry exceed
-    // MAX_HOT_WRITERS by the pool's capacity.
-    if (hotRegistry.size() >= MAX_HOT_WRITERS) {
+    // MAX_HOT_WRITERS by the pool's capacity. The count is approximate at the boundary by
+    // design (two writers may both pass it); it exists to bound memory, not to be exact.
+    if (hotWriterCount.getOpaque() >= MAX_HOT_WRITERS) {
       return null;
     }
     Ceils m = ceilPool.poll();
@@ -1188,13 +1269,22 @@ public class WaveCounter implements InitializingBean, Destroyable {
     }
 
     Thread writer = Thread.currentThread();
+    Ceils prev = hotRegistry.putIfAbsent(writer, m);
+    if (prev == null) {
+      hotWriterCount.incrementAndGet();
+    } else {
+      // The thread already owns a map (its ThreadLocal was cleared by a racing destroy):
+      // reuse the registered map and drop the polled one.
+      m = prev;
+    }
     hotLocals.set(m);
-    hotRegistry.put(writer, m);
     // count() passed its shutdown check before this registration. If destroy() cleared the
     // registry in between, this entry would pin the writer thread and its map after teardown;
     // remove it here and fall back to the cold path (counts racing destroy may be dropped).
     if ((boolean) SHUTDOWN.getVolatile(this)) {
-      hotRegistry.remove(writer, m);
+      if (hotRegistry.remove(writer, m)) {
+        hotWriterCount.decrementAndGet();
+      }
       hotLocals.remove();
       return null;
     }
@@ -1427,10 +1517,10 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * {@link #DECAY_PERIOD}-th promoted tide (snapshot with
    * {@code distinctKeys >= MIN_PROMOTION_KEYS}) before the promotion
    * scan — on the intervening tides the evidence freezes and only the
-   * active size is counted (see {@link #countActive(int)}, design decisions: counting engine).
+   * active size is counted (see {@link #countActive()}, design decisions: counting engine).
    * Tides without a scan skip the decay entirely —
    * empty tides never reach this method ({@link #tide()} calls
-   * {@link #promote(Map, long)} only with a non-empty snapshot) and sub-minimum
+   * {@link #promote(TideSnapshot)} only with a non-empty snapshot) and sub-minimum
    * snapshots freeze it via the decay gate in {@code promote} — because
    * halving without the re-seeding scan would strip the whole hot set
    * within two tides (evidence 2→1→0) on small workloads; see design decisions: counting engine):
@@ -1454,77 +1544,54 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * Active is counted POST-decay: a room whose add evidence was 1
    * (decaying to 0) is free for the promotion scan this tide — counting
    * pre-decay values would over-report the active set and starve the
-   * freed slot (a mini freeze-at-hotLimit, contradicting the "after
-   * decay" contract below).
+   * freed slot. The PRE-decay count is captured into the pass in the same
+   * sweep: the governor's renewal denominator needs the incumbent slots
+   * the decay is about to clear, and a second scan would pay for the same
+   * popcounts twice.
    *
+   * @param pass the promotion pass receiving the pre-decay active count
    * @return the number of rooms with a live bit1-role evidence (>= 1)
    *         after decay
    */
-  private int decayCounts() {
-    int active = 0;
+  private int decayCounts(PromotionPass pass) {
+    int preActive = 0;
+    int postActive = 0;
     for (int i = 0; i < beacon.length; i++) {
       long word = beacon[i];
       if (word == 0) {
         continue;
       }
-
+      preActive += Long.bitCount((word | (word >>> 1)) & ACTIVE_LANE_MASK);
       long decayed = (word & DECAY_HIGH_BITS_MASK) >>> DECAY_SHIFT;
-      active += Long.bitCount(decayed & ACTIVE_LANE_MASK);
+      postActive += Long.bitCount(decayed & ACTIVE_LANE_MASK);
       beacon[i] = decayed;
     }
-    return active;
+    pass.preDecayRemain = preActive;
+    return postActive;
   }
 
   /**
-   * Count the active rooms at the given evidence floor, WITHOUT decaying
-   * (the sweep-period skip tide (design decisions: counting engine)): the evidence stays frozen for
-   * this tide — exactly like the decay gate's freeze on empty/sub-minimum
-   * tides (design decisions: counting engine) — and only the active hot-set size is reported (the
-   * hotLimit gate and the governor's occupancy denominator, same
-   * consumers as {@link #decayCounts()}'s return).
+   * Count the active rooms at evidence {@code >= 1}, WITHOUT decaying (the sweep-period skip tide):
+   * the evidence stays frozen for this tide — exactly like the decay gate's freeze on
+   * empty/sub-minimum tides — and only the active hot-set size is reported (the {@code hotLimit}
+   * gate and the governor's occupancy denominator, same consumers as {@link #decayCounts}'s
+   * return).
    *
    * <p>
-   * The floor is {@code 1} for the promotion scan gate (any live
-   * add evidence occupies a slot — the honest occupancy). The phase-normalized governor reading
-   * raises it to {@code 2} (design decisions: counting engine) —
-   * the decay-equivalent basis: the post-scan evidence {@code >= 2} set,
-   * exactly what a halving decay + this scan would have left
-   * (re-promoted evidence-1 earners add like the decay tide's
-   * activations; the saturated branch's frozen beacon IS its post-scan
-   * state). The gate runs BEFORE the scan and the reading AFTER it, so
-   * the two floors are paid as two separate passes — a skip tide never
-   * needs both at the same beacon state.
+   * <b>SWAR, branch-free.</b> A room's add lane is active iff its 2-bit evidence is non-zero —
+   * moving the lane's bit1 down to bit0 ({@code word >>> 1}) and OR-ing it back makes the lane's
+   * bit0 exactly the "evidence >= 1" test. Trace lanes shift into positions the
+   * {@link #ACTIVE_LANE_MASK} masks out, so the add is one or-shift plus a popcount per word.
+   * There is deliberately no per-word {@code word != 0} shortcut: at the default hot limit roughly
+   * two thirds of the words are non-zero and the rate drifts with occupancy, which is the branch
+   * predictor's worst band.
    *
-   * <p>
-   * <b>SWAR, branch-free.</b> A room's add lane is active at floor 1 iff its
-   * 2-bit evidence is non-zero — moving the lane's bit1 down to bit0
-   * ({@code word >>> 1}) and OR-ing it back makes the lane's bit0 exactly
-   * the "evidence >= 1" test; at floor 2 the shifted word alone is the
-   * "evidence >= 2" test (the lane's bit1). Trace lanes shift into
-   * positions the {@link #ACTIVE_LANE_MASK} masks out, so the add is
-   * one or-shift plus a popcount per word — the same cost shape as
-   * {@link #decayCounts()}, one pass per promoted tide on the deliverer.
-   * There is deliberately no per-word {@code word != 0} shortcut: at the
-   * default hot limit roughly two thirds of the words are non-zero and the
-   * rate drifts with occupancy, which is the branch predictor's worst band;
-   * the shift-mask-popcount sequence is a few ALU ops on a known-not-taken
-   * path.
-   *
-   * @param minEvidence the minimum add-lane evidence (1 = honest
-   *                    occupancy, 2 = decay-equivalent, design decisions: counting engine)
-   * @return the number of rooms with a live bit1-role evidence
-   *         {@code >= minEvidence}, undecayed
+   * @return the number of rooms with a live bit1-role evidence, undecayed
    */
-  private int countActive(int minEvidence) {
+  private int countActive() {
     int active = 0;
-    if (minEvidence == 1) {
-      for (long word : beacon) {
-        active += Long.bitCount((word | (word >>> 1)) & ACTIVE_LANE_MASK);
-      }
-    } else {
-      for (long word : beacon) {
-        active += Long.bitCount((word >>> 1) & ACTIVE_LANE_MASK);
-      }
+    for (long word : beacon) {
+      active += Long.bitCount((word | (word >>> 1)) & ACTIVE_LANE_MASK);
     }
     return active;
   }
@@ -1573,11 +1640,19 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * The caller owns the quiescence mark for an insert: the cold path marks before this call and
    * {@link Ceils#waveDeltaTo} marks once per sweep, so this primitive stays a pure merge.
    *
-   * @param table the shared accumulation table (non-null)
-   * @param key   the merged key
-   * @param value the count to merge (positive)
+   * @param res       the reservoir the caller reserved
+   * @param table     {@code res.map}
+   * @param key       the merged key
+   * @param value     the count to merge (positive)
+   * @param hashHint  the key's cached hash, used for the sampled distinct-key estimate
    */
-  private void mergeHotKey(ConcurrentHashMap<String, LongAdder> table, String key, long value) {
+  private void mergeHotKey(
+    Reservoir res,
+    ConcurrentHashMap<String, LongAdder> table,
+    String key,
+    long value,
+    int hashHint
+  ) {
     LongAdder cell = table.get(key);
     if (cell != null) {
       cell.add(value);
@@ -1587,7 +1662,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
     LongAdder fresh = new LongAdder();
     LongAdder prev = table.putIfAbsent(key, fresh);
     if (prev == null) {
-      approximateSize.getAndAdd(1L);
+      res.countInsert(hashHint, approxSampleMask, approxSampleStep);
       fresh.add(value);
     } else {
       prev.add(value);
@@ -1595,38 +1670,25 @@ public class WaveCounter implements InitializingBean, Destroyable {
   }
 
   /**
-   * Mark the quiescence gate: the shared table received a write this
-   * cycle. Read-gated (the flag is monotonic within a cycle), so only
-   * the first mark of a cycle pays a store. Opaque read + release write
-   * (see {@link #coldWriteSeen} field doc).
-   */
-  private void markColdWrite() {
-    if (!(boolean) COLD_WRITE_SEEN.getOpaque(this)) {
-      COLD_WRITE_SEEN.setRelease(this, true);
-    }
-  }
-
-  /**
-   * Capture the current reservoir, reserve an in-flight merge slot on it and mark the quiescence
-   * gate — atomically, under {@link #reservoirGate}.
+   * Capture the current reservoir and reserve an in-flight merge slot on it — the lock-free
+   * rotation protocol.
    *
    * <p>
-   * The mutex makes the reference capture atomic against the deliverer's swap in
-   * {@link #tideWatcher()}, so the returned reservoir is never one the deliverer is already
-   * snapshotting. The in-flight reservation is per reservoir: a rotation waits only for merges
-   * that captured the table it retired, so traffic into the fresh table can neither extend that
-   * wait nor cancel an older reservation in a shared counter. The quiescence mark is taken under
-   * the same gate: the entries this merge inserts may land after the swap, and cold hit-writers
-   * on them need this cycle's window.
+   * A successful {@code tryReserve} CAS is ordered before the deliverer's retire on the same state
+   * word, so the rotation's {@code hasInFlight} wait necessarily observes this reservation; a
+   * writer that read the retired reference fails the CAS and retries on the fresh table. The
+   * quiescence mark rides on the reservation, so a merge that inserts after the rotation still
+   * arms this cycle's window for cold hit-writers on its entries.
    *
    * @return the current reservoir, reserved for one in-flight merge
    */
   private Reservoir captureAndReserve() {
-    synchronized (reservoirGate) {
+    for (;;) {
       Reservoir current = reservoir;
-      current.inFlight.incrementAndGet();
-      markColdWrite();
-      return current;
+      if (current.tryReserve()) {
+        current.markColdWrite();
+        return current;
+      }
     }
   }
 
@@ -1634,87 +1696,59 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * Bulk-add a writer's hot local map into the shared table and reset it.
    *
    * <p>
-   * The per-writer mutex lives inside {@link Ceils#drainInto} (the
-   * per-map {@link ReentrantLock} — never a parameter), serializing this
-   * writer's add against the deliverer's drain of the same map. The
-   * {@link #reservoirGate} mutex here makes the capture of the shared-table
-   * reference atomic against the deliverer's wholesale swap, so an add
-   * never writes into a table that is already being snapshotted. The same
-   * capture marks the {@link #coldWriteSeen} quiescence flag (see the gate
-   * block), so a swap racing this in-flight merge still pays the window
-   * for cold hit-writers on the entries it inserts.
+   * The per-writer mutex lives inside {@link Ceils#dischargeInto} (the per-map
+   * {@link ReentrantLock} — never a parameter), serializing this writer's add against the
+   * deliverer's drain of the same map. The reservation keeps the merge's target table alive until
+   * it settles: the rotation waits for the retired reservoir's in-flight add to reach zero before
+   * it snapshots.
    */
   private void discharge(Ceils m) {
-    // (capture+reserve): the mutex makes the reference capture atomic vs
-    // the tide swap, and the in-flight reservation plus the quiescence
-    // mark are taken atomically with it (see {@link #captureAndReserve()}).
     Reservoir captured = captureAndReserve();
     try {
-      m.dischargeInto(this, captured.map);
+      m.dischargeInto(this, captured);
     } finally {
-      captured.inFlight.decrementAndGet();
+      captured.release();
     }
   }
 
   /**
-   * Rotate the shared table and snapshot it: swap wholesale under
-   * {@link #reservoirGate}, wait for in-flight hot merges (that captured the
-   * OLD reference) and the cold-write quiescence window, then drain the old
-   * table into a snapshot map.
+   * Rotate the shared table and snapshot it: replace the reference, retire the outgoing reservoir
+   * (setting its sign bit), wait for its in-flight hot merges, pay the cold-write quiescence window
+   * when a cold insert happened, then drain the outgoing table into a flat snapshot.
    *
    * <p>
-   * Shared by {@link #tide()} (the periodic {@code tide}) and
-   * {@link #destroy()} — both must perform the identical
-   * swap-and-quiesce-and-snapshot sequence so hot-path data is exact and
-   * cold-path loss stays within the documented window.
+   * Called only under {@link #tideExecutionLock} — by {@link #tide()} and {@link #destroy()} — so
+   * the reference replacement, the window measurement and the snapshot are one serialized step.
+   * The fresh table is allocated BEFORE the reference replacement, so no writer waits on the
+   * allocation of a large table.
    *
    * @return the snapshot and its measured window; the snapshot is empty when the
    *         old table held no counts (an idle window)
    */
-  private Snapshot tideWatcher() {
-    Reservoir rotated;
-    boolean quiesce;
-    long windowMs;
-    synchronized (reservoirGate) {
-      // (measure-window): captured under the same gate as the swap, so the
-      // delta is the exact accumulation window of the snapshot being rotated
-      // out — not the delay the loop slept (pressure and the empty ladder
-      // change that) and not the previous cadence decision.
-      long now = TimeSource.monotonicMillis();
-      windowMs = lastSnapshotAtMs == 0L ? deliverIntervalMs : Math.max(1L, now - lastSnapshotAtMs);
-      lastSnapshotAtMs = now;
-      // (rotate-table): swap the shared table wholesale. New hot
-      // merges and cold direct writes now target the fresh table; the
-      // retired reservoir becomes read-only except for writers that captured
-      // it before the swap.
-      rotated = reservoir;
-      int nextCapacity = (int) Math.min(approximateSize.getOpaque(), MAX_RESERVOIR_PREALLOC);
-      reservoir = nextCapacity > 16 ? new Reservoir(nextCapacity) : new Reservoir();
-      approximateSize.setOpaque(0L);
-      // (quiescence-gate): capture and clear the cold-write flag under
-      // the same mutex as the swap. A writer that marked before the swap
-      // is captured here, so the window below is paid and a writer
-      // preempted in the capture-to-mark gap still lands in `old` in
-      // time. A mark landing after this clear arms no window this cycle
-      // — the cold path writes to the table it captured and never
-      // re-reads the field (see count()) — so that write targets a drained
-      // `old` and is lost; the mark merely persists into the next cycle
-      // and makes it pay a spare window (idempotent, harmless).
-      quiesce = (boolean) COLD_WRITE_SEEN.getAcquire(this);
-      COLD_WRITE_SEEN.setRelease(this, false);
-    }
-    // (settle-writes): quiescence — hot merges first (exact), then
-    // a window for cold writers preempted between reference capture and
-    // write. The window is paid ONLY when a cold writer may be in
-    // flight (coldWriteSeen was set this cycle); on cycles with no cold
-    // traffic it is skipped entirely, with the residual loss window
-    // shrinking to the ns-scale get-to-flag gap (design decisions: counting engine).
-    // Residual loss with the window paid requires a preemption > 1ms
-    // (~1e-5/op measured). The window precedes the emptiness check so
-    // a writer that recovers during it can still land in the snapshot.
-    AtomicInteger inFlight = rotated.inFlight;
+  private TideSnapshot tideWatcher() {
+    // (pre-allocate): size the fresh table from the outgoing cycle's estimate and allocate it
+    // before the swap. A high-cardinality burst therefore never blocks a discharging writer on a
+    // large map allocation; the new reservoir owns its estimate, which starts at zero.
+    Reservoir current = reservoir;
+    int nextCapacity = (int) Math.min(current.approxSize(), MAX_RESERVOIR_PREALLOC);
+    Reservoir next = nextCapacity > 16 ? new Reservoir(nextCapacity) : new Reservoir();
+
+    // (measure-window): the delta is the exact accumulation window of the snapshot being rotated
+    // out — not the delay the loop slept (pressure and the empty ladder change that) and not the
+    // previous cadence decision.
+    long now = TimeSource.monotonicMillis();
+    long windowMs = lastSnapshotAtMs == 0L ? deliverIntervalMs : Math.max(1L, now - lastSnapshotAtMs);
+    lastSnapshotAtMs = now;
+
+    // (rotate-table): the fresh table is live; the retired reservoir accepts no new reservation.
+    reservoir = next;
+    current.retire();
+
+    // (settle-writes): hot merges first (exact). A reservation that succeeded before the retire is
+    // counted in the low 31 bits and settles here; one that arrives after sees the sign bit and
+    // retries on the fresh table.
     int spin = SETTLE_SPIN_ITERATIONS;
-    while (inFlight.get() != 0) {
+    while (current.hasInFlight()) {
       if (--spin >= 0) {
         Thread.onSpinWait();
       } else {
@@ -1722,28 +1756,30 @@ public class WaveCounter implements InitializingBean, Destroyable {
       }
     }
 
-    if (quiesce) {
-      // (time source): this window deliberately stays on
-      // System.nanoTime() — the 1ms bound is precision-critical
-      // (monotonicMillis' ms quantization would widen it to 1-2ms and
-      // make `remaining >> 1` degenerate into parkNanos(0)); it is a
-      // pure park, not a testable behavior surface.
+    // (quiescence-gate): a cold writer that marked before the rotation may still be between its
+    // reference capture and its store; the window bounds that gap. It is paid ONLY when a cold
+    // insert happened this cycle (the retired reservoir's own flag, stored before its reservation
+    // released). The window precedes the emptiness check so a writer that recovers during it can
+    // still land in the snapshot.
+    if (current.isColdWriteSeen()) {
+      // (time source): this window deliberately stays on System.nanoTime() — the 1ms bound is
+      // precision-critical (monotonicMillis' ms quantization would widen it to 1-2ms and make
+      // `remaining >> 1` degenerate into parkNanos(0)); it is a pure park, not a testable surface.
       long qDeadline = System.nanoTime() + SNAPSHOT_QUIESCENCE_NANOS;
-      long now = System.nanoTime();
-
-      while (now < qDeadline) {
-        long remaining = qDeadline - now;
+      long t = System.nanoTime();
+      while (t < qDeadline) {
+        long remaining = qDeadline - t;
         if (remaining > 100_000) {
           // > 100µs: yield the core
           LockSupport.parkNanos(remaining >> 1);
         } else {
           Thread.onSpinWait();
         }
-        now = System.nanoTime();
+        t = System.nanoTime();
       }
     }
 
-    ConcurrentHashMap<String, LongAdder> old = rotated.map;
+    ConcurrentHashMap<String, LongAdder> old = current.map;
     if (old.isEmpty()) {
       // Nothing to snapshot (idle cycle, or all traffic still resident in
       // writers' local maps): the quiescence window above was still paid —
@@ -1751,49 +1787,84 @@ public class WaveCounter implements InitializingBean, Destroyable {
       // (the information gap), and the parked wait costs no CPU. Only the
       // snapshot build is skipped; the empty window is still delivered so a
       // rate controller can observe zero arrivals and back the cadence off.
-      return new Snapshot(Map.of(), windowMs);
+      return TideSnapshot.empty(windowMs);
     }
-    // (snapshot-promote): the old table is now quiescent — drain it.
-    // Keys are unique (CHM + putIfAbsent), so plain put is exact and skips
-    // a redundant per-key lookup. The governor's volume signal is
-    // accumulated in the same pass (the adder is already dereferenced for
-    // sum()) and published via {@link #lastSnapshotSum} — no second O(n)
-    // pass in promote().
-    // Pre-sized past the load factor: HashMap(initialCapacity) rounds DOWN
-    // to the next power of two and still resizes at 0.75x of it, so the
-    // raw size would rehash mid-fill on most tides.
-    Map<String, Long> snapshot = new HashMap<>(CollectionSizing.capacity(old.size()));
-    long sum = 0;
+    // (snapshot-promote): the old table is now quiescent — drain it into two flat arrays.
+    // Nothing is boxed and no table is copied: the entry set is walked once, each adder
+    // dereferenced for sum(), and the governor's volume signal accumulated in the same pass.
+    // The map's size() is a hint, not a bound — a writer preempted past the quiescence window can
+    // still insert — so the arrays grow if the walk turns out longer.
+    int capacity = Math.max(16, old.size());
+    String[] keys = new String[capacity];
+    long[] counts = new long[capacity];
+    int size = 0;
+    long sum = 0L;
     for (Map.Entry<String, LongAdder> e : old.entrySet()) {
       long s = e.getValue().sum();
-      snapshot.put(e.getKey(), s);
-      if (s > 0) {
+      if (size == keys.length) {
+        int grown = keys.length + (keys.length >>> 1);
+        keys = Arrays.copyOf(keys, grown);
+        counts = Arrays.copyOf(counts, grown);
+      }
+      keys[size] = e.getKey();
+      counts[size] = s;
+      size++;
+      if (s > 0L) {
         sum += s;
       }
     }
-    lastSnapshotSum = sum;
-
-    return new Snapshot(snapshot, windowMs);
+    return new TideSnapshot(keys, counts, size, sum, windowMs);
   }
 
-  /** One rotated snapshot and the measured window it accumulated over. */
-  private record Snapshot(Map<String, Long> counts, long windowMs) {}
+  /**
+   * Distinct-key count below which a bounded table's estimate stays EXACT. The sampled tail is
+   * unbiased from here on (the exact prefix is counted 1:1, the sampled tail's expectation is one
+   * per key), while a small table — the pending-keys metric, a freshly started cycle — reports the
+   * true count instead of the sampling quantum. 4096 is far below every capacity that samples, so
+   * the guard's steady state still pays one atomic per 32 inserts.
+   */
+  private static final long EXACT_ESTIMATE_LIMIT = 4096;
 
   /**
-   * One delivery cycle's accumulation table plus the hot merges that captured it. The counter is
-   * bound to the table it protects, so a rotation waits only for merges into the table it retired;
-   * merges into the fresh table never extend that wait.
+   * One delivery cycle's accumulation table plus the writers that captured it. The state word is
+   * a 32-bit reservation count whose sign bit marks retirement, so a rotation can wait for exactly
+   * the merges that captured this table while the fresh table accepts reservations concurrently;
+   * the quiescence flag and the distinct-key estimate live here too, so a rotation starts both at
+   * zero without touching the counter's own cache lines.
    */
-  private static final class Reservoir {
+  static final class Reservoir {
+
+    /** Sign bit of {@link #state}: no new reservation is accepted. */
+    private static final int RETIRED_MASK = Integer.MIN_VALUE;
+
+    private static final VarHandle STATE = varHandle(Reservoir.class, "state", int.class);
+    private static final VarHandle COLD_WRITE = varHandle(Reservoir.class, "coldWriteSeen", boolean.class);
+    private static final VarHandle APPROX_SIZE = varHandle(Reservoir.class, "approximateSize", long.class);
 
     /** The shared accumulation map for one delivery cycle. */
-    private final ConcurrentHashMap<String, LongAdder> map;
+    final ConcurrentHashMap<String, LongAdder> map;
 
-    /** Hot merges that captured {@link #map} and have not settled yet. */
-    private final AtomicInteger inFlight = new AtomicInteger();
+    /** Reservation count (low 31 bits) plus the retired flag (sign bit); only RMWs touch it. */
+    @SuppressWarnings("unused")
+    private int state;
+
+    /** Whether a shared-table insert happened this cycle (the quiescence gate). */
+    @SuppressWarnings("unused")
+    private boolean coldWriteSeen;
+
+    /** 128B isolation: the sampled estimate write must not share a line with map/state/flag. */
+    @SuppressWarnings("unused")
+    private long p01, p02, p03, p04, p05, p06, p07, p08;
+
+    @SuppressWarnings("unused")
+    private long p09, p10, p11, p12, p13, p14, p15, p16;
+
+    /** Sampled distinct-key estimate for this cycle's table. */
+    @SuppressWarnings("unused")
+    private long approximateSize;
 
     /** Creates an empty reservoir with the default table capacity. */
-    private Reservoir() {
+    Reservoir() {
       this.map = new ConcurrentHashMap<>();
     }
 
@@ -1802,20 +1873,90 @@ public class WaveCounter implements InitializingBean, Destroyable {
      *
      * @param initialCapacity the expected distinct-key count
      */
-    private Reservoir(int initialCapacity) {
+    Reservoir(int initialCapacity) {
       this.map = new ConcurrentHashMap<>(initialCapacity);
+    }
+
+    /**
+     * Reserve one in-flight merge slot unless the reservoir is retired.
+     *
+     * @return {@code true} when this reservation is counted and must be released
+     */
+    boolean tryReserve() {
+      int s;
+      while ((s = (int) STATE.getOpaque(this)) >= 0) {
+        if (STATE.compareAndSet(this, s, s + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /** Release one reservation. */
+    void release() {
+      STATE.getAndAdd(this, -1);
+    }
+
+    /** Refuse new reservations; the count of outstanding ones is preserved. */
+    void retire() {
+      STATE.getAndBitwiseOr(this, RETIRED_MASK);
+    }
+
+    /** @return whether any reserved merge has not settled yet */
+    boolean hasInFlight() {
+      return ((int) STATE.getAcquire(this) & Integer.MAX_VALUE) != 0;
+    }
+
+    /** Mark the quiescence gate (read-gated: only the first mark of a cycle pays a store). */
+    void markColdWrite() {
+      if (!(boolean) COLD_WRITE.getOpaque(this)) {
+        COLD_WRITE.setRelease(this, true);
+      }
+    }
+
+    /** @return whether a shared-table insert happened this cycle */
+    boolean isColdWriteSeen() {
+      return (boolean) COLD_WRITE.getAcquire(this);
+    }
+
+    /** @return the sampled distinct-key estimate of this cycle's table */
+    long approxSize() {
+      return (long) APPROX_SIZE.getOpaque(this);
+    }
+
+    /** @param delta the sampled add to credit */
+    void addApproxSize(long delta) {
+      APPROX_SIZE.getAndAdd(this, delta);
+    }
+
+    /**
+     * Credit one first insert into this cycle's table: exact while the estimate is below
+     * {@link #EXACT_ESTIMATE_LIMIT}, then sampled 1-in-{@code mask + 1} by the key's hash. The
+     * transition is unbiased (the exact prefix is 1:1, the sampled tail's expectation is 1 per
+     * key), and it keeps a small table's count — the one a metric or a fresh cycle reports — exact.
+     *
+     * @param hash the key's avalanched hash
+     * @param mask the sampling mask
+     * @param step the sample's credit ({@code mask + 1})
+     */
+    void countInsert(int hash, int mask, long step) {
+      if (approxSize() < EXACT_ESTIMATE_LIMIT) {
+        addApproxSize(1L);
+      } else if ((hash & mask) == 0) {
+        addApproxSize(step);
+      }
     }
   }
 
   /**
-   * Return an approximate add of distinct keys currently aggregated.
+   * Return the sampled distinct-key estimate of the current table.
    *
-   * @return distinct key add, read from the O(1) counter (data still
-   *         resident in writers' hot local maps is excluded; the swap-race
-   *         approximation is the documented counter semantics)
+   * @return distinct key add, read from the O(1) per-reservoir estimate (data still
+   *         resident in writers' hot local maps is excluded; the sampling and the
+   *         rotation race are the documented approximation)
    */
   public long estimatedSizeOfKeysCount() {
-    return approximateSize.getOpaque();
+    return reservoir.approxSize();
   }
 
   /**
@@ -1831,10 +1972,9 @@ public class WaveCounter implements InitializingBean, Destroyable {
 
   /**
    * Periodic delivery. Phases: drain every registered writer's hot map (live writers
-   * non-blocking, dead writers lock-free), reap dead writers, rotate the shared table
-   * under {@link #reservoirGate}, settle in-flight merges plus the cold-write
-   * quiescence window ({@link #tideWatcher()}), then deliver the snapshot before the
-   * O(n) promotion pass so promotion never adds to consumer latency.
+   * non-blocking, dead writers lock-free), reap dead writers, rotate and settle the shared table
+   * including the cold-write quiescence window ({@link #tideWatcher()}), then deliver the snapshot
+   * before the O(n) promotion pass so promotion never adds to consumer latency.
    *
    * <p>A failure anywhere — including an {@link Error} from the consumer — is logged
    * and the chain re-arms in a {@code finally}, so a throwing consumer cannot kill
@@ -1861,10 +2001,10 @@ public class WaveCounter implements InitializingBean, Destroyable {
         // the writer's own batch discharge or the next tide's tryDrainInto;
         // never lost, measured 0 loss across 10 deliver-racing stress
         // rounds). A dead writer is drained lock-free (it can never write
-        // again — see drainDead). The table reference is read once: the tide
+        // again — see drainDead). The reservoir is read once: the tide
         // holds {@code tideExecutionLock}, the only lock under which the
         // reservoir reference is replaced, so it cannot change mid-loop.
-        ConcurrentHashMap<String, LongAdder> table = reservoir.map;
+        Reservoir res = reservoir;
         for (Map.Entry<Thread, Ceils> entry : hotRegistry.entrySet()) {
           Thread writer = entry.getKey();
           Ceils local = entry.getValue();
@@ -1876,8 +2016,10 @@ public class WaveCounter implements InitializingBean, Destroyable {
             // occupied bitmap, which is the truth, so draining
             // unconditionally is free at tide frequency and closes the
             // death-race window.
-            local.drainDead(this, table);
-            hotRegistry.remove(writer, local);
+            local.drainDead(this, res);
+            if (hotRegistry.remove(writer, local)) {
+              hotWriterCount.decrementAndGet();
+            }
             // (recycle-ceils): the drained map is dead-writer-owned and
             // empty — return it to the pool for the next writer instead
             // of letting it become garbage with the thread (see
@@ -1886,7 +2028,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
             continue;
           }
 
-          if (!local.hasPendingUpdates()) {
+          if (!local.hasAnyOccupied()) {
             // Nothing published since the last drain: skip the lock and the
             // bitmap scan. The sequence read is acquire and the writer
             // publishes every increment, so a claim racing this check is
@@ -1895,7 +2037,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
             continue;
           }
 
-          if (!local.tryDrainInto(this, table)) {
+          if (!local.tryDrainInto(this, res)) {
             // Writer holds the map mid-claim: skip this cycle — its own
             // batch discharge (or the next tide's tryDrainInto) moves the
             // data into the shared table, so a later tide's snapshot
@@ -1907,8 +2049,10 @@ public class WaveCounter implements InitializingBean, Destroyable {
           if (!writer.isAlive()) {
             // A writer that died after the liveness check above may have added a final batch
             // between the drain and this re-check; drain it again before pooling the map.
-            local.drainDead(this, table);
-            hotRegistry.remove(writer, local);
+            local.drainDead(this, res);
+            if (hotRegistry.remove(writer, local)) {
+              hotWriterCount.decrementAndGet();
+            }
             // (recycle-ceils): tryDrainInto just emptied the map and the
             // writer died before the re-check — pool it like the other
             // dead-writer paths (see {@link #ceilPool}).
@@ -1916,15 +2060,14 @@ public class WaveCounter implements InitializingBean, Destroyable {
           }
         }
 
-        Snapshot snapshot = tideWatcher();
-        Map<String, Long> counts = snapshot.counts();
-        if (counts.isEmpty()) {
+        TideSnapshot snapshot = tideWatcher();
+        if (snapshot.isEmpty()) {
           // An empty window is a zero-arrival observation for consumers that
           // drive a cadence controller, but it is not a promotion input: no
           // decay/histogram pass, and the empty-tide ladder still owns the
           // delay. A consumer failure must not skip the ladder.
           try {
-            batchConsumer.accept(counts, snapshot.windowMs());
+            batchConsumer.accept(snapshot);
           } finally {
             nextDelayMs = pacer.emptyDelay(deliverIntervalMs);
           }
@@ -1937,23 +2080,23 @@ public class WaveCounter implements InitializingBean, Destroyable {
           // still runs when the consumer throws (the batch is lost either
           // way — see the tide catch), so a failing consumer cannot also
           // freeze the routing. The consumer must not mutate the
-          // delivered map.
+          // delivered arrays.
           //
           // Delivery also comes before the next-delay computation: in apply
           // mode the consumer moves the base, and the delay this tide arms must
           // be the one the loop just chose — computing it first left a whole
           // extra window running at the superseded cadence.
           try {
-            batchConsumer.accept(counts, snapshot.windowMs());
+            batchConsumer.accept(snapshot);
           } finally {
-            promote(counts, snapshot.windowMs());
+            promote(snapshot);
           }
           // Adaptive cadence (pacer path only): the raw backlog is folded into
           // a smoothed reference — a burst beyond the still band attacks
           // instantly, quiet tides release at the EMA rate, in-band jitter moves
           // nothing. An external cadence owner skips the pressure ramp entirely
           // and uses its base verbatim.
-          nextDelayMs = nextTideDelayMs(counts.size());
+          nextDelayMs = nextTideDelayMs(snapshot.size());
         }
       } catch (Throwable t) {
         // Throwable, not Exception: the tide is a ONE-SHOT schedule(), so an uncaught Error would land
@@ -1990,17 +2133,17 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * <p>Deliverer-only, called once per non-empty tide.
    *
    * @param snapshot the just-delivered per-key counts (non-null, non-empty)
-   * @param windowMs the measured swap-to-swap accumulation window, positive
    */
-  private void promote(Map<String, Long> snapshot, long windowMs) {
+  private void promote(TideSnapshot snapshot) {
     if (hotLimit == 0) {
       // No hot set to govern: skip the O(n) sweep, the scan arrays and the governor entirely.
       return;
     }
     int distinctKeys = snapshot.size();
-    // The volume signal was accumulated during the snapshot build — no
-    // second O(n) pass over the delivered map here (see {@link #lastSnapshotSum}).
-    long snapshotSum = lastSnapshotSum;
+    long windowMs = snapshot.windowMs();
+    // The volume signal was accumulated during the snapshot build and rides in the record — no
+    // second O(n) pass over the delivered entries here.
+    long snapshotSum = snapshot.totalSum();
     moonsTidalForce.onVolume(snapshotSum, windowMs);
     // (quiet scan gate, design decisions: counting engine): the MIN_PROMOTION_KEYS gate is lifted
     // while the quiet regime holds (volumeRate < QUIET_RATE_PER_SEC): a sub-minimum
@@ -2008,19 +2151,26 @@ public class WaveCounter implements InitializingBean, Destroyable {
     // vacuous with no traffic, and the decay must run so a stale member
     // set can reach remain == 0 and trigger the bypass (the decay (design decisions: counting engine)
     // freeze would otherwise strand a stale floor behind a frozen set).
-    boolean scan = distinctKeys >= MIN_PROMOTION_KEYS || moonsTidalForce.quietVolume();
+    // A sub-minimum snapshot is only noise when it is also thin: a handful of keys carrying many
+    // adds per window is the canonical hot set, and skipping the scan there leaves the beacon empty,
+    // so every add of those keys would route through the shared table instead of the local map.
+    int effectiveFloor = moonsTidalForce.effectiveFloor(windowMs);
+    boolean scan =
+      distinctKeys >= MIN_PROMOTION_KEYS ||
+      moonsTidalForce.quietVolume() ||
+      snapshotSum >= (long) MIN_PROMOTION_KEYS * effectiveFloor;
     if (scan) {
       // (pass state): the phase outputs thread through the reused holder —
       // each phase fills the fields the next phase reads (see
       // {@link PromotionPass}), and no per-tide object is allocated.
-      pass.reset(moonsTidalForce.positions.floor);
+      pass.reset(effectiveFloor);
       // The histogram/candidate sweep, the boundary estimation and the
       // exact selection all run BEFORE decayCounts() — the pre-decay
       // beacon state is the only memory of last tide's membership (see
       // the method Javadoc's ordering contract).
-      sweepHistogram(snapshot, pass);
+      sweepHistogram(snapshot, pass, windowMs);
       estimateBoundary(pass);
-      selectBoundary(pass);
+      selectBoundary(pass, windowMs);
       decay(pass);
       computeReading(pass, distinctKeys, snapshotSum, windowMs);
     }
@@ -2107,8 +2257,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * {@link #decayCounts()} because the incumbent capture needs the pre-decay beacon
    * state.
    */
-  private void sweepHistogram(Map<String, Long> snapshot, PromotionPass pass) {
+  @SuppressWarnings("all")
+  private void sweepHistogram(TideSnapshot snapshot, PromotionPass pass, long windowMs) {
     int distinctKeys = snapshot.size();
+    String[] keys = snapshot.keys();
+    long[] counts = snapshot.counts();
     Arrays.fill(histogram, 0);
 
     // (array shrink): reclaim a past cardinality spike's overshoot before
@@ -2133,7 +2286,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
     // committed memory for views a tide might not use (the kth-shortcut list, a
     // low-cardinality bucket) without saving a copy: the sweep still writes them from 0.
 
-    long prevKth = lastKth;
+    long prevKth = lastKth < 0L ? -1L : MoonsTidalForce.scaleBoundary(lastKth, windowMs);
     // A previous boundary of 1 admits almost the whole snapshot, so the list would be as large
     // as the bucket path it replaces: below 2 the filter buys nothing and is skipped.
     boolean collectAboveKth = prevKth > 1;
@@ -2141,15 +2294,15 @@ public class WaveCounter implements InitializingBean, Destroyable {
     int aboveKthSize = 0;
     int candSize = 0;
 
-    for (Map.Entry<String, Long> e : snapshot.entrySet()) {
-      long v = e.getValue();
+    for (int i = 0; i < distinctKeys; i++) {
+      long v = counts[i];
       // One avalanche per key, cached for the packed arrays AND the
       // candidate index view (see {@link #candidateIdx}) — never computed
       // twice for the same key. Packed BEFORE the floor filter: the
       // saturated branch counts v <= 0 members (the stale-squatting
       // signal) and needs their hashes too.
       allValues[packed] = v;
-      allHashes[packed] = mixHash(e.getKey().hashCode());
+      allHashes[packed] = mixHash(keys[i].hashCode());
       int idx = packed++;
       if (v <= 0) {
         continue;
@@ -2216,7 +2369,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * incumbent/newcomer overflow gate derive from the same exact cutoff.
    * design decisions: counting engine.
    */
-  private void selectBoundary(PromotionPass pass) {
+  private void selectBoundary(PromotionPass pass, long windowMs) {
     int b = pass.boundaryBucket;
     if (b < 0) {
       return;
@@ -2305,8 +2458,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
     // (kth-shortcut seed): the exact boundary of THIS tide becomes the next
     // tide's filter — the pass's output is the only memory the shortcut
     // needs (a skipped tide leaves the previous seed in place; stale seeds
-    // only widen or narrow the filter, never break the lemma).
-    lastKth = kth;
+    // only widen or narrow the filter, never break the lemma). Stored in the
+    // governor's reference window: the next tide scales it into whatever
+    // window it actually measured, so a cadence change cannot price the
+    // filter against the wrong denominator.
+    lastKth = MoonsTidalForce.normalizeBoundary(kth, windowMs);
     if (kth >= pass.floor) {
       // the boundary dominates: the threshold is the exact k-th largest,
       // the blocked band is empty, and the incumbent-first gate is the
@@ -2379,9 +2535,9 @@ public class WaveCounter implements InitializingBean, Destroyable {
 
   /**
    * In-place selection of the k-th LARGEST value (1-based) of {@code a[0..n)} by three-way
-   * quickselect: O(n) expected comparisons, and no O(n^2) input — a deterministic pseudo-random
-   * median of three blunts adversarial orderings that defeat a fixed middle pivot. The pivot is
-   * picked with an xorshift-seeded Lemire multiply-shift, so the draw costs no division.
+   * quickselect: O(n) expected comparisons, and no O(n^2) input — a pseudo-random median of three,
+   * drawn from this counter's own generator, blunts adversarial orderings that defeat a fixed
+   * middle pivot.
    *
    * <p>
    * The three-way partition is what makes the tie bands cheap and the second pass unnecessary: on
@@ -2394,11 +2550,14 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * @param k the 1-based rank from the top; must satisfy {@code 1 <= k <= n}
    * @return the index where the cutoff begins (the k-th largest value lives at {@code a[return]})
    */
-  private static int selectKthPartition(long[] a, int n, int k) {
+  private int selectKthPartition(long[] a, int n, int k) {
     int lo = 0;
     int hi = n - 1;
     int target = n - k;
-    int seed = n * 0x9E3779B9 + 1;
+    int seed = (selectPrngState = selectPrngState * 1664525 + 1013904223) ^ (n * 0x9E3779B9);
+    if (seed == 0) {
+      seed = 0x9E3779B9;
+    }
     while (lo < hi) {
       int span = hi - lo + 1;
       long pivot;
@@ -2451,57 +2610,63 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * hot set with nothing to renew it; the decay also runs only every
    * {@link #DECAY_PERIOD}-th promoted tide, so periodic earners survive their quiet
    * tides. On intervening tides only the active size is counted and the evidence
-   * freezes; a skipped scan freezes the sweep clock too. {@code sweepDecay} captures
-   * this tide's phase for the governor's decay-equivalent reading.
+   * freezes; a skipped scan freezes the sweep clock too. Both branches record the
+   * pre-decay active count in the pass: the governor's renewal denominator is the
+   * incumbent slots, and a second full scan of the beacon would pay for the same
+   * popcounts twice.
    */
   private void decay(PromotionPass pass) {
     pass.sweepDecay = sweepCountdown == 1;
     if (pass.sweepDecay) {
-      pass.remain = decayCounts();
+      pass.remain = decayCounts(pass);
       sweepCountdown = DECAY_PERIOD;
     } else {
-      pass.remain = countActive(1);
+      int active = countActive();
+      pass.preDecayRemain = active;
+      pass.remain = active;
       sweepCountdown--;
     }
   }
 
   /**
-   * The governor reading of the pass: the renewal numerator, hot-set
-   * earnings and the promoted-key add are computed on EVERY promoted
-   * tide — including the saturated state ({@code remain >= hotLimit}),
-   * where a full hot set whose members stopped earning is the governor's
-   * squatting distress signal. Counting memberKeys POST-promotion avoids
-   * the startup artifact of a fresh beacon reading zero renewal on the
-   * very tide that promotes everyone. The signals are bundled into one
-   * {@link TideReading} and delivered to {@link #moonsTidalForce}.
+   * The governor reading of the pass: the renewal numerator, hot-set earnings and the
+   * promoted-key add are computed on EVERY promoted tide — including the saturated state
+   * ({@code remain >= hotLimit}), where a full hot set whose members stopped earning is the
+   * governor's squatting distress signal.
+   *
+   * <p>
+   * <b>In-place renewal.</b> The saturated branch re-promotes every live member that still earns
+   * the threshold. A member add consumes no new slot (its rooms are already active), so a steady
+   * full set keeps its evidence at 2-3 indefinitely instead of decaying to zero every four tides —
+   * the periodic whole-set eviction that read as renewal 0 and collapsed the floor. Deadbeat
+   * members still decay out on the normal four-tide schedule, so a stale set heals.
+   *
+   * <p>
+   * <b>Incumbent renewal.</b> The renewal numerator counts only slots that were already members
+   * before this tide's scan (pre-decay evidence, or the split's incumbent side): a tide that fills
+   * the set with newcomers must not read as a healthy renewal. The denominator is the same
+   * pre-decay occupancy, so the reading answers "how much of the set it inherited did this tide
+   * keep earning". Dividing by the post-scan size instead let a shrinking set score 1.0: the
+   * members that decayed out and failed to re-qualify simply left the denominator, hiding the
+   * distress the renewal is there to measure. A cold start ({@code preDecayRemain == 0}) falls back
+   * to the promoted share, which reads 1.0 on the very tide that fills an empty set.
    */
   private void computeReading(PromotionPass pass, int distinctKeys, long snapshotSum, long windowMs) {
+    int incumbentRenewals = 0;
     int memberKeys = 0;
-    long memberEarnings = 0;
-    // Two hot-side counters — exactly one is populated, because the
-    // saturated branch excludes the scan branches: the scan branches add
-    // keys PROMOTED THIS TIDE, the saturated branch counts beacon MEMBERS
-    // with live evidence (no scan ran). Both are the "hot-side" key add
-    // the density signal subtracts from distinctKeys, so they fold back
-    // into one value after the branches.
+    long memberEarnings = 0L;
+    // Two hot-side counters — exactly one is populated, because the saturated branch excludes the
+    // scan branches: the scan branches add keys PROMOTED THIS TIDE, the saturated branch counts
+    // beacon MEMBERS (no scan ran). Both are the "hot-side" key add the density signal subtracts
+    // from distinctKeys, so they fold back into one value after the branches.
     int promotedThisTideCount = 0;
     int activeMemberCount = 0;
-    // (blocked signal, design decisions: counting engine): the blocked band [boundary, threshold)
-    // is non-empty only when the floor sits above the exact k-th largest
-    // (noise traffic — the floor does the selection). The band is the
-    // keys the floor excludes that WOULD qualify at the top-k cutoff,
-    // computed exactly in selectBoundary (add(v >= kth) − candSize).
+    // (blocked signal): the blocked band [boundary, threshold) is non-empty only when the floor
+    // sits above the exact k-th largest (noise traffic — the floor does the selection). The band
+    // is the keys the floor excludes that WOULD qualify at the top-k cutoff, computed exactly in
+    // selectBoundary (add(v >= kth) - candSize).
     int blockedKeys = pass.blockedKeys;
 
-    // (phase-normalized reading): on a sweep SKIP tide the governor's signals are
-    // measured on the DECAY-EQUIVALENT basis — the post-scan evidence >= 2 set,
-    // exactly what a halving decay + this scan would have left — so renewal,
-    // hotColdRatio, the saturation gate and the empty-set collapse are phase-invariant
-    // instead of oscillating with the frozen evidence. The promotion scan gate keeps
-    // the honest (evidence >= 1) occupancy, so no capacity oversell. The strict flag
-    // gates the saturated enumeration below; the reading's remain is re-derived AFTER
-    // the scan so the non-saturated branch sees the post-promotion beacon.
-    boolean strictReading = !pass.sweepDecay;
     if (pass.remain < hotLimit) {
       if (pass.overflow) {
         // (renew-first): pass 1 — every captured incumbent is re-promoted before any newcomer, so
@@ -2512,6 +2677,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
         for (int iIdx = 0; iIdx < pass.incSize; iIdx++) {
           int packedIdx = splitIdx[iIdx];
           long v = allValues[packedIdx];
+          incumbentRenewals++;
           memberKeys++;
           memberEarnings += v;
           promotedThisTideCount++;
@@ -2521,21 +2687,16 @@ public class WaveCounter implements InitializingBean, Destroyable {
         }
         // (fill): pass 2 — newcomers take the remaining capacity; the
         // capacity check precedes the promotion, so a set that pass 1
-        // refilled cannot grow past hotLimit (the single-pass break
-        // would overshoot by one here). No membership re-test: the
+        // refilled cannot grow past hotLimit. No membership re-test: the
         // newcomer split was decided pre-decay in the merged sweep, and
         // pass 1 re-promotes every qualifying incumbent, so no key here
         // can already be a member. Newcomers were written from the top
         // down, so walking them in reverse restores snapshot order.
         for (int nIdx = pass.newEnd - 1; nIdx >= pass.newStart; nIdx--) {
-          // The capacity check PRECEDES everything, including the
-          // memberKeys++: pass 1 may have already refilled the budget
-          // (renewals are activations after the decay-zeroed scan tide), so
-          // an after-the-fact break would still promote one newcomer per
-          // scan tide — a key that then renews forever and ratchets the hot
-          // set past hotLimit. Counting the key that triggered the break
-          // inflates the renewal numerator by one as well (it was never
-          // promoted).
+          // The capacity check PRECEDES everything, including memberKeys++: pass 1 may have
+          // already refilled the budget, so an after-the-fact break would still promote one
+          // newcomer per scan tide — a key that then renews forever and ratchets the hot set past
+          // hotLimit. Counting the key that triggered the break inflates the numerator too.
           if (pass.remain >= hotLimit) {
             break;
           }
@@ -2560,16 +2721,17 @@ public class WaveCounter implements InitializingBean, Destroyable {
           int packedIdx = view[cIdx];
           long v = allValues[packedIdx];
           if (v >= threshold) {
-            // Every key at the threshold is a member after this call
-            // (re-promotions included) — the renewal numerator. The hash must
-            // come from the SAME packed index the value did.
             int h = allHashes[packedIdx];
-            // A non-overflow selection only bounds the CURRENT tide's qualifying set; it does
-            // not account for the active slots that survived the decay. Once those fill the hot
-            // set, only an existing member may renew — activating a newcomer here would push
-            // `remain` past hotLimit.
-            if (pass.remain >= hotLimit && !isBeaconMember(h, 1)) {
+            boolean wasMember = isBeaconMember(h, 1);
+            // A non-overflow selection only bounds the CURRENT tide's qualifying set; it does not
+            // account for the active slots that survived the decay. Once those fill the hot set,
+            // only an existing member may renew — activating a newcomer here would push `remain`
+            // past hotLimit.
+            if (pass.remain >= hotLimit && !wasMember) {
               continue;
+            }
+            if (wasMember) {
+              incumbentRenewals++;
             }
             memberKeys++;
             memberEarnings += v;
@@ -2581,79 +2743,68 @@ public class WaveCounter implements InitializingBean, Destroyable {
         }
       }
     } else {
-      // (saturated): no promotion scan runs (every slot is occupied), so
-      // the renewal and earnings signals are enumerated directly. The
-      // enumeration walks the packed arrays from the histogram sweep —
-      // the pass-1 hashes are reused, one {@code mixHash} per key per
-      // tide even on the saturated steady state of a full hot set.
-      // The membership test reads the POST-decay beacon — a key is a member
-      // iff it was promoted or renewed within the last four tides (the
-      // counting-engine sweep period), exactly the slots that occupy the set —
-      // so stale members (whose keys no longer earn the threshold) are
-      // counted as occupied slots with their residual earnings, which is
-      // the squatting signal. On a sweep SKIP tide the enumeration uses
-      // the decay-equivalent membership (isBeaconMember floor 2),
-      // the frozen-beacon analogue of the post-decay test (design decisions: counting engine).
-      // The renewal numerator counts ONLY beacon members that earned the
-      // threshold (design decisions: counting engine's "active hot slots whose key earned at
-      // least the threshold") — snapshot keys that are NOT members are
-      // cold keys waiting for a slot, and counting them would inflate
-      // renewal: with 1024 stale members and 600 new earners the set
-      // would read healthy (0.586 >= 0.5) and the squatting evidence
-      // (hotColdRatio) would never be reached. The self-healing stays
-      // the 4-tide decay: the stale members' slots free up, and the
-      // next scan promotes the earners.
+      // (saturated): every slot is occupied, so no promotion scan runs; the renewal and earnings
+      // signals are enumerated over the packed arrays from the histogram sweep (the pass-1 hashes
+      // are reused, one mixHash per key per tide). A live member that still earns the threshold is
+      // renewed IN PLACE: its rooms are already active, so the renewal consumes no slot and the
+      // set no longer decays to zero every four tides. A member that does not earn is counted as an
+      // occupied slot with its residual earnings — the squatting signal — and decays out on the
+      // normal schedule. Snapshot keys that are not members are cold keys waiting for a slot and
+      // must not enter the numerator.
+      long threshold = pass.threshold;
       for (int i = 0; i < pass.packedSize; i++) {
-        long v = allValues[i];
-        if (isBeaconMember(allHashes[i], strictReading ? 2 : 1)) {
+        int h = allHashes[i];
+        if (isBeaconMember(h, 1)) {
+          long v = allValues[i];
           memberEarnings += v;
           activeMemberCount++;
-          if (v >= pass.threshold) {
+          if (v >= threshold) {
+            promoteToBeacon(h);
+            incumbentRenewals++;
             memberKeys++;
           }
         }
       }
     }
 
-    // (phase-normalized reading, design decisions: counting engine): the reading's remain is the
-    // decay-equivalent active set on a skip tide — the post-scan
-    // evidence >= 2 add (countActive(2)), which on decay
-    // tides equals `remain` (decay + activations) by construction.
-    int remainReading = strictReading ? countActive(2) : pass.remain;
+    int remainReading = pass.remain;
+    double renewal;
+    if (pass.preDecayRemain == 0) {
+      // Cold start: nothing was occupied before the scan, so the promoted share is the only
+      // available reading (1.0 on the tide that fills an empty set).
+      renewal = Math.min(1.0, memberKeys / (double) Math.max(1, remainReading));
+    } else {
+      // The denominator is the PRE-decay occupancy: that is the set the tide was asked to renew.
+      // Bounding it by the post-scan size would read a shrinking set as a perfect renewal — the
+      // members that decayed out and did not re-qualify are exactly the distress signal.
+      renewal = Math.min(1.0, incumbentRenewals / (double) Math.max(1, pass.preDecayRemain));
+    }
 
     // (density signal, DensityClimber-style): the hot set's earnings per
     // occupied slot vs the cold reservoir's earnings per key, computed
     // within this single sample — immune to workload phases. A ratio
     // below 1 means the occupied hot slots earn less per slot than cold
     // keys earn per key (a frozen or stale-squatting set); the governor
-    // prices its raise-walk arm on it. Structurally >= 1 whenever the
-    // boundary selects the top earners and the set is refilled, so it
-    // fires only in the stale window.
-    // Exactly one branch above ran, so the sum is the hot-side key add
-    // (keys promoted this tide, or live beacon members on a saturated set)
-    // — the rest of the snapshot is the cold reservoir the ratio prices.
-    int hotSideCount = promotedThisTideCount + activeMemberCount;
+    // prices its raise-walk arm on it.
+    int hotSideCount = Math.min(distinctKeys, promotedThisTideCount + activeMemberCount);
     long coldKeys = distinctKeys - hotSideCount;
     double hotColdRatio;
-    if (coldKeys <= 0 || hotSideCount == 0) {
+    if (coldKeys <= 0L || hotSideCount == 0) {
       // No cold base or no members to measure — no under-earning signal.
       hotColdRatio = Double.MAX_VALUE;
     } else {
       double hotDensity = (double) memberEarnings / Math.max(1L, remainReading);
       double coldDensity = (double) (snapshotSum - memberEarnings) / coldKeys;
-      hotColdRatio = coldDensity > 0 ? hotDensity / coldDensity : Double.MAX_VALUE;
+      hotColdRatio = coldDensity > 0.0 ? hotDensity / coldDensity : Double.MAX_VALUE;
     }
 
     moonsTidalForce.onTide(
       new TideReading(
-        // A beacon false positive can make memberKeys exceed the active-room count; the ratio is
-        // a renewal share, so it cannot exceed 1.0 (a frozen >1 base would later look like a crash
-        // when the workload returns to a genuine 100%).
-        Math.min(1.0, memberKeys / (double) Math.max(1L, remainReading)),
+        renewal,
         remainReading,
         hotLimit,
         blockedKeys,
-        pass.boundary,
+        MoonsTidalForce.normalizeBoundary(pass.boundary, windowMs),
         hotColdRatio,
         distinctKeys,
         windowMs
@@ -2735,7 +2886,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
         return;
       }
       try {
-        pendingTide = scheduler.schedule(this::tide, effectiveDelay, TimeUnit.MILLISECONDS);
+        ScheduledExecutorService executor = Objects.requireNonNull(
+          scheduler,
+          "delivery is armed only after afterPropertiesSet()"
+        );
+        pendingTide = executor.schedule(this::tide, effectiveDelay, TimeUnit.MILLISECONDS);
       } catch (Exception e) {
         // Scheduling failed (e.g. the executor is shutting down): report once, not per request.
         pendingTide = null;
@@ -2798,10 +2953,13 @@ public class WaveCounter implements InitializingBean, Destroyable {
     );
     // Seed the window clock before the first fire: an adjustDeliverIntervalMs() between startup
     // and the first tide must not make that tide report the new base as elapsed time.
-    synchronized (reservoirGate) {
+    tideExecutionLock.lock();
+    try {
       if (lastSnapshotAtMs == 0L) {
         lastSnapshotAtMs = TimeSource.monotonicMillis();
       }
+    } finally {
+      tideExecutionLock.unlock();
     }
     deliveryStarted = true;
     scheduleTide(deliverIntervalMs);
@@ -2855,10 +3013,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
       }
     }
     if (ownsScheduler) {
-      scheduler.shutdown();
+      ScheduledExecutorService owned = Objects.requireNonNull(scheduler, "an owning counter created its scheduler");
+      owned.shutdown();
       try {
-        if (!scheduler.awaitTermination(1, TimeUnit.SECONDS)) {
-          scheduler.shutdownNow();
+        if (!owned.awaitTermination(1, TimeUnit.SECONDS)) {
+          owned.shutdownNow();
         }
       } catch (InterruptedException e) {
         scheduler.shutdownNow();
@@ -2870,33 +3029,34 @@ public class WaveCounter implements InitializingBean, Destroyable {
     tideExecutionLock.lock();
     try {
       // The lock is the only context in which the reservoir reference is replaced, so one read
-      // covers the whole sweep: no per-writer capture/reserve, no reservoirGate contention and no
-      // in-flight churn on the teardown path.
-      ConcurrentHashMap<String, LongAdder> table = reservoir.map;
+      // covers the whole sweep: no per-writer reservation and no in-flight churn on teardown.
+      Reservoir res = reservoir;
       for (Map.Entry<Thread, Ceils> entry : hotRegistry.entrySet()) {
         Thread writer = entry.getKey();
         Ceils local = entry.getValue();
         if (writer.isAlive()) {
           // Blocking drain: the map lock serializes a live writer's in-flight capacity reset, and
           // the delta baseline makes the merge exact.
-          local.drainFinal(this, table);
+          local.drainFinal(this, res);
         } else {
           // A dead writer can never touch its map again, so a lock-free drain
           // is exact; blocking on Ceils.lock here could hang forever because
           // Java locks are not released on thread death (tide() has the same
           // rule via drainDead()).
-          local.drainDead(this, table);
-          hotRegistry.remove(writer, local);
+          local.drainDead(this, res);
+          if (hotRegistry.remove(writer, local)) {
+            hotWriterCount.decrementAndGet();
+          }
           // No recycle: destroy() clears the pool in the finally below, so a full reset here
           // would only write a map that becomes garbage immediately.
         }
       }
-      Snapshot snapshot = tideWatcher();
+      TideSnapshot snapshot = tideWatcher();
       try {
         // Shutdown delivers only real counts: an empty final window carries no data,
         // and a consumer must not see a synthetic batch on close.
-        if (!snapshot.counts().isEmpty()) {
-          batchConsumer.accept(snapshot.counts(), snapshot.windowMs());
+        if (!snapshot.isEmpty()) {
+          batchConsumer.accept(snapshot);
         }
       } finally {
         // Drop the per-writer state: every residual was merged above, so
@@ -2908,6 +3068,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
         // ThreadLocal entries are reclaimed by GC once this counter is itself
         // unreachable — this only releases what THIS object owns.
         hotRegistry.clear();
+        hotWriterCount.set(0);
         ceilPool.clear();
         ceilPoolSize.set(0);
       }
@@ -2917,27 +3078,86 @@ public class WaveCounter implements InitializingBean, Destroyable {
   }
 
   /**
+   * Cache-line isolation, lead pad: 120 bytes before the writer-owned block. Together with the
+   * object header this lands the writer's fields on their own line, away from whatever the
+   * allocator placed before the instance.
+   */
+  @SuppressWarnings("unused")
+  private abstract static class CeilsPad0 {
+
+    long p01, p02, p03, p04, p05, p06, p07, p08;
+    long p09, p10, p11, p12, p13, p14, p15;
+  }
+
+  /**
+   * Writer-owned zone: the only fields a counting thread writes on the add path. Its own class
+   * block, so the pad classes can separate it from the publish and deliverer zones.
+   */
+  private abstract static class CeilsWriterFields extends CeilsPad0 {
+
+    /** Keys by slot; written only by the owner, cleared in bulk by {@link Ceils#tryReset()}. */
+    final String[] keys = new String[LOCAL_CAPACITY];
+
+    /** Per-slot counts: a plain read-modify-write on the owner's add path. */
+    final long[] counts = new long[LOCAL_CAPACITY];
+
+    /** Per-slot claim tags (the avalanched hash, 0 = empty). Owner-only. */
+    final int[] tags = new int[LOCAL_CAPACITY];
+
+    /** Occupancy bitmap: bit {@code i} set = slot {@code i} claimed. */
+    final long[] occupied = new long[LOCAL_CAPACITY >>> 6];
+
+    /** Most recently used key (pointer identity is the fast-path test) and its slot. */
+    @Nullable
+    String lastKey;
+
+    int lastSlot;
+
+    /** Second most recently used key and its slot (the 2-slot MRU). */
+    @Nullable
+    String prevKey;
+
+    int prevSlot;
+
+    /** Number of claimed slots, at most {@code opMaxCount} until the deliverer reclaims the set. */
+    int size;
+  }
+
+  /** Cache-line isolation: 128 bytes between the writer zone and the published sequence. */
+  @SuppressWarnings("unused")
+  private abstract static class CeilsPad1 extends CeilsWriterFields {
+
+    long q01, q02, q03, q04, q05, q06, q07, q08;
+    long q09, q10, q11, q12, q13, q14, q15, q16;
+  }
+
+  /** Cache-line isolation: 128 bytes between the writer zone and the deliverer zone. */
+  @SuppressWarnings("unused")
+  private abstract static class CeilsPad2 extends CeilsPad1 {
+
+    long r01, r02, r03, r04, r05, r06, r07, r08;
+    long r09, r10, r11, r12, r13, r14, r15, r16;
+  }
+
+  /**
    * Writer-private open-addressing map for hot keys. Accessed only by its
    * owning thread, except for the deliverer's drains, which never write a slot's key or count.
    *
    * <p>
-   * The capacity is fixed at {@link #LOCAL_CAPACITY}; the batch trigger
+   * The capacity is fixed at {@link #LOCAL_CAPACITY}; the claim bound
    * ({@code opMaxCount}) is at most half of it, so probing never runs out of
    * empty slots.
    *
    * <p>
-   * <b>Single-writer monotonic protocol.</b> The owner owns {@link #keys}, {@link #tags},
-   * {@link #counts}, {@link #occupied}, {@code size}, the last-key cache and {@link #writeSeq};
-   * the deliverer only reads them and maintains its own {@link #drained} baseline. Every
-   * increment — a fresh claim or an existing-slot add — is published by a release store to
-   * {@code writeSeq} after the count store, so a drain that observes a new sequence also observes
-   * every count it covers. A drain reads the sequence first, merges {@code counts[i] - drained[i]}
-   * for each marked slot and advances only its private baseline: it never clears a slot, never
-   * rewrites a key, and therefore never races the writer's claim. The residual is exact — a count
-   * published after the sequence read is simply merged by the next drain because the sequence
-   * moved again — and a count read by the drain before its sequence store is not double-counted
-   * because the next round's difference is zero. Slots are recycled in bulk only in
-   * {@link #dischargeInto}, which runs on the owner's own thread under the map lock.
+   * <b>Single-writer publication.</b> The owner owns {@link #keys}, {@link #tags},
+   * {@link #counts}, {@link #occupied}, {@code size} and the last-key cache; the deliverer only
+   * reads them and maintains its own {@link #drained} baseline. A fresh claim writes the key, the
+   * tag and the initial count, then publishes the occupancy bit with one release store, and the
+   * drain's acquire read of that bitmap orders the whole entry. An existing slot is a plain opaque
+   * add on the owner's own count: the drain compares it against its baseline, so an add racing the
+   * scan is either seen now or merged by the next drain, and one already covered by the baseline
+   * reads zero. Slots are recycled in bulk only in {@link #dischargeInto}, which runs on the
+   * owner's own thread under the map lock.
    *
    * <p>
    * <b>Static, and the owner is never stored.</b> Instances are the values of
@@ -2954,20 +3174,23 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * retired counter's entry is expunged like any other stale
    * {@code ThreadLocal} value.
    */
-  private static final class Ceils {
+  private static final class Ceils extends CeilsPad2 {
 
     private static final VarHandle COUNTS = MethodHandles.arrayElementVarHandle(long[].class);
     private static final VarHandle OCCUPIED = MethodHandles.arrayElementVarHandle(long[].class);
-    private static final VarHandle WRITE_SEQ = varHandle(Ceils.class, "writeSeq", long.class);
-
-    /** Keys by slot; written only by the owner, cleared in bulk by {@link #tryReset()}. */
-    final String[] keys = new String[LOCAL_CAPACITY];
+    private static final VarHandle RESET_REQUESTED = varHandle(Ceils.class, "resetRequested", boolean.class);
 
     /**
-     * Per-slot counts. Written only by the owner: a plain read-modify-write on the add path, a
-     * release store so a drain that sees the slot also sees the value.
+     * The deliverer's request to reclaim this map, set when the claimed slots stopped earning and
+     * cleared by the owner's own discharge. Read once per slow-path add, so the cost of a stale set
+     * is one opaque load on a path that already took the beacon, not a per-op check.
      */
-    final long[] counts = new long[LOCAL_CAPACITY];
+    private boolean resetRequested;
+
+    /** @return {@code true} when the deliverer asked this map to be reclaimed */
+    boolean isResetRequested() {
+      return (boolean) RESET_REQUESTED.getOpaque(this);
+    }
 
     /**
      * The drainer's per-slot baseline: the share of {@link #counts} already merged into the shared
@@ -2978,20 +3201,6 @@ public class WaveCounter implements InitializingBean, Destroyable {
     final long[] drained = new long[LOCAL_CAPACITY];
 
     /**
-     * Per-slot claim tags (the avalanched hash, 0 = empty). Same-thread only: the owner probes
-     * them when claiming, and no other thread writes them.
-     */
-    final int[] tags = new int[LOCAL_CAPACITY];
-
-    /**
-     * Occupancy bitmap: bit {@code i} set = slot {@code i} claimed. Stored with release ordering
-     * after the slot's key and count, so a drain that observes a bit also observes a complete
-     * entry; the drain reads it with acquire. Cleared in bulk by the owner's discharge, which
-     * cannot race a claim (both run on the owner's thread).
-     */
-    final long[] occupied = new long[LOCAL_CAPACITY >>> 6];
-
-    /**
      * Slow-path mutex. A {@link ReentrantLock} instead of a monitor so the deliverer can
      * {@link ReentrantLock#tryLock()}: a busy writer never blocks the tide — its residual is
      * skipped for the cycle and delivered by the writer's own batch discharge or the next tide's
@@ -3000,69 +3209,93 @@ public class WaveCounter implements InitializingBean, Destroyable {
      */
     final ReentrantLock lock = new ReentrantLock();
 
-    /** Number of claimed slots, at most {@code opMaxCount} between discharges. Owner-only. */
-    int size;
-
     /**
-     * Last-key cache for the fast add (thread-private: written and read only by the owner): the
-     * slot of the most recent successful add. A slot never changes keys except through a claim by
-     * this same writer, and every claim records the cache, so {@code key == lastKey} guarantees
-     * the slot still holds this key — no probe, no {@code equals}, no beacon.
+     * Whether any slot is claimed — the deliverer's skip test. A cleared bitmap means the previous
+     * drain (or the owner's own discharge) already merged everything the map held, so the scan can
+     * be skipped without reading a single count.
      *
-     * <p>
-     * The cache survives drains: the drain leaves the slot and its key in place and only advances
-     * its baseline, so the next repeated add is a plain store to the same slot. A bulk discharge
-     * or a reset clears it.
+     * @return {@code true} when the map holds claimed slots
      */
-    private String lastKey;
-
-    /** Slot of {@link #lastKey} (meaningful only while {@code lastKey != null}). */
-    private int lastSlot;
-
-    /**
-     * Monotonic count of published increments. Every claim and every add stores the incremented
-     * value with release ordering AFTER the count store; a drain reads it with acquire before its
-     * slot scan. {@code 0} is a valid value — {@link #drainedSeq} tracks the same sequence, so an
-     * untouched map reads as drained.
-     */
-    @SuppressWarnings("unused")
-    private long writeSeq;
-
-    /** The sequence value the last completed drain observed; written only by the drainer. */
-    private volatile long drainedSeq;
-
-    /**
-     * Whether any increment was published since the last completed drain — the deliverer's O(1)
-     * skip test. The read is acquire and the writer publishes every count before its sequence, so
-     * a {@code false} answer means the previous drain (which advanced the baseline after its scan)
-     * already covered every visible count.
-     *
-     * @return {@code true} when the map holds un-merged increments
-     */
-    boolean hasPendingUpdates() {
-      return (long) WRITE_SEQ.getAcquire(this) != drainedSeq;
+    boolean hasAnyOccupied() {
+      for (int w = 0; w < occupied.length; w++) {
+        if ((long) OCCUPIED.getOpaque(occupied, w) != 0L) {
+          return true;
+        }
+      }
+      return false;
     }
 
     /**
-     * Fast add for the repeated-SAME-key pattern, callable BEFORE the beacon routing test in
-     * {@link WaveCounter#count(String, long)}: a repeated add of the same key instance
-     * (the common hot-key pattern) skips the probe, the {@code equals} AND the routing beacon.
+     * Fast add for the writer's two most recent keys, callable BEFORE the beacon routing test in
+     * {@link WaveCounter#count(String, long)}: a repeat of either key (the common hot-key pattern,
+     * including a 2-key ping-pong and a freshly built {@link String} for the same logical key)
+     * skips the probe, the {@code equals} AND the routing beacon.
      *
      * <p>
      * The cache can only reference a key that previously took the hot path, and a slot's key
      * never changes except through a claim by this writer — which always re-records the cache —
      * so a hit is a hot-key add by construction. A drain may have merged the slot's count since;
-     * the add simply publishes a new sequence value and the next drain picks up the difference.
+     * the opaque add is compared against that drain's baseline, so the residual stays exact.
+     *
+     * <p>
+     * The store is opaque: the slot was published by its occupancy bit and one writer owns its
+     * count, so no release fence is needed on the add path.
      *
      * @param key   the accessed key
      * @param delta the number of accesses
      * @return {@code true} if the increment was fully handled here
      */
+    @SuppressWarnings("all")
     boolean tryFastAdd(String key, long delta) {
+      int slot;
       if (key == lastKey) {
-        COUNTS.setRelease(counts, lastSlot, counts[lastSlot] + delta);
-        WRITE_SEQ.setRelease(this, writeSeq + 1);
-        return true;
+        slot = lastSlot;
+      } else if (key == prevKey) {
+        slot = prevSlot;
+        prevKey = lastKey;
+        prevSlot = lastSlot;
+        lastKey = key;
+        lastSlot = slot;
+      } else {
+        return false;
+      }
+      COUNTS.setOpaque(counts, slot, counts[slot] + delta);
+      return true;
+    }
+
+    /**
+     * Writer-local direct probe: one L1 array test on the key's own slot, covering every key this
+     * writer has already claimed rather than only the two most recent. A hit never consults the
+     * shared beacon, so a cross-core invalidation of the beacon cannot tax the steady state; a
+     * miss is one plain load and falls through to the beacon route.
+     *
+     * @param key   the accessed key
+     * @param delta the number of accesses
+     * @param h     the avalanched key hash
+     * @return {@code true} if the increment was fully handled here
+     */
+    @SuppressWarnings("all")
+    boolean tryDirectHit(String key, long delta, int h) {
+      int tag = tagOf(h);
+      int mask = LOCAL_CAPACITY - 1;
+      int i = indexOf(h);
+      // Bounded probe of the key's own chain: the start slot plus the run a colliding claim left
+      // behind. An empty tag ends the chain, so a cold key costs one compare and an occupied hot
+      // key is caught here instead of falling through to the shared beacon.
+      for (int probe = 0; probe < DIRECT_PROBE_LIMIT; probe++) {
+        int curTag = tags[i];
+        if (curTag == 0) {
+          return false;
+        }
+        if (curTag == tag) {
+          String k = keys[i];
+          if (k == key || key.equals(k)) {
+            COUNTS.setOpaque(counts, i, counts[i] + delta);
+            recordMru(key, i);
+            return true;
+          }
+        }
+        i = (i + 1) & mask;
       }
       return false;
     }
@@ -3072,61 +3305,90 @@ public class WaveCounter implements InitializingBean, Destroyable {
      * caller): open addressing with linear probing.
      *
      * <p>
-     * A fresh claim writes the key, the count and the tag, then publishes the occupancy bit with
-     * release ordering and the sequence with release ordering — a drain that sees either observes
-     * a complete entry. An existing slot is a plain count add plus a sequence publish. The batch
-     * trigger runs only after a claim, so the steady-state hit path never reads {@code size}.
+     * A fresh claim writes the key, the count and the tag, then publishes the occupancy bit with a
+     * release store — a drain that sees the bit observes a complete entry. An existing slot is a
+     * plain opaque count add.
+     *
+     * <p>
+     * A full map is sticky: the claim is refused and the caller merges the increment into the
+     * shared table once. Clearing the table on the write thread — {@code opMaxCount} shared merges
+     * plus a full local wipe — inside one counted op was the worst-case tail the counter shipped;
+     * a stale set is reclaimed by the deliverer's {@link #resetRequested} flag instead, off the
+     * write path.
      *
      * @param owner the owning counter (passed per call, never stored — see the class note)
      * @param key   the accessed key
      * @param delta the number of accesses
      * @param h     the avalanched key hash ({@code mixHash(key.hashCode())})
+     * @return {@code true} when the increment landed locally, {@code false} when the map is full
+     *         and the caller must bypass to the shared table
      */
-    void add(WaveCounter owner, String key, long delta, int h) {
+    @SuppressWarnings("all")
+    boolean addOrBypass(WaveCounter owner, String key, long delta, int h) {
       int tag = tagOf(h);
       int i = indexOf(h);
+      int mask = LOCAL_CAPACITY - 1;
       for (;;) {
         int curTag = tags[i];
         if (curTag == 0) {
+          if (size >= owner.opMaxCount) {
+            return false;
+          }
           keys[i] = key;
           COUNTS.setOpaque(counts, i, delta);
           tags[i] = tag;
           int w = i >>> 6;
           OCCUPIED.setRelease(occupied, w, occupied[w] | (1L << (i & 63)));
-          WRITE_SEQ.setRelease(this, writeSeq + 1);
-          if (++size >= owner.opMaxCount) {
-            owner.discharge(this);
-          } else {
-            lastKey = key;
-            lastSlot = i;
+          size++;
+          recordMru(key, i);
+          return true;
+        }
+        if (curTag == tag) {
+          String k = keys[i];
+          if (k == key || key.equals(k)) {
+            COUNTS.setOpaque(counts, i, counts[i] + delta);
+            recordMru(key, i);
+            return true;
           }
-          return;
         }
-        if (curTag == tag && key.equals(keys[i])) {
-          COUNTS.setRelease(counts, i, counts[i] + delta);
-          WRITE_SEQ.setRelease(this, writeSeq + 1);
-          lastKey = key;
-          lastSlot = i;
-          return;
-        }
-        i = (i + 1) & (LOCAL_CAPACITY - 1);
+        i = (i + 1) & mask;
       }
     }
 
     /**
+     * Record a successful add in the 2-slot MRU: the newest key moves to the front, the previous
+     * front becomes the fallback. Both slots reference keys this writer has claimed, so a later
+     * identity hit can only target a live slot.
+     *
+     * @param key  the key just added
+     * @param slot its slot
+     */
+    @SuppressWarnings("all")
+    private void recordMru(String key, int slot) {
+      if (lastKey != null && slot == lastSlot) {
+        lastKey = key;
+        return;
+      }
+      prevKey = lastKey;
+      prevSlot = lastSlot;
+      lastKey = key;
+      lastSlot = slot;
+    }
+
+    /**
      * Merge every un-merged slot into the shared table and reclaim the whole map. Runs on the
-     * owner's own thread when the batch trigger fires, so no writer can race the wipe; the lock
+     * owner's own thread when the deliverer asked for it, so no writer can race the wipe; the lock
      * only excludes the deliverer's concurrent drain.
      *
      * <p>
-     * The sequence is left in place (it stays monotonic) and the baseline is advanced to it, so a
-     * drain that runs immediately afterwards sees nothing pending. {@code drained} is zeroed
-     * together with the counts, keeping the pairing consistent.
+     * The counts, the keys and the baseline are zeroed together, so a drain that runs immediately
+     * afterwards reads a zero difference for every slot.
      *
      * @param owner the owning counter (passed per call, never stored — see the class note)
-     * @param table the shared table captured by the caller
+     * @param res   the reserved reservoir to merge into
      */
-    void dischargeInto(WaveCounter owner, ConcurrentHashMap<String, LongAdder> table) {
+    void dischargeInto(WaveCounter owner, Reservoir res) {
+      ConcurrentHashMap<String, LongAdder> table = res.map;
       lock.lock();
       try {
         for (int w = 0; w < occupied.length; w++) {
@@ -3138,7 +3400,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
             int i = (w << 6) + Long.numberOfTrailingZeros(bits);
             long diff = counts[i] - drained[i];
             if (diff != 0L) {
-              owner.mergeHotKey(table, keys[i], diff);
+              owner.mergeHotKey(res, table, keys[i], diff, tags[i]);
             }
             keys[i] = null;
             tags[i] = 0;
@@ -3150,7 +3412,8 @@ public class WaveCounter implements InitializingBean, Destroyable {
         }
         size = 0;
         lastKey = null;
-        drainedSeq = writeSeq;
+        prevKey = null;
+        resetRequested = false;
       } finally {
         lock.unlock();
       }
@@ -3163,21 +3426,16 @@ public class WaveCounter implements InitializingBean, Destroyable {
      * drain) moves it into the shared table.
      *
      * @param owner the owning counter (passed per call, never stored — see the class note)
-     * @param table the shared table to drain into
+     * @param res   the reserved reservoir to drain into
      * @return {@code true} if the drain ran (or there was nothing to merge), {@code false} if the
      *         map was locked
      */
-    boolean tryDrainInto(WaveCounter owner, ConcurrentHashMap<String, LongAdder> table) {
+    boolean tryDrainInto(WaveCounter owner, Reservoir res) {
       if (!lock.tryLock()) {
         return false;
       }
       try {
-        long seq = (long) WRITE_SEQ.getAcquire(this);
-        if (seq == drainedSeq) {
-          return true;
-        }
-        waveDeltaTo(owner, table);
-        drainedSeq = seq;
+        waveDeltaTo(owner, res, true);
         return true;
       } finally {
         lock.unlock();
@@ -3190,14 +3448,12 @@ public class WaveCounter implements InitializingBean, Destroyable {
      * shuts down.
      *
      * @param owner the owning counter (passed per call, never stored — see the class note)
-     * @param table the shared table to drain into
+     * @param res   the reserved reservoir to drain into
      */
-    void drainFinal(WaveCounter owner, ConcurrentHashMap<String, LongAdder> table) {
+    void drainFinal(WaveCounter owner, Reservoir res) {
       lock.lock();
       try {
-        long seq = (long) WRITE_SEQ.getAcquire(this);
-        waveDeltaTo(owner, table);
-        drainedSeq = seq;
+        waveDeltaTo(owner, res);
       } finally {
         lock.unlock();
       }
@@ -3210,36 +3466,68 @@ public class WaveCounter implements InitializingBean, Destroyable {
      * every tide forever (Java locks are not released on thread death).
      *
      * @param owner the owning counter (passed per call, never stored — see the class note)
-     * @param table the shared table to drain into
+     * @param res   the reserved reservoir to drain into
      */
-    void drainDead(WaveCounter owner, ConcurrentHashMap<String, LongAdder> table) {
-      waveDeltaTo(owner, table);
+    void drainDead(WaveCounter owner, Reservoir res) {
+      waveDeltaTo(owner, res);
     }
 
     /**
      * Merge the difference between every marked slot and the drain's baseline, advancing the
      * baseline to the observed value. The writer's slots are never touched, so a claim racing this
-     * scan is either seen (its bit and count were published before the bitmap read) or left for
-     * the next drain via the sequence — never lost, never double-counted.
+     * scan is either seen (its bit and count were published before the bitmap read) or leaves its
+     * add above the baseline for the next drain — never lost, never double-counted.
      */
-    private void waveDeltaTo(WaveCounter owner, ConcurrentHashMap<String, LongAdder> table) {
+    private void waveDeltaTo(WaveCounter owner, Reservoir res) {
+      waveDeltaTo(owner, res, false);
+    }
+
+    /**
+     * Merge the difference between every marked slot and the drain's baseline, advancing the
+     * baseline to the observed value, and — on the periodic tide — price the set's staleness.
+     *
+     * <p>
+     * The writer's slots are never touched, so a claim racing this scan is either seen (its bit and
+     * count were published before the bitmap read) or leaves its add above the baseline for the
+     * next drain — never lost, never double-counted. The staleness counts decide whether the owner
+     * should drop the set: more than a quarter of the claimed slots decayed out of the beacon, or
+     * fewer than half of them earned anything this window, means the map is pinning keys the router
+     * no longer sends here, and every one of them lengthens the probe for the keys it does.
+     *
+     * @param owner          the owning counter
+     * @param res            the reservoir to merge into
+     * @param checkStaleness {@code true} on the periodic tide, {@code false} for a final or
+     *                       dead-writer drain
+     */
+    private void waveDeltaTo(WaveCounter owner, Reservoir res, boolean checkStaleness) {
+      ConcurrentHashMap<String, LongAdder> table = res.map;
       boolean markedQuiescence = false;
+      int occupiedCount = 0;
+      int touched = 0;
+      int decayedOut = 0;
       for (int w = 0; w < occupied.length; w++) {
         long bits = (long) OCCUPIED.getAcquire(occupied, w);
         while (bits != 0L) {
           int i = (w << 6) + Long.numberOfTrailingZeros(bits);
-          long cur = (long) COUNTS.getAcquire(counts, i);
+          long cur = (long) COUNTS.getOpaque(counts, i);
           long diff = cur - drained[i];
+          occupiedCount++;
           if (diff != 0L) {
             if (!markedQuiescence) {
-              owner.markColdWrite();
+              res.markColdWrite();
               markedQuiescence = true;
             }
-            owner.mergeHotKey(table, keys[i], diff);
+            owner.mergeHotKey(res, table, keys[i], diff, tags[i]);
             drained[i] = cur;
+            touched++;
+          } else if (checkStaleness && !owner.isBeaconMember(tags[i], 1)) {
+            decayedOut++;
           }
           bits &= bits - 1;
         }
+      }
+      if (checkStaleness && occupiedCount > 0 && (decayedOut * 4 >= occupiedCount || touched * 2 < occupiedCount)) {
+        RESET_REQUESTED.setOpaque(this, true);
       }
     }
 
@@ -3273,8 +3561,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
         Arrays.fill(occupied, 0L);
         size = 0;
         lastKey = null;
-        writeSeq = 0L;
-        drainedSeq = 0L;
+        prevKey = null;
         return true;
       } finally {
         lock.unlock();
@@ -3341,7 +3628,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
 
   /**
    * The immutable derived view of one promoted tide (WindowClimber's
-   * {@code Reading}): the goal-metric signals {@link #promote(Map, long)}
+   * {@code Reading}): the goal-metric signals {@link #promote(TideSnapshot)}
    * computes from the snapshot, bundled so the governor's input contract
    * is a single typed carrier instead of eight positional primitives. The
    * record is the seam between the promotion pass and the governor: the
@@ -3350,16 +3637,17 @@ public class WaveCounter implements InitializingBean, Destroyable {
    * is visible in the governor's Javadoc, a signal dropped here fails
    * the compile).
    *
-   * @param renewal      share of active hot slots whose key earned at
-   *                     least the threshold this tide ({@code memberKeys /
-   *                     max(1, remain)})
+   * @param renewal      share of INCUMBENT hot slots whose key earned at
+   *                     least the threshold this tide (see WaveCounter.computeReading:
+   *                     incumbents over min(preDecayRemain, remainReading))
    * @param remain       active hot slots after this tide's promotion scan
    * @param hotLimit     the hot-set capacity (saturation signal)
    * @param blockedKeys  keys the floor currently excludes from the
    *                     histogram boundary (the case where the floor is
    *                     over-filtering — admitted by dropping the floor)
    * @param boundary     the pure histogram boundary (top-{@code hotLimit}
-   *                     add level, before the floor)
+   *                     add level, before the floor), expressed per
+   *                     {@link MoonsTidalForce#REF_WINDOW_MS}
    * @param hotColdRatio the hot set's earnings per occupied slot divided
    *                     by the cold reservoir's earnings per key, this tide
    * @param distinct     distinct keys of this tide's snapshot — the flood
@@ -3448,6 +3736,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
      */
     int remain;
     /**
+     * Active hot-set size BEFORE the decay, captured in the same SWAR sweep — the incumbent
+     * occupancy the renewal denominator is priced against.
+     */
+    int preDecayRemain;
+    /**
      * Whether THIS tide ran the halving decay (vs a sweep skip tide) — the counting-engine
      * phase.
      */
@@ -3474,202 +3767,225 @@ public class WaveCounter implements InitializingBean, Destroyable {
       this.overflow = false;
       this.blockedKeys = 0;
       this.remain = 0;
+      this.preDecayRemain = 0;
       this.sweepDecay = true;
     }
   }
 
   /**
-   * Adaptive promotion floor: a noise filter seeded at {@link #PROMOTION_FLOOR} whose
-   * only signal is the health of the hot set it admits. It drops toward the boundary
-   * when healthy keys are blocked, raises through a bounded, evidence-priced walk when
-   * the hot slots under-earn the cold reservoir, retreats to the last confirmed anchor
-   * when a raise fails, and releases under saturation or sustained health.
+   * Adaptive promotion floor: a noise filter seeded at {@link #PROMOTION_FLOOR} whose only signal is
+   * the health of the hot set it admits. The loop is Caffeine's WindowClimber shape — a goal metric
+   * (renewal: the share of incumbent hot slots whose key earned the threshold) drives bounded
+   * raise probes, anchor-vetoed retreats and noise-priced release walks — with the constants
+   * repriced for a per-tide ratio instead of a request-aggregated hit rate.
    *
-   * <p>Written only by the deliverer; all references (anchor, renewal EMA, ladder) are
-   * per-instance state. design decisions: counting engine.
+   * <p>Written only by the deliverer; all references (anchor, renewal EMA, ladder) are per-instance
+   * state. design decisions: counting engine.
    */
   private static final class MoonsTidalForce {
 
     /**
-     * Tides a walk may take before it is confirmed (Caffeine's PROBE_WALK_BUDGET).
+     * Window the governor's numbers are expressed in, in milliseconds: {@code positions.floor} and
+     * {@link TideReading#boundary()} are counts per this window, and the scan converts them into and
+     * out of the tide's actual window. Without the conversion a cadence change re-prices a learned
+     * floor by the ratio of the intervals — a 500 ms floor of 50 becomes a 1000/s gate at 50 ms.
+     */
+    static final double REF_WINDOW_MS = 500.0;
+
+    /**
+     * The floor expressed in the tide's actual window.
+     *
+     * @param windowMs the tide's measured window in milliseconds
+     * @return the minimum add count a key must earn this window
+     */
+    int effectiveFloor(long windowMs) {
+      if (positions.floor == QUIET_FLOOR) {
+        return QUIET_FLOOR;
+      }
+      return Math.max(2, (int) Math.round(positions.floor * (windowMs / REF_WINDOW_MS)));
+    }
+
+    /**
+     * A tide's exact cutoff re-expressed in {@link #REF_WINDOW_MS}.
+     *
+     * @param boundary the selected k-th add count of this window
+     * @param windowMs the tide's measured window in milliseconds
+     * @return the equivalent count per reference window
+     */
+    static long normalizeBoundary(long boundary, long windowMs) {
+      return Math.max(1L, Math.round(boundary * (REF_WINDOW_MS / Math.max(1L, windowMs))));
+    }
+
+    /**
+     * A stored reference-window cutoff re-expressed in the tide's actual window — the inverse of
+     * {@link #normalizeBoundary(long, long)}, for the kth-shortcut filter that compares a remembered
+     * cutoff against this window's counts.
+     *
+     * @param boundary the cutoff held in {@link #REF_WINDOW_MS} units
+     * @param windowMs the tide's measured window in milliseconds
+     * @return the equivalent count in this window
+     */
+    static long scaleBoundary(long boundary, long windowMs) {
+      return Math.max(1L, Math.round(boundary * (Math.max(1L, windowMs) / REF_WINDOW_MS)));
+    }
+
+    /**
+     * Tides a walk may take before it is confirmed (Caffeine's {@code PROBE_WALK_BUDGET}).
      */
     private static final int TIDAL_WALK_BUDGET = 16;
+
     /**
-     * Consecutive tides a walk needs on its goal-metric side before it
-     * settles, symmetric in both directions: below-target tides crash-
-     * abort a walk, at-target tides confirm a raise.
+     * Tides of beacon memory: a member seeded at {@link #INIT_COUNT} survives
+     * {@code DECAY_PERIOD * INIT_COUNT} tides of silence. A raise that keeps failing for that long
+     * has outlived every hint of the set it was probing, so its crash verdict waits exactly this
+     * long instead of the 3-tide release persistence.
      */
-    private static final int TIDAL_CRASH_PERSISTENCE = 3;
+    private static final int BEACON_MEMORY_TIDES = DECAY_PERIOD * INIT_COUNT;
+
+    /** Below-target persistence that ends a raise walk as CRASHED (the full beacon memory). */
+    private static final int RAISE_CRASH_PERSISTENCE = BEACON_MEMORY_TIDES;
+
+    /** Below-bar persistence that ends a release walk as CRASHED. */
+    private static final int RELEASE_CRASH_PERSISTENCE = 3;
+
+    /** At-target persistence that confirms a raise walk. */
+    private static final int TIDAL_CONFIRM_PERSISTENCE = 3;
+
     /** Retry wait after a crashed walk, in tides; doubles on repeated crashes. */
     private static final int TIDAL_BACKOFF_INITIAL = 4;
+
     /** Longest retry wait between walks after repeated crashes. */
     private static final int TIDAL_BACKOFF_MAX = 32;
+
     /**
-     * Consecutive crash endings at which a crash stops being priced as
-     * exogenous (Caffeine's {@code PROBE_CRASH_ESCALATION}): only a
-     * consecutive crash run doubles the ladder rung — probe damage and an
-     * exogenous workload shift are indistinguishable on a single crash.
-     * Consumed by {@link Ladder#crash(Ladder.Direction)}.
+     * Consecutive crash endings at which a crash stops being priced as exogenous (Caffeine's
+     * {@code PROBE_CRASH_ESCALATION}): only a consecutive crash run doubles the ladder rung — probe
+     * damage and an exogenous workload shift are indistinguishable on a single crash.
      */
     private static final int PROBE_CRASH_ESCALATION = 2;
+
+    /** Distress tides before a raise-walk may arm, so one noisy tide cannot arm it. */
+    private static final int RAISE_ARM_DELAY = 2;
+
+    /** Tides a veto return holds its position and re-samples the renewal before descending. */
+    private static final int RETEST_SETTLE_TIDES = 2;
+
     /**
-     * Distress tides before a raise-walk may arm, so one noisy tide cannot arm it. The
-     * walk's own crash/confirm persistence and budgeted undo are the noise filter.
+     * Raise-ladder coverage planted by a release undo: the abandoned release test's residual noise
+     * needs the full beacon memory to decay out, plus the return budget for the ladder to become
+     * armable again. Without it the next raise arms into that noise and ratchets the floor.
      */
-    private static final int RAISE_ARM_DELAY = 1;
+    private static final int RELEASE_UNDO_RAISE_COVER = BEACON_MEMORY_TIDES + RETURN_BUDGET;
+
     /**
-     * The evidence gap on the renewal goal metric before a veto or an undo
-     * may fire (WindowClimber's {@code VETO_MARGIN_MIN} analog): the
-     * current position must earn at least this much less than the frozen
-     * reference before the machine distrusts it. The effective margin is
-     * the max of this and twice the measured renewal scatter (see
-     * {@link #vetoMargin()}).
+     * The evidence gap on the renewal goal metric before a veto or an undo may fire (Caffeine's
+     * {@code VETO_MARGIN_MIN} analog): the current position must earn at least this much less than
+     * the frozen reference before the machine distrusts it. The effective margin is the max of this
+     * and three times the measured renewal scatter (see {@link #vetoMargin()}).
      */
-    private static final double MIN_TIDAL_EVIDENCE = 0.1;
+    private static final double MIN_TIDAL_EVIDENCE = 0.10;
+
+    /** Ceiling of the noise-priced veto margin (Caffeine's frozen-margin clamp). */
+    private static final double MAX_TIDAL_EVIDENCE = 0.30;
+
+    /** Minimum renewal at which a raise may arm or step. */
+    private static final double RAISE_MIN_RENEWAL = 0.05;
+
     /**
-     * EMA weight of the per-tide renewal deviation (Caffeine's
-     * {@code Rates.RATE_SMOOTHING}, ~5-tide memory): the noise-adaptive
-     * veto margin is priced from a smoothed mean absolute deviation
-     * instead of a ring population std — O(1) per tide (no ring sweep)
-     * and less outlier-sensitive (a single noisy renewal cannot inflate
-     * the margin for a whole ring window).
+     * Improvement that resets the retreat's worsening streak: a recovering stride (a higher
+     * renewal than the previous one) is not evidence against the descent, so it must not accumulate
+     * toward the falsification.
+     */
+    private static final double RECOVERING_DELTA = 0.05;
+
+    /**
+     * EMA weight of the per-tide renewal deviation (Caffeine's {@code Rates.RATE_SMOOTHING}, ~5-tide
+     * memory): the noise-adaptive margin is priced from a smoothed mean absolute deviation instead
+     * of a ring population std — O(1) per tide and less outlier-sensitive.
      */
     private static final double RENEWAL_SMOOTHING = 0.2;
 
     /**
-     * Cached {@code Math.log(2.0)} for the density-priced raise stride (avoids a
-     * constant recompute per raise step).
-     */
-    private static final double LN_2 = Math.log(2.0);
-
-    /**
-     * Cached {@code 1 / Math.log(2.0)} so the raise-stride log2 is a multiply, not
-     * a divide, per step.
-     */
-    private static final double INV_LN_2 = 1.0 / LN_2;
-
-    /**
-     * Seed of the renewal-deviation EMA (Caffeine's {@code Rates.DEVIATION_SEED}):
-     * with the {@link #MIN_TIDAL_EVIDENCE} floor the seeded margin reads
-     * exactly the floor, so a cold state (no samples yet) cannot veto
-     * early or return a zero margin before any scatter exists.
+     * Seed of the renewal-deviation EMA (Caffeine's {@code Rates.DEVIATION_SEED}): with the
+     * {@link #MIN_TIDAL_EVIDENCE} floor the seeded margin reads exactly the floor, so a cold state
+     * cannot veto early or return a zero margin before any scatter exists.
      */
     private static final double DEVIATION_SEED = 0.05;
+
+    /**
+     * Fixed floor of the workload-shift bar. The bar is
+     * {@code max(RESTART_SHIFT_MIN, 3 * renewalDeviation)}: a single-tide move of the goal metric
+     * this large announces a regime change and the parked machine re-learns its references instead
+     * of smoothing across the shift. A fixed 0.05 (Caffeine's value for a 4x-cache hit rate) is far
+     * below this signal's per-tide variance and made the governors stand down on ordinary jitter.
+     */
+    private static final double RESTART_SHIFT_MIN = 0.20;
+
+    /** {@code 1 / ln 2}, so the density-priced raise stride is a multiply, not a divide. */
+    private static final double INV_LN_2 = 1.0 / Math.log(2.0);
+
+    /**
+     * Retreat stage: the veto return landed and is re-testing the position for
+     * {@link #RETEST_SETTLE_TIDES} tides before trusting the anchor again.
+     */
+    private static final int RETREAT_STAGE_RETEST = -2;
+
+    /** No retreat in progress. */
+    private static final int RETREAT_STAGE_STOPPED = -1;
+
+    /** The veto return descends toward the target. */
+    private static final int RETREAT_STAGE_DOING = 0;
+
+    /** The veto return holds the position and samples the renewal. */
+    private static final int RETREAT_STAGE_PROBE = PROBE_STREAK;
+
     private static final Ladder.Direction RAISE = Ladder.Direction.RAISE;
     private static final Ladder.Direction RELEASE = Ladder.Direction.RELEASE;
 
-    // The governor's scalar state lives in the {@link Positions}, {@link State},
-    // {@link Rates}, {@link Ladder} and {@link Regime} wrapper classes below.
-    // Each state value is a plain field, and the seed values arrive as constructor parameters:
-    // {@code Positions} seeds the adaptive floor at {@link #PROMOTION_FLOOR},
-    // {@link Ladder} keeps the raise and release retry ledgers as two
-    // independent state groups selected by its internal {@link Ladder.Direction}
-    // enum instead of a half-segmented packed word). The two P1 debounce
-    // accumulators (`quietMs`, `noiseMs`) are plain ints of the {@link Regime}
-    // wrapper — saturating, deliverer-only writes. The governor's
-    // {@code double} renewal signals live with their owning state too: the
-    // veto anchor renewal in {@link Positions}, the descent slope reference
-    // in {@link State} and the smoothed-renewal EMA pair in {@link Rates}
-    // (each wrapper's {@code reset()} keeps its fields' seeding consistent).
-    // Every state value is written only by the deliverer thread, so the
-    // accessors remain plain, non-atomic updates. The {@code lastRenewal}
-    // and {@code volumeRate} signals below stay separate fields: a rolling sample
-    // reference and a continuous EWMA, where fixed-point encoding would lose
-    // precision on the governor's most sensitive path.
-
-    /**
-     * Position-domain state (floor, retreat target, anchors) — {@link Positions}.
-     */
+    /** Position-domain state (floor, retreat target, anchors). */
     private final Positions positions = new Positions(PROMOTION_FLOOR);
 
-    /** Retreat-probe and persistence state — {@link State}. */
+    /** Retreat-probe and persistence state. */
     private final State state = new State();
 
-    /** P1 regime-switch debounce accumulators (wall-clock ms) — {@link Regime}. */
+    /** Regime-switch debounce accumulators (wall-clock ms). */
     private final Regime debounce = new Regime();
 
-    /**
-     * The raise and release retry ledgers (independent state per internal
-     * direction) — {@link Ladder}.
-     */
+    /** The raise and release retry ledgers. */
     private final Ladder ladder = new Ladder();
 
-    /** Smoothed-renewal EMA pair (mean + deviation) — {@link Rates}. */
+    /** Smoothed-renewal EMA pair (mean + deviation). */
     private final Rates rates = new Rates();
 
     /**
-     * The previous tide's raw renewal — the reference of the R3
-     * workload-shift test (Caffeine's {@code Sample.previousHitRate}):
-     * a single-tide move at or above {@link #RESTART_THRESHOLD}
-     * announces a regime change. {@code NaN} = unseeded (no previous
-     * sample yet); survives collapse and the stand-down itself — only
-     * the tide flow updates it.
+     * The previous tide's raw renewal, the shift test's comparison point. {@code NaN} = unseeded;
+     * survives collapse and the stand-down itself — only the tide flow updates it.
      */
     private double lastRenewal = Double.NaN;
 
     /**
      * EWMA of the per-tide snapshot volume in counts per second, folded by
-     * {@link #onVolume(long, long)} on every non-empty tide — 0 is the unseeded marker (seeded
-     * with the first rate sample after a reset). The unit is normalized at fold time; a cadence
-     * change therefore cannot reinterpret an old window's total against a new window's length.
-     * The quiet bypass and the flood collapse are rate-gated: the floor's absolute position must
-     * match the regime's scale.
+     * {@link #onVolume(long, long)} on every non-empty tide — 0 is the unseeded marker. The quiet
+     * bypass and the flood collapse are rate-gated: the floor's absolute position must match the
+     * regime's scale.
      */
     private double volumeRate;
 
-    /** No retreat in progress. */
-    private static final int RETREAT_STAGE_STOPPED = -1;
-
-    /** Single-stage retreat: walk directly to the target. */
-    private static final int RETREAT_STAGE_DOING = 0;
-
-    /** Direction-probe retreat: hold and sample renewal before committing. */
-    private static final int RETREAT_STAGE_PROBE = PROBE_STREAK;
-
-    /**
-     * A walk in flight ({@code up} = raise, {@code down} = release), or
-     * {@code null} when parked.
-     */
-    private Walk walk;
+    /** A walk in flight ({@code up} = raise), or {@code null} when parked. */
+    private @Nullable Walk walk;
 
     /**
      * Advance the governor by one promoted tide.
      *
      * <p>
-     * The reading is the immutable derived view of this tide built by
-     * {@link #promote(Map, long)} (WindowClimber's {@code Reading} pattern):
-     * the goal-metric signals are bundled into one typed carrier instead
-     * of eight positional primitives, so the promotion pass and the
-     * governor share a single documented contract.
+     * Order: the regime switches (empty-set collapse, quiet bypass, quiet exit, flood collapse)
+     * first — they move the floor wholesale and own the tide; then the renewal fold (the shift
+     * stand-down and the EMA pair); then the running experiments (retreat, walk); then the parked
+     * decision (distress or healthy).
      *
-     * <p>
-     * <b>P1 (quiet bypass, design decisions: counting engine).</b> A volume-quiet regime
-     * ({@code volumeRate < QUIET_RATE_PER_SEC}) with an empty hot set drops the floor to
-     * {@link #QUIET_FLOOR} (1) so ANY key routes hot and the scan gate is
-     * lifted (sub-minimum snapshots promote). The floor's noise role is
-     * vacuous with no traffic, the slots are free, and a stale raised floor
-     * must not survive into the next regime. Both switches are debounced
-     * by accumulated wall time: a quiet regime lasts seconds.
-     *
-     * <p>
-     * <b>P2 (flood collapse, design decisions: counting engine).</b> A RAISED floor on which NO
-     * key of a HIGH-volume snapshot earns the threshold (the
-     * {@link #floodSignature} — renewal 0, floor above the
-     * boundary, band non-empty, rate at/above {@link #FLOOD_RATE_PER_SEC})
-     * is stale from another regime, not a noise filter: the correct
-     * response is the empty-set collapse's full reset in ONE tide instead
-     * of the wrong-direction raise-walk (parked by the renewal==0 step
-     * gate) plus the slow 4-tide decay + remain==0 collapse. The FLOOD
-     * also plants {@link State#floodLock}, which suppresses the ARM until the
-     * volume drops below the flood rate (a raise and a flood collapse are
-     * contradictory responses to the same state).
-     *
-     * @param reading the tide's derived view (renewal, occupancy,
-     *                saturation, blocked keys, histogram boundary, the
-     *                density ratio and the volume/scale signals — see
-     *                {@link TideReading})
+     * @param reading the tide's derived view (see {@link TideReading})
      */
-    public void onTide(TideReading reading) {
+    void onTide(TideReading reading) {
       double renewal = reading.renewal();
       int remain = reading.remain();
       int hotLimit = reading.hotLimit();
@@ -3679,12 +3995,11 @@ public class WaveCounter implements InitializingBean, Destroyable {
       int distinct = reading.distinct();
       long intervalMs = reading.intervalMs();
 
-      ladder.tick(RAISE); // raise ladder serves one backoff tide
-      ladder.tick(RELEASE); // release ladder serves one backoff tide
+      ladder.tick(RAISE); // each ladder serves one backoff tide
+      ladder.tick(RELEASE);
 
-      // The volume EWMA is folded in promote() before onTide() is reached. Folding the
-      // same sample again here would apply ~0.75 weight instead of the designed 0.5 and
-      // could engage/disengage the P1/P2 regime gates a tide early.
+      // The volume EWMA is folded in promote() before onTide() is reached; folding the same
+      // sample again here would apply ~0.75 weight instead of the designed 0.5.
       if (emptyCollapse(remain) || isEqQuiet(remain, intervalMs)) {
         return;
       }
@@ -3700,38 +4015,33 @@ public class WaveCounter implements InitializingBean, Destroyable {
       if (retreat(renewal)) {
         return;
       }
-
-      if (walk(renewal, hotColdRatio, blockedKeys, boundary)) {
+      if (advanceWalk(renewal, hotColdRatio, boundary, remain, hotLimit)) {
         return;
       }
 
       if (belowHealthyRenewal(renewal)) {
-        distress(renewal, blockedKeys, hotColdRatio, floodSig);
+        distress(renewal, remain, hotLimit, hotColdRatio, boundary, floodSig);
       } else {
-        healthy(renewal, remain, hotLimit, blockedKeys, boundary);
+        healthy(renewal, remain, hotLimit);
       }
     }
 
     /**
-     * Regime-change collapse: the empty-set collapse and the P2 flood collapse share one
-     * full reset with the same ladder pricing. An empty hot set above the seed, or a
-     * raised floor blocking the whole high-volume distribution, proves the floor is
-     * stale — reset to the seed immediately instead of walking back through the slow
-     * audit.
+     * Regime-change collapse: the empty-set collapse and the flood collapse share one full reset
+     * with the same ladder pricing. An empty hot set above the seed, or a raised floor blocking the
+     * whole high-volume distribution, proves the floor is stale — reset to the seed immediately
+     * instead of walking back through the slow audit.
      *
-     * <p>In-flight walks and retreats are cancelled so they cannot drag the floor back;
-     * distress/veto history, the audit clock, the anchor and the renewal/volume
-     * references belong to the old regime and are reset. A walk killed by the collapse
-     * is priced FAILED before the wipe, and any already-priced ladder state survives.
-     * {@code floodLock} deliberately survives (planted after this call by the FLOOD
-     * site): clearing it would re-arm into the same flood.
+     * <p>In-flight walks and retreats are cancelled so they cannot drag the floor back; the
+     * distress/veto history, the audit clock, the anchors and the renewal references belong to the
+     * old regime and are reset. A walk killed by the collapse is priced FAILED before the wipe, and
+     * any already-priced ladder state survives. {@code floodLock} deliberately survives (planted
+     * after this call by the flood site): clearing it would re-arm into the same flood.
      */
     private void collapse() {
-      // (collapse ladder pricing, design decisions: counting engine): a collapse that kills an
-      // in-flight walk is the walk's own fault — priced as a failed experiment; any ladder state
-      // priced before the wipe survives, so the backoff throttle keeps an oscillation loop
-      // bounded. ladder.fail() always leaves left = rung >= TIDAL_BACKOFF_INITIAL, so the
-      // isInflight() snapshot below is guaranteed to see it after a just-killed walk.
+      // A collapse that kills an in-flight walk is the walk's own fault — priced as a failed
+      // experiment. The fail() leaves left = rung >= TIDAL_BACKOFF_INITIAL, so the isInflight()
+      // snapshot below is guaranteed to see it after a just-killed walk.
       if (walk != null) {
         ladder.fail(walk.up ? RAISE : RELEASE);
       }
@@ -3739,14 +4049,6 @@ public class WaveCounter implements InitializingBean, Destroyable {
 
       positions.reset();
       endWalk();
-      // The empty set is a regime change: the distress/veto history,
-      // the audit run, the anchor and the renewal references all
-      // belong to the old regime. Reset them so the new regime starts
-      // from a blank slate — a stale distressTides together with a stale
-      // anchor could otherwise trigger one spurious retreat after the
-      // workload recovers (the anchor is recaptured by the next
-      // confirmed walk of the new regime).
-      // (design decisions: counting engine): the descent slope state dies with the regime.
       state.reset();
       ladder.raise.crashStreak = 0;
       ladder.release.crashStreak = 0;
@@ -3755,38 +4057,20 @@ public class WaveCounter implements InitializingBean, Destroyable {
       if (!keepLadder) {
         ladder.deepFail = false;
       }
-      // The volume signal and the quiet/noise accumulators belong to the
-      // old regime — re-seeded by the next tide. The renewal references
-      // (the smoothed signal and its deviation) belong to it too — re-seeded
-      // by the next fold. floodLock deliberately survives
-      // (planted by the FLOOD call site AFTER this call): a wipe
-      // that cleared it would re-arm into the same flood.
       volumeRate = 0.0;
       debounce.noiseMs = debounce.quietMs = 0;
       rates.reset();
     }
 
     /**
-     * The P2 flood signature (design decisions: counting engine): a high-volume snapshot on which NO
-     * key earns the threshold while the floor does the selection. Used
-     * both as the FLOOD collapse trigger and to suppress the ARM — a raise
-     * and a flood collapse are contradictory responses to the same state;
-     * at high volume the stale-floor interpretation wins, so the floor must
-     * not be raised into an instant collapse. Conditions: no earner
-     * (renewal <= 0), blocked band present, floor above boundary, sufficient
-     * distinct keys, and rate at/above the flood threshold.
+     * The flood signature: a high-volume snapshot on which NO key earns the threshold while the
+     * floor does the selection. Used both as the collapse trigger and to suppress the arm — a raise
+     * and a flood collapse are contradictory responses to the same state; at high volume the
+     * stale-floor interpretation wins.
      *
-     * @param renewal     the tide's renewal ratio (memberKeys / max(1, remain))
-     * @param blockedKeys keys the floor currently excludes from the
-     *                    histogram boundary (the case where the floor is
-     *                    over-filtering — admitted by dropping the floor)
-     * @param boundary    the pure histogram boundary (top-{@code hotLimit}
-     *                    add level, before the floor)
-     * @param distinct    distinct keys of this tide's snapshot — the flood
-     *                    signature's scale gate
-     * @param rate        the tide's volume rate (counts/sec), computed once
-     *                    by {@link #onTide(TideReading)}
-     * @return true when the flood signature holds
+     * <p>An in-flight walk does not suppress it: a floor that blocks the whole high-volume
+     * distribution is stale regardless of what the probe intended, and the collapse prices the
+     * killed walk as a failed experiment — the regime change is the evidence, not the probe.
      */
     private boolean floodSignature(double renewal, int blockedKeys, long boundary, int distinct, double rate) {
       return (
@@ -3799,42 +4083,32 @@ public class WaveCounter implements InitializingBean, Destroyable {
     }
 
     /**
-     * Reference re-learn after a workload shift (R3; Caffeine's
-     * {@code Anchor.standDown} + {@code Rates.reset}): the goal-metric
-     * references, the distress streak and the renewal EMA are discarded
-     * — the machine re-learns from here instead of smoothing across the
-     * shift. The FLOOR is deliberately untouched (the position was
-     * earned; only the references are stale), the raise stride needs no
-     * re-seed (it is a pure function of each tide's density reading since
-     * design decisions: counting engine), and the AUDIT clock survives (Caffeine's
-     * AuditClock: "what must be still is the position, never the rate" —
-     * a rate swing must not suppress the re-test of a still
-     * equilibrium). The veto anchor is discarded only when the shift
-     * happened AT the anchor position (within {@link #ANCHOR_BAND}): a
-     * claim tested at its own position and found wrong is discarded, but
-     * a shift far from the anchor is typically the controller's own
-     * retreat crossing a band edge — the reference survives there.
+     * Reference re-learn after a workload shift (Caffeine's {@code Anchor.standDown} +
+     * {@code Rates.reset}): the renewal references and the renewal EMA are discarded — the machine
+     * re-learns from here instead of smoothing across the shift. The FLOOR is untouched (the
+     * position was earned; only the references are stale). The veto anchor is discarded only when
+     * the shift happened AT the anchor position (within {@link #ANCHOR_BAND}): a claim tested at its
+     * own position and found wrong is discarded, but a shift far from the anchor is typically the
+     * controller's own retreat crossing a band edge — the reference survives there.
+     *
+     * @param preserveDistress whether both sides of the shift are distressed (a regime change
+     *                         within the distressed band must not reset the distress history)
      */
-    private void standDown() {
+    private void standDown(boolean preserveDistress) {
       if (Math.abs(positions.floor - positions.anchorD) <= ANCHOR_BAND) {
-        // The shift landed AT the anchor: the claim is discarded (tested at
-        // its own position and found wrong), but the FLOOR is deliberately
-        // untouched — the position was earned, only the references are
-        // stale. (Positions.reset() would clear the floor too, so the
-        // anchor fields are wiped by hand here.)
         positions.anchorD = 0;
-        positions.anchorD_Renewal = 0;
+        positions.anchorD_Renewal = 0.0;
       }
-      state.distressTides = 0;
-      // The renewal EMA pair re-seeds together (R3's reset-then-update: the
-      // shift tide's sample becomes the first sample of the new regime).
+      if (!preserveDistress) {
+        state.distressTides = 0;
+      }
       rates.reset();
     }
 
     /**
-     * Empty-set collapse: an empty hot set while the floor still sits above the seed
-     * means the floor overshot the whole distribution. Reset immediately instead of
-     * drifting down through the slow audit.
+     * Empty-set collapse: an empty hot set while the floor still sits above the seed means the
+     * floor overshot the whole distribution. Reset immediately instead of drifting down through the
+     * slow audit.
      *
      * @return true when the collapse ran and the tide is handled
      */
@@ -3847,9 +4121,9 @@ public class WaveCounter implements InitializingBean, Destroyable {
     }
 
     /**
-     * P1 entry (quiet bypass): a volume-quiet regime with an empty hot set drops the
-     * floor to {@link #QUIET_FLOOR}, so any key routes hot and sub-minimum snapshots
-     * promote. Debounced by accumulated wall time. Ordered after the empty-set collapse.
+     * Quiet bypass entry: a volume-quiet regime with an empty hot set drops the floor to
+     * {@link #QUIET_FLOOR}, so any key routes hot and sub-minimum snapshots promote. Debounced by
+     * accumulated wall time.
      *
      * @return true when the bypass engaged and the tide is handled
      */
@@ -3858,10 +4132,7 @@ public class WaveCounter implements InitializingBean, Destroyable {
       debounce.quietMs = quietCond ? (int) Math.min(QUIET_CONFIRM_MS, debounce.quietMs + intervalMs) : 0;
       if (debounce.quietMs >= QUIET_CONFIRM_MS) {
         // A complete regime switch: the walk/retreat, the anchors, the distress history and the
-        // renewal references were all measured against the old volume regime. The probes are
-        // cancelled before the floor drops, and the anchors are cleared with the floor, so the
-        // re-engage path starts from a clean state instead of resuming stale steps or retreating
-        // to a pre-quiet target.
+        // renewal references were all measured against the old volume regime.
         endWalk();
         state.reset();
         positions.reset();
@@ -3874,21 +4145,20 @@ public class WaveCounter implements InitializingBean, Destroyable {
     }
 
     /**
-     * P1 exit: the floor returns to the seed once the volume EWMA crosses
-     * {@link #QUIET_REENGAGE_RATE_PER_SEC} (2x the entry — hysteresis band
-     * against volume hovering at the boundary), debounced by
-     * {@link #NOISE_CONFIRM_MS}.
-     *
-     * <p>
-     * The exit is the same complete regime switch as the entry. Restoring only the floor would
-     * leave an in-flight walk frozen against the quiet floor's base: a raise armed at
-     * {@link #QUIET_FLOOR} would later crash and undo to that base, dragging the floor back
-     * below {@link #PROMOTION_FLOOR}; a retreat armed there could target a sub-seed position.
-     * Cancelling the probes and wiping the anchors removes both paths structurally.
+     * Quiet bypass exit: the floor returns to the seed once the volume EWMA crosses
+     * {@link #QUIET_REENGAGE_RATE_PER_SEC}, debounced by {@link #NOISE_CONFIRM_MS}. A flood-level
+     * sample skips the debounce entirely — a 100k/s flood must not spend nine tides under the
+     * quiet floor waiting for a confirm that the volume already proves.
      */
     private void isDqQuiet(long intervalMs) {
-      boolean noiseCond = positions.floor == QUIET_FLOOR && volumeRate >= QUIET_REENGAGE_RATE_PER_SEC;
-      debounce.noiseMs = noiseCond ? (int) Math.min(NOISE_CONFIRM_MS, debounce.noiseMs + intervalMs) : 0;
+      if (positions.floor != QUIET_FLOOR || volumeRate < QUIET_REENGAGE_RATE_PER_SEC) {
+        debounce.noiseMs = 0;
+        return;
+      }
+      debounce.noiseMs =
+        volumeRate >= FLOOD_RATE_PER_SEC
+          ? (int) NOISE_CONFIRM_MS
+          : (int) Math.min(NOISE_CONFIRM_MS, debounce.noiseMs + intervalMs);
       if (debounce.noiseMs >= NOISE_CONFIRM_MS) {
         endWalk();
         state.reset();
@@ -3899,23 +4169,13 @@ public class WaveCounter implements InitializingBean, Destroyable {
     }
 
     /**
-     * P2 flood collapse: a raised floor on which no key of a high-volume snapshot earns
-     * the threshold ({@link #floodSignature}) is stale from another regime. Reset in one
-     * tide and plant {@link State#floodLock} so the ARM stays suppressed until the volume
-     * drops (a raise and a flood collapse are contradictory responses).
+     * Flood collapse: a raised floor on which no key of a high-volume snapshot earns the threshold
+     * is stale from another regime. Reset in one tide and plant {@link State#floodLock} so the arm
+     * stays suppressed until the volume drops.
      *
-     * @param rate the tide's volume rate (counts/sec), computed once by
-     *             {@link #onTide(TideReading)}
-     * @return true when the flood collapse ran and the tide is handled
+     * @return true when the collapse ran and the tide is handled
      */
     private boolean floodCollapse(boolean floodSig, double rate) {
-      // The lock clears when the volume drops below the flood rate (a
-      // genuine regime change); the seed floor's noise role stays intact
-      // (a high-volume window under the SEED floor is designed behavior —
-      // the collapse gate requires floor > seed). floodSig is the flood
-      // signature precomputed once in onTide; its conditions subsume
-      // rate >= FLOOD_RATE_PER_SEC, so the collapse branch only adds the
-      // floor-above-seed test (no recomputation on the distress path).
       if (rate < FLOOD_RATE_PER_SEC) {
         state.floodLock = false;
       } else if (isAbovePromoteFloor() && floodSig) {
@@ -3927,31 +4187,24 @@ public class WaveCounter implements InitializingBean, Destroyable {
     }
 
     /**
-     * Renewal fold with the workload-shift stand-down (R3; Caffeine's
-     * {@code Sample.previousHitRate} + {@code Anchor.standDown} +
-     * {@code Rates.update}): a single-tide move of the goal metric at or
-     * above {@link #RESTART_THRESHOLD} announces a regime change — the
-     * parked machine discards its references (the goal-metric memory, the
-     * noise references, the distress streak; the anchor only when the
-     * shift happened AT the anchor position) and re-learns from here
-     * instead of smoothing across the shift. The walk and retreat
-     * machinery — which EXPECTS renewal swings — is untouched; the audit
-     * clock survives (position stillness, not the rate). The stand-down
-     * runs BEFORE the fold (Caffeine's Rates.reset-then-update ordering):
-     * the shift tide's sample is the FIRST sample of the new regime and
-     * seeds the re-learned references. The deviation then folds against
-     * the PRE-update smoothed renewal, as one EMA pair (O(1) per tide).
+     * Renewal fold with the workload-shift stand-down: a single-tide move of the goal metric at or
+     * above the noise-adaptive bar announces a regime change — the parked machine discards its
+     * references and re-learns from here instead of smoothing across the shift. The walk and
+     * retreat machinery — which EXPECTS renewal swings — is untouched. The stand-down runs BEFORE
+     * the fold (Caffeine's reset-then-update ordering): the shift tide's sample is the first sample
+     * of the new regime.
      */
     private void foldRenewal(double renewal) {
-      boolean workloadShift = !Double.isNaN(lastRenewal) && Math.abs(renewal - lastRenewal) >= RESTART_THRESHOLD;
+      double ref = Double.isNaN(rates.smoothedRenewal) ? lastRenewal : rates.smoothedRenewal;
+      double shiftBar = Math.max(RESTART_SHIFT_MIN, 3.0 * rates.renewalDeviation);
+      boolean workloadShift = !Double.isNaN(ref) && Math.abs(renewal - ref) >= shiftBar;
+      boolean previouslyDistressed = !Double.isNaN(ref) && ref < RENEWAL_TARGET;
       lastRenewal = renewal;
-      // Stand-down is deferred to the parked state on purpose: the walk and retreat
-      // verdicts use their own frozen renewal, never the live anchor. The anchor is
-      // re-learned only on a confirm or a parked stand-down; an unconfirmed walk yields
-      // no new anchor evidence. If a verdict ever reads the live anchor, this gate must
-      // broaden to match the stand-down or a stale anchor survives the experiment.
-      if (workloadShift && !isWalking() && state.retreatStage == RETREAT_STAGE_STOPPED) {
-        standDown();
+
+      if (workloadShift && walk == null && state.retreatStage == RETREAT_STAGE_STOPPED) {
+        // A shift that stays inside the distressed band keeps the distress history: a pathological
+        // renewal jittering between 0.20 and 0.26 is not a regime change the veto should forget.
+        standDown(previouslyDistressed && renewal < RENEWAL_TARGET);
       }
       if (Double.isNaN(rates.smoothedRenewal)) {
         rates.smoothedRenewal = renewal;
@@ -3963,82 +4216,98 @@ public class WaveCounter implements InitializingBean, Destroyable {
     }
 
     /**
-     * One budgeted retreat tide: the floor walks back to
-     * {@link Positions#retreatTarget} in at most {@link #RETURN_BUDGET} convergent
-     * strides.
+     * One budgeted retreat tide.
      *
-     * <p>A veto-armed retreat first HOLDS for {@link #PROBE_STREAK} tides and samples
-     * the live renewal: a recovery re-plants the anchor at the held position; a
-     * persistent shortfall deepens the target. The stage-0 descent reads the live renewal
-     * on every stride — a rung that earns the target parks there and re-plants the
-     * anchor; a descent under-earning its own start for {@link #SLOPE_STREAK} tides is
-     * falsified and pivots.
+     * <p>A veto-armed retreat first HOLDS for {@link #PROBE_STREAK} tides and samples the live
+     * renewal: a recovery re-plants the anchor at the held position; a persistent shortfall
+     * deepens to the anchor. The descent reads the live renewal on every stride — a rung that
+     * earns the target parks there and re-plants the anchor; a descent that keeps under-earning its
+     * own start is falsified and pivots. The stride is pure geometric halving, so any target in
+     * {@code [10, 256]} lands in at most eight steps with no cliff. Landing enters
+     * {@link #RETREAT_STAGE_RETEST}: the anchor is re-validated before it is trusted again.
      *
      * @param renewal the tide's live renewal — the probe's verdict signal
      * @return true when a retreat was in flight and the tide is handled
      */
     private boolean retreat(double renewal) {
-      if (state.retreatStage == RETREAT_STAGE_STOPPED) {
+      int stage = state.retreatStage;
+      if (stage == RETREAT_STAGE_STOPPED) {
         return false;
       }
-
-      if (state.retreatStage > RETREAT_STAGE_DOING) {
-        state.retreatStage--;
+      if (stage == RETREAT_STAGE_RETEST) {
+        state.retreatSettleLeft--;
         if (renewal >= RENEWAL_TARGET) {
-          // The veto's direction hypothesis was wrong — the confirmed
-          // position still earns. Settle here and re-plant the anchor:
-          // this becomes the position future vetoes back off to.
-          plant(renewal, /* moveFloorToTarget= */ true, /* discardAnchor= */ false);
-        } else if (state.retreatStage == RETREAT_STAGE_DOING) {
-          // The hold keeps under-earning: the veto direction holds.
-          // Deepen to the last verified position (the veto anchor).
-          positions.retreatTarget = positions.anchorD;
-
-          state.retreatStartRenewal = renewal;
+          plant(Math.max(renewal, rates.smoothedRenewal), false, false);
+        } else if (state.retreatSettleLeft <= 0) {
+          boolean staleAnchor = renewal < positions.anchorD_Renewal - vetoMargin();
+          if (staleAnchor) {
+            // The landing position does not earn what the anchor claimed: discard it. The parked
+            // distress re-arms from here with a clean claim.
+            plant(0.0, false, true);
+          } else {
+            state.retreatStage = RETREAT_STAGE_STOPPED;
+            state.retreatFromVeto = false;
+          }
         }
         return true;
       }
-
+      if (stage > RETREAT_STAGE_DOING) {
+        state.retreatStage--;
+        if (renewal >= RENEWAL_TARGET) {
+          plant(renewal, true, false);
+        } else if (state.retreatStage == RETREAT_STAGE_DOING) {
+          // The hold kept under-earning: the veto's direction holds. Deepen to the anchor.
+          positions.retreatTarget = positions.anchorD;
+          state.retreatStartRenewal = renewal;
+          state.retreatPrevRenewal = renewal;
+        }
+        return true;
+      }
       if (state.retreatFromVeto) {
         if (renewal >= RENEWAL_TARGET) {
-          // Mid-descent recovery: this rung earns the target — park here
-          // (the floor is already at it) and re-plant the anchor; the
-          // descent STOPS instead of walking past the first healthy rung
-          // to the interval/base that was never re-measured.
-          plant(renewal, /* moveFloorToTarget= */ false, /* discardAnchor= */ false);
+          plant(renewal, false, false);
           return true;
         }
-        if (renewal < state.retreatStartRenewal - vetoMargin()) {
-          state.retreatWorseCount++;
-          if (state.retreatWorseCount >= SLOPE_STREAK) {
-            // The descent keeps under-earning the retreat's own start — the
-            // slope falsifies the down direction. Stop the retreat and
-            // discard the stale claim; the parked distress re-arms the raise
-            // direction (the reverse attempt) from the pivot rung.
-            plant(0.0, /* moveFloorToTarget= */ false, /* discardAnchor= */ true);
+        if (renewal > state.retreatPrevRenewal + RECOVERING_DELTA) {
+          // A recovering stride is not evidence against the descent.
+          state.retreatWorseCount = 0;
+        } else if (renewal < state.retreatStartRenewal - vetoMargin()) {
+          if (++state.retreatWorseCount >= SLOPE_STREAK) {
+            // The descent keeps under-earning the retreat's own start — the down direction is
+            // falsified. Stop and discard the stale claim.
+            plant(0.0, false, true);
             state.distressTides = 0;
             return true;
           }
         } else {
           state.retreatWorseCount = 0;
         }
+        state.retreatPrevRenewal = renewal;
       }
 
       int stride = Math.abs(positions.floor - positions.retreatTarget);
       if (stride <= 1 || state.retreatStepsLeft <= 0) {
         positions.floor = positions.retreatTarget;
-        state.retreatStage = RETREAT_STAGE_STOPPED;
+        state.retreatStepsLeft = 0;
+        state.retreatWorseCount = 0;
+        if (state.retreatFromVeto) {
+          state.retreatStage = RETREAT_STAGE_RETEST;
+          state.retreatSettleLeft = RETEST_SETTLE_TIDES;
+        } else {
+          state.retreatStage = RETREAT_STAGE_STOPPED;
+          positions.retreatTarget = 0;
+        }
       } else {
-        positions.floor = positions.floor + direction() * Math.min(STEP_RETURN_MAX, decayStride(stride));
-        state.retreatStepsLeft = state.retreatStepsLeft - 1;
+        positions.floor += direction() * ((stride + 1) >>> 1);
+        state.retreatStepsLeft--;
       }
       return true;
     }
 
     /**
-     * Re-plant the veto anchor and stop the retreat: optionally move the floor to the
-     * held {@code retreatTarget}, then either re-plant the anchor at the (new) floor or
-     * discard it (the falsified-claim case), and reset the retreat machinery.
+     * Re-plant the veto anchor and stop the retreat: optionally move the floor to the held target,
+     * then either re-plant the anchor at the (new) floor or discard it, and reset the retreat
+     * machinery.
      *
      * @param renewal           the live renewal to freeze as the anchor reference (0 when discarding)
      * @param moveFloorToTarget whether the floor moves to {@code retreatTarget}
@@ -4048,362 +4317,485 @@ public class WaveCounter implements InitializingBean, Destroyable {
       if (moveFloorToTarget) {
         positions.floor = positions.retreatTarget;
       }
-
       if (discardAnchor) {
-        positions.anchorD_Renewal = 0.0;
         positions.anchorD = 0;
+        positions.anchorD_Renewal = 0.0;
       } else {
         positions.anchorD = positions.floor;
         positions.anchorD_Renewal = renewal;
       }
-
       state.retreatStage = RETREAT_STAGE_STOPPED;
       state.retreatStepsLeft = 0;
+      state.retreatSettleLeft = 0;
       positions.retreatTarget = 0;
       state.retreatWorseCount = 0;
       state.retreatFromVeto = false;
     }
 
     /**
-     * One walk tide: the raise or release walk in flight advances one
-     * step per tide — the goal metric is the health test itself. A
-     * raise confirms — keeps the raised floor — only after the set holds
-     * the target across the same persistence that crashes it (a single
-     * lucky tide must not keep a raise; the audit, the release walk and
-     * the admit-on-block release an over-raise), and crashes when
-     * distress persists through the crash persistence. The confirm
-     * plants the veto anchor at the position the raise left from (the
-     * DEEP target), so a later distress probes the direction before it
-     * undoes a raise that failed to recover the signal.
-     * The release direction prices the goal metric against the anchor
-     * memory (WindowClimber's anchor veto): a crash that persists for
-     * PROBE_CRASH_PERSISTENCE consecutive tides undoes the walk (budgeted
-     * return to the base); a walk that stays healthy for the full budget
-     * confirms; a budget spent entirely below the arming renewal is a
-     * FAILED experiment (R5's beatBase).
+     * One walk tide: the raise or release walk in flight advances one step per tide, judged by the
+     * goal metric. A raise confirms only after the set holds the target across
+     * {@link #TIDAL_CONFIRM_PERSISTENCE} tides, and crashes after
+     * {@link #RAISE_CRASH_PERSISTENCE} below-target tides — the beacon memory, so a correct raise
+     * is not aborted before the old noise has decayed out. A release crashes when the renewal stays
+     * below the walk's frozen crash bar for {@link #RELEASE_CRASH_PERSISTENCE} tides, and confirms
+     * after the full budget if the set ever beat its frozen baseline.
      *
      * @return true when a walk was in flight and the tide is handled
      */
-    private boolean walk(double renewal, double hotColdRatio, int blockedKeys, long boundary) {
-      if (!isWalking()) {
+    private boolean advanceWalk(double renewal, double hotColdRatio, long boundary, int remain, int hotLimit) {
+      if (walk == null) {
         return false;
       }
-      if (isWalkUp()) {
+      if (walk.up) {
         return switch (raiseEnding(renewal)) {
-          case CONFIRMED -> confirmRaiseWalk(blockedKeys, boundary);
+          case CONFIRMED -> confirmRaiseWalk(renewal);
           case CRASHED -> undoWalk(RAISE, WalkEnding.CRASHED);
           case FAILED -> undoWalk(RAISE, WalkEnding.FAILED);
-          case WALKING -> handleRaiseWalkWalking(renewal, hotColdRatio);
-        };
-      } else {
-        return switch (releaseEnding(renewal)) {
-          case CONFIRMED -> confirmReleaseWalk(renewal);
-          case CRASHED -> undoWalk(RELEASE, WalkEnding.CRASHED);
-          case FAILED -> undoWalk(RELEASE, WalkEnding.FAILED);
-          case WALKING -> handleReleaseWalkWalking();
+          case WALKING -> handleRaiseWalkWalking(renewal, hotColdRatio, boundary, remain, hotLimit);
         };
       }
+      return switch (releaseEnding(renewal)) {
+        case CONFIRMED -> confirmReleaseWalk(renewal);
+        case CRASHED -> undoWalk(RELEASE, WalkEnding.CRASHED);
+        case FAILED -> undoWalk(RELEASE, WalkEnding.FAILED);
+        case WALKING -> handleReleaseWalkWalking();
+      };
     }
 
     /**
-     * The parked distress decision (renewal below the target): the
-     * blocked band is the stale tail of the 4-tide membership memory —
-     * its keys are already below the floor, so a drop would re-admit
-     * pollution and a raise cannot reach them; the tail self-heals by
-     * decay within four tides. The only evidence-based action is the
-     * bounded raise-walk, armed when the hot set is genuinely
-     * under-earning the cold reservoir. Movement DECAYS the audit run
-     * instead of zeroing it (Caffeine's AuditClock.tick): a hard reset
-     * would let one floor move per wait suppress audits forever.
+     * The parked distress decision (renewal below the target): a position clearly above a confirmed
+     * anchor that no longer earns the anchor's reference renewal retreats; otherwise a genuinely
+     * under-earning set (density below 1, or a saturated set) arms a bounded raise probe. The
+     * blocked band is NOT an admit signal here — under distress it is the stale tail of the beacon
+     * memory and must not be re-admitted. Movement DECAYS the audit run instead of zeroing it
+     * (Caffeine's AuditClock.tick).
      */
-    private void distress(double renewal, int blockedKeys, double hotColdRatio, boolean floodSig) {
+    private void distress(
+      double renewal,
+      int remain,
+      int hotLimit,
+      double hotColdRatio,
+      long boundary,
+      boolean floodSig
+    ) {
       state.auditTides = Math.max(0, state.auditTides - 1);
-      state.distressTides = state.distressTides + 1;
-      // The veto margin is computed only when the veto can actually
-      // fire — the evidence-gap conditions are cheap, the margin is an
-      // O(1) EMA read (see {@link #vetoMargin()}): most distress
-      // tides never reach it.
+      state.distressTides++;
       if (shouldRetreatToAnchor(renewal)) {
-        // A raise above the last confirmed anchor failed to recover the
-        // signal — but the retreat's DIRECTION (down toward the anchor) is
-        // only a hypothesis (design decisions: counting engine): before committing, HOLD the veto
-        // position and sample the live renewal for PROBE_STREAK tides (the
-        // direction stride probe — WindowClimber's "only keep a position on
-        // a clear verdict"). A recovery re-plants the anchor at the held
-        // position and cancels the retreat; a persistent shortfall deepens
-        // to the veto anchor. The veto evidence gates remain
-        // WindowClimber's anchor veto unchanged: floor >
-        // anchorD + ANCHOR_BAND keeps a position at or within a jitter
-        // band of its anchor from retreating into itself — the move would
-        // change nothing (the threshold is max(floor, boundary)) and costs
-        // flicker.
+        // A raise above the last confirmed anchor failed to recover the signal — but the retreat's
+        // DIRECTION is only a hypothesis: hold the position and sample the live renewal for
+        // PROBE_STREAK tides before committing.
         positions.retreatTarget = positions.floor;
         state.retreatStage = RETREAT_STAGE_PROBE;
         state.retreatStepsLeft = RETURN_BUDGET;
         state.distressTides = 0;
-        // (design decisions: counting engine): the descent later slopes against the veto's own
-        // sample — "worse than where the retreat started" is the
-        // falsification of the down hypothesis.
         state.retreatFromVeto = true;
         state.retreatStartRenewal = renewal;
+        state.retreatPrevRenewal = renewal;
         state.retreatWorseCount = 0;
-      } else if (shouldArmRaiseWalk(hotColdRatio, blockedKeys, floodSig)) {
-        // Arm the raise-walk WITHOUT taking the first step: the base is
-        // frozen at the position the experiment leaves from, and the
-        // first step is taken on the next distressed tide that survives
-        // the evidence gates. This one-tide delay prevents a single
-        // noisy distress sample from moving the floor before the walk
-        // has produced a second sample (design decisions: counting engine probe hygiene). The
-        // density ratio confirms the slots are genuinely under-earning
-        // before the machine spends a walk on a mixed signal.
-        walk = new Walk(positions.floor, renewal, /* up= */ true);
+      } else if (shouldArmRaiseWalk(renewal, remain, hotLimit, hotColdRatio, boundary, floodSig)) {
+        // Arm and take the first step in the same tide: the base is frozen at the position the
+        // experiment leaves from, and the step crosses the [floor, boundary] dead zone directly.
+        walk = new Walk(positions.floor, renewal, rates.smoothedRenewal, vetoMargin(), true);
+        stepRaiseFloor(hotColdRatio, boundary, remain, hotLimit);
         state.auditTides = state.distressTides = 0;
       }
-      // else: the self-healing stale tail — no action (documented).
     }
 
     /**
-     * The parked healthy decision: admit-on-block drops the floor toward
-     * the boundary in one move when genuinely hot keys are blocked behind
-     * the floor (renewal-disambiguated — under distress the same band is
-     * the stale tail and must not be admitted); otherwise a saturated set
-     * or a sustained healthy-and-still position (the audit clock) arms
-     * the release walk one step at a time.
+     * The parked healthy decision: a saturated set or a sustained healthy-and-still position (the
+     * audit clock) arms the release walk one step at a time. Blocked keys are NOT admitted
+     * instantly — an instantaneous admit is indistinguishable from noise, and the audit/release
+     * path releases an over-raised floor within a bounded number of tides.
      */
-    private void healthy(double renewal, int remain, int hotLimit, int blockedKeys, long boundary) {
+    private void healthy(double renewal, int remain, int hotLimit) {
       state.distressTides = 0;
-      if (hasBlockedKeysAboveBoundary(blockedKeys, boundary)) {
-        // Admit on block — only on the HEALTHY path (renewal-
-        // disambiguated): blocked keys are exactly the renewing keys the
-        // boundary would admit — excluding them starves the hot set.
-        // Drop the floor toward the boundary so they qualify from the
-        // next tide on. Under distress the same band is the stale tail
-        // and must not be admitted. Clamped: a boundary above
-        // GOVERNOR_FLOOR_MAX keeps the floor inside its documented range
-        // (inert — the threshold is max(floor, boundary) anyway).
-        positions.floor = effectiveBoundary(boundary);
-      } else {
-        boolean saturated = remain >= SATURATION_FRACTION * hotLimit;
-        if ((saturated || state.auditTides >= auditWait()) && isAbovePromoteFloor()) {
-          if (ladder.isBackingOff(RELEASE)) {
-            // Refractory: hold the position after a crashed walk — a fresh
-            // release would immediately re-test the just-failed direction.
-            state.auditTides++;
-            return;
-          }
-
-          // Arm the release walk BEFORE the first step: the base is frozen
-          // at the position the experiment leaves from. The first step
-          // uses the same stride law as the walk: at the arm the smoothed
-          // signal is the arm renewal, so the stride is exactly the
-          // initial probe step ({@link #STEP_INITIAL} =
-          // initial * margin / max(0.1, margin)),
-          // deterministic and independent of the raise direction's
-          // density-priced stride (design decisions: counting engine).
-          walk = new Walk(positions.floor, renewal, /* up= */ false);
-          // (audit-clock reschedule, R2): the deep-fail wait has been
-          // served — the fresh walk re-tests the direction at the
-          // standard cadence from here.
-          ladder.deepFail = false;
-          positions.floor = computeNextReleaseStep();
-          state.auditTides = 0;
-        } else {
+      boolean saturated = remain >= SATURATION_FRACTION * hotLimit;
+      if ((saturated || state.auditTides >= auditWait()) && isAbovePromoteFloor()) {
+        if (ladder.isBackingOff(RELEASE)) {
+          // Refractory: hold the position after a crashed walk — a fresh release would
+          // immediately re-test the just-failed direction.
           state.auditTides++;
+          return;
         }
+        walk = new Walk(positions.floor, renewal, rates.smoothedRenewal, vetoMargin(), false);
+        ladder.deepFail = false;
+        positions.floor = computeNextReleaseStep();
+        state.auditTides = 0;
+      } else {
+        state.auditTides++;
       }
     }
 
     /**
-     * One density-priced step up (raise walk): the stride is proportional to the
-     * hot/cold density shortfall,
-     * {@code clamp(round(STEP_INITIAL * min(1, -log2(hotColdRatio))), 1, STEP_INITIAL)}.
-     * Far below the 1.0 gate the walk strides at the full initial step; as the ratio
-     * approaches it the stride converges to 1, approaching the earners' capacity without
-     * overshooting. A pure function of this tide's density reading.
-     *
-     * @param hotColdRatio the tide's hot earnings per occupied slot divided by the cold
-     *                     reservoir's earnings per key (the gate requires {@code < 1})
+     * One raise step: a boundary above the floor is crossed directly to {@code boundary + 1}, which
+     * jumps the dead zone in one tide; otherwise the stride is priced by the hot/cold density
+     * shortfall — {@code clamp(round(STEP_INITIAL * min(1, -log2(ratio))), 1, STEP_INITIAL)} — so
+     * the walk creeps as the ratio approaches the 1.0 gate. A saturated set that is not
+     * under-earning by density still creeps one count: the raise's purpose there is to shed the
+     * marginal slot, and a walk that can never step would burn a probe and a ladder crash every
+     * cycle.
      */
-    private void computeNextRaiseStep(double hotColdRatio) {
-      double ratio = Double.isFinite(hotColdRatio) && hotColdRatio > 0.0 ? hotColdRatio : 0.5;
-      // log1p keeps the near-1.0 gate numerically stable.
-      double magnitude = -Math.log1p(ratio - 1.0) * INV_LN_2;
-      int stride = (int) Math.round(STEP_INITIAL * Math.min(1.0, magnitude));
-      stride = Math.max(1, stride);
-      positions.floor = Math.min(FLOOR_MAX, positions.floor + stride);
+    private void stepRaiseFloor(double hotColdRatio, long boundary, int remain, int hotLimit) {
+      if (boundary >= positions.floor) {
+        // Up to the cutoff, never past it: every key tied at the cutoff is a legitimate member the
+        // top-k already selected, so excluding the whole tie band would empty the candidate set for
+        // one tide (renewal 0, which the flood detector reads as an attack).
+        positions.floor = Math.min(FLOOR_MAX, (int) Math.min(Integer.MAX_VALUE, boundary));
+        return;
+      }
+      if (Double.isFinite(hotColdRatio) && hotColdRatio > 0.0 && hotColdRatio < 1.0) {
+        double magnitude = -Math.log1p(hotColdRatio - 1.0) * INV_LN_2;
+        int stride = Math.max(1, (int) Math.round(STEP_INITIAL * Math.min(1.0, magnitude)));
+        positions.floor = Math.min(FLOOR_MAX, positions.floor + stride);
+        return;
+      }
+      if (remain >= SATURATION_FRACTION * hotLimit) {
+        positions.floor = Math.min(FLOOR_MAX, positions.floor + 1);
+      }
     }
 
-    /**
-     * One noise-priced step down (release walk): the stride law, clamped
-     * at the seed. The single shared release movement — the arm and the
-     * walk branch both move the floor this way, so the first step and
-     * every WALKING tide are priced by the same law.
-     *
-     * @return the next floor position, clamped to the seed
-     */
+    /** The next release position: one noise-priced stride down, clamped at the seed. */
     private int computeNextReleaseStep() {
       return Math.max(PROMOTION_FLOOR, positions.floor - releaseStride());
     }
 
     /**
-     * The evidence gap required before a veto/undo fires: the fixed
-     * {@link #MIN_TIDAL_EVIDENCE}, widened by twice the smoothed renewal
-     * deviation (WindowClimber's {@code Rates.noiseBand} pricing) so noisy
-     * workloads are not hair-triggered by ordinary jitter. Every caller runs after
-     * {@link #foldRenewal(double)} in the same tide, so the smoothed signal is seeded and the
-     * gap always has a measured deviation behind it.
+     * The evidence gap required before a veto or an undo fires: the fixed
+     * {@link #MIN_TIDAL_EVIDENCE}, widened by three times the smoothed renewal deviation and capped
+     * at {@link #MAX_TIDAL_EVIDENCE} (Caffeine's noise band with a frozen-margin ceiling).
      */
     private double vetoMargin() {
-      return Math.max(MIN_TIDAL_EVIDENCE, 2.0 * rates.renewalDeviation);
+      return Math.min(MAX_TIDAL_EVIDENCE, Math.max(MIN_TIDAL_EVIDENCE, 3.0 * rates.renewalDeviation));
     }
 
     /**
-     * The release-walk stride for the current tide, priced by the
-     * smoothed renewal against the walk's own crash bar (the same
-     * anchor-memory reference the verdict judges):
-     * {@code clamp(round({@link #STEP_INITIAL} * (smoothed - bar) / noise), 1, {@link #STRIDE_MAX})}
-     * with {@code bar = baseRenewal - margin} and {@code noise =
-     * max(MIN_TIDAL_EVIDENCE, margin)}. At the arm the smoothed signal is
-     * the arm renewal, so the first stride is exactly the initial probe
-     * step ({@link #STEP_INITIAL}); as the signal approaches the bar
-     * the stride self-converges
-     * to 1, and a below-bar signal (the crash zone) creeps while the
-     * verdict accumulates its persistence. The smoothed signal is always seeded here: the walk
-     * branch runs after {@link #foldRenewal(double)} on the same tide.
+     * The release-walk stride for the current tide, priced by the smoothed renewal against the
+     * walk's FROZEN crash bar: comfortable health strides up to {@link #STRIDE_MAX}, the decision
+     * zone creeps, a below-bar signal creeps while the verdict accumulates persistence.
      */
     private int releaseStride() {
-      double noise = vetoMargin();
-      double bar = releaseBar(noise);
-
+      Walk active = Objects.requireNonNull(walk, "releaseStride is only priced during a walk");
+      double noise = active.frozenMargin;
+      double bar = active.crashBar;
       int stride = (int) Math.round((STEP_INITIAL * (rates.smoothedRenewal - bar)) / noise);
       return Math.max(1, Math.min(STRIDE_MAX, stride));
     }
 
-    /**
-     * The release-walk crash bar: the walk's arming renewal minus the noise
-     * margin — the single reference both the verdict
-     * ({@link #releaseEnding(double)}) and the stride law
-     * ({@link #releaseStride()}) judge the live renewal against (same
-     * anchor-memory reference, same floor-at-zero clamp).
-     */
-    private double releaseBar(double margin) {
-      return Math.max(0.0, walk.baseRenewal - margin);
+    /** Computes how a raise walk ends this tide. */
+    private WalkEnding raiseEnding(double renewal) {
+      Walk walk = Objects.requireNonNull(this.walk, "raiseEnding is only called during a raise walk");
+      walk.samples++;
+      if (!belowHealthyRenewal(renewal)) {
+        walk.crashStreak = 0;
+        if (++walk.healthyStreak >= TIDAL_CONFIRM_PERSISTENCE) {
+          walk.prevRenewal = renewal;
+          return WalkEnding.CONFIRMED;
+        }
+        walk.prevRenewal = renewal;
+        return walk.samples >= TIDAL_WALK_BUDGET ? WalkEnding.FAILED : WalkEnding.WALKING;
+      }
+      walk.healthyStreak = 0;
+      if (renewal > walk.prevRenewal + RECOVERING_DELTA) {
+        // A recovering tide is not a crash sample, even while still below the target.
+        walk.crashStreak = 0;
+      } else {
+        walk.crashStreak++;
+      }
+      walk.prevRenewal = renewal;
+      if (walk.crashStreak >= RAISE_CRASH_PERSISTENCE) {
+        return WalkEnding.CRASHED;
+      }
+      return walk.samples >= TIDAL_WALK_BUDGET ? WalkEnding.FAILED : WalkEnding.WALKING;
     }
 
-    /*-------- Little Helper --------*/
+    /**
+     * Computes how a release walk ends this tide: the renewal is judged against the walk's FROZEN
+     * crash bar (the arm's smoothed renewal minus the frozen margin), and the confirm requires the
+     * live renewal to have matched the arm's baseline within half the minimum evidence at least
+     * once — a budget spent entirely below the arming level is a false confirm.
+     *
+     * <p>
+     * The beat test reads the RAW renewal, not the smoothed one: the smoothed signal starts at the
+     * arm's own level, so it satisfies any base-relative test for the first few tides and the FAILED
+     * ending would be unreachable — every release that avoids a crash would confirm, and the ladder
+     * would never price the direction as a failed experiment.
+     */
+    private WalkEnding releaseEnding(double renewal) {
+      Walk walk = Objects.requireNonNull(this.walk, "releaseEnding is only called during a release walk");
+      walk.crashStreak = (renewal < walk.crashBar) ? walk.crashStreak + 1 : 0;
+      if (walk.crashStreak >= RELEASE_CRASH_PERSISTENCE) {
+        return WalkEnding.CRASHED;
+      }
+      walk.samples++;
+      walk.beatBase |= renewal >= walk.baseSmoothed - (0.5 * MIN_TIDAL_EVIDENCE);
+      if (walk.samples >= TIDAL_WALK_BUDGET) {
+        return walk.beatBase ? WalkEnding.CONFIRMED : WalkEnding.FAILED;
+      }
+      return WalkEnding.WALKING;
+    }
+
+    /** Undoes a walk to its frozen base: the geometric return plus the ladder pricing. */
+    private boolean undoWalk(Ladder.Direction direction, WalkEnding ending) {
+      Walk walk = Objects.requireNonNull(this.walk, "undoWalk is only called during a walk");
+      positions.retreatTarget = walk.baseFloor;
+      if (positions.floor != walk.baseFloor) {
+        state.retreatStepsLeft = RETURN_BUDGET;
+        state.retreatStage = RETREAT_STAGE_DOING;
+      } else {
+        // A walk that crashed before moving has nothing to return to; entering the retreat state
+        // would spend a tide on a zero-step descent and swallow that tide's decision.
+        state.retreatStepsLeft = 0;
+        state.retreatStage = RETREAT_STAGE_STOPPED;
+        positions.retreatTarget = 0;
+      }
+      state.retreatFromVeto = false;
+      state.retreatStartRenewal = 0.0;
+      state.retreatPrevRenewal = 0.0;
+      state.retreatWorseCount = 0;
+      endWalk();
+
+      if (direction == RELEASE) {
+        // Cover a failed release's residual noise: it needs the full beacon memory to decay, and
+        // the raise must not arm into it (a release undo followed by an immediate raise is the
+        // ratchet).
+        ladder.raise.left = Math.max(ladder.raise.left, RELEASE_UNDO_RAISE_COVER);
+      }
+      if (ending == WalkEnding.FAILED) {
+        ladder.fail(direction);
+        // A completed FAILED release at the deepest rung stretches the audit wait: the backoff's
+        // own wait covers the rungs below the maximum, so this is the only place the re-test
+        // cadence can move past it.
+        if (direction == RELEASE && ladder.release.rung >= TIDAL_BACKOFF_MAX) {
+          ladder.deepFail = true;
+        }
+      } else {
+        ladder.crash(direction);
+      }
+      return true;
+    }
 
     /**
-     * Positions — plain fields: the adaptive promotion floor (seeded by the constructor
-     * parameter), the retreat target, the veto anchor and its renewal reference.
+     * Completes a confirmed raise walk: ends it, rewards the ladder, plants the confirm shield,
+     * resets the audit clock and plants the veto anchor at the base the raise left from with the
+     * CONFIRMED renewal as its reference.
+     *
+     * <p>The anchor reference is the healthy renewal measured at the confirmation, never the arm's
+     * distress sample: an arm taken at renewal 0.08 stored as the anchor would put the veto bar at
+     * {@code 0.08 - margin < 0}, which no live renewal can undercut — the veto would be
+     * permanently disarmed.
      */
+    private boolean confirmRaiseWalk(double renewal) {
+      Walk walk = Objects.requireNonNull(this.walk, "confirmRaiseWalk is only called during a raise walk");
+      int baseFloor = walk.baseFloor;
+      double confirmedRenewal = Math.max(renewal, rates.smoothedRenewal);
+      endWalk();
+      ladder.reward(RAISE);
+      ladder.raise.left = CONFIRM_SHIELD;
+      state.auditTides = 0;
+      positions.anchorD = baseFloor;
+      positions.anchorD_Renewal = confirmedRenewal;
+      return true;
+    }
+
+    /**
+     * Advance a raise walk in the WALKING state: the walk steps only while the set is still
+     * distressed (some member earns, none of them enough) and the floor has room to climb. An
+     * at-target tide holds so the confirmation streak can accumulate without moving.
+     */
+    private boolean handleRaiseWalkWalking(
+      double renewal,
+      double hotColdRatio,
+      long boundary,
+      int remain,
+      int hotLimit
+    ) {
+      if (
+        renewal >= RAISE_MIN_RENEWAL &&
+        belowHealthyRenewal(renewal) &&
+        positions.floor < FLOOR_MAX &&
+        boundary < FLOOR_MAX
+      ) {
+        stepRaiseFloor(hotColdRatio, boundary, remain, hotLimit);
+      }
+      return true;
+    }
+
+    /** Completes a confirmed release walk: plants the veto anchor at the descended floor. */
+    private boolean confirmReleaseWalk(double renewal) {
+      positions.anchorD = positions.floor;
+      positions.anchorD_Renewal = Math.max(renewal, rates.smoothedRenewal);
+      endWalk();
+      ladder.reward(RELEASE);
+      return true;
+    }
+
+    /** Advances a release walk in the WALKING state: one noise-priced step down. */
+    private boolean handleReleaseWalkWalking() {
+      if (isAbovePromoteFloor()) {
+        positions.floor = computeNextReleaseStep();
+      }
+      return true;
+    }
+
+    /**
+     * Whether the parked distress should arm a raise: the floor has room, some renewal evidence
+     * exists (at least one member earns, so the set is alive), the slots genuinely under-earn the
+     * cold reservoir or the set is saturated (the raise sheds the marginal slot), the raise ladder
+     * is not backing off, distress has persisted, and neither the flood lock nor the flood
+     * signature is present.
+     */
+    private boolean shouldArmRaiseWalk(
+      double renewal,
+      int remain,
+      int hotLimit,
+      double hotColdRatio,
+      long boundary,
+      boolean floodSig
+    ) {
+      return (
+        positions.floor >= PROMOTION_FLOOR &&
+        positions.floor < FLOOR_MAX &&
+        boundary < FLOOR_MAX &&
+        renewal >= RAISE_MIN_RENEWAL &&
+        (hotColdRatio < 1.0 || remain >= SATURATION_FRACTION * hotLimit) &&
+        !ladder.isBackingOff(RAISE) &&
+        state.distressTides >= RAISE_ARM_DELAY &&
+        !state.floodLock &&
+        !floodSig
+      );
+    }
+
+    /**
+     * Whether the current distress vetoes the last confirmed raise: continuous distress exceeds the
+     * veto streak, the floor stands clearly above the anchor (outside the jitter band), and the
+     * renewal is below the anchor's reference by more than the noise margin.
+     */
+    private boolean shouldRetreatToAnchor(double renewal) {
+      return (
+        state.distressTides > VETO_STREAK &&
+        positions.floor > positions.anchorD + ANCHOR_BAND &&
+        renewal < positions.anchorD_Renewal - vetoMargin()
+      );
+    }
+
+    /**
+     * Folds one tide's total volume into the rate EWMA.
+     *
+     * @param snapshotSum the tide's total add
+     * @param windowMs    the tide's measured accumulation window (positive)
+     */
+    private void onVolume(long snapshotSum, long windowMs) {
+      double rate = (snapshotSum * 1000.0) / Math.max(1L, windowMs);
+      volumeRate = (volumeRate == 0.0) ? rate : volumeRate + VOLUME_ALPHA * (rate - volumeRate);
+    }
+
+    /** @return true when the rate EWMA is below the quiet threshold */
+    private boolean quietVolume() {
+      return volumeRate < QUIET_RATE_PER_SEC;
+    }
+
+    /** @return true if any backoff or ladder pricing state is active */
+    private boolean isInflight() {
+      return ladder.raise.left > 0 || ladder.raise.rung > 1 || ladder.release.left > 0 || ladder.release.rung > 1;
+    }
+
+    /** @return true when the floor is above the absolute seed */
+    private boolean isAbovePromoteFloor() {
+      return positions.floor > PROMOTION_FLOOR;
+    }
+
+    /** @return the retreat direction: +1 up, -1 down */
+    private int direction() {
+      return positions.retreatTarget > positions.floor ? 1 : -1;
+    }
+
+    private void endWalk() {
+      walk = null;
+    }
+
+    /** @return true when the renewal is below the healthy target (distress) */
+    private boolean belowHealthyRenewal(double renewal) {
+      return renewal < RENEWAL_TARGET;
+    }
+
+    /**
+     * The audit due-wait for the release direction (Caffeine's AuditClock reschedule): the standard
+     * {@link #AUDIT_WAIT} healthy tides, stretched to {@link #AUDIT_WAIT_MAX} after a completed
+     * FAILED release at the deepest ladder rung.
+     */
+    private int auditWait() {
+      return ladder.deepFail ? AUDIT_WAIT_MAX : AUDIT_WAIT;
+    }
+
+    /** Position-domain state: the adaptive floor, the retreat target and the veto anchor. */
     private static final class Positions {
 
-      /**
-       * Veto anchor renewal: the renewal reference frozen at the confirm of the
-       * last walk (see {@link #anchorD}).
-       */
+      /** Veto anchor renewal: the renewal reference frozen at the anchor position. */
       double anchorD_Renewal;
       int retreatTarget;
       int anchorD;
       int floor;
 
       private Positions(int seedFloor) {
-        floor = seedFloor;
+        this.floor = seedFloor;
       }
 
-      /**
-       * Full wipe: the floor returns to the seed, the anchor and the
-       * retreat target clear.
-       */
+      /** Full wipe: the floor returns to the seed, the anchor and the retreat target clear. */
       void reset() {
         floor = PROMOTION_FLOOR;
         retreatTarget = 0;
         anchorD = 0;
-        anchorD_Renewal = 0;
+        anchorD_Renewal = 0.0;
       }
     }
 
-    /**
-     * State — plain fields: the retreat probe/persistence flags, distress, audit and
-     * flood state.
-     */
+    /** Retreat-probe and persistence state. */
     private static final class State {
 
       int retreatStage = RETREAT_STAGE_STOPPED;
       boolean retreatFromVeto;
       int retreatWorseCount;
       int retreatStepsLeft;
+      int retreatSettleLeft;
       boolean floodLock;
       int distressTides;
       int auditTides;
-
-      /**
-       * (design decisions: counting engine) descent slope probe: the descent's own reference — the
-       * renewal where the descent started (the veto-arm sample, refreshed by
-       * the last probe sample when the probe deepens). The descent direction
-       * (down toward the anchor) is falsified when the live renewal keeps
-       * under-earning this reference minus the noise margin for
-       * {@link MoonsTidalForce#SLOPE_STREAK} tides. Kept as a plain
-       * {@code double}: a renewal ratio carries no fixed-point encoding
-       * without precision loss.
-       */
       double retreatStartRenewal;
+      double retreatPrevRenewal;
 
       /**
-       * Full wipe: the distress/audit streaks, the retreat machinery and the
-       * descent slope reference clear. {@code floodLock} deliberately
-       * survives — a wipe that cleared it would re-arm into the same flood.
+       * Full wipe: the distress/audit streaks, the retreat machinery and the descent slope
+       * reference clear. {@code floodLock} deliberately survives — a wipe that cleared it would
+       * re-arm into the same flood.
        */
       void reset() {
         auditTides = 0;
         distressTides = 0;
         retreatStepsLeft = 0;
+        retreatSettleLeft = 0;
         retreatWorseCount = 0;
         retreatFromVeto = false;
         retreatStartRenewal = 0.0;
+        retreatPrevRenewal = 0.0;
         retreatStage = RETREAT_STAGE_STOPPED;
       }
     }
 
-    /**
-     * Rates — the smoothed-renewal EMA pair (Caffeine's {@code Rates}): the
-     * renewal mean and its mean absolute deviation, folded as one EMA pair by
-     * {@link MoonsTidalForce#foldRenewal(double)}. Both fields reset
-     * together so the pair's seeding stays consistent (R3's reset-then-update
-     * ordering).
-     */
+    /** The smoothed-renewal EMA pair: mean and mean absolute deviation, folded together. */
     private static final class Rates {
 
-      /**
-       * Smoothed renewal signal (Caffeine's {@code Rates.smoothed}): the EMA
-       * mean of the per-tide renewals, {@code NaN} = unseeded. The release
-       * stride law prices its stride against this signal; the deviation EMA
-       * ({@link #renewalDeviation}) is updated against the PRE-update
-       * smoothed value, as an EMA pair (Caffeine's {@code Rates.update}).
-       */
       double smoothedRenewal = Double.NaN;
-
-      /**
-       * EMA of the per-tide renewal absolute deviation (Caffeine's
-       * {@code Rates.deviation}) — the noise source for
-       * {@link MoonsTidalForce#vetoMargin()} and the release stride law.
-       * Seeded wide ({@link MoonsTidalForce#DEVIATION_SEED}) so a cold state
-       * cannot veto early; only the deliverer writes it.
-       */
       double renewalDeviation = DEVIATION_SEED;
 
-      /** The R3 re-seed: unseeded mean, wide deviation. */
+      /** The re-seed: unseeded mean, wide deviation. */
       void reset() {
         smoothedRenewal = Double.NaN;
         renewalDeviation = DEVIATION_SEED;
       }
     }
 
-    /**
-     * Regime — the P1 regime-switch debounce accumulators (wall-clock ms),
-     * saturating and deliverer-only. (The volume EWMA itself stays a
-     * governor field — {@code volumeRate}.)
-     */
+    /** Regime-switch debounce accumulators (wall-clock ms), saturating and deliverer-only. */
     private static final class Regime {
 
       private int quietMs;
@@ -4411,12 +4803,10 @@ public class WaveCounter implements InitializingBean, Destroyable {
     }
 
     /**
-     * Ladder — one independent retry ledger per walk direction, selected by
-     * the internal {@link Direction} enum. The pricing semantics are Caffeine's Ladder: a single
-     * crash without escalation does not move the rung, a consecutive crash
-     * run of {@link #PROBE_CRASH_ESCALATION} doubles it, a completed FAILED
-     * experiment always doubles, a CONFIRMED walk rewards it back to rung 1,
-     * and the backoff served by {@code left} gates re-arms.
+     * One independent retry ledger per walk direction. A single crash without escalation does not
+     * move the rung, a consecutive crash run of {@link #PROBE_CRASH_ESCALATION} doubles it, a
+     * completed FAILED experiment always doubles, a CONFIRMED walk rewards it back to rung 1, and
+     * the backoff served by {@code left} gates re-arms.
      */
     private static final class Ladder {
 
@@ -4436,19 +4826,12 @@ public class WaveCounter implements InitializingBean, Destroyable {
 
       final Ledger release = new Ledger();
 
-      /**
-       * Release-only deep-fail flag (R2's audit reschedule): set when a
-       * completed FAILED release lands on the deepest rung — the escalation
-       * that stretches {@code auditWait()} past the backoff's reach. Held
-       * on the Ladder itself (not the per-direction ledgers) because only
-       * the release direction can ever earn it.
-       */
+      /** Release-only deep-fail flag: set when a completed FAILED release lands on the deepest rung. */
       boolean deepFail;
 
       private void crash(Direction direction) {
         Ledger ledger = direction == RAISE ? raise : release;
-        ledger.crashStreak++;
-        if (ledger.crashStreak >= PROBE_CRASH_ESCALATION) {
+        if (++ledger.crashStreak >= PROBE_CRASH_ESCALATION) {
           ledger.rung = Math.min(TIDAL_BACKOFF_MAX, Math.max(TIDAL_BACKOFF_INITIAL, ledger.rung * 2));
         }
         ledger.left = Math.max(TIDAL_BACKOFF_INITIAL, ledger.rung);
@@ -4478,382 +4861,42 @@ public class WaveCounter implements InitializingBean, Destroyable {
       }
     }
 
-    /**
-     * Folds one tide's total volume into the rate EWMA.
-     *
-     * @param snapshotSum the tide's total add
-     * @param windowMs    the tide's measured accumulation window (positive)
-     */
-    private void onVolume(long snapshotSum, long windowMs) {
-      double rate = (snapshotSum * 1000.0) / Math.max(1L, windowMs);
-      volumeRate = (volumeRate == 0.0) ? rate : volumeRate + VOLUME_ALPHA * (rate - volumeRate);
-    }
-
-    /** Returns true when the rate EWMA is below the quiet threshold. */
-    private boolean quietVolume() {
-      return volumeRate < QUIET_RATE_PER_SEC;
-    }
-
-    /** Returns true if any backoff or ladder pricing state is active. */
-    private boolean isInflight() {
-      return (ladder.raise.left > 0 || ladder.raise.rung > 1 || ladder.release.left > 0 || ladder.release.rung > 1);
-    }
-
-    /** Returns true when the floor is above the absolute seed. */
-    private boolean isAbovePromoteFloor() {
-      return positions.floor > PROMOTION_FLOOR;
-    }
-
-    /** Returns the retreat direction: +1 up, -1 down. */
-    private int direction() {
-      return positions.retreatTarget > positions.floor ? 1 : -1;
-    }
-
-    /**
-     * Returns a convergent retreat stride (half the remaining distance plus one).
-     */
-    private int decayStride(int stride) {
-      return stride / 2 + 1;
-    }
-
-    /** Returns the boundary clamped to the governor's [seed, ceiling] range. */
-    private int effectiveBoundary(long boundary) {
-      return (int) Math.min(FLOOR_MAX, Math.max(boundary, PROMOTION_FLOOR));
-    }
-
-    /**
-     * Returns true when blocked keys exist and the floor over-filters above the
-     * boundary.
-     */
-    private boolean hasBlockedKeysAboveBoundary(int blockedKeys, long boundary) {
-      return blockedKeys > 0 && positions.floor > effectiveBoundary(boundary);
-    }
-
-    /** Returns true when a walk is currently in flight. */
-    private boolean isWalking() {
-      return walk != null;
-    }
-
-    /** Returns true when the in-flight walk is a raise walk. */
-    private boolean isWalkUp() {
-      return isWalking() && walk.up;
-    }
-
-    private void endWalk() {
-      walk = null;
-    }
-
-    /**
-     * Whether the raise walk should take a step this tide (evidence-gated
-     * step, design decisions: counting engine): the set must still be distressed but
-     * not completely dead, the hot slots must genuinely under-earn the cold
-     * reservoir, and the floor must have room to climb.
-     */
-    private boolean shouldStepRaiseWalk(double renewal, double hotColdRatio) {
-      return renewal > 0.0 && belowHealthyRenewal(renewal) && hotColdRatio < 1.0 && positions.floor < FLOOR_MAX;
-    }
-
-    /** Returns true when the renewal is below the healthy target (distress). */
-    private boolean belowHealthyRenewal(double renewal) {
-      return renewal < RENEWAL_TARGET;
-    }
-
-    /**
-     * Whether the current distress is severe and persistent enough to veto
-     * the last confirmed raise and retreat the floor back to its anchor:
-     * continuous distress exceeds the veto streak, the floor stands clearly
-     * above the anchor (outside the jitter band), and the renewal is below
-     * the anchor reference by more than the noise margin.
-     */
-    private boolean shouldRetreatToAnchor(double renewal) {
-      return (
-        state.distressTides > VETO_STREAK &&
-        positions.floor > positions.anchorD + ANCHOR_BAND &&
-        renewal < (positions.anchorD_Renewal - vetoMargin())
-      );
-    }
-
-    /**
-     * Whether the parked distress state should arm a new raise walk (without
-     * taking its first step): the floor sits at or above the seed, the hot set is genuinely
-     * under-earning the cold reservoir, there are blocked keys, the floor has room to climb, the
-     * raise ladder is not backing off, distress has persisted long enough, and the flood lock /
-     * signature are absent (a flood collapse would undo the raise anyway).
-     */
-    private boolean shouldArmRaiseWalk(double hotColdRatio, int blockedKeys, boolean floodSig) {
-      return (
-        positions.floor >= PROMOTION_FLOOR &&
-        hotColdRatio < 1.0 &&
-        blockedKeys > 0 &&
-        positions.floor < FLOOR_MAX &&
-        !ladder.isBackingOff(RAISE) &&
-        state.distressTides >= RAISE_ARM_DELAY &&
-        // (flood suppression, design decisions: counting engine): under the flood signature or the
-        // flood lock the floor would be FLOOD-collapsed on this or the
-        // next tide — a raise is the wrong response to a stale floor
-        // blocking the whole distribution (and the empty-set collapse
-        // would undo it anyway). floodSig is precomputed once in onTide.
-        !state.floodLock &&
-        !floodSig
-      );
-    }
-
-    /**
-     * How a walk ends (Caffeine's {@code ProbeEnding}): the verdict
-     * methods below only DECIDE the ending — the walk branch acts on it,
-     * so the decision and the mutation stay separate.
-     */
+    /** How a walk ends: the verdict methods only DECIDE it, the walk branch acts on it. */
     private enum WalkEnding {
-      /**
-       * Below-target persistence: undo to the frozen base, deepening the layer's
-       * ladder.
-       */
+      /** Below-target persistence: undo to the frozen base, deepening the ladder. */
       CRASHED,
-      /**
-       * Budget spent without a verdict: undo, priced as a completed, failed
-       * experiment.
-       */
+      /** Budget spent without a verdict: undo, priced as a completed, failed experiment. */
       FAILED,
-      /**
-       * The walk validated its position: keep it, plant the anchor, reward the
-       * ladder.
-       */
+      /** The walk validated its position: keep it, plant the anchor, reward the ladder. */
       CONFIRMED,
-      /** No ending fired: take the next bold-driver stride. */
+      /** No ending fired: take the next stride. */
       WALKING,
     }
 
     /**
-     * Computes how a raise walk ends this tide (Caffeine's {@code probeEnding}).
-     */
-    @SuppressWarnings("java:S3358")
-    private WalkEnding raiseEnding(double renewal) {
-      walk.samples++;
-      if (!belowHealthyRenewal(renewal)) {
-        walk.crashStreak = 0;
-        if (++walk.healthyStreak >= TIDAL_CRASH_PERSISTENCE) {
-          return WalkEnding.CONFIRMED;
-        }
-        // The budget check holds on BOTH branches, so an alternating walk cannot outlive
-        // TIDAL_WALK_BUDGET; a spent budget becomes a priced FAILED verdict.
-        return (walk.samples >= TIDAL_WALK_BUDGET) ? WalkEnding.FAILED : WalkEnding.WALKING;
-      } else {
-        walk.healthyStreak = 0;
-
-        return (++walk.crashStreak >= TIDAL_CRASH_PERSISTENCE)
-          ? WalkEnding.CRASHED
-          : (walk.samples >= TIDAL_WALK_BUDGET)
-            ? WalkEnding.FAILED
-            : WalkEnding.WALKING;
-      }
-    }
-
-    /**
-     * Computes how a release walk ends this tide (Caffeine's {@code probeEnding}).
-     */
-    private WalkEnding releaseEnding(double renewal) {
-      double bar = releaseBar(vetoMargin());
-      walk.crashStreak = (renewal < bar) ? walk.crashStreak + 1 : 0;
-      if (walk.crashStreak >= TIDAL_CRASH_PERSISTENCE) {
-        return WalkEnding.CRASHED;
-      }
-
-      // (beatBase, R5; Caffeine's audit confirm): the confirm requires
-      // the goal metric to have matched or beaten the walk's start at
-      // least once — a budget spent entirely below the arming level is a
-      // confirm against a colder reference (a false confirm). The test
-      // is inclusive (a saturating arming sample makes any
-      // strictly-greater bar unsatisfiable). An unconfirmed budget is
-      // priced as a completed FAILED experiment (undo + ladder
-      // escalation), exactly like the raise direction.
-      walk.beatBase |= renewal >= walk.baseRenewal;
-      if (++walk.samples >= TIDAL_WALK_BUDGET) {
-        return walk.beatBase ? WalkEnding.CONFIRMED : WalkEnding.FAILED;
-      }
-      return WalkEnding.WALKING;
-    }
-
-    /**
-     * Undoes a walk to its frozen base: budgeted return + the layer's ladder
-     * pricing.
-     */
-    private boolean undoWalk(Ladder.Direction direction, WalkEnding ending) {
-      // An unconfirmed walk yields NO new anchor evidence: do NOT touch
-      // anchorD/anchorD_Renewal here (unlike the confirm paths). The
-      // anchor is only re-learned on a confirm or a parked standDown; a
-      // mid-walk workload shift is deferred to that parked re-learn by the
-      // narrow R3 gate (see the invariant comment at foldRenewal). Ending the
-      // walk returns the floor to its frozen base via the budgeted descent.
-      positions.retreatTarget = walk.baseFloor;
-      if (positions.floor != walk.baseFloor) {
-        state.retreatStepsLeft = RETURN_BUDGET;
-        state.retreatStage = RETREAT_STAGE_DOING;
-      } else {
-        // A walk that crashed or failed before moving has nothing to return to. Entering the
-        // retreat state would spend a whole tide on a zero-step descent and swallow that tide's
-        // distress/healthy decision.
-        state.retreatStepsLeft = 0;
-        state.retreatStage = RETREAT_STAGE_STOPPED;
-        positions.retreatTarget = 0;
-      }
-      state.retreatFromVeto = false;
-      state.retreatStartRenewal = 0.0;
-      state.retreatWorseCount = 0;
-      endWalk();
-
-      if (ending == WalkEnding.FAILED) {
-        ladder.fail(direction);
-        // (audit-clock reschedule, R2): a completed FAILED release at the
-        // deepest rung doubles the audit wait (WindowClimber's reschedule
-        // law — the backoff's own wait covers rungs below the maximum, so
-        // this is the only place the re-test cadence can stretch past it).
-        // A crash is priced as a workload shift and keeps the cadence. The
-        // flag is RELEASE-only — the raise direction never reads it, so the
-        // dead raise-side write is gone.
-        if (direction == RELEASE && ladder.release.rung >= TIDAL_BACKOFF_MAX) {
-          ladder.deepFail = true;
-        }
-      } else {
-        ladder.crash(direction);
-      }
-      return true;
-    }
-
-    /**
-     * Completes a confirmed raise walk: ends the walk, rewards the raise
-     * ladder, plants the confirm shield (design decisions: counting engine), resets the audit clock,
-     * and performs confirm-admit if the confirmed position still over-filters
-     * (blocked band above the boundary). Plants the veto anchor at the
-     * corrected floor when the correction fires, otherwise at the raise's base.
-     *
-     * @return true (the tide is fully handled)
-     */
-    private boolean confirmRaiseWalk(int blockedKeys, long boundary) {
-      // (confirm-admit, design decisions: counting engine): the raise confirmed — the set
-      // held the target across the crash persistence — but a
-      // confirmed position with a non-empty blocked band
-      // (floor > boundary, keys the boundary would admit) is
-      // over-filtering: the parked branch would admit it next
-      // tide; do it at confirmation instead, so the over-filter
-      // window ends here (the 3-tide confirm streak is the
-      // designed minimum; the rejected mid-walk admit aborted the
-      // walk on the FIRST healthy tide and collapsed the confirm
-      // mechanism — design decisions: counting engine).
-      int baseFloor = walk.baseFloor;
-      positions.anchorD_Renewal = walk.baseRenewal;
-      endWalk();
-      ladder.reward(RAISE);
-      // (confirm shield, design decisions: counting engine): the raise ladder stays
-      // refractory after a confirm (the alternating-workload
-      // ratchet: arm -> 3 at-target -> confirm -> immediate re-arm
-      // climbs the floor step by step until the empty-set
-      // collapse undoes the probe). The rung is not touched —
-      // only the wait — and the release ladder is separate.
-      ladder.raise.left = CONFIRM_SHIELD;
-      state.auditTides = 0;
-      if (hasBlockedKeysAboveBoundary(blockedKeys, boundary)) {
-        positions.anchorD = positions.floor = effectiveBoundary(boundary);
-      } else {
-        positions.anchorD = baseFloor;
-      }
-
-      return true;
-    }
-
-    /**
-     * Advance a raise walk in the WALKING state: the walk steps only while
-     * the set is still distressed and the evidence gates are satisfied
-     * (design decisions: counting engine). When the gates pass, a density-priced
-     * stride raises the floor; otherwise the walk holds and the confirmation
-     * or crash streak continues to accumulate.
-     *
-     * @return true — the tide is fully handled by the raise walk
-     */
-    private boolean handleRaiseWalkWalking(double renewal, double hotColdRatio) {
-      // The bold driver steps only while the set is still
-      // distressed; at-target tides hold so the confirmation
-      // streak can accumulate without moving.
-      // The step requires SOME member to still earn the threshold (0 < renewal <
-      // target) AND the hot slots to still under-earn the cold reservoir
-      // (hotColdRatio < 1). A renewal of 0 cannot be helped by climbing; a ratio >= 1
-      // means the members earn, so a step would push the threshold past the marginal
-      // earners and eat the walk's own confirmation.
-      if (shouldStepRaiseWalk(renewal, hotColdRatio)) {
-        computeNextRaiseStep(hotColdRatio);
-      }
-      return true;
-    }
-
-    /**
-     * Completes a confirmed release walk: plants the veto anchor at the
-     * descended floor, records the anchor renewal, ends the walk and rewards
-     * the release ladder. Returns true (the tide is fully handled).
-     */
-    private boolean confirmReleaseWalk(double renewal) {
-      positions.anchorD = positions.floor;
-      positions.anchorD_Renewal = renewal;
-      endWalk();
-      ladder.reward(RELEASE);
-      return true;
-    }
-
-    /**
-     * Advances a release walk in the WALKING state: if the floor is still
-     * above the seed, takes one noise-priced step down (the stride shrinks as
-     * the signal approaches the crash bar). Returns true (the tide is fully
-     * handled).
-     */
-    private boolean handleReleaseWalkWalking() {
-      // The stride is priced by the smoothed renewal (the Rates EMA pair) against the
-      // walk's own crash bar (baseRenewal - margin, the same reference the verdict
-      // judges). Comfortably above the bar the walk strides boldly (up to the ceiling);
-      // approaching the bar the stride shrinks toward 1 so the verdict samples the
-      // decision zone finely; below it the walk creeps while crash persistence
-      // accumulates. The raise direction prices its stride independently.
-      if (isAbovePromoteFloor()) {
-        positions.floor = computeNextReleaseStep();
-      }
-      return true;
-    }
-
-    /**
-     * The audit due-wait for the release direction (WindowClimber's
-     * {@code AuditClock.reschedule}): the standard {@link #AUDIT_WAIT}
-     * healthy tides, stretched to {@link #AUDIT_WAIT_MAX} after a
-     * completed FAILED release at the deepest ladder rung
-     * ({@code ladder.deepFail}). The rung's own backoff already
-     * throttles intermediate rungs (the audit run accumulates during the
-     * backoff, so the inter-attempt gap is max(backoff, wait) — the wait
-     * law binds exactly where the backoff cannot).
-     */
-    private int auditWait() {
-      return ladder.deepFail ? AUDIT_WAIT_MAX : AUDIT_WAIT;
-    }
-
-    /**
-     * A walk in flight (Caffeine's WindowClimber {@code Walk}): the floor
-     * is moved one step per tide while the goal metric stays on the
-     * experiment's side. The base (position AND renewal) is frozen at the
-     * arm and is what the ending judges against: a persistent below-target
-     * tide undoes the walk (budgeted return to {@link #baseFloor}), a
-     * verdict of {@link #TIDAL_CRASH_PERSISTENCE} at-target tides
-     * completes a raise (the position is kept and plants the veto anchor
-     * at the base).
+     * A walk in flight: the base (position, renewal and smoothed renewal) and the noise margin are
+     * frozen at the arm, so every verdict and every stride is judged against the experiment's own
+     * starting point rather than a reference that the workload can move under it.
      */
     private static final class Walk {
 
       final int baseFloor;
-      final double baseRenewal;
+      final double baseSmoothed;
+      final double frozenMargin;
+      final double crashBar;
       final boolean up;
+      double prevRenewal;
       int samples;
       int crashStreak;
       int healthyStreak;
-      /** R5: whether the goal metric ever matched or beat the arming renewal. */
       boolean beatBase;
 
-      Walk(int baseFloor, double baseRenewal, boolean up) {
+      Walk(int baseFloor, double baseRenewal, double baseSmoothed, double frozenMargin, boolean up) {
         this.baseFloor = baseFloor;
-        this.baseRenewal = baseRenewal;
+        this.baseSmoothed = baseSmoothed;
+        this.frozenMargin = frozenMargin;
+        this.crashBar = Math.max(0.0, baseSmoothed - frozenMargin);
+        this.prevRenewal = baseRenewal;
         this.up = up;
       }
     }

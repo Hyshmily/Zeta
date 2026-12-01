@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.counter;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -38,6 +37,20 @@ import org.junit.jupiter.api.Test;
  */
 class WaveCounterTest {
 
+  /** Resolves a field on the type or any superclass (the cache-line pads split the field blocks). */
+  private static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
+    for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+      try {
+        Field field = c.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+      } catch (NoSuchFieldException ignored) {
+        // walk up
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
   private List<Map<String, Long>> batches;
   private WaveCounter.BatchConsumer consumer;
   private WaveCounter counter;
@@ -45,7 +58,7 @@ class WaveCounterTest {
   @BeforeEach
   void setUp() {
     batches = new ArrayList<>();
-    consumer = (batch, windowMs) -> batches.add(batch);
+    consumer = batch -> batches.add(batch.toMap());
     counter = new WaveCounter(consumer);
   }
 
@@ -70,13 +83,6 @@ class WaveCounterTest {
       }
     }
     return merged;
-  }
-
-  @Test
-  void constructorRejectsANullConsumer() {
-    assertThatThrownBy(() -> new WaveCounter(null))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("batchConsumer");
   }
 
   /**
@@ -228,7 +234,7 @@ class WaveCounterTest {
   void concurrentDeliver_shouldNotLoseCounts() throws Exception {
     markHot(counter, "hot-key");
     List<Map<String, Long>> captured = new ArrayList<>();
-    WaveCounter c = new WaveCounter((m, windowMs) -> captured.add(m));
+    WaveCounter c = new WaveCounter(m -> captured.add(m.toMap()));
     Thread deliverer = new Thread(() -> {
       try {
         while (!Thread.currentThread().isInterrupted()) {
@@ -320,7 +326,7 @@ class WaveCounterTest {
     ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
     try {
       WaveCounter c = new WaveCounter(
-        (batch, windowMs) -> captured.add(batch),
+        batch -> captured.add(batch.toMap()),
         3,
         sched,
         WaveCounter.DEFAULT_DELIVER_INTERVAL_MS
@@ -349,7 +355,7 @@ class WaveCounterTest {
   @Test
   void promotion_shouldPreserveCounts() throws Exception {
     List<Map<String, Long>> captured = new ArrayList<>();
-    WaveCounter c = new WaveCounter((m, windowMs) -> captured.add(m));
+    WaveCounter c = new WaveCounter(m -> captured.add(m.toMap()));
     AtomicBoolean promotedSeen = new AtomicBoolean();
     Thread deliverer = new Thread(() -> {
       try {
@@ -437,10 +443,10 @@ class WaveCounterTest {
   /** The bit2-role evidence — proves the key was promoted recently (4-tide window). */
   private static boolean wasPromoted(WaveCounter c, String key) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("beacon");
+      Field f = declaredField(WaveCounter.class, "beacon");
       f.setAccessible(true);
       long[] beacon = (long[]) f.get(c);
-      Field m = WaveCounter.class.getDeclaredField("beaconMask");
+      Field m = declaredField(WaveCounter.class, "beaconMask");
       m.setAccessible(true);
       int mask = (int) m.get(c);
       int h = mixHash(key.hashCode());
@@ -470,10 +476,10 @@ class WaveCounterTest {
 
   private static void markHot(WaveCounter c, String key) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("beacon");
+      Field f = declaredField(WaveCounter.class, "beacon");
       f.setAccessible(true);
       long[] beacon = (long[]) f.get(c);
-      Field m = WaveCounter.class.getDeclaredField("beaconMask");
+      Field m = declaredField(WaveCounter.class, "beaconMask");
       m.setAccessible(true);
       int mask = (int) m.get(c);
       // Mirrors production: bit1-role evidence (seed 2), bit2-role evidence (seed 2).
@@ -489,10 +495,10 @@ class WaveCounterTest {
 
   private static boolean isHot(WaveCounter c, String key) {
     try {
-      Field f = WaveCounter.class.getDeclaredField("beacon");
+      Field f = declaredField(WaveCounter.class, "beacon");
       f.setAccessible(true);
       long[] beacon = (long[]) f.get(c);
-      Field m = WaveCounter.class.getDeclaredField("beaconMask");
+      Field m = declaredField(WaveCounter.class, "beaconMask");
       m.setAccessible(true);
       int mask = (int) m.get(c);
       int h = mixHash(key.hashCode());
@@ -539,13 +545,13 @@ class WaveCounterTest {
   @Test
   void slowConsumer_shouldNotLoseCounts() throws Exception {
     AtomicLong consumed = new AtomicLong();
-    WaveCounter c = new WaveCounter((m, windowMs) -> {
+    WaveCounter c = new WaveCounter(m -> {
       try {
         Thread.sleep(20);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }
-      consumed.addAndGet(m.values().stream().mapToLong(Long::longValue).sum());
+      consumed.addAndGet(m.toMap().values().stream().mapToLong(Long::longValue).sum());
     });
     Thread deliverer = new Thread(() -> {
       try {

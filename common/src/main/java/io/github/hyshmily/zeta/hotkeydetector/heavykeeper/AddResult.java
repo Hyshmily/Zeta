@@ -15,6 +15,8 @@
  */
 package io.github.hyshmily.zeta.hotkeydetector.heavykeeper;
 
+import org.jspecify.annotations.Nullable;
+
 /**
  * Result of one {@link TopK#addDirect} operation.
  *
@@ -30,7 +32,7 @@ package io.github.hyshmily.zeta.hotkeydetector.heavykeeper;
  *                    {@link #cold()} result, so callers must not treat the
  *                    cold result's key as a real key
  */
-public record AddResult(String expelledKey, boolean isHotKey, String currentKey) {
+public record AddResult(@Nullable String expelledKey, boolean isHotKey, String currentKey) {
   private static final AddResult COLD = new AddResult(null, false, "");
 
   /**

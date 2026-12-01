@@ -41,7 +41,7 @@ class WaveCounterDeliverIntervalTest {
   @BeforeEach
   void setUp() {
     scheduler = new RecordingScheduler();
-    counter = new WaveCounter((ignored, windowMs) -> {}, scheduler);
+    counter = new WaveCounter(ignored -> {}, scheduler);
   }
 
   @AfterEach
@@ -115,7 +115,7 @@ class WaveCounterDeliverIntervalTest {
   void adjust_transfersCadenceOwnershipFromTheBacklogPacer() throws Exception {
     // Without an external owner the backlog compresses the delay to the floor.
     RecordingScheduler schedulerA = new RecordingScheduler();
-    WaveCounter compressionA = new WaveCounter((m, w) -> {}, schedulerA);
+    WaveCounter compressionA = new WaveCounter(m -> {}, schedulerA);
     try {
       compressionA.afterPropertiesSet();
       for (int i = 0; i < 20_000; i++) {

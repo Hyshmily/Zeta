@@ -43,7 +43,7 @@ class WaveCounterScanArrayShrinkTest {
 
   @BeforeEach
   void setUp() {
-    counter = new WaveCounter((ignored, windowMs) -> {});
+    counter = new WaveCounter(ignored -> {});
   }
 
   /**
@@ -181,15 +181,20 @@ class WaveCounterScanArrayShrinkTest {
     Object pass = newPass();
     passIntField(pass, "floor", floor);
     passIntField(pass, "threshold", floor); // promote() pre-sets threshold = floor
-    Method sweep = WaveCounter.class.getDeclaredMethod("sweepHistogram", Map.class, passType());
+    Method sweep = WaveCounter.class.getDeclaredMethod(
+      "sweepHistogram",
+      TideSnapshot.class,
+      passType(),
+      long.class
+    );
     sweep.setAccessible(true);
-    sweep.invoke(c, snapshot, pass);
+    sweep.invoke(c, toSnapshot(snapshot, WINDOW_MS), pass, WINDOW_MS);
     Method estimate = WaveCounter.class.getDeclaredMethod("estimateBoundary", passType());
     estimate.setAccessible(true);
     estimate.invoke(c, pass);
-    Method select = WaveCounter.class.getDeclaredMethod("selectBoundary", passType());
+    Method select = WaveCounter.class.getDeclaredMethod("selectBoundary", passType(), long.class);
     select.setAccessible(true);
-    select.invoke(c, pass);
+    select.invoke(c, pass, WINDOW_MS);
     return pass;
   }
 
@@ -213,4 +218,25 @@ class WaveCounterScanArrayShrinkTest {
     }
     return m;
   }
+
+  /** The window every probe pass reports (the reference window, so no scaling is applied). */
+  private static final long WINDOW_MS = 500L;
+
+  /** Builds the counter's flat snapshot from a boxed map (probe convenience). */
+  private static TideSnapshot toSnapshot(Map<String, Long> counts, long windowMs) {
+    String[] keys = new String[counts.size()];
+    long[] values = new long[counts.size()];
+    int size = 0;
+    long sum = 0L;
+    for (Map.Entry<String, Long> entry : counts.entrySet()) {
+      keys[size] = entry.getKey();
+      values[size] = entry.getValue();
+      if (values[size] > 0L) {
+        sum += values[size];
+      }
+      size++;
+    }
+    return new TideSnapshot(keys, values, size, sum, windowMs);
+  }
+
 }

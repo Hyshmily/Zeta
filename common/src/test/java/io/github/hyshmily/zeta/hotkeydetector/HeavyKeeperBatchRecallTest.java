@@ -277,8 +277,8 @@ class HeavyKeeperBatchRecallTest {
     HeavyKeeper keeper = productionKeeper();
     return new Chain(
       keeper,
-      new WaveCounter((batch, windowMs) -> {
-        keeper.ingestBatch(batch);
+      new WaveCounter(batch -> {
+        keeper.ingestBatch(batch.keys(), batch.counts(), batch.size());
       })
     );
   }

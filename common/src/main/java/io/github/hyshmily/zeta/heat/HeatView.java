@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.heat;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.util.Internal;
-import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -39,7 +38,7 @@ public final class HeatView {
    */
   public HeatView(@Nullable HeatDirectory cluster, HotKeyDetector local) {
     this.cluster = cluster;
-    this.local = Objects.requireNonNull(local, "local");
+    this.local = local;
   }
 
   /**

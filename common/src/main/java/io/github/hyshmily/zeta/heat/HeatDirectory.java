@@ -27,15 +27,13 @@ import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
-import org.jspecify.annotations.NonNull;
-import org.jspecify.annotations.Nullable;
-
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The cluster heat lease table. It owns the Worker decision order — version, epoch, incarnation
@@ -85,7 +83,7 @@ public final class HeatDirectory {
   ) {
     this.ring = ring;
     this.healthView = healthView;
-    this.notifyExecutor = Objects.requireNonNull(notifyExecutor, "notifyExecutor");
+    this.notifyExecutor = notifyExecutor;
     this.coolTombstoneNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1_000L, coolTombstoneMs));
     this.clusterLeases = Caffeine.newBuilder()
       .maximumSize(maxLeases)
@@ -130,7 +128,7 @@ public final class HeatDirectory {
           }
         }
       )
-      .removalListener((String key, HeatLease lease, RemovalCause cause) -> {
+      .removalListener((@Nullable String key, @Nullable HeatLease lease, RemovalCause cause) -> {
         // A HOT lease has no finite lifetime: the only passive end Caffeine can cause is a
         // size eviction. An explicit remove (isClusterHot's prune) reports through notifyPassiveEnd.
         if (lease != null && lease.isHot() && cause == RemovalCause.SIZE) {
@@ -170,6 +168,7 @@ public final class HeatDirectory {
    * @return whether the lease was granted, whether the key was not hot before, and the lease the
    *         grant replaced
    */
+  @SuppressWarnings("all")
   public LeaseOutcome grant(WorkerDecision decision) {
     DecisionStamp incoming = decision.stamp();
     if (!isIncarnationAlive(incoming)) {
