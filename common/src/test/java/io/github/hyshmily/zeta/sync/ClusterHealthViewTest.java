@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.sync;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.HealthView;
@@ -37,16 +36,6 @@ class ClusterHealthViewTest {
   @BeforeEach
   void setUp() {
     view = new ClusterHealth(5000);
-  }
-
-  @Test
-  void constructorRejectsANonPositiveTimeoutOrNegativeHealthCacheTtl() {
-    assertThatThrownBy(() -> new ClusterHealth(0L))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("heartbeatTimeoutMs");
-    assertThatThrownBy(() -> new ClusterHealth(5_000L, -1L, false, 0L))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("healthCacheTtlMs");
   }
 
   private static WorkerHeartbeatMessage hb(String workerId, long epoch, boolean ready) {

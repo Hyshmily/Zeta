@@ -1,0 +1,535 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.transport.grpc.app;
+
+import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
+import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
+import io.grpc.*;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.stub.ClientCallStreamObserver;
+import io.grpc.stub.ClientCalls;
+import io.grpc.stub.StreamObserver;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * One App instance's connection to one Worker: a downlink that receives decisions and membership,
+ * an uplink that carries reports and cache-sync frames, and a reconnect loop that rebuilds both
+ * after the Worker goes away.
+ *
+ * <p>The two directions are separate HTTP/2 streams on one channel, so a slow uplink cannot delay a
+ * decision. Sends never block: a frame offered while the previous connection is still down, or
+ * while the stream's flow-control window is closed, is refused and the caller drops it. That is the
+ * contract the report and sync planes already implement — a refused send is a lost observation, not
+ * an error to retry from inside the transport.
+ *
+ * <p>Reconnect uses jittered exponential backoff bounded by {@link #MAX_BACKOFF_MS}: when a Worker
+ * restarts, every App instance it served reconnects at once, and an unjittered retry would rebuild
+ * the same thundering herd the restart just destroyed. The attempt counter advances only after a
+ * real backoff, and resets only when the downlink actually delivers a frame; an asynchronous connect
+ * failure therefore cannot make every retry look like the first one.
+ *
+ * <p>A retry against a channel stuck in {@code TRANSIENT_FAILURE} first calls
+ * {@link ManagedChannel#resetConnectBackoff()}: gRPC keeps its own subchannel backoff, which can
+ * exceed this transport's 10 s ceiling, and the same call asks the resolver for a fresh address when
+ * a StatefulSet pod has been rescheduled under the same DNS name.
+ */
+@Slf4j
+public final class GrpcTransport implements AutoCloseable {
+
+  /** First reconnect delay. */
+  private static final long INITIAL_BACKOFF_MS = 250L;
+
+  /** Reconnect delay ceiling; a Worker that stays down is retried at this cadence. */
+  private static final long MAX_BACKOFF_MS = 10_000L;
+
+  /** How long {@link #close()} waits for the channel to release its threads. */
+  static final long SHUTDOWN_GRACE_SECONDS = 3L;
+
+  private final Channel channel;
+  private final TransportMethods.Hello hello;
+  private final Consumer<WireFrame> listener;
+  private final ScheduledExecutorService reconnector;
+  private final boolean ownsReconnector;
+  /** The peer's inbound frame limit: a larger frame is refused here instead of resetting the stream. */
+  private final int maxFrameBytes;
+  private final Object uplinkLock = new Object();
+  private final AtomicBoolean reconnecting = new AtomicBoolean();
+  private final AtomicBoolean oversizedLogged = new AtomicBoolean();
+  private final AtomicInteger attempt = new AtomicInteger();
+
+  private volatile @Nullable ClientCallStreamObserver<WireFrame> uplink;
+  private volatile boolean closed;
+
+  /** Identifies the current stream pair; a callback from another generation is ignored. */
+  @GuardedBy("uplinkLock")
+  private int generation;
+
+  @GuardedBy("uplinkLock")
+  private @Nullable ClientCall<WireFrame, TransportMethods.Ack> uplinkCall;
+
+  @GuardedBy("uplinkLock")
+  private @Nullable ClientCall<TransportMethods.Hello, WireFrame> downlinkCall;
+
+  /**
+   * Creates a transport over an existing channel; the channel is owned by the caller.
+   *
+   * @param channel            the channel to the Worker
+   * @param hello              the downlink handshake
+   * @param listener           receives every downlink frame
+   * @param sharedReconnector  the links' shared reconnect scheduler, or {@code null} to own one
+   * @param maxFrameBytes      the largest frame the peer accepts on the uplink
+   */
+  GrpcTransport(
+    Channel channel,
+    TransportMethods.Hello hello,
+    Consumer<WireFrame> listener,
+    @Nullable ScheduledExecutorService sharedReconnector,
+    int maxFrameBytes
+  ) {
+    this.channel = channel;
+    this.hello = hello;
+    this.listener = listener;
+    this.maxFrameBytes = maxFrameBytes;
+    if (sharedReconnector != null) {
+      this.reconnector = sharedReconnector;
+      this.ownsReconnector = false;
+    } else {
+      this.reconnector = Executors.newSingleThreadScheduledExecutor(new ZetaThreadFactory("zeta-transport-reconnect"));
+      this.ownsReconnector = true;
+    }
+  }
+
+  /**
+   * Opens a plaintext channel to a Worker with the default tuning and starts the downlink.
+   *
+   * @param host     the Worker host
+   * @param port     the Worker stream port
+   * @param hello    the downlink handshake
+   * @param listener receives every downlink frame
+   * @return a connected transport
+   */
+  public static GrpcTransport connect(
+    String host,
+    int port,
+    TransportMethods.Hello hello,
+    Consumer<WireFrame> listener
+  ) {
+    return connect(host, port, hello, listener, TransportTuning.defaults(), null, null);
+  }
+
+  /**
+   * Opens a plaintext channel to a Worker and immediately starts the downlink.
+   *
+   * <p>The keep-alive values must match what the Worker permits: a ping faster than its
+   * {@code permitKeepAliveTime} is answered with {@code GOAWAY too_many_pings}, which would churn
+   * the very connections the keep-alive exists to protect. The flow-control window bounds the
+   * decisions buffered on this side before the listener runs.
+   *
+   * @param host     the Worker host
+   * @param port     the Worker stream port
+   * @param hello    the downlink handshake
+   * @param listener receives every downlink frame
+   * @param tuning   the resolved stream tuning
+   * @return a connected transport
+   */
+  public static GrpcTransport connect(
+    String host,
+    int port,
+    TransportMethods.Hello hello,
+    Consumer<WireFrame> listener,
+    TransportTuning tuning
+  ) {
+    return connect(host, port, hello, listener, tuning, null, null);
+  }
+
+  /**
+   * Opens a plaintext channel that schedules its reconnects on the shared links scheduler.
+   *
+   * @param host       the Worker host
+   * @param port       the Worker stream port
+   * @param hello      the downlink handshake
+   * @param listener   receives every downlink frame
+   * @param tuning      the resolved stream tuning
+   * @param reconnector the links' shared scheduler, or {@code null} to own one
+   * @param callExecutor the links' bounded callback executor, or {@code null} for gRPC's default
+   * @return a connected transport
+   */
+  static GrpcTransport connect(
+    String host,
+    int port,
+    TransportMethods.Hello hello,
+    Consumer<WireFrame> listener,
+    TransportTuning tuning,
+    @Nullable ScheduledExecutorService reconnector,
+    @Nullable Executor callExecutor
+  ) {
+    NettyChannelBuilder builder = NettyChannelBuilder.forAddress(host, port)
+      .usePlaintext()
+      .maxInboundMessageSize(tuning.maxInboundMessageBytes())
+      .flowControlWindow(tuning.flowControlWindowBytes())
+      .keepAliveTime(tuning.keepAliveMillis(), TimeUnit.MILLISECONDS)
+      .keepAliveTimeout(tuning.keepAliveTimeoutMillis(), TimeUnit.MILLISECONDS)
+      .keepAliveWithoutCalls(tuning.keepAliveWithoutCalls());
+    if (callExecutor != null) {
+      // One bounded executor serves every link: gRPC's default is a shared unbounded cached pool,
+      // which turns a decision/sync burst into one thread per callback.
+      builder.executor(callExecutor);
+    }
+    ManagedChannel channel = builder.build();
+    GrpcTransport transport = new GrpcTransport(channel, hello, listener, reconnector, tuning.maxInboundMessageBytes());
+    try {
+      transport.open();
+    } catch (RuntimeException e) {
+      // Release everything this transport owns before the exception leaves: a reconnector created
+      // for this link is its own thread, and the channel must not outlive a failed first open.
+      transport.beginClose();
+      channel.shutdownNow();
+      throw e;
+    }
+    return transport;
+  }
+
+  /**
+   * Opens both streams. Called once on a fresh transport and again by the reconnect loop.
+   *
+   * <p>Each attempt owns a generation. A callback from a superseded attempt must not clear the live
+   * streams, which is why every clear and every reconnect is generation-guarded: a GOAWAY from the
+   * old connection could otherwise null the references the reconnect had just installed, or trigger
+   * another reconnect that displaces the healthy one.
+   */
+  void open() {
+    int current;
+    ClientCall<?, ?> previousUplink;
+    ClientCall<?, ?> previousDownlink;
+    synchronized (uplinkLock) {
+      if (closed) {
+        return;
+      }
+      current = ++generation;
+      previousUplink = uplinkCall;
+      previousDownlink = downlinkCall;
+      uplink = null;
+      uplinkCall = null;
+      downlinkCall = null;
+    }
+    cancelQuietly(previousUplink);
+    cancelQuietly(previousDownlink);
+
+    ClientCall<WireFrame, TransportMethods.Ack> newUplinkCall = channel.newCall(
+      TransportMethods.UPLINK,
+      CallOptions.DEFAULT
+    );
+    ClientCallStreamObserver<WireFrame> stream = (ClientCallStreamObserver<
+      WireFrame
+    >) ClientCalls.asyncClientStreamingCall(
+      newUplinkCall,
+      new StreamObserver<>() {
+        @Override
+        public void onNext(TransportMethods.Ack ack) {
+          log.debug("Uplink acknowledged {} frames", ack.accepted());
+        }
+
+        @Override
+        public void onError(Throwable t) {
+          log.debug("Uplink closed", t);
+          onStreamClosed(current);
+        }
+
+        @Override
+        public void onCompleted() {
+          onStreamClosed(current);
+        }
+      }
+    );
+
+    ClientCall<TransportMethods.Hello, WireFrame> newDownlinkCall = channel.newCall(
+      TransportMethods.DOWNLINK,
+      CallOptions.DEFAULT
+    );
+    ClientCalls.asyncServerStreamingCall(
+      newDownlinkCall,
+      hello,
+      new StreamObserver<>() {
+        @Override
+        public void onNext(WireFrame frame) {
+          // Only a delivered frame proves the Worker is reachable; a connect attempt that has not
+          // failed yet must not reset the backoff that the previous failures earned.
+          attempt.set(0);
+          try {
+            listener.accept(frame);
+          } catch (RuntimeException e) {
+            log.warn("Downlink listener failed for frame tag {}", frame.tag(), e);
+          }
+        }
+
+        @Override
+        public void onError(Throwable t) {
+          Status.Code code = Status.fromThrowable(t).getCode();
+          if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNIMPLEMENTED) {
+            // Neither verdict is transient: the Worker refuses this tenant, or the peer speaks a
+            // different wire contract. At DEBUG the retry loop rebuilt the stream every 10 s and
+            // nothing in the Worker's or the App's log said why no decision ever arrived.
+            log.warn("Downlink rejected by Worker ({}): {}", code, t.getMessage());
+          } else {
+            log.debug("Downlink closed", t);
+          }
+          onStreamClosed(current);
+        }
+
+        @Override
+        public void onCompleted() {
+          onStreamClosed(current);
+        }
+      }
+    );
+
+    boolean obsolete;
+    synchronized (uplinkLock) {
+      obsolete = closed || current != generation;
+      if (!obsolete) {
+        uplink = stream;
+        uplinkCall = newUplinkCall;
+        downlinkCall = newDownlinkCall;
+      }
+    }
+    if (obsolete) {
+      cancelQuietly(newUplinkCall);
+      cancelQuietly(newDownlinkCall);
+    }
+  }
+
+  /**
+   * Sends one frame uplink.
+   *
+   * @param frame the frame to send
+   * @return {@code true} when handed to the stream, {@code false} when refused (no connection, a
+   *         closed flow-control window, or a frame over the peer's inbound limit)
+   */
+  public boolean send(WireFrame frame) {
+    if (frame.size() > maxFrameBytes) {
+      // Both ends read the same max-inbound-message-bytes. A larger frame makes the peer reset this
+      // stream with RESOURCE_EXHAUSTED, and a failed half cancels its sibling on this side, so one
+      // oversized report would take the downlink — decisions, heartbeats and sync — with it, and a
+      // burst that keeps producing one would rebuild and lose the pair on every attempt. The client
+      // side has no usable equivalent: withMaxOutboundMessageSize throws from onNext, which is the
+      // same stream failure.
+      if (oversizedLogged.compareAndSet(false, true)) {
+        log.warn(
+          "Refusing uplink frames over {} bytes (first: {} bytes); raise zeta.transport.max-inbound-message-bytes",
+          maxFrameBytes,
+          frame.size()
+        );
+      }
+      return false;
+    }
+    int failedGeneration;
+    // gRPC requires serialized writes per stream; the caller may be any reporter thread.
+    synchronized (uplinkLock) {
+      ClientCallStreamObserver<WireFrame> stream = uplink;
+      if (stream == null || closed || !stream.isReady()) {
+        return false;
+      }
+
+      try {
+        stream.onNext(frame);
+        return true;
+      } catch (RuntimeException e) {
+        failedGeneration = generation;
+      }
+    }
+    if (failedGeneration >= 0) {
+      onStreamClosed(failedGeneration);
+    }
+    return false;
+  }
+
+  /**
+   * Returns {@code true} only while the channel has an established transport. The streams are
+   * installed before the asynchronous connection verdict arrives, so a non-null uplink alone would
+   * report a Worker that is still unreachable as connected.
+   */
+  public boolean isConnected() {
+    if (closed || uplink == null) {
+      return false;
+    }
+    return !(channel instanceof ManagedChannel managed) || managed.getState(false) == ConnectivityState.READY;
+  }
+
+  /** Closes the transport and stops the reconnect loop. */
+  @Override
+  public void close() {
+    beginClose();
+    awaitClose(System.nanoTime() + TimeUnit.SECONDS.toNanos(SHUTDOWN_GRACE_SECONDS));
+  }
+
+  /**
+   * Retires the streams and starts the graceful channel shutdown without waiting for it. Links that
+   * close together call this first and then share one {@link #awaitClose(long) deadline}.
+   */
+  void beginClose() {
+    ClientCallStreamObserver<WireFrame> stream;
+    ClientCall<TransportMethods.Hello, WireFrame> downlink;
+    synchronized (uplinkLock) {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      generation++;
+      stream = uplink;
+      uplink = null;
+      uplinkCall = null;
+      downlink = downlinkCall;
+      downlinkCall = null;
+    }
+    if (ownsReconnector) {
+      reconnector.shutdownNow();
+    }
+
+    if (downlink != null) {
+      cancelQuietly(downlink);
+    }
+
+    if (stream != null) {
+      try {
+        stream.onCompleted();
+      } catch (RuntimeException e) {
+        log.debug("Uplink already closed", e);
+      }
+    }
+    if (channel instanceof ManagedChannel managed) {
+      managed.shutdown();
+    }
+  }
+
+  /**
+   * Waits until the channel terminates or the shared deadline passes, then forces it down.
+   *
+   * @param deadlineNanos the {@link System#nanoTime()} instant shared by every link being closed
+   */
+  void awaitClose(long deadlineNanos) {
+    if (!(channel instanceof ManagedChannel managed)) {
+      return;
+    }
+
+    long remaining = deadlineNanos - System.nanoTime();
+    try {
+      if (remaining <= 0L || !managed.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
+        managed.shutdownNow();
+      }
+    } catch (InterruptedException e) {
+      managed.shutdownNow();
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Ends one attempt and schedules the next. A callback from a superseded generation is a no-op: it
+   * must neither clear the live streams nor displace them with another reconnect.
+   *
+   * @param attemptGeneration the attempt whose stream ended
+   */
+  private void onStreamClosed(int attemptGeneration) {
+    ClientCall<?, ?> uplinkToCancel;
+    ClientCall<?, ?> downlinkToCancel;
+    synchronized (uplinkLock) {
+      if (attemptGeneration != generation || closed) {
+        return;
+      }
+      // Retire this attempt so the sibling stream's callback is ignored: one reconnect per failure,
+      // and no callback from the pair can outlive the attempt that opened it.
+      generation++;
+      uplink = null;
+      uplinkToCancel = uplinkCall;
+      downlinkToCancel = downlinkCall;
+      uplinkCall = null;
+      downlinkCall = null;
+    }
+    cancelQuietly(uplinkToCancel);
+    cancelQuietly(downlinkToCancel);
+    scheduleReconnect();
+  }
+
+  private void scheduleReconnect() {
+    if (closed || !reconnecting.compareAndSet(false, true)) {
+      return;
+    }
+    long delay = backoff(attempt.getAndIncrement());
+    try {
+      reconnector.schedule(
+        () -> {
+          reconnecting.set(false);
+          if (closed) {
+            return;
+          }
+          try {
+            // A subchannel that has failed keeps its own exponential backoff, which can exceed the
+            // transport's 10 s ceiling after a Worker restart. Resetting it also asks the name
+            // resolver for a fresh address, which is what notices a StatefulSet pod's new IP.
+            if (
+              channel instanceof ManagedChannel managed &&
+              managed.getState(false) == ConnectivityState.TRANSIENT_FAILURE
+            ) {
+              managed.resetConnectBackoff();
+            }
+            open();
+          } catch (RuntimeException e) {
+            log.debug("Reconnect attempt failed", e);
+            scheduleReconnect();
+          }
+        },
+        delay,
+        TimeUnit.MILLISECONDS
+      );
+    } catch (RejectedExecutionException e) {
+      // The shared scheduler was shut down by a concurrent close; the transport is going away.
+      reconnecting.set(false);
+    }
+  }
+
+  /**
+   * Forces a channel that did not terminate within the links' grace period down without blocking the
+   * caller. Called from {@code GrpcAppLinks.refresh()} on the shared scheduler.
+   */
+  void forceClose() {
+    if (channel instanceof ManagedChannel managed && !managed.isTerminated()) {
+      managed.shutdownNow();
+    }
+  }
+
+  private static long backoff(int attempt) {
+    long base = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS << Math.min(attempt, 8));
+    return base + ThreadLocalRandom.current().nextLong(base / 2 + 1);
+  }
+
+  private static void cancelQuietly(@Nullable ClientCall<?, ?> call) {
+    if (call == null) {
+      return;
+    }
+    try {
+      call.cancel("stream closed", null);
+    } catch (RuntimeException e) {
+      log.debug("Stream already closed", e);
+    }
+  }
+}

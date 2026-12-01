@@ -16,52 +16,43 @@
 package io.github.hyshmily.zeta.sync.local;
 
 import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.invalidCacheKey;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.*;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
+import io.github.hyshmily.zeta.transport.SyncSink;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.clock.StampClock;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import org.jspecify.annotations.Nullable;
-import org.springframework.amqp.core.Message;
-import org.springframework.amqp.core.MessageProperties;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 /**
- * Outbound publisher of peer cache synchronization messages (INVALIDATE, REFRESH, PUT, and clear
- * operations) over the {@code zeta.sync.exchange} fanout exchange.
+ * Outbound publisher of peer cache synchronization messages (INVALIDATE, REFRESH, and clear
+ * operations), broadcast to every instance of the same application through a {@link SyncSink}.
  *
  * <p>Handles application-level data mutations only; Worker-driven HOT/COOL lifecycle broadcasts
- * are delivered separately to {@link WorkerListener}. Single-key INVALIDATE, REFRESH, and PUT
- * sends share one per-key deduplication cache over the monotonic {@code dataVersion} space, where
- * strictly newer versions win and equal-version priority follows
- * {@code INVALIDATE > PUT > REFRESH}.
+ * are delivered separately to {@link WorkerListener}. Single-key INVALIDATE and REFRESH sends share
+ * one per-key deduplication cache over the monotonic {@code dataVersion} space, where strictly
+ * newer versions win and an equal-version INVALIDATE outranks a REFRESH.
  *
  * @see CacheSyncListener
- * @see SyncMessage
+ * @see SyncEvent
  */
 @Internal
 public class CacheSyncPublisher {
 
-  /** Pre-encoded UTF-8 body for {@link SyncType#INVALIDATE_ALL} broadcasts. */
-  private static final byte[] CLEAR_ALL_BYTES = SyncMessage.CLEAR_ALL_BODY.getBytes(StandardCharsets.UTF_8);
-
-  private final RabbitTemplate rabbitTemplate;
-  private final CacheSyncProperties properties;
-  private final PutPayloadCodec putPayloadCodec;
+  private final SyncSink syncSink;
   private final NodeIdentity identity;
 
-  /** Normalized application name stamped for shared-broker isolation, or {@code null} if omitted. */
+  /** Normalized application name stamped for tenant isolation, or {@code null} if omitted. */
   private final @Nullable String appName;
 
   /** Per-key deduplication window tracking the highest claimed {@link BroadcastClaim}. */
@@ -72,24 +63,19 @@ public class CacheSyncPublisher {
   /**
    * Creates a fully initialized {@link CacheSyncPublisher}.
    *
-   * @param rabbitTemplate  the RabbitMQ template publishing to the sync fanout exchange
-   * @param properties      sync configuration supplying exchange name and dedup bounds
-   * @param putPayloadCodec shared codec serializing value-carrying PUT payloads
-   * @param appName         this application's name for shared-broker isolation, or {@code null}/blank
+   * @param syncSink        the channel broadcasting to every peer instance
+   * @param properties      sync configuration supplying dedup bounds
+   * @param appName         this application's name for tenant isolation, or {@code null}/blank
    * @param identity        this instance's identity for origin instance and node-id headers
-   * @throws NullPointerException if any required collaborator is {@code null}
    */
   public CacheSyncPublisher(
-    RabbitTemplate rabbitTemplate,
+    SyncSink syncSink,
     CacheSyncProperties properties,
-    PutPayloadCodec putPayloadCodec,
     @Nullable String appName,
     NodeIdentity identity
   ) {
-    this.rabbitTemplate = Objects.requireNonNull(rabbitTemplate, "rabbitTemplate must not be null");
-    this.properties = Objects.requireNonNull(properties, "properties must not be null");
-    this.putPayloadCodec = Objects.requireNonNull(putPayloadCodec, "putPayloadCodec must not be null");
-    this.identity = Objects.requireNonNull(identity, "identity must not be null");
+    this.syncSink = syncSink;
+    this.identity = identity;
     // Normalize blank to null so rolling-upgrade receivers keep processing unlabelled messages.
     this.appName = (appName != null && !appName.isBlank()) ? appName : null;
     this.recentBroadcasts = Caffeine.newBuilder()
@@ -99,78 +85,50 @@ public class CacheSyncPublisher {
   }
 
   /**
-   * Serializes a freshly written value into an immutable byte payload on the writer thread so
-   * subsequent caller mutations cannot alter what peers receive.
-   *
-   * @param value the written value, or {@code null}
-   * @return the serialized bytes, or {@code null} to signal degrading to a value-less REFRESH
-   */
-  public byte@Nullable [] serializePutPayload(@Nullable Object value) {
-    return putPayloadCodec.encode(value);
-  }
-
-  /**
-   * Broadcasts a value-carrying PUT sync message with the cache key in {@code HEADER_CACHE_KEY}
-   * and the serialized value in the body, subject to per-key version deduplication.
-   *
-   * @param cacheKey the affected physical cache key
-   * @param version  the positive {@code dataVersion} of the write
-   * @param payload  the serialized value payload from {@link #serializePutPayload}
-   * @return {@code true} if published or intentionally skipped, {@code false} on broker failure
-   */
-  public boolean broadcastPut(String cacheKey, long version, byte@Nullable [] payload) {
-    if (payload == null || payload.length == 0 || invalidCacheKey(cacheKey) || version <= 0L) {
-      return true;
-    }
-    return publishDeduped(cacheKey, SyncType.PUT, version, payload);
-  }
-
-  /**
    * Broadcasts a versioned REFRESH sync message triggering peers to reload {@code cacheKey},
    * skipping sends outranked within the deduplication window.
    *
    * @param cacheKey the affected physical cache key
    * @param version  the positive {@code dataVersion} from {@link StampClock#nextStamp()}
-   * @return {@code true} if published or intentionally skipped, {@code false} on broker failure
+   * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
    */
   public boolean broadcastRefresh(String cacheKey, long version) {
-    return publishDeduped(cacheKey, SyncType.REFRESH, version, null);
+    return publishDeduped(cacheKey, SyncType.REFRESH, version);
   }
 
   /**
    * Broadcasts a versioned INVALIDATE sync message requesting peers to remove {@code cacheKey}.
-   * An equal-version INVALIDATE replaces any prior PUT or REFRESH deduplication claim.
+   * An equal-version INVALIDATE replaces any prior REFRESH deduplication claim.
    *
    * @param cacheKey the affected physical cache key
    * @param version  the positive {@code dataVersion} of the invalidation
-   * @return {@code true} if published or intentionally skipped, {@code false} on broker failure
+   * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
    */
   public boolean broadcastInvalidate(String cacheKey, long version) {
-    return publishDeduped(cacheKey, SyncType.INVALIDATE, version, null);
+    return publishDeduped(cacheKey, SyncType.INVALIDATE, version);
   }
 
   /**
-   * Broadcasts multi-key invalidations in chunks of at most {@link SyncMessage#MAX_BATCH_ENTRIES}
-   * entries without deduplication, falling back to per-key INVALIDATE messages if a chunk cannot
-   * be frame-encoded.
+   * Broadcasts multi-key invalidations in chunks of at most {@link SyncEntry#MAX_BATCH_ENTRIES}
+   * entries without deduplication.
    *
    * @param entries key/version pairs to invalidate; {@code null}/empty is a no-op and invalid
    *                entries are skipped
    * @return {@code true} if every accepted entry published or was skipped, {@code false} if any
    *         send failed
    */
-  public boolean broadcastInvalidateBatch(@Nullable List<SyncMessage.Entry> entries) {
+  public boolean broadcastInvalidateBatch(@Nullable List<SyncEntry> entries) {
     if (entries == null || entries.isEmpty()) {
       return true;
     }
     boolean published = true;
-    List<SyncMessage.Entry> chunk = new ArrayList<>(Math.min(entries.size(), SyncMessage.MAX_BATCH_ENTRIES));
-    for (SyncMessage.Entry entry : entries) {
+    List<SyncEntry> chunk = new ArrayList<>(Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES));
+    for (SyncEntry entry : entries) {
       if (entry == null || invalidCacheKey(entry.key()) || entry.version() <= 0L) {
         continue;
       }
       chunk.add(entry);
-      if (chunk.size() == SyncMessage.MAX_BATCH_ENTRIES) {
+      if (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES) {
         published &= publishBatchChunk(chunk);
         // Safe to reuse: publishBatchChunk encodes and sends synchronously without retaining chunk.
         chunk.clear();
@@ -188,13 +146,13 @@ public class CacheSyncPublisher {
    *
    * @param prefix     the non-blank physical key prefix
    * @param clearStamp the positive data stamp allocated for the clear
-   * @return {@code true} if published or intentionally skipped, {@code false} on broker failure
+   * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
    */
   public boolean broadcastInvalidatePrefix(String prefix, long clearStamp) {
     if (invalidCacheKey(prefix) || clearStamp <= 0L) {
       return true;
     }
-    return publishSync(SyncType.INVALIDATE_PREFIX, prefix.getBytes(StandardCharsets.UTF_8), clearStamp, null);
+    return publishSync(SyncType.INVALIDATE_PREFIX, prefix, clearStamp);
   }
 
   /**
@@ -202,13 +160,13 @@ public class CacheSyncPublisher {
    * deduplicated.
    *
    * @param clearStamp the positive data stamp allocated for the clear
-   * @return {@code true} if published or intentionally skipped, {@code false} on broker failure
+   * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
    */
   public boolean broadcastInvalidateAll(long clearStamp) {
     if (clearStamp <= 0L) {
       return true;
     }
-    return publishSync(SyncType.INVALIDATE_ALL, CLEAR_ALL_BYTES, clearStamp, null);
+    return publishSync(SyncType.INVALIDATE_ALL, null, clearStamp);
   }
 
   /** Returns the cumulative count of sync messages that failed to publish since startup. */
@@ -217,33 +175,29 @@ public class CacheSyncPublisher {
   }
 
   /**
-   * Encodes and publishes one bounded batch chunk, degrading to individual INVALIDATE broadcasts
-   * if {@link SyncMessage#encodeBatchBody} cannot encode the frame.
+   * Encodes and publishes one bounded batch chunk.
    *
-   * @param chunk non-empty chunk of at most {@link SyncMessage#MAX_BATCH_ENTRIES} valid entries
-   * @return {@code true} if all entries in the chunk published cleanly
+   * <p>The binary encoder always produces a well-formed frame for a non-null chunk; an allocation
+   * failure here is an OOM, never a frame that should be silently re-sent as 1000 individual
+   * invalidations.
+   *
+   * @param chunk non-empty chunk of at most {@link SyncEntry#MAX_BATCH_ENTRIES} valid entries
+   * @return {@code true} when the frame reached a Worker
    */
-  private boolean publishBatchChunk(List<SyncMessage.Entry> chunk) {
-    byte[] body = SyncMessage.encodeBatchBody(chunk);
-    if (body != null) {
-      return publishSync(SyncType.INVALIDATE_BATCH, body, 0L, null);
-    }
-    // Frame encoding failed; fall back to un-deduplicated per-key INVALIDATEs so no entry is lost
-    // and the failed chunk leaves no claims behind in the dedup window.
-    boolean published = true;
-    for (SyncMessage.Entry entry : chunk) {
-      published &= publishSync(
-        SyncType.INVALIDATE,
-        entry.key().getBytes(StandardCharsets.UTF_8),
-        entry.version(),
-        null
-      );
-    }
-    return published;
+  private boolean publishBatchChunk(List<SyncEntry> chunk) {
+    return publishFrame(
+      WireCodec.encodeSyncBatch(
+        appName,
+        identity.instanceId(),
+        identity.nodeId(),
+        TimeSource.currentTimeMillis(),
+        chunk
+      )
+    );
   }
 
   /**
-   * Claims the per-key deduplication slot before publishing and releases the claim on broker
+   * Claims the per-key deduplication slot before publishing and releases the claim on transport
    * failure so a subsequent retry within the window is not suppressed. An invalid key or
    * non-positive version is a successful no-op: the caller's write already committed, and a
    * malformed broadcast is worse than a dropped one. The claim is taken before the key is encoded,
@@ -252,10 +206,9 @@ public class CacheSyncPublisher {
    * @param cacheKey the affected physical key
    * @param type     the sync operation type
    * @param version  the positive data stamp
-   * @param payload  the PUT payload bytes, or {@code null} when the key itself is the body
    * @return {@code true} if published or suppressed by an equal/newer claim, {@code false} on failure
    */
-  private boolean publishDeduped(String cacheKey, SyncType type, long version, byte@Nullable [] payload) {
+  private boolean publishDeduped(String cacheKey, SyncType type, long version) {
     if (invalidCacheKey(cacheKey) || version <= 0L) {
       return true;
     }
@@ -263,10 +216,7 @@ public class CacheSyncPublisher {
     if (claim == null) {
       return true;
     }
-    // PUT carries the value in the body and passes the key via HEADER_CACHE_KEY; every other type
-    // carries its key as the body.
-    byte[] body = payload != null ? payload : cacheKey.getBytes(StandardCharsets.UTF_8);
-    if (publishSync(type, body, version, type == SyncType.PUT ? cacheKey : null)) {
+    if (publishSync(type, cacheKey, version)) {
       return true;
     }
     // Release only our exact claim so a newer concurrent broadcast's claim stays intact.
@@ -278,7 +228,7 @@ public class CacheSyncPublisher {
    * Installs a new {@link BroadcastClaim} unless an existing claim outranks it. The fast read
    * rejects a duplicate without touching the map; the CAS loop installs the winner without the
    * expire-after-write re-arm that {@code Map.compute} performs even when it returns the resident
-   * instance. Only the winning caller may publish, and only it may release the claim on a broker
+   * instance. Only the winning caller may publish, and only it may release the claim on a transport
    * failure. A losing candidate leaves the stronger claim in place.
    *
    * @return the newly installed claim, or {@code null} when an equal-or-newer claim suppressed it
@@ -307,32 +257,37 @@ public class CacheSyncPublisher {
   }
 
   /**
-   * Sends one sync message on the fanout exchange and increments {@link #sendFailureCounter} on
-   * any unchecked broker error without logging (callers aggregate batch-level warnings).
+   * Encodes one single-key or clear operation and publishes it.
    *
-   * @param type     the sync message type
-   * @param body     the serialized message body
-   * @param version  the data version header, or {@code 0} when omitted
-   * @param cacheKey the {@code HEADER_CACHE_KEY} value for PUT messages, or {@code null}
+   * @param type    the sync operation
+   * @param key     the physical key or prefix, or {@code null} for a table-wide clear
+   * @param version the data version, or {@code 0} when the operation carries none
    * @return {@code true} on success, {@code false} on failure
    */
-  private boolean publishSync(SyncType type, byte[] body, long version, @Nullable String cacheKey) {
+  private boolean publishSync(SyncType type, @Nullable String key, long version) {
+    return publishFrame(
+      WireCodec.encodeSync(
+        appName,
+        identity.instanceId(),
+        identity.nodeId(),
+        type,
+        TimeSource.currentTimeMillis(),
+        version,
+        key
+      )
+    );
+  }
+
+  /**
+   * Hands one finished frame to the sink, counting any unchecked transport error without logging
+   * (callers aggregate batch-level warnings).
+   *
+   * @param frame the encoded frame
+   * @return {@code true} on success, {@code false} on failure
+   */
+  private boolean publishFrame(WireFrame frame) {
     try {
-      MessageProperties props = new MessageProperties();
-      props.setHeader(HEADER_TYPE, type.code());
-      if (appName != null) {
-        props.setHeader(HEADER_APP_NAME, appName);
-      }
-      props.setHeader(HEADER_MESSAGE_ID, TimeSource.currentTimeMillis());
-      props.setHeader(HEADER_ORIGIN_INSTANCE, identity.instanceId());
-      props.setHeader(HEADER_ORIGIN_NODE_ID, identity.nodeId());
-      if (version > 0L) {
-        props.setHeader(HEADER_VERSION, version);
-      }
-      if (cacheKey != null) {
-        props.setHeader(HEADER_CACHE_KEY, cacheKey);
-      }
-      rabbitTemplate.send(properties.getExchangeName(), "", new Message(body, props));
+      syncSink.send(frame);
       return true;
     } catch (RuntimeException e) {
       sendFailureCounter.increment();

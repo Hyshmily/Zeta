@@ -19,8 +19,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sync.local.Batch;
-import io.github.hyshmily.zeta.sync.local.SyncMessage;
+
 import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -31,30 +32,19 @@ class BatchTest {
   @Test
   @DisplayName("a clear batch keeps every clear and carries no winner")
   void clearBatchKeepsEveryClear() {
-    SyncMessage prefix = new SyncMessage(1L, "users\u0000", SyncType.INVALIDATE_PREFIX, 9L);
-    SyncMessage all = new SyncMessage(2L, SyncMessage.CLEAR_ALL_BODY, SyncType.INVALIDATE_ALL, 5L);
+    SyncEvent prefix = new SyncEvent(1L, "users\u0000", SyncType.INVALIDATE_PREFIX, 9L);
+    SyncEvent all = new SyncEvent(2L, null, SyncType.INVALIDATE_ALL, 5L);
 
     Batch.Clear batch = (Batch.Clear) Batch.reduce(List.of(prefix, all));
 
-    assertThat(batch.messages()).containsExactly(prefix, all);
-  }
-
-  @Test
-  @DisplayName("a clear batch rejects a non-clear message")
-  void clearBatchRejectsNonClear() {
-    SyncMessage all = new SyncMessage(1L, SyncMessage.CLEAR_ALL_BODY, SyncType.INVALIDATE_ALL, 5L);
-    SyncMessage put = new SyncMessage(2L, "key", SyncType.PUT, 6L);
-
-    assertThatThrownBy(() -> Batch.reduce(List.of(all, put)))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("clear batch");
+    assertThat(batch.events()).containsExactly(prefix, all);
   }
 
   @Test
   @DisplayName("a covered INVALIDATE forbids a soft-expire fallback")
   void coveredInvalidateForbidsSoftExpire() {
-    SyncMessage invalidate = new SyncMessage(1L, "key", SyncType.INVALIDATE, 1L);
-    SyncMessage refresh = new SyncMessage(2L, "key", SyncType.REFRESH, 2L);
+    SyncEvent invalidate = new SyncEvent(1L, "key", SyncType.INVALIDATE, 1L);
+    SyncEvent refresh = new SyncEvent(2L, "key", SyncType.REFRESH, 2L);
 
     Batch.Value batch = (Batch.Value) Batch.reduce(List.of(invalidate, refresh));
 
@@ -66,50 +56,36 @@ class BatchTest {
   @Test
   @DisplayName("every covered INVALIDATE is retained and the highest one is the fallback")
   void everyCoveredInvalidateIsRetained() {
-    SyncMessage invalidate8 = new SyncMessage(1L, "key", SyncType.INVALIDATE, 8L);
-    SyncMessage invalidate9 = new SyncMessage(2L, "key", SyncType.INVALIDATE, 9L);
-    SyncMessage put = new SyncMessage(3L, "key", SyncType.PUT, 12L);
+    SyncEvent invalidate8 = new SyncEvent(1L, "key", SyncType.INVALIDATE, 8L);
+    SyncEvent invalidate9 = new SyncEvent(2L, "key", SyncType.INVALIDATE, 9L);
+    SyncEvent refresh = new SyncEvent(3L, "key", SyncType.REFRESH, 12L);
 
-    Batch.Value batch = (Batch.Value) Batch.reduce(List.of(invalidate8, invalidate9, put));
+    Batch.Value batch = (Batch.Value) Batch.reduce(List.of(invalidate8, invalidate9, refresh));
 
-    assertThat(batch.winner()).isSameAs(put);
+    assertThat(batch.winner()).isSameAs(refresh);
     assertThat(batch.covered()).containsExactly(invalidate8, invalidate9);
     assertThat(batch.coveredInvalidate()).isSameAs(invalidate9);
     assertThat(batch.allowSoftExpire()).isFalse();
   }
 
   @Test
-  @DisplayName("at the same version an INVALIDATE outranks a PUT in either arrival order")
-  void sameVersionInvalidateOutranksPut() {
-    SyncMessage invalidate = new SyncMessage(1L, "key", SyncType.INVALIDATE, 5L);
-    SyncMessage put = new SyncMessage(2L, "key", SyncType.PUT, 5L);
+  @DisplayName("at the same version an INVALIDATE outranks a REFRESH in either arrival order")
+  void sameVersionInvalidateOutranksRefresh() {
+    SyncEvent invalidate = new SyncEvent(1L, "key", SyncType.INVALIDATE, 5L);
+    SyncEvent refresh = new SyncEvent(2L, "key", SyncType.REFRESH, 5L);
 
-    for (List<SyncMessage> messages : List.of(List.of(put, invalidate), List.of(invalidate, put))) {
+    for (List<SyncEvent> messages : List.of(List.of(refresh, invalidate), List.of(invalidate, refresh))) {
       Batch.Value batch = (Batch.Value) Batch.reduce(messages);
 
       assertThat(batch.winner().type()).isEqualTo(SyncType.INVALIDATE);
-      assertThat(batch.covered()).extracting(SyncMessage::type).containsOnly(SyncType.PUT);
-    }
-  }
-
-  @Test
-  @DisplayName("at the same version a PUT outranks a REFRESH in either arrival order")
-  void sameVersionPutOutranksRefresh() {
-    SyncMessage put = new SyncMessage(1L, "key", SyncType.PUT, 5L);
-    SyncMessage refresh = new SyncMessage(2L, "key", SyncType.REFRESH, 5L);
-
-    for (List<SyncMessage> messages : List.of(List.of(refresh, put), List.of(put, refresh))) {
-      Batch.Value batch = (Batch.Value) Batch.reduce(messages);
-
-      assertThat(batch.winner().type()).isEqualTo(SyncType.PUT);
-      assertThat(batch.covered()).extracting(SyncMessage::type).containsOnly(SyncType.REFRESH);
+      assertThat(batch.covered()).extracting(SyncEvent::type).containsOnly(SyncType.REFRESH);
     }
   }
 
   @Test
   @DisplayName("a single-message batch carries no covered work")
   void singleMessageBatch() {
-    SyncMessage message = new SyncMessage(1L, "key", SyncType.PUT, 3L);
+    SyncEvent message = new SyncEvent(1L, "key", SyncType.REFRESH, 3L);
 
     Batch.Value batch = (Batch.Value) Batch.reduce(List.of(message));
 

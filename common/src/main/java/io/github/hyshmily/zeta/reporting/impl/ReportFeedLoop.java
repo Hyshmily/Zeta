@@ -19,7 +19,6 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.function.LongSupplier;
-import org.springframework.util.Assert;
 
 /**
  * Feed-loop interval tuner for the reporter flush cadence (design decisions: reporting): each
@@ -101,10 +100,9 @@ public final class ReportFeedLoop {
    *
    * @param mode            {@link Mode#SHADOW} computes only, {@link Mode#ON}
    *                        applies
-   * @param targetBatch     goal keys per flush ({@code N}, must be positive)
-   * @param minIntervalMs   interval floor (scheduler cadence bound, positive)
-   * @param maxIntervalMs   interval ceiling (detection-lag bound), ≥
-   *                        {@code minIntervalMs}
+   * @param targetBatch     goal keys per flush ({@code N})
+   * @param minIntervalMs   interval floor (scheduler cadence bound)
+   * @param maxIntervalMs   interval ceiling (detection-lag bound)
    * @param seedIntervalMs  initial interval (the configured
    *                        {@code report-interval-ms}), clamped into
    *                        {@code [min, max]}
@@ -122,11 +120,6 @@ public final class ReportFeedLoop {
     long seedIntervalMs,
     LongSupplier clock
   ) {
-    Assert.notNull(mode, "mode must not be null");
-    Assert.isTrue(targetBatch > 0, "report-interval-target-batch must be positive");
-    Assert.isTrue(minIntervalMs > 0, "report-interval-min-ms must be positive");
-    Assert.isTrue(maxIntervalMs >= minIntervalMs, "report-interval-max-ms must be >= report-interval-min-ms");
-    Assert.notNull(clock, "clock must not be null");
     this.mode = mode;
     this.clock = clock;
     this.targetBatch = targetBatch;

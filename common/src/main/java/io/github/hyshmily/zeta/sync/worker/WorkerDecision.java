@@ -15,20 +15,12 @@
  */
 package io.github.hyshmily.zeta.sync.worker;
 
-import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.invalidCacheKey;
 import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.logicalNamespaceOf;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.*;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Version.VERSION_DEFAULT;
 
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.DecisionStamp;
-import io.github.hyshmily.zeta.util.amqp.AmqpMessageReader;
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
-import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
-import org.springframework.amqp.core.Message;
-import org.springframework.amqp.core.MessageProperties;
 
 /**
  * One Worker HOT/COOL lifecycle decision for a single cache key.
@@ -38,12 +30,15 @@ import org.springframework.amqp.core.MessageProperties;
  * version space per Worker incarnation. This control-plane version space is orthogonal to the
  * application-level {@code dataVersion} allocated locally by the receiving node's stamp clock.
  *
+ * <p>The frame it travels in is defined by
+ * {@link io.github.hyshmily.zeta.transport.wire.WireCodec}, which is also the plane's validation
+ * boundary: only a decision with a positive, orderable version is ever constructed.
+ *
  * @param id       time-sortable message trace identifier (originating Worker wall-clock ms;
  *                 {@code 0L} when missing or non-numeric)
  * @param cacheKey the affected physical cache key; never {@code null}
  * @param stamp    the Worker decision stamp (version, node id, epoch, and {@link DecisionKind})
  */
-@Slf4j
 public record WorkerDecision(long id, String cacheKey, DecisionStamp stamp) {
   /** Validates that {@code cacheKey} and {@code stamp} are non-null. */
   public WorkerDecision {
@@ -70,54 +65,5 @@ public record WorkerDecision(long id, String cacheKey, DecisionStamp stamp) {
    */
   public @Nullable String namespace() {
     return logicalNamespaceOf(cacheKey);
-  }
-
-  /**
-   * Deserializes a {@link WorkerDecision} from an AMQP message.
-   *
-   * <p>Serves as the decision plane's validation boundary: the type header is parsed once here, and
-   * a non-positive {@code decisionVersion} is dropped before the body is decoded into a key, so
-   * downstream handlers only observe positive, orderable stamps.
-   *
-   * @param msg the incoming AMQP message; must not be {@code null}
-   * @return the decoded decision, or {@code null} if properties are missing, the type header is
-   *         unknown, the version is non-positive, or the body/key is invalid
-   */
-  public static @Nullable WorkerDecision from(Message msg) {
-    Objects.requireNonNull(msg, "msg must not be null");
-    MessageProperties props = msg.getMessageProperties();
-    if (props == null) {
-      return null;
-    }
-    Object typeHeader = props.getHeader(HEADER_TYPE);
-    DecisionKind kind = DecisionKind.parse(typeHeader);
-    if (kind == null) {
-      AmqpMessageReader.logUnknownType(log, "worker decision", typeHeader, msg);
-      return null;
-    }
-    byte[] body = msg.getBody();
-    if (body == null || body.length == 0) {
-      return null;
-    }
-
-    // Validate the version header first so an unorderable message avoids UTF-8 key allocation.
-    long decisionVersion = AmqpMessageReader.readLongHeader(props, HEADER_VERSION, VERSION_DEFAULT);
-    if (decisionVersion <= 0L) {
-      return null;
-    }
-    String cacheKey = new String(body, StandardCharsets.UTF_8);
-    if (invalidCacheKey(cacheKey)) {
-      return null;
-    }
-    return new WorkerDecision(
-      AmqpMessageReader.readLongHeader(props, HEADER_MESSAGE_ID, 0L),
-      cacheKey,
-      new DecisionStamp(
-        decisionVersion,
-        AmqpMessageReader.readStringHeader(props, HEADER_NODE_ID),
-        AmqpMessageReader.readLongHeader(props, HEADER_EPOCH, 0L),
-        kind
-      )
-    );
   }
 }

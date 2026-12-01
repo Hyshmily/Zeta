@@ -20,11 +20,11 @@ import static org.mockito.Mockito.mock;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.AccessCounter;
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
 import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
-import io.github.hyshmily.zeta.sharding.HashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import java.lang.reflect.Field;
@@ -60,7 +60,7 @@ class KeyReporterFeedLoopTest {
   void setUp() {
     scheduler = Executors.newSingleThreadScheduledExecutor();
     testPublisher = new KeyReporterTest.TestReportPublisher();
-    ring = new HashRing(150);
+    ring = new ConsistentHashRing(150);
     healthView = new ClusterHealth(30000);
     reporter = newReporter();
     // design decisions: access counting: the tide lives on the shared access counter; the feed-loop
@@ -256,7 +256,7 @@ class KeyReporterFeedLoopTest {
     useFeedLoop(new ReportFeedLoop(ReportFeedLoop.Mode.ON, 512, 50, 1000, 50));
     reporter.start();
 
-    reporter.publishBatch(java.util.Map.of("ghost-key", 1L), 50L);
+    reporter.publishBatch(new TideSnapshot(new String[] { "ghost-key" }, new long[] { 1L }, 1, 1L, 50L));
 
     assertThat(reporter.feedLoop().projectedBatchSize()).as("no sample from dropped cycles").isEqualTo(-1);
     assertThat(reporter.feedLoop().lastScoreBp()).isEqualTo(-1);

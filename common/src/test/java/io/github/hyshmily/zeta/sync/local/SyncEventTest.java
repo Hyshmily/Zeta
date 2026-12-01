@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test;
 class SyncEventTest {
 
   private static SyncEvent keyEvent(String key) {
-    return new SyncEvent(1L, key, SyncType.PUT, 1L);
+    return new SyncEvent(1L, key, SyncType.REFRESH, 1L);
   }
 
   private static SyncEvent prefixClear(String prefix) {
@@ -49,9 +49,8 @@ class SyncEventTest {
   }
 
   @Test
-  void isValue_shouldCoverPutAndRefreshOnly() {
+  void isValue_shouldCoverRefreshOnly() {
     assertThat(keyEvent("users\u0000u-1").isValue()).isTrue();
-    assertThat(new SyncEvent(1L, "users\u0000u-1", SyncType.REFRESH, 1L).isValue()).isTrue();
     assertThat(new SyncEvent(1L, "users\u0000u-1", SyncType.INVALIDATE, 1L).isValue()).isFalse();
   }
 

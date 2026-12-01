@@ -24,20 +24,20 @@ import org.jspecify.annotations.Nullable;
  * <p>A policy is a pure decision layer: it never receives a write context, a batch or a
  * cache entry it can mutate. The framework owns per-key ordering, batch reduction, the
  * version guard, invalidation tombstones, clear watermarks, dedup-flight kills, value
- * decoding/loading and exactly one terminal {@link SyncHook} callback per event.
+ * loading and exactly one terminal {@link SyncHook} callback per event.
  *
  * <p><b>Call order.</b> The framework reduces the granted batch first and calls the policy
- * only for the effective winner; a covered PUT/REFRESH/INVALIDATE is reported to the hook as
+ * only for the effective winner; a covered REFRESH/INVALIDATE is reported to the hook as
  * {@link SyncSkipReason#COVERED_BY_NEWER_EVENT} without reaching the policy. The winner is
- * then admitted by {@link #admit}; an admitted value is resolved (PUT decode or REFRESH
- * load) and passed to {@link #settle}. A value that cannot be resolved never
+ * then admitted by {@link #admit}; an admitted value is resolved by a REFRESH load and passed
+ * to {@link #settle}. A value that cannot be resolved never
  * reaches the policy; the framework reports the matching skip and applies its versioned
  * local invalidation fallback. A resolution that raced a newer resident or an invalidation
  * is settled as a skip before {@code settle} is called.
  *
- * <p>{@link #admit} runs on the cache-sync ordered dispatcher. For a REFRESH, {@link #settle}
- * runs on the dedicated refresh executor after the loader returned; a PUT settles on the
- * dispatcher. Neither runs on the AMQP consumer thread. The {@link EntryView} is a read-only
+ * <p>{@link #admit} runs on the cache-sync ordered dispatcher; {@link #settle} runs on the
+ * dedicated refresh executor after the loader returned. Neither runs on the inbound stream
+ * thread. The {@link EntryView} is a read-only
  * snapshot; the framework re-checks every version and tombstone when it applies the action.
  *
  * <p>Implement this interface and expose it as a Spring {@code @Bean} to replace the
@@ -49,7 +49,7 @@ public interface SyncPolicy {
    *
    * <p>Called after the framework's cheap version/tombstone pre-check, so an event that is
    * already stale never reaches the policy. {@link SyncAdmission#INVALIDATE_LOCAL} drops a value
-   * path: on a PUT/REFRESH it is settled as a versioned local invalidation, while on an
+   * path: on a REFRESH it is settled as a versioned local invalidation, while on an
    * INVALIDATE or a clear it is treated as {@link SyncAdmission#PROCEED} because those already
    * remove the local copy. Returning an admission that does not fit the event never leaves a
    * stale entry behind.
@@ -64,15 +64,14 @@ public interface SyncPolicy {
   }
 
   /**
-   * Settle the value a PUT payload decoded or a REFRESH loader resolved: apply it, invalidate
-   * locally, or skip.
+   * Settle the value a REFRESH loader resolved: apply it, invalidate locally, or skip.
    *
    * <p>The framework re-checks the loader's {@code isCacheable} on an {@link
    * SyncValueAction.Apply} value, so a policy cannot bypass admission. The event's version
    * is the only version used for the write; a policy cannot mint a new stamp.
    *
    * @param event         the effective key event; never {@code null}
-   * @param resolvedValue the decoded PUT value or loaded REFRESH value; never {@code null}
+   * @param resolvedValue the loaded REFRESH value; never {@code null}
    * @param current       the resident snapshot observed after the value was resolved, or
    *                      {@code null}
    * @return the value action; never {@code null}

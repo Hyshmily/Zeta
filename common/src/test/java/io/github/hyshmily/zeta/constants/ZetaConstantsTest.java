@@ -19,16 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import org.junit.jupiter.api.Test;
 
-/**
- * Tests for {@link ZetaConstants} verifying constant values for AMQP, threading, and routing.
- */
+/** The process-wide constants that are not part of a wire layout. */
 class ZetaConstantsTest {
-
-  @Test
-  void shouldHaveExpectedAmqpHeaders() {
-    assertThat(ZetaConstants.Amqp.HEADER_TYPE).isEqualTo("type");
-    assertThat(ZetaConstants.Amqp.HEADER_VERSION).isEqualTo("version");
-  }
 
   @Test
   void shouldHaveExpectedThreadPrefixes() {
@@ -37,57 +29,12 @@ class ZetaConstantsTest {
   }
 
   @Test
-  void shouldHaveExpectedRoutingKeys() {
-    assertThat(ZetaConstants.Routing.PREFIX_DECISION).isEqualTo("send.");
-    assertThat(ZetaConstants.Routing.KEY_REPORT).isEqualTo("reportToWorker.");
-  }
-
-  @Test
-  void shouldHaveExpectedQueuePrefix() {
-    assertThat(ZetaConstants.Routing.QUEUE_PREFIX_REPORT).isEqualTo("zeta.reportToWorker.");
-  }
-
-  @Test
-  void shouldHaveExpectedDefaultVersion() {
-    assertThat(ZetaConstants.Version.VERSION_DEFAULT).isZero();
-  }
-
-  @Test
   void shouldHaveExpectedTopKIncrement() {
     assertThat(ZetaConstants.TOPK_INCR).isEqualTo(1);
   }
 
   @Test
-  void shouldHaveExpectedNodeHeader() {
-    assertThat(ZetaConstants.Amqp.HEADER_NODE_ID).isEqualTo("nodeId");
-  }
-
-  @Test
-  void shouldHaveExpectedHeartbeatHeaders() {
-    assertThat(ZetaConstants.Amqp.HEADER_HEARTBEAT_EPOCH).isEqualTo("hbEpoch");
-    assertThat(ZetaConstants.Amqp.HEADER_HEARTBEAT_READY).isEqualTo("hbReady");
-  }
-
-  @Test
-  void shouldHaveExpectedSchedulerThreadPrefix() {
-    assertThat(ZetaConstants.Threads.PREFIX_SCHEDULER).isEqualTo("zeta-scheduler");
-  }
-
-  @Test
   void shouldHaveExpectedNoSyncPublisherMessage() {
     assertThat(ZetaConstants.NO_SYNC_PUBLISHER_MESSAGE).isEqualTo("No sync publisher found, please enable zeta.sync");
-  }
-
-  @Test
-  void shouldHaveExpectedExchangeNames() {
-    assertThat(ZetaConstants.Exchange.REPORT).isEqualTo("zeta.reportToWorker.exchange");
-    assertThat(ZetaConstants.Exchange.HEARTBEAT).isEqualTo("zeta.heartbeat.exchange");
-    assertThat(ZetaConstants.Exchange.BROADCAST).isEqualTo("zeta.send.exchange");
-    assertThat(ZetaConstants.Exchange.SYNC).isEqualTo("zeta.sync.exchange");
-  }
-
-  @Test
-  void shouldHaveExpectedEpochHeader() {
-    assertThat(ZetaConstants.Amqp.HEADER_EPOCH).isEqualTo("epoch");
   }
 }

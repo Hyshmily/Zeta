@@ -16,70 +16,91 @@
 package io.github.hyshmily.zeta.reporting;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.util.Map;
 import org.junit.jupiter.api.Test;
 
-/**
- * Tests for {@link ReportMessage} reportToWorker creation and field access.
- */
+/** Pins the parallel-array contract: {@code size} addresses both arrays and nothing else. */
 class ReportMessageTest {
 
-  /**
-   * Verifies creating a ReportMessage with app name, timestamp, and key counts.
-   */
   @Test
-  void shouldCreateReportMessage() {
-    ReportMessage msg = new ReportMessage(0L, "app1", 1000L, 0L, Map.of("key1", 5L, "key2", 3L));
-    assertThat(msg.appName()).isEqualTo("app1");
-    assertThat(msg.timestamp()).isEqualTo(1000L);
-    assertThat(msg.counts()).hasSize(2);
+  void exposesTheValidPrefixOfBothArrays() {
+    ReportMessage message = new ReportMessage(
+      0L,
+      "app1",
+      1000L,
+      0L,
+      new String[] { "key1", "key2" },
+      new long[] { 5L, 3L },
+      2
+    );
+
+    assertThat(message.appName()).isEqualTo("app1");
+    assertThat(message.timestamp()).isEqualTo(1000L);
+    assertThat(message.keys()).containsExactly("key1", "key2");
+    assertThat(message.counts()).containsExactly(5L, 3L);
+    assertThat(message.size()).isEqualTo(2);
   }
 
   @Test
-  void emptyCountsMap_shouldBeAccepted() {
-    ReportMessage msg = new ReportMessage(0L, "app1", 1000L, 0L, Map.of());
-    assertThat(msg.counts()).isEmpty();
+  void anEmptyBatchIsValid() {
+    ReportMessage message = new ReportMessage(0L, "app1", 1000L, 0L, new String[0], new long[0], 0);
+
+    assertThat(message.size()).isZero();
+    assertThat(message.keys()).isEmpty();
+    assertThat(message.counts()).isEmpty();
   }
 
   @Test
-  void nullAppName_shouldBeAccepted() {
-    ReportMessage msg = new ReportMessage(0L, null, 1000L, 0L, Map.of("k", 1L));
-    assertThat(msg.appName()).isNull();
+  void aLargerBackingArrayIsAllowedBecauseTheReporterGrowsByDoubling() {
+    ReportMessage message = new ReportMessage(
+      0L,
+      "app1",
+      1000L,
+      0L,
+      new String[] { "key1", null },
+      new long[] { 5L, 0L },
+      1
+    );
+
+    assertThat(message.size()).isEqualTo(1);
   }
 
   @Test
-  void nullCountsMap_shouldBeAccepted() {
-    ReportMessage msg = new ReportMessage(0L, "app1", 1000L, 0L, null);
-    assertThat(msg.counts()).isNull();
+  void aSizeBeyondEitherArrayIsRejectedAtConstruction() {
+    assertThatThrownBy(() -> new ReportMessage(0L, "app", 1L, 0L, new String[1], new long[2], 2))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("size 2");
+    assertThatThrownBy(() -> new ReportMessage(0L, "app", 1L, 0L, new String[2], new long[1], 2))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("size 2");
   }
 
   @Test
-  void negativeTimestamp_shouldBeAccepted() {
-    ReportMessage msg = new ReportMessage(0L, "app1", -1L, 0L, Map.of("k", 1L));
-    assertThat(msg.timestamp()).isNegative();
+  void nullArraysAndANullAppNameAreRejected() {
+    assertThatThrownBy(() -> new ReportMessage(0L, null, 1L, 0L, new String[0], new long[0], 0)).isInstanceOf(
+      NullPointerException.class
+    );
+    assertThatThrownBy(() -> new ReportMessage(0L, "app", 1L, 0L, null, new long[0], 0)).isInstanceOf(
+      NullPointerException.class
+    );
+    assertThatThrownBy(() -> new ReportMessage(0L, "app", 1L, 0L, new String[0], null, 0)).isInstanceOf(
+      NullPointerException.class
+    );
   }
 
   @Test
-  void equalsAndHashCode_shouldWork() {
-    ReportMessage a = new ReportMessage(0L, "app", 1L, 0L, Map.of("k", 1L));
-    ReportMessage b = new ReportMessage(0L, "app", 1L, 0L, Map.of("k", 1L));
-    ReportMessage c = new ReportMessage(0L, "app", 1L, 0L, Map.of("k", 2L));
-    assertThat(a).isEqualTo(b);
-    assertThat(a).hasSameHashCodeAs(b);
-    assertThat(a).isNotEqualTo(c);
+  void aNegativeTimestampIsAcceptedBecauseTheWorkerOwnsTheStalenessPolicy() {
+    ReportMessage message = new ReportMessage(0L, "app", -1L, 0L, new String[0], new long[0], 0);
+
+    assertThat(message.timestamp()).isNegative();
   }
 
   @Test
-  void toString_shouldNotBeNull() {
-    ReportMessage msg = new ReportMessage(0L, "app", 1L, 0L, Map.of("k", 1L));
-    assertThat(msg.toString()).isNotNull();
-  }
-
-  @Test
-  void veryLongAppName_shouldBeAccepted() {
+  void aVeryLongAppNameIsAccepted() {
     String longName = "a".repeat(10_000);
-    ReportMessage msg = new ReportMessage(0L, longName, 1L, 0L, Map.of("k", 1L));
-    assertThat(msg.appName()).isEqualTo(longName);
+    ReportMessage message = new ReportMessage(0L, longName, 1L, 0L, new String[0], new long[0], 0);
+
+    assertThat(message.appName()).isEqualTo(longName);
   }
 }

@@ -15,40 +15,37 @@
  */
 package io.github.hyshmily.zeta.sync.worker;
 
-import com.rabbitmq.client.Channel;
 import io.github.hyshmily.zeta.heat.*;
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.sync.DecisionPlaneSupport;
 import io.github.hyshmily.zeta.sync.dispatcher.KeyDispatcher;
+import io.github.hyshmily.zeta.transport.AppIsolationFilter;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
-import io.github.hyshmily.zeta.util.amqp.AmqpConsume;
-import io.github.hyshmily.zeta.util.amqp.AmqpMessageReader.AppIsolationFilter;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
 import jakarta.annotation.PreDestroy;
-import java.io.IOException;
 import java.util.List;
-import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
-import org.springframework.amqp.core.Message;
 
 /**
  * Inbound listener for Worker HOT/COOL heat decisions, applying them to {@link HeatDirectory}
  * through a per-key ordered {@link KeyDispatcher}.
  *
- * <p>Decisions are acknowledged at the AMQP boundary once submitted; {@link HeatDirectory} owns
+ * <p>Decisions are applied once submitted; {@link HeatDirectory} owns
  * version, epoch, incarnation, and ghost-COOL guards, {@link HotKeyHandler} runs optional business
  * actions, and {@link HotKeyListener}s observe settled transitions. Nothing on this plane alters
  * an entry's TTL.
  *
  * <p><b>Best-effort delivery.</b> Workers broadcast each decision once. When the ordered dispatcher
- * refuses a COOL decision, its lease is still revoked inline on the consumer thread (without user
- * callbacks to keep the AMQP thread non-blocking); a refused HOT decision is dropped.
+ * refuses a COOL decision, its lease is still revoked inline on the receiving thread (without user
+ * callbacks to keep that thread non-blocking); a refused HOT decision is dropped.
  */
 @Slf4j
 @Internal
@@ -76,8 +73,7 @@ public class WorkerListener {
    * @param listeners     best-effort lifecycle observers
    * @param contexts      factory creating a guarded {@link HotKeyContext} for one applied decision
    * @param warmScheduler the local renewal scheduler, or {@code null} when warming is unavailable
-   * @param appName       application name for shared-broker isolation, or {@code null}/blank to disable
-   * @throws NullPointerException if any required collaborator is {@code null}
+   * @param appName       application name for tenant isolation, or {@code null}/blank to disable
    */
   public WorkerListener(
     WorkerListenerProperties properties,
@@ -89,12 +85,10 @@ public class WorkerListener {
     @Nullable WarmScheduler warmScheduler,
     @Nullable String appName
   ) {
-    Objects.requireNonNull(properties, "properties must not be null");
-    Objects.requireNonNull(scheduler, "scheduler must not be null");
-    this.heatDirectory = Objects.requireNonNull(heatDirectory, "heatDirectory must not be null");
-    this.handler = Objects.requireNonNull(handler, "handler must not be null");
-    this.listeners = List.copyOf(Objects.requireNonNull(listeners, "listeners must not be null"));
-    this.contexts = Objects.requireNonNull(contexts, "contexts must not be null");
+    this.heatDirectory = heatDirectory;
+    this.handler = handler;
+    this.listeners = List.copyOf(listeners);
+    this.contexts = contexts;
     this.warmScheduler = warmScheduler;
     this.isolation = new AppIsolationFilter(appName);
     this.dispatcher = new KeyDispatcher<>(
@@ -121,15 +115,28 @@ public class WorkerListener {
   }
 
   /**
-   * AMQP consumer callback handling incoming Worker heat decisions, acknowledging on completion
-   * and nacking with {@code requeue=false} on processing failures.
+   * Entry point for one inbound Worker heat decision: decodes through the tenant gate and submits it
+   * to {@link #dispatcher}, falling back to {@link #onDispatchRejected} if refused.
    *
-   * @param channel the AMQP channel used for ack/nack
-   * @param msg     the inbound AMQP message
-   * @throws IOException if {@code basicAck} or {@code basicNack} fails
+   * <p>The transport owns acknowledgement; this method must not throw for a malformed frame, so a
+   * poison message cannot close a stream that also carries every other key's traffic.
+   *
+   * @param frame the received frame, never {@code null}
    */
-  public void onMessage(Channel channel, Message msg) throws IOException {
-    AmqpConsume.ackOrNack(channel, msg, log, "Worker message", () -> process(msg));
+  public void onFrame(WireFrame frame) {
+    WorkerDecision decision = WireCodec.decodeDecision(frame, app ->
+      !isolation.dropIfForeign(app, log, "worker decision")
+    );
+    if (decision == null) {
+      return;
+    }
+    DecisionKind kind = decision.kind();
+    boolean accepted = kind.isControl()
+      ? dispatcher.submitControl(decision.cacheKey(), decision)
+      : dispatcher.submit(decision.cacheKey(), decision, 1, kind.needsJitter());
+    if (!accepted) {
+      onDispatchRejected(decision);
+    }
   }
 
   /** Returns the cumulative count of foreign-application Worker decisions dropped since startup. */
@@ -145,27 +152,6 @@ public class WorkerListener {
   /** Returns the cumulative count of COOL decisions refused by the dispatcher and revoked inline. */
   public long coolDispatchRejections() {
     return coolDispatchRejections.sum();
-  }
-
-  /**
-   * Filters, decodes, and submits one AMQP decision message to {@link #dispatcher}, falling back
-   * to {@link #onDispatchRejected} if refused.
-   */
-  private void process(Message msg) {
-    if (isolation.dropIfForeign(msg, log, "worker decision")) {
-      return;
-    }
-    WorkerDecision decision = WorkerDecision.from(msg);
-    if (decision == null) {
-      return;
-    }
-    DecisionKind kind = decision.kind();
-    boolean accepted = kind.isControl()
-      ? dispatcher.submitControl(decision.cacheKey(), decision)
-      : dispatcher.submit(decision.cacheKey(), decision, 1, kind.needsJitter());
-    if (!accepted) {
-      onDispatchRejected(decision);
-    }
   }
 
   /**
@@ -267,9 +253,9 @@ public class WorkerListener {
   }
 
   /**
-   * Consumer-thread fallback when {@link #dispatcher} refuses a decision: revokes a COOL lease
+   * Receiving-thread fallback when {@link #dispatcher} refuses a decision: revokes a COOL lease
    * inline and cancels keep-warm without running user hooks; drops refused HOT decisions so
-   * prewarm work never runs on the AMQP thread.
+   * prewarm work never runs on the receiving thread.
    */
   private void onDispatchRejected(WorkerDecision decision) {
     if (decision.isHot()) {

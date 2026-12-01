@@ -15,16 +15,18 @@
  */
 package io.github.hyshmily.zeta.reporting;
 
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop;
+import io.github.hyshmily.zeta.transport.ReportSink;
 import java.util.Map;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Publishes per-key access-count batches to the Worker via {@link ReportPublisher}.
+ * Publishes per-key access-count batches to the Worker via {@link ReportSink}.
  *
  * <p>The read path counts once in the shared {@code AccessCounter}, whose tide delivers
- * merged batches to {@link #publishBatch(Map, long)}; the reporter owns routing, batching
- * and the feed-loop cadence tuner (design decisions: reporting).
+ * one flat {@link TideSnapshot} per window to {@link #publishBatch(TideSnapshot)}; the reporter
+ * owns routing, batching and the feed-loop cadence tuner (design decisions: reporting).
  */
 public interface KeyReporter {
   /**
@@ -33,14 +35,13 @@ public interface KeyReporter {
    *
    * <p>The only path the cadence tuner samples, because it is the only one that knows the
    * window its counts accumulated over. Called on the access counter's tide deliverer
-   * (single-threaded); the map must not be retained or mutated. Failures are logged inside
-   * the implementation, never propagated.
+   * (single-threaded); the snapshot is borrowed and must not be retained or mutated. Failures are
+   * logged inside the implementation, never propagated.
    *
-   * @param keyCounts merged per-key access counts since the last tide (never {@code null};
-   *                  possibly empty)
-   * @param windowMs  measured monotonic window the counts accumulated over, in ms (positive)
+   * @param batch the tide's counted keys plus the measured window they accumulated over
+   *              (never {@code null}; possibly empty)
    */
-  void publishBatch(Map<String, Long> keyCounts, long windowMs);
+  void publishBatch(TideSnapshot batch);
 
   /**
    * Publish a single out-of-band report that is not a tide flush

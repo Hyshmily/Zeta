@@ -25,16 +25,14 @@ import org.springframework.validation.annotation.Validated;
  * Deployment-identity properties bound to the {@code zeta} prefix.
  *
  * <p>The application name is the tenant discriminator for every cross-process
- * channel: report routing keys ({@code reportToWorker.<appName>.<nodeId>}), the
- * decision routing key and its binding ({@code send.<appName>} — the mechanism that keeps one
- * tenant's HOT/COOL out of another's queues), the {@code appName} headers on sync and decision
- * broadcasts, and the Worker-side report bindings. It lives here — one key
- * ({@code zeta.app-name}) bound by a single class consumed by <b>both</b> the
+ * channel: the {@code appName} handshake that scopes a session to its tenant, the {@code appName}
+ * headers on sync and decision frames, and the Worker-side report tenant check. It lives here — one
+ * key ({@code zeta.app-name}) bound by a single class consumed by <b>both</b> the
  * App side and the Worker side — so the two ends cannot disagree by
  * construction.
  *
  * <p>A shared default keeps single-application deployments working untouched;
- * deployments sharing a broker must set a unique value per application (a
+ * deployments sharing a Worker must set a unique value per application (a
  * startup WARN flags the default).
  */
 @Data
@@ -46,20 +44,19 @@ public class ZetaAppProperties {
    * Default application name, so single-application deployments need no
    * configuration. Two applications that both keep it consider each other "the
    * same app" and keep processing one another's broadcasts: the shared default
-   * switches off cross-application isolation on a shared broker (design
+   * switches off cross-application isolation (design
    * decisions: sync messages).
    */
   public static final String DEFAULT_APP_NAME = "default";
 
-  /** Application name used for queue naming and routing keys. Must match {@code [A-Za-z0-9_-]+}. */
+  /** Application name used for tenant isolation of every cluster plane. Must match {@code [A-Za-z0-9_-]+}. */
   @NotBlank
   @Pattern(regexp = "^[A-Za-z0-9_-]+$", message = "appName must match ^[A-Za-z0-9_-]+$")
   private String appName = DEFAULT_APP_NAME;
 
   /**
    * Whether the application is still using the shared default name — the one
-   * value that silently disables cross-application isolation on a shared
-   * broker.
+   * value that silently disables cross-application isolation.
    *
    * @return {@code true} when {@code app-name} equals {@link #DEFAULT_APP_NAME}
    */

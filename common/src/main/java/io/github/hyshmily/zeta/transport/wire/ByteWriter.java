@@ -1,0 +1,184 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.transport.wire;
+
+import io.github.hyshmily.zeta.util.Internal;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * A grow-on-demand binary writer for the wire layout: fixed-width big-endian numbers, unsigned
+ * varints for lengths and counts, UTF-8 strings with a varint byte length.
+ *
+ * <p>One writer builds one frame and is then discarded; {@link #toByteArray()} always copies, so a
+ * frame never aliases a buffer a later write could touch.
+ */
+@Internal
+public final class ByteWriter {
+
+  private byte[] buffer;
+  private int position;
+
+  /**
+   * Creates a writer with room for {@code initialCapacity} bytes before the first growth.
+   *
+   * @param initialCapacity the initial buffer size, at least one byte
+   */
+  public ByteWriter(int initialCapacity) {
+    this.buffer = new byte[Math.max(1, initialCapacity)];
+  }
+
+  /**
+   * Writes one byte.
+   *
+   * @param value the byte value; only the low eight bits are written
+   */
+  public void writeByte(int value) {
+    ensure(1);
+    buffer[position++] = (byte) value;
+  }
+
+  /**
+   * Writes one four-byte big-endian int.
+   *
+   * @param value the value
+   */
+  public void writeInt(int value) {
+    ensure(Integer.BYTES);
+    buffer[position++] = (byte) (value >>> 24);
+    buffer[position++] = (byte) (value >>> 16);
+    buffer[position++] = (byte) (value >>> 8);
+    buffer[position++] = (byte) value;
+  }
+
+  /**
+   * Writes one eight-byte big-endian long.
+   *
+   * @param value the value
+   */
+  public void writeLong(long value) {
+    ensure(Long.BYTES);
+    buffer[position++] = (byte) (value >>> 56);
+    buffer[position++] = (byte) (value >>> 48);
+    buffer[position++] = (byte) (value >>> 40);
+    buffer[position++] = (byte) (value >>> 32);
+    buffer[position++] = (byte) (value >>> 24);
+    buffer[position++] = (byte) (value >>> 16);
+    buffer[position++] = (byte) (value >>> 8);
+    buffer[position++] = (byte) value;
+  }
+
+  /**
+   * Writes one unsigned varint.
+   *
+   * @param value the non-negative value
+   */
+  public void writeVarInt(int value) {
+    ensure(5);
+    while ((value & ~0x7F) != 0) {
+      buffer[position++] = (byte) ((value & 0x7F) | 0x80);
+      value >>>= 7;
+    }
+    buffer[position++] = (byte) value;
+  }
+
+  /**
+   * Writes one unsigned varlong.
+   *
+   * @param value the non-negative value
+   */
+  public void writeVarLong(long value) {
+    ensure(10);
+    while ((value & ~0x7FL) != 0L) {
+      buffer[position++] = (byte) (((int) value & 0x7F) | 0x80);
+      value >>>= 7;
+    }
+    buffer[position++] = (byte) value;
+  }
+
+  /**
+   * Writes a non-null string: its UTF-8 byte length as a varint, then the bytes.
+   *
+   * @param value the text, never {@code null}
+   */
+  public void writeString(String value) {
+    writeStringBytes(value, 0);
+  }
+
+  /**
+   * Writes a nullable string. {@code null} travels as the varint {@code 0} and a non-null value as
+   * {@code length + 1}, so the two cases need no separate presence byte.
+   *
+   * @param value the text, or {@code null}
+   */
+  public void writeNullableString(@Nullable String value) {
+    if (value == null) {
+      writeVarInt(0);
+      return;
+    }
+    writeStringBytes(value, 1);
+  }
+
+  /**
+   * Returns the written bytes as a new array.
+   *
+   * @return the frame body, never the writer's internal buffer
+   */
+  public byte[] toByteArray() {
+    return Arrays.copyOf(buffer, position);
+  }
+
+  /**
+   * Writes one string with a length bias, copying ASCII straight out of the {@link String} so a
+   * cache key needs no intermediate array.
+   *
+   * @param value      the text
+   * @param lengthBias {@code 0} for a plain string, {@code 1} for the nullable encoding
+   */
+  private void writeStringBytes(String value, int lengthBias) {
+    int length = value.length();
+    if (isAscii(value, length)) {
+      writeVarInt(length + lengthBias);
+      ensure(length);
+      for (int i = 0; i < length; i++) {
+        buffer[position++] = (byte) value.charAt(i);
+      }
+      return;
+    }
+    byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+    writeVarInt(utf8.length + lengthBias);
+    ensure(utf8.length);
+    System.arraycopy(utf8, 0, buffer, position, utf8.length);
+    position += utf8.length;
+  }
+
+  private void ensure(int extra) {
+    int required = position + extra;
+    if (required > buffer.length) {
+      buffer = Arrays.copyOf(buffer, Math.max(required, buffer.length << 1));
+    }
+  }
+
+  private static boolean isAscii(String value, int length) {
+    for (int i = 0; i < length; i++) {
+      if (value.charAt(i) >= 0x80) {
+        return false;
+      }
+    }
+    return true;
+  }
+}

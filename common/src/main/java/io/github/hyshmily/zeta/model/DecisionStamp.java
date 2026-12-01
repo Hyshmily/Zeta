@@ -99,7 +99,8 @@ public record DecisionStamp(
    * @return whether both carry the same non-blank node id
    */
   public boolean sameNodeAs(DecisionStamp other) {
-    return hasNodeId() && decisionNodeId.equals(other.decisionNodeId);
+    String nodeId = decisionNodeId;
+    return nodeId != null && !nodeId.isBlank() && nodeId.equals(other.decisionNodeId);
   }
 
   /**

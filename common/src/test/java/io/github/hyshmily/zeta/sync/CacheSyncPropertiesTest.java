@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.sync;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import org.junit.jupiter.api.Test;
 
@@ -31,8 +30,6 @@ class CacheSyncPropertiesTest {
   void shouldHaveDefaultValues() {
     CacheSyncProperties props = new CacheSyncProperties();
     assertThat(props.isEnabled()).isFalse();
-    assertThat(props.getExchangeName()).isEqualTo(ZetaConstants.Exchange.SYNC);
-    assertThat(props.getQueuePrefix()).isEqualTo("zeta.sync");
     assertThat(props.getDedupWindowSeconds()).isEqualTo(10);
     assertThat(props.getDedupMaxSize()).isEqualTo(10_000);
     assertThat(props.getJitterMs()).isEqualTo(50);
@@ -44,10 +41,8 @@ class CacheSyncPropertiesTest {
   @Test
   void shouldHaveAllDefaultValues() {
     CacheSyncProperties props = new CacheSyncProperties();
-    assertThat(props.getConcurrentConsumers()).isEqualTo(3);
-    assertThat(props.getSchedulerPoolSize()).isEqualTo(4);
-    assertThat(props.getPrefetchCount()).isEqualTo(32);
-    assertThat(props.isAutoStartup()).isTrue();
+    assertThat(props.getSchedulerPoolSize()).isEqualTo(6);
+    assertThat(props.getMaxPendingUnits()).isEqualTo(50_000);
   }
 
   /**

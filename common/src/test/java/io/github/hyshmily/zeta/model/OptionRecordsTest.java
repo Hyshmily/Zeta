@@ -53,6 +53,19 @@ class OptionRecordsTest {
       assertThat(InvalidatePolicy.immediate(true).scope()).isEqualTo(InvalidatePolicy.Scope.BOTH);
       assertThatCode(() -> InvalidatePolicy.defaults().sync()).doesNotThrowAnyException();
     }
+
+    @Test
+    @DisplayName("copy setters return a new policy and never mutate the receiver")
+    void copySettersReturnNewInstances() {
+      InvalidatePolicy base = InvalidatePolicy.defaults();
+      InvalidatePolicy localImmediate = base.setScope(InvalidatePolicy.Scope.LOCAL).setImmediate(true);
+
+      assertThat(localImmediate.scope()).isEqualTo(InvalidatePolicy.Scope.LOCAL);
+      assertThat(localImmediate.immediate()).isTrue();
+      assertThat(base.scope()).isEqualTo(InvalidatePolicy.Scope.BOTH);
+      assertThat(base.immediate()).isFalse();
+      assertThatThrownBy(() -> base.setScope(null)).isInstanceOf(NullPointerException.class);
+    }
   }
 
   @Nested
@@ -60,26 +73,32 @@ class OptionRecordsTest {
   class Put {
 
     @Test
-    @DisplayName("a permanent entry cannot be synced")
-    void permanentEntryCannotBeSynced() {
-      assertThatThrownBy(() -> PutPolicy.of(Long.MAX_VALUE, 0L, true))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("permanent entry cannot be synced");
-    }
-
-    @Test
-    @DisplayName("a permanent local entry is still allowed")
-    void permanentLocalEntryIsAllowed() {
-      assertThatCode(() -> PutPolicy.of(Long.MAX_VALUE, 0L, false)).doesNotThrowAnyException();
+    @DisplayName("a permanent entry is allowed with or without sync: peers drop it, not expire it")
+    void permanentEntryIsAllowedRegardlessOfSync() {
+      assertThatCode(() -> PutPolicy.create(Long.MAX_VALUE, 0L, false)).doesNotThrowAnyException();
+      assertThatCode(() -> PutPolicy.create(Long.MAX_VALUE, 0L, true)).doesNotThrowAnyException();
     }
 
     @Test
     @DisplayName("-1 inherits on hard and disables on soft; every other negative is rejected")
     void onlyMinusOneIsALegalNegativeDeclaration() {
-      assertThatCode(() -> PutPolicy.of(-1L, 0L, false)).doesNotThrowAnyException();
-      assertThatCode(() -> PutPolicy.of(0L, -1L, false)).doesNotThrowAnyException();
-      assertThatThrownBy(() -> PutPolicy.of(-2L, 0L, false)).isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(() -> PutPolicy.of(0L, -2L, false)).isInstanceOf(IllegalArgumentException.class);
+      assertThatCode(() -> PutPolicy.create(-1L, 0L, false)).doesNotThrowAnyException();
+      assertThatCode(() -> PutPolicy.create(0L, -1L, false)).doesNotThrowAnyException();
+      assertThatThrownBy(() -> PutPolicy.create(-2L, 0L, false)).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> PutPolicy.create(0L, -2L, false)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("copy setters replace one knob, keep the rest and still validate the TTL")
+    void copySettersKeepOtherKnobs() {
+      PutPolicy policy = PutPolicy.defaults().setHardTtl(60_000).setSoftTtl(5_000).setSync(true);
+
+      assertThat(policy.hardTtlMs().getAsLong()).isEqualTo(60_000L);
+      assertThat(policy.softTtlMs().getAsLong()).isEqualTo(5_000L);
+      assertThat(policy.sync()).isTrue();
+      assertThat(PutPolicy.defaults().sync()).isFalse();
+      assertThat(PutPolicy.defaults().hardTtlMs().getAsLong()).isZero();
+      assertThatThrownBy(() -> PutPolicy.defaults().setHardTtl(-2L)).isInstanceOf(IllegalArgumentException.class);
     }
   }
 
@@ -90,15 +109,15 @@ class OptionRecordsTest {
     @Test
     @DisplayName("-1 means the configured default on hard and disabled on soft")
     void minusOneIsTheDeclaredDefault() {
-      assertThatCode(() -> GetPolicy.of(-1L, 0L, true, StalePolicy.SOFT_REFRESH)).doesNotThrowAnyException();
-      assertThat(GetPolicy.of(-1L, 0L, true, StalePolicy.SOFT_REFRESH).hardTtlMs().getAsLong()).isZero();
-      assertThat(GetPolicy.of(0L, -1L, true, StalePolicy.SOFT_REFRESH).softTtlMs().getAsLong()).isEqualTo(-1L);
+      assertThatCode(() -> GetPolicy.create(-1L, 0L, true, StalePolicy.SOFT_REFRESH)).doesNotThrowAnyException();
+      assertThat(GetPolicy.create(-1L, 0L, true, StalePolicy.SOFT_REFRESH).hardTtlMs().getAsLong()).isZero();
+      assertThat(GetPolicy.create(0L, -1L, true, StalePolicy.SOFT_REFRESH).softTtlMs().getAsLong()).isEqualTo(-1L);
     }
 
     @Test
     @DisplayName("a negative TTL override other than -1 is rejected at construction")
     void otherNegativeTtlsAreRejected() {
-      assertThatThrownBy(() -> GetPolicy.of(-5L, 0L, true, StalePolicy.SOFT_REFRESH))
+      assertThatThrownBy(() -> GetPolicy.create(-5L, 0L, true, StalePolicy.SOFT_REFRESH))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("out of range");
     }
@@ -106,8 +125,22 @@ class OptionRecordsTest {
     @Test
     @DisplayName("zero means 'use the configured default', not an error")
     void zeroIsAccepted() {
-      assertThatCode(() -> GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH)).doesNotThrowAnyException();
-      assertThat(GetPolicy.of(0L, 0L, true, StalePolicy.SOFT_REFRESH).hardTtlMs().getAsLong()).isZero();
+      assertThatCode(() -> GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)).doesNotThrowAnyException();
+      assertThat(GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH).hardTtlMs().getAsLong()).isZero();
+    }
+
+    @Test
+    @DisplayName("copy setters return a new policy and validate the replaced TTL")
+    void copySettersAreImmutable() {
+      GetPolicy base = GetPolicy.defaults().setHardTtl(30_000).setSoftTtl(-1L).setReport(false);
+
+      assertThat(base.hardTtlMs().getAsLong()).isEqualTo(30_000L);
+      assertThat(base.softTtlMs().getAsLong()).isEqualTo(-1L);
+      assertThat(base.report()).isFalse();
+      assertThat(GetPolicy.defaults().hardTtlMs().getAsLong()).isZero();
+      assertThat(GetPolicy.defaults().report()).isTrue();
+      assertThat(GetPolicy.defaults().setHardTtl(() -> 7L).hardTtlMs().getAsLong()).isEqualTo(7L);
+      assertThatThrownBy(() -> GetPolicy.defaults().setHardTtl(-3L)).isInstanceOf(IllegalArgumentException.class);
     }
   }
 

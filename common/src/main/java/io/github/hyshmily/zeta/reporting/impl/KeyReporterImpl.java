@@ -15,20 +15,20 @@
  */
 package io.github.hyshmily.zeta.reporting.impl;
 
-import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.reporting.CadenceTunable;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
-import io.github.hyshmily.zeta.reporting.ReportPublisher;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
+import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,7 +40,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Publishes per-key access-count batches to Workers via {@link ReportPublisher}.
+ * Publishes per-key access-count batches to Workers via {@link ReportSink}.
  *
  * <p>Each reporting cycle executes in three stages:
  * <ol>
@@ -48,15 +48,15 @@ import org.jspecify.annotations.Nullable;
  *       once, and snapshots alive Worker epochs.</li>
  *   <li><b>Routing</b> on the caller thread: shards counts per target Worker and offers batches
  *       under a single shared queue-offer budget.</li>
- *   <li><b>Publishing</b> on dedicated consumer threads: sends one shard batch at a time with a
- *       watchdog-driven interrupting timeout.</li>
+ *   <li><b>Publishing</b> on dedicated consumer threads: sends one shard batch at a time through the
+ *       non-blocking {@link ReportSink}; a refused send is counted, never retried.</li>
  * </ol>
  */
 @Slf4j
 @Internal
 public class KeyReporterImpl implements KeyReporter, CadenceTunable {
 
-  private final ReportPublisher reportPublisher;
+  private final ReportSink reportSink;
   private final ConsistentHashRing ring;
   private final HealthView healthView;
   private final String appName;
@@ -87,7 +87,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
   /**
    * Creates a reporter with a fixed flush cadence.
    *
-   * @param reportPublisher     publisher used to send report messages
+   * @param reportSink          channel used to send report messages
    * @param appName             application instance name stamped on every message
    * @param queueCapacity       bounded dispatcher work-queue capacity
    * @param queueOfferTimeoutMs shared whole-flush offer timeout budget in milliseconds
@@ -98,7 +98,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * @throws NullPointerException     if any required collaborator is {@code null}
    */
   public KeyReporterImpl(
-    ReportPublisher reportPublisher,
+    ReportSink reportSink,
     String appName,
     int queueCapacity,
     int queueOfferTimeoutMs,
@@ -106,13 +106,13 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     ConsistentHashRing ring,
     HealthView healthView
   ) {
-    this(reportPublisher, appName, queueCapacity, queueOfferTimeoutMs, consumerCount, ring, healthView, null);
+    this(reportSink, appName, queueCapacity, queueOfferTimeoutMs, consumerCount, ring, healthView, null);
   }
 
   /**
    * Creates a reporter with an optional adaptive flush-cadence tuner.
    *
-   * @param reportPublisher     publisher used to send report messages
+   * @param reportSink          channel used to send report messages
    * @param appName             application instance name stamped on every message
    * @param queueCapacity       bounded dispatcher work-queue capacity
    * @param queueOfferTimeoutMs shared whole-flush offer timeout budget in milliseconds
@@ -124,7 +124,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * @throws NullPointerException     if any required collaborator is {@code null}
    */
   public KeyReporterImpl(
-    ReportPublisher reportPublisher,
+    ReportSink reportSink,
     String appName,
     int queueCapacity,
     int queueOfferTimeoutMs,
@@ -133,19 +133,10 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     HealthView healthView,
     @Nullable ReportFeedLoop intervalFeedLoop
   ) {
-    this.reportPublisher = Objects.requireNonNull(reportPublisher, "reportPublisher must not be null");
-    this.appName = Objects.requireNonNull(appName, "appName must not be null");
-    this.ring = Objects.requireNonNull(ring, "ring must not be null");
-    this.healthView = Objects.requireNonNull(healthView, "healthView must not be null");
-    if (queueCapacity <= 0) {
-      throw new IllegalArgumentException("queueCapacity must be > 0, but got: " + queueCapacity);
-    }
-    if (queueOfferTimeoutMs < 0) {
-      throw new IllegalArgumentException("queueOfferTimeoutMs must be >= 0, but got: " + queueOfferTimeoutMs);
-    }
-    if (consumerCount <= 0) {
-      throw new IllegalArgumentException("consumerCount must be > 0, but got: " + consumerCount);
-    }
+    this.reportSink = reportSink;
+    this.appName = appName;
+    this.ring = ring;
+    this.healthView = healthView;
     this.queueCapacity = queueCapacity;
     this.queueOfferTimeoutMs = queueOfferTimeoutMs;
     this.consumerCount = consumerCount;
@@ -237,26 +228,26 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * Publishes one tide batch of key counts, feeding both empty and admitted non-empty windows into
    * the optional cadence tuner before routing to Workers.
    *
-   * @param counts   map of key counts accumulated over {@code windowMs} (may be empty)
-   * @param windowMs measured monotonic accumulation window in milliseconds
+   * @param batch the tide's counted keys and its measured accumulation window (may be empty)
    */
   @Override
-  public void publishBatch(Map<String, Long> counts, long windowMs) {
+  public void publishBatch(TideSnapshot batch) {
     if (state.get() != State.RUNNING) {
       return;
     }
     try {
-      if (counts.isEmpty()) {
+      int keyCount = batch.size();
+      if (keyCount == 0) {
         // Sample idle windows at rate zero so the cadence tuner can back off.
-        sampleFeedLoop(0, windowMs);
+        sampleFeedLoop(0, batch.windowMs());
         return;
       }
-      Admission admission = admit(counts);
+      Admission admission = admit(keyCount);
       if (admission == null) {
         return;
       }
-      sampleFeedLoop(counts.size(), windowMs);
-      routeAndEnqueue(counts, admission);
+      sampleFeedLoop(keyCount, batch.windowMs());
+      routeAndEnqueue(batch, admission);
     } catch (Exception e) {
       log.error("Flush callback failed", e);
     }
@@ -270,7 +261,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
   @Override
   public void publishDirect(Map<String, Long> counts) {
     try {
-      Admission admission = admit(counts);
+      Admission admission = admit(counts.size());
       if (admission != null) {
         routeAndEnqueue(counts, admission);
       }
@@ -325,17 +316,17 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * Performs per-flush admission: validates non-empty running state, reconciles the hash ring once,
    * and captures current epochs for all alive Workers.
    *
-   * @param counts the flush key counts
+   * @param keyCount the flush's key count
    * @return the captured {@link Admission}, or {@code null} if the flush must be dropped
    */
-  private @Nullable Admission admit(Map<String, Long> counts) {
-    if (counts.isEmpty() || state.get() != State.RUNNING) {
+  private @Nullable Admission admit(int keyCount) {
+    if (keyCount <= 0 || state.get() != State.RUNNING) {
       return null;
     }
 
     Set<String> aliveNodes = ring.rebuildIfPossible(healthView);
     if (aliveNodes.isEmpty()) {
-      dropUnroutable(counts, "No alive Worker nodes for routing");
+      dropUnroutable(keyCount, "No alive Worker nodes for routing");
       return null;
     }
 
@@ -347,21 +338,23 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
       }
     }
     if (epochs.isEmpty()) {
-      dropUnroutable(counts, "No Worker node has a routable epoch");
+      dropUnroutable(keyCount, "No Worker node has a routable epoch");
       return null;
     }
-    return new Admission(TimeSource.currentTimeMillis(), Map.copyOf(epochs));
+    // The map is local to this admission and only read by routeAndEnqueue; no defensive copy is
+    // needed, and the immutable-record field keeps it from being published to another writer.
+    return new Admission(TimeSource.currentTimeMillis(), epochs);
   }
 
   /**
    * Accounts for a dropped flush when no routable Worker exists and logs at DEBUG level.
    *
-   * @param counts the dropped key counts
+   * @param keyCount the number of dropped keys
    * @param reason operator-facing drop reason
    */
-  private void dropUnroutable(Map<String, Long> counts, String reason) {
-    long total = workerDeadDropCounter.addAndGet(counts.size());
-    log.debug("{}; dropping {} keys in this flush (cumulative: {})", reason, counts.size(), total);
+  private void dropUnroutable(int keyCount, String reason) {
+    long total = workerDeadDropCounter.addAndGet(keyCount);
+    log.debug("{}; dropping {} keys in this flush (cumulative: {})", reason, keyCount, total);
   }
 
   /**
@@ -399,54 +392,115 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     if (current == null) {
       return;
     }
-    Map<String, Map<String, Long>> sharded = shardCounts(counts, admission.epochs());
+    Map<String, ShardBucket> sharded = shardCounts(counts, admission.epochs());
     enqueueShards(current, sharded, admission);
   }
 
   /**
-   * Consistent-hashes each valid key in {@code counts} onto a target Worker present in
-   * {@code epochs}, falling back to predicate-filtered lookup when a concurrent ring rebuild moves
-   * a key onto a node without a captured epoch.
+   * Shards one flat tide snapshot across admitted Worker targets and offers each shard batch to the
+   * active {@link Dispatcher}. The snapshot is walked in place — no intermediate {@code Map} of
+   * boxed counts is built on the delivery path.
    *
-   * @param counts the flush key counts
-   * @param epochs map of admitted Worker IDs to their captured epochs
-   * @return map from target Worker ID to its per-key counts
+   * @param batch     the tide's counted keys
+   * @param admission the captured routing timestamp and target epochs
    */
-  private Map<String, Map<String, Long>> shardCounts(Map<String, Long> counts, Map<String, Long> epochs) {
+  private void routeAndEnqueue(TideSnapshot batch, Admission admission) {
+    Dispatcher current = dispatcher;
+    if (current == null) {
+      return;
+    }
+    Map<String, ShardBucket> sharded = shardCounts(batch, admission.epochs());
+    enqueueShards(current, sharded, admission);
+  }
+
+  /**
+   * Shards a map of counts across the admitted targets.
+   *
+   * <p>The map form is the direct-publish path; {@link #shardCounts(TideSnapshot, Map)} is the
+   * counts path. Both land in the same structure-of-arrays bucket so the dispatcher and the wire
+   * never reintroduce a boxed entry.
+   *
+   * @param counts the batch's key counts
+   * @param epochs map of admitted Worker IDs to their captured epochs
+   * @return map from target Worker ID to its per-key arrays
+   */
+  private Map<String, ShardBucket> shardCounts(Map<String, Long> counts, Map<String, Long> epochs) {
     Predicate<String> admittedTarget = epochs::containsKey;
-    Map<String, Map<String, Long>> sharded = new HashMap<>(CollectionSizing.capacity(epochs.size()));
+    Map<String, ShardBucket> sharded = new HashMap<>(CollectionSizing.capacity(epochs.size()));
     int perShardCapacity = CollectionSizing.capacity(Math.max(1, counts.size() / Math.max(1, epochs.size())));
     for (Map.Entry<String, Long> entry : counts.entrySet()) {
-      String key = entry.getKey();
       Long count = entry.getValue();
-      if (key == null || count == null || count <= 0L) {
+      if (count == null) {
         continue;
       }
-
-      String target;
-      try {
-        target = ring.locateNode(key);
-        if (target == null || !epochs.containsKey(target)) {
-          target = ring.locateNode(key, admittedTarget);
-        }
-        if (target == null) {
-          noteUnroutable(key, 1, "locateNode returned null");
-          continue;
-        }
-      } catch (RuntimeException e) {
-        noteUnroutable(key, 1, "locateNode failed: " + e.getMessage());
-        continue;
-      }
-
-      // A plain get/put avoids a capturing lambda per entry; the per-shard capacity is shared.
-      Map<String, Long> bucket = sharded.get(target);
-      if (bucket == null) {
-        bucket = new HashMap<>(perShardCapacity);
-        sharded.put(target, bucket);
-      }
-      bucket.put(key, count);
+      routeKey(entry.getKey(), count, epochs, admittedTarget, sharded, perShardCapacity);
     }
     return sharded;
+  }
+
+  /**
+   * Shards a flat tide snapshot across the admitted targets without boxing a single count.
+   *
+   * @param batch  the tide's counted keys
+   * @param epochs map of admitted Worker IDs to their captured epochs
+   * @return map from target Worker ID to its per-key arrays
+   */
+  private Map<String, ShardBucket> shardCounts(TideSnapshot batch, Map<String, Long> epochs) {
+    Predicate<String> admittedTarget = epochs::containsKey;
+    Map<String, ShardBucket> sharded = new HashMap<>(CollectionSizing.capacity(epochs.size()));
+    int perShardCapacity = CollectionSizing.capacity(Math.max(1, batch.size() / Math.max(1, epochs.size())));
+    String[] keys = batch.keys();
+    long[] counts = batch.counts();
+    for (int i = 0, n = batch.size(); i < n; i++) {
+      routeKey(keys[i], counts[i], epochs, admittedTarget, sharded, perShardCapacity);
+    }
+    return sharded;
+  }
+
+  /**
+   * Routes one key to its admitted Worker target and files the count in that target's shard.
+   *
+   * @param key             the key to route; {@code null} and non-positive counts are skipped
+   * @param count           the key's access count
+   * @param epochs          map of admitted Worker IDs to their captured epochs
+   * @param admittedTarget  the same map's key set as a predicate, for the fallback walk
+   * @param sharded         the per-target shards being built
+   * @param perShardCapacity initial capacity for a newly created shard
+   */
+  private void routeKey(
+    String key,
+    long count,
+    Map<String, Long> epochs,
+    Predicate<String> admittedTarget,
+    Map<String, ShardBucket> sharded,
+    int perShardCapacity
+  ) {
+    if (key == null || count <= 0L) {
+      return;
+    }
+
+    String target;
+    try {
+      target = ring.locateNode(key);
+      if (target == null || !epochs.containsKey(target)) {
+        target = ring.locateNode(key, admittedTarget);
+      }
+      if (target == null) {
+        noteUnroutable(key, 1, "locateNode returned null");
+        return;
+      }
+    } catch (RuntimeException e) {
+      noteUnroutable(key, 1, "locateNode failed: " + e.getMessage());
+      return;
+    }
+
+    // A plain get/put avoids a capturing lambda per entry; the per-shard capacity is shared.
+    ShardBucket bucket = sharded.get(target);
+    if (bucket == null) {
+      bucket = new ShardBucket(perShardCapacity);
+      sharded.put(target, bucket);
+    }
+    bucket.add(key, count);
   }
 
   /**
@@ -454,32 +508,40 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * degrading to non-blocking offers once the budget is exhausted.
    *
    * @param current   the active dispatcher
-   * @param sharded   per-target key-count maps
+   * @param sharded   per-target key arrays
    * @param admission the captured flush timestamp and Worker epochs
    */
-  private void enqueueShards(Dispatcher current, Map<String, Map<String, Long>> sharded, Admission admission) {
+  private void enqueueShards(Dispatcher current, Map<String, ShardBucket> sharded, Admission admission) {
     long timestamp = admission.timestamp();
     long enqueuedAt = TimeSource.monotonicMillis();
     boolean hasBudget = queueOfferTimeoutMs > 0;
     long deadlineNanos = hasBudget ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
 
-    for (Map.Entry<String, Map<String, Long>> entry : sharded.entrySet()) {
+    for (Map.Entry<String, ShardBucket> entry : sharded.entrySet()) {
       String target = entry.getKey();
-      Map<String, Long> countsForTarget = entry.getValue();
+      ShardBucket bucket = entry.getValue();
       Long targetEpoch = admission.epochs().get(target);
       if (targetEpoch == null) {
-        noteUnroutable(target, countsForTarget.size(), "no epoch for routed target");
+        noteUnroutable(target, bucket.size, "no epoch for routed target");
         continue;
       }
 
       long remainingNanos = hasBudget ? Math.max(0L, deadlineNanos - System.nanoTime()) : 0L;
-      ShardBatch batch = new ShardBatch(target, targetEpoch, timestamp, countsForTarget, enqueuedAt);
+      ShardBatch batch = new ShardBatch(
+        target,
+        targetEpoch,
+        timestamp,
+        bucket.keys,
+        bucket.counts,
+        bucket.size,
+        enqueuedAt
+      );
       if (!current.enqueue(batch, remainingNanos)) {
-        long dropped = droppedCounter.addAndGet(countsForTarget.size());
+        long dropped = droppedCounter.addAndGet(bucket.size);
         log.debug(
           "report queue full, dropped target={} keys={}, depth={}/{}, cumulativeDrops={}",
           target,
-          countsForTarget.size(),
+          bucket.size,
           current.depth(),
           queueCapacity,
           dropped
@@ -516,9 +578,39 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * Per-flush admission snapshot capturing the wire wall-clock timestamp and target Worker epochs.
    *
    * @param timestamp wall-clock milliseconds stamped on every shard batch
-   * @param epochs    immutable map from admitted Worker node ID to captured epoch
+   * @param epochs    map from admitted Worker node ID to captured epoch, owned by this admission
+   *                  and never mutated after it is published
    */
   private record Admission(long timestamp, Map<String, Long> epochs) {}
+
+  /**
+   * One target Worker's shard while it is being assembled: parallel arrays that grow by doubling.
+   *
+   * <p>The bucket is confined to one routing pass and is never mutated after its batch is offered,
+   * so the dispatcher and the wire can read the arrays without a copy.
+   */
+  private static final class ShardBucket {
+
+    String[] keys;
+    long[] counts;
+    int size;
+
+    ShardBucket(int initialCapacity) {
+      this.keys = new String[Math.max(1, initialCapacity)];
+      this.counts = new long[Math.max(1, initialCapacity)];
+    }
+
+    void add(String key, long count) {
+      if (size == keys.length) {
+        int next = keys.length << 1;
+        keys = Arrays.copyOf(keys, next);
+        counts = Arrays.copyOf(counts, next);
+      }
+      keys[size] = key;
+      counts[size] = count;
+      size++;
+    }
+  }
 
   /**
    * Batch of per-key counts destined for one Worker target.
@@ -526,18 +618,30 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * @param target      the target Worker node ID
    * @param targetEpoch the target Worker's epoch captured at routing time
    * @param timestamp   wall-clock milliseconds when the batch was assembled (sent on the wire)
-   * @param counts      positive per-key access counts accumulated since the previous flush
+   * @param keys        per-key names, valid over {@code [0, size)}
+   * @param counts      positive counts parallel to {@code keys}
+   * @param size        number of valid entries
    * @param enqueuedAt  monotonic milliseconds at enqueue time for staleness checks
    */
-  record ShardBatch(String target, long targetEpoch, long timestamp, Map<String, Long> counts, long enqueuedAt) {}
+  record ShardBatch(
+    String target,
+    long targetEpoch,
+    long timestamp,
+    String[] keys,
+    long[] counts,
+    int size,
+    long enqueuedAt
+  ) {}
 
   /**
-   * Bounded work queue, consumer pool, and watchdog timer executing synchronous report publishes.
+   * Bounded work queue and consumer pool executing non-blocking report publishes.
+   *
+   * <p>There is no publish timer: every {@link ReportSink#publish} call is a hand-off to a stream or
+   * to another non-blocking sink, so a per-batch interrupt deadline only added a lock, a clock read
+   * and a 10 Hz wakeup to the hot path. A blocking sink is outside this contract.
    */
   final class Dispatcher {
 
-    private static final long PUBLISH_TIMEOUT_MS = 5_000L;
-    private static final long WATCHDOG_SWEEP_MS = 100L;
     private static final long STALE_BATCH_MS = 5_000L;
     private static final long SHUTDOWN_AWAIT_SECONDS = 2L;
 
@@ -546,48 +650,24 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     private final AtomicLong expiredStaleCount = new AtomicLong();
     private final AtomicLong droppedCount = new AtomicLong();
     private final AtomicLong publishFailedCount = new AtomicLong();
-    private final ScheduledExecutorService publishTimer;
-    private final ConsumerWatchdogSlot[] watchdogs;
     private final ExecutorService consumers;
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile boolean running;
 
-    /**
-     * Allocates the consumer thread pool, watchdog slots, and single-threaded watchdog timer.
-     */
+    /** Allocates the fixed consumer pool; no timer thread exists any more. */
     Dispatcher() {
-      this.watchdogs = new ConsumerWatchdogSlot[consumerCount];
-      for (int i = 0; i < consumerCount; i++) {
-        watchdogs[i] = new ConsumerWatchdogSlot();
-      }
-      ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
-        new ZetaThreadFactory("zeta-report-timer")
-      );
-      ExecutorService pool;
-      try {
-        pool = Executors.newFixedThreadPool(consumerCount, new ZetaThreadFactory("zeta-report-consumer"));
-      } catch (Throwable t) {
-        timer.shutdownNow();
-        throw t;
-      }
-      this.publishTimer = timer;
-      this.consumers = pool;
+      this.consumers = Executors.newFixedThreadPool(consumerCount, new ZetaThreadFactory("zeta-report-consumer"));
     }
 
     /**
-     * Starts all consumer threads and schedules the periodic watchdog timeout sweep.
+     * Starts one consumer per slot. Each consumer owns a queue {@code take()}, so the pool's size is
+     * the maximum number of publishes in flight and the queue is the only backpressure.
      */
     void start() {
       running = true;
-      for (ConsumerWatchdogSlot slot : watchdogs) {
-        consumers.submit(() -> consumeLoop(slot));
+      for (int i = 0; i < consumerCount; i++) {
+        consumers.submit(this::consumeLoop);
       }
-      publishTimer.scheduleWithFixedDelay(
-        this::sweepWatchdogs,
-        WATCHDOG_SWEEP_MS,
-        WATCHDOG_SWEEP_MS,
-        TimeUnit.MILLISECONDS
-      );
     }
 
     /**
@@ -619,15 +699,14 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     }
 
     /**
-     * Stops the watchdog timer and consumer pool idempotently, waiting briefly for termination and
-     * clearing any abandoned queued batches.
+     * Stops the consumer pool idempotently, waiting briefly for termination and clearing any
+     * abandoned queued batches.
      */
     void shutdown() {
       if (!closed.compareAndSet(false, true)) {
         return;
       }
       running = false;
-      publishTimer.shutdownNow();
       consumers.shutdownNow();
       try {
         if (!consumers.awaitTermination(SHUTDOWN_AWAIT_SECONDS, TimeUnit.SECONDS)) {
@@ -686,7 +765,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     }
 
     /**
-     * Returns the count of batches whose {@link ReportPublisher#publish} call threw an exception.
+     * Returns the count of batches whose {@link ReportSink#publish} call threw an exception.
      *
      * @return publish failure count
      */
@@ -695,58 +774,38 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     }
 
     /**
-     * Records batches dropped by the routing layer prior to offering to the queue.
-     *
-     * @param batches number of batches dropped
-     */
-    void recordDropped(long batches) {
-      if (batches > 0L) {
-        droppedCount.addAndGet(batches);
-      }
-    }
-
-    /**
-     * Interrupts any consumer thread whose in-flight publish has exceeded its deadline.
-     */
-    private void sweepWatchdogs() {
-      long now = TimeSource.monotonicMillis();
-      for (ConsumerWatchdogSlot slot : watchdogs) {
-        slot.interruptIfExpired(now);
-      }
-    }
-
-    /**
      * Main consumer loop draining {@link #queue} until {@link #running} becomes {@code false}.
      *
-     * @param watchdog this consumer thread's dedicated timeout slot
+     * <p>A {@code take()} interrupted while still running is a stray interrupt from the pool's
+     * shutdown handshake rather than a publish deadline; it is cleared and the loop continues.
      */
-    private void consumeLoop(ConsumerWatchdogSlot watchdog) {
-      watchdog.bind(Thread.currentThread());
+    private void consumeLoop() {
       while (running) {
         ShardBatch batch;
         try {
           batch = queue.take();
         } catch (InterruptedException e) {
           if (running) {
-            // Discard a late publish-timeout interrupt that arrived after disarm.
             continue;
           }
           log.debug("Report consumer interrupted, shutting down");
           Thread.currentThread().interrupt();
           break;
         }
-        processBatch(batch, watchdog);
+        processBatch(batch);
       }
     }
 
     /**
-     * Validates target incarnation and staleness for one {@link ShardBatch} and publishes it under
-     * the consumer's watchdog deadline.
+     * Validates target incarnation and staleness for one {@link ShardBatch}, then publishes it.
      *
-     * @param batch    the dequeued shard batch
-     * @param watchdog this consumer thread's timeout slot
+     * <p>The health probe can throw; the batch is then counted as dropped and the consumer survives.
+     * The publish itself is a non-blocking hand-off, so no watchdog or interrupt cleanup exists: a
+     * throwing sink is counted and the loop continues with the next batch.
+     *
+     * @param batch the dequeued shard batch
      */
-    private void processBatch(ShardBatch batch, ConsumerWatchdogSlot watchdog) {
+    private void processBatch(ShardBatch batch) {
       boolean deadTarget;
       try {
         deadTarget = !healthView.isCurrentIncarnation(batch.target(), batch.targetEpoch());
@@ -762,80 +821,22 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
         return;
       }
 
-      watchdog.arm(TimeSource.monotonicMillis() + PUBLISH_TIMEOUT_MS);
       try {
-        reportPublisher.publish(
+        reportSink.publish(
           batch.target(),
           new ReportMessage(
             TimeSource.currentTimeMillis(),
             appName,
             batch.timestamp(),
             batch.targetEpoch(),
-            batch.counts()
+            batch.keys(),
+            batch.counts(),
+            batch.size()
           )
         );
       } catch (RuntimeException e) {
         publishFailedCount.incrementAndGet();
-        log.warn("Failed to publish report batch for target={}, keys={}", batch.target(), batch.counts().size(), e);
-      } finally {
-        // Synchronized disarm prevents a concurrent timer interrupt from leaking into the next take().
-        watchdog.disarm();
-        if (Thread.interrupted()) {
-          log.debug("Cleared publish-timeout interrupt flag for target={}", batch.target());
-        }
-      }
-    }
-
-    /**
-     * Per-consumer synchronized timeout slot preventing watchdog interrupts from leaking across
-     * batches after {@link #disarm()} completes.
-     */
-    private static final class ConsumerWatchdogSlot {
-
-      @GuardedBy("this")
-      private @Nullable Thread consumer;
-
-      /** {@code 0} when idle; otherwise the monotonic deadline in milliseconds. */
-      @GuardedBy("this")
-      private long deadlineMs;
-
-      /**
-       * Binds this slot to the consumer thread that owns it.
-       *
-       * @param thread the consumer thread
-       */
-      synchronized void bind(Thread thread) {
-        this.consumer = thread;
-      }
-
-      /**
-       * Arms the publish deadline for the current batch.
-       *
-       * @param deadlineMs monotonic deadline in milliseconds
-       */
-      synchronized void arm(long deadlineMs) {
-        this.deadlineMs = deadlineMs;
-      }
-
-      /**
-       * Disarms the active deadline so the watchdog will no longer interrupt the consumer.
-       */
-      synchronized void disarm() {
-        this.deadlineMs = 0L;
-      }
-
-      /**
-       * Interrupts the bound consumer thread if an armed deadline has expired by {@code now}.
-       *
-       * @param now current monotonic timestamp in milliseconds
-       */
-      synchronized void interruptIfExpired(long now) {
-        if (deadlineMs > 0L && now >= deadlineMs) {
-          deadlineMs = 0L;
-          if (consumer != null) {
-            consumer.interrupt();
-          }
-        }
+        log.warn("Failed to publish report batch for target={}, keys={}", batch.target(), batch.size(), e);
       }
     }
   }

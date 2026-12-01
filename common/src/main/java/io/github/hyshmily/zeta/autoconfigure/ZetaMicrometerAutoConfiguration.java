@@ -86,7 +86,7 @@ import org.springframework.context.annotation.Bean;
  */
 @Internal
 @AutoConfiguration(
-  after = { ZetaAutoConfiguration.class, ZetaFacadeAutoConfiguration.class, ZetaAmqpAutoConfiguration.class }
+  after = { ZetaAutoConfiguration.class, ZetaFacadeAutoConfiguration.class, ZetaClusterAutoConfiguration.class }
 )
 @ConditionalOnClass(name = "io.micrometer.core.instrument.binder.MeterBinder")
 @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)

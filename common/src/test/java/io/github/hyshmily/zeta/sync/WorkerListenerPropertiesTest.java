@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.sync;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.sync.worker.WorkerListenerProperties;
 import org.junit.jupiter.api.Test;
 
@@ -31,8 +30,6 @@ class WorkerListenerPropertiesTest {
   void shouldHaveDefaultValues() {
     WorkerListenerProperties props = new WorkerListenerProperties();
     assertThat(props.isEnabled()).isFalse();
-    assertThat(props.getExchangeName()).isEqualTo(ZetaConstants.Exchange.BROADCAST);
-    assertThat(props.getQueuePrefix()).isEqualTo("zeta.worker");
     assertThat(props.getJitterMs()).isEqualTo(50);
   }
 
@@ -42,9 +39,7 @@ class WorkerListenerPropertiesTest {
   @Test
   void shouldHaveAllDefaultValues() {
     WorkerListenerProperties props = new WorkerListenerProperties();
-    assertThat(props.getConcurrentConsumers()).isEqualTo(2);
     assertThat(props.getSchedulerPoolSize()).isEqualTo(4);
-    assertThat(props.getPrefetchCount()).isEqualTo(100);
-    assertThat(props.isAutoStartup()).isTrue();
+    assertThat(props.getMaxPendingUnits()).isEqualTo(200_000);
   }
 }

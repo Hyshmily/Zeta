@@ -47,7 +47,7 @@ public record SyncEvent(long id, @Nullable String key, SyncType type, long versi
     return type.isClear();
   }
 
-  /** Whether this event carries a value path: a PUT payload or a peer REFRESH reload. */
+  /** Whether this event carries a value path: a peer REFRESH reload. */
   public boolean isValue() {
     return type.isValue();
   }
@@ -92,7 +92,9 @@ public record SyncEvent(long id, @Nullable String key, SyncType type, long versi
       String prefix = prefix();
       return prefix == null || prefixAffects(prefix, name);
     }
-    return name.equals(CacheKeysPolicy.logicalNamespaceOf(key));
+    return name.equals(
+      CacheKeysPolicy.logicalNamespaceOf(Objects.requireNonNull(key, "a non-clear event carries a key"))
+    );
   }
 
   /**
@@ -112,24 +114,16 @@ public record SyncEvent(long id, @Nullable String key, SyncType type, long versi
   }
 
   /**
-   * Converts one decoded message to its policy/hook event.
+   * Returns the same event stamped at the version actually applied.
    *
-   * @param message the decoded message; must not be null
-   * @return the event
-   */
-  public static SyncEvent from(SyncMessage message) {
-    return from(message, message.version());
-  }
-
-  /**
-   * Converts one decoded message to its policy/hook event at the version actually applied.
+   * <p>A clock-ahead peer's stamp is re-allocated locally on drift; on every steady-state path the
+   * effective version is the peer version itself, so this returns {@code this} and the caller
+   * allocates nothing extra for the common case.
    *
-   * @param message the decoded message; must not be null
-   * @param version the version the mutation is applied at
-   * @return the event
+   * @param effectiveVersion the version the mutation is applied at
+   * @return this event when the stamp is unchanged, otherwise a copy carrying the new stamp
    */
-  public static SyncEvent from(SyncMessage message, long version) {
-    String key = message.type() == SyncType.INVALIDATE_ALL ? null : message.cacheKey();
-    return new SyncEvent(message.id(), key, message.type(), version);
+  public SyncEvent withVersion(long effectiveVersion) {
+    return effectiveVersion == version ? this : new SyncEvent(id, key, type, effectiveVersion);
   }
 }

@@ -19,7 +19,7 @@ import io.github.hyshmily.zeta.cache.EntryView;
 import java.util.List;
 
 /**
- * Callback hook for cache-sync lifecycle events (PUT, REFRESH, INVALIDATE and the clear
+ * Callback hook for cache-sync lifecycle events (REFRESH, INVALIDATE and the clear
  * family).
  *
  * <p>Implement this interface and expose it as a Spring {@code @Bean} to observe
@@ -27,7 +27,7 @@ import java.util.List;
  * order.
  *
  * <p><b>Terminal contract.</b> Every event the framework applies through the dispatcher
- * reaches exactly one terminal method: {@link #afterValueApplied} for a written PUT/REFRESH
+ * reaches exactly one terminal method: {@link #afterValueApplied} for a written REFRESH
  * value, {@link #afterValueDegraded} for a value event the framework applied as a local
  * invalidation, {@link #afterInvalidate} for an applied peer INVALIDATE, {@link #afterClear}
  * for a granted clear batch, or {@link #onSkipped} with the reason. A covered batch message
@@ -35,19 +35,18 @@ import java.util.List;
  * refuses or throws is settled as a skip.
  *
  * <p>Hooks run on the cache-sync ordered dispatcher, or on the dedicated refresh executor for
- * the settle/write of a peer REFRESH; never on the AMQP consumer thread. A message the dispatcher
+ * the settle/write of a peer REFRESH; never on the inbound stream thread. A message the dispatcher
  * refuses at submit time is applied by the no-hook rejection fallback, so a slow hook can never
- * delay the broker ack.
+ * delay the dispatch.
  *
  * <p>All methods are {@code default} no-ops — implement only the ones you need.
  * Exceptions thrown by a hook are caught and logged; they never propagate.
  */
 public interface SyncHook {
   /**
-   * Called after a peer value has been written to L1 — a REFRESH reload or a value-carrying
-   * PUT.
+   * Called after a peer value has been written to L1 by a REFRESH reload.
    *
-   * @param event the applied key event; {@code event.type()} distinguishes PUT and REFRESH
+   * @param event the applied key event; {@code event.type()} is {@link SyncType#REFRESH}
    * @param entry the written entry snapshot; never {@code null}
    */
   default void afterValueApplied(SyncEvent event, EntryView entry) {}
@@ -59,12 +58,11 @@ public interface SyncHook {
    *
    * @param event  the value event that was degraded
    * @param reason why the value was not written: {@code VALUE_NOT_FOUND} (the loader returned
-   *               nothing), {@code PAYLOAD_UNREADABLE} (a PUT body that did not decode),
-   *               {@code VALUE_DECLINED_BY_LOADER} (the loader's {@code isCacheable} refused),
-   *               {@code DEGRADED_TO_INVALIDATE} (the policy asked for local invalidation),
-   *               {@code ABSENT_NOT_PREWARMABLE} (a cold REFRESH the prewarm trigger refuses),
-   *               {@code TTL_NOT_PREWARMABLE} (no static TTL baseline for an absent entry),
-   *               {@code REFRESH_REJECTED} (the refresh executor was saturated) or
+   *               nothing), {@code VALUE_DECLINED_BY_LOADER} (the loader's {@code isCacheable}
+   *               refused), {@code DEGRADED_TO_INVALIDATE} (the policy asked for local
+   *               invalidation), {@code ABSENT_NOT_PREWARMABLE} (a cold REFRESH the prewarm
+   *               trigger refuses), {@code TTL_NOT_PREWARMABLE} (no static TTL baseline for an
+   *               absent entry), {@code REFRESH_REJECTED} (the refresh executor was saturated) or
    *               {@code REFRESH_FAILED} (the loader threw)
    */
   default void afterValueDegraded(SyncEvent event, SyncSkipReason reason) {}

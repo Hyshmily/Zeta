@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.autoconfigure;
 
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.KeyFormat;
 import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
@@ -25,6 +24,7 @@ import jakarta.validation.constraints.*;
 import java.util.ArrayList;
 import java.util.List;
 import lombok.Data;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
@@ -387,10 +387,7 @@ public class ZetaProperties {
   @Min(1)
   private long refreshTimeoutMs = 30_000L;
 
-  /** Exchange name for app-to-Worker reportToWorker routing. */
-  private String reportExchange = ZetaConstants.Exchange.REPORT;
-
-  /** Interval in ms at which the reporter flushes batches to RabbitMQ. */
+  /** Interval in ms at which the reporter flushes batched counts to the transport. */
   @Min(1)
   private long reportIntervalMs = 50;
 
@@ -410,7 +407,7 @@ public class ZetaProperties {
    * {@code shadow} (default) computes and exposes the interval trajectory via
    * the {@code zeta.reporter.feedloop.*} gauges without applying it;
    * {@code on} applies each computed interval to the WaveCounter tide base —
-   * sparse batches lengthen the interval (fewer, fuller AMQP messages), dense
+   * sparse batches lengthen the interval (fewer, fuller report frames), dense
    * batches shorten it (message size and detection lag stay bounded).
    */
   @NotNull
@@ -568,7 +565,7 @@ public class ZetaProperties {
    */
   @Min(0)
   @Max(1023)
-  private Integer nodeId;
+  private @Nullable Integer nodeId;
 
   /**
    * Largest forward distance (ms) an observed peer stamp may lead local
@@ -586,15 +583,10 @@ public class ZetaProperties {
   private long clockMaxForwardDriftMs = MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS;
 
   /**
-   * Configuration for Worker heartbeat exchange and liveliness detection.
-   * <p>
-   * Controls the exchange name and the heartbeat reception timeout.
+   * Configuration for Worker heartbeat reception and liveness detection.
    */
   @Data
   public static class Heartbeat {
-
-    /** Heartbeat exchange name. */
-    private String exchangeName = ZetaConstants.Exchange.HEARTBEAT;
 
     /** Heartbeat timeout (ms). */
     @Min(1)
@@ -676,7 +668,7 @@ public class ZetaProperties {
     /**
      * Every bucket must span at least one millisecond: {@code windowTimeMs} is divided by
      * {@code windowBuckets} when the breaker shards are built, and an inverted pair otherwise
-     * fails at the first {@link io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.SlidingWindowBreaker}
+     * fails at the first {@link io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker}
      * construction instead of at binding time.
      *
      * @return whether the window geometry is consistent
@@ -843,10 +835,10 @@ public class ZetaProperties {
     public static class TriggerOverride {
 
       /** Prewarm trigger override, or {@code null} to keep the declaration. */
-      private HeatTrigger prewarm;
+      private @Nullable HeatTrigger prewarm;
 
       /** Keep-warm trigger override, or {@code null} to keep the declaration. */
-      private HeatTrigger keepWarm;
+      private @Nullable HeatTrigger keepWarm;
     }
   }
 

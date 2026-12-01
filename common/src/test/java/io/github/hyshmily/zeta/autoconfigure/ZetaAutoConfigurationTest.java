@@ -53,7 +53,7 @@ class ZetaAutoConfigurationTest {
     .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class));
 
   /**
-   * Verifies that all default beans (TopK, Cache, SingleFlight, EntryLifecycleImpl, Executor, HotKeyCache, HotKey) are created.
+   * Verifies that all default beans (TopK, Cache, SingleFlight, EntryLifecycle, Executor, HotKeyCache, HotKey) are created.
    */
   @Test
   void allBeansAreCreatedByDefault() {

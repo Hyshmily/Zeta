@@ -18,51 +18,34 @@ package io.github.hyshmily.zeta.model;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.model.ZetaDecision.DecisionType;
 import org.junit.jupiter.api.Test;
 
-/**
- * Tests for {@link ZetaDecision} covering factory methods, the versioned shape and the decision
- * type enum.
- */
+/** Tests for {@link ZetaDecision}: the factory methods, the versioned shape and the null guards. */
 class ZetaDecisionTest {
 
   @Test
   void hot_shouldCreateHotDecision() {
     ZetaDecision decision = ZetaDecision.hot("key1");
-    assertThat(decision.type()).isEqualTo(DecisionType.HOT);
+    assertThat(decision.kind()).isEqualTo(DecisionKind.HOT);
     assertThat(decision.cacheKey()).isEqualTo("key1");
     assertThat(decision.decisionVersion()).isZero();
   }
 
   @Test
   void hot_shouldCarryVersion() {
-    ZetaDecision decision = ZetaDecision.hot("key1", 42L);
-    assertThat(decision.decisionVersion()).isEqualTo(42L);
+    assertThat(ZetaDecision.hot("key1", 42L).decisionVersion()).isEqualTo(42L);
   }
 
   @Test
   void cool_shouldCreateCoolDecision() {
     ZetaDecision decision = ZetaDecision.cool("key1");
-    assertThat(decision.type()).isEqualTo(DecisionType.COOL);
+    assertThat(decision.kind()).isEqualTo(DecisionKind.COOL);
     assertThat(decision.decisionVersion()).isZero();
   }
 
   @Test
   void cool_shouldCarryVersion() {
     assertThat(ZetaDecision.cool("key1", 7L).decisionVersion()).isEqualTo(7L);
-  }
-
-  @Test
-  void none_shouldBeSharedAndCarryNoPayload() {
-    assertThat(ZetaDecision.NONE.type()).isEqualTo(DecisionType.NONE);
-    assertThat(ZetaDecision.NONE.cacheKey()).isEmpty();
-    assertThat(ZetaDecision.NONE.decisionVersion()).isZero();
-  }
-
-  @Test
-  void decisionType_shouldHaveExpectedValues() {
-    assertThat(DecisionType.values()).containsExactly(DecisionType.HOT, DecisionType.COOL, DecisionType.NONE);
   }
 
   @Test
@@ -78,37 +61,24 @@ class ZetaDecisionTest {
   @Test
   void hot_shouldAcceptEmptyKey() {
     ZetaDecision decision = ZetaDecision.hot("");
-    assertThat(decision.type()).isEqualTo(DecisionType.HOT);
+    assertThat(decision.kind()).isEqualTo(DecisionKind.HOT);
     assertThat(decision.cacheKey()).isEmpty();
   }
 
   @Test
   void decisionWithNullCacheKey_shouldBeRejected() {
-    assertThatThrownBy(() -> new ZetaDecision(DecisionType.HOT, null)).isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> new ZetaDecision(DecisionKind.HOT, null, 1L)).isInstanceOf(NullPointerException.class);
   }
 
   @Test
-  void decisionWithNullType_shouldBeRejected() {
-    assertThatThrownBy(() -> new ZetaDecision(null, "key")).isInstanceOf(NullPointerException.class);
+  void decisionWithNullKind_shouldBeRejected() {
+    assertThatThrownBy(() -> new ZetaDecision(null, "key", 1L)).isInstanceOf(NullPointerException.class);
   }
 
   @Test
-  void decisionType_shouldHaveExpectedNames() {
-    assertThat(DecisionType.HOT.name()).isEqualTo("HOT");
-    assertThat(DecisionType.COOL.name()).isEqualTo("COOL");
-    assertThat(DecisionType.NONE.name()).isEqualTo("NONE");
-  }
-
-  @Test
-  void decisionType_shouldKeepOrdinals() {
-    assertThat(DecisionType.HOT.ordinal()).isZero();
-    assertThat(DecisionType.COOL.ordinal()).isOne();
-    assertThat(DecisionType.NONE.ordinal()).isEqualTo(2);
-  }
-
-  @Test
-  void toString_shouldNotBeNull() {
-    assertThat(ZetaDecision.hot("testKey").toString()).isNotNull();
+  void toString_shouldNameKindAndKey() {
+    assertThat(ZetaDecision.hot("testKey").toString()).contains("HOT").contains("testKey");
+    assertThat(ZetaDecision.cool("testKey").toString()).contains("COOL").contains("testKey");
   }
 
   @Test
@@ -131,26 +101,5 @@ class ZetaDecisionTest {
     assertThat(a).isEqualTo(b);
     assertThat(a).hasSameHashCodeAs(b);
     assertThat(a).isNotEqualTo(c);
-  }
-
-  @Test
-  void record_shouldBeSerializableViaToString() {
-    ZetaDecision hot = ZetaDecision.hot("test");
-    ZetaDecision cool = ZetaDecision.cool("test");
-    assertThat(hot.toString()).contains("HOT").contains("test");
-    assertThat(cool.toString()).contains("COOL").contains("test");
-    assertThat(ZetaDecision.NONE.toString()).contains("NONE");
-  }
-
-  @Test
-  void decisionType_switch_shouldCoverAllCases() {
-    for (DecisionType t : DecisionType.values()) {
-      boolean covered = switch (t) {
-        case HOT -> true;
-        case COOL -> true;
-        case NONE -> true;
-      };
-      assertThat(covered).isTrue();
-    }
   }
 }

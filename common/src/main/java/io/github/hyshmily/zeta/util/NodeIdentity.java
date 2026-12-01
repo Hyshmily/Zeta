@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.util;
 
 import java.nio.charset.StandardCharsets;
-import java.util.Objects;
 import java.util.UUID;
 import java.util.zip.CRC32;
 import lombok.extern.slf4j.Slf4j;
@@ -65,7 +64,6 @@ public record NodeIdentity(String instanceId, long nodeId) {
 
   /** Validates that {@code instanceId} is non-blank and {@code nodeId} fits in 10 bits. */
   public NodeIdentity {
-    Objects.requireNonNull(instanceId, "instanceId must not be null");
     if (instanceId.isBlank()) {
       throw new IllegalArgumentException("instanceId must not be blank");
     }

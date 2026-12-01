@@ -26,9 +26,7 @@ import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycleImpl;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.LoadFlights;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.constants.ZetaConstants;
@@ -208,7 +206,7 @@ public class ZetaAutoConfiguration {
    *
    * @param hotKeyDetector   the sketch facade (never {@code null})
    * @param hotKeyReporterProvider provider for the Worker reporter, absent when reporting is
-   *                         disabled (no RabbitMQ / App-only deployment)
+   *                         disabled (no transport module / App-only deployment)
    * @param hotKeyScheduler  the shared scheduler driving the tide (never {@code null})
    * @param properties       the HotKey configuration properties (never {@code null})
    * @return a new AccessCounter instance
@@ -281,7 +279,7 @@ public class ZetaAutoConfiguration {
     @Qualifier("interruptibleLoadExecutor") Executor loadExecutor,
     CircuitBreakerRegistry breakerRegistry
   ) {
-    return new LoadFlights(
+    return new SingleFlight(
       properties.getInFlightMaxSize(),
       properties.getInFlightTtlSeconds(),
       properties.getInFlightTimeoutSeconds(),
@@ -329,12 +327,12 @@ public class ZetaAutoConfiguration {
    *
    * @param hotLocalCache the L1 Caffeine cache (never {@code null})
    * @param properties    the HotKey configuration properties (never {@code null})
-   * @return a new EntryLifecycleImpl instance
+   * @return a new EntryLifecycle instance
    */
   @Bean
   @ConditionalOnMissingBean
   public EntryLifecycle entryLifecycle(Cache<String, CacheEntry> hotLocalCache, ZetaProperties properties) {
-    return new EntryLifecycleImpl(hotLocalCache, properties);
+    return new EntryLifecycle(hotLocalCache, properties);
   }
 
   /**
@@ -458,12 +456,12 @@ public class ZetaAutoConfiguration {
   }
 
   /**
-   * Create the executor used to hand buffered peer broadcasts to AMQP.
+   * Create the executor used to hand buffered peer broadcasts to the sync sink.
    *
    * <p><b>Why (design decisions: buffering and ordering).</b> {@link BroadcastBuffer} documents that production
    * wiring must supply a send executor; passing {@code null} made every deferred
    * REFRESH send run on the submitting thread — which, for a transactional
-   * {@code putThrough}, is the transaction-commit thread. A slow broker then
+   * {@code putThrough}, is the transaction-commit thread. A slow peer then
    * stalled commit. Buffered sends are network I/O with their own failure mode
    * and must not share a pool with cache writes or loads.
    *
@@ -482,7 +480,7 @@ public class ZetaAutoConfiguration {
     ObjectProvider<CacheSyncPublisher> syncPublisherProvider
   ) {
     // Destruction edge only: the pool must outlive the publisher it sends through, so it is
-    // destroyed first and a queued broadcast is flushed before the Rabbit connection closes.
+    // destroyed first and a queued broadcast is flushed before the stream closes.
     syncPublisherProvider.getIfAvailable();
     return newPool(
       properties,
@@ -508,7 +506,7 @@ public class ZetaAutoConfiguration {
    *       while it still holds the bin lock, and {@code orTimeout} would
    *       interrupt the caller's own thread on a slow data source;</li>
    *   <li>the send pool submits from the commit thread (deferred broadcasts) and
-   *       from the business thread (invalidations), so a saturated broker would
+   *       from the business thread (invalidations), so a saturated transport would
    *       stall transaction commit — the exact failure design decisions: buffering and ordering exists to
    *       prevent.</li>
    * </ul>
@@ -528,9 +526,8 @@ public class ZetaAutoConfiguration {
    * Build a bounded thread pool with Tomcat-style ordering
    * (core → max → queue → reject).
    *
-   * <p>The bounded queue limits concurrent AMQP channel usage: RabbitMQ's
-   * {@code CachingConnectionFactory} associates channels with platform threads,
-   * so unbounded concurrency causes channel-open timeouts.
+   * <p>The bounded queue limits concurrent outbound sends: each queued broadcast holds one frame
+   * on a stream, so unbounded concurrency turns a slow peer into unbounded heap.
    *
    * @param properties    the HotKey configuration properties (never {@code null})
    * @param threadPrefix  the thread-name prefix identifying the pool's domain
@@ -581,8 +578,8 @@ public class ZetaAutoConfiguration {
   }
 
   /**
-   * Create the sync plane's send outlet: deferred PUT/REFRESH records plus the
-   * immediate INVALIDATE family, including the cancel-before-send rule.
+   * Create the sync plane's send outlet: deferred REFRESH records plus the immediate INVALIDATE
+   * family, including the cancel-before-send rule.
    */
   @Bean
   @ConditionalOnMissingBean
@@ -597,8 +594,7 @@ public class ZetaAutoConfiguration {
       hotKeyScheduler,
       syncPublisherProvider.getIfAvailable(),
       syncProperties.getFlushDelayMs(),
-      sendExecutor,
-      BroadcastBuffer.DEFAULT_MAX_PENDING_PAYLOAD_BYTES
+      sendExecutor
     );
   }
 

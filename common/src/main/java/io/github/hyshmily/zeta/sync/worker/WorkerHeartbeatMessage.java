@@ -15,19 +15,14 @@
  */
 package io.github.hyshmily.zeta.sync.worker;
 
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.*;
-
 import io.github.hyshmily.zeta.util.Internal;
-import io.github.hyshmily.zeta.util.amqp.AmqpMessageReader;
 import java.util.Objects;
 import org.jspecify.annotations.Nullable;
-import org.springframework.amqp.core.Message;
-import org.springframework.amqp.core.MessageProperties;
 
 /**
  * Structured heartbeat message sent periodically by the Worker.
  *
- * <p>Broadcast on the dedicated heartbeat exchange (topic). Every App instance consumes each
+ * <p>Broadcast to every App instance of the application. Every App instance consumes each
  * heartbeat and matches it against its own app name before recording it in the local
  * {@link io.github.hyshmily.zeta.sharding.HealthView}.
  *
@@ -39,16 +34,13 @@ import org.springframework.amqp.core.MessageProperties;
  *       with an empty HOT set.</li>
  * </ul>
  *
- * <p>Serialization is header-based: the {@code workerId} travels only in {@code HEADER_NODE_ID},
- * and the body is empty.
+ * <p>The frame layout lives in {@link io.github.hyshmily.zeta.transport.wire.WireCodec}.
  *
- * @param id           time-sortable message trace ID; {@code 0} when the header was
- *                     missing or non-numeric
+ * @param id           time-sortable message trace ID; {@code 0} when the sender declared none
  * @param workerId     unique identifier of the originating Worker node; must not be {@code null}
  * @param epoch        Worker restart counter
  * @param readyToServe {@code false} during cold start
- * @param appName      the sending application name, or {@code null} when the sender
- *                     declares none
+ * @param appName      the sending application name, or {@code null} when the sender declares none
  */
 @Internal
 public record WorkerHeartbeatMessage(
@@ -58,76 +50,12 @@ public record WorkerHeartbeatMessage(
   boolean readyToServe,
   @Nullable String appName
 ) {
-  /** Message type discriminator for heartbeat messages ({@value}). */
-  public static final String TYPE = "WORKER_HB";
-
-  /** Heartbeats carry every field in the headers, so the body is always empty. */
-  private static final byte[] EMPTY_BODY = new byte[0];
-
+  /** Normalizes the identity and the optional tenant; a missing identity cannot be recorded. */
   public WorkerHeartbeatMessage {
     workerId = Objects.requireNonNull(workerId, "workerId must not be null").trim();
     if (workerId.isBlank()) {
       throw new IllegalArgumentException("workerId must not be blank");
     }
     appName = appName == null || appName.isBlank() ? null : appName;
-  }
-
-  /**
-   * Converts this heartbeat to an AMQP {@link Message}.
-   *
-   * @return the constructed AMQP message
-   */
-  public Message toMessage() {
-    MessageProperties props = new MessageProperties();
-
-    props.setHeader(HEADER_TYPE, TYPE);
-    props.setHeader(HEADER_HEARTBEAT_EPOCH, epoch);
-    props.setHeader(HEADER_HEARTBEAT_READY, readyToServe);
-    props.setHeader(HEADER_NODE_ID, workerId);
-    props.setHeader(HEADER_MESSAGE_ID, id);
-    if (appName != null) {
-      props.setHeader(HEADER_APP_NAME, appName);
-    }
-
-    return new Message(EMPTY_BODY, props);
-  }
-
-  /**
-   * Deserializes a heartbeat from an AMQP {@link Message}.
-   *
-   * <p>Missing or malformed headers are defaulted rather than failing the parse: a heartbeat is a
-   * liveness signal, and dropping one because a field is absent would make a healthy Worker look
-   * dead. The one exception is the Worker identity: a heartbeat without one cannot be recorded
-   * (an empty id would enter the health table and the hash ring), so a blank node id drops the
-   * message. The header is read through the shared string reader, which accepts a
-   * {@code LongString}/other {@code CharSequence}.
-   *
-   * @param msg the incoming message
-   * @return the heartbeat, or {@code null} when the type header does not match or the
-   *         Worker identity is missing
-   * @throws NullPointerException if {@code msg} is {@code null}
-   */
-  public static @Nullable WorkerHeartbeatMessage from(Message msg) {
-    var props = msg.getMessageProperties();
-    if (props == null) {
-      return null;
-    }
-    if (!TYPE.equals(AmqpMessageReader.readStringHeader(props, HEADER_TYPE))) {
-      return null;
-    }
-
-    String workerId = AmqpMessageReader.readStringHeader(props, HEADER_NODE_ID);
-    if (workerId == null || workerId.isBlank()) {
-      return null;
-    }
-
-    return new WorkerHeartbeatMessage(
-      AmqpMessageReader.readLongHeader(props, HEADER_MESSAGE_ID, 0L),
-      workerId,
-      AmqpMessageReader.readLongHeader(props, HEADER_HEARTBEAT_EPOCH, 0L),
-      Boolean.TRUE.equals(props.getHeader(HEADER_HEARTBEAT_READY)),
-      // The constructor is the one place a blank appName becomes null.
-      AmqpMessageReader.readStringHeader(props, HEADER_APP_NAME)
-    );
   }
 }

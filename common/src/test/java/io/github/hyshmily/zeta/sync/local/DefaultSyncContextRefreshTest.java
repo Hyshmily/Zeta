@@ -28,7 +28,6 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.EntryView;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycleImpl;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
@@ -40,6 +39,7 @@ import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.util.TimeSource;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
@@ -68,7 +68,7 @@ class DefaultSyncContextRefreshTest {
     TimeSource.start();
     properties = new ZetaProperties();
     table = Caffeine.newBuilder().build();
-    lifecycle = new EntryLifecycleImpl(table, properties);
+    lifecycle = new EntryLifecycle(table, properties);
     policies = new NamespacePolicyRegistry(properties, null);
     detector = mock(HotKeyDetector.class);
     heatView = new HeatView(null, detector);
@@ -220,10 +220,10 @@ class DefaultSyncContextRefreshTest {
   }
 
   @Test
-  void aColdPutIntoADynamicTtlNamespace_shouldRefuseToInventTheDefaultTtl() {
+  void aColdRefreshIntoADynamicTtlNamespace_shouldRefuseToInventTheDefaultTtl() {
     policies.registerAnnotatedNamespace(NAMESPACE, 0L, 0L, true, null, null);
     DefaultSyncContext context = context(Runnable::run);
-    SyncMessage message = new SyncMessage(0L, KEY, SyncType.PUT, 1L, new byte[] { 1 });
+    SyncEvent message = new SyncEvent(0L, KEY, SyncType.REFRESH, 1L);
 
     context.apply(new Batch.Value(message, List.of(), null), new SyncPolicy() {});
 
@@ -300,7 +300,7 @@ class DefaultSyncContextRefreshTest {
     lifecycle.recordInvalidation(KEY, 12L);
     DefaultSyncContext context = context(Runnable::run);
 
-    context.apply(putWithCoveredInvalidate(11L, 10L), new SyncPolicy() {});
+    context.apply(refreshWithCoveredInvalidate(11L, 10L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
     assertThat(skips).containsExactly(SyncSkipReason.COVERED_BY_NEWER_EVENT, SyncSkipReason.INVALIDATION_TOMBSTONE);
@@ -421,7 +421,7 @@ class DefaultSyncContextRefreshTest {
     SingleFlight singleFlight = mock(SingleFlight.class);
     DefaultSyncContext context = context(Runnable::run, null, singleFlight);
 
-    context.fallbackEvict(new SyncMessage(0L, KEY, SyncType.INVALIDATE, 90L));
+    context.fallbackEvict(new SyncEvent(0L, KEY, SyncType.INVALIDATE, 90L));
 
     assertThat(table.getIfPresent(KEY)).isNull();
     verifyNoInteractions(singleFlight);
@@ -467,7 +467,6 @@ class DefaultSyncContextRefreshTest {
       lifecycle,
       List.of(hook),
       singleFlight,
-      null,
       Runnable::run,
       refreshExecutor,
       null,
@@ -478,24 +477,24 @@ class DefaultSyncContextRefreshTest {
   }
 
   private static Batch.Value refresh(long version) {
-    SyncMessage message = new SyncMessage(0L, KEY, SyncType.REFRESH, version);
+    SyncEvent message = new SyncEvent(0L, KEY, SyncType.REFRESH, version);
     return new Batch.Value(message, List.of(), null);
   }
 
   private static Batch.Value refresh(long version, long coveredInvalidateVersion) {
-    SyncMessage winner = new SyncMessage(0L, KEY, SyncType.REFRESH, version);
-    SyncMessage covered = new SyncMessage(0L, KEY, SyncType.INVALIDATE, coveredInvalidateVersion);
+    SyncEvent winner = new SyncEvent(0L, KEY, SyncType.REFRESH, version);
+    SyncEvent covered = new SyncEvent(0L, KEY, SyncType.INVALIDATE, coveredInvalidateVersion);
     return new Batch.Value(winner, List.of(covered), covered);
   }
 
   private static Batch.Value invalidate(long version) {
-    SyncMessage message = new SyncMessage(0L, KEY, SyncType.INVALIDATE, version);
+    SyncEvent message = new SyncEvent(0L, KEY, SyncType.INVALIDATE, version);
     return new Batch.Value(message, List.of(), null);
   }
 
-  private static Batch.Value putWithCoveredInvalidate(long version, long coveredInvalidateVersion) {
-    SyncMessage winner = new SyncMessage(0L, KEY, SyncType.PUT, version, new byte[] { 1 });
-    SyncMessage covered = new SyncMessage(0L, KEY, SyncType.INVALIDATE, coveredInvalidateVersion);
+  private static Batch.Value refreshWithCoveredInvalidate(long version, long coveredInvalidateVersion) {
+    SyncEvent winner = new SyncEvent(0L, KEY, SyncType.REFRESH, version);
+    SyncEvent covered = new SyncEvent(0L, KEY, SyncType.INVALIDATE, coveredInvalidateVersion);
     return new Batch.Value(winner, List.of(covered), covered);
   }
 

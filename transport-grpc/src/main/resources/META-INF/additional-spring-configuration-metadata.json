@@ -1,0 +1,88 @@
+{
+  "properties": [
+    {
+      "name": "zeta.transport.port",
+      "type": "java.lang.Integer",
+      "description": "Worker listen port for the stream endpoint; 0 binds an ephemeral port.",
+      "defaultValue": 9090
+    },
+    {
+      "name": "zeta.transport.max-inbound-message-bytes",
+      "type": "java.lang.Integer",
+      "description": "Largest accepted frame; a report batch or a sync frame must fit.",
+      "defaultValue": 8388608
+    },
+    {
+      "name": "zeta.transport.outbound-queue",
+      "type": "java.lang.Integer",
+      "description": "Per-session frame capacity of the control queue and of the sync queue; a full queue drops.",
+      "defaultValue": 256
+    },
+    {
+      "name": "zeta.transport.outbound-queue-bytes",
+      "type": "java.lang.Integer",
+      "description": "Per-session payload bound of the sync queue; a session over it drops instead of growing.",
+      "defaultValue": 1048576
+    },
+    {
+      "name": "zeta.transport.sync-targets",
+      "type": "java.lang.Integer",
+      "description": "Workers a sync frame is offered to before the send is declared failed.",
+      "defaultValue": 1
+    },
+    {
+      "name": "zeta.transport.flow-control-window",
+      "type": "java.lang.Integer",
+      "description": "Per-stream HTTP/2 flow-control window; bounds the bytes in flight before deframing.",
+      "defaultValue": 262144
+    },
+    {
+      "name": "zeta.transport.keep-alive-time",
+      "type": "java.time.Duration",
+      "description": "Interval between keep-alive pings on an idle connection; set it the same on both ends.",
+      "defaultValue": "30s"
+    },
+    {
+      "name": "zeta.transport.keep-alive-timeout",
+      "type": "java.time.Duration",
+      "description": "How long a keep-alive ping may stay unanswered before the connection is torn down.",
+      "defaultValue": "10s"
+    },
+    {
+      "name": "zeta.transport.keep-alive-without-calls",
+      "type": "java.lang.Boolean",
+      "description": "Whether to ping while no call is active, so a half-open connection is detected.",
+      "defaultValue": true
+    },
+    {
+      "name": "zeta.transport.discovery",
+      "type": "io.github.hyshmily.zeta.transport.TransportProperties$Discovery",
+      "description": "Where the App's Worker endpoints come from: the declared workers[] list (static) or the SRV records of a headless Service (dns).",
+      "defaultValue": "dns"
+    },
+    {
+      "name": "zeta.transport.dns.service",
+      "type": "java.lang.String",
+      "description": "The headless Service to query under discovery: dns, fully qualified.",
+      "defaultValue": ""
+    },
+    {
+      "name": "zeta.transport.dns.port-name",
+      "type": "java.lang.String",
+      "description": "The Service port name whose SRV records are read; must match the Service's port name.",
+      "defaultValue": "stream"
+    },
+    {
+      "name": "zeta.transport.dns.refresh-interval",
+      "type": "java.time.Duration",
+      "description": "How often the SRV records are re-read; a scaled-out Worker gets a stream within roughly this window.",
+      "defaultValue": "30s"
+    },
+    {
+      "name": "zeta.transport.workers",
+      "type": "java.util.List<io.github.hyshmily.zeta.transport.TransportProperties$Worker>",
+      "description": "Workers this App connects to, each with the node id its heartbeats carry (discovery: static only).",
+      "defaultValue": []
+    }
+  ]
+}

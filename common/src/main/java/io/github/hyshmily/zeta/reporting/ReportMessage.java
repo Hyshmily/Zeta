@@ -16,20 +16,47 @@
 package io.github.hyshmily.zeta.reporting;
 
 import io.github.hyshmily.zeta.util.Internal;
-import java.util.Map;
+import java.util.Objects;
 
 /**
  * A batched report of access counts sent from an app instance to the Worker.
  *
- * @param id          time-sortable message trace ID; orders nothing and may coincide
- *                    across reports in one millisecond
+ * <p>The counts are a structure of arrays, not a {@code Map}: the reporter already holds its tide
+ * snapshot as {@code String[]}/{@code long[]} and the Worker walks the batch once, so a map would
+ * box two longs per key and allocate a hash node on each side of the wire for nothing. Entries are
+ * valid over {@code [0, size)}; the arrays may be longer than {@code size} because the reporter's
+ * shard buffers grow by doubling. The arrays are borrowed by the message and must not be mutated
+ * after construction.
+ *
+ * @param id          time-sortable message trace ID; orders nothing
  * @param appName     the reporting application name
- * @param timestamp   wall-clock ms when the batch was assembled; the Worker's optional
- *                    staleness filter measures the report's age against it
- * @param targetEpoch the epoch of the Worker incarnation this report was routed to;
- *                    the receiving Worker drops the report unless it matches its own
- *                    epoch (design decisions: reporting)
- * @param counts      per-key access counts accumulated since the previous flush
+ * @param timestamp   wall-clock ms when the batch was assembled; the Worker's optional staleness
+ *                    filter measures the report's age against it
+ * @param targetEpoch the epoch of the Worker incarnation this report was routed to; the receiving
+ *                    Worker drops the report unless it matches its own epoch
+ * @param keys        per-key names, valid over {@code [0, size)}
+ * @param counts      counts parallel to {@code keys}, positive by contract
+ * @param size        number of valid entries
  */
 @Internal
-public record ReportMessage(long id, String appName, long timestamp, long targetEpoch, Map<String, Long> counts) {}
+public record ReportMessage(
+  long id,
+  String appName,
+  long timestamp,
+  long targetEpoch,
+  String[] keys,
+  long[] counts,
+  int size
+) {
+  /** Validates the one invariant every reader relies on: {@code size} addresses both arrays. */
+  public ReportMessage {
+    Objects.requireNonNull(appName, "appName must not be null");
+    Objects.requireNonNull(keys, "keys must not be null");
+    Objects.requireNonNull(counts, "counts must not be null");
+    if (size < 0 || size > keys.length || size > counts.length) {
+      throw new IllegalArgumentException(
+        "size " + size + " does not fit keys[" + keys.length + "] and counts[" + counts.length + ']'
+      );
+    }
+  }
+}

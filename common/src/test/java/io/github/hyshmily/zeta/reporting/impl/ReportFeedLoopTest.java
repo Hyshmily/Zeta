@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.reporting.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop.Mode;
 import java.util.concurrent.atomic.AtomicLong;
@@ -44,14 +43,6 @@ class ReportFeedLoopTest {
     assertThat(loop(Mode.ON, 512, 50, 1000, 50).intervalMs()).isEqualTo(50);
     assertThat(loop(Mode.ON, 512, 50, 1000, 2000).intervalMs()).isEqualTo(1000);
     assertThat(loop(Mode.ON, 512, 100, 1000, 50).intervalMs()).isEqualTo(100);
-  }
-
-  @Test
-  void constructor_rejectsInvalidPolicy() {
-    assertThatThrownBy(() -> loop(Mode.ON, 0, 50, 1000, 50)).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> loop(Mode.ON, 512, 0, 1000, 50)).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> loop(Mode.ON, 512, 1000, 50, 50)).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> loop(null, 512, 50, 1000, 50)).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test

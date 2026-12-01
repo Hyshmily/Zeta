@@ -134,13 +134,14 @@ public class ZetaAnnotationAutoConfiguration {
    * proxied, not while BeanPostProcessors are being registered.
    *
    * @param zeta     the facade every verb goes through
+   * @param cache    the L1 engine behind the fresh-hit fast path
    * @param resolver the plan source shared with the advisor
    * @return the interceptor
    */
   @Bean(name = ZetaCacheAdvisor.INTERCEPTOR_BEAN_NAME)
   @Lazy
-  public ZetaCacheInterceptor zetaCacheInterceptor(Zeta zeta, PlanResolver resolver) {
-    return new ZetaCacheInterceptor(zeta, resolver);
+  public ZetaCacheInterceptor zetaCacheInterceptor(Zeta zeta, HotKeyCache cache, PlanResolver resolver) {
+    return new ZetaCacheInterceptor(zeta, cache, resolver);
   }
 
   /**

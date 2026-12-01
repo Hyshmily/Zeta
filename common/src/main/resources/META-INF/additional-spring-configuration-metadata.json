@@ -3,7 +3,7 @@
     {
       "name": "zeta.report.enabled",
       "type": "java.lang.Boolean",
-      "description": "Enable app-to-Worker report aggregation and publishing via AMQP.",
+      "description": "Enable app-to-Worker report aggregation and publishing over the transport.",
       "defaultValue": true
     },
     {
@@ -247,12 +247,6 @@
       "defaultValue": "default"
     },
     {
-      "name": "zeta.local.report-exchange",
-      "type": "java.lang.String",
-      "description": "Name of the DirectExchange for app-to-Worker report messages.",
-      "defaultValue": "zeta.reportToWorker.exchange"
-    },
-    {
       "name": "zeta.local.report-interval-ms",
       "type": "java.lang.Long",
       "description": "Interval in milliseconds between periodic report flushes; at least 1.",
@@ -291,7 +285,7 @@
     {
       "name": "zeta.local.queue-capacity",
       "type": "java.lang.Integer",
-      "description": "Capacity of the reporter dispatch work queue, in batches. Consumers blocked on a publish cannot drain, so this bounds a stalled broker's backlog; 1024 batches covers one 5 s staleness window at up to ~200 batches/s.",
+      "description": "Capacity of the reporter dispatch work queue, in batches. Consumers blocked on a publish cannot drain, so this bounds a stalled transport's backlog; 1024 batches covers one 5 s staleness window at up to ~200 batches/s.",
       "defaultValue": 1024
     },
     {
@@ -336,12 +330,6 @@
       "defaultValue": 60000
     },
     {
-      "name": "zeta.local.heartbeat.exchange-name",
-      "type": "java.lang.String",
-      "description": "Heartbeat exchange name for worker liveliness detection.",
-      "defaultValue": "zeta.heartbeat.exchange"
-    },
-    {
       "name": "zeta.local.heartbeat.timeout-ms",
       "type": "java.lang.Integer",
       "description": "Heartbeat timeout in ms. With adaptive-timeout on it is the warm-up window and the ceiling of the per-Worker Jacobson/Karels estimate; with it off it is the fixed liveness threshold.",
@@ -358,18 +346,6 @@
       "type": "java.lang.Long",
       "description": "Delay in ms before pending sync records are flushed.",
       "defaultValue": 50
-    },
-    {
-      "name": "zeta.sync.put-max-bytes",
-      "type": "java.lang.Integer",
-      "description": "Upper bound (bytes) for a single value-carrying PUT payload; a write over the bound (or not Jackson-round-trippable) degrades to a value-less REFRESH.",
-      "defaultValue": 32768
-    },
-    {
-      "name": "zeta.sync.put-allowed-packages",
-      "type": "java.util.List",
-      "description": "Extra package prefixes admitted by the PUT deserialization whitelist. A trailing '.' is added when absent, so com.example.dto does not admit com.example.dtoOther. The built-in whitelist keeps JDK value types (Collection/Map implementations only from java.util) and io.github.hyshmily.zeta.model.*; a business DTO outside both fails closed and degrades to a versioned INVALIDATE.",
-      "defaultValue": []
     },
     {
       "name": "zeta.sync.max-pending-units",
@@ -452,26 +428,8 @@
     {
       "name": "zeta.sync.enabled",
       "type": "java.lang.Boolean",
-      "description": "Enable cross-instance cache synchronization (INVALIDATE/REFRESH/PUT) over RabbitMQ.",
+      "description": "Enable cross-instance cache synchronization (INVALIDATE/REFRESH/PUT) over the transport.",
       "defaultValue": false
-    },
-    {
-      "name": "zeta.sync.exchange-name",
-      "type": "java.lang.String",
-      "description": "Name of the FanoutExchange for cache sync messages.",
-      "defaultValue": "zeta.sync.exchange"
-    },
-    {
-      "name": "zeta.sync.queue-prefix",
-      "type": "java.lang.String",
-      "description": "Prefix for the per-instance sync queue name.",
-      "defaultValue": "zeta.sync"
-    },
-    {
-      "name": "zeta.sync.auto-startup",
-      "type": "java.lang.Boolean",
-      "description": "Whether the sync listener container starts automatically.",
-      "defaultValue": true
     },
     {
       "name": "zeta.sync.dedup-window-seconds",
@@ -492,46 +450,16 @@
       "defaultValue": 50
     },
     {
-      "name": "zeta.sync.concurrent-consumers",
-      "type": "java.lang.Integer",
-      "description": "Number of concurrent consumers for the sync listener.",
-      "defaultValue": 3
-    },
-    {
       "name": "zeta.sync.scheduler-pool-size",
       "type": "java.lang.Integer",
-      "description": "Pool size for the sync scheduler (jittered cache-update tasks).",
-      "defaultValue": 4
-    },
-    {
-      "name": "zeta.sync.prefetch-count",
-      "type": "java.lang.Integer",
-      "description": "AMQP prefetch count for the sync listener.",
-      "defaultValue": 32
+      "description": "Pool size of the jittered follow-up scheduler. One thread per task the plane can park concurrently, so a delayed follow-up never starves the next one.",
+      "defaultValue": 6
     },
     {
       "name": "zeta.worker-listener.enabled",
       "type": "java.lang.Boolean",
-      "description": "Enable listening for Worker HOT/COOL decisions over RabbitMQ.",
+      "description": "Enable listening for Worker HOT/COOL decisions over the transport.",
       "defaultValue": false
-    },
-    {
-      "name": "zeta.worker-listener.exchange-name",
-      "type": "java.lang.String",
-      "description": "Name of the DirectExchange for Worker decision broadcasts. Must match zeta.worker.messaging.broadcast-exchange.",
-      "defaultValue": "zeta.send.exchange"
-    },
-    {
-      "name": "zeta.worker-listener.queue-prefix",
-      "type": "java.lang.String",
-      "description": "Prefix for the per-instance Worker decision queue name.",
-      "defaultValue": "zeta.worker"
-    },
-    {
-      "name": "zeta.worker-listener.auto-startup",
-      "type": "java.lang.Boolean",
-      "description": "Whether the Worker listener container starts automatically.",
-      "defaultValue": true
     },
     {
       "name": "zeta.worker-listener.jitter-ms",
@@ -540,22 +468,10 @@
       "defaultValue": 50
     },
     {
-      "name": "zeta.worker-listener.concurrent-consumers",
-      "type": "java.lang.Integer",
-      "description": "Number of concurrent consumers for the Worker decision listener.",
-      "defaultValue": 2
-    },
-    {
       "name": "zeta.worker-listener.scheduler-pool-size",
       "type": "java.lang.Integer",
       "description": "Pool size for the Worker listener scheduler (jittered cache-update tasks).",
       "defaultValue": 4
-    },
-    {
-      "name": "zeta.worker-listener.prefetch-count",
-      "type": "java.lang.Integer",
-      "description": "AMQP prefetch count for the Worker listener.",
-      "defaultValue": 100
     },
     {
       "name": "zeta.worker-listener.max-pending-units",

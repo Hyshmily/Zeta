@@ -15,25 +15,20 @@
  */
 package io.github.hyshmily.zeta.sync;
 
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.HEADER_APP_NAME;
-import static io.github.hyshmily.zeta.constants.ZetaConstants.Amqp.HEADER_ORIGIN_NODE_ID;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.*;
 
 import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
-import io.github.hyshmily.zeta.sync.local.PutPayloadCodec;
+
+import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.transport.RecordingSyncSink;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
-import io.github.hyshmily.zeta.util.clock.StampClock;
-import java.nio.charset.StandardCharsets;
-import java.util.List;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
-import org.springframework.amqp.core.Message;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 /**
  * Tests for {@link CacheSyncPublisher} covering message sending, blank-key skipping, and
@@ -41,34 +36,34 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
  */
 class CacheSyncPublisherTest {
 
-  private RabbitTemplate rabbitTemplate;
+  private RecordingSyncSink sink;
   private CacheSyncProperties properties;
   private CacheSyncPublisher publisher;
   private final NodeIdentity identity = new NodeIdentity("test", 1L);
 
   @BeforeEach
   void setUp() {
-    rabbitTemplate = mock(RabbitTemplate.class);
+    sink = new RecordingSyncSink();
     properties = new CacheSyncProperties();
-    publisher = new CacheSyncPublisher(rabbitTemplate, properties, new PutPayloadCodec(properties), null, identity);
+    publisher = new CacheSyncPublisher(sink, properties, null, identity);
   }
 
   /**
-   * Verifies that broadcastRefresh sends a message via RabbitTemplate.
+   * Verifies that broadcastRefresh hands a message to the sync sink.
    */
   @Test
   void broadcastRefresh_shouldSendMessage() {
     publisher.broadcastRefresh("key1", 1L);
-    verify(rabbitTemplate).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).hasSize(1);
   }
 
   /**
-   * Verifies that broadcastInvalidate sends a message via RabbitTemplate.
+   * Verifies that broadcastInvalidate hands a message to the sync sink.
    */
   @Test
   void broadcastInvalidate_shouldSendMessage() {
     publisher.broadcastInvalidate("key1", 1L);
-    verify(rabbitTemplate).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).hasSize(1);
   }
 
   /**
@@ -77,12 +72,13 @@ class CacheSyncPublisherTest {
    * in both directions and the peers never converge.
    */
   @Test
-  void broadcastRefresh_shouldStampOriginNodeIdHeader() {
+  void broadcastRefresh_shouldStampTheOriginNodeAndInstance() {
     publisher.broadcastRefresh("key1", 1L);
 
-    assertThat((Long) captureSentMessage().getMessageProperties().getHeader(HEADER_ORIGIN_NODE_ID)).isEqualTo(
-      identity.nodeId()
-    );
+    WireCodec.DecodedSync decoded = RecordingSyncSink.decode(sentFrame());
+
+    assertThat(decoded.originNodeId()).isEqualTo(identity.nodeId());
+    assertThat(decoded.originInstance()).isEqualTo(identity.instanceId());
   }
 
   /**
@@ -91,7 +87,7 @@ class CacheSyncPublisherTest {
   @Test
   void broadcastRefresh_shouldSkipForBlankKey() {
     publisher.broadcastRefresh("", 1L);
-    verify(rabbitTemplate, never()).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).isEmpty();
   }
 
   /**
@@ -102,7 +98,7 @@ class CacheSyncPublisherTest {
     publisher.broadcastInvalidate("key1", 5L);
     publisher.broadcastInvalidate("key1", 3L);
     publisher.broadcastInvalidate("key1", 5L);
-    verify(rabbitTemplate).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).hasSize(1);
   }
 
   /**
@@ -111,7 +107,7 @@ class CacheSyncPublisherTest {
   @Test
   void broadcastRefresh_withNullKey_shouldSkip() {
     publisher.broadcastRefresh(null, 1L);
-    verify(rabbitTemplate, never()).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).isEmpty();
   }
 
   /** A suppressed duplicate is not a failure: the caller must not count it against the buffer. */
@@ -122,16 +118,21 @@ class CacheSyncPublisherTest {
     assertThat(publisher.sendFailures()).isZero();
   }
 
-  /** A broker failure is reported to the caller and counted by the publisher. */
+  /** A transport failure is reported to the caller and counted by the publisher. */
   @Test
   void aBrokerFailureReturnsFalseAndCounts() {
-    doThrow(new RuntimeException("broker down"))
-      .when(rabbitTemplate)
-      .send(anyString(), anyString(), any(Message.class));
+    CacheSyncPublisher failing = new CacheSyncPublisher(
+      frame -> {
+        throw new RuntimeException("broker down");
+      },
+      properties,
+      null,
+      identity
+    );
 
-    assertThat(publisher.broadcastRefresh("key1", 1L)).isFalse();
-    assertThat(publisher.broadcastPut("key2", 1L, "value".getBytes(StandardCharsets.UTF_8))).isFalse();
-    assertThat(publisher.sendFailures()).isEqualTo(2);
+    assertThat(failing.broadcastRefresh("key1", 1L)).isFalse();
+    assertThat(failing.broadcastInvalidate("key2", 1L)).isFalse();
+    assertThat(failing.sendFailures()).isEqualTo(2);
   }
 
   /**
@@ -141,7 +142,7 @@ class CacheSyncPublisherTest {
   void broadcastInvalidate_newerVersion_shouldOverrideOld() {
     publisher.broadcastInvalidate("key1", 3L);
     publisher.broadcastInvalidate("key1", 5L);
-    verify(rabbitTemplate, times(2)).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).hasSize(2);
   }
 
   /**
@@ -154,7 +155,7 @@ class CacheSyncPublisherTest {
     publisher.broadcastInvalidate("key1", 10L);
     publisher.broadcastRefresh("key1", 9L);
 
-    verify(rabbitTemplate, times(1)).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).hasSize(1);
   }
 
   @Test
@@ -162,7 +163,7 @@ class CacheSyncPublisherTest {
     publisher.broadcastInvalidate("key1", 10L);
     publisher.broadcastRefresh("key1", 11L);
 
-    verify(rabbitTemplate, times(2)).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).hasSize(2);
   }
 
   @Test
@@ -170,72 +171,73 @@ class CacheSyncPublisherTest {
     publisher.broadcastRefresh("key1", 10L);
     publisher.broadcastInvalidate("key1", 10L);
 
-    verify(rabbitTemplate, times(2)).send(anyString(), anyString(), any());
+    assertThat(sink.sent()).hasSize(2);
   }
 
   // ── Application stamping (design decisions: sync messages pattern on the sync plane) ──
 
   @Test
-  void broadcastRefresh_withAppName_shouldStampAppNameHeader() {
+  void broadcastRefresh_withAppName_shouldStampTheSender() {
     CacheSyncPublisher stamped = stampedPublisher("appA");
 
     stamped.broadcastRefresh("key1", 1L);
 
-    assertThat((String) captureSentMessage().getMessageProperties().getHeader(HEADER_APP_NAME)).isEqualTo("appA");
+    assertThat(senderAppOf(stampedSink.only())).isEqualTo("appA");
   }
 
   @Test
-  void broadcastInvalidate_withAppName_shouldStampAppNameHeader() {
+  void broadcastInvalidate_withAppName_shouldStampTheSender() {
     CacheSyncPublisher stamped = stampedPublisher("appA");
 
     stamped.broadcastInvalidate("key1", 1L);
 
-    assertThat((String) captureSentMessage().getMessageProperties().getHeader(HEADER_APP_NAME)).isEqualTo("appA");
+    assertThat(senderAppOf(stampedSink.only())).isEqualTo("appA");
   }
 
   @Test
-  void withoutAppName_shouldOmitTheHeaderForBackwardCompatibility() {
+  void withoutAppName_shouldOmitTheSender() {
     // The setUp publisher is built without an application name (null appName).
     publisher.broadcastRefresh("key1", 1L);
 
-    assertThat((String) captureSentMessage().getMessageProperties().getHeader(HEADER_APP_NAME)).isNull();
+    assertThat(senderAppOf(sentFrame())).isNull();
   }
 
-  /**
-   * Verifies the O(1) oversize short-circuit in {@code serializePutPayload}: a
-   * payload that provably cannot fit under put-max-bytes (byte[] length, or a
-   * String whose char add lower-bounds its UTF-8 wire form) degrades to a
-   * value-less REFRESH without paying the full Jackson pass. Payloads under
-   * the cap still serialize.
-   */
-  @Test
-  void serializePutPayload_oversizeSelfSizingValue_shouldShortCircuitToNull() {
-    properties.setPutMaxBytes(64);
-    // The PUT mapper snapshots the cap at construction, so a publisher must be
-    // built after the property change (there is no re-init seam).
-    CacheSyncPublisher smallCap = new CacheSyncPublisher(
-      rabbitTemplate,
-      properties,
-      new PutPayloadCodec(properties),
-      null,
-      identity
-    );
-    assertThat(smallCap.serializePutPayload(new byte[65])).isNull();
-    assertThat(smallCap.serializePutPayload("a".repeat(65))).isNull();
-    // Small payloads survive the full pipeline: byte[] inflates 4/3× in base64
-    // and a String gains its quotes, so the under-cap samples stay well clear
-    // of the exact wire-length check.
-    assertThat(smallCap.serializePutPayload(new byte[10])).isNotNull();
-    assertThat(smallCap.serializePutPayload("a".repeat(10))).isNotNull();
-  }
+  /** Sink behind the publisher built with an application name. */
+  private RecordingSyncSink stampedSink;
 
   private CacheSyncPublisher stampedPublisher(String appName) {
-    return new CacheSyncPublisher(rabbitTemplate, properties, new PutPayloadCodec(properties), appName, identity);
+    stampedSink = new RecordingSyncSink();
+    return new CacheSyncPublisher(stampedSink, properties, appName, identity);
   }
 
-  private Message captureSentMessage() {
-    ArgumentCaptor<Message> captor = ArgumentCaptor.forClass(Message.class);
-    verify(rabbitTemplate).send(anyString(), anyString(), captor.capture());
-    return captor.getValue();
+  private WireFrame sentFrame() {
+    return sink.only();
+  }
+
+  /** Reads the sender's tenant the way a receiver's gate does. */
+  private static String senderAppOf(WireFrame frame) {
+    AtomicReference<String> sender = new AtomicReference<>();
+    WireCodec.decodeSync(
+      frame,
+      app -> {
+        sender.set(app);
+        return true;
+      },
+      ""
+    );
+    return sender.get();
+  }
+
+  /** The clear-all frame names the whole table and carries no key. */
+  @Test
+  void broadcastInvalidateAll_carriesTheClearStampWithoutAKey() {
+    publisher.broadcastInvalidateAll(13L);
+
+    SyncEvent message = RecordingSyncSink.decode(sentFrame()).single();
+
+    assertThat(message).isNotNull();
+    assertThat(message.type()).isEqualTo(SyncType.INVALIDATE_ALL);
+    assertThat(message.version()).isEqualTo(13L);
+    assertThat(message.key()).isEqualTo(null);
   }
 }

@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
 import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry.WarmLoaderBinder;
+import io.github.hyshmily.zeta.policy.WarmRegistry;
 import io.github.hyshmily.zeta.policy.ZetaWarmConfigurer;
 import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.util.Internal;

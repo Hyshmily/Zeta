@@ -21,9 +21,9 @@ import static org.mockito.Mockito.mock;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
+import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
-import io.github.hyshmily.zeta.sharding.HashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import java.util.ArrayList;
@@ -54,15 +54,11 @@ class KeyReporterRoutingTest {
   private KeyReporterImpl reporter;
   private AccessCounter reporterCounter;
 
-  static class TestReportPublisher extends ReportPublisher {
+  static class TestReportPublisher implements ReportSink {
 
     final List<String> targets = new CopyOnWriteArrayList<>();
     final List<ReportMessage> messages = new CopyOnWriteArrayList<>();
     volatile int publishCount = 0;
-
-    TestReportPublisher() {
-      super(null, "test", "testApp");
-    }
 
     @Override
     public void publish(String target, ReportMessage message) {
@@ -76,7 +72,7 @@ class KeyReporterRoutingTest {
   void setUp() {
     scheduler = Executors.newSingleThreadScheduledExecutor();
     testPublisher = new TestReportPublisher();
-    ring = new HashRing(150);
+    ring = new ConsistentHashRing(150);
     healthView = new ClusterHealth(30000);
     reporter = new KeyReporterImpl(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, healthView);
     reporterCounter = new AccessCounter(

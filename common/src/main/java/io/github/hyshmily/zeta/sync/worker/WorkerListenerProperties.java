@@ -15,8 +15,7 @@
  */
 package io.github.hyshmily.zeta.sync.worker;
 
-import io.github.hyshmily.zeta.constants.ZetaConstants;
-import io.github.hyshmily.zeta.sync.AmqpConsumerProperties;
+import io.github.hyshmily.zeta.sync.ConsumerProperties;
 import io.github.hyshmily.zeta.util.Internal;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
@@ -25,26 +24,19 @@ import org.springframework.validation.annotation.Validated;
  * Configuration properties for the {@link WorkerListener} that receives hot/cool
  * decisions from the Worker cluster.
  *
- * <p>Binds to the {@code zeta.worker-listener} prefix in Spring configuration sources.
- * Each application instance creates a durable queue named
- * {@code {queuePrefix}:{instanceId}} bound to the configured direct exchange under the
- * {@code send.<appName>} routing key. The
- * exchange name must match the Worker-side {@code zeta.worker.messaging.broadcast-exchange}
- * property.
+ * <p>Binds to the {@code zeta.worker-listener} prefix in Spring configuration sources. The frames
+ * arrive on the downlink the App opened to each Worker; the Worker scopes them to this App by the
+ * tenant key it asserted at handshake.
  *
  * @see WorkerListener
  */
 @Validated
 @ConfigurationProperties(prefix = "zeta.worker-listener")
 @Internal
-public class WorkerListenerProperties extends AmqpConsumerProperties {
+public class WorkerListenerProperties extends ConsumerProperties {
 
   public WorkerListenerProperties() {
-    setExchangeName(ZetaConstants.Exchange.BROADCAST);
-    setQueuePrefix("zeta.worker");
     setJitterMs(50);
-    setConcurrentConsumers(2);
-    setPrefetchCount(100);
     setMaxPendingUnits(200_000);
   }
 }

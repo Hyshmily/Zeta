@@ -1,0 +1,294 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.transport.wire;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import io.github.hyshmily.zeta.model.DecisionKind;
+import io.github.hyshmily.zeta.model.DecisionStamp;
+import io.github.hyshmily.zeta.reporting.ReportMessage;
+
+import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.local.SyncEntry;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The wire contract of the four planes: every message survives its frame unchanged, the tenant gate
+ * sees the sender before a count can size an allocation, and a frame that contradicts its own
+ * declared structure is rejected instead of partially imported.
+ */
+class WireCodecTest {
+
+  private static final Predicate<String> ACCEPT_ALL = app -> true;
+
+  @Test
+  void aReportBatchRoundTripsWithItsCountsAndEpoch() {
+    ReportMessage original = new ReportMessage(
+      1L,
+      "order",
+      1_700_000_000_000L,
+      17L,
+      new String[] { "user:42", "user:43" },
+      new long[] { 5L, Long.MAX_VALUE },
+      2
+    );
+
+    ReportMessage decoded = WireCodec.decodeReport(WireCodec.encodeReport(original), ACCEPT_ALL);
+
+    assertThat(decoded).isNotNull();
+    assertThat(decoded.appName()).isEqualTo("order");
+    assertThat(decoded.id()).isEqualTo(1L);
+    assertThat(decoded.timestamp()).isEqualTo(1_700_000_000_000L);
+    assertThat(decoded.targetEpoch()).isEqualTo(17L);
+    assertThat(decoded.keys()).containsExactly("user:42", "user:43");
+    assertThat(decoded.counts()).containsExactly(5L, Long.MAX_VALUE);
+    assertThat(decoded.size()).isEqualTo(2);
+  }
+
+  @Test
+  void aForeignReportIsRejectedByTheGate() {
+    ReportMessage original = new ReportMessage(1L, "other", 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
+
+    assertThat(WireCodec.decodeReport(WireCodec.encodeReport(original), app -> false)).isNull();
+  }
+
+  @Test
+  void aReportWithTrailingBytesIsRejected() {
+    ReportMessage original = new ReportMessage(1L, "order", 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
+    byte[] frame = WireCodec.encodeReport(original).bytes();
+    byte[] trailing = java.util.Arrays.copyOf(frame, frame.length + 1);
+
+    assertThatThrownBy(() -> WireCodec.decodeReport(new WireFrame(trailing), ACCEPT_ALL))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("Trailing bytes");
+  }
+
+  @Test
+  void aDecisionRoundTripsItsStampAndTraceId() {
+    WorkerDecision original = new WorkerDecision(
+      3L,
+      "user:42",
+      new DecisionStamp(9L, "worker-1", 17L, DecisionKind.COOL)
+    );
+
+    WorkerDecision decoded = WireCodec.decodeDecision(decisionFrame(original, "order"), ACCEPT_ALL);
+
+    assertThat(decoded).isNotNull();
+    assertThat(decoded).isEqualTo(original);
+    assertThat(decoded.kind()).isEqualTo(DecisionKind.COOL);
+  }
+
+  @Test
+  void aDecisionFromAnotherTenantIsRejected() {
+    WorkerDecision decision = new WorkerDecision(1L, "k", new DecisionStamp(1L, "w", 1L, DecisionKind.HOT));
+
+    assertThat(WireCodec.decodeDecision(decisionFrame(decision, "order"), "other"::equals)).isNull();
+  }
+
+  @Test
+  void aNonPositiveDecisionVersionIsDroppedAtTheBoundary() {
+    WorkerDecision unorderable = new WorkerDecision(1L, "k", new DecisionStamp(0L, "w", 1L, DecisionKind.HOT));
+
+    assertThat(WireCodec.decodeDecision(decisionFrame(unorderable, "order"), ACCEPT_ALL)).isNull();
+  }
+
+  @Test
+  void anUnknownDecisionKindIsDropped() {
+    ByteWriter writer = new ByteWriter(32);
+    writer.writeByte(WireFrame.TAG_DECISION);
+    writer.writeNullableString("order");
+    writer.writeByte(9);
+    writer.writeLong(1L);
+    writer.writeLong(1L);
+    writer.writeLong(1L);
+    writer.writeNullableString("worker-1");
+    writer.writeString("k");
+
+    assertThat(WireCodec.decodeDecision(new WireFrame(writer.toByteArray()), ACCEPT_ALL)).isNull();
+  }
+
+  @Test
+  void aNullableSenderNameStaysDistinctFromAnEmptyOne() {
+    AtomicReference<String> seen = new AtomicReference<>("-");
+    WorkerDecision decision = new WorkerDecision(1L, "k", new DecisionStamp(1L, null, 0L, DecisionKind.HOT));
+    Predicate<String> observe = app -> {
+      seen.set(app);
+      return true;
+    };
+
+    WireCodec.decodeDecision(decisionFrame(decision, null), observe);
+    assertThat(seen.get()).isNull();
+
+    WireCodec.decodeDecision(decisionFrame(decision, ""), observe);
+    assertThat(seen.get()).isEmpty();
+  }
+
+  @Test
+  void aHeartbeatRoundTripsAndDropsAMissingWorkerIdentity() {
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(3L, "worker-1", 17L, true, "order");
+
+    assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
+
+    ByteWriter writer = new ByteWriter(32);
+    writer.writeByte(WireFrame.TAG_HEARTBEAT);
+    writer.writeNullableString("order");
+    writer.writeLong(1L);
+    writer.writeLong(1L);
+    writer.writeByte(1);
+    writer.writeString("   ");
+
+    assertThat(WireCodec.decodeHeartbeat(new WireFrame(writer.toByteArray()))).isNull();
+  }
+
+  @Test
+  void everySingleSyncOperationRoundTrips() {
+    for (SyncType type : List.of(
+      SyncType.INVALIDATE,
+      SyncType.REFRESH,
+      SyncType.INVALIDATE_ALL,
+      SyncType.INVALIDATE_PREFIX
+    )) {
+      String key = type == SyncType.INVALIDATE_ALL ? null : "users\u0000u-1";
+      WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, type, 11L, 5L, key);
+
+      WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+
+      assertThat(decoded).as("%s", type).isNotNull();
+      assertThat(decoded.batch()).isNull();
+      assertThat(decoded.originInstance()).isEqualTo("inst-1");
+      assertThat(decoded.originNodeId()).isEqualTo(7L);
+      SyncEvent message = decoded.single();
+      assertThat(message.type()).isEqualTo(type);
+      assertThat(message.version()).isEqualTo(5L);
+      assertThat(message.id()).isEqualTo(11L);
+      assertThat(message.key()).isEqualTo(type == SyncType.INVALIDATE_ALL ? null : key);
+    }
+  }
+
+  @Test
+  void aBatchDecodesIntoPerKeyInvalidationsAndItsHighestStamp() {
+    WireFrame frame = WireCodec.encodeSyncBatch(
+      "order",
+      "inst-1",
+      7L,
+      11L,
+      List.of(new SyncEntry("a", 7L), new SyncEntry("b", 9L))
+    );
+
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+
+    assertThat(decoded).isNotNull();
+    assertThat(decoded.single()).isNull();
+    WireCodec.ParsedSyncBatch batch = decoded.batch();
+    assertThat(batch).isNotNull();
+    assertThat(batch.maxVersion()).isEqualTo(9L);
+    assertThat(batch.entries()).extracting(SyncEvent::key).containsExactly("a", "b");
+    assertThat(batch.entries()).allMatch(entry -> entry.type() == SyncType.INVALIDATE);
+  }
+
+  @Test
+  void aBatchWithTrailingBytesIsRejectedWholesale() {
+    byte[] frame = WireCodec.encodeSyncBatch(
+      "order",
+      "inst-1",
+      7L,
+      11L,
+      List.of(new SyncEntry("a", 7L))
+    ).bytes();
+    byte[] trailing = java.util.Arrays.copyOf(frame, frame.length + 1);
+
+    assertThat(WireCodec.decodeSync(new WireFrame(trailing), ACCEPT_ALL, "inst-2")).isNull();
+  }
+
+  @Test
+  void aSelfOriginSyncIsDroppedBeforeTheOperationIsRead() {
+    WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 11L, 5L, "k");
+
+    assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-1")).isNull();
+  }
+
+  @Test
+  void aForeignSyncIsRejectedByTheGate() {
+    WireFrame frame = WireCodec.encodeSync("other", "inst-1", 7L, SyncType.INVALIDATE, 11L, 5L, "k");
+
+    assertThat(WireCodec.decodeSync(frame, "order"::equals, "inst-2")).isNull();
+  }
+
+  @Test
+  void aNonPositiveSyncVersionIsDropped() {
+    WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 11L, 0L, "k");
+
+    assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2")).isNull();
+  }
+
+  @Test
+  void anUnknownSyncTypeIsDropped() {
+    ByteWriter writer = new ByteWriter(24);
+    writer.writeByte(WireFrame.TAG_SYNC);
+    writer.writeNullableString("order");
+    writer.writeNullableString("inst-1");
+    writer.writeVarLong(7L);
+    writer.writeByte(9);
+    writer.writeLong(1L);
+
+    assertThat(WireCodec.decodeSync(new WireFrame(writer.toByteArray()), ACCEPT_ALL, "inst-2")).isNull();
+  }
+
+  @Test
+  void aTruncatedFrameIsRejectedByTheArrayBound() {
+    WireFrame truncated = new WireFrame(new byte[] { WireFrame.TAG_DECISION, 0, 1 });
+
+    assertThatThrownBy(() -> WireCodec.decodeDecision(truncated, ACCEPT_ALL)).isInstanceOf(
+      IndexOutOfBoundsException.class
+    );
+  }
+
+  @Test
+  void thePeekReadsOnlyTheRoutingFields() {
+    WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.REFRESH, 11L, 5L, "k");
+
+    WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
+
+    assertThat(route.appName()).isEqualTo("order");
+    assertThat(route.originInstance()).isEqualTo("inst-1");
+  }
+
+  @Test
+  void aFrameNeedsItsTagByte() {
+    assertThatThrownBy(() -> new WireFrame(new byte[0])).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  /** Encodes a decision frame from the decoded shape the tests build. */
+  private static WireFrame decisionFrame(WorkerDecision decision, String appName) {
+    DecisionStamp stamp = decision.stamp();
+    return WireCodec.encodeDecision(
+      decision.cacheKey(),
+      stamp.kind(),
+      stamp.decisionVersion(),
+      stamp.decisionEpoch(),
+      decision.id(),
+      stamp.decisionNodeId(),
+      appName
+    );
+  }
+}

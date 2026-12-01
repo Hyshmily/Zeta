@@ -107,7 +107,8 @@ public class ZetaSchedulingConfiguration {
       scheduleGuarded("drainExpelled", this::drainExpelled, EXPEL_DRAIN_INTERVAL_SECONDS);
     }
     if (l1Cache != null) {
-      scheduleGuarded("cleanUpExpiredEntries", this::cleanUpExpiredEntries, L1_CLEANUP_INTERVAL_SECONDS);
+      Cache<String, CacheEntry> cache = l1Cache;
+      scheduleGuarded("cleanUpExpiredEntries", () -> cleanUpExpiredEntries(cache), L1_CLEANUP_INTERVAL_SECONDS);
     }
   }
 
@@ -212,7 +213,7 @@ public class ZetaSchedulingConfiguration {
    * expiration idea — at the cost of an incremental maintenance pass every
    * interval (Caffeine maintenance is amortized O(1) per entry).
    */
-  void cleanUpExpiredEntries() {
-    l1Cache.cleanUp();
+  void cleanUpExpiredEntries(Cache<String, CacheEntry> cache) {
+    cache.cleanUp();
   }
 }

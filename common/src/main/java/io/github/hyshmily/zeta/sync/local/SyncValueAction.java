@@ -18,7 +18,7 @@ package io.github.hyshmily.zeta.sync.local;
 import java.util.Objects;
 
 /**
- * The post-resolution decision for a PUT/REFRESH: write a value, invalidate locally, or
+ * The post-resolution decision for a REFRESH value: write it, invalidate locally, or
  * leave the entry untouched. The framework still owns the version guard, the loader
  * admission re-check and the terminal hook.
  */

@@ -1,0 +1,94 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.transport.wire;
+
+import io.github.hyshmily.zeta.util.Internal;
+import java.util.Objects;
+import org.jspecify.annotations.NonNull;
+
+/**
+ * One encoded transport frame: the plane tag in {@code bytes[0]}, the plane's fields behind it.
+ *
+ * <p>The frame is the unit a transport moves and shares. A Worker fan-out hands the same instance to
+ * every session of a tenant, so the bytes are encoded once per message rather than once per
+ * receiver, and the transport never inspects anything but the tag.
+ *
+ * <p>The array is immutable by contract: it is created by a {@link WireCodec} encoder and never
+ * written again, which is what makes it safe to share across threads.
+ */
+@Internal
+public record WireFrame(byte[] bytes) {
+  /** Tag of an App-to-Worker access report. */
+  public static final byte TAG_REPORT = 1;
+
+  /** Tag of an App-to-App cache-sync message. */
+  public static final byte TAG_SYNC = 2;
+
+  /** Tag of a Worker-to-App heat decision. */
+  public static final byte TAG_DECISION = 3;
+
+  /** Tag of a Worker-to-App liveness heartbeat. */
+  public static final byte TAG_HEARTBEAT = 4;
+
+  /** One past the highest tag; the size a tag-indexed handler table needs. */
+  public static final int TAG_COUNT = 5;
+
+  /**
+   * Wraps one already-encoded frame.
+   *
+   * @param bytes the encoded frame, at least one byte, whose first byte is a plane tag
+   */
+  public WireFrame(byte[] bytes) {
+    this.bytes = Objects.requireNonNull(bytes, "bytes must not be null");
+    if (bytes.length == 0) {
+      throw new IllegalArgumentException("a wire frame needs at least its tag byte");
+    }
+  }
+
+  /**
+   * Returns the plane tag.
+   *
+   * @return the tag, one of the {@code TAG_*} constants
+   */
+  public byte tag() {
+    return bytes[0];
+  }
+
+  /**
+   * Returns the encoded frame including its tag.
+   *
+   * @return the shared array; callers must not modify it
+   */
+  @Override
+  public byte[] bytes() {
+    return bytes;
+  }
+
+  /**
+   * Returns the encoded frame length.
+   *
+   * @return the number of bytes including the tag
+   */
+  public int size() {
+    return bytes.length;
+  }
+
+  @Override
+  @NonNull
+  public String toString() {
+    return "WireFrame[tag=" + tag() + ", size=" + bytes.length + "]";
+  }
+}

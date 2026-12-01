@@ -18,30 +18,61 @@ package io.github.hyshmily.zeta.sync.local;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The wire operation of a {@link SyncMessage}, parsed once at the AMQP boundary.
+ * The wire operation of a {@link SyncEvent}.
  *
- * <p>Every downstream decision reads a predicate instead of re-comparing the header string:
+ * <p>Every downstream decision reads a predicate instead of re-comparing a value:
  * <ul>
  *   <li>{@link #isClear()} — an O(n) table/namespace sweep, the control-plane family that shares
  *       one dispatcher channel and bypasses the global payload budget.</li>
  *   <li>{@link #isControl()} — an O(1) removal or clear that must survive a value-payload storm;
  *       it bypasses the global pending budget without leaving the per-key ordered channel.</li>
- *   <li>{@link #isValue()} — the operation carries a value path (PUT or REFRESH), the only two
- *       operations that decode a payload or run a loader read.</li>
+ *   <li>{@link #isValue()} — the operation carries a value path ({@link #REFRESH}), the only
+ *       operation that runs a loader read.</li>
  *   <li>{@link #needsJitter()} — the operation runs a cluster-loader read and must be spread
  *       across peers.</li>
  * </ul>
  *
- * <p>The enum name is the wire value; {@link #parse(Object)} is the one place the header value
- * becomes an operation.
+ * <p>Each constant carries its own {@link #wireCode()} so the byte on the wire is independent of
+ * the declaration order; {@link #fromWire(byte)} is the one place that byte becomes an operation.
  */
 public enum SyncType {
-  INVALIDATE,
-  REFRESH,
-  PUT,
-  INVALIDATE_ALL,
-  INVALIDATE_PREFIX,
-  INVALIDATE_BATCH;
+  INVALIDATE(1),
+  REFRESH(2),
+  INVALIDATE_ALL(3),
+  INVALIDATE_PREFIX(4),
+  INVALIDATE_BATCH(5);
+
+  private final byte wireCode;
+
+  SyncType(int wireCode) {
+    this.wireCode = (byte) wireCode;
+  }
+
+  /**
+   * Returns the byte that names this operation on the wire.
+   *
+   * @return the wire code, unique within the enum
+   */
+  public byte wireCode() {
+    return wireCode;
+  }
+
+  /**
+   * Resolves the operation a frame's type byte names.
+   *
+   * @param code the received byte
+   * @return the operation, or {@code null} for a byte this version does not define
+   */
+  public static @Nullable SyncType fromWire(byte code) {
+    return switch (code) {
+      case 1 -> INVALIDATE;
+      case 2 -> REFRESH;
+      case 3 -> INVALIDATE_ALL;
+      case 4 -> INVALIDATE_PREFIX;
+      case 5 -> INVALIDATE_BATCH;
+      default -> null;
+    };
+  }
 
   /** Whether applying the operation sweeps the cache table or a key namespace. */
   public boolean isClear() {
@@ -53,9 +84,9 @@ public enum SyncType {
     return this == INVALIDATE || isClear();
   }
 
-  /** Whether the operation carries a value path: a PUT payload or a peer REFRESH reload. */
+  /** Whether the operation carries a value path: a peer REFRESH reload. */
   public boolean isValue() {
-    return this == PUT || this == REFRESH;
+    return this == REFRESH;
   }
 
   /** Whether applying the operation may run a cluster-loader read. */
@@ -64,41 +95,12 @@ public enum SyncType {
   }
 
   /**
-   * The receive-side tie-break rank at one data version: INVALIDATE outranks PUT, and PUT outranks
-   * REFRESH. The publisher claim and the batch reducer share this order.
+   * The receive-side tie-break rank at one data version: INVALIDATE outranks REFRESH. The publisher
+   * claim and the batch reducer share this order.
    *
    * @return the rank; a non-key type ranks below every key operation
    */
   public int priority() {
-    return switch (this) {
-      case INVALIDATE -> 2;
-      case PUT -> 1;
-      default -> 0;
-    };
-  }
-
-  /** The wire value written to the AMQP type header. */
-  public String code() {
-    return name();
-  }
-
-  /**
-   * Parses the AMQP type header.
-   *
-   * @param header the header value; may be {@code null} or any non-text type
-   * @return the matching operation, or {@code null} for an unknown value
-   */
-  public static @Nullable SyncType parse(@Nullable Object header) {
-    return header instanceof CharSequence value
-      ? switch (value.toString()) {
-          case "INVALIDATE" -> INVALIDATE;
-          case "REFRESH" -> REFRESH;
-          case "PUT" -> PUT;
-          case "INVALIDATE_ALL" -> INVALIDATE_ALL;
-          case "INVALIDATE_PREFIX" -> INVALIDATE_PREFIX;
-          case "INVALIDATE_BATCH" -> INVALIDATE_BATCH;
-          default -> null;
-        }
-      : null;
+    return this == INVALIDATE ? 1 : 0;
   }
 }

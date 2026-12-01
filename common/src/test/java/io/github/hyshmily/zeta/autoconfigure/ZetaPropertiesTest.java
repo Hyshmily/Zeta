@@ -91,7 +91,7 @@ class ZetaPropertiesTest {
 
   /**
    * The breaker divides its window into buckets; {@code windowTimeMs < windowBuckets} would
-   * otherwise survive binding and fail at the first {@code SlidingWindowBreaker} construction.
+   * otherwise survive binding and fail at the first {@code CircuitBreaker} construction.
    */
   @Test
   void circuitBreakerWindowGeometryIsValidated() {
@@ -147,7 +147,6 @@ class ZetaPropertiesTest {
   @Test
   void heartbeat_shouldHaveDefaultValues() {
     ZetaProperties p = props();
-    assertThat(p.getHeartbeat().getExchangeName()).isEqualTo(ZetaConstants.Exchange.HEARTBEAT);
     assertThat(p.getHeartbeat().getTimeoutMs()).isEqualTo(10000);
     assertThat(p.getHeartbeat().getMinAliveWorkers()).isEqualTo(0);
   }

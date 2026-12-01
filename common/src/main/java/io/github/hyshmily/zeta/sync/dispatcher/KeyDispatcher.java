@@ -20,7 +20,6 @@ import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -80,7 +79,6 @@ public class KeyDispatcher<T> implements AutoCloseable {
    * @param jitterMs              upper bound in milliseconds for random first-cycle delay
    *                              ({@code <= 0} disables jitter)
    * @throws IllegalArgumentException if {@code maxGlobalPendingUnits < 1}
-   * @throws NullPointerException     if {@code executor}, {@code name}, or {@code consumer} is {@code null}
    */
   public KeyDispatcher(
     ScheduledExecutorService executor,
@@ -112,7 +110,6 @@ public class KeyDispatcher<T> implements AutoCloseable {
    * @param jitterMs              upper bound in milliseconds for random first-cycle delay
    *                              ({@code <= 0} disables jitter)
    * @throws IllegalArgumentException if any capacity or budget bound is less than {@code 1}
-   * @throws NullPointerException     if {@code executor}, {@code name}, or {@code consumer} is {@code null}
    */
   public KeyDispatcher(
     ScheduledExecutorService executor,
@@ -123,9 +120,9 @@ public class KeyDispatcher<T> implements AutoCloseable {
     long maxGlobalPendingUnits,
     long jitterMs
   ) {
-    this.name = Objects.requireNonNull(name, "name must not be null");
-    this.executor = Objects.requireNonNull(executor, "executor must not be null");
-    this.consumer = Objects.requireNonNull(consumer, "consumer must not be null");
+    this.name = name;
+    this.executor = executor;
+    this.consumer = consumer;
     if (maxQueuePerKey < 1) {
       throw new IllegalArgumentException("maxQueuePerKey must be >= 1, got " + maxQueuePerKey);
     }
@@ -155,7 +152,6 @@ public class KeyDispatcher<T> implements AutoCloseable {
    * @param jitter {@code true} to apply start-jitter delay when spawning a new key worker
    * @return {@code true} if accepted; {@code false} if closed, rejected by capacity limits, or
    *         refused by the executor
-   * @throws NullPointerException if {@code key} or {@code task} is {@code null}
    */
   public boolean submit(Object key, T task, int weight, boolean jitter) {
     return submit(key, task, weight, jitter, false);
@@ -169,7 +165,6 @@ public class KeyDispatcher<T> implements AutoCloseable {
    * @param task the control task to enqueue
    * @return {@code true} if accepted; {@code false} if closed, per-key queue full, or refused by
    *         the executor
-   * @throws NullPointerException if {@code key} or {@code task} is {@code null}
    */
   public boolean submitControl(Object key, T task) {
     return submit(key, task, 1, false, true);
@@ -204,8 +199,6 @@ public class KeyDispatcher<T> implements AutoCloseable {
    * @return {@code true} if accepted
    */
   private boolean submit(Object key, T task, int weight, boolean jitter, boolean control) {
-    Objects.requireNonNull(key, "key must not be null");
-    Objects.requireNonNull(task, "task must not be null");
     if (closed) {
       return false;
     }

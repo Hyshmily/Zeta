@@ -1,0 +1,429 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.transport.wire;
+
+import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.invalidCacheKey;
+
+import io.github.hyshmily.zeta.model.DecisionKind;
+import io.github.hyshmily.zeta.model.DecisionStamp;
+import io.github.hyshmily.zeta.reporting.ReportMessage;
+import io.github.hyshmily.zeta.sync.local.SyncEntry;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
+import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.util.Internal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.function.Predicate;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * The one encoder and decoder of the four planes' frames.
+ *
+ * <p>Every frame starts with its {@link WireFrame#tag()} and the sender's application name, which is
+ * a nullable string so an unlabelled sender stays decodable. The tenant gate runs inside the decoder
+ * immediately after that name is read and before any array is sized from the frame: a foreign
+ * application's batch is dropped without allocating the keys and counts it claims.
+ *
+ * <p>Fields are ordered so a frame that must be rejected is rejected before the work: a decision
+ * carries its version ahead of the key, a report carries its entry count ahead of the entries, and a
+ * sync batch carries its count ahead of them. Decoding is unchecked past the declared fields — a
+ * truncated frame throws and is dropped by the transport's single guard.
+ */
+@Internal
+public final class WireCodec {
+
+  private WireCodec() {}
+
+  /**
+   * Encodes one report batch.
+   *
+   * <p>Layout: {@code [tag][appName][id][timestamp][targetEpoch][size]([key][count])*size}.
+   *
+   * @param message the batch
+   * @return the frame
+   */
+  public static WireFrame encodeReport(ReportMessage message) {
+    int size = message.size();
+    ByteWriter writer = new ByteWriter(24 + message.appName().length() + size * 16);
+    writer.writeByte(WireFrame.TAG_REPORT);
+    writer.writeString(message.appName());
+    writer.writeLong(message.id());
+    writer.writeLong(message.timestamp());
+    writer.writeLong(message.targetEpoch());
+    writer.writeVarInt(size);
+    String[] keys = message.keys();
+    long[] counts = message.counts();
+    for (int i = 0; i < size; i++) {
+      writer.writeString(keys[i]);
+      writer.writeVarLong(counts[i]);
+    }
+    return new WireFrame(writer.toByteArray());
+  }
+
+  /**
+   * Decodes one report batch, applying the tenant gate before the batch's arrays are allocated.
+   *
+   * @param frame      the report frame
+   * @param acceptApp  the tenant gate, applied to the sender's application name
+   * @return the batch, or {@code null} when the gate refuses the sender
+   * @throws IllegalArgumentException when the declared entry count cannot fit the frame or the frame
+   *                                  carries bytes past its entries
+   */
+  public static @Nullable ReportMessage decodeReport(WireFrame frame, Predicate<@Nullable String> acceptApp) {
+    ByteReader reader = body(frame);
+    String appName = reader.readString();
+    if (!acceptApp.test(appName)) {
+      return null;
+    }
+    long id = reader.readLong();
+    long timestamp = reader.readLong();
+    long targetEpoch = reader.readLong();
+    int size = reader.readVarInt();
+    // Each entry needs at least a one-byte key length and a one-byte count varint; the key itself may
+    // be empty, so two bytes is the wire format's true minimum per entry.
+    if (size < 0 || size > reader.remaining() / 2) {
+      throw new IllegalArgumentException("Malformed report entry count: " + size);
+    }
+    String[] keys = new String[size];
+    long[] counts = new long[size];
+    for (int i = 0; i < size; i++) {
+      keys[i] = reader.readString();
+      counts[i] = reader.readVarLong();
+    }
+    requireFullyConsumed(reader, "report");
+    return new ReportMessage(id, appName, timestamp, targetEpoch, keys, counts, size);
+  }
+
+  /**
+   * Encodes one heat decision.
+   *
+   * <p>Layout: {@code [tag][appName][kind][version][epoch][messageId][nodeId][cacheKey]}. The flat
+   * parameters mirror that layout, so the Worker's broadcaster encodes a decision without building
+   * a decision/stamp pair first.
+   *
+   * @param cacheKey the decided key
+   * @param kind     the decision operation
+   * @param version  the causal decision version
+   * @param epoch    the deciding Worker's epoch
+   * @param id       the message trace id
+   * @param nodeId   the deciding Worker's node id, or {@code null}
+   * @param appName  the sending Worker's tenant, or {@code null} when it declares none
+   * @return the frame
+   */
+  public static WireFrame encodeDecision(
+    String cacheKey,
+    DecisionKind kind,
+    long version,
+    long epoch,
+    long id,
+    @Nullable String nodeId,
+    @Nullable String appName
+  ) {
+    ByteWriter writer = new ByteWriter(40 + cacheKey.length());
+    writer.writeByte(WireFrame.TAG_DECISION);
+    writer.writeNullableString(appName);
+    writer.writeByte(kind.wireCode());
+    writer.writeLong(version);
+    writer.writeLong(epoch);
+    writer.writeLong(id);
+    writer.writeNullableString(nodeId);
+    writer.writeString(cacheKey);
+    return new WireFrame(writer.toByteArray());
+  }
+
+  /**
+   * Decodes one heat decision.
+   *
+   * <p>Serves as the decision plane's validation boundary: an unknown kind and a non-positive
+   * version are dropped here, ahead of the key, so downstream handlers only observe positive,
+   * orderable stamps.
+   *
+   * @param frame     the decision frame
+   * @param acceptApp the tenant gate, applied to the sender's application name
+   * @return the decision, or {@code null} when the gate refuses the sender or the frame is unusable
+   */
+  public static @Nullable WorkerDecision decodeDecision(WireFrame frame, Predicate<@Nullable String> acceptApp) {
+    ByteReader reader = body(frame);
+    if (!acceptApp.test(reader.readNullableString())) {
+      return null;
+    }
+    DecisionKind kind = DecisionKind.fromWire(reader.readByte());
+    if (kind == null) {
+      return null;
+    }
+    long version = reader.readLong();
+    if (version <= 0L) {
+      return null;
+    }
+    long epoch = reader.readLong();
+    long id = reader.readLong();
+    String nodeId = reader.readNullableString();
+    String cacheKey = reader.readString();
+    if (invalidCacheKey(cacheKey)) {
+      return null;
+    }
+    return new WorkerDecision(id, cacheKey, new DecisionStamp(version, nodeId, epoch, kind));
+  }
+
+  /**
+   * Encodes one heartbeat.
+   *
+   * <p>Layout: {@code [tag][appName][messageId][epoch][ready][workerId]}.
+   *
+   * @param message the heartbeat
+   * @return the frame
+   */
+  public static WireFrame encodeHeartbeat(WorkerHeartbeatMessage message) {
+    ByteWriter writer = new ByteWriter(28 + message.workerId().length());
+    writer.writeByte(WireFrame.TAG_HEARTBEAT);
+    writer.writeNullableString(message.appName());
+    writer.writeLong(message.id());
+    writer.writeLong(message.epoch());
+    writer.writeByte(message.readyToServe() ? 1 : 0);
+    writer.writeString(message.workerId());
+    return new WireFrame(writer.toByteArray());
+  }
+
+  /**
+   * Decodes one heartbeat. A heartbeat without a Worker identity is dropped: an empty id would enter
+   * the health table and the hash ring as a Worker that cannot exist.
+   *
+   * @param frame the heartbeat frame
+   * @return the heartbeat, or {@code null} when its Worker identity is missing
+   */
+  public static @Nullable WorkerHeartbeatMessage decodeHeartbeat(WireFrame frame) {
+    ByteReader reader = body(frame);
+    String appName = reader.readNullableString();
+    long id = reader.readLong();
+    long epoch = reader.readLong();
+    boolean ready = reader.readByte() != 0;
+    String workerId = reader.readString();
+    return workerId.isBlank() ? null : new WorkerHeartbeatMessage(id, workerId, epoch, ready, appName);
+  }
+
+  /**
+   * The two routing fields of a sync frame, read without decoding the operation behind them.
+   *
+   * @param appName        the sender's tenant, or {@code null}
+   * @param originInstance the publishing instance, or {@code null}
+   */
+  public record SyncRoute(@Nullable String appName, @Nullable String originInstance) {}
+
+  /**
+   * Per-key invalidations decomposed from one batch frame and the frame's highest stamp.
+   *
+   * @param entries    non-empty list of per-key {@link SyncType#INVALIDATE} events
+   * @param maxVersion the highest entry version
+   */
+  public record ParsedSyncBatch(List<SyncEvent> entries, long maxVersion) {}
+
+  /**
+   * One decoded sync frame: exactly one of {@code single} and {@code batch} is non-null.
+   *
+   * @param originInstance the publishing instance, or {@code null}
+   * @param originNodeId   the publishing instance's data-version node id
+   * @param single         the single-key or clear operation
+   * @param batch          the decomposed multi-key invalidation
+   */
+  public record DecodedSync(
+    @Nullable String originInstance,
+    long originNodeId,
+    @Nullable SyncEvent single,
+    @Nullable ParsedSyncBatch batch
+  ) {}
+
+  /**
+   * Encodes one single-key or clear operation.
+   *
+   * <p>Layout: {@code [tag][appName][originInstance][originNodeId][type][messageId][version]} plus
+   * the key for every type except {@link SyncType#INVALIDATE_ALL}, whose target is the whole table.
+   *
+   * @param appName        the sender's tenant, or {@code null}
+   * @param originInstance the publishing instance
+   * @param originNodeId   the publisher's data-version node id
+   * @param type           the operation
+   * @param id             the message trace id
+   * @param version        the positive data version
+   * @param key            the physical key or prefix; ignored for {@code INVALIDATE_ALL}
+   * @return the frame
+   */
+  public static WireFrame encodeSync(
+    @Nullable String appName,
+    String originInstance,
+    long originNodeId,
+    SyncType type,
+    long id,
+    long version,
+    @Nullable String key
+  ) {
+    ByteWriter writer = new ByteWriter(48 + (key == null ? 0 : key.length()));
+    writeSyncHead(writer, appName, originInstance, originNodeId, type, id);
+    writer.writeLong(version);
+    if (type != SyncType.INVALIDATE_ALL) {
+      writer.writeString(Objects.requireNonNull(key, "a non-clear sync frame carries a key"));
+    }
+    return new WireFrame(writer.toByteArray());
+  }
+
+  /**
+   * Encodes one multi-key invalidation.
+   *
+   * <p>Layout: the sync head with type {@link SyncType#INVALIDATE_BATCH}, then an entry count and
+   * per entry the key and its version.
+   *
+   * @param appName        the sender's tenant, or {@code null}
+   * @param originInstance the publishing instance
+   * @param originNodeId   the publisher's data-version node id
+   * @param id             the message trace id
+   * @param entries        the non-empty chunk, at most {@link SyncEntry#MAX_BATCH_ENTRIES} long
+   * @return the frame
+   */
+  public static WireFrame encodeSyncBatch(
+    @Nullable String appName,
+    String originInstance,
+    long originNodeId,
+    long id,
+    List<SyncEntry> entries
+  ) {
+    ByteWriter writer = new ByteWriter(48 + entries.size() * 28);
+    writeSyncHead(writer, appName, originInstance, originNodeId, SyncType.INVALIDATE_BATCH, id);
+    writer.writeVarInt(entries.size());
+    for (SyncEntry entry : entries) {
+      writer.writeString(entry.key());
+      writer.writeLong(entry.version());
+    }
+    return new WireFrame(writer.toByteArray());
+  }
+
+  /**
+   * Reads only the two routing fields, for a relay that forwards the frame unchanged.
+   *
+   * @param frame the sync frame
+   * @return the tenant and the publishing instance
+   */
+  public static SyncRoute peekSyncRoute(WireFrame frame) {
+    ByteReader reader = body(frame);
+    return new SyncRoute(reader.readNullableString(), reader.readNullableString());
+  }
+
+  /**
+   * Decodes one sync frame.
+   *
+   * <p>Applies the tenant gate and the self-origin drop before the operation is read, then decodes
+   * either the batch into per-key invalidations or the single operation, straight into the
+   * {@link SyncEvent} the policy plane consumes. A batch whose declared count is out of range, whose
+   * entries are all unusable, or which leaves bytes behind is rejected whole: a receiver that
+   * disagrees with the sender about the entry count must not import part of a batch.
+   *
+   * @param frame          the sync frame
+   * @param acceptApp      the tenant gate, applied to the sender's application name
+   * @param selfInstanceId this instance's id, whose own fan-out echo is dropped
+   * @return the decoded frame, or {@code null} when it is filtered out or unusable
+   */
+  public static @Nullable DecodedSync decodeSync(
+    WireFrame frame,
+    Predicate<@Nullable String> acceptApp,
+    String selfInstanceId
+  ) {
+    ByteReader reader = body(frame);
+    if (!acceptApp.test(reader.readNullableString())) {
+      return null;
+    }
+    String origin = reader.readNullableString();
+    if (selfInstanceId.equals(origin)) {
+      return null;
+    }
+    long originNodeId = reader.readVarLong();
+    SyncType type = SyncType.fromWire(reader.readByte());
+    if (type == null) {
+      return null;
+    }
+    long id = reader.readLong();
+    if (type == SyncType.INVALIDATE_BATCH) {
+      return decodeBatch(reader, origin, originNodeId, id);
+    }
+
+    long version = reader.readLong();
+    if (version <= 0L) {
+      return null;
+    }
+    String key = type == SyncType.INVALIDATE_ALL ? null : reader.readString();
+    if (key != null && invalidCacheKey(key)) {
+      return null;
+    }
+    return new DecodedSync(origin, originNodeId, new SyncEvent(id, key, type, version), null);
+  }
+
+  private static @Nullable DecodedSync decodeBatch(
+    ByteReader reader,
+    @Nullable String origin,
+    long originNodeId,
+    long id
+  ) {
+    int count = reader.readVarInt();
+    if (count <= 0 || count > SyncEntry.MAX_BATCH_ENTRIES) {
+      return null;
+    }
+    List<SyncEvent> entries = new ArrayList<>(count);
+    long maxVersion = 0L;
+    for (int i = 0; i < count; i++) {
+      String key = reader.readString();
+      long version = reader.readLong();
+      if (!invalidCacheKey(key) && version > 0L) {
+        entries.add(new SyncEvent(id, key, SyncType.INVALIDATE, version));
+        maxVersion = Math.max(maxVersion, version);
+      }
+    }
+    if (entries.isEmpty() || reader.remaining() != 0) {
+      return null;
+    }
+    return new DecodedSync(origin, originNodeId, null, new ParsedSyncBatch(entries, maxVersion));
+  }
+
+  private static void writeSyncHead(
+    ByteWriter writer,
+    @Nullable String appName,
+    String originInstance,
+    long originNodeId,
+    SyncType type,
+    long id
+  ) {
+    writer.writeByte(WireFrame.TAG_SYNC);
+    writer.writeNullableString(appName);
+    writer.writeNullableString(originInstance);
+    writer.writeVarLong(originNodeId);
+    writer.writeByte(type.wireCode());
+    writer.writeLong(id);
+  }
+
+  private static ByteReader body(WireFrame frame) {
+    byte[] bytes = frame.bytes();
+    return new ByteReader(bytes, 1, bytes.length);
+  }
+
+  /**
+   * Rejects a count-driven frame that leaves bytes behind: the count and the payload disagree, so
+   * importing the declared prefix would silently discard traffic.
+   */
+  private static void requireFullyConsumed(ByteReader reader, String plane) {
+    if (reader.remaining() != 0) {
+      throw new IllegalArgumentException("Trailing bytes in " + plane + " frame");
+    }
+  }
+}

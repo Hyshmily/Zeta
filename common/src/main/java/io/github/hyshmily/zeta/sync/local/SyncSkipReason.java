@@ -29,9 +29,6 @@ public enum SyncSkipReason {
   /** A REFRESH loader returned no cacheable value. */
   VALUE_NOT_FOUND,
 
-  /** A PUT payload could not be decoded. */
-  PAYLOAD_UNREADABLE,
-
   /** The loader's {@code isCacheable} declined the resolved or policy-supplied value. */
   VALUE_DECLINED_BY_LOADER,
 

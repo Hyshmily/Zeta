@@ -105,23 +105,6 @@ class KeyDispatcherTest {
       .hasMessageContaining("maxGlobalPendingUnits");
   }
 
-  @Test
-  void constructorRejectsANullConsumer() {
-    assertThatThrownBy(() -> new KeyDispatcher<Runnable>(executor, "bad", null, 1, 1, 100, 0))
-      .isInstanceOf(NullPointerException.class)
-      .hasMessageContaining("consumer");
-  }
-
-  @Test
-  void submit_nullKeyOrTask_shouldRejectBeforeAdmission() {
-    assertThatThrownBy(() -> dispatcher.submit(null, () -> {}, 1, false))
-      .isInstanceOf(NullPointerException.class)
-      .hasMessageContaining("key");
-    assertThatThrownBy(() -> dispatcher.submit("key", null, 1, false))
-      .isInstanceOf(NullPointerException.class)
-      .hasMessageContaining("task");
-  }
-
   /**
    * A submission near {@link Long#MAX_VALUE} must not overflow the budget comparison into a
    * negative number, which would turn a full dispatcher into an accepting one for the next

@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.reporting;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -30,9 +29,9 @@ import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
-import io.github.hyshmily.zeta.sharding.HashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.transport.ReportSink;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
@@ -60,15 +59,11 @@ class KeyReporterTest {
   private KeyReporterImpl reporter;
   private AccessCounter reporterCounter;
 
-  static class TestReportPublisher extends ReportPublisher {
+  static class TestReportPublisher implements ReportSink {
 
     final List<String> targets = new CopyOnWriteArrayList<>();
     final List<ReportMessage> messages = new CopyOnWriteArrayList<>();
     volatile int publishCount = 0;
-
-    TestReportPublisher() {
-      super(null, "test", "testApp");
-    }
 
     @Override
     public void publish(String target, ReportMessage message) {
@@ -82,7 +77,7 @@ class KeyReporterTest {
   void setUp() {
     scheduler = Executors.newSingleThreadScheduledExecutor();
     testPublisher = new TestReportPublisher();
-    ring = new HashRing(150);
+    ring = new ConsistentHashRing(150);
     healthView = new ClusterHealth(30000);
     reporter = new KeyReporterImpl(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, healthView);
     reporterCounter = new AccessCounter(
@@ -151,19 +146,6 @@ class KeyReporterTest {
     reporter.start();
     reporter.start();
     assertThat(reporter.dispatcherStats().depth()).isNotNegative();
-  }
-
-  @Test
-  void constructorRejectsInvalidBounds() {
-    assertThatThrownBy(() -> new KeyReporterImpl(testPublisher, "app", 0, 0, 1, ring, healthView))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("queueCapacity");
-    assertThatThrownBy(() -> new KeyReporterImpl(testPublisher, "app", 1, -1, 1, ring, healthView))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("queueOfferTimeoutMs");
-    assertThatThrownBy(() -> new KeyReporterImpl(testPublisher, "app", 1, 0, 0, ring, healthView))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("consumerCount");
   }
 
   /**
@@ -239,13 +221,7 @@ class KeyReporterTest {
     record(reporterCounter, "agg-key");
     record(reporterCounter, "agg-key");
     awaitPublish(1);
-    long total = testPublisher.messages
-      .stream()
-      .flatMap(m -> m.counts().entrySet().stream())
-      .filter(e -> e.getKey().equals("agg-key"))
-      .mapToLong(Map.Entry::getValue)
-      .sum();
-    assertThat(total).isEqualTo(3);
+    assertThat(totalFor("agg-key")).isEqualTo(3);
   }
 
   @Test
@@ -259,10 +235,7 @@ class KeyReporterTest {
     long deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS;
     boolean allSeen = false;
     while (System.currentTimeMillis() < deadline) {
-      Map<String, Long> merged = testPublisher.messages
-        .stream()
-        .flatMap(m -> m.counts().entrySet().stream())
-        .collect(java.util.stream.Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, Long::sum));
+      Map<String, Long> merged = mergedCounts();
       if (merged.containsKey("key-x") && merged.containsKey("key-y")) {
         allSeen = true;
         break;
@@ -347,11 +320,7 @@ class KeyReporterTest {
     boolean allSeen = false;
     long total = 0L;
     while (System.currentTimeMillis() < deadline) {
-      total = testPublisher.messages
-        .stream()
-        .flatMap(m -> m.counts().values().stream())
-        .mapToLong(Long::longValue)
-        .sum();
+      total = totalCounts();
       if (total >= 100) {
         allSeen = true;
         break;
@@ -463,5 +432,40 @@ class KeyReporterTest {
     Field f = KeyReporterImpl.class.getDeclaredField("unroutableDropCounter");
     f.setAccessible(true);
     return (AtomicLong) f.get(reporter);
+  }
+
+  /** Sums every published count of {@code key} across the batches the sink saw. */
+  private long totalFor(String key) {
+    long total = 0L;
+    for (ReportMessage message : testPublisher.messages) {
+      for (int i = 0; i < message.size(); i++) {
+        if (key.equals(message.keys()[i])) {
+          total += message.counts()[i];
+        }
+      }
+    }
+    return total;
+  }
+
+  /** Merges the published batches into one key-count map, for presence assertions. */
+  private Map<String, Long> mergedCounts() {
+    Map<String, Long> merged = new java.util.HashMap<>();
+    for (ReportMessage message : testPublisher.messages) {
+      for (int i = 0; i < message.size(); i++) {
+        merged.merge(message.keys()[i], message.counts()[i], Long::sum);
+      }
+    }
+    return merged;
+  }
+
+  /** Sums every published count, for the no-loss assertion. */
+  private long totalCounts() {
+    long total = 0L;
+    for (ReportMessage message : testPublisher.messages) {
+      for (int i = 0; i < message.size(); i++) {
+        total += message.counts()[i];
+      }
+    }
+    return total;
   }
 }
