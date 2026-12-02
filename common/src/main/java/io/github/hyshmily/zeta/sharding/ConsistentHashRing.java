@@ -19,15 +19,14 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.Hashes;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
-import lombok.Getter;
-import lombok.extern.slf4j.Slf4j;
-import org.jspecify.annotations.Nullable;
-
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import lombok.Getter;
+import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Consistent hash ring for Worker shard routing, backed by sorted arrays for O(log n + k) lookups
@@ -97,8 +96,14 @@ public class ConsistentHashRing {
 
   /**
    * @param virtualNodeCount replicas per physical node
+   * @throws IllegalArgumentException when the count is not positive: a ring with no virtual node
+   *                                  cannot route anything, and the failure belongs to the
+   *                                  configuration that produced it
    */
   public ConsistentHashRing(int virtualNodeCount) {
+    if (virtualNodeCount <= 0) {
+      throw new IllegalArgumentException("virtualNodeCount must be > 0, got " + virtualNodeCount);
+    }
     this.virtualNodeCount = virtualNodeCount;
   }
 
@@ -336,6 +341,8 @@ public class ConsistentHashRing {
       return ring.live;
     }
 
+    RingState rebuilt;
+    RingState previous;
     synchronized (this) {
       ring = state();
       // Always re-read under the monitor: another caller may have published a newer alive set
@@ -347,9 +354,18 @@ public class ConsistentHashRing {
         return ring.live;
       }
       RingState next = applyRebuild(alive);
-      log.info("Ring rebuilt: {} -> {} workers [{}]", ring.live.size(), alive.size(), truncateNodeIds(next.nodes));
-      return next.live;
+      rebuilt = next;
+      previous = ring;
     }
+    // Logged outside the monitor: the rebuild log is per membership change, and a blocking appender
+    // must not hold the lock every routed key's refresh takes.
+    log.info(
+      "Ring rebuilt: {} -> {} workers [{}]",
+      previous.live.size(),
+      rebuilt.live.size(),
+      truncateNodeIds(rebuilt.nodes)
+    );
+    return rebuilt.live;
   }
 
   /**
@@ -385,15 +401,15 @@ public class ConsistentHashRing {
   }
 
   /**
-   * Compute a 32-bit avalanche-mixed hash of the given string. The ring hashes
-   * every reported key on the reporter's flush path, so {@link String#hashCode()}
-   * (cached, allocation-free) is passed through the Murmur3 finalizer instead of
-   * a full digest (design decisions: topology).
+   * Compute a 32-bit ring position for the given key. The full string is hashed with the 64-bit
+   * FNV-1a seed and then folded to 32 bits, so two keys that collide in
+   * {@link String#hashCode()} still land on different ring positions; a cached 32-bit hash would
+   * hand both to the same Worker for the whole life of the ring.
    *
    * @param key the string to hash; must not be {@code null}
    * @return the hash value (may be negative)
    */
   private static int hash(String key) {
-    return Hashes.mix32(key.hashCode());
+    return Long.hashCode(Hashes.mix64(key));
   }
 }

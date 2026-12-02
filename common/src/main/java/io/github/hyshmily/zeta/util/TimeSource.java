@@ -19,6 +19,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.concurrent.atomic.AtomicLong;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -76,6 +77,13 @@ public final class TimeSource {
    */
   private static volatile long currentMillis = ~System.currentTimeMillis();
 
+  /**
+   * Monotonic anchor of the last fallback advance. Every fallback read measures its elapsed budget
+   * from this instant, so concurrent readers share one slew ramp instead of each granting itself a
+   * fresh 2x step.
+   */
+  private static final AtomicLong lastFallbackNanos = new AtomicLong(BOOT_NANO);
+
   /** Synthetic wall-clock offset for tests; always {@code 0} in production. */
   private static volatile long wallOffsetMs = 0L;
 
@@ -109,11 +117,42 @@ public final class TimeSource {
    */
   public static long currentTimeMillis() {
     long cached = currentMillis;
-    if (cached > 0L) {
-      return cached;
+    return cached > 0L ? cached : fallbackCurrentTimeMillis(cached);
+  }
+
+  /**
+   * Advances the stopped-state floor for one read and publishes it.
+   *
+   * <p>The budget is measured from the shared anchor and applied through
+   * {@link #advanceRawFloor}, which caps a jump at twice the elapsed time. Without both, every
+   * concurrent caller compared the wall clock against the same stale floor and each published its
+   * own 2x step, so sixteen threads produced a 32x ramp — and a floor written by one caller could
+   * sit below the one another caller had just published, moving the clock backwards.
+   *
+   * @param cached the stopped encoding read before this call, {@code ~rawFloor}
+   * @return a positive wall-clock reading, never below the previous floor
+   */
+  private static long fallbackCurrentTimeMillis(long cached) {
+    long wallNow = System.currentTimeMillis();
+    long nowNanos = System.nanoTime();
+    for (;;) {
+      long prevNanos = lastFallbackNanos.get();
+      long elapsedMs = Math.max(0L, (nowNanos - prevNanos) / NANOS_PER_MILLI);
+      long rawFloor = ~cached;
+      long nextFloor = advanceRawFloor(rawFloor, wallNow, elapsedMs);
+      if (nextFloor <= rawFloor) {
+        return Math.max(1L, rawFloor + wallOffsetMs);
+      }
+      if (CURRENT_MILLIS.compareAndSet(cached, ~nextFloor)) {
+        lastFallbackNanos.compareAndSet(prevNanos, nowNanos);
+        return Math.max(1L, nextFloor + wallOffsetMs);
+      }
+      long latest = currentMillis;
+      if (latest > 0L) {
+        return latest;
+      }
+      cached = latest;
     }
-    // Stopped encoding: ~cached holds the raw floor before applying any test offset.
-    return Math.max(~cached, System.currentTimeMillis()) + wallOffsetMs;
   }
 
   /**
@@ -266,25 +305,36 @@ public final class TimeSource {
 
     long offset = wallOffsetMs;
     long cachedWall = cached - offset;
-    if (wallNow > cachedWall) {
-      long delta = wallNow - cachedWall;
-      long plausible = MAX_FORWARD_JUMP_MS + elapsedMs;
-      long next;
-      if (delta <= plausible) {
-        next = wallNow + offset;
-      } else {
-        long slewMs = Math.max(1L, elapsedMs) * 2L;
-        next = Math.min(wallNow + offset, cached + slewMs);
-        log.debug(
-          "Rejected forward wall-clock leap of {}ms (max plausible {}ms); slewing the cached clock at twice real time",
-          delta,
-          plausible
-        );
-      }
+    long nextFloor = advanceRawFloor(cachedWall, wallNow, elapsedMs);
+    if (nextFloor > cachedWall) {
       // Keep running sign positive; CAS prevents resurrecting a concurrently stopped clock.
-      CURRENT_MILLIS.compareAndSet(cached, Math.max(1L, next));
+      CURRENT_MILLIS.compareAndSet(cached, Math.max(1L, nextFloor + offset));
     }
     return nextAnchorNanos;
+  }
+
+  /**
+   * The one forward-jump rule shared by the ticker and the stopped-state fallback.
+   *
+   * <p>A leap within {@link #MAX_FORWARD_JUMP_MS} plus the elapsed time is real time and adopted
+   * verbatim. A larger one is slewed at twice real time, so recovery from a clock step takes half
+   * the step and a wall clock that jumped years ahead cannot make every subsequent TTL look already
+   * expired.
+   *
+   * @param rawFloor  the last unshifted floor
+   * @param wallNow   the current wall-clock reading
+   * @param elapsedMs monotonic milliseconds since the previous advance
+   * @return the new floor, never below {@code rawFloor}
+   */
+  private static long advanceRawFloor(long rawFloor, long wallNow, long elapsedMs) {
+    if (wallNow <= rawFloor) {
+      return rawFloor;
+    }
+    long delta = wallNow - rawFloor;
+    if (delta <= MAX_FORWARD_JUMP_MS + elapsedMs) {
+      return wallNow;
+    }
+    return Math.min(wallNow, rawFloor + elapsedMs * 2L);
   }
 
   /**
@@ -384,13 +434,20 @@ public final class TimeSource {
   @GuardedBy("TimeSource.class")
   @SuppressWarnings("all")
   private static void publishRunning() {
-    currentMillis = Math.max(1L, Math.max(rawFloor(currentMillis), System.currentTimeMillis()) + wallOffsetMs);
+    long nowNanos = System.nanoTime();
+    long prevNanos = lastFallbackNanos.getAndSet(nowNanos);
+    long elapsedMs = Math.max(0L, (nowNanos - prevNanos) / NANOS_PER_MILLI);
+    long nextFloor = advanceRawFloor(rawFloor(currentMillis), System.currentTimeMillis(), elapsedMs);
+    currentMillis = Math.max(1L, nextFloor + wallOffsetMs);
   }
 
   /** Publishes the bitwise-complemented stopped state while preserving the raw monotonic floor. */
   @GuardedBy("TimeSource.class")
   @SuppressWarnings("all")
   private static void publishStopped() {
+    // Re-anchor before the first fallback read: the stopped interval is not elapsed wall time the
+    // slewed floor should be granted.
+    lastFallbackNanos.set(System.nanoTime());
     currentMillis = ~rawFloor(currentMillis);
   }
 }

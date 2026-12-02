@@ -328,7 +328,10 @@ public final class HeatDirectory {
     }
 
     String nodeId = stamp.decisionNodeId();
-    return nodeId == null || view.isCurrentIncarnation(nodeId, stamp.decisionEpoch());
+    // An anonymous decision names no incarnation to check: its liveness cannot be refuted, so it is
+    // treated as alive. Treating blank as dead would invert the anonymous-decision rule applied by
+    // VersionGuard and let a ghost-COOL guard reject every unlabelled grant.
+    return nodeId == null || nodeId.isBlank() || view.isCurrentIncarnation(nodeId, stamp.decisionEpoch());
   }
 
   /**

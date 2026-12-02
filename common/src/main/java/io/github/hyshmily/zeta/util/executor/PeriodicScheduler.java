@@ -156,6 +156,11 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
     // Matches JDK validation. A non-positive period would otherwise produce a busy
     // self-rescheduling loop inside the chain.
     Assert.isTrue(period > 0, "period must be greater than zero");
+    if (closing || isShutdown()) {
+      // A chain created after shutdown has no one to run it; the JDK contract is to refuse it here
+      // rather than hand back a future that is already done.
+      throw new RejectedExecutionException("PeriodicScheduler is shut down");
+    }
     return new PeriodicChain(command, unit.toNanos(period)).start(initialDelay, unit);
   }
 
@@ -170,6 +175,9 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
     // Matches JDK validation. A non-positive delay would otherwise produce a busy
     // self-rescheduling loop inside the chain.
     Assert.isTrue(delay > 0, "delay must be greater than zero");
+    if (closing || isShutdown()) {
+      throw new RejectedExecutionException("PeriodicScheduler is shut down");
+    }
     // Negative gap = completion-relative delay; positive = phase-anchored rate.
     return new PeriodicChain(command, -unit.toNanos(delay)).start(initialDelay, unit);
   }
@@ -233,9 +241,14 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
   @Override
   @NonNull
   public List<Runnable> shutdownNow() {
+    // The flag and the drain run first: super.shutdownNow() interrupts running links, and a link
+    // that reschedules after the drain would leave its next run queued in a dead executor. The
+    // chains are terminated after the drain, so a link interrupted by the stop cannot register a
+    // successor behind it.
     closing = true;
+    List<Runnable> drained = super.shutdownNow();
     terminateChains();
-    return super.shutdownNow();
+    return drained;
   }
 
   /**
@@ -353,15 +366,25 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
       if (stateCode() != ACTIVE) {
         return;
       }
+      boolean fatal = false;
       try {
         command.run();
+      } catch (VirtualMachineError e) {
+        // A chain that reschedules after an OutOfMemoryError looks alive while every run fails:
+        // the process keeps a heartbeat cadence it can no longer serve. Terminate this chain and
+        // let the error reach the uncaught-exception handler instead.
+        fatal = true;
+        terminate();
+        throw e;
       } catch (Throwable t) {
         // Exception tolerance: the throwable is reported through the injectable handler chain
         // (WARN log by default) and the finally block below keeps the chain alive. The JDK
         // would permanently cancel the task on the first uncaught exception.
         ZetaExceptionHandler.handleException("PeriodicScheduler task threw; the next run is still scheduled", t);
       } finally {
-        scheduleNext();
+        if (!fatal) {
+          scheduleNext();
+        }
       }
     }
 

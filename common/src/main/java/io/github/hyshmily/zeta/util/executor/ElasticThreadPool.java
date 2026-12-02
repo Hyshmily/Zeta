@@ -129,6 +129,23 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
     super.setRejectedExecutionHandler(new InternalForceQueueHandler());
   }
 
+  /**
+   * Rejects a non-positive core size instead of letting the pool run on borrowed threads.
+   *
+   * <p>The JDK accepts {@code 0}; this pool's admission ceiling and its force-queue path assume at
+   * least one core worker, and a zero-core pool silently behaves like a queue with no consumer.
+   *
+   * @param corePoolSize the new core size, at least {@code 1}
+   * @throws IllegalArgumentException when the size is below {@code 1}
+   */
+  @Override
+  public void setCorePoolSize(int corePoolSize) {
+    if (corePoolSize < 1) {
+      throw new IllegalArgumentException("corePoolSize must be >= 1, but got: " + corePoolSize);
+    }
+    super.setCorePoolSize(corePoolSize);
+  }
+
   @Override
   public void execute(@NonNull Runnable command) {
     Objects.requireNonNull(command, "command must not be null");

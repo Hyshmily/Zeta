@@ -122,7 +122,7 @@ public class RingEndpoint {
     if (activeRing == null) {
       return new WebEndpointResponse<>(Map.of(), SERVICE_UNAVAILABLE);
     }
-    Map<String, Object> result = new LinkedHashMap<>(2);
+    Map<String, Object> result = new LinkedHashMap<>(4);
     result.put("key", key);
     HealthView view = healthView;
     result.put("nodeId", view != null ? activeRing.locateNode(key, view) : activeRing.locateNode(key));
