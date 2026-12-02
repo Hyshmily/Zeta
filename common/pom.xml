@@ -74,14 +74,6 @@
       <artifactId>junit-jupiter</artifactId>
       <scope>test</scope>
     </dependency>
-
-    <!-- P2-7: the real-broker two-node sync IT (BrokerTwoNodeSyncIT) needs the
-         RabbitMQ testcontainer; skipped without Docker and -Dzeta.it.broker=true. -->
-    <dependency>
-      <groupId>org.testcontainers</groupId>
-      <artifactId>rabbitmq</artifactId>
-      <scope>test</scope>
-    </dependency>
   </dependencies>
 
   <build>

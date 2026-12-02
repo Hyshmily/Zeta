@@ -123,10 +123,30 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         fsGroup: 10001
+      # 副本尽量分散到不同节点：一台节点故障不应同时带走多数 Worker。
+      # Spread replicas across nodes: losing one node must not take most Workers with it.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: zeta-worker
       containers:
         - name: worker
           image: ghcr.io/hyshmily/zeta-worker:2.0.0
           imagePullPolicy: IfNotPresent
+          # 容器级最小权限：只读根文件系统、禁止提权、丢弃全部 capability；/tmp 单独挂空目录。
+          # Container-level least privilege: read-only root filesystem, no privilege escalation,
+          # every capability dropped; /tmp is a dedicated emptyDir.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: stream
               containerPort: 9090
@@ -167,14 +187,30 @@ spec:
             # 监控堆外内存再决定是否继续下调。
             # At a 2Gi limit the heap is ~1.3Gi and the rest covers Netty direct memory, metaspace and
             # thread stacks; watch off-heap usage before lowering the share further.
+            # MaxDirectMemorySize 给 Netty 的堆外缓冲一个硬上限；ExitOnOutOfMemoryError 让进程在
+            # OOM 后立即退出并由 kubelet 重启，而不是带着坏状态继续服务。
+            # MaxDirectMemorySize bounds Netty's off-heap buffers; ExitOnOutOfMemoryError makes the
+            # process exit on OOM so the kubelet restarts it instead of serving from a broken state.
             - name: JAVA_OPTS
-              value: -XX:MaxRAMPercentage=65
+              value: -XX:MaxRAMPercentage=65 -XX:MaxDirectMemorySize=256m -XX:+ExitOnOutOfMemoryError
           volumeMounts:
             - name: epoch
               mountPath: /var/lib/zeta
             - name: config
               mountPath: /etc/zeta
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          # 启动探针给首次绑定端口和加载规则留出时间；失败期间由 kubelet 重启容器，而不是让
+          # liveness 在启动阶段就判定失败。
+          # The startup probe covers the first port bind and rule load; while it fails the kubelet
+          # restarts the container instead of letting liveness condemn a starting process.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: management
+            periodSeconds: 5
+            failureThreshold: 24
           # 存活探针只读上下文状态：重启会丢弃内存窗口并抬高 epoch，所以不能因为进程自己能恢复的问题而重启。
           # Liveness only reads the context state: a restart discards the in-memory windows and
           # raises the epoch, so it must not fire for anything the process can recover from.
@@ -206,6 +242,8 @@ spec:
         - name: config
           configMap:
             name: zeta-worker-config
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: epoch
@@ -215,6 +253,23 @@ spec:
         resources:
           requests:
             storage: 1Gi
+
+---
+# 滚动更新/节点维护时至少保留一个 Worker：全部副本同时下线会让 App 的决策流断档。
+# Keep at least one Worker during a rollout or node drain: losing every replica at once stops the
+# App's decision streams.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: zeta-worker
+  namespace: order
+  labels:
+    app: zeta-worker
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: zeta-worker
 
 ---
 # 传输是明文 gRPC：只允许本命名空间内的 App Pod 访问流端口。`app: order` 是示例标签，
@@ -229,6 +284,8 @@ kind: NetworkPolicy
 metadata:
   name: zeta-worker-ingress
   namespace: order
+  labels:
+    app: zeta-worker
 spec:
   podSelector:
     matchLabels:
@@ -246,3 +303,12 @@ spec:
       ports:
         - protocol: TCP
           port: 9090
+    # 监控命名空间需要抓取 8080 上的 Actuator 指标。命名空间名按实际部署修改。
+    # The monitoring namespace scrapes Actuator metrics on 8080; adjust the name to the deployment.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080

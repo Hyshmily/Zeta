@@ -12,8 +12,8 @@
   <packaging>pom</packaging>
 
   <name>Zeta Parent</name>
-  <description>Zeta detection and cache warming Spring Boot Starter </description>
-  <url>https://github.com/hyshmily/hotkey</url>
+  <description>Zeta detection and cache warming Spring Boot Starter</description>
+  <url>https://github.com/Hyshmily/Zeta</url>
 
   <licenses>
     <license>
@@ -47,7 +47,8 @@
   <properties>
     <java.version>17</java.version>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <spring-boot.version>3.5.3</spring-boot.version>
+    <spring-boot.version>3.5.16</spring-boot.version>
+    <tomcat.version>10.1.56</tomcat.version>
     <testcontainers.version>1.21.4</testcontainers.version>
     <jacoco.version>0.8.16</jacoco.version>
     <error-prone.version>2.53.0</error-prone.version>
@@ -90,7 +91,9 @@
             <arg>-XDcompilePolicy=simple</arg>
             <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
             <arg>--should-stop=ifError=FLOW</arg>
-            <arg>-Xplugin:ErrorProne -XepDisableAllChecks -XepExcludedPaths:.*/src/test/.* -Xep:NullAway:${nullaway.severity} -XepOpt:NullAway:AnnotatedPackages=io.github.hyshmily</arg>
+            <arg>
+              -Xplugin:ErrorProne -XepDisableAllChecks -XepExcludedPaths:.*/src/test/.* -Xep:NullAway:${nullaway.severity} -XepOpt:NullAway:AnnotatedPackages=io.github.hyshmily
+            </arg>
           </compilerArgs>
           <annotationProcessorPaths>
             <path>
@@ -169,6 +172,84 @@
   </build>
 
   <profiles>
+    <!--
+      Sources and Javadoc jars without GPG: the release profile signs what it publishes to Maven
+      Central, while a GitHub Packages deploy or a release asset needs the extra jars only.
+    -->
+    <profile>
+      <id>artifacts</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.4.0</version>
+            <executions>
+              <execution>
+                <id>attach-sources</id>
+                <goals>
+                  <goal>jar</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <version>3.12.0</version>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <goals>
+                  <goal>jar</goal>
+                </goals>
+              </execution>
+            </executions>
+            <configuration>
+              <encoding>${project.build.sourceEncoding}</encoding>
+              <doclint>none</doclint>
+              <sourcepath>${project.build.directory}/delombok</sourcepath>
+            </configuration>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-antrun-plugin</artifactId>
+            <version>3.2.0</version>
+            <executions>
+              <execution>
+                <id>delombok</id>
+                <phase>generate-sources</phase>
+                <goals>
+                  <goal>run</goal>
+                </goals>
+                <configuration>
+                  <target>
+                    <pathconvert
+                      property="delombok.classpath"
+                      refid="maven.compile.classpath"
+                      pathsep="${path.separator}"
+                    />
+                    <java classname="lombok.launch.Main" fork="true" failonerror="true">
+                      <arg value="delombok" />
+                      <arg value="-n" />
+                      <arg value="--encoding=UTF-8" />
+                      <arg value="--classpath=${delombok.classpath}" />
+                      <arg value="--sourcepath=${project.basedir}/src/main/java" />
+                      <arg value="-d" />
+                      <arg value="${project.build.directory}/delombok" />
+                      <arg value="${project.basedir}/src/main/java" />
+                      <classpath>
+                        <path refid="maven.compile.classpath" />
+                      </classpath>
+                    </java>
+                  </target>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
     <profile>
       <id>github-packages</id>
       <distributionManagement>
