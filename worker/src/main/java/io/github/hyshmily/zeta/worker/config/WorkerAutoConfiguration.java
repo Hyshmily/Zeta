@@ -46,6 +46,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -697,46 +698,87 @@ public class WorkerAutoConfiguration {
     }
 
     /**
-     * Registers the plane handlers and binds the port once every singleton exists.
+     * Registers the plane handlers and binds the port as the last lifecycle step.
      *
      * <p>The handlers need {@link ReportConsumer}, which needs the decision funnel, which needs the
-     * frame channel over this server: registering after singleton instantiation breaks that cycle
+     * frame channel over this server: registering after the singletons exist breaks that cycle
      * without lazy proxies, and starting here means no frame can arrive before its handler is
      * registered.
+     *
+     * <p>A {@link SmartLifecycle} rather than an initialization callback: the endpoint's phase is
+     * above {@link DecisionDispatcher} (-20) and {@link CoolingScheduler} (-10), so the producer and
+     * the cooling wheels are running before a frame can be dispatched, and Spring stops this bean
+     * before them — the reverse order a drain needs. The server bean's own {@code destroyMethod}
+     * stays as an idempotent fallback for a context that fails before this lifecycle starts.
      *
      * @param server        the unstarted endpoint
      * @param consumer      the report consumer
      * @param appProperties the tenant key stamped on relays
-     * @return the bootstrap hook
+     * @return the lifecycle that binds the stream port
      */
     @Bean
-    public SmartInitializingSingleton grpcServerBootstrap(
+    public SmartLifecycle grpcServerLifecycle(
       GrpcWorkerServer server,
       ReportConsumer consumer,
       ZetaAppProperties appProperties
     ) {
-      return () -> {
-        server.on(WireFrame.TAG_REPORT, consumer::onFrame);
-        // Sync is a peer fan-out, not a Worker-local operation: the receiving Worker relays the
-        // frame to its own sessions, which is how an App reaches instances connected to another
-        // Worker. The relay reads only the tenant and the sender, then forwards the same encoded
-        // bytes. The sender's own session is skipped: its local mutation already applied.
-        server.on(WireFrame.TAG_SYNC, frame -> {
-          WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
-          if (!appProperties.getAppName().equals(route.appName())) {
-            log.debug(
-              "Dropped sync frame for tenant '{}'; this Worker serves '{}'",
-              route.appName(),
-              appProperties.getAppName()
-            );
+      return new SmartLifecycle() {
+        private volatile boolean running;
+
+        @Override
+        public void start() {
+          if (running) {
             return;
           }
-          server.broadcast(route.appName(), frame, route.originInstance());
-        });
-        try {
-          server.start();
-        } catch (IOException e) {
-          throw new IllegalStateException("Cannot bind the Worker stream port", e);
+          String appName = appProperties.getAppName();
+          server.on(WireFrame.TAG_REPORT, consumer::onFrame);
+          // Sync is a peer fan-out, not a Worker-local operation: the receiving Worker relays the
+          // frame to its own sessions, which is how an App reaches instances connected to another
+          // Worker. The relay reads only the tenant and the sender, then forwards the same encoded
+          // bytes. The sender's own session is skipped: its local mutation already applied.
+          server.on(WireFrame.TAG_SYNC, frame -> {
+            WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
+            String tenant = route.appName();
+            if (!appName.equals(tenant)) {
+              log.debug("Dropped sync frame for tenant '{}'; this Worker serves '{}'", tenant, appName);
+              return;
+            }
+            // equals(null) is false, so reaching this line proves the frame named this tenant.
+            server.broadcast(
+              Objects.requireNonNull(tenant, "a matching sync frame names its tenant"),
+              frame,
+              route.originInstance()
+            );
+          });
+          try {
+            server.start();
+          } catch (IOException e) {
+            throw new IllegalStateException("Cannot bind the Worker stream port", e);
+          }
+          running = true;
+        }
+
+        @Override
+        public void stop() {
+          running = false;
+          server.close();
+        }
+
+        @Override
+        public boolean isRunning() {
+          return running;
+        }
+
+        /**
+         * After every producer and consumer plane: decisions may still be broadcast and reports
+         * dispatched while the endpoint is up, so it is the last thing to start and the first to
+         * stop.
+         *
+         * @return the lifecycle phase
+         */
+        @Override
+        public int getPhase() {
+          return Integer.MAX_VALUE - 5;
         }
       };
     }

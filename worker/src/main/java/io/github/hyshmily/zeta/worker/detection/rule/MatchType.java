@@ -15,7 +15,9 @@
  */
 package io.github.hyshmily.zeta.worker.detection.rule;
 
+import java.util.Objects;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 
 /**
  * How a rule's pattern selects keys.
@@ -64,7 +66,7 @@ public enum MatchType {
    * @param key     the cache key
    * @return {@code true} when the rule selects the key
    */
-  public boolean matches(String pattern, Pattern regex, String key) {
+  public boolean matches(String pattern, @Nullable Pattern regex, String key) {
     return switch (this) {
       case EXACT -> key.equals(pattern);
       case NAMESPACE -> {
@@ -76,7 +78,7 @@ public enum MatchType {
         yield sep == ':' || sep == '\u0000';
       }
       case PREFIX -> key.startsWith(pattern);
-      case REGEX -> regex.matcher(key).matches();
+      case REGEX -> Objects.requireNonNull(regex, "regex").matcher(key).matches();
     };
   }
 }

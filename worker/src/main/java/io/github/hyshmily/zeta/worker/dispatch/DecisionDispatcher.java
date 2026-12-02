@@ -25,6 +25,7 @@ import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import jakarta.annotation.PreDestroy;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
@@ -654,7 +655,7 @@ public class DecisionDispatcher implements SmartLifecycle {
    * @param queue    the lane queue {@code current} belongs to
    * @return the item the map should keep
    */
-  private Pending offer(Pending current, @Nullable Pending previous, ArrayBlockingQueue<Pending> queue) {
+  private @Nullable Pending offer(Pending current, @Nullable Pending previous, ArrayBlockingQueue<Pending> queue) {
     if (!running) {
       return previous;
     }
@@ -1054,7 +1055,13 @@ public class DecisionDispatcher implements SmartLifecycle {
         applyOutcome(head, WorkerBroadcaster.Delivery.SUPERSEDED);
         metrics.countSupersededDecision(head.kind());
       } else {
-        applyOutcome(head, broadcaster.commit(verdict, head.decision));
+        applyOutcome(
+          head,
+          broadcaster.commit(
+            Objects.requireNonNull(verdict, "a non-superseded head carries a classified verdict"),
+            head.decision
+          )
+        );
       }
     } finally {
       forget(head);

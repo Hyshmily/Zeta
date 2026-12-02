@@ -308,8 +308,10 @@ public class SlidingWindowDetector {
    */
   private long recordCount(String key, int delta, long nowSlice, boolean alreadyHot, boolean needSum) {
     KeyWindow window = windows.get(key);
-    long lastSlice = window == null ? KeyWindow.EVICTED : window.lastSlice;
-
+    if (window == null) {
+      return admitAndRecord(key, delta, nowSlice, alreadyHot, needSum);
+    }
+    long lastSlice = window.lastSlice;
     if (lastSlice == KeyWindow.EVICTED) {
       return admitAndRecord(key, delta, nowSlice, alreadyHot, needSum);
     }
@@ -805,7 +807,7 @@ public class SlidingWindowDetector {
     if (elapsedSlices > windowSize) {
       return 0L;
     }
-    
+
     long[] slots = window.slices;
     if (slots == null) {
       int inlineCount = window.singleCount;

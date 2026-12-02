@@ -63,6 +63,7 @@ public class RuleResolver {
    * @param maxActiveHotKeys the HOT capacity, used to size the match cache
    * @param metrics          detection meters (a meter-less instance is a no-op)
    */
+  @SuppressWarnings("NullAway.Init")
   public RuleResolver(RuleSet ruleSet, int maxActiveHotKeys, WorkerDetectionMetrics metrics) {
     this.metrics = metrics;
     this.cacheSize = Math.max(MIN_CACHE_SIZE, 4L * Math.max(1, maxActiveHotKeys));

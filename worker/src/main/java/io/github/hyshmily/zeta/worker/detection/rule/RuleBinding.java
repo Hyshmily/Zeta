@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.Counter;
 import java.util.concurrent.atomic.LongAdder;
+import org.jspecify.annotations.Nullable;
 
 /**
  * A published rule paired with the counters that belong to its id.
@@ -146,9 +147,9 @@ final class RuleCounters {
   private final LongAdder aborts = new LongAdder();
   private final LongAdder cools = new LongAdder();
 
-  private Counter matchMeter;
-  private Counter promotionMeter;
-  private Counter coolMeter;
+  private @Nullable Counter matchMeter;
+  private @Nullable Counter promotionMeter;
+  private @Nullable Counter coolMeter;
 
   /**
    * Registers the three counters for this rule id. Called once, before the

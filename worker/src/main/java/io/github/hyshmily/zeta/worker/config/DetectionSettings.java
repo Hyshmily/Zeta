@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -107,7 +108,7 @@ public record DetectionSettings(
     private final List<String> errors = new ArrayList<>();
     private final WorkerProperties.Detection detection;
     private final WorkerProperties properties;
-    private WindowGeometry window;
+    private @Nullable WindowGeometry window;
     private long checkIntervalMs;
 
     private Validator(WorkerProperties properties) {
@@ -177,8 +178,8 @@ public record DetectionSettings(
 
       DetectionSettings settings = new DetectionSettings(
         detection.isEnabled(),
-        window,
-        ruleSet,
+        Objects.requireNonNull(window, "window is present when the error list is empty"),
+        Objects.requireNonNull(ruleSet, "rule set is resolved when the window is present"),
         retentionMs,
         sweepIntervalMs,
         coolingThreads,
@@ -190,13 +191,21 @@ public record DetectionSettings(
       return settings;
     }
 
+    /**
+     * Returns the resolved geometry. Every caller runs after {@code validate()} recorded a missing
+     * window as an error, so reaching one of them with a null geometry is a bug in this class.
+     */
+    private WindowGeometry window() {
+      return Objects.requireNonNull(window, "the window geometry is resolved before any bound is checked");
+    }
+
     private void validateWindowBounds(long retentionMs, boolean lowQps) {
-      if (retentionMs > 0 && retentionMs < window.windowMs()) {
+      if (retentionMs > 0 && retentionMs < window().windowMs()) {
         errors.add(
           "detection.window.retention (" +
             retentionMs +
             "ms) must be >= detection.window.duration (" +
-            window.windowMs() +
+            window().windowMs() +
             "ms)"
         );
       }
@@ -205,21 +214,21 @@ public record DetectionSettings(
       }
       // The upper bound is the CONFIGURED duration, not the effective window: `1s` against a
       // 992ms window is a rounding artifact of the slice alignment, not a slower re-check.
-      if (checkIntervalMs > window.configuredMs()) {
+      if (checkIntervalMs > window().configuredMs()) {
         errors.add(
           "detection.cooling.low-qps-check-interval (" +
             checkIntervalMs +
             "ms) must be <= window.duration (" +
-            window.configuredMs() +
+            window().configuredMs() +
             "ms)"
         );
       }
-      if (checkIntervalMs > 0 && checkIntervalMs < window.sliceMs()) {
+      if (checkIntervalMs > 0 && checkIntervalMs < window().sliceMs()) {
         errors.add(
           "detection.cooling.low-qps-check-interval (" +
             checkIntervalMs +
             "ms) must be >= one slice (" +
-            window.sliceMs() +
+            window().sliceMs() +
             "ms)"
         );
       }
@@ -241,7 +250,8 @@ public record DetectionSettings(
       return false;
     }
 
-    private static boolean isLowQps(WorkerProperties.Cool cool) {
+    /** Whether this cool block would read the LOW_QPS re-check interval; a missing block reads none. */
+    private static boolean isLowQps(WorkerProperties.@Nullable Cool cool) {
       return cool != null && cool.getStrategy() == CoolStrategy.COOL_FOR_LOW_QPS;
     }
 
@@ -327,10 +337,14 @@ public record DetectionSettings(
           errors.add("detection.rules[" + i + "] (" + id + ") is incomplete: hot-qps + cool are required");
           continue;
         }
+        WorkerProperties.Match match = Objects.requireNonNull(
+          rule.getMatch(),
+          "validated rule " + i + " carries a match block"
+        );
         HotKeyRule resolved = resolveRule(
           id,
-          rule.getMatch().getType(),
-          rule.getMatch().getKey(),
+          Objects.requireNonNull(match.getType(), "validated rule " + i + " carries a match type"),
+          Objects.requireNonNull(match.getKey(), "validated rule " + i + " carries a match key"),
           rule.getPriority(),
           i,
           rule.getHotQps(),
@@ -375,7 +389,7 @@ public record DetectionSettings(
         return null;
       }
 
-      long hotCount = window.toWindowCount(hotQps);
+      long hotCount = window().toWindowCount(hotQps);
       if (hotCount < 1) {
         errors.add("rule '" + id + "' converts to hotCount " + hotCount + "; raise hot-qps or the window");
         return null;
@@ -386,13 +400,13 @@ public record DetectionSettings(
         return null;
       }
 
-      if (window.toEffectiveQps(hotCount) < 10) {
+      if (window().toEffectiveQps(hotCount) < 10) {
         log.warn(
           "rule '{}' promotes at {} accesses per {}ms window (~{} qps): at that rate a single burst is " +
             "indistinguishable from Poisson noise and the rule will flap near its threshold",
           id,
           hotCount,
-          window.windowMs(),
+          window().windowMs(),
           hotQps
         );
       }
@@ -490,20 +504,20 @@ public record DetectionSettings(
         // millis() already recorded the violation; do not follow it with a window-bound error.
         return null;
       }
-      if (lowQpsForMs < window.windowMs()) {
+      if (lowQpsForMs < window().windowMs()) {
         errors.add(
           "rule '" +
             id +
             "'.cool.low-qps-for (" +
             lowQpsForMs +
             "ms) must be >= the effective window (" +
-            window.windowMs() +
+            window().windowMs() +
             "ms)"
         );
         return null;
       }
 
-      long coolCount = window.toWindowCount(cool.getCoolQps());
+      long coolCount = window().toWindowCount(cool.getCoolQps());
       if (coolCount < 1) {
         errors.add("rule '" + id + "'.cool.cool-qps converts to coolCount " + coolCount);
         return null;

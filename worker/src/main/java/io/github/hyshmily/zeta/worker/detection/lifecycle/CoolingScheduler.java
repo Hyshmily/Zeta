@@ -121,6 +121,10 @@ public class CoolingScheduler implements SmartLifecycle {
     ZetaDecision decision;
     try {
       decision = registry.evaluate(entry, wheel);
+    } catch (VirtualMachineError e) {
+      // OutOfMemoryError or a broken class file: logging and continuing turns a dead JVM into one
+      // that keeps evaluating every wheel entry and failing the same way.
+      throw e;
     } catch (Throwable t) {
       log.warn("Cooling evaluation failed for key={}", entry.key(), t);
       return;
@@ -130,6 +134,8 @@ public class CoolingScheduler implements SmartLifecycle {
     }
     try {
       dispatcher.submit(decision);
+    } catch (VirtualMachineError e) {
+      throw e;
     } catch (Throwable t) {
       log.warn("Cooling decision submission failed for key={}", decision.cacheKey(), t);
     }
@@ -225,7 +231,7 @@ public class CoolingScheduler implements SmartLifecycle {
         interrupted = true;
       }
     }
-    
+
     if (interrupted) {
       Thread.currentThread().interrupt();
     }

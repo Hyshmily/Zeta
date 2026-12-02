@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The admission bound for the detector's window map.
@@ -119,7 +120,7 @@ public final class SamplingReclaimer<V> {
    * calls {@link Iterator#next()}; the sweep clears this reference from any thread, so the write is
    * volatile and never touches the iterator itself.
    */
-  private volatile Iterator<Map.Entry<String, V>> cursor;
+  private volatile @Nullable Iterator<Map.Entry<String, V>> cursor;
 
   /**
    * The component-specific idle test the sampling pass applies. It receives the pass's clock

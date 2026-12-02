@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
@@ -178,7 +179,7 @@ public final class WorkerEpochStore {
    */
   private static void writeEpoch(Path path, long epoch) throws IOException {
     boolean replaced = false;
-    Path parent = path.getParent();
+    Path parent = Objects.requireNonNull(path.toAbsolutePath().getParent(), "the epoch file has a parent");
     Path temp = Files.createTempFile(parent, "zeta-epoch-", ".tmp");
     try {
       try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {

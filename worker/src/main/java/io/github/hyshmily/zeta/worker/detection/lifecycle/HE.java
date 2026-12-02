@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.worker.detection.lifecycle;
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
+import org.jspecify.annotations.Nullable;
 
 /**
  * One HOT seat.
@@ -73,9 +74,11 @@ public final class HE {
   volatile long belowSince = NOT_BELOW;
 
   /** Previous node in the owning wheel's bucket (or pending) list; null when unscheduled. */
+  @Nullable
   HE wheelPrev;
 
   /** Next node in the owning wheel's bucket (or pending) list; null when unscheduled. */
+  @Nullable
   HE wheelNext;
 
   /**
@@ -98,6 +101,7 @@ public final class HE {
   }
 
   /** The bucket and pending sentinels: a self-linked node that is never scheduled or evaluated. */
+  @SuppressWarnings({ "NullAway", "NullAway.Init" })
   private HE() {
     this.key = null;
     this.binding = null;

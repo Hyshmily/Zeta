@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import lombok.Data;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
@@ -199,37 +200,38 @@ public class WorkerProperties {
   @Data
   public static class Defaults {
 
-    private Integer hotQps;
+    // Binding fills these; validation rejects a missing value, so they are null only before binding.
+    private @Nullable Integer hotQps;
 
     @Valid
-    private Cool cool;
+    private @Nullable Cool cool;
   }
 
   /** One rule. Every rule is complete; nothing is inherited from {@link Defaults}. */
   @Data
   public static class Rule {
 
-    private String id;
+    private @Nullable String id;
 
     @Valid
-    private Match match;
+    private @Nullable Match match;
 
     /** Higher wins; the only knob an operator needs to override type specificity. */
     private int priority;
 
-    private Integer hotQps;
+    private @Nullable Integer hotQps;
 
     @Valid
-    private Cool cool;
+    private @Nullable Cool cool;
   }
 
   /** How a rule selects keys. */
   @Data
   public static class Match {
 
-    private MatchType type;
+    private @Nullable MatchType type;
 
-    private String key;
+    private @Nullable String key;
   }
 
   /**
@@ -242,13 +244,13 @@ public class WorkerProperties {
   @Data
   public static class Cool {
 
-    private CoolStrategy strategy;
+    private @Nullable CoolStrategy strategy;
 
-    private Integer coolQps;
+    private @Nullable Integer coolQps;
 
-    private Duration lowQpsFor;
+    private @Nullable Duration lowQpsFor;
 
-    private Duration coolAfter;
+    private @Nullable Duration coolAfter;
   }
 
   /** Cool-down scheduler cadences. */

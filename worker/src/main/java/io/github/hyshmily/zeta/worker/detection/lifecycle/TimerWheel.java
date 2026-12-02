@@ -17,9 +17,11 @@ package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import org.jspecify.annotations.Nullable;
 
 /**
  * A hierarchical timer wheel for the cool-down schedule: insert, move and fire in amortized O(1),
@@ -251,8 +253,9 @@ final class TimerWheel {
    *
    * @return the next due entry, or {@code null}
    */
+  @Nullable
   HE pollAndDetached() {
-    HE head = draining.wheelNext;
+    HE head = Objects.requireNonNull(draining.wheelNext, "a list sentinel is always linked");
     if (head == draining) {
       return null;
     }
@@ -311,9 +314,9 @@ final class TimerWheel {
     if (pending.wheelNext == pending) {
       return;
     }
-    HE first = pending.wheelNext;
-    HE last = pending.wheelPrev;
-    HE tail = draining.wheelPrev;
+    HE first = Objects.requireNonNull(pending.wheelNext, "a non-empty pending list links its first node");
+    HE last = Objects.requireNonNull(pending.wheelPrev, "a non-empty pending list links its last node");
+    HE tail = Objects.requireNonNull(draining.wheelPrev, "the batch sentinel is always linked");
     tail.wheelNext = first;
     first.wheelPrev = tail;
     last.wheelNext = draining;
@@ -343,7 +346,7 @@ final class TimerWheel {
       int slot = i & mask;
       HE head = buckets[slot];
       occupied[level] &= ~(1L << slot);
-      HE node = head.wheelNext;
+      HE node = Objects.requireNonNull(head.wheelNext, "a list sentinel is always linked");
       if (node == head) {
         continue;
       }
@@ -354,7 +357,7 @@ final class TimerWheel {
       head.wheelNext = head;
       head.wheelPrev = head;
       while (node != head) {
-        HE next = node.wheelNext;
+        HE next = Objects.requireNonNull(node.wheelNext, "a linked node has a successor");
         if (node.nextCheckAt > clockMs) {
           linkBucket(bucketIndex(node.nextCheckAt), node);
         } else {
@@ -525,16 +528,19 @@ final class TimerWheel {
 
   /** Adds the entry at the tail of the list. */
   private static void link(HE head, HE node) {
-    node.wheelPrev = head.wheelPrev;
+    HE tail = Objects.requireNonNull(head.wheelPrev, "a list head is linked to its tail");
+    node.wheelPrev = tail;
     node.wheelNext = head;
-    head.wheelPrev.wheelNext = node;
+    tail.wheelNext = node;
     head.wheelPrev = node;
   }
 
   /** Removes the entry from its list; only called for a linked node. */
   private static void unlink(HE node) {
-    node.wheelPrev.wheelNext = node.wheelNext;
-    node.wheelNext.wheelPrev = node.wheelPrev;
+    HE previous = Objects.requireNonNull(node.wheelPrev, "only a linked node is unlinked");
+    HE next = Objects.requireNonNull(node.wheelNext, "only a linked node is unlinked");
+    previous.wheelNext = next;
+    next.wheelPrev = previous;
     node.wheelPrev = null;
     node.wheelNext = null;
   }

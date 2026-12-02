@@ -15,11 +15,10 @@
  */
 package io.github.hyshmily.zeta.worker.detection.rule;
 
-import org.jspecify.annotations.NonNull;
-import org.jspecify.annotations.Nullable;
-
 import java.util.Comparator;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 /**
  * One hot-key detection rule with its QPS thresholds pre-converted into window counts.
@@ -67,7 +66,10 @@ public record HotKeyRule(
     .reversed()
     .thenComparingInt(rule -> rule.type().specificity())
     .thenComparing(Comparator.comparingInt((HotKeyRule rule) -> rule.pattern().length()).reversed())
-    .thenComparingInt(HotKeyRule::order);
+    .thenComparingInt(HotKeyRule::order)
+    // Two otherwise identical rules are only distinct objects; the id makes their order stable, so
+    // a rule set built from a map cannot change the winning rule between runs.
+    .thenComparing(HotKeyRule::id);
 
   /**
    * Validates required fields, enforces the flattened cool-down invariants, and compiles
