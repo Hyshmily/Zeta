@@ -25,8 +25,7 @@ Every Zeta setting lives under the `zeta.*` prefix and is grouped by deployment 
 zeta:
   app-name: order
   local:
-    instance-id: ${HOSTNAME} # auto-derived when blank
-    node-id: 1 # unique per instance in a multi-instance deployment (0..1023)
+    instance-id: ${HOSTNAME} # unique per replica; the node id is derived from it
   report:
     enabled: true
   worker-listener:
@@ -299,7 +298,7 @@ zeta:
     keep-alive-without-calls: true
     discovery: static # dns by default; use static when you list workers[]
     workers: # App side only, static mode
-      - node-id: worker-1
+      - node-id: zeta-worker-0
         address: zeta-worker-0.zeta-worker:9090
 ```
 

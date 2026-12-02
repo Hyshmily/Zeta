@@ -5,7 +5,7 @@
   <a href="https://github.com/Hyshmily/Zeta/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Hyshmily/Zeta/ci.yml?branch=master&label=CI&logo=github" alt="CI"></a>
   <a href="https://coveralls.io/github/Hyshmily/Zeta?branch=master"><img src="https://coveralls.io/repos/github/Hyshmily/Zeta/badge.svg" alt="Coveralls"></a>
   <a href="https://openjdk.java.net/"><img src="https://img.shields.io/badge/Java-17-orange" alt="Java"></a>
-  <a href="https://spring.io/projects/spring-boot"><img src="https://img.shields.io/badge/Spring%20Boot-3.5.3-brightgreen" alt="Spring Boot"></a>
+  <a href="https://spring.io/projects/spring-boot"><img src="https://img.shields.io/badge/Spring%20Boot-3.5.16-brightgreen" alt="Spring Boot"></a>
   <a href="https://github.com/Hyshmily/zeta/commits/master"><img src="https://img.shields.io/github/last-commit/Hyshmily/zeta/master" alt="Last Commit"></a>
   <a href="https://www.apache.org/licenses/LICENSE-2.0"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
   <a href="https://visitor-badge.laobi.icu/badge?page_id=Hyshmily.zeta"><img src="https://visitor-badge.laobi.icu/badge?page_id=Hyshmily.zeta" alt="Visitors"></a>
@@ -22,7 +22,7 @@
 It needs no external coordination store such as Redis or ZooKeeper and no message broker. Purely through the **direct bidirectional gRPC streams** between application instances (Apps) and the Worker cluster, it delivers end-to-end hot-key detection, automatic prewarming and keep-warm renewal, multi-node cache coherence and load degradation at minimal overhead — with **zero per-key pre-registration**.
 
 > [!NOTE]
-> Zeta `2.0.0` is coming soon and requires **Java 17+** with **Spring Boot 3.5.x**.
+> Zeta `2.0.0` requires **Java 17+** with **Spring Boot 3.5.x**.
 
 ## Core features
 
@@ -104,6 +104,7 @@ Basic configuration (`application.yml`):
 
 ```yaml
 zeta:
+  # single node: keep zeta-transport-grpc off the classpath — the default dns discovery fails without dns.service
   local:
     top-k: 100 # local Top-K capacity
     min-count: 10 # minimum count to enter the Top-K
@@ -165,8 +166,7 @@ zeta:
   sync:
     enabled: true # optional: cross-instance INVALIDATE / REFRESH sync
   local:
-    instance-id: ${HOSTNAME}-1 # unique instance id
-    node-id: 1 # 10-bit version-stamp node id (0..1023); default is the CRC32 of instance-id
+    instance-id: ${HOSTNAME}-1 # unique per replica: the version-stamp node id is its CRC32
   transport:
     discovery: dns # default: resolve the headless Service's SRV records on a cadence
     dns:
@@ -177,11 +177,13 @@ zeta:
 
 #### Option 2: static Worker list
 
-On bare metal, virtual machines or Docker Compose, switch to `static` and list the Workers explicitly:
+On bare metal, virtual machines or Docker Compose, switch to `static` and list each Worker as a `host:port` the App can reach:
 
 ```yaml
 zeta:
   app-name: order
+  report:
+    enabled: true # off by default: cluster detection needs it
   worker-listener:
     enabled: true
   sync:
@@ -189,10 +191,10 @@ zeta:
   transport:
     discovery: static
     workers:
-      - node-id: zeta-worker-0 # must match that Worker's zeta.worker.node-id
-        address: zeta-worker-0.zeta-worker:9090
-      - node-id: zeta-worker-1
-        address: zeta-worker-1.zeta-worker:9090
+      - node-id: worker-1 # must match that Worker's zeta.worker.node-id
+        address: worker:9090 # Compose service name; use localhost:9090 from the host
+      - node-id: worker-2 # requires `--profile cluster`
+        address: worker-2:9090 # localhost:9091 from the host
 ```
 
 ### 3. Deploy the Worker cluster
@@ -202,7 +204,8 @@ The Worker aggregates the cluster's report traffic, maintains the sliding window
 #### Option A: Docker Compose (recommended for local and quick verification)
 
 ```bash
-# the image build needs the Worker JAR
+# the image build needs the Worker JAR; a source build needs JDK 21+ (the image runs on 17+)
+# the release archive already contains worker/target/ and .env: run only the compose line
 mvn clean package -pl worker -am
 docker compose -f worker/docker-compose.yml up -d --build
 ```
@@ -210,6 +213,8 @@ docker compose -f worker/docker-compose.yml up -d --build
 - Exposes the stream port `9090`; the management port `8080` stays inside the container.
 - Set `ZETA_APP_NAME` in `worker/.env` to the same value as the App's `zeta.app-name`.
 - Compose pins `ZETA_WORKER_NODE_ID` to `worker-1` by default; it must match `workers[].node-id` in the App's static configuration.
+- `docker compose -f worker/docker-compose.yml --profile cluster up -d` adds a second Worker (`worker-2`, host port `9091`, its own epoch volume).
+- `worker_epoch` / `worker_epoch_2` keep the restart epoch across restarts: `down` keeps them, `down -v` deletes them.
 
 #### Option B: standalone Docker container
 
@@ -217,7 +222,7 @@ docker compose -f worker/docker-compose.yml up -d --build
 docker run -d --name zeta-worker \
   -p 9090:9090 \
   -e ZETA_WORKER_ENABLED=true \
-  -e ZETA_APP_NAME=myapp \
+  -e ZETA_APP_NAME=order \
   -e ZETA_WORKER_NODE_ID=worker-1 \
   -e ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch \
   -v zeta_worker_epoch:/var/lib/zeta \
@@ -233,10 +238,13 @@ docker run -d --name zeta-worker \
 kubectl apply -f worker/kubernetes.yaml
 ```
 
-The manifest creates the Namespace, a ConfigMap (`zeta-worker-config`), the headless Service, the StatefulSet and a NetworkPolicy in the `order` namespace:
+The manifest creates the Namespace, a ConfigMap (`zeta-worker-config`), the headless Service, the StatefulSet, a PodDisruptionBudget and a NetworkPolicy in the `order` namespace:
 
-- **Why a StatefulSet**: each replica needs a stable node identity (taken from `metadata.name`) and its own epoch volume, so the App can address `zeta-worker-0.zeta-worker:9090` precisely; with `discovery: dns`, scaling replicas needs no App change.
-- **Changing detection rules**: the rules live in the ConfigMap, mounted at `/etc/zeta` and loaded through `SPRING_CONFIG_ADDITIONAL_LOCATION=file:/etc/zeta/`, which overrides the image's packaged configuration. No image rebuild is needed; restart the StatefulSet after editing:
+- **Before applying**: `image:` must be pullable (the published GHCR image is public); `epoch-*` PVCs need a default StorageClass; the CNI must enforce NetworkPolicy, and `app: order` must become the App's label.
+- **Namespace**: change `order` in every object, the `kubernetes.io/metadata.name` selector and the App's `dns.service`.
+- **Why a StatefulSet**: each replica needs a stable node id (`metadata.name`) and its own epoch volume; with `discovery: dns`, scaling needs no App change.
+- **Scaling**: `kubectl -n order scale statefulset/zeta-worker --replicas=3`; a new pod takes its name as the node id and gets its own epoch PVC.
+- **Rules**: they live in the ConfigMap (mounted at `/etc/zeta`, loaded through `SPRING_CONFIG_ADDITIONAL_LOCATION`), so editing plus a rollout restart is enough — no rebuild:
 
 ```bash
 kubectl -n order edit configmap zeta-worker-config
@@ -246,7 +254,8 @@ kubectl -n order rollout restart statefulset/zeta-worker
 #### Option D: your own Spring Boot Worker process
 
 ```java
-@SpringBootApplication(scanBasePackages = { "com.example.worker", "io.github.hyshmily.zeta.worker" })
+// zeta-worker is not on Maven Central: build it first (mvn -pl worker -am install, needs JDK 21+)
+@SpringBootApplication
 public class MyWorkerApplication {
 
   public static void main(String[] args) {
@@ -286,21 +295,29 @@ zeta:
 
 ### 4. Deployment verification
 
-Three steps confirm the App-to-Worker path:
+Three steps confirm the App-to-Worker path; each block shows the Compose command and the Kubernetes equivalent.
 
 1. **The Worker's stream port is listening** (and TCP `9090` is allowed from the App's network by the NetworkPolicy):
    ```bash
+   # Docker Compose
    docker compose -f worker/docker-compose.yml logs worker | grep "stream endpoint listening"
+   # Kubernetes
+   kubectl -n order logs statefulset/zeta-worker | grep "stream endpoint listening"
    ```
 2. **The App receives Worker heartbeats**:
    ```bash
+   # the App's management port, not the Worker's
    curl -s localhost:8080/actuator/hotkey | jq '.worker'
    ```
    `health` should be `healthy` and `msSinceLastAnyHeartbeat` close to `1000`. If it is `-1`, check the `address`, the `app-name` match and whether `zeta.worker-listener.enabled` is `true`.
-3. **The Worker receives report traffic** (the `hotkeyworker` endpoint must be enabled):
+3. **The Worker receives report traffic** (expose `hotkeyworker` first: `MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,hotkeyworker`):
    ```bash
-   docker compose -f worker/docker-compose.yml exec worker \
-     curl -fsS 'localhost:8080/actuator/hotkey-worker?key=user:42'
+   # default path; with path-mapping it is /actuator/hotkey-worker
+   # Docker Compose
+   docker compose -f worker/docker-compose.yml exec worker curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
+   # Kubernetes
+   kubectl -n order exec zeta-worker-0 -- curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
+   # several Workers: the key may hash to another replica, so check each pod
    ```
    A positive `windowSum`, or `hot` turning `true` under sustained traffic, means the whole path works. Field details are in [Monitoring guide §4](docs/MONITOR.md#4-worker-detection-diagnostics-actuatorhotkey-worker).
 

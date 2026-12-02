@@ -50,6 +50,6 @@ ENV JAVA_OPTS=""
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
   CMD curl -fsS http://localhost:8080/actuator/health/liveness || exit 1
 
-# 用 exec 让 java 成为 PID 1，SIGTERM 才能直达 JVM 完成关闭。
-# exec keeps java as PID 1 so SIGTERM reaches the JVM for a graceful shutdown.
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]
+# exec 让 java 成为 PID 1（SIGTERM 直达 JVM）；"$@" 透传 docker run / k8s args，zeta-worker 占住 $0。
+# exec keeps java as PID 1; "$@" relays docker run / k8s args, zeta-worker occupies $0.
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar \"$@\"", "zeta-worker"]

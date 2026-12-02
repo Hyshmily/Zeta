@@ -2,10 +2,10 @@
 # Zeta Worker on Kubernetes.
 #
 # 清单在 `order` 命名空间内创建 Worker 需要的全部对象：Namespace、ConfigMap、headless Service、
-# StatefulSet 和 NetworkPolicy。App 也部署在 `order` 时，README 里的 DNS 示例
+# StatefulSet、PodDisruptionBudget 和 NetworkPolicy。App 也部署在 `order` 时，README 里的 DNS 示例
 # `zeta-worker.order.svc.cluster.local` 才能解析到这里的 Service。
 # The manifest creates every object the Worker needs in the `order` namespace: Namespace, ConfigMap,
-# headless Service, StatefulSet and NetworkPolicy. The README's DNS example
+# headless Service, StatefulSet, PodDisruptionBudget and NetworkPolicy. The README's DNS example
 # `zeta-worker.order.svc.cluster.local` resolves here only when the App also runs in `order`.
 
 # 用 StatefulSet：每个副本都需要稳定的 node id 和自己的 epoch 文件，App 通过

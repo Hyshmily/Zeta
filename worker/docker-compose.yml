@@ -31,6 +31,8 @@ name: zeta-worker
 #       workers:
 #         - node-id: worker-1
 #           address: worker:9090 # same compose network; use localhost:9090 from the host
+#         - node-id: worker-2
+#           address: worker-2:9090 # enable the cluster profile below; localhost:9091 from the host
 
 #5. `docker compose down -v` 会连同 worker_epoch 一起删除。epoch 取 `max(上一代 + 1, 墙上时钟 × 1000)`，
 # 时钟正常时新实例仍会得到更大的 epoch，并不会归零；持久卷真正兜底的是 NTP 时钟回拨和毫秒内极速重启，
@@ -41,47 +43,73 @@ name: zeta-worker
 # larger epoch rather than zero; the volume guarantees monotonicity when NTP steps the clock back or
 # the Worker restarts within the same millisecond. Production still needs the persistent volume.
 
+#6. 两副本：`docker compose --profile cluster up -d --build`；停止/`down` 也要带 `--profile cluster`。
+# 每个 Worker 需要自己的 node id 和 epoch 卷，`--scale` 无法表达。
+
+# Two replicas: `docker compose --profile cluster up -d --build`; stop/`down` with the same profile.
+# Each Worker needs its own node id and epoch volume, which `--scale` cannot express.
+
+x-worker: &worker
+  build: .
+  image: ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+# 与 node id、宿主端口无关的环境，两台共用。
+# Environment shared by both Workers.
+x-worker-environment: &worker-environment
+  ZETA_WORKER_ENABLED: "true"
+  # 必须与 App 的 zeta.app-name 一致：Worker 的所有扇出都按它隔离。
+  # Must match the App's zeta.app-name: the Worker scopes every fan-out to it.
+  ZETA_APP_NAME: ${ZETA_APP_NAME:-default}
+  # 跨容器重启保留：持久化保证时钟回拨或毫秒内极速重启时 epoch 仍严格递增。
+  # Survives container restarts: the file keeps the epoch strictly increasing when the clock
+  # steps back or a restart lands inside the previous millisecond.
+  ZETA_WORKER_EPOCH_FILE: /var/lib/zeta/epoch
+  # 流端口；与 App 侧 workers[].address 的端口一致。
+  # The stream port; must match the port in the App's workers[].address.
+  ZETA_TRANSPORT_PORT: "9090"
+
+# 8080 是管理端口且不对外发布，因此同一台主机可以跑多个 Worker 而不冲突。查看健康状态：
+# 8080 is the management port and is not published, so several Workers can run on one host
+# without a port conflict. Reach the actuator with:
+#   docker compose -f worker/docker-compose.yml exec worker \
+#     curl -fsS http://localhost:8080/actuator/health
+
 services:
   worker:
-    build: .
-    image: ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}
+    <<: *worker
     ports:
       # 流端口：App 上行流入，决策与心跳流出。
       # stream: App uplinks in, decisions and heartbeats out.
       - "9090:9090"
     environment:
-      ZETA_WORKER_ENABLED: "true"
-      # 必须与 App 的 zeta.app-name 一致：Worker 的所有扇出都按它隔离。
-      # Must match the App's zeta.app-name: the Worker scopes every fan-out to it.
-      ZETA_APP_NAME: ${ZETA_APP_NAME:-default}
+      <<: *worker-environment
       # 必须与 App 侧 workers[].node-id 一致；容器 hostname 每次重建都会变，不能靠它。
       # Must match the App's workers[].node-id; a container hostname changes on every recreation.
       ZETA_WORKER_NODE_ID: ${ZETA_WORKER_NODE_ID:-worker-1}
-      # 跨容器重启保留：持久化保证时钟回拨或毫秒内极速重启时 epoch 仍严格递增。
-      # Survives container restarts: the file keeps the epoch strictly increasing when the clock
-      # steps back or a restart lands inside the previous millisecond.
-      ZETA_WORKER_EPOCH_FILE: /var/lib/zeta/epoch
-      # 流端口；与 App 侧 workers[].address 的端口一致。
-      # The stream port; must match the port in the App's workers[].address.
-      ZETA_TRANSPORT_PORT: "9090"
     volumes:
       - worker_epoch:/var/lib/zeta
-    restart: unless-stopped
-    # 8080 是管理端口且不对外发布，因此同一台主机可以跑多个 Worker 而不冲突。每个 Worker 需要自己的
-    # node id 和自己的 epoch 文件：一台 Worker 一个服务，不要用 `--scale` 共享同一个卷。查看健康状态：
 
-    # 8080 is the management port and is not published, so several Workers can run on one host
-    # without a port conflict. Each needs its own node id and its own epoch file: one service per
-    # Worker, not `--scale` over a shared volume. Reach the actuator with:
-
-    #   docker compose -f worker/docker-compose.yml exec worker \
-    #     curl -fsS http://localhost:8080/actuator/health
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+  # 第二台 Worker（cluster profile）：宿主 9091，独立 epoch 卷。
+  # Second Worker (cluster profile): host port 9091, its own epoch volume.
+  worker-2:
+    <<: *worker
+    profiles: ["cluster"]
+    ports:
+      - "9091:9090"
+    environment:
+      <<: *worker-environment
+      ZETA_WORKER_NODE_ID: worker-2
+    volumes:
+      - worker_epoch_2:/var/lib/zeta
 
 volumes:
   worker_epoch:
+    driver: local
+  worker_epoch_2:
     driver: local

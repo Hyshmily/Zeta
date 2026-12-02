@@ -68,14 +68,18 @@ jobs:
       - name: Package release assets
         run: |
           VER=${{ github.ref_name }}
+          VERSION="${VER#v}"
           PKDIR="packaging/zeta-worker-${VER}"
           mkdir -p "${PKDIR}/lib"
-          mkdir -p "${PKDIR}/docker/target"
+          mkdir -p "${PKDIR}/worker/target"
           cp worker/target/zeta-worker-*.jar "${PKDIR}/lib/"
-          # The shipped Dockerfile copies target/..., so keep a copy next to it;
-          # `docker compose up` from docker/ then works without the repo.
-          cp worker/target/zeta-worker-*.jar "${PKDIR}/docker/target/"
-          cp worker/Dockerfile worker/docker-compose.yml "${PKDIR}/docker/" || true
+          # Keep the repository layout: the shipped Dockerfile copies target/..., and every README
+          # command addresses worker/. .env is generated because it is gitignored, so the archive
+          # still ships the file the README tells operators to edit.
+          cp worker/target/zeta-worker-*.jar "${PKDIR}/worker/target/"
+          cp worker/Dockerfile worker/docker-compose.yml worker/kubernetes.yaml "${PKDIR}/worker/"
+          printf '# Worker image tag and tenant name; see docker-compose.yml.\nZETA_WORKER_TAG=%s\nZETA_APP_NAME=default\n' \
+            "${VERSION}" > "${PKDIR}/worker/.env"
           cp -r docs "${PKDIR}/"
           cp README.md README.zh.md LICENSE "${PKDIR}/"
           (cd packaging && zip -r "../zeta-worker-${VER}.zip" "zeta-worker-${VER}")

@@ -5,7 +5,7 @@
   <a href="https://github.com/Hyshmily/Zeta/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Hyshmily/Zeta/ci.yml?branch=master&label=CI&logo=github" alt="CI"></a>
   <a href="https://coveralls.io/github/Hyshmily/Zeta?branch=master"><img src="https://coveralls.io/repos/github/Hyshmily/Zeta/badge.svg" alt="Coveralls"></a>
   <a href="https://openjdk.java.net/"><img src="https://img.shields.io/badge/Java-17-orange" alt="Java"></a>
-  <a href="https://spring.io/projects/spring-boot"><img src="https://img.shields.io/badge/Spring%20Boot-3.5.3-brightgreen" alt="Spring Boot"></a>
+  <a href="https://spring.io/projects/spring-boot"><img src="https://img.shields.io/badge/Spring%20Boot-3.5.16-brightgreen" alt="Spring Boot"></a>
   <a href="https://github.com/Hyshmily/zeta/commits/master"><img src="https://img.shields.io/github/last-commit/Hyshmily/zeta/master" alt="Last Commit"></a>
   <a href="https://www.apache.org/licenses/LICENSE-2.0"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
   <a href="https://visitor-badge.laobi.icu/badge?page_id=Hyshmily.zeta"><img src="https://visitor-badge.laobi.icu/badge?page_id=Hyshmily.zeta" alt="Visitors"></a>
@@ -22,7 +22,7 @@
 它无需引入 Redis、ZooKeeper 等外部协调存储，也不依赖任何消息队列（Broker）。仅通过应用实例（App）与 Worker 集群之间的 **gRPC 双向直连流**，即可在**零 Key 预注册**的前提下，以极低的性能开销实现全链路热点发现、自动预热与续鲜、多节点缓存一致性同步以及回源熔断降级。
 
 > [!NOTE]
-> Zeta `2.0.0` 即将发布，要求 **Java 17+** 与 **Spring Boot 3.5.x**。
+> Zeta `2.0.0` 要求 **Java 17+** 与 **Spring Boot 3.5.x**。
 
 ## 核心特性
 
@@ -104,6 +104,7 @@ Zeta 借鉴数据库日志复制思路，借助 App 与 Worker 之间的双向�
 
 ```yaml
 zeta:
+  # 单机：不要引入 zeta-transport-grpc —— 默认 dns 发现缺少 dns.service 会启动失败
   local:
     top-k: 100 # 本地 Top-K 排行容量
     min-count: 10 # 进入 Top-K 的最小访问计数
@@ -165,8 +166,7 @@ zeta:
   sync:
     enabled: true # 可选：开启跨实例 INVALIDATE / REFRESH 同步
   local:
-    instance-id: ${HOSTNAME}-1 # 实例唯一标识
-    node-id: 1 # 10 位版本戳节点 ID（0..1023），缺省取 instance-id 的 CRC32
+    instance-id: ${HOSTNAME}-1 # 每副本唯一：版本戳节点 ID 取其 CRC32
   transport:
     discovery: dns # 默认值：定时解析 Headless Service SRV 记录
     dns:
@@ -177,11 +177,13 @@ zeta:
 
 #### 方式二：静态 Worker 列表
 
-在物理机、虚拟机或 Docker Compose 环境中，切换为 `static` 模式并显式列出 Worker 节点：
+在物理机、虚拟机或 Docker Compose 环境中，切换为 `static` 模式，逐台列出 App 可达的 `host:port`：
 
 ```yaml
 zeta:
   app-name: order
+  report:
+    enabled: true # 默认关闭；集群热点检测必须显式开启
   worker-listener:
     enabled: true
   sync:
@@ -189,10 +191,10 @@ zeta:
   transport:
     discovery: static
     workers:
-      - node-id: zeta-worker-0 # 必须与该 Worker 的 zeta.worker.node-id 一致
-        address: zeta-worker-0.zeta-worker:9090
-      - node-id: zeta-worker-1
-        address: zeta-worker-1.zeta-worker:9090
+      - node-id: worker-1 # 必须与该 Worker 的 zeta.worker.node-id 一致
+        address: worker:9090 # Compose 服务名；跑在宿主机上时用 localhost:9090
+      - node-id: worker-2 # 需启用 `--profile cluster`
+        address: worker-2:9090 # 宿主机跑 App 用 localhost:9091
 ```
 
 ### 3. 部署 Worker 集群
@@ -202,7 +204,8 @@ Worker 负责聚合全集群上报流量、维护滑动窗口并执行规则判�
 #### 方式 A：Docker Compose（推荐本地与快速验证）
 
 ```bash
-# 镜像打包依赖已构建的 Worker JAR
+# 镜像打包依赖已构建的 Worker JAR；源码构建需 JDK 21+（镜像运行 17+）
+# 发行包已含 worker/target/ 与 .env：只执行 compose 那一行
 mvn clean package -pl worker -am
 docker compose -f worker/docker-compose.yml up -d --build
 ```
@@ -210,6 +213,8 @@ docker compose -f worker/docker-compose.yml up -d --build
 - 对外暴露流通信端口 `9090`，管理端口 `8080` 仅限容器内部访问。
 - 将 `worker/.env` 中的 `ZETA_APP_NAME` 设为与 App 相同的 `zeta.app-name`。
 - Compose 默认将 `ZETA_WORKER_NODE_ID` 固定为 `worker-1`，需与 App 静态配置中的 `workers[].node-id` 保持一致。
+- `docker compose -f worker/docker-compose.yml --profile cluster up -d` 追加第二台 Worker（`worker-2`，宿主端口 `9091`，独立 epoch 卷）。
+- `worker_epoch` / `worker_epoch_2` 保存重启代际：`down` 保留，`down -v` 会删除。
 
 #### 方式 B：独立 Docker 容器
 
@@ -217,7 +222,7 @@ docker compose -f worker/docker-compose.yml up -d --build
 docker run -d --name zeta-worker \
   -p 9090:9090 \
   -e ZETA_WORKER_ENABLED=true \
-  -e ZETA_APP_NAME=myapp \
+  -e ZETA_APP_NAME=order \
   -e ZETA_WORKER_NODE_ID=worker-1 \
   -e ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch \
   -v zeta_worker_epoch:/var/lib/zeta \
@@ -233,10 +238,13 @@ docker run -d --name zeta-worker \
 kubectl apply -f worker/kubernetes.yaml
 ```
 
-清单会在 `order` 命名空间内创建 Namespace、ConfigMap（`zeta-worker-config`）、Headless Service、StatefulSet 以及 NetworkPolicy：
+清单会在 `order` 命名空间内创建 Namespace、ConfigMap（`zeta-worker-config`）、Headless Service、StatefulSet、PodDisruptionBudget 以及 NetworkPolicy：
 
-- **为何使用 StatefulSet**：每个 Worker 副本需要稳定的节点身份（直接取 `metadata.name`）和独立的 Epoch 持久卷，便于 App 通过 `zeta-worker-0.zeta-worker:9090` 精确寻址；配合 `discovery: dns` 时，扩容副本无需修改 App 配置。
-- **动态调整检测规则**：规则配置存放在 ConfigMap 中，挂载至 `/etc/zeta` 并通过 `SPRING_CONFIG_ADDITIONAL_LOCATION=file:/etc/zeta/` 覆盖镜像内置配置。修改规则后无需重新构建镜像，执行以下命令滚动重启即可生效：
+- **部署前提**：`image:` 要能被集群拉取（GHCR 上的镜像公开可拉）；`epoch-*` PVC 需要默认 StorageClass；CNI 需支持 NetworkPolicy，且把 `app: order` 换成 App 标签。
+- **命名空间**：对象里的 `order`、`kubernetes.io/metadata.name` 选择器和 App 的 `dns.service` 要一起改。
+- **为何使用 StatefulSet**：每副本需要稳定 node id（取 `metadata.name`）和独立 epoch 卷；`discovery: dns` 下扩容不用改 App。
+- **扩容**：`kubectl -n order scale statefulset/zeta-worker --replicas=3`；新 Pod 自动以名字作 node id 并获得独立 epoch PVC。
+- **改规则**：规则在 ConfigMap（挂载 `/etc/zeta`，经 `SPRING_CONFIG_ADDITIONAL_LOCATION` 加载），改完滚动重启即可，无需重建镜像：
 
 ```bash
 kubectl -n order edit configmap zeta-worker-config
@@ -246,7 +254,8 @@ kubectl -n order rollout restart statefulset/zeta-worker
 #### 方式 D：自建 Spring Boot Worker 进程
 
 ```java
-@SpringBootApplication(scanBasePackages = { "com.example.worker", "io.github.hyshmily.zeta.worker" })
+// zeta-worker 未发布到 Maven Central：先从仓库构建（mvn -pl worker -am install，需 JDK 21+）
+@SpringBootApplication
 public class MyWorkerApplication {
 
   public static void main(String[] args) {
@@ -286,21 +295,29 @@ zeta:
 
 ### 4. 部署验证
 
-按以下三步快速确认 App 与 Worker 链路正常：
+按以下三步确认 App 与 Worker 链路；每段同时给出 Compose 与 Kubernetes 命令。
 
 1. **确认 Worker 流端口已监听**（同时确保 App 所在网络与 NetworkPolicy 放行 TCP `9090`）：
    ```bash
+   # Docker Compose
    docker compose -f worker/docker-compose.yml logs worker | grep "stream endpoint listening"
+   # Kubernetes
+   kubectl -n order logs statefulset/zeta-worker | grep "stream endpoint listening"
    ```
 2. **确认 App 已收到 Worker 心跳**：
    ```bash
+   # 查的是 App 的管理端口，不是 Worker 的
    curl -s localhost:8080/actuator/hotkey | jq '.worker'
    ```
    正常情况下 `health` 应为 `healthy`，`msSinceLastAnyHeartbeat` 接近 `1000`。若为 `-1`，请依次排查 `address`、`app-name` 一致性以及 `zeta.worker-listener.enabled` 是否为 `true`。
-3. **确认 Worker 已收到上报流量**（需开启 `hotkeyworker` 端点）：
+3. **确认 Worker 已收到上报流量**（先暴露 `hotkeyworker`：`MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,hotkeyworker`）：
    ```bash
-   docker compose -f worker/docker-compose.yml exec worker \
-     curl -fsS 'localhost:8080/actuator/hotkey-worker?key=user:42'
+   # 未配 path-mapping 时的默认路径；配置后为 /actuator/hotkey-worker
+   # Docker Compose
+   docker compose -f worker/docker-compose.yml exec worker curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
+   # Kubernetes
+   kubectl -n order exec zeta-worker-0 -- curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
+   # 多副本时该 key 可能落在其他 Worker，windowSum 为 0 请查其他副本
    ```
    若 `windowSum` 为正数，或在持续流量下 `hot` 变为 `true`，即表明全链路已贯通。详细字段见 [监控指南 §4](docs/MONITOR.zh.md#4-worker-检测诊断actuatorhotkey-worker)。
 

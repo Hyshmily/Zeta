@@ -25,8 +25,7 @@ Zeta 的全部配置均挂载在 `zeta.*` 前缀下，按部署角色划分如�
 zeta:
   app-name: order
   local:
-    instance-id: ${HOSTNAME} # 留空时自动生成
-    node-id: 1 # 多实例建议各配唯一值（0..1023）
+    instance-id: ${HOSTNAME} # 每副本唯一；节点 ID 由它派生
   report:
     enabled: true
   worker-listener:
@@ -299,7 +298,7 @@ zeta:
     keep-alive-without-calls: true
     discovery: static # 默认 dns；使用 workers[] 时需设为 static
     workers: # 仅 App 侧 static 模式使用
-      - node-id: worker-1
+      - node-id: zeta-worker-0
         address: zeta-worker-0.zeta-worker:9090
 ```
 
