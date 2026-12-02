@@ -397,7 +397,7 @@ Zeta uses Micrometer's standard `cache.*` namespace rather than `zeta.l1.*`. Bec
 | `zeta.reporter.feedloop.score`             | Gauge           | Tuner score in basis points (`10000` means exactly on the target batch size)                          |
 | `zeta.reporter.feedloop.batch`             | Gauge           | Projected keys per batch at the current interval                                                      |
 | `zeta.stall.broadcast_storm.stopped.total` | FunctionCounter | Refresh/write broadcasts lost to a transport error or a saturated send pool                           |
-| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | `INVALIDATE`-family messages dropped because the send pool refused them (messages, not keys)          |
+| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | `INVALIDATE`-family messages that never reached the publisher — publisher failure or, without a fallback, a refusing send pool (messages, not keys) |
 
 ### 5.5 Refresh, clock skew and multi-node sync
 

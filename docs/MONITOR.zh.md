@@ -396,7 +396,7 @@ curl -s "$APP/actuator/prometheus" | grep -E '^(zeta_|cache_)'
 | `zeta.reporter.feedloop.score`             | Gauge           | 调谐得分（基点 bp，`10000` 表示正中目标批大小）                                  |
 | `zeta.reporter.feedloop.batch`             | Gauge           | 按当前评估间隔投影的单批 Key 数量                                                |
 | `zeta.stall.broadcast_storm.stopped.total` | FunctionCounter | 因传输错误或发送线程池饱和而丢失的刷新/写入广播数                                |
-| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | 因发送线程池拒收而丢弃的 `INVALIDATE` 族消息数（按消息条数计数，非 Key 数）      |
+| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | 未送达发布器的 `INVALIDATE` 族消息数：发布失败，或同时无回退路径时的发送线程池拒收（按消息条数计数，非 Key 数） |
 
 ### 5.5 刷新、时钟偏移与多节点同步
 

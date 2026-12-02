@@ -42,8 +42,13 @@ import org.springframework.beans.factory.DisposableBean;
  * <p><b>Version-ordered merging and deferral.</b> Concurrent records for the same key merge so the
  * strictly newest version always wins. The first record after an idle period schedules one one-shot
  * flush after {@code flushDelayMs}; the window never slides, so a record waits at most that delay.
- * Crossing {@value #MAX_PENDING_ENTRIES} entries expedites the armed flush instead of waiting it
- * out.
+ * Crossing {@value #MAX_PENDING_ENTRIES} entries expedites the armed flush and refuses further new
+ * keys, so a stalled flush cannot grow the buffer without bound.
+ *
+ * <p><b>Invalidations do not drop.</b> An INVALIDATE-family message whose send executor is saturated
+ * is published from the caller's thread instead of being discarded: a lost invalidation leaves
+ * peers serving a removed value until their hard TTL, which a refresh hint may afford and an
+ * invalidation may not.
  *
  * <p><b>Isolation and shutdown.</b> When a dedicated {@code sendExecutor} is wired, flushed chunks
  * and invalidations run off the shared scheduler thread; without one, sends run inline. On
@@ -54,7 +59,7 @@ import org.springframework.beans.factory.DisposableBean;
 @Internal
 public class BroadcastBuffer implements DisposableBean {
 
-  /** Soft cap on pending entries before forcing an immediate scheduled flush. */
+  /** Hard cap on pending entries: past it a new key's record is dropped and an immediate flush is forced. */
   static final int MAX_PENDING_ENTRIES = 100_000;
 
   /** Upper bound of detached entries submitted to the send executor per chunk. */
@@ -78,10 +83,10 @@ public class BroadcastBuffer implements DisposableBean {
   /** Approximate entry count of {@link #pending} to avoid {@code ConcurrentHashMap.size()} scans. */
   private final AtomicLong pendingSizeApprox = new AtomicLong();
 
-  /** Cumulative REFRESH broadcasts dropped due to send-executor rejection. */
+  /** Cumulative REFRESH broadcasts this buffer never buffered: send-executor rejection or entry cap. */
   private final AtomicLong saturationDropCounter = new AtomicLong();
 
-  /** Cumulative INVALIDATE-family messages dropped due to send-executor rejection. */
+  /** Cumulative INVALIDATE-family messages that never reached the publisher. */
   private final AtomicLong invalidatesDropped = new AtomicLong();
 
   /** Cumulative REFRESH broadcasts that failed at the publisher layer. */
@@ -148,13 +153,15 @@ public class BroadcastBuffer implements DisposableBean {
       if (stillCurrent != null && !stillCurrent.test(version)) {
         return;
       }
-      mergeInto(key, version);
+      boolean accepted = mergeInto(key, version);
       // Re-check after publishing into pending to pair with invalidation's tombstone-then-cancel order.
-      if (stillCurrent != null && !stillCurrent.test(version)) {
+      if (accepted && stillCurrent != null && !stillCurrent.test(version)) {
         cancelInBin(key, version);
         return;
       }
-      sizeAfter = pendingSizeApprox.get();
+      // A dropped record reports an over-cap size so the flush is expedited instead of the hint
+      // simply vanishing while the buffer stays full.
+      sizeAfter = accepted ? pendingSizeApprox.get() : MAX_PENDING_ENTRIES + 1L;
     } finally {
       swapLock.readLock().unlock();
     }
@@ -259,20 +266,20 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Returns the cumulative count of REFRESH broadcasts dropped because {@link #sendExecutor}
-   * refused a chunk since startup.
+   * Returns the cumulative count of REFRESH broadcasts this buffer never buffered since startup:
+   * send-executor rejections plus records the entry cap dropped.
    *
-   * @return total refresh executor drops
+   * @return total refresh drops
    */
   public long saturationDrops() {
     return saturationDropCounter.get();
   }
 
   /**
-   * Returns the cumulative count of INVALIDATE-family messages dropped because
-   * {@link #sendExecutor} refused execution since startup.
+   * Returns the cumulative count of INVALIDATE-family messages that never reached the publisher
+   * since startup — the publisher reported failure, threw, or the caller path could not run.
    *
-   * @return total invalidation messages dropped
+   * @return total undelivered invalidation messages
    */
   public long invalidatesDropped() {
     return invalidatesDropped.get();
@@ -297,20 +304,33 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Dispatches one immediate INVALIDATE-family publish via {@link #sendExecutor} (or inline if no
-   * executor is configured), aggregating executor rejections in {@link #invalidatesDropped}.
+   * Dispatches one immediate INVALIDATE-family publish via {@link #sendExecutor}, or inline when no
+   * executor is configured or the executor refuses the task.
+   *
+   * <p>Saturation falls back to the caller's thread rather than dropping the message: unlike a
+   * REFRESH hint, an undelivered invalidation leaves peers serving a removed value until their hard
+   * TTL. Messages that still never reach the publisher — a {@code false} return or a throwing
+   * publisher — are counted in {@link #invalidatesDropped}.
    *
    * @param op   the message type name for diagnostics
    * @param send the publisher invocation returning {@code true} on success
    */
   private void sendInvalidate(String op, BooleanSupplier send) {
     Runnable publish = () -> {
+      boolean delivered;
       try {
-        if (!send.getAsBoolean()) {
-          log.warn("Failed to send {} sync message", op);
-        }
+        delivered = send.getAsBoolean();
       } catch (RuntimeException e) {
+        delivered = false;
         log.warn("Failed to send {} sync message: {}", op, e.toString());
+      }
+      if (!delivered) {
+        long total = invalidatesDropped.incrementAndGet();
+        log.debug(
+          "Undelivered {} sync message (cumulativeDrops={}; peers converge via the next write or hard TTL)",
+          op,
+          total
+        );
       }
     };
 
@@ -322,12 +342,9 @@ public class BroadcastBuffer implements DisposableBean {
 
     try {
       executor.execute(publish);
-    } catch (RuntimeException ignored) {
-      long total = invalidatesDropped.incrementAndGet();
-      log.debug(
-        "INVALIDATE send dropped: send executor saturated (cumulativeDrops={}; peers converge via hard TTL)",
-        total
-      );
+    } catch (RuntimeException e) {
+      log.debug("Send executor rejected {}, publishing on the caller thread: {}", op, e.toString());
+      publish.run();
     }
   }
 
@@ -434,17 +451,35 @@ public class BroadcastBuffer implements DisposableBean {
    * Merges a single {@code (key, version)} record into {@link #pending} under the bin lock and
    * updates the approximate entry-count counter.
    *
+   * <p>The entry cap bounds the map, not just the flush cadence: a record for a key that is not yet
+   * buffered is dropped and counted in {@link #saturationDropCounter} once the buffer is full, so a
+   * flush that cannot keep up costs refresh hints instead of heap. A record for an already buffered
+   * key still merges — it adds no entry.
+   *
    * @param key     the physical cache key
    * @param version the data version stamp
+   * @return {@code true} when the record is buffered, {@code false} when the entry cap dropped it
    */
-  private void mergeInto(String key, long version) {
+  private boolean mergeInto(String key, long version) {
+    if (pendingSizeApprox.get() >= MAX_PENDING_ENTRIES && !pending.containsKey(key)) {
+      saturationDropCounter.incrementAndGet();
+      return false;
+    }
+    boolean[] accepted = { true };
     pending.compute(key, (k, old) -> {
       if (old == null) {
-        pendingSizeApprox.incrementAndGet();
+        if (pendingSizeApprox.incrementAndGet() > MAX_PENDING_ENTRIES) {
+          // Concurrent inserts in other bins can overshoot the cap by one each; undo this one.
+          pendingSizeApprox.decrementAndGet();
+          saturationDropCounter.incrementAndGet();
+          accepted[0] = false;
+          return null;
+        }
         return version;
       }
       return version > old ? version : old;
     });
+    return accepted[0];
   }
 
   /**

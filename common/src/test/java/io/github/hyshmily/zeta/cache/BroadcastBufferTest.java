@@ -21,7 +21,6 @@ import static org.mockito.Mockito.*;
 
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
-
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.*;
@@ -68,9 +67,7 @@ class BroadcastBufferTest {
    */
   @Test
   void constructor_shouldAcceptCustomFlushDelay() {
-    assertThatCode(() ->
-      new BroadcastBuffer(scheduler, null, 100L, null)
-    ).doesNotThrowAnyException();
+    assertThatCode(() -> new BroadcastBuffer(scheduler, null, 100L, null)).doesNotThrowAnyException();
   }
 
   // ── record() behavior ──
@@ -198,13 +195,14 @@ class BroadcastBufferTest {
   }
 
   /**
-   * Verifies that the pending map is capped: recording exactly the cap never flushes by itself, but
-   * the first record above the cap forces an automatic flush of every buffered key.
+   * Verifies that the pending map is capped: recording exactly the cap never flushes by itself, and
+   * the first record above the cap is dropped while forcing an automatic flush of every buffered
+   * key.
    */
   @Test
-  void record_whenExceedingCap_shouldForceFlushAutomatically() throws Exception {
+  void record_whenExceedingCap_shouldDropTheRecordAndForceFlush() throws Exception {
     AtomicInteger sent = new AtomicInteger(0);
-    CountDownLatch allSent = installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES + 1);
+    CountDownLatch allSent = installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES);
 
     // Long flush delay so the deferred flush cannot fire during this test
     BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
@@ -216,18 +214,12 @@ class BroadcastBufferTest {
     Thread.sleep(300);
     assertThat(sent).hasValue(0);
 
-    // One more record crosses the cap and forces a flush. The publisher drains
-    // 100k buffered keys through a mock; under a loaded CI JVM that can take
-    // several seconds, so the await window is generous while a broken forced
-    // flush still fails the assertion.
+    // One more record crosses the cap: it is not buffered, and the flush it forces drains the rest.
     buf.record("key-cap", 1L, null);
     boolean flushed = allSent.await(10_000, TimeUnit.MILLISECONDS);
     org.junit.jupiter.api.Assertions.assertTrue(flushed, "Forced flush should have fired within timeout");
-    org.junit.jupiter.api.Assertions.assertEquals(
-      BroadcastBuffer.MAX_PENDING_ENTRIES + 1,
-      sent.get(),
-      "Forced flush should send every buffered key exactly once"
-    );
+    assertThat(sent).hasValue(BroadcastBuffer.MAX_PENDING_ENTRIES);
+    assertThat(buf.saturationDrops()).isEqualTo(1L);
   }
 
   /**
@@ -237,21 +229,23 @@ class BroadcastBufferTest {
   @Test
   void record_afterForcedFlush_shouldContinueBuffering() throws Exception {
     AtomicInteger sent = new AtomicInteger(0);
-    CountDownLatch allSent = installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES + 1);
+    CountDownLatch allSent = installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES);
 
     BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
 
-    for (int i = 0; i < BroadcastBuffer.MAX_PENDING_ENTRIES + 1; i++) {
+    for (int i = 0; i <= BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
+      // The record that crosses the cap is dropped; the flush it forces delivers the first MAX.
       buf.record("key-" + i, i, null);
     }
 
-    boolean flushed = allSent.await(2000, TimeUnit.MILLISECONDS);
+    boolean flushed = allSent.await(10_000, TimeUnit.MILLISECONDS);
     org.junit.jupiter.api.Assertions.assertTrue(flushed, "Forced flush should have fired within timeout");
-    org.junit.jupiter.api.Assertions.assertEquals(BroadcastBuffer.MAX_PENDING_ENTRIES + 1, sent.get());
+    assertThat(sent).hasValue(BroadcastBuffer.MAX_PENDING_ENTRIES);
 
     buf.record("post-forced", 1L, null);
     buf.flush();
     verify(publisher).broadcastRefresh("post-forced", 1L);
+    assertThat(buf.saturationDrops()).isEqualTo(1L);
   }
 
   // ── Scheduling behavior ──
@@ -652,15 +646,45 @@ class BroadcastBufferTest {
   }
 
   @Test
-  void invalidate_withRejectingExecutor_countsTheDrop() {
+  void invalidate_withRejectingExecutor_publishesOnTheCallerThread() {
     Executor rejecting = command -> {
       throw new RejectedExecutionException("saturated");
     };
+    when(publisher.broadcastInvalidate("key7", 3L)).thenReturn(true);
     BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, rejecting);
 
     buf.invalidate("key7", 3L);
 
+    // An invalidation is not a refresh hint: losing it would leave peers serving a removed value
+    // until their hard TTL, so the caller's thread pays for the send instead.
+    verify(publisher).broadcastInvalidate("key7", 3L);
+    assertThat(buf.invalidatesDropped()).isZero();
+  }
+
+  @Test
+  void invalidate_whenThePublisherFails_countsTheUndeliveredMessage() {
+    when(publisher.broadcastInvalidate("key8", 4L)).thenReturn(false);
+    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
+
+    buf.invalidate("key8", 4L);
+
     assertThat(buf.invalidatesDropped()).isEqualTo(1L);
+  }
+
+  /**
+   * The entry cap bounds the buffer: past it a record for a new key is dropped and counted instead
+   * of growing the map, while a record for an already buffered key still merges (it adds no entry).
+   */
+  @Test
+  void record_pastTheEntryCap_dropsOnlyNewKeys() {
+    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 60_000L, null);
+    for (int i = 0; i <= BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
+      buf.record("k" + i, 1L, null);
+    }
+    assertThat(buf.saturationDrops()).isEqualTo(1L);
+
+    buf.record("k0", 2L, null); // merges into the existing entry, no new slot
+    assertThat(buf.saturationDrops()).isEqualTo(1L);
   }
 
   @Test
