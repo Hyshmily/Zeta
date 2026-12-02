@@ -1,5 +1,3 @@
-# Zeta
-
 <p align="center">
   <a href="https://central.sonatype.com/artifact/io.github.hyshmily/zeta"><img src="https://img.shields.io/maven-central/v/io.github.hyshmily/zeta?color=blue" alt="Maven Central"></a>
   <a href="https://jitpack.io/#Hyshmily/Zeta"><img src="https://jitpack.io/v/Hyshmily/Zeta.svg" alt="JitPack"></a>
@@ -13,9 +11,13 @@
   <a href="https://visitor-badge.laobi.icu/badge?page_id=Hyshmily.zeta"><img src="https://visitor-badge.laobi.icu/badge?page_id=Hyshmily.zeta" alt="Visitors"></a>
 </p>
 
-[**English**](README.md) · [配置参考](docs/CONFIG.zh.md) · [监控指南](docs/MONITOR.zh.md)
+<p align="center">
+  <a href="README.md"><strong>English</strong></a> ·
+  <a href="docs/CONFIG.zh.md">配置参考</a> ·
+  <a href="docs/MONITOR.zh.md">监控指南</a>
+</p>
 
-**Zeta** 是一款面向 Spring Boot 的**本地优先（Local-First）**多实例缓存与实时热点治理框架。
+**Zeta** 是一款面向 Spring Boot 的**本地优先(Local-First)**多实例缓存与实时热点治理框架。
 
 它无需引入 Redis、ZooKeeper 等外部协调存储，也不依赖任何消息队列（Broker）。仅通过应用实例（App）与 Worker 集群之间的 **gRPC 双向直连流**，即可在**零 Key 预注册**的前提下，以极低的性能开销实现全链路热点发现、自动预热与续鲜、多节点缓存一致性同步以及回源熔断降级。
 
@@ -74,6 +76,10 @@ Zeta 借鉴数据库日志复制思路，借助 App 与 Worker 之间的双向�
 
 **集群控制面与同步延迟**（单机 2 App + 2 Worker，loopback，2 ms 轮询，单位：ms）：
 
+<p align="left">
+  <img src="docs/img/zeta_cluster_latency.png" alt="直连 gRPC 控制面的端到端传播延迟：同步写到对端失效 p50 7 ms / p99 18 ms，REFRESH 到对端回源写入 p50 28 ms / p99 58 ms，流量突发到双 App 获得 HOT 租约 p50 77 ms / p99 122 ms" width="820">
+</p>
+
 | 触发事件 → 生效结果               | 样本数 (n) | p50 | p90 | p99 | max |
 | --------------------------------- | ---------: | --: | --: | --: | --: |
 | 流量突发 → 双 App 均获得 HOT 租约 |          8 |  77 | 122 | 122 | 122 |
@@ -115,7 +121,7 @@ zeta:
 ```
 
 > [!TIP]
-> `zeta.report.enabled` 默认为 `true`，但上报器依赖传输层提供的 `ReportSink`：只引入 `zeta`（未引入 `zeta-transport-grpc`）时不存在该通道，上报器与哈希环都不会创建，访问计数只送本地 HeavyKeeper，不产生任何网络连接。
+> `zeta.report.enabled` 默认为 `false`。需要把访问计数送入 Worker 集群时显式设置 `zeta.report.enabled=true`；上报器还依赖传输层提供的 `ReportSink`，只引入 `zeta`（未引入 `zeta-transport-grpc`）时不存在该通道，上报器与哈希环都不会创建，访问计数只送本地 HeavyKeeper。
 
 如需暴露运行时诊断端点，引入 `spring-boot-starter-actuator` 并放开端点：
 
@@ -153,7 +159,7 @@ curl -s localhost:8080/actuator/hotkey | jq '{topK: .local.topK, cacheSize: .loc
 zeta:
   app-name: order # 租户隔离标识，必须与 Worker 侧完全一致
   report:
-    enabled: true # 默认开启：向 Worker 上报访问计数
+    enabled: true # 默认关闭：显式开启后向 Worker 上报访问计数
   worker-listener:
     enabled: true # 接收 Worker 下发的 HOT/COOL 决策与心跳
   sync:
@@ -366,7 +372,7 @@ public class CatalogService {
     return productRepository.findByCategory(categoryId, tags, page);
   }
 
-  // 支持 #root.methodName、@beanName.method(...) 以及位置变量 #p0(#a0)
+  // 支持 #root.methodName、#root.args、#root.target、#root.targetClass 以及位置变量 #p0(#a0)
   @ZetaCached(cache = "catalog_views", key = "#root.methodName + ':' + @tenantContext.current() + ':' + #p0")
   public ProductView view(Long productId) {
     return productRepository.findView(productId);

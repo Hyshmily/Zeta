@@ -1,5 +1,3 @@
-# Zeta
-
 <p align="center">
   <a href="https://central.sonatype.com/artifact/io.github.hyshmily/zeta"><img src="https://img.shields.io/maven-central/v/io.github.hyshmily/zeta?color=blue" alt="Maven Central"></a>
   <a href="https://jitpack.io/#Hyshmily/Zeta"><img src="https://jitpack.io/v/Hyshmily/Zeta.svg" alt="JitPack"></a>
@@ -13,7 +11,11 @@
   <a href="https://visitor-badge.laobi.icu/badge?page_id=Hyshmily.zeta"><img src="https://visitor-badge.laobi.icu/badge?page_id=Hyshmily.zeta" alt="Visitors"></a>
 </p>
 
-[**中文**](README.zh.md) · [Configuration reference](docs/CONFIG.md) · [Monitoring guide](docs/MONITOR.md)
+<p align="center">
+  <a href="README.zh.md"><strong>中文</strong></a> ·
+  <a href="docs/CONFIG.md">Configuration reference</a> ·
+  <a href="docs/MONITOR.md">Monitoring guide</a>
+</p>
 
 **Zeta** is a **local-first** caching and real-time hot-key management framework for multi-instance Spring Boot applications.
 
@@ -74,6 +76,10 @@ Zeta borrows the log-replication idea from databases and builds lightweight even
 
 **Cluster control plane and sync latency** (2 Apps + 2 Workers on one host, loopback, 2 ms polling, in ms):
 
+<p align="left">
+  <img src="docs/img/zeta_cluster_latency.png" alt="End-to-end propagation latency of the direct gRPC control plane: synced write to peer invalidation p50 7 ms / p99 18 ms, REFRESH to peer reload p50 28 ms / p99 58 ms, traffic burst to HOT lease on both Apps p50 77 ms / p99 122 ms" width="820">
+</p>
+
 | Event → effect                             | Samples (n) | p50 | p90 | p99 | max |
 | ------------------------------------------ | ----------: | --: | --: | --: | --: |
 | Traffic burst → both Apps hold a HOT lease |           8 |  77 | 122 | 122 | 122 |
@@ -115,7 +121,7 @@ zeta:
 ```
 
 > [!TIP]
-> `zeta.report.enabled` defaults to `true`, but the reporter needs a `ReportSink` from the transport. With only `zeta` on the classpath (no `zeta-transport-grpc`) that channel does not exist, so neither the reporter nor the hash ring is created: access counts only reach the local HeavyKeeper and no network connection is opened.
+> `zeta.report.enabled` defaults to `false`. Turn it on with `zeta.report.enabled=true` to feed a Worker cluster; the reporter also needs a `ReportSink` from the transport, so with only `zeta` on the classpath (no `zeta-transport-grpc`) neither the reporter nor the hash ring is created and access counts only reach the local HeavyKeeper.
 
 To expose the runtime diagnostic endpoints, add `spring-boot-starter-actuator` and expose them:
 
@@ -153,7 +159,7 @@ On Kubernetes the Worker runs as a StatefulSet, so the pod name is the node id. 
 zeta:
   app-name: order # tenant key, must match the Worker side exactly
   report:
-    enabled: true # default on: report access counts to the Workers
+    enabled: true # off by default: opt in to report access counts to the Workers
   worker-listener:
     enabled: true # receive HOT/COOL decisions and heartbeats from the Workers
   sync:
@@ -366,7 +372,7 @@ public class CatalogService {
     return productRepository.findByCategory(categoryId, tags, page);
   }
 
-  // supports #root.methodName, @beanName.method(...) and positional variables #p0 (#a0)
+  // supports #root.methodName, #root.args, #root.target, #root.targetClass and #p0 (#a0)
   @ZetaCached(cache = "catalog_views", key = "#root.methodName + ':' + @tenantContext.current() + ':' + #p0")
   public ProductView view(Long productId) {
     return productRepository.findView(productId);

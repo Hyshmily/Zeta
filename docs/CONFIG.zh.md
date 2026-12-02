@@ -265,7 +265,7 @@ zeta:
 
 | 配置项                                    | 默认值   | 校验与说明                                                                                                                                             |
 | ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `zeta.report.enabled`                     | `true`   | 是否启用 App → Worker 计数上报聚合。                                                                                                                   |
+| `zeta.report.enabled`                     | `false`  | 是否启用 App → Worker 计数上报聚合。默认关闭：需要把计数送给 Worker 集群的 App 才开启。                                                              |
 | `zeta.local.report-interval-ms`           | `50`     | `>= 1`。上报基准周期（`on` 模式下为初始种子）；WaveCounter 调度下限为 50ms，低于 50ms 实际仍按 50ms 执行。                                             |
 | `zeta.local.detect-interval-ms`           | `500`    | `>= 1`。两次本地 Sketch 摄入的最大间隔；无上报器时兼作潮汐基准周期。                                                                                   |
 | `zeta.local.report-interval-tuning`       | `shadow` | `off` / `shadow` / `on`，见上表。                                                                                                                      |
@@ -538,10 +538,13 @@ Zeta 在 App 侧使用单一共享调度线程池执行周期维护任务（Sket
 
 ```yaml
 zeta:
+  scheduling:
+    enabled: true
   local:
     scheduler-pool-size: 8
 ```
 
 | 配置项                           | 默认值 | 校验与说明                                                                        |
 | -------------------------------- | ------ | --------------------------------------------------------------------------------- |
+| `zeta.scheduling.enabled`        | `true` | 是否由 starter 创建共享调度装配。`false` 表示所有周期任务交给部署方自己的调度实现。 |
 | `zeta.local.scheduler-pool-size` | `8`    | `>= 1`。App 侧共享调度线程池大小。Worker 控制面使用独立单线程调度器，不受此影响。 |

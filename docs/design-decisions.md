@@ -162,9 +162,9 @@ reads a different layout. Owner: `WireFrame`, `WireCodec`, `TransportMethods`, `
 
 **A slow session drops, never blocks, and control outranks sync.** Each session owns two outbound
 queues: control (decisions and heartbeats) bounded by frame count, and sync bounded by frame count
-and payload bytes. The drain always empties control first, so a burst of 32 KiB cache-sync PUTs can
+and payload bytes. The drain always empties control first, so a burst of large cache-sync frames can
 neither exhaust the byte budget a decision needs nor put a zero-byte heartbeat behind a megabyte of
-sync traffic. The byte bound still stops one PUT from multiplying by every session of a tenant; the
+sync traffic. The byte bound still stops one frame from multiplying by every session of a tenant; the
 frame bound catches a long run of tiny decisions. A peer that stops reading must not stall the funnel
 that serves every other peer. Owner: `SessionRegistry`, `TransportTuning`.
 
@@ -907,10 +907,18 @@ inside Zeta, so "mutate the source, then update the cache" is the caller's orche
 commit, and a rollback drops it. `InvalidatePolicy.immediate(true)` is the escape hatch that
 runs the removal on the calling thread (the `@ZetaInvalidate(beforeInvocation = true)` contract).
 A task that runs inside `afterCommit` must not defer again: Spring snapshots its synchronization
-list before invoking the callbacks, while `TransactionSynchronizationManager.isSynchronizationActive()`
-stays true until cleanup, so a callback registered from inside one is never visited and disappears
-without an error. `TransactionSupport` therefore tracks the after-commit depth per thread and runs
-nested writes and invalidations inline. A callback registered by a different synchronization's
+list before invoking the callbacks, so a callback registered from inside one is never visited and
+disappears without an error. `TransactionSupport` therefore records the synchronization whose
+callback this thread is executing and runs nested writes and invalidations inline while that
+synchronization is still the thread's own. Recording the instance — not a per-thread depth counter —
+is what lets a `REQUIRES_NEW` call from inside the callback defer again: the nested transaction
+suspends this synchronization list and installs its own, so the recorded instance is no longer part
+of it. With a depth counter the nested transaction inherited "inside afterCommit", ran its cache
+write on the caller's thread before it committed, and a rollback left that write applied with no
+source of truth. The check also treats a cleared list as "still this transaction": Spring clears the
+list *before* invoking `afterCompletion`, and `isSynchronizationActive()` is false there, so a
+sibling callback's deferred work would otherwise be mistaken for a live read-write transaction and
+skip L1 entirely. Owner: `TransactionSupport.isInCurrentTransactionAfterCommit`. A callback registered by a different synchronization's
 `afterCommit` callback is likewise absent from that snapshot; its own `afterCompletion` runs it when
 the transaction committed, instead of discarding it. The failure this closes is a committed write
 whose cache update is silently dropped, leaving L1 stale until its hard TTL; the previous shape
@@ -926,7 +934,7 @@ look uncommitted, so the load was isolated and the key never entered L1. Deferra
 `isActualTransactionActive()`, and the read-side question became its own predicate,
 `isReadWriteTransactionActive()`, which deliberately does **not** require a synchronization: with
 `SYNCHRONIZATION_NEVER` a real transaction has none, and a reader on that thread still observes the
-transaction's own uncommitted writes. Both keep the after-commit depth guard, because
+transaction's own uncommitted writes. Both keep the after-commit guard, because
 `isActualTransactionActive()` stays true until `cleanupAfterCompletion`, after the callbacks have
 run. Owner: `TransactionSupport`, `HotKeyCache.loadAndCache`.
 
@@ -947,7 +955,8 @@ reserves one contiguous stamp block per chunk before applying each row through t
 A concurrent single write is ordered against the whole block — older than every chunk stamp or newer
 than every one — instead of landing between two keys of the same intended batch. The batch is
 deliberately **not atomic**: a failure after some applies leaves those keys written, and a synced
-batch still sends one PUT per key because the wire has no batch PUT message. The previous shape was
+batch sends one versioned INVALIDATE per key — a `Collection` invalidation shares one
+`INVALIDATE_BATCH` frame instead — because the wire carries no business payload. The previous shape was
 a caller loop of `put`: N independent stamp allocations and N afterCommit registrations, with a
 concurrent write free to interleave between keys. Owner: `DefaultZeta.putAll`, `HotKeyCache.putAll`.
 
@@ -1119,10 +1128,12 @@ purely to tombstone (it is never broadcast), because "nobody else
 was told" says nothing about the reads already in flight on this node. A guard that reads state
 no writer fills is indistinguishable from no guard at all until the race fires.
 
-**Sends leave the caller; saturation drops and counts.** INVALIDATE publications run on the
-send executor; a saturated executor drops the message and increments
-`BroadcastBuffer.invalidatesDropped` rather than blocking the caller. Peers converge via the next
-write or their hard TTL.
+**Sends leave the caller; saturation does not drop an invalidation.** INVALIDATE publications run on
+the send executor, and a refusal sends the message from the caller's thread instead of discarding it:
+a lost invalidation leaves a peer serving a removed value until its hard TTL, which is exactly the
+divergence the sync plane exists to prevent. `BroadcastBuffer.invalidatesDropped` now counts only
+messages that still never reached the publisher (it reported `false` or threw). Owner:
+`BroadcastBuffer.sendInvalidate`.
 
 **A local clear never broadcasts.** `clearAll(InvalidatePolicy.localOnly())` clears one JVM, not
 the cluster — peers converge at their own entry TTL; `clearAll` with the default scope is the
@@ -1452,19 +1463,37 @@ Owner: `AccessCounter`, `HotKeyDetector`, `KeyReporter`.
 
 ## Sketch
 
-**Every sketch row needs an independent hash.** Row zero uses the key's mixed fingerprint; each
-later row re-avalanches it with `Hashes.mix32(fingerprint + row * 0x9e3779b9)`. XORing the
-fingerprint with a row constant is fully correlated: XOR and the power-of-two mask commute, so two
-keys colliding in row zero collided in every row, and the depth-`d` collision bound collapsed to a
-single row. The same correlation survived the FastRange path whenever the two fingerprints shared
-their high bits. Owner: `HeavyKeeper.bucketIndex`.
+**Every sketch row needs an independent hash.** The key is hashed into 64 bits by
+`Hashes.mix64(String)` (FNV-1a over the characters, then a 64-bit avalanche); row zero indexes with
+that hash's low half, and each later row re-avalanches it with `mix64(hash64 + row * 0x9e3779b97f4a7c15)`. XORing the value with a row
+constant is fully correlated: XOR and the power-of-two mask commute, so two keys colliding in row
+zero collided in every row, and the depth-`d` collision bound collapsed to a single row. The same
+correlation survived the FastRange path whenever the two hashes shared their high bits. Owner:
+`HeavyKeeper.bucketIndex`.
+
+**The sketch hashes the key, not `String.hashCode()`.** The old 32-bit derivation fed
+`mix32(key.hashCode())` to both the bucket index and the slot fingerprint. `String.hashCode` is
+`31 * h + c` over 16-bit chars, so keys with the same characters in a different order collide
+exactly, and a whole word written in a script that occupies the low byte lands in one bucket; sharing
+that value between index and fingerprint meant the rows could not separate them either. 1,024 keys
+built from one alphabet filled a single bucket column and one fingerprint, so they all incremented
+the same slot: the sketch reported one enormous hot key and every other key as cold. The 64-bit hash
+replaced it; the fingerprint is now its high half, so a fingerprint match can only mean the hash
+actually collided. Owner: `HeavyKeeper.addOne`, `fingerprint`.
 
 **The sketch may approximate counts; it must not invent traffic.** An owned estimate: a row
 contributes to a key's estimate only while the slot's fingerprint matches that key. A colliding
-fingerprint contributes **zero** unless the slot changes hands (size-aware takeover or the
-displacement lottery) — the occupant's decayed count is never handed to the newcomer. Before
-this rule a cold key sharing a slot inherited someone else's traffic and could enter the TopK
-on it.
+fingerprint contributes **zero** unless the slot changes hands (the displacement lottery) — the
+occupant's decayed count is never handed to the newcomer. Before this rule a cold key sharing a slot
+inherited someone else's traffic and could enter the TopK on it.
+
+**A batch size is not a takeover licence.** A colliding batch used to take the slot whenever
+`delta > cur`, bypassing the `decay^count` draw entirely; any batch larger than a moderately hot
+occupant therefore displaced it, and the newcomer restarted at its full `delta`. That made the slot
+count meaningless: `cur = 50` against `delta = 55` changed hands 100% of the time and the new owner
+kept all 55 units it never paid for. Takeover now requires the same lottery every other collision
+pays, and the slot restarts at the batch's remainder above the displaced count —
+`max(1, delta - cur)`. Owner: `HeavyKeeper.addToSketch`, `decayCollisionSlot`, `takeoverSlot`.
 
 **A slot payload publishes after its fingerprint detaches.** `probeSketch` is deliberately
 lock-free while every writer holds the slot's stripe lock, so it can read a slot mid-update. Both
@@ -1614,11 +1643,37 @@ ring index is always already masked. Admission resolves the minimum as a `Node` 
 scan and the eviction CAS. A rejected admission returns the shared `AddResult.cold()` — the
 per-key record would carry a key no caller may use.
 
+**Admission detaches the victim with a CAS on the count it scanned.** `findTwoSmallest` runs under
+`admissionLock`, but a member's count is still raised lock-free (that is what keeps hot hits off the
+lock). A `getAndSet(DETACHED)` therefore evicted whichever node the scan happened to name, even one
+raised above the newcomer since: the hotter key lost its seat and the colder one took it. The victim
+is now tombstoned with `compareAndExchange(min, scannedCount, DETACHED)`; a failed exchange means the
+set moved, so the newcomer is re-judged (at most twice) instead of displacing a node it can no longer
+outrank. `snapshotItemsSorted` filters on the admission floor rather than "not detached", so a member
+whose sketch rows were all taken over — count already sinking, sweep not yet run — is not published
+as hot. Owner: `HeavyKeeper.admitOrEvict`, `tryEvictMinAndPut`, `snapshotItemsSorted`.
+
 Owner: `HeavyKeeper`, `HotKeyDetector`, `WaveCounter`, `AccessCounter`.
 
 ---
 
 ## Load protection
+
+**One settlement point per flight.** Breaker settlement, the L1 commit and the flight's completion
+all run in `SingleFlight.finishFlight`, and only after one thread claimed the flight's settlement
+bit. The reader thread used to settle inside its own `trySettle()`: when the timeout landed in the
+window between that claim and the shared future's completion, the breaker recorded a success and L1
+took the value while every caller received `TimeoutException` — a hot key silently cached with a
+"downstream is failing" verdict against it. The commit also runs under the flight's re-entrancy
+guard, because the flight is still in the deduplication table and not yet complete while it runs: a
+commit callback that read the same key would otherwise join this flight and block on it. Owner:
+`SingleFlight.finishFlight`, `commitLeaderValue`.
+
+**A stamp names the episode that admitted it.** `CircuitBreaker` stamps carry the CLOSED/HALF_OPEN
+episode generation, with one flag bit separating a probe from a plain admission. A `CLOSED` stamp used
+to be the constant `0`, so a request admitted before a trip and settled after the breaker healed was
+recorded into the *new* window: one late failure could re-trip a just-recovered shard. The generation
+check drops it. Owner: `CircuitBreaker.tryAcquireStamp`, `settle`.
 
 **The breaker is per key, sliding-window, and deliberately asymmetric.** `CLOSED` trips to
 `OPEN` when the failure rate crosses the threshold; `OPEN` moves to `HALF_OPEN` after the
@@ -2078,14 +2133,32 @@ applied and two controllers cannot own the same actuator. The ladder still appli
 returns (design decisions: reporting).
 
 **`SNAPSHOT_QUIESCENCE = 1 ms`** is the price of the cold approximate window. It is paid when the
-shared table received any write this cycle: `coldWriteSeen` is set by every insert path — cold
-first-inserts and every merge (read-gated, so only the first mark of a cycle pays) — and captured
-and cleared at the swap. Entries inserted by any path (including hot-path drains) are visible to
+shared table received any write this cycle: the cold-write flag in `Reservoir.state` is set by every
+insert path — cold first-inserts and every merge (read-gated, so only the first mark of a cycle pays)
+— and captured and cleared with the swap. Entries inserted by any path (including hot-path drains) are visible to
 cold hit-writers, whose adds need the same window, so only a cycle with no shared-table writes
 skips it — and its old table is empty anyway. The wait parks instead of spinning, so the cost is a
 yielded core for most of the window, not CPU burn.
 
 ### Correctness model
+
+**A cold insert and the rotation arbitrate on one word.** `Reservoir` packs the reservation count, the
+quiescence flag and the retired bit into `state`, and a cold insert marks the flag with a
+compare-free RMW that also reports retirement: `markColdWriteIfActive`. Before this the flag was its
+own boolean and the path was read-table, mark, insert — a rotation could retire and snapshot between
+the read and the mark, see the flag clear, and the insert then landed in a table nobody would read
+again, so the count vanished with no error and no counter. The caller now retries against the fresh
+reservoir, and a reservation arms the same flag in its CAS, so an in-flight merge can never be
+invisible to the rotation. Owner: `WaveCounter.Reservoir`, `coldInsert`.
+
+**A step must move the gate it is priced against.** The governor keeps its position in 500 ms units
+and converts it with `round(floor * tideWindow / 500)`. On a short tide several positions collapse onto
+the same gate, so a one-count raise left the promotion cutoff exactly where it was: the walk re-tested
+the same regime, read "no improvement", and crashed — the floor could not rise at all. Both directions
+now lift the new position to the smallest one whose gate differs, in closed form
+(`ceil((eff + 0.5) * 500 / window)`), and the raise step no longer treats `boundary == floor` as a
+completed step: it falls through to the density/saturation creep instead of rewriting the same
+position. Owner: `MoonsTidalForce.stepRaiseFloor`, `computeNextReleaseStep`, `effectiveFloorFor`.
 
 **The hot path is exact without an atomic on the slot.** Each writer owns its slots: the owner is
 the only thread that stores a key or a count. A drain scans the occupancy bitmap with acquire,
@@ -4441,23 +4514,20 @@ case that re-stamps a sub-message. The frame is all-or-nothing — an out-of-ran
 entry, or bytes left over after the last entry reject the whole frame — so a truncated batch can
 never be applied halfway. Owner: `SyncEvent`, `WireCodec`, `CacheSyncListener`.
 
-**Same-version priority is INVALIDATE > PUT > REFRESH, in arrival order too.** The publisher's
-`BroadcastClaim` already treats an equal-version INVALIDATE as an upgrade over a REFRESH. The batch
-fold must use the same rule: a later equal-version REFRESH must not cover an INVALIDATE of the same
-version, or the final state depends on message arrival order. At the same version a PUT outranks a
-REFRESH: the PUT carries the value at that data stamp and avoids the loader read a REFRESH would
-trigger; a PUT whose payload cannot be decoded still degrades to a versioned eviction. Previously
-an equal-version PUT/REFRESH pair was resolved by arrival order, so a REFRESH that landed first
-discarded the value the PUT already carried. `BroadcastClaim` covers PUT too: a PUT claims its
-version so an equal/lower REFRESH is suppressed, while an equal-version INVALIDATE still replaces
-the claim. Every covered INVALIDATE is retained in the covered list, so each reports
+**Same-version priority is INVALIDATE > REFRESH, in arrival order too.** The publisher's
+`BroadcastClaim` treats an equal-version INVALIDATE as an upgrade over a REFRESH. The batch fold
+must use the same rule: a later equal-version REFRESH must not cover an INVALIDATE of the same
+version, or the final state depends on message arrival order. A value-carrying PUT used to outrank a
+REFRESH at the same version; with the payload gone there is nothing left for it to carry, so the
+claim table holds the two remaining value-plane types. Every covered INVALIDATE is retained in the
+covered list, so each reports
 `onSkipped(COVERED_BY_NEWER_EVENT)` exactly once; the highest one is also kept as the batch's
 fallback removal. When the winning value message falls back to an eviction, the value event
 reports `afterValueDegraded`. When the policy refuses the winner before it writes, or the
 policy call fails, that highest covered INVALIDATE evicts at its own version instead of being
 lost with the refused winner. Previously the reduce kept only the highest covered INVALIDATE
 and reported it from selected apply branches: lower covered INVALIDATEs never received a
-terminal callback, and a policy-refused PUT/REFRESH left the covered removal unapplied — the
+terminal callback, and a policy-refused value message left the covered removal unapplied — the
 resident kept serving pre-invalidation data. Owner: `Batch.reduce`, `DefaultSyncContext`,
 `CacheSyncPublisher.claim`.
 
@@ -4538,7 +4608,8 @@ the key was not hot here. `applyValue` now reloads an absent (or logically expir
 the namespace's prewarm trigger accepts the heat signal (`heatView.isHot` when there is no policy
 table). A cold key outside the trigger records a versioned invalidation instead — zero I/O, zero
 entry, with the tombstone and dedup-flight kill preventing a concurrent old read from refilling it.
-A PUT still travels because it carries the value; it is subject to the same dynamic-TTL check.
+A value-carrying PUT no longer exists: the sync plane carries version stamps and invalidation intent
+only, so every peer value is loaded through the same cold-refresh gate.
 The gate holds again inside the deferred task: a REFRESH admitted while its entry was live can reach
 the loader after that entry expired or was evicted, so `executeRefreshTask` re-runs the same refusal
 before the blocking load. Deciding once at enqueue time meant a dynamic-TTL namespace paid one
@@ -4628,7 +4699,7 @@ Bounding this call needs a no-reuse load, not a shared one. Ruled out: routing t
 receiver through `SingleFlight`; a `DefaultSyncContextTest` case pins the value-less
 fallback that a reused future silently broke.
 
-**Collection invalidation is batched, and a zero payload cap disables value PUTs.** An
+**Collection invalidation is batched.** An
 `invalidate(Collection)` allocates one contiguous version block per `MAX_BATCH_ENTRIES` chunk and
 sends one `INVALIDATE_BATCH` message instead of N single-key broadcasts; a `REMOTE` scope uses the
 same wire shape through `HotKeyCache.invalidate(Collection, InvalidatePolicy)`, where the send path
@@ -4646,9 +4717,9 @@ watermarks in ascending peer order before applying the table-wide coverage, so a
 stamp cannot invert an older full clear above a newer prefix clear. The `afterClear` events carry
 those resolved watermarks, not the refused peer stamps, so a hook and the sweep observe the same
 version.
-`zeta.sync.put-max-bytes=0` means no payload can fit: a synced write degrades
-to a value-less REFRESH immediately, without paying the Jackson serialization pass for a value that
-would be discarded.
+A synced write is value-less by construction, so no payload cap has to decide whether it fits the
+wire; the retired `zeta.sync.put-max-bytes` knob and its zero-means-degrade branch went with the
+value-carrying PUT.
 
 **The PUT payload codec was one receive/transmit component, not the publisher's parser.** _(Historical:
 the value-carrying PUT and this codec were removed with the shared broker; a `sync` frame now carries
@@ -4928,6 +4999,16 @@ Owner: `SingleFlight`, `HotKeyCache` (`dropLocal`, `dropAndBroadcastInvalidate`,
 
 ## Buffering and ordering
 
+**The pending map is bounded, and the bound is a drop.** `MAX_PENDING_ENTRIES` was only a flush
+trigger: crossing it expedited the armed flush but the map kept growing, and a flush that never ran
+(scheduler starved, or a rejected scheduling call swallowed by the caller) left it unbounded — one
+entry per distinct key touched, for as long as the stall lasted. It is now a hard cap: past it a
+record for a key that is not yet buffered is dropped and counted in `saturationDrops()`, and the
+flush it forces is immediate. A record for an already buffered key still merges, since it costs no
+entry. REFRESH is a hint that the next write or the hard TTL re-converges, so shedding the newest
+hint is the cheap side of the trade; INVALIDATE is not, and does not drop (see above). Owner:
+`BroadcastBuffer.mergeInto`, `record`.
+
 **The sync buffer owns the invalidation send and its causal cancellation.** All peer broadcasts leave
 through `BroadcastBuffer`: PUT/REFRESH through the deferred map, the INVALIDATE family through the
 immediate send. An INVALIDATE at version `v` cancels every buffered PUT/REFRESH for the key at or
@@ -5027,22 +5108,21 @@ snapshot into independent `ArrayList` chunks of at most `SEND_CHUNK_SIZE` entrie
 chunk separately; when the send executor rejects a submission, `submitSendChunk` drops that chunk,
 adds its size to `saturationDrops`, and every other chunk still ships. Submitting the whole snapshot
 as one task made a single rejection — a saturated pool, a shutdown race, or a custom executor
-throwing on submission — strand every pending PUT/REFRESH of the flush, up to
+throwing on submission — strand every pending INVALIDATE/REFRESH of the flush, up to
 `MAX_PENDING_ENTRIES` records, so peers converged only through their hard TTL even though the
 buffer had successfully flushed. Per-key convergence stays version-guarded and order-independent,
 so chunk order adds no ordering requirement. Owner: `BroadcastBuffer.submitSendChunks`,
 `BroadcastBuffer.submitSendChunk`.
 
 **The batch is the unit of work, and it is reduced before anything is applied.** The receive side
-does not preserve an origin's send order: `zeta.sync.concurrent-consumers` defaults to three
-dispatcher lanes that deserialize and submit concurrently, and the publisher submits each message
-type independently, so even one origin's `[REFRESH v10, PUT v5]` can reach the dispatcher with the
-PUT first. `KeyDispatcher` therefore hands a key's whole granted batch to
-`Batch.reduce`, and the handler keeps only its highest-version message: the
+does not preserve an origin's send order: the ordered dispatcher runs on
+`zeta.sync.scheduler-pool-size` lanes (default 6) that deliver concurrently, and the publisher
+submits each message type independently, so even one origin's `[REFRESH v10, INVALIDATE v5]` can
+reach the dispatcher with the INVALIDATE first. `KeyDispatcher` therefore hands a key's whole
+granted batch to `Batch.reduce`, and the handler keeps only its highest-version message: the
 final state of a key is decided by that one message, so every message it covers would be applied
-and immediately overwritten. Reducing first means a superseded PUT never pays its payload
-deserialization, a superseded REFRESH never runs the loader, and a superseded INVALIDATE never
-takes a cache-bin lock. Every covered PUT/REFRESH/INVALIDATE still reports one terminal
+and immediately overwritten. Reducing first means a superseded REFRESH never runs the loader, and a
+superseded INVALIDATE never takes a cache-bin lock. Every covered REFRESH/INVALIDATE still reports one terminal
 `onSkipped(COVERED_BY_NEWER_EVENT)`. The highest covered INVALIDATE is also the fallback removal:
 when the winner's load yields nothing, that removal is the winning value event's degraded effect
 (`afterValueDegraded`); when the policy refuses or fails the winner before a write, the covered
@@ -5337,7 +5417,7 @@ does not silently lose a cancellation signal while the batch keeps settling.
 on a pool thread with no transaction context, so dispatching before commit would publish and
 broadcast a value the transaction can still roll back. Validation and the loader snapshot stay
 eager (they are caller errors, not per-key failures); outside a transaction the same wrapper runs
-inline, and the after-commit depth guard keeps each per-key refresh from deferring a second time.
+inline, and the after-commit guard keeps each per-key refresh from deferring a second time.
 Owner: `DefaultZeta.refreshAll`.
 
 **A load timeout is an execution budget, not a queue deadline.** `InterruptingAsync` arms the
@@ -6061,10 +6141,13 @@ and `{my.ttl}` an inline list, so the failure named neither the placeholder nor 
 factory and surfaced as an EL1041E syntax error. One check covers `cache`, `hardTtl` and
 `softTtl`; `key` and `unless` remain pure SpEL because `${...}` there is not an embedded value.
 A resolver failure is wrapped with the attribute role and the method, so a missing property names
-the annotation that owns it. The SpEL parser and type locator use the bean factory's classloader
-when one is available, so `T(...)` and compiled expressions resolve against the same loader as the
-rest of the context. Owner: `PlanResolver.MethodResolution.cacheName`,
-`PlanResolver.resolvePlaceholders`.
+the annotation that owns it. The SpEL parser uses the bean factory's classloader so compiled
+expressions resolve against the same loader as the rest of the context. A resolved placeholder is
+**data, not expression source**: `CachePlan.Ttl.ofLiteral` accepts only an optionally signed
+integer literal (with an optional `L` suffix) and fails with the role and method otherwise, so a
+configuration value such as `1/0` or `T(java.lang.Runtime)` cannot become code the annotation
+author never wrote. Owner: `PlanResolver.MethodResolution.ttl`, `PlanResolver.resolvePlaceholders`,
+`CachePlan.Ttl.ofLiteral`.
 
 **Numeric TTL literals follow one range rule.** A digits-only literal (optionally signed) is
 parsed as a `long`; a value outside the `long` range fails startup with a role-and-method error.
@@ -6100,11 +6183,11 @@ rather than an enum discriminator. Owner: `CachePlan.Key`, `CachePlan.Ttl`,
 `AnnotatedWarmLoaderBinder.buildDecoder`.
 
 **Constant folding is a whitelist, not a "reads no variable" test.** `CompiledExpression` records a
-`pureConstant` fact while it walks the AST: no variable, no `@bean`, and no type, constructor,
-member, function, selection or projection node. Literals, operators and an indexer on a literal
-receiver still fold, so `'global'` becomes a physical key and `60 * 1000` a TTL, while
-`T(Config).ttl()` and `T(TenantHolder).get()` stay lazy: a type reference is a runtime call even
-when it reads no invocation state. An unquoted inline-map key is the one member node that does not
+`pureConstant` fact while it walks the AST: no variable, no type, constructor, bean, member,
+function, selection or projection node. Literals, operators and an indexer on a literal receiver
+still fold, so `'global'` becomes a physical key and `60 * 1000` a TTL. A type, constructor or
+`@bean` reference never reaches this test: `CompiledExpression.inspect` rejects the whole tree at
+resolution, before the folding pass. An unquoted inline-map key is the one member node that does not
 read the invocation: `{ACTIVE: false}` parses the key as a `PropertyOrFieldReference`, but the
 evaluator reads its name and never resolves it against `#root`, and Spring treats such a map as a
 constant. The walk skips exactly the even-position `PropertyOrFieldReference` children of an
@@ -6514,8 +6597,7 @@ Owner: `ZetaCacheInterceptor`, `CacheLoader`, `HotKeyCache.get`.
 there is no default namespace to fall into silently. `key` is SpEL evaluated once per call in
 `ZetaEvaluationContext` (an `EvaluationContext` implementation with shared reflective delegates,
 `#p0`/`#a0`/parameter-name bindings read straight from the invocation arguments (the names come
-from the annotation-declaring view, falling back to the most-specific method), `#root.*`, and the
-`@beanName` resolver). The
+from the annotation-declaring view, falling back to the most-specific method) and `#root.*`). The
 attribute is stripped before compilation, so surrounding whitespace never changes the fast path.
 A key whose whole parsed AST is one variable reference — `#pN`, `#aN` or a bare parameter name — is
 recognized at resolution and reads `args[N]` directly, skipping SpEL for the common single-id key;
@@ -6577,7 +6659,7 @@ increment/decrement. An indexer, selection or projection without an explicit rec
 selection or projection the condition is evaluated once per element with that element as the active
 context object, so a bare property and `#this` there address the element, not the invocation: a
 self-warm `unless = "#result.items.?[active].isEmpty()"` is a legal result-only guard rather than a
-rejected caller dependency. `#root`, `#pN` and `@bean` remain invocation/bean reads even inside the
+rejected caller dependency. `#root` and `#pN` remain invocation reads even inside the
 element scope, and the selection itself still applies to whatever precedes it. `#result` is
 available wherever the expression may resolve after the body: `@ZetaCached.unless`, a `@ZetaPut`
 key or TTL that reads it, and an after-the-body `@ZetaInvalidate`. A `@ZetaPut` key that does not
@@ -6609,25 +6691,26 @@ namespace or TTL follows the same rules as bean configuration and costs nothing 
 `unless` are deliberately excluded: they are SpEL, where `${...}` has no meaning, and rewriting
 their text would corrupt a legal literal.
 
-**`#root` is an explicit five-property object, not the target bean.** Rooting at the bean would
+**`#root` is an explicit four-property object, not the target bean.** Rooting at the bean would
 silently break every property below it, and an expression that fails there resolves a different key
-(or throws) than the caller wrote. `ZetaEvaluationContext.Root` exposes `methodName`, `method`,
-`args`, `target` and `targetClass`. The three plain properties use Lombok-generated getters;
-`methodName` and `args` are hand-written because one derives from `method` and the other returns a
-defensive copy. SpEL resolves `#root.x` to `getX()`, so a missing or misnamed accessor fails only at
-evaluation time, on the one expression that uses it. `#root.args` is a defensive copy; the empty
-argument array is immutable and is returned as-is.
+(or throws) than the caller wrote. `ZetaEvaluationContext.Root` exposes `methodName`, `args`,
+`target` and `targetClass`; the `Method` object is deliberately absent, because it is an
+`AccessibleObject` whose only use inside an expression is reaching reflection. `methodName` and
+`args` are hand-written (one derives from `method`, the other returns a defensive copy). SpEL
+resolves `#root.x` to `getX()`, so a missing or misnamed accessor fails only at evaluation time, on
+the one expression that uses it. `#root.args` is a defensive copy; the empty argument array is
+immutable and is returned as-is.
 
 **The root object is built only for an expression that reads it.** `CompiledExpression.AstInspector`
 already walks every node to validate variables, so it also records whether the tree names
 `#root`/`#this` or accesses an implicit root member; each plan aggregates the flag into `needsRoot`.
-A parameter-only, `@bean` or `#result` expression is evaluated with `TypedValue.NULL` as the root
+A parameter-only or `#result` expression is evaluated with `TypedValue.NULL` as the root
 and allocates neither the `Root` nor its `TypedValue`; the context still binds variables and the
 result. `bindResult` replaces a copy constructor, so the post-body phase reuses the one context
 instead of allocating a second, and the warm loader's result-only context (`forResult`) carries no
 root or parameter table. The failure this closes: every SpEL-backed hit allocated three or four
 short-lived objects for a root no expression read. Explicit `#root` paths still build it, so the
-five-property contract above is unchanged. Owner: `CompiledExpression.AstInspector`,
+four-property contract above is unchanged. Owner: `CompiledExpression.AstInspector`,
 `CachePlan.needsRoot`, `ZetaEvaluationContext.create` / `bindResult` / `forResult`.
 
 **`unless` is the store veto on both storing verbs.** On `@ZetaCached` it runs inside the loader's
@@ -7624,6 +7707,14 @@ Owner: `circuitbreaker`, `EntryLifecycle`, `HealthView`, `ConsistentHashRing`,
 Each entry was implemented, measured or reasoned about, then removed. Do not re-propose one
 without new evidence.
 
+**Dropping an INVALIDATE at send-pool saturation.** The send executor's refusal was counted in
+`invalidatesDropped` and the message was gone, on the reasoning that a peer converges through its
+hard TTL. It does not converge to anything a reader wants: a deleted or rewritten key keeps being
+served, at full freshness, for the rest of that TTL, and a saturated pool correlates with exactly
+the write bursts that produce the invalidations. The refusal now falls back to the caller's thread —
+the write path pays the send instead of the cluster paying a stale read — and the counter keeps only
+messages that never reached the publisher. Owner: `BroadcastBuffer.sendInvalidate`.
+
 **A typed header map as the wire contract.** Every frame carried a topic string plus a
 `Map<String,Object>` whose values were tagged (`VAL_STRING`, `VAL_LONG`, `VAL_FALSE`, …) so a plane
 could read a number "the same way on any transport". It cost a `HashMap`, boxed `Long`s and six
@@ -7853,7 +7944,7 @@ x86_32/x64_128 ports, FastRange and power-of-two alignment. Once hash bit-identi
 a requirement, every remaining call site has a JDK or six-line replacement:
 `Integer.highestOneBit` (alignment), `Math.exp` (decay), the inline
 `(hash & 0xFFFFFFFFL) * range >>> 32` (bucket mapping) and `Hashes.mix32` (avalanche over the
-cached `String.hashCode`). The dependency set is unchanged — no Guava.
+cached `String.hashCode`, still used where a 32-bit mix is enough). The dependency set is unchanged — no Guava.
 
 **A distributed lock (`LockProvider`/`RedisLockProvider`).** One implementation, no second
 provider, no in-tree caller. Cross-instance locking is the application's problem.
@@ -8372,3 +8463,145 @@ that way), and no dead `default` remains to be inherited by accident. `HealthVie
 `EntryDraft.ExpiryArithmetic` stay interfaces: one is the boundary a lightweight routing stub
 implements, the other keeps `EntryDraft` off `ZetaProperties`. Owner: `EntryLifecycle`,
 `ConsistentHashRing`, `CircuitBreaker`, `SingleFlight`.
+
+## Review hardening: sandbox, publication and wire bounds
+
+**A cache expression can only read the invocation.** The SpEL surface is a whitelist, not a
+blacklist. `CompiledExpression.inspect` rejects a `TypeReference`, `ConstructorReference` or
+`BeanReference` while the plan is built; the type locator refuses every name; the constructor
+resolver list is empty; the method resolver drops static methods; and the property/method accessors
+refuse reflection, class loading, process/thread control, byte streams, proxies' handlers, the
+system class, module layers and Spring container/expression internals. A `Class` receiver answers
+only `name`/`simpleName`, and `getClass()` is not a candidate property at all. The failure this
+closes: `@ZetaCached(key = "T(java.lang.Runtime).getRuntime()...")` (or a getter that returns a
+`ClassLoader`) evaluated arbitrary code with the application's permissions from an annotation
+attribute — a typo or a copy-pasted expression became a remote-code-execution primitive, and the
+old reflective accessors allowed every public member of every reachable type. The AST rejection also
+turns a would-be runtime failure into a startup failure that names the construct, which is what lets
+the annotation author fix it. `#root` no longer exposes the `Method` object for the same reason: a
+metadata object inside an expression is only useful for reaching reflection. Owner:
+`CompiledExpression.inspect`, `ZetaEvaluationContext.ExpressionSupport`, `SafePropertyAccessor`,
+`SafeMethodResolver`, `ZetaEvaluationContext.Root`.
+
+**A plan is published as one step: warm specs, key formats and namespace contracts.** `scanRoots`
+collects every declaration, `commitScanState` validates the warm batch, then `NamespaceKeys.Staging`
+validates every staged format and runs the contract publication inside the same critical section,
+and only then are the warm specs merged. `NamespacePolicyRegistry.registerAnnotatedNamespaces`
+merges the whole scan into a staged map and applies it with one `putAll`, so a conflict on a later
+declaration leaves no earlier namespace of the same scan recorded. The failure this closes: a scan
+that failed on its last method left earlier warm loaders, key formats and contracts published, and
+a start-up retry then saw a namespace whose TTL contract disagreed with the table it was serving.
+The registry is resolved before any monitor is taken: its supplier may ask the bean factory for the
+engine, and Spring holds the singleton lock while creating that bean, so taking the warm-spec or
+`NamespaceKeys` monitor first is the AB-BA pair that stalled startup. Owner:
+`PlanResolver.commitScanState`, `NamespaceKeys.Staging.commit(Runnable)`,
+`NamespacePolicyRegistry.registerAnnotatedNamespaces`.
+
+**A drift-inverted batch still lands its removal.** A batch carries a value and, separately, the
+highest removal it covered. Those stamps are resolved independently, and a clock-ahead peer can be
+re-stamped lower on one of them: the covered INVALIDATE may end up **above** the value it arrived
+with. The value is then refused and the covered removal applied at its own stamp — in the pre-check
+branch, in `settleStaleValue`, and on all three synchronous degradation paths (`INVALIDATE_LOCAL`, a
+cold refusal, no loader). The failure this closes: `applyValue` compared only the value's stamp
+against the resident, found nothing stale, degraded the value to an eviction at the *value's*
+version — below the resident — and returned, so the newer removal was never applied and the key
+served pre-invalidation data until its hard TTL. `degradeSlot` applies whatever covered stamp the
+released slot still owed before the slot disappears, and `collectMarks` maps each clear stamp to its
+effective value **before** taking the maximum: taking the raw maximum first published a stamp the
+local clock never accepted. Owner: `DefaultSyncContext.applyValue`, `settleStaleValue`,
+`degradeWithCovered`, `degradeSlot`, `collectMarks`.
+
+**Prefix-clear watermarks are a bounded hint, not a ledger.** `appliedPrefixClearStamps` is a
+Caffeine cache with a hard maximum size, and a full clear invalidates its entries instead of
+clearing a `ConcurrentHashMap` at the cap. The durable watermarks live in `EntryLifecycle`, which is
+what guards fills; the map only suppresses a duplicate sweep. The failure this closes: an
+`ConcurrentHashMap` that cleared itself at 4096 prefixes dropped every suppression hint at once (a
+burst of duplicate sweeps over the full table) while the same unbounded growth was the reason the
+cap existed. Owner: `DefaultSyncContext.recordWatermarks`, `isClearAlreadyCovered`.
+
+**Every count-driven wire array is bounded before it is allocated.** `ReportMessage.MAX_ENTRIES`
+caps a report frame; a report admits at most `remaining/2` entries, a sync batch at most
+`remaining/9`; a decision, heartbeat and single sync operation reject trailing bytes; a heartbeat
+with a negative epoch is dropped; and a nullable string with a negative encoded length is rejected
+instead of subtracting into a negative length. `KeyReporterImpl` splits a large shard at the same
+cap, handing a fitting shard's arrays over without a copy. The failure this closes: a frame could
+declare two billion entries, and the decoder allocated two arrays of that size before reading a
+single byte of payload — one 20-byte frame was an OOM. A trailing-byte frame was silently truncated
+into a plausible message instead of rejected. Owner: `WireCodec`, `ByteReader`, `ReportMessage`,
+`KeyReporterImpl.enqueueShards`.
+
+**Reporting is opt-in.** `zeta.report.enabled` defaults to `false`: the report plane, its hash ring
+and the reporter's queue are created only when a deployment asks for them. The failure this closes:
+a starter that opened outbound streams and sent batches on every default import surprised a
+deployment that wanted the local layer only — and with no Worker to receive the reports, every tide
+was routed and dropped. Owner: `ZetaClusterAutoConfiguration.ReportPlane`.
+
+**A sender that declares no tenant is foreign.** The gate drops every frame whose application name
+is not the local one, including a blank or absent name, and reports it as `<unlabelled>`. The
+failure this closes: an unlabelled peer bypassed isolation entirely — the one hole a tenant gate
+exists to close — so a rolling deployment that omitted the header fed another tenant's keys into
+this Worker's detection. `zeta.app-name` is mandatory for a cluster; an instance that declares
+none still disables its own gate. Owner: `AppIsolationFilter`.
+
+**A node-id collision heals on exactly one side, deterministically.** The sync listener keeps a
+1024-bit bitmap of observed peer node ids, reads it lock-free on the steady path and sets a bit only
+on the first sighting. On a collision the instance with the **smaller** instance id waits for the
+other, and the larger one moves to an observed-free node id and reassigns the `NodeIdentity` and the
+stamp clock in the same critical section, with the warning logged outside the lock. The failure
+this closes: two instances sharing a 10-bit node id minted equal stamps, so each side's version
+guard skipped the other's writes and the pair silently stopped converging — with no signal beyond a
+DEBUG line. A unilateral heal by arrival order could make both sides move at once and land on each
+other's new id; the instance-id comparison makes the choice total. Owner: `CacheSyncListener`,
+`NodeIdentity.reassignNodeId`, `StampClock.reassignNodeId`.
+
+**The stopped-state clock shares one slew budget.** `TimeSource` measures the fallback advance from
+a single monotonic anchor (`lastFallbackNanos`) and caps it at twice the elapsed time; a successful
+advance publishes the new floor with a CAS and only then moves the anchor, and `publishRunning` /
+`publishStopped` re-anchor so a stopped interval is not granted as elapsed time. The failure this
+closes: every fallback caller compared the wall clock against the same stale floor and granted
+itself a fresh 2x step, so sixteen concurrent threads produced a 32x ramp (a TTL looked already
+expired), and a slower writer could publish a floor below another's, moving the clock backwards.
+Owner: `TimeSource.fallbackCurrentTimeMillis`, `advanceRawFloor`.
+
+**An Error ends its periodic chain; it does not reschedule it.** `PeriodicChain.run` rethrows a
+`VirtualMachineError` after terminating the chain, and `shutdownNow` sets `closing`, drains the
+executor and then terminates the chains so an interrupted link cannot register a successor behind
+the drain. The failure this closes: after an `OutOfMemoryError` the chain kept its cadence and
+failed identically on every run — a heartbeat that looked alive while serving nothing — and a link
+interrupted by `shutdownNow` could enqueue one more run into a dead executor. Owner:
+`PeriodicScheduler.PeriodicChain.run`, `shutdownNow`.
+
+**The Worker's stream endpoint starts last and stops first.** `grpcServerLifecycle` is a
+`SmartLifecycle` at `Integer.MAX_VALUE - 5`, above `DecisionDispatcher` (-20) and
+`CoolingScheduler` (-10): every producer and consumer is running before a frame can be dispatched,
+and Spring stops the endpoint before them. The server assigns its call executor before publishing
+the started server, guards `start`/`close` with one lock and an idempotent flag, and restores an
+interrupt only after both waits. The failure this closes: an initialization callback could bind the
+port before the decision funnel existed, and a stop could close the endpoint after the funnel was
+already gone, dropping in-flight decisions; a `close()` reached twice (destroy method + lifecycle)
+could shut the executor down under a live server. Owner: `WorkerAutoConfiguration`,
+`GrpcWorkerServer`.
+
+**A session completes its stream outside its own monitor.** `Session.finishClose` runs
+`observer.onCompleted()` and the deregistration hook after the session lock is released, and
+`pendingBytes` is a `long`. The failure this closes: `onCompleted` can synchronously reach a cancel
+handler that re-enters the registry's bin lock while a broadcast holding that bin lock waits for the
+session monitor — an AB-BA deadlock that froze one tenant's fan-out. A byte budget summed in an
+`int` could overflow into a negative capacity at extreme settings and make every sync frame look
+too large. Owner: `SessionRegistry.Session`.
+
+**A retired link is still this container's channel.** `GrpcAppLinks` tracks transports detached by
+a refresh in a retiring set guarded by the refresh lock, and `close()` reclaims both that set and
+the live map, restoring an interrupt after every channel and the executor are down. `awaitClose`
+reports the interrupt instead of re-asserting it, so one interrupted wait cannot skip the remaining
+channels. The failure this closes: a channel retired between two refreshes was in neither structure
+at close time, so its Netty threads outlived the context. Owner: `GrpcAppLinks.close`,
+`GrpcTransport.awaitClose`.
+
+**The ring hashes the whole key.** `ConsistentHashRing.hash` folds a full-string 64-bit mix
+(`Hashes.mix64`) to 32 bits instead of passing the cached `String.hashCode()` through a 32-bit
+mixer, and the constructor rejects a non-positive virtual-node count. The failure this closes: keys
+that collide in `String.hashCode()` (`"Aa"`/`"BB"`, patterned ids) landed on the same ring position
+for the life of the ring, so one Worker took every colliding key's reports while the others idled.
+A zero virtual-node count built an empty ring that routed nothing and never failed. Owner:
+`ConsistentHashRing`.

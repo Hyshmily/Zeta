@@ -265,7 +265,7 @@ zeta:
 
 | Property                                  | Default  | Validation and notes                                                                                                                                                                                                                        |
 | ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.report.enabled`                     | `true`   | Whether App-to-Worker count aggregation and reporting is enabled.                                                                                                                                                                           |
+| `zeta.report.enabled`                     | `false`  | Whether App-to-Worker count aggregation and reporting is enabled. Off by default: turn it on for an App that feeds the Worker cluster.                                                                                                      |
 | `zeta.local.report-interval-ms`           | `50`     | `>= 1`. Base report cadence (the initial seed in `on` mode). The WaveCounter scheduler floor is 50 ms, so values below 50 ms still run at 50 ms.                                                                                            |
 | `zeta.local.detect-interval-ms`           | `500`    | `>= 1`. Maximum interval between two local sketch ingests; also the tide base when no reporter is wired.                                                                                                                                    |
 | `zeta.local.report-interval-tuning`       | `shadow` | `off` / `shadow` / `on`, see the table above.                                                                                                                                                                                               |
@@ -538,10 +538,13 @@ On the App side Zeta uses one shared scheduled pool for periodic maintenance (sk
 
 ```yaml
 zeta:
+  scheduling:
+    enabled: true
   local:
     scheduler-pool-size: 8
 ```
 
 | Property                         | Default | Validation and notes                                                                                               |
 | -------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
+| `zeta.scheduling.enabled`        | `true`  | Whether the starter creates its shared scheduler assembly. `false` leaves every cadence to the deployment's own wiring. |
 | `zeta.local.scheduler-pool-size` | `8`     | `>= 1`. Size of the App-side shared scheduled pool. The Worker control plane uses its own single-thread scheduler. |
