@@ -291,7 +291,7 @@ class SingleFlightTest {
   @Test
   void loadIsolated_whenCommitThrows_shouldSettleTheBreakerOnce() {
     CircuitBreaker breaker = mock(CircuitBreaker.class);
-    when(breaker.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_CLOSED);
+    when(breaker.tryAcquireStamp()).thenReturn(CircuitBreaker.INITIAL_GENERATION);
     TestSingleFlight flight = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
 
     LoaderOutcome<String> outcome = flight.loadIsolated(
@@ -303,7 +303,7 @@ class SingleFlightTest {
     );
 
     assertThat(outcome.status()).isEqualTo(LoadStatus.FAILED);
-    verify(breaker, times(1)).onSuccess(CircuitBreaker.STAMP_CLOSED);
+    verify(breaker, times(1)).onSuccess(CircuitBreaker.INITIAL_GENERATION);
     verify(breaker, times(0)).onFailure(any(Throwable.class), anyLong());
   }
 
@@ -647,7 +647,7 @@ class SingleFlightTest {
     cfg.setFailThreshold(0.1);
     cfg.setRequestVolumeThreshold(1);
     CircuitBreaker breaker = new CircuitBreaker(cfg);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), breaker.tryAcquireStamp());
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
     assertThat(sf.loadOutcome("key", () -> "val").status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
     assertThat(sf.isBreakerOpen()).isTrue();
@@ -692,7 +692,7 @@ class SingleFlightTest {
     cfg.setFailThreshold(0.1);
     cfg.setRequestVolumeThreshold(1);
     CircuitBreaker breaker = new CircuitBreaker(cfg);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), breaker.tryAcquireStamp());
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
 
     Map<String, Optional<String>> result = loadAll(sf, List.of("x", "y"), key -> "val");
@@ -866,7 +866,7 @@ class SingleFlightTest {
     cfg.setFailThreshold(0.1);
     cfg.setRequestVolumeThreshold(1);
     CircuitBreaker breaker = new CircuitBreaker(cfg);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), breaker.tryAcquireStamp());
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
 
     Map<String, LoaderOutcome<String>> outcomes = sf.loadOutcome(List.of("x", "y"), key -> {
@@ -888,7 +888,7 @@ class SingleFlightTest {
   @Test
   void loadOutcome_concurrentWaitersOnSingleFailure_countsBreakerOnce() throws Exception {
     CircuitBreaker breaker = mock(CircuitBreaker.class);
-    when(breaker.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_CLOSED);
+    when(breaker.tryAcquireStamp()).thenReturn(CircuitBreaker.INITIAL_GENERATION);
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
 
     int waiters = 30;
@@ -926,7 +926,7 @@ class SingleFlightTest {
     assertThat(outcomes).hasSize(waiters);
     assertThat(outcomes).allMatch(o -> o.status() == LoadStatus.FAILED);
     verify(breaker, times(1)).tryAcquireStamp();
-    verify(breaker, times(1)).onFailure(any(Throwable.class), eq(CircuitBreaker.STAMP_CLOSED));
+    verify(breaker, times(1)).onFailure(any(Throwable.class), eq(CircuitBreaker.INITIAL_GENERATION));
     verify(breaker, times(0)).onSuccess(anyLong());
   }
 
@@ -938,7 +938,7 @@ class SingleFlightTest {
   @Test
   void loadOutcome_concurrentWaitersOnSingleSuccess_countsBreakerOnce() throws Exception {
     CircuitBreaker breaker = mock(CircuitBreaker.class);
-    when(breaker.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_CLOSED);
+    when(breaker.tryAcquireStamp()).thenReturn(CircuitBreaker.INITIAL_GENERATION);
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
 
     int waiters = 30;
@@ -976,7 +976,7 @@ class SingleFlightTest {
     assertThat(outcomes).hasSize(waiters);
     assertThat(outcomes).allMatch(o -> o.status() == LoadStatus.LOADED && "v".equals(o.value()));
     verify(breaker, times(1)).tryAcquireStamp();
-    verify(breaker, times(1)).onSuccess(CircuitBreaker.STAMP_CLOSED);
+    verify(breaker, times(1)).onSuccess(CircuitBreaker.INITIAL_GENERATION);
     verify(breaker, times(0)).onFailure(any(Throwable.class), anyLong());
   }
 

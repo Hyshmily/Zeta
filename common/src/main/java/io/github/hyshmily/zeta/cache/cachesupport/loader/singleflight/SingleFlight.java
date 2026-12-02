@@ -48,18 +48,23 @@ import org.jspecify.annotations.Nullable;
  * elected readers under an interrupting timeout budget.
  *
  * <p><b>Leader commit.</b> A reader result is only useful once it is stored, so the elected leader
- * runs {@code leaderCommit} inside the load before the shared future completes; outside a transaction
- * the followers observe a value whose L1 write already happened. The commit callback may itself defer
- * its store to a transaction's {@code afterCommit}, in which case a follower can observe the value
- * before L1 is written and a retry can start a second load. Only the leader commits, so N waiters
- * never queue on one cache bin to write the same entry, and a load killed by
- * {@link #invalidate(String)} commits nothing.
+ * runs {@code leaderCommit} before the shared future completes; outside a transaction the followers
+ * observe a value whose L1 write already happened. The commit callback may itself defer its store to
+ * a transaction's {@code afterCommit}, in which case a follower can observe the value before L1 is
+ * written and a retry can start a second load. Only the leader commits, so N waiters never queue on
+ * one cache bin to write the same entry, and a load killed by {@link #invalidate(String)} commits
+ * nothing.
  *
  * <p>The leader owns the whole load lifecycle — breaker admission, reader execution, L1 commit and
  * breaker settlement — and retires its flight from the table <em>before</em> completing the shared
  * future, so woken waiters never re-elect a settled flight. Followers simply join the shared future.
  * Write-path invalidations flag live flights so superseded leaders still return a value to waiting
  * callers without committing stale data to L1.
+ *
+ * <p><b>Single settlement point.</b> Breaker settlement, the L1 commit and the flight's completion
+ * run only inside {@link #finishFlight}, after one thread has claimed the flight's settlement bit.
+ * The reader thread never settles on its own, so a load that the timeout interrupts cannot leave a
+ * committed value and a success recorded on a flight whose callers already observed a timeout.
  *
  * <p>The table is a deduplication window, not a cache: {@code maxSize} and {@code ttlSec} bound only
  * entries that are still in flight. {@link #invalidatePrefix(String)} extends the kill to one key
@@ -494,19 +499,24 @@ public class SingleFlight {
    * @param <T>    the value type
    * @return {@code flight} on submission success, or {@link #REJECTED} on executor rejection
    */
+  @SuppressWarnings("unchecked")
   private <T> InFlight submit(String key, InFlight flight, Supplier<T> reader, Consumer<? super T> commit) {
-    CompletableFuture<Object> submitted;
+    CompletableFuture<Object> submitted = null;
     try {
-      submitted = submitReader(flight, () -> flight.isDone() ? null : executeLeaderTask(flight, reader, commit));
+      submitted = submitReader(flight, () -> flight.isDone() ? null : executeLeaderTask(flight, reader));
+      flight.attachTask(submitted);
+      submitted.whenComplete((result, error) -> finishFlight(key, flight, (T) result, error, commit));
     } catch (RuntimeException | Error e) {
       abortLeaderElection(key, flight, e);
+      if (submitted != null) {
+        // The submission itself succeeded, so the reader may still be queued: retire its task too.
+        submitted.cancel(true);
+      }
       if (e instanceof RejectedExecutionException) {
         return REJECTED;
       }
       throw e;
     }
-    submitted.whenComplete((result, error) -> finishFlight(key, flight, result, error));
-    flight.attachTask(submitted);
     // close() may have drained the table between elect() and this submission; retiring the flight
     // here (before cancelling the task) keeps its waiters classified as a suppression instead of
     // letting the cancellation settle the breaker as a failure. Abandoning is idempotent, so a
@@ -558,59 +568,42 @@ public class SingleFlight {
   private <T> LoaderOutcome<T> runInline(String key, InFlight flight, Supplier<T> reader, Consumer<? super T> commit) {
     T value;
     try {
-      value = executeLeaderTask(flight, reader, commit);
+      value = executeLeaderTask(flight, reader);
     } catch (Throwable t) {
       CompletionException wrapped = t instanceof CompletionException ce ? ce : new CompletionException(t);
       if (causeOf(wrapped) instanceof InterruptedException) {
         Thread.currentThread().interrupt();
       }
-      finishFlight(key, flight, null, wrapped);
+      finishFlight(key, flight, null, wrapped, commit);
       return failureOutcome(wrapped);
     }
-    finishFlight(key, flight, value, null);
-    return LoaderOutcome.ofNullable(value);
+    @Nullable
+    Throwable commitError = finishFlight(key, flight, value, null, commit);
+    return commitError != null ? failureOutcome(commitError) : LoaderOutcome.ofNullable(value);
   }
 
   /**
-   * Executes the leader's reader, settles the circuit breaker once, and invokes {@code commit}
-   * when this thread owns settlement and the flight was not invalidated.
+   * Executes the leader's reader and tags every non-{@link Error} failure as a
+   * {@link ReaderFailure}, so join-side classification never confuses a reader-thrown
+   * {@link TimeoutException} with a coordinator timeout.
    *
-   * <p>The circuit breaker settles before {@code commit} so local admission or TTL failures never
-   * masquerade as downstream data-source failures.
+   * <p>Settlement, the L1 commit and breaker accounting happen once in {@link #finishFlight}: the
+   * reader thread observes the outcome but never decides it.
    *
    * @param flight the leader flight
    * @param reader the value supplier
-   * @param commit the leader L1 commit callback
    * @param <T>    the value type
    * @return the loaded value, which may be {@code null}
    */
-  private <T> @Nullable T executeLeaderTask(InFlight flight, Supplier<T> reader, Consumer<? super T> commit) {
+  private <T> @Nullable T executeLeaderTask(InFlight flight, Supplier<T> reader) {
     runningLoads.incrementAndGet();
     flight.runningThreadId = Thread.currentThread().getId();
     try {
-      T value = reader.get();
-      if (flight.trySettle()) {
-        CircuitBreaker breaker = flight.breaker();
-        if (breaker != null) {
-          breaker.onSuccess(flight.stamp());
-        }
-        if (value != null && !flight.isInvalidated()) {
-          commit.accept(value);
-        }
-      }
-      return value;
+      return reader.get();
     } catch (Throwable t) {
-      if (flight.trySettle()) {
-        CircuitBreaker breaker = flight.breaker();
-        if (breaker != null) {
-          breaker.onFailure(causeOf(t), flight.stamp());
-        }
-      }
       if (t instanceof Error err) {
         throw err;
       }
-      // Tag all reader failures so join-side classification distinguishes reader-thrown
-      // TimeoutException/RejectedExecutionException from coordinator-originated suppressions.
       throw new ReaderFailure(t);
     } finally {
       flight.runningThreadId = 0L;
@@ -619,16 +612,18 @@ public class SingleFlight {
   }
 
   /**
-   * Retires {@code flight} from the deduplication table, releases its backlog slot, settles any
-   * timeout failure not observed by the reader thread, and completes the shared future.
+   * Retires {@code flight} from the deduplication table, releases its backlog slot, settles the
+   * circuit breaker, commits the leader's value, and completes the shared future — the flight's
+   * single settlement point.
    *
-   * <p>Only the first caller finalizes a flight. A later one is the cancellation callback of a
-   * flight {@link #close()} or {@link #detach(InFlight)} already settled — a running leader that
-   * ignores its interrupt, or a queued task the executor drops — and has nothing left to release.
-   * It must also stay out of the table (the detach hook runs inside Caffeine's eviction
-   * notification for the same key, so a nested removal re-enters the removal it is part of) and out
-   * of the metrics (a leader timeout that lands after a shutdown already answered the waiters with a
-   * suppression must not raise the source-degradation signal).
+   * <p>Only the winner of {@link InFlight#trySettle()} reaches the breaker, the commit or the
+   * completion. A later caller is the cancellation callback of a flight {@link #close()} or
+   * {@link #detach(InFlight)} already settled — a running leader that ignores its interrupt, or a
+   * queued task the executor drops — and has nothing left to release. It must also stay out of the
+   * table (the detach hook runs inside Caffeine's eviction notification for the same key, so a
+   * nested removal re-enters the removal it is part of) and out of the metrics (a leader timeout
+   * that lands after a shutdown already answered the waiters with a suppression must not raise the
+   * source-degradation signal).
    *
    * <p>The error is classified after unwrapping transport envelopes, so a coordinator timeout that
    * arrives wrapped in a {@link CompletionException} still reaches the timeout counter and is not
@@ -639,26 +634,50 @@ public class SingleFlight {
    * @param flight the leader flight being finalized
    * @param result the loaded value, or {@code null}
    * @param error  the execution error or timeout, or {@code null} on success
+   * @param commit the leader L1 commit callback
+   * @param <T>    the value type
+   * @return the commit failure that made this load fail, or {@code null} when nothing failed
    */
-  private void finishFlight(String key, InFlight flight, @Nullable Object result, @Nullable Throwable error) {
-    if (flight.isDone()) {
-      return;
-    }
-
-    boolean retired = inFlightLoads.asMap().remove(key, flight);
+  private <T> @Nullable Throwable finishFlight(
+    String key,
+    InFlight flight,
+    @Nullable T result,
+    @Nullable Throwable error,
+    Consumer<? super T> commit
+  ) {
     releasePending(flight);
-    if (error == null) {
-      flight.complete(result);
-      return;
+    if (flight.isDone() || !flight.trySettle()) {
+      return null;
     }
 
-    Throwable failure = unwrapTransport(error);
-    boolean timedOut = failure instanceof TimeoutException;
-    if (flight.trySettle()) {
+    if (error == null) {
       CircuitBreaker breaker = flight.breaker();
       if (breaker != null) {
-        breaker.onFailure(causeOf(failure), flight.stamp());
+        // Settle before the commit so a local admission or TTL failure never masquerades as a
+        // downstream data-source failure for the same stamp.
+        breaker.onSuccess(flight.stamp());
       }
+
+      Throwable commitError =
+        result != null && !flight.isInvalidated() ? commitLeaderValue(flight, result, commit) : null;
+      boolean retired = inFlightLoads.asMap().remove(key, flight);
+      if (commitError != null) {
+        flight.completeExceptionally(commitError);
+        if (retired) {
+          log.warn("singleflight commit failed: key={}", key, commitError);
+        }
+        return commitError;
+      }
+
+      flight.complete(result);
+      return null;
+    }
+    boolean retired = inFlightLoads.asMap().remove(key, flight);
+    Throwable failure = unwrapTransport(error);
+    boolean timedOut = failure instanceof TimeoutException;
+    CircuitBreaker breaker = flight.breaker();
+    if (breaker != null) {
+      breaker.onFailure(causeOf(failure), flight.stamp());
     }
     if (timedOut) {
       timeoutCounter.incrementAndGet();
@@ -666,6 +685,31 @@ public class SingleFlight {
     flight.completeExceptionally(error);
     if (retired && !timedOut) {
       log.warn("singleflight join failed: key={}", key, error);
+    }
+    return error;
+  }
+
+  /**
+   * Runs the leader's L1 commit behind the flight's re-entrancy guard. The flight is still in the
+   * deduplication table and not yet complete while the commit runs, so a commit callback that reads
+   * the same key would join this very flight and block on it; the guard turns that into the
+   * re-entrant-load error the callers already know.
+   *
+   * @param flight the leader flight
+   * @param value  the loaded value to commit
+   * @param commit the leader L1 commit callback
+   * @param <T>    the value type
+   * @return the tagged commit failure, or {@code null} when the commit succeeded
+   */
+  private <T> @Nullable Throwable commitLeaderValue(InFlight flight, T value, Consumer<? super T> commit) {
+    flight.runningThreadId = Thread.currentThread().getId();
+    try {
+      commit.accept(value);
+      return null;
+    } catch (Throwable t) {
+      return t instanceof Error ? t : new ReaderFailure(t);
+    } finally {
+      flight.runningThreadId = 0L;
     }
   }
 

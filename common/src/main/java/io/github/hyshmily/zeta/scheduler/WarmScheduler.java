@@ -42,6 +42,16 @@ public interface WarmScheduler {
   void cancel(String cacheKey);
 
   /**
+   * Drop the key's renewal when the task is bound to a data version at or below
+   * {@code versionCeiling}. A task re-armed for a newer version belongs to a value the caller's
+   * removal never saw, so it keeps running.
+   *
+   * @param cacheKey       the physical key
+   * @param versionCeiling the highest data version the caller's removal covers
+   */
+  void cancel(String cacheKey, long versionCeiling);
+
+  /**
    * Drop the key's renewal when the namespace's keep-warm trigger no longer accepts any live heat
    * signal. A key that is still locally hot, or still covered by a live cluster lease the trigger
    * accepts, keeps its task.

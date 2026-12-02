@@ -60,13 +60,13 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * runs on the calling thread before the transaction settles. For critical
  * invalidations, register an {@code afterCompletion} callback manually.
  *
- * <p><b>A cache write issued from an external {@code afterCompletion} is too late.</b>
- * Spring snapshots the synchronization list before invoking {@code afterCommit}
- * and again before {@code afterCompletion}; {@code isSynchronizationActive()}
- * stays true until cleanup. A cache write or invalidation performed inside
- * another synchronization's {@code afterCompletion(STATUS_COMMITTED)} therefore
- * registers a callback this transaction will never visit, and the deferred work
- * is dropped without an error. Such a hook must run the operation immediately
+ * <p><b>A cache write issued from a sibling {@code afterCompletion} is too late.</b>
+ * Spring snapshots the synchronization list before it invokes {@code afterCommit}, and it
+ * clears the list before it invokes {@code afterCompletion}. A write deferred from inside
+ * another synchronization's {@code afterCommit} is therefore missed by that phase and runs
+ * from {@code afterCompletion(STATUS_COMMITTED)} instead (see
+ * {@link #registerAfterCommit(Runnable)}); one registered from inside {@code afterCompletion}
+ * is never visited at all, so such a hook must run the operation immediately
  * ({@code InvalidatePolicy.immediate(true)} for an invalidation) or after the
  * transaction has fully completed.
  */
@@ -74,20 +74,46 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class TransactionSupport {
 
   /**
-   * Depth of the current thread's {@code afterCommit} callback stack. A task that registers another
-   * task while this is positive must run inline: Spring snapshots the synchronization list before
-   * invoking {@code afterCommit}, so a callback registered from inside one is never visited and
-   * would be discarded at cleanup.
+   * The synchronization whose {@code afterCommit} / {@code afterCompletion} callback this thread is
+   * running, or {@code null} outside one.
    *
-   * <p>No initial value: {@code null} is depth zero. A transaction-path read therefore creates no
-   * {@code ThreadLocalMap} entry on a business thread that never enters {@code runInAfterCommit}.
+   * <p>Recording the instance rather than a depth counter is what separates "the transaction whose
+   * afterCommit is running" from "a new transaction started from inside it": a {@code REQUIRES_NEW}
+   * call suspends this transaction's synchronization list and installs its own, so the recorded
+   * instance is no longer part of the current thread's list and deferral applies to the new
+   * transaction again.
+   *
+   * <p>No initial value: {@code null} is "not in an after-commit callback", so a business thread
+   * that never runs one creates no {@code ThreadLocalMap} entry.
    */
-  private static final ThreadLocal<Integer> AFTER_COMMIT_DEPTH = new ThreadLocal<>();
+  private static final ThreadLocal<TransactionSynchronization> AFTER_COMMIT_SYNC = new ThreadLocal<>();
 
   /**
    * Utility class — no instantiation.
    */
   private TransactionSupport() {}
+
+  /**
+   * Whether this thread is still inside the after-commit work of the transaction it is currently
+   * bound to, as opposed to a transaction nested inside that work.
+   *
+   * <p>The list check is the discriminator: a suspended-and-replaced list does not contain the
+   * recorded synchronization, while the same transaction's list always does. After Spring clears
+   * the list for {@code afterCompletion}, an absent list still names the transaction the callback
+   * belongs to.
+   *
+   * @return {@code true} when deferral must be suppressed for the transaction in scope
+   */
+  private static boolean isInCurrentTransactionAfterCommit() {
+    TransactionSynchronization active = AFTER_COMMIT_SYNC.get();
+    if (active == null) {
+      return false;
+    }
+    return (
+      !TransactionSynchronizationManager.isSynchronizationActive() ||
+      TransactionSynchronizationManager.getSynchronizations().contains(active)
+    );
+  }
 
   /**
    * Whether a real Spring transaction is active on the current thread and the caller is not already
@@ -101,8 +127,7 @@ public final class TransactionSupport {
    * {@code SUPPORTS}/{@code NOT_SUPPORTED}/{@code NEVER} call with no outer transaction still
    * initializes a synchronization while the data source runs in auto-commit, and deferring there
    * drops the write entirely when the method later throws. The flag also stays true for the whole
-   * {@code afterCommit}/{@code afterCompletion} phase, so it cannot gate a nested write on its own
-   * either.
+   * {@code afterCommit} phase, so it cannot gate a nested write on its own either.
    *
    * @return {@code true} when deferred work would run in {@code afterCommit} of a real transaction
    */
@@ -110,7 +135,7 @@ public final class TransactionSupport {
     return (
       TransactionSynchronizationManager.isSynchronizationActive() &&
       TransactionSynchronizationManager.isActualTransactionActive() &&
-      AFTER_COMMIT_DEPTH.get() == null
+      !isInCurrentTransactionAfterCommit()
     );
   }
 
@@ -143,7 +168,7 @@ public final class TransactionSupport {
     return (
       TransactionSynchronizationManager.isActualTransactionActive() &&
       !TransactionSynchronizationManager.isCurrentTransactionReadOnly() &&
-      AFTER_COMMIT_DEPTH.get() == null
+      !isInCurrentTransactionAfterCommit()
     );
   }
 
@@ -189,14 +214,14 @@ public final class TransactionSupport {
           ran = true;
           // The committing thread runs one deferred task; a failure reaches the commit caller
           // as a transaction-system error instead of being silently skipped.
-          runInAfterCommit(task);
+          runInAfterCommit(this, task);
         }
 
         @Override
         public void afterCompletion(int status) {
           if (!ran && status == STATUS_COMMITTED) {
             ran = true;
-            runInAfterCommit(task);
+            runInAfterCommit(this, task);
           }
         }
       }
@@ -204,19 +229,23 @@ public final class TransactionSupport {
   }
 
   /**
-   * Runs one deferred task with the after-commit depth raised, so a cache write or invalidation it
-   * triggers runs inline instead of registering a callback the current commit cannot visit.
+   * Runs one deferred task with {@code sync} recorded as the transaction whose after-commit work is
+   * executing, so a cache write it triggers runs inline instead of registering a callback the
+   * current commit cannot visit.
+   *
+   * @param sync the synchronization owning this deferred work
+   * @param task the deferred task
    */
-  private static void runInAfterCommit(Runnable task) {
-    Integer depth = AFTER_COMMIT_DEPTH.get();
-    AFTER_COMMIT_DEPTH.set(depth == null ? 1 : depth + 1);
+  private static void runInAfterCommit(TransactionSynchronization sync, Runnable task) {
+    TransactionSynchronization previous = AFTER_COMMIT_SYNC.get();
+    AFTER_COMMIT_SYNC.set(sync);
     try {
       task.run();
     } finally {
-      if (depth == null) {
-        AFTER_COMMIT_DEPTH.remove();
+      if (previous == null) {
+        AFTER_COMMIT_SYNC.remove();
       } else {
-        AFTER_COMMIT_DEPTH.set(depth);
+        AFTER_COMMIT_SYNC.set(previous);
       }
     }
   }

@@ -194,14 +194,14 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       // fresh: a long-lived write stream must not keep a read from hours ago alive.
       long inheritedRead = Long.MIN_VALUE;
       long armedAt = nowMono;
-      if (
-        existing != null &&
-        signal == WarmSignal.WRITE &&
-        existing.lastReadMonoMs >= existing.armedAtMonoMs &&
-        nowMono - existing.lastReadMonoMs <= delayMs
-      ) {
-        inheritedRead = existing.lastReadMonoMs;
-        armedAt = existing.armedAtMonoMs;
+      if (existing != null && signal == WarmSignal.WRITE) {
+        // One snapshot serves both the freshness test and the value carried forward: reading the
+        // field again after the test would let a concurrent read tide slip an unproven evidence in.
+        long lastRead = existing.lastReadMonoMs;
+        if (lastRead >= existing.armedAtMonoMs && nowMono - lastRead <= delayMs) {
+          inheritedRead = lastRead;
+          armedAt = existing.armedAtMonoMs;
+        }
       }
       if (existing != null) {
         existing.cancel();
@@ -332,10 +332,31 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    */
   @Override
   public void cancel(String key) {
-    WarmTask removed = tasks.remove(key);
-    if (removed != null) {
-      removed.cancel();
+    cancel(key, Long.MAX_VALUE);
+  }
+
+  /**
+   * Drops the key's renewal when it is bound to a data version at or below {@code versionCeiling}.
+   * The version check is re-run under the map's bin lock: a task armed for a newer resident after
+   * the caller decided to remove this key must survive, or a fresh value loses its renewal to the
+   * removal of an older one.
+   *
+   * @param key            the physical key
+   * @param versionCeiling the highest data version the caller's removal covers
+   */
+  @Override
+  public void cancel(String key, long versionCeiling) {
+    WarmTask current = tasks.get(key);
+    if (current == null || current.dataVersion > versionCeiling) {
+      return;
     }
+    tasks.computeIfPresent(key, (k, existing) -> {
+      if (existing.dataVersion > versionCeiling) {
+        return existing;
+      }
+      existing.cancel();
+      return null;
+    });
   }
 
   /**
@@ -350,9 +371,23 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    */
   @Override
   public void cancelIfCold(String key) {
-    if (tasks.containsKey(key) && !matchesKeepWarm(policies.resolve(key), key)) {
-      cancel(key);
+    WarmTask current = tasks.get(key);
+    if (current == null) {
+      return;
     }
+    ResolvedNamespacePolicy policy = policies.resolve(key);
+    if (matchesKeepWarm(policy, key)) {
+      return;
+    }
+    // Identity-compared under the bin lock: a task armed between the probe and this removal belongs
+    // to a newer cycle and must not be cancelled by a verdict about the old one.
+    tasks.computeIfPresent(key, (k, existing) -> {
+      if (existing != current) {
+        return existing;
+      }
+      existing.cancel();
+      return null;
+    });
   }
 
   /**
@@ -508,8 +543,12 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     private final String key;
     private final long dataVersion;
     private final long armedAtMonoMs;
-    /** Raised through {@link #LAST_READ}, which cannot write a final field. */
-    private long lastReadMonoMs;
+    /**
+     * Highest read evidence of this cycle, raised only through {@link #LAST_READ}. Volatile so the
+     * plain reader in {@code scheduleWithPolicy} observes a whole value: the CAS-merged field is a
+     * {@code long}, and a non-volatile read of it can tear.
+     */
+    private volatile long lastReadMonoMs;
     private volatile boolean cancelled;
     private volatile @Nullable ScheduledFuture<?> future;
 

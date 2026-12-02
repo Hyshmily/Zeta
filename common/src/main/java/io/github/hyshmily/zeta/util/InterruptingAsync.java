@@ -25,10 +25,10 @@ import org.jspecify.annotations.Nullable;
  * worker thread, preventing slow or wedged tasks from silently shrinking the pool.
  *
  * <p><b>Interrupt isolation.</b> Each invocation allocates a single {@link InterruptingTask}
- * serving as future, {@link Runnable}, and phase monitor. Timeout and cancellation interrupt the
- * worker thread only while holding that monitor with the task still active, and task exit clears
- * both the thread reference and any residual interrupt flag so reused pool threads never observe a
- * stray interrupt.
+ * serving as future and {@link Runnable}, with one private monitor guarding its phase transitions.
+ * Timeout and cancellation interrupt the worker thread only while holding that monitor with the
+ * task still active, and task exit clears both the thread reference and any residual interrupt flag
+ * so reused pool threads never observe a stray interrupt.
  *
  * <p><b>Execution-only timeout.</b> The timeout starts when the executor begins running the task,
  * not at submission time, so queue wait under backlog does not consume execution budget.
@@ -78,10 +78,14 @@ public final class InterruptingAsync {
   }
 
   /**
-   * Single per-invocation allocation combining {@link CompletableFuture}, {@link Runnable}, and
-   * interrupt-synchronization monitor.
+   * Single per-invocation allocation combining {@link CompletableFuture} and {@link Runnable}, plus
+   * the private monitor guarding its interrupt phase.
    *
-   * <p>Mutually exclusive {@link #state} phases under {@code this}:
+   * <p>The monitor is a private object rather than the task instance: the task is handed out as a
+   * {@link CompletableFuture}, and a caller that happens to hold the instance monitor would
+   * otherwise block the timeout path from delivering its interrupt.
+   *
+   * <p>Mutually exclusive {@link #state} phases under {@link #lock}:
    * {@code Supplier} (queued) -&gt; {@code Thread} (running) -&gt; {@code ABORTED} (timed out or
    * cancelled) -&gt; {@code null} (exited).
    */
@@ -93,9 +97,12 @@ public final class InterruptingAsync {
      */
     private static final Object ABORTED = new Object();
 
+    /** Guards every {@link #state} transition; never exposed to callers. */
+    private final Object lock = new Object();
+
     private final long timeoutNanos;
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private @Nullable Object state;
 
     /** Creates a queued task capturing {@code supplier} and its execution budget in nanoseconds. */
@@ -112,7 +119,7 @@ public final class InterruptingAsync {
     @SuppressWarnings({ "unchecked", "java:S1181" })
     public void run() {
       Supplier<? extends T> supplier;
-      synchronized (this) {
+      synchronized (lock) {
         // Guard against cancellation that landed while queued so the supplier never runs.
         if (!(state instanceof Supplier<?> queued) || isDone()) {
           state = null;
@@ -132,7 +139,7 @@ public final class InterruptingAsync {
       } catch (Throwable t) {
         failure = t;
       } finally {
-        synchronized (this) {
+        synchronized (lock) {
           // Leave the interruptible phase and clear any stale interrupt before publishing:
           // complete*() runs dependent callbacks inline on this thread.
           aborted = state == ABORTED;
@@ -180,7 +187,7 @@ public final class InterruptingAsync {
 
     /** Marks the task aborted and interrupts the executing thread once if still inside {@link #run()}. */
     private void interruptRunning() {
-      synchronized (this) {
+      synchronized (lock) {
         Object phase = state;
         state = ABORTED;
         if (phase instanceof Thread running) {

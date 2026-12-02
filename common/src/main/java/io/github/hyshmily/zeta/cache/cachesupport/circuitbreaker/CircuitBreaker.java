@@ -53,6 +53,12 @@ import org.springframework.util.ClassUtils;
  * exactly one of {@link #onSuccess(long)}, {@link #onFailure(Throwable, long)} or
  * {@link #onAbandoned(long)}. The class is not final and its public methods are overridable, so a
  * test double can replace it.
+ *
+ * <p><b>Episode-bound stamps.</b> Every stamp carries the generation of the episode that admitted
+ * it: the bare generation for a {@code CLOSED} call, and the same generation with
+ * {@link #STAMP_PROBE_BIT} set for a {@code HALF_OPEN} probe. A settlement whose generation no
+ * longer matches the live epoch is dropped, so a request admitted before a trip cannot be counted
+ * into the window of the episode that replaced it.
  */
 @Slf4j
 @Internal
@@ -65,10 +71,26 @@ public class CircuitBreaker {
   public static final long STAMP_REJECTED = -1L;
 
   /**
-   * CLOSED-path admission stamp: no probe quota was consumed, so settlement is window accounting
-   * only. Never confused with a HALF_OPEN generation (generations are strictly positive).
+   * Disabled-path admission stamp: no admission is granted while the breaker is switched off, so
+   * both {@link #tryAcquireStamp()} and every settlement ignore it. Zero lies outside the
+   * generation range, so it never collides with a live stamp.
    */
-  public static final long STAMP_CLOSED = 0L;
+  public static final long STAMP_DISABLED = 0L;
+
+  /** Generation of the first {@code CLOSED} episode; every state transition increments it. */
+  public static final long INITIAL_GENERATION = 1L;
+
+  /** Bit width of the episode generation carried by a stamp. */
+  private static final int GEN_BITS = 60;
+
+  /** Mask of the episode generation inside a stamp. */
+  private static final long GEN_MASK = (1L << GEN_BITS) - 1L;
+
+  /**
+   * Flag separating a {@code HALF_OPEN} probe stamp from a {@code CLOSED} admission stamp: both
+   * carry the episode generation, and only a probe stamp holds one of the episode's probe slots.
+   */
+  public static final long STAMP_PROBE_BIT = 1L << GEN_BITS;
 
   /** Maximum cause-chain depth inspected by {@link #isIgnorableException} to guard against cycles. */
   private static final int MAX_CAUSE_CHAIN_DEPTH = 32;
@@ -91,8 +113,10 @@ public class CircuitBreaker {
   /** Half of the 24-bit ring span, used to disambiguate wrapped window indices. */
   private static final long HALF_WINDOW_RANGE = WINDOW_MASK >>> 1;
 
-  /** Sentinel returned by {@link #tryStartHalfOpen} when a CAS race requires retrying admission. */
-  private static final long CAS_RETRY = 0L;
+  /**
+   * Sentinel returned by {@link #tryStartHalfOpen} when a CAS race requires retrying admission.
+   */
+  private static final long CAS_RETRY = Long.MIN_VALUE;
 
   /**
    * Asymmetric per-episode probe-credit ratios for {@code HALF_OPEN} recovery: a failed episode
@@ -206,21 +230,21 @@ public class CircuitBreaker {
    * admits probes up to the credit-scaled quota and force-retires wedged episodes idle for
    * {@code singleTestIntervalMs}.
    *
-   * @return {@link #STAMP_REJECTED} when denied,
-   *         {@link #STAMP_CLOSED} on the {@code CLOSED} path, or a strictly positive
-   *         {@code HALF_OPEN} probe generation
+   * @return {@link #STAMP_REJECTED} when denied, {@link #STAMP_DISABLED} while the breaker is off,
+   *         or the admitting episode's generation — bare for a {@code CLOSED} call, with
+   *         {@link #STAMP_PROBE_BIT} set for a {@code HALF_OPEN} probe
    */
   public long tryAcquireStamp() {
     if (!config.isEnabled()) {
       forceClosedWhenDisabled();
-      return STAMP_CLOSED;
+      return STAMP_DISABLED;
     }
 
     for (;;) {
       Epoch current = currentEpoch();
       switch (current.state) {
         case CLOSED -> {
-          return STAMP_CLOSED;
+          return current.generation;
         }
         case OPEN -> {
           long stamp = tryStartHalfOpen(current, monotonicMillis(), false);
@@ -233,7 +257,7 @@ public class CircuitBreaker {
           long now = monotonicMillis();
           if (current.inflight < maxProbes) {
             if (epoch.compareAndSet(current, current.acquireSlot(now))) {
-              return current.generation;
+              return probeStamp(current.generation);
             }
             continue;
           }
@@ -263,7 +287,7 @@ public class CircuitBreaker {
    * @param error the failure cause, or {@code null}
    * @param stamp the stamp previously returned by {@link #tryAcquireStamp()}
    */
-  public void onFailure(Throwable error, long stamp) {
+  public void onFailure(@Nullable Throwable error, long stamp) {
     settle(stamp, error != null && isIgnorableException(error));
   }
 
@@ -274,15 +298,15 @@ public class CircuitBreaker {
    * @param stamp the stamp previously returned by {@link #tryAcquireStamp()}
    */
   public void onAbandoned(long stamp) {
-    if (!config.isEnabled() || stamp <= STAMP_CLOSED) {
+    if (!config.isEnabled() || stamp <= STAMP_DISABLED || (stamp & STAMP_PROBE_BIT) == 0L) {
       return;
     }
-
+    long generation = stamp & GEN_MASK;
     for (;;) {
       Epoch current = currentEpoch();
       if (
         current.state != CircuitBreakerState.HALF_OPEN ||
-        current.generation != stamp ||
+        current.generation != generation ||
         current.inflight <= 0 ||
         epoch.compareAndSet(current, current.slotReleased(monotonicMillis()))
       ) {
@@ -319,8 +343,8 @@ public class CircuitBreaker {
    * @param now     the current monotonic timestamp in milliseconds
    * @param reset   {@code true} when retiring a wedged {@code HALF_OPEN} episode, {@code false}
    *                when transitioning from {@code OPEN}
-   * @return the new probe generation on success, {@link #STAMP_REJECTED} if the cooldown has not
-   *         elapsed, or {@link #CAS_RETRY} if another thread updated the epoch concurrently
+   * @return the new episode's probe stamp on success, {@link #STAMP_REJECTED} if the cooldown has
+   *         not elapsed, or {@link #CAS_RETRY} if another thread updated the epoch concurrently
    */
   private long tryStartHalfOpen(Epoch current, long now, boolean reset) {
     if (now - current.lastActivityMs < config.getSingleTestIntervalMs()) {
@@ -337,28 +361,38 @@ public class CircuitBreaker {
         log.info("CB HALF_OPEN probe");
       }
     }
-    return next.generation;
+    return probeStamp(next.generation);
   }
 
   /**
-   * Routes a settlement outcome according to the stamp kind: positive stamps settle a
-   * {@code HALF_OPEN} probe, while {@link #STAMP_CLOSED} records into the sliding window only if
-   * the breaker remains in the same {@code CLOSED} epoch.
+   * Combines one episode generation with {@link #STAMP_PROBE_BIT}.
+   *
+   * @param generation the episode generation
+   * @return the probe stamp handed to a {@code HALF_OPEN} caller
+   */
+  private static long probeStamp(long generation) {
+    return STAMP_PROBE_BIT | generation;
+  }
+
+  /**
+   * Routes a settlement outcome according to the stamp kind: a probe stamp settles a
+   * {@code HALF_OPEN} probe, while a bare generation records into the sliding window only if the
+   * breaker is still in that same {@code CLOSED} episode.
    *
    * @param stamp   the admission stamp
    * @param success {@code true} for success, {@code false} for failure
    */
   private void settle(long stamp, boolean success) {
-    if (!config.isEnabled() || stamp == STAMP_REJECTED) {
+    if (!config.isEnabled() || stamp <= STAMP_DISABLED) {
       return;
     }
-    if (stamp > STAMP_CLOSED) {
-      probe(stamp, success);
+    if ((stamp & STAMP_PROBE_BIT) != 0L) {
+      probe(stamp & GEN_MASK, success);
       return;
     }
 
     Epoch current = currentEpoch();
-    if (current.state != CircuitBreakerState.CLOSED) {
+    if (current.state != CircuitBreakerState.CLOSED || current.generation != stamp) {
       return;
     }
     // Share one clock sample between bucket recording and threshold evaluation, and confirm the
@@ -378,14 +412,14 @@ public class CircuitBreaker {
    * consecutive successes, closes the breaker when the recovery threshold is met, or reopens the
    * breaker with a probe-credit penalty on failure.
    *
-   * @param stamp   the generation stamp under which the probe was admitted
-   * @param success {@code true} if the probe succeeded, {@code false} if it failed
+   * @param generation the episode generation under which the probe was admitted
+   * @param success    {@code true} if the probe succeeded, {@code false} if it failed
    */
-  private void probe(long stamp, boolean success) {
+  private void probe(long generation, boolean success) {
     int threshold = Math.max(1, config.getConsecutiveSuccessThreshold());
     for (;;) {
       Epoch current = currentEpoch();
-      if (current.state != CircuitBreakerState.HALF_OPEN || current.generation != stamp || current.inflight <= 0) {
+      if (current.state != CircuitBreakerState.HALF_OPEN || current.generation != generation || current.inflight <= 0) {
         return;
       }
 
@@ -790,7 +824,29 @@ public class CircuitBreaker {
      * @return the initial {@code CLOSED} epoch
      */
     private static Epoch initial(long initialWindow, long now) {
-      return new Epoch(CircuitBreakerState.CLOSED, 0L, 0, 0, now, PROBE_CREDIT_BASELINE, 0L, initialWindow, now);
+      return new Epoch(
+        CircuitBreakerState.CLOSED,
+        INITIAL_GENERATION,
+        0,
+        0,
+        now,
+        PROBE_CREDIT_BASELINE,
+        0L,
+        initialWindow,
+        now
+      );
+    }
+
+    /**
+     * Advances the episode generation, skipping zero so a stamp of {@link #STAMP_DISABLED} can
+     * never name a live episode.
+     *
+     * @param generation the current episode generation
+     * @return the next generation
+     */
+    private static long nextGeneration(long generation) {
+      long next = (generation + 1L) & GEN_MASK;
+      return next == STAMP_DISABLED ? INITIAL_GENERATION : next;
     }
 
     /**
@@ -850,7 +906,7 @@ public class CircuitBreaker {
      * @return the new {@code OPEN} epoch
      */
     private Epoch opened(long now) {
-      return open(generation + 1, now, probeCredit);
+      return open(nextGeneration(generation), now, probeCredit);
     }
 
     /**
@@ -860,7 +916,7 @@ public class CircuitBreaker {
      * @return the new {@code OPEN} epoch with reduced probe credit
      */
     private Epoch probeFailed(long now) {
-      return open(generation + 1, now, clampCredit(probeCredit * PROBE_PENALTY_RATIO));
+      return open(nextGeneration(generation), now, clampCredit(probeCredit * PROBE_PENALTY_RATIO));
     }
 
     /**
@@ -870,7 +926,7 @@ public class CircuitBreaker {
      * @return the new {@code HALF_OPEN} epoch
      */
     private Epoch startNew(long now) {
-      return halfOpen(generation + 1, 1, 0, now, probeCredit);
+      return halfOpen(nextGeneration(generation), 1, 0, now, probeCredit);
     }
 
     /**
@@ -886,7 +942,7 @@ public class CircuitBreaker {
       long nextOffset = windowOffset + 1;
       return new Epoch(
         CircuitBreakerState.CLOSED,
-        generation + 1,
+        nextGeneration(generation),
         0,
         0,
         closedAtMs,

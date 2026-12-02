@@ -208,6 +208,36 @@ class TransactionSupportTest {
   }
 
   /**
+   * A transaction started from inside {@code afterCommit} suspends this transaction's
+   * synchronization list and installs its own. Deferral must resume for it, or the nested write
+   * runs before the new transaction commits and survives its rollback.
+   */
+  @Test
+  void aTransactionStartedInsideAfterCommitDefersAgain() {
+    TransactionSynchronizationManager.initSynchronization();
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      AtomicBoolean nestedDeferred = new AtomicBoolean();
+      AtomicBoolean nestedReadWrite = new AtomicBoolean();
+      TransactionSupport.run(false, () -> {
+        // What a REQUIRES_NEW join does to the thread: clear this transaction's synchronizations,
+        // then install the new transaction's own list.
+        TransactionSynchronizationManager.clearSynchronization();
+        TransactionSynchronizationManager.initSynchronization();
+        nestedDeferred.set(TransactionSupport.isDeferred(false));
+        nestedReadWrite.set(TransactionSupport.isReadWriteTransactionActive());
+      });
+
+      TransactionSynchronizationManager.getSynchronizations().forEach(TransactionSynchronization::afterCommit);
+
+      assertThat(nestedDeferred).as("the nested transaction defers its own writes").isTrue();
+      assertThat(nestedReadWrite).as("the nested transaction is read-write again").isTrue();
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
+
+  /**
    * A task registered by another synchronization's {@code afterCommit} callback is absent from the
    * snapshot Spring is iterating. Its own callback runs from {@code afterCompletion} instead of
    * being lost at cleanup.

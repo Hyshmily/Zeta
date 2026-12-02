@@ -447,6 +447,10 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     /**
      * Moves the soft deadline to the existing hard deadline after a failed soft refresh so
      * subsequent reads do not hammer a failing source, guarded by snapshot identity and tombstones.
+     *
+     * <p>A permanent entry has no hard deadline to park the soft window on: closing it there would
+     * end soft refresh for that key forever after one failed load, so the window re-arms with the
+     * ticket's own soft TTL instead and the entry stays refreshable.
      */
     private void closeRetryWindow() {
       boolean[] closed = { false };
@@ -462,7 +466,11 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
             return entry;
           }
           closed[0] = true;
-          return entryLifecycle.editEntry(entry).softExpiryAt(entry.getHardExpireAtMs()).build();
+          EntryDraft draft = entryLifecycle.editEntry(entry);
+          if (entry.getHardExpireAtMs() == Long.MAX_VALUE && refreshSoftTtlMs > 0L) {
+            return draft.softTtl(refreshSoftTtlMs).build();
+          }
+          return draft.softExpiryAt(entry.getHardExpireAtMs()).build();
         });
       if (closed[0]) {
         log.debug("Background soft refresh settled without a value; closed the retry window for key={}", key);

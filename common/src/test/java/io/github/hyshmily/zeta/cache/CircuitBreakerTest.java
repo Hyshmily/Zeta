@@ -65,15 +65,15 @@ class CircuitBreakerTest {
   }
 
   @Test
-  void tryAcquireStamp_whenDisabled_shouldReturnClosed() {
+  void tryAcquireStamp_whenDisabled_shouldReturnDisabled() {
     config.setEnabled(false);
     CircuitBreaker cb = new CircuitBreaker(config);
-    assertThat(cb.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_CLOSED);
+    assertThat(cb.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_DISABLED);
   }
 
   @Test
-  void tryAcquireStamp_whenClosed_shouldReturnClosed() {
-    assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_CLOSED);
+  void tryAcquireStamp_whenClosed_shouldReturnTheEpisodeGeneration() {
+    assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.INITIAL_GENERATION);
   }
 
   @Test
@@ -88,14 +88,14 @@ class CircuitBreakerTest {
     triggerOpen();
     // Advance time past the singleTestIntervalMs
     Thread.sleep(150);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(breaker.tryAcquireStamp());
   }
 
   @Test
   void onSuccess_whenDisabled_shouldDoNothing() {
     config.setEnabled(false);
     CircuitBreaker cb = new CircuitBreaker(config);
-    cb.onSuccess(CircuitBreaker.STAMP_CLOSED);
+    cb.onSuccess(closedStamp(cb));
     assertThat(cb.isOpen()).isFalse();
   }
 
@@ -104,8 +104,8 @@ class CircuitBreakerTest {
     config.setFailThreshold(0.4);
     config.setRequestVolumeThreshold(3);
     breaker = new CircuitBreaker(config);
-    breaker.onSuccess(CircuitBreaker.STAMP_CLOSED);
-    breaker.onSuccess(CircuitBreaker.STAMP_CLOSED);
+    breaker.onSuccess(closedStamp(breaker));
+    breaker.onSuccess(closedStamp(breaker));
     failClosedThrice(breaker);
     // rate = 3/5 = 0.6 > 0.4, volume = 5 >= 3 → open
     assertThat(breaker.isOpen()).isTrue();
@@ -116,7 +116,7 @@ class CircuitBreakerTest {
     triggerOpen();
     Thread.sleep(config.getSingleTestIntervalMs() + 50);
     long stamp = breaker.tryAcquireStamp();
-    assertThat(stamp).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(stamp);
     breaker.onSuccess(stamp);
     assertThat(breaker.isOpen()).isFalse();
   }
@@ -135,12 +135,12 @@ class CircuitBreakerTest {
     Thread.sleep(config.getSingleTestIntervalMs() + 50);
 
     long transitioner = breaker.tryAcquireStamp();
-    assertThat(transitioner).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(transitioner);
     breaker.onSuccess(transitioner);
 
     // Still HALF_OPEN: exactly maxProbes further probes, then refusal.
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(breaker.tryAcquireStamp());
+    assertProbe(breaker.tryAcquireStamp());
     assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_REJECTED);
   }
 
@@ -159,12 +159,12 @@ class CircuitBreakerTest {
 
     long first = breaker.tryAcquireStamp();
     long second = breaker.tryAcquireStamp();
-    assertThat(first).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
-    assertThat(second).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(first);
+    assertProbe(second);
 
     // Settling the first probe releases exactly one slot.
     breaker.onSuccess(first);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(breaker.tryAcquireStamp());
   }
 
   /**
@@ -181,19 +181,19 @@ class CircuitBreakerTest {
     Thread.sleep(config.getSingleTestIntervalMs() + 50);
 
     long stale = breaker.tryAcquireStamp();
-    assertThat(stale).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(stale);
     // Fail the episode → back to OPEN with a new generation on next transition.
     breaker.onFailure(new RuntimeException("probe failed"), stale);
     assertThat(breaker.isOpen()).isTrue();
 
     Thread.sleep(config.getSingleTestIntervalMs() + 50);
     long live = breaker.tryAcquireStamp();
-    assertThat(live).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(live);
     assertThat(live).isNotEqualTo(stale);
 
     // The stale stamp settles to nothing. The episode's single probe slot is still
     // held by the live stamp, so a fresh admission is refused — proof the breaker
-    // stayed HALF_OPEN (a closed breaker would hand out STAMP_CLOSED here).
+    // stayed HALF_OPEN (a closed breaker would hand out a bare generation stamp here).
     breaker.onSuccess(stale);
     assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_REJECTED);
     breaker.onSuccess(live);
@@ -203,7 +203,7 @@ class CircuitBreakerTest {
   void onFailure_whenDisabled_shouldDoNothing() {
     config.setEnabled(false);
     CircuitBreaker cb = new CircuitBreaker(config);
-    cb.onFailure(new RuntimeException("ignored"), CircuitBreaker.STAMP_CLOSED);
+    cb.onFailure(new RuntimeException("ignored"), closedStamp(cb));
   }
 
   @Test
@@ -216,8 +216,8 @@ class CircuitBreakerTest {
   void isOpen_whenDisabled_shouldReturnFalse() {
     config.setEnabled(false);
     CircuitBreaker cb = new CircuitBreaker(config);
-    cb.onFailure(new RuntimeException("x"), CircuitBreaker.STAMP_CLOSED);
-    cb.onFailure(new RuntimeException("x"), CircuitBreaker.STAMP_CLOSED);
+    cb.onFailure(new RuntimeException("x"), closedStamp(cb));
+    cb.onFailure(new RuntimeException("x"), closedStamp(cb));
     assertThat(cb.isOpen()).isFalse();
   }
 
@@ -240,7 +240,7 @@ class CircuitBreakerTest {
 
     assertThat(breaker.isDegraded()).as("any HALF_OPEN episode is degraded").isTrue();
     long probe = breaker.tryAcquireStamp();
-    assertThat(probe).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(probe);
     assertThat(breaker.isOpen()).as("HALF_OPEN is not the fast-fail state").isFalse();
     assertThat(breaker.isDegraded()).as("an admitted probe stays in the degraded state").isTrue();
 
@@ -251,15 +251,15 @@ class CircuitBreakerTest {
   @Test
   void evaluateThreshold_whenBelowVolume_shouldNotOpen() {
     // Only 1 failure, need 2 (requestVolumeThreshold)
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isFalse();
   }
 
   @Test
   void evaluateThreshold_whenRateBelowThreshold_shouldNotOpen() {
     // 1 success + 1 failure = 50% rate, failThreshold=0.5, strictly greater needed
-    breaker.onSuccess(CircuitBreaker.STAMP_CLOSED);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onSuccess(closedStamp(breaker));
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isFalse();
   }
 
@@ -270,7 +270,7 @@ class CircuitBreakerTest {
 
     Thread.sleep(150);
     long stamp = breaker.tryAcquireStamp();
-    assertThat(stamp).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(stamp);
 
     breaker.onSuccess(stamp);
     assertThat(breaker.isOpen()).isFalse();
@@ -283,7 +283,7 @@ class CircuitBreakerTest {
     config.setRequestVolumeThreshold(1);
     CircuitBreaker cb = new CircuitBreaker(config);
 
-    cb.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    cb.onFailure(new RuntimeException("trip"), closedStamp(cb));
     // tryAcquireStamp on open breaker triggers log in half-open path
     cb.tryAcquireStamp();
   }
@@ -301,7 +301,7 @@ class CircuitBreakerTest {
     config.setIncludeExceptions(List.of("java.lang.RuntimeException"));
     breaker = new CircuitBreaker(config);
 
-    breaker.onFailure(new NullPointerException("boom"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new NullPointerException("boom"), closedStamp(breaker));
 
     assertThat(breaker.isOpen()).isTrue();
   }
@@ -312,7 +312,7 @@ class CircuitBreakerTest {
     config.setIncludeExceptions(List.of("java.lang.IllegalStateException"));
     breaker = new CircuitBreaker(config);
 
-    breaker.onFailure(new NullPointerException("unrelated"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new NullPointerException("unrelated"), closedStamp(breaker));
 
     assertThat(breaker.isOpen()).isFalse();
   }
@@ -327,7 +327,7 @@ class CircuitBreakerTest {
 
     // Serializable is not on RuntimeException's superclass chain — only the
     // direct-interface walk can match it.
-    breaker.onFailure(new SerializableRuntimeException(), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new SerializableRuntimeException(), closedStamp(breaker));
 
     assertThat(breaker.isOpen()).isTrue();
   }
@@ -340,7 +340,7 @@ class CircuitBreakerTest {
     config.setIncludeExceptions(List.of("java.io.IOException"));
     breaker = new CircuitBreaker(config);
 
-    breaker.onFailure(new RuntimeException("wrapped", new IOException("root")), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("wrapped", new IOException("root")), closedStamp(breaker));
 
     assertThat(breaker.isOpen()).isTrue();
   }
@@ -364,7 +364,7 @@ class CircuitBreakerTest {
     a.initCause(b);
     b.initCause(a);
 
-    assertTimeoutPreemptively(Duration.ofSeconds(5), () -> breaker.onFailure(a, CircuitBreaker.STAMP_CLOSED));
+    assertTimeoutPreemptively(Duration.ofSeconds(5), () -> breaker.onFailure(a, closedStamp(breaker)));
     // Head matches the include list → counted as a failure → OPEN.
     assertThat(breaker.isOpen()).isTrue();
   }
@@ -376,7 +376,7 @@ class CircuitBreakerTest {
     breaker = new CircuitBreaker(config);
 
     for (int i = 0; i < 5; i++) {
-      breaker.onFailure(new IllegalStateException("ignored"), CircuitBreaker.STAMP_CLOSED);
+      breaker.onFailure(new IllegalStateException("ignored"), closedStamp(breaker));
     }
 
     assertThat(breaker.isOpen()).isFalse();
@@ -392,11 +392,11 @@ class CircuitBreakerTest {
     breaker = new CircuitBreaker(config);
 
     // Excluded wins: IOException ⊂ Exception, but the exclude list matched first.
-    breaker.onFailure(new IOException("excluded"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new IOException("excluded"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isFalse();
 
     // A non-excluded subtype of the included type still counts.
-    breaker.onFailure(new RuntimeException("included"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("included"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isTrue();
   }
 
@@ -413,11 +413,11 @@ class CircuitBreakerTest {
     breaker = new CircuitBreaker(config);
 
     // Unrelated to the only resolvable include name → ignorable.
-    breaker.onFailure(new NullPointerException("unrelated"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new NullPointerException("unrelated"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isFalse();
 
     // Matches the resolvable include name → counted.
-    breaker.onFailure(new IllegalStateException("matched"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new IllegalStateException("matched"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isTrue();
   }
 
@@ -434,7 +434,7 @@ class CircuitBreakerTest {
     config.setIncludeExceptions(List.of("com.missing.DoesNotExist"));
     breaker = new CircuitBreaker(config);
 
-    breaker.onFailure(new NullPointerException("any"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new NullPointerException("any"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isFalse();
   }
 
@@ -456,21 +456,21 @@ class CircuitBreakerTest {
     // Episode 1: the transitioner probe fails → credit 1.0 → 0.8.
     Thread.sleep(150);
     long ep1 = breaker.tryAcquireStamp();
-    assertThat(ep1).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(ep1);
     breaker.onFailure(new RuntimeException("probe failed"), ep1);
     assertThat(breaker.isOpen()).isTrue();
 
     // Episode 2: quota = (int)(2 × 0.8) = 1 — only the transitioner passes.
     Thread.sleep(150);
     long ep2 = breaker.tryAcquireStamp();
-    assertThat(ep2).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(ep2);
     assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_REJECTED);
     breaker.onFailure(new RuntimeException("probe failed"), ep2); // credit → 0.64
     assertThat(breaker.isOpen()).isTrue();
 
     // Episode 3: quota still 1 — the tightening persists across episodes.
     Thread.sleep(150);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(breaker.tryAcquireStamp());
     assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_REJECTED);
   }
 
@@ -490,18 +490,18 @@ class CircuitBreakerTest {
     // Episode 1 fails: credit 1.0 → 0.8, so the next quota is (int) (3 × 0.8) = 2.
     Thread.sleep(150);
     long failed = breaker.tryAcquireStamp();
-    assertThat(failed).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(failed);
     breaker.onFailure(new RuntimeException("probe failed"), failed);
 
     Thread.sleep(150);
     long transitioner = breaker.tryAcquireStamp();
-    assertThat(transitioner).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(transitioner);
     breaker.onSuccess(transitioner);
 
     // The quota is still 2 — two more probes after the transitioner, then refusal. A
     // per-probe reward would have restored 3 here.
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(breaker.tryAcquireStamp());
+    assertProbe(breaker.tryAcquireStamp());
     assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_REJECTED);
   }
 
@@ -520,7 +520,7 @@ class CircuitBreakerTest {
     long first = breaker.tryAcquireStamp();
     long second = breaker.tryAcquireStamp();
     long third = breaker.tryAcquireStamp();
-    assertThat(List.of(first, second, third)).allMatch(stamp -> stamp > CircuitBreaker.STAMP_CLOSED);
+    assertThat(List.of(first, second, third)).allMatch(stamp -> (stamp & CircuitBreaker.STAMP_PROBE_BIT) != 0L);
 
     breaker.onFailure(new RuntimeException("probe failed"), first);
     breaker.onFailure(new RuntimeException("probe failed"), second);
@@ -529,8 +529,8 @@ class CircuitBreakerTest {
 
     // One penalty (1.0 → 0.8), not three: the next episode holds 2 probes, not 1.
     Thread.sleep(150);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(breaker.tryAcquireStamp());
+    assertProbe(breaker.tryAcquireStamp());
     assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_REJECTED);
   }
 
@@ -551,13 +551,13 @@ class CircuitBreakerTest {
     // Episode 1 fails → credit 0.8, quota (int) (2 × 0.8) = 1.
     Thread.sleep(80);
     long failed = breaker.tryAcquireStamp();
-    assertThat(failed).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(failed);
     breaker.onFailure(new RuntimeException("probe failed"), failed);
 
     for (int episode = 0; episode < 3; episode++) {
       Thread.sleep(80);
       long probe = breaker.tryAcquireStamp();
-      assertThat(probe).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+      assertProbe(probe);
       // The transitioner holds the only slot while the credit is below 1.5/2.
       if (episode == 0) {
         assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_REJECTED);
@@ -566,13 +566,13 @@ class CircuitBreakerTest {
       assertThat(breaker.isOpen()).isFalse();
       // Re-open from CLOSED (the window floor advanced on recovery): a failed episode is the
       // only thing that penalizes, and this is not one.
-      breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+      breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     }
 
     // The quota is whole again: two probes, then refusal.
     Thread.sleep(80);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
-    assertThat(breaker.tryAcquireStamp()).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(breaker.tryAcquireStamp());
+    assertProbe(breaker.tryAcquireStamp());
     assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_REJECTED);
   }
 
@@ -590,7 +590,7 @@ class CircuitBreakerTest {
     breaker = new CircuitBreaker(config);
     breaker.onSuccess(CircuitBreaker.STAMP_REJECTED);
     breaker.onSuccess(CircuitBreaker.STAMP_REJECTED);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isTrue();
   }
 
@@ -603,23 +603,24 @@ class CircuitBreakerTest {
   void onSuccess_staleProbeStampInClosed_shouldNotPolluteWindow() throws Exception {
     config.setFailThreshold(0.4);
     breaker = new CircuitBreaker(config);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isTrue();
 
     Thread.sleep(config.getSingleTestIntervalMs() + 50);
     config.setConsecutiveSuccessThreshold(1);
     long first = breaker.tryAcquireStamp();
     long second = breaker.tryAcquireStamp();
-    assertThat(first).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
-    assertThat(second).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(first);
+    assertProbe(second);
 
     breaker.onSuccess(first); // closes: threshold 1 met
-    // CLOSED admission is stateless: always STAMP_CLOSED (HALF_OPEN would mint a probe stamp).
-    assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_CLOSED);
+    // CLOSED admission carries the fresh episode's generation with the probe flag clear, so the
+    // window can tell a probe stamp out of the episode it just retired.
+    assertThat(breaker.tryAcquireStamp() & CircuitBreaker.STAMP_PROBE_BIT).isZero();
 
     breaker.onSuccess(second); // stale probe stamp in CLOSED
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isFalse();
   }
 
@@ -635,11 +636,11 @@ class CircuitBreakerTest {
     config.setFailThreshold(0.1);
     config.setRequestVolumeThreshold(1);
     breaker = new CircuitBreaker(config);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isTrue();
 
     config.setEnabled(false);
-    assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_CLOSED);
+    assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_DISABLED);
     Thread.sleep(300);
     assertThat(breaker.isOpen()).isFalse();
   }
@@ -659,13 +660,13 @@ class CircuitBreakerTest {
 
     Thread.sleep(150);
     long wedged = breaker.tryAcquireStamp();
-    assertThat(wedged).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(wedged);
 
     // Never settled — the episode is wedged; the next acquire must escape to a
     // fresh episode instead of refusing forever.
     Thread.sleep(150);
     long revived = breaker.tryAcquireStamp();
-    assertThat(revived).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+    assertProbe(revived);
     assertThat(revived).isNotEqualTo(wedged);
   }
 
@@ -683,19 +684,19 @@ class CircuitBreakerTest {
     config.setConsecutiveSuccessThreshold(100); // stay HALF_OPEN for the whole test
     config.setSingleTestIntervalMs(80);
     breaker = new CircuitBreaker(config);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
 
     try {
       TimeSource.setTimeOffsetForTest(0L, 100L);
       long settle = breaker.tryAcquireStamp();
-      assertThat(settle).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+      assertProbe(settle);
       breaker.onSuccess(settle); // inflight back to 0, episode stays HALF_OPEN
 
       // Idle past the wedged-episode interval; the next burst re-anchors on its first slot.
       TimeSource.setTimeOffsetForTest(0L, 200L);
       long first = breaker.tryAcquireStamp();
       long second = breaker.tryAcquireStamp();
-      assertThat(first).isGreaterThan(CircuitBreaker.STAMP_CLOSED);
+      assertProbe(first);
       assertThat(second).isEqualTo(first);
 
       // Both slots are held and the burst is fresh: a surplus is rejected, not reset.
@@ -737,10 +738,10 @@ class CircuitBreakerTest {
       for (long failure : failures) {
         CircuitBreaker cb = new CircuitBreaker(config);
         for (long i = 0; i < success; i++) {
-          cb.onSuccess(CircuitBreaker.STAMP_CLOSED);
+          cb.onSuccess(closedStamp(cb));
         }
         for (long i = 0; i < failure; i++) {
-          cb.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+          cb.onFailure(new RuntimeException("trip"), closedStamp(cb));
         }
 
         double rate = (double) failure / (success + failure);
@@ -768,10 +769,10 @@ class CircuitBreakerTest {
     for (long[] row : rows) {
       CircuitBreaker cb = new CircuitBreaker(config);
       for (long i = 0; i < row[0]; i++) {
-        cb.onSuccess(CircuitBreaker.STAMP_CLOSED);
+        cb.onSuccess(closedStamp(cb));
       }
       for (long i = 0; i < row[1]; i++) {
-        cb.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+        cb.onFailure(new RuntimeException("trip"), closedStamp(cb));
       }
 
       double rate = (double) row[1] / (row[0] + row[1]);
@@ -793,7 +794,7 @@ class CircuitBreakerTest {
     breaker = new CircuitBreaker(config);
 
     for (int i = 0; i < 3; i++) {
-      breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+      breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     }
     assertThat(breaker.isOpen()).isTrue();
 
@@ -802,7 +803,7 @@ class CircuitBreakerTest {
     config.setEnabled(true);
 
     Thread.sleep(300);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isFalse();
   }
 
@@ -819,7 +820,7 @@ class CircuitBreakerTest {
     long offsetMs = ((1L << 23) + 1_000L) * 1_000L;
     TimeSource.setTimeOffsetForTest(0L, offsetMs);
     try {
-      breaker.onFailure(new RuntimeException("resume"), CircuitBreaker.STAMP_CLOSED);
+      breaker.onFailure(new RuntimeException("resume"), closedStamp(breaker));
       assertThat(breaker.isOpen()).isTrue();
     } finally {
       TimeSource.setTimeOffsetForTest(0L, 0L);
@@ -838,18 +839,18 @@ class CircuitBreakerTest {
     breaker = new CircuitBreaker(config);
 
     for (int i = 0; i < 30; i++) {
-      breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+      breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     }
     assertThat(breaker.isOpen()).isTrue();
 
     config.setEnabled(false);
-    assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_CLOSED); // forces CLOSED + clears
+    assertThat(breaker.tryAcquireStamp()).isEqualTo(CircuitBreaker.STAMP_DISABLED); // forces CLOSED + clears
     config.setEnabled(true);
     assertThat(breaker.isOpen()).isFalse();
 
     // 31 stale failures would be rate 1.0 over the volume floor; the cleared window is
     // a volume-1 window, below requestVolumeThreshold.
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     assertThat(breaker.isOpen()).isFalse();
   }
 
@@ -882,7 +883,7 @@ class CircuitBreakerTest {
           start.await();
           for (int i = 0; i < 20_000; i++) {
             long stamp = breaker.tryAcquireStamp();
-            if (stamp <= CircuitBreaker.STAMP_CLOSED) {
+            if (stamp <= CircuitBreaker.STAMP_DISABLED) {
               continue;
             }
             if (id % 2 == 0 && i % 3 != 0) {
@@ -909,14 +910,14 @@ class CircuitBreakerTest {
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
       while (System.nanoTime() < deadline) {
         long stamp = breaker.tryAcquireStamp();
-        if (stamp == CircuitBreaker.STAMP_CLOSED) {
-          return;
-        }
-        if (stamp > CircuitBreaker.STAMP_CLOSED) {
-          breaker.onSuccess(stamp);
-        } else {
+        if (stamp <= CircuitBreaker.STAMP_DISABLED) {
           Thread.sleep(1); // OPEN: wait out the 1 ms cooldown
+          continue;
         }
+        if ((stamp & CircuitBreaker.STAMP_PROBE_BIT) == 0L) {
+          return; // CLOSED again: the storm left no wedged episode behind
+        }
+        breaker.onSuccess(stamp);
       }
       throw new AssertionError("breaker stopped admitting probes after the wedged-episode storm");
     });
@@ -924,10 +925,20 @@ class CircuitBreakerTest {
 
   // ── Helpers ──
 
+  /** Admits one {@code CLOSED}-path call and returns its stamp: the live episode generation. */
+  private static long closedStamp(CircuitBreaker b) {
+    return b.tryAcquireStamp();
+  }
+
+  /** Asserts the stamp was minted for a {@code HALF_OPEN} probe rather than a {@code CLOSED} call. */
+  private static void assertProbe(long stamp) {
+    assertThat(stamp & CircuitBreaker.STAMP_PROBE_BIT).as("expected a HALF_OPEN probe stamp").isNotZero();
+  }
+
   private void failClosedThrice(CircuitBreaker b) {
-    b.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
-    b.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
-    b.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    b.onFailure(new RuntimeException("trip"), closedStamp(b));
+    b.onFailure(new RuntimeException("trip"), closedStamp(b));
+    b.onFailure(new RuntimeException("trip"), closedStamp(b));
   }
 
   private void triggerOpen() throws Exception {
@@ -935,7 +946,7 @@ class CircuitBreakerTest {
     config.setRequestVolumeThreshold(1);
     // Re-create with new config
     breaker = new CircuitBreaker(config);
-    breaker.onFailure(new RuntimeException("trip"), CircuitBreaker.STAMP_CLOSED);
+    breaker.onFailure(new RuntimeException("trip"), closedStamp(breaker));
     Thread.sleep(50);
   }
 }
