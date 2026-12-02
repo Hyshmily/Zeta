@@ -23,9 +23,10 @@ import org.slf4j.Logger;
 /**
  * Tenant gate shared by the sync and decision listeners.
  *
- * <p>A message is foreign if and only if this instance declares a non-blank application name and the
- * sender declared a different non-blank one. A sender that declares nothing is not foreign — it is
- * an unlabelled peer, which every instance keeps processing.
+ * <p>A message is foreign whenever this instance declares a non-blank application name and the
+ * sender did not declare that same name. A sender that declares nothing is foreign too: an
+ * unlabelled frame cannot be proven to belong to this tenant, and accepting it let a peer that
+ * omits the header bypass isolation entirely — the one hole a tenant gate exists to close.
  *
  * <p>Thread-safe: the counters are atomic and the last observed name is volatile, so both listeners
  * and the actuator can read them from any thread.
@@ -62,16 +63,18 @@ public final class AppIsolationFilter {
    * @return {@code true} when the message is foreign and must be dropped
    */
   public boolean dropIfForeign(@Nullable String senderApp, Logger logger, String planeLabel) {
-    if (appName == null || !isForeign(senderApp)) {
+    String localApp = this.appName;
+    if (localApp == null || localApp.equals(senderApp)) {
       return false;
     }
-    lastForeignApp = senderApp;
+    String reportedSender = (senderApp != null && !senderApp.isBlank()) ? senderApp : "<unlabelled>";
+    lastForeignApp = reportedSender;
     foreignDropCounter.incrementAndGet();
     logger.debug(
       "Dropped {} from another application: senderApp={}, localApp={} (check zeta.app-name)",
       planeLabel,
-      senderApp,
-      appName
+      reportedSender,
+      localApp
     );
     return true;
   }
@@ -84,9 +87,5 @@ public final class AppIsolationFilter {
   /** Returns the most recently observed foreign sender name, or {@code null}. */
   public @Nullable String lastForeignApp() {
     return lastForeignApp;
-  }
-
-  private boolean isForeign(@Nullable String senderApp) {
-    return senderApp != null && !senderApp.isBlank() && !senderApp.equals(appName);
   }
 }

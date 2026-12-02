@@ -27,7 +27,9 @@ import jakarta.annotation.PreDestroy;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAdder;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -75,6 +77,15 @@ public class CacheSyncListener {
   private final AtomicBoolean nodeIdCollisionWarned = new AtomicBoolean();
   private final LongAdder nodeIdCollisions = new LongAdder();
   private final LongAdder syncDispatchRejections = new LongAdder();
+
+  /**
+   * One bit per 10-bit node id observed on the wire, so a heal picks an id no peer is using. The
+   * words are only ever set, so a steady state costs one volatile read and no atomic RMW.
+   */
+  private final AtomicLongArray observedPeerNodes = new AtomicLongArray(1 << (NodeIdentity.NODE_BITS - 6));
+
+  /** Serializes the two-step reassignment of the identity and the stamp clock. */
+  private final Object nodeIdHealLock = new Object();
 
   /**
    * Creates a sync listener and eagerly initializes its per-key ordered {@link KeyDispatcher}.
@@ -251,19 +262,88 @@ public class CacheSyncListener {
     }
   }
 
-  /** Logs a one-shot warning when a non-self peer shares this instance's 10-bit node id. */
+  /**
+   * Records one peer's node id and heals a collision with this instance's own id.
+   *
+   * <p>Two instances with the same node id mint stamps that compare equal, so each side's version
+   * guard skips the other's writes and the pair silently stops converging. The heal is unilateral
+   * but deterministic: the instance with the smaller instance id waits, the other moves to an
+   * unoccupied id and reassigns its stamp clock in the same critical section. Exactly one side
+   * therefore changes, and no negotiation round is needed.
+   *
+   * @param peerNodeId the id carried by the decoded frame
+   * @param origin     the publishing instance, or {@code null} when the frame declared none
+   */
   private void detectNodeIdCollision(long peerNodeId, @Nullable String origin) {
+    observeNodeId(peerNodeId);
     if (peerNodeId != identity.nodeId()) {
       return;
     }
     nodeIdCollisions.increment();
-    if (nodeIdCollisionWarned.compareAndSet(false, true)) {
-      log.warn(
-        "dataVersion node id {} is shared with peer instance '{}': equal stamps from these instances are skipped in " +
-          "both directions. Set a unique zeta.local.node-id (0..1023) per instance.",
-        peerNodeId,
-        origin
-      );
+    if (origin != null && identity.instanceId().compareTo(origin) < 0) {
+      if (nodeIdCollisionWarned.compareAndSet(false, true)) {
+        log.warn("dataVersion node id {} collided with peer '{}'; waiting for peer self-heal", peerNodeId, origin);
+      }
+      return;
     }
+
+    long replacement;
+    synchronized (nodeIdHealLock) {
+      // Re-check under the lock: a concurrent frame may have healed this instance already.
+      if (peerNodeId != identity.nodeId()) {
+        return;
+      }
+      replacement = pickUnoccupiedNodeId(peerNodeId);
+      identity.reassignNodeId(replacement);
+      if (stampClock != null) {
+        stampClock.reassignNodeId(replacement);
+      }
+    }
+    // Logged outside the lock: a blocking appender must not hold up another frame's heal.
+    log.warn(
+      "dataVersion node id {} collided with peer '{}'; self-healed local nodeId -> {}",
+      peerNodeId,
+      origin,
+      replacement
+    );
+  }
+
+  /**
+   * Records a peer node id in the observed bitmap. The plain read is the steady state: a word that
+   * already holds the bit has nothing to publish, and only the first sighting of an id pays the
+   * atomic OR.
+   *
+   * @param peerNodeId the id to record; ids outside the 10-bit range are ignored
+   */
+  private void observeNodeId(long peerNodeId) {
+    if (peerNodeId < 0L || peerNodeId > NodeIdentity.MAX_NODE_ID) {
+      return;
+    }
+    int id = (int) peerNodeId;
+    int word = id >>> 6;
+    long bit = 1L << (id & 63);
+    if ((observedPeerNodes.get(word) & bit) != 0L) {
+      return;
+    }
+    observedPeerNodes.getAndUpdate(word, current -> current | bit);
+  }
+
+  /**
+   * Picks a node id no observed peer holds, starting at a random slot so two instances healing at
+   * once do not scan in lockstep.
+   *
+   * @param current this instance's current id, never returned
+   * @return an unoccupied id, or the next id when every id has been observed
+   */
+  private long pickUnoccupiedNodeId(long current) {
+    int total = (int) (NodeIdentity.MAX_NODE_ID + 1L);
+    int start = ThreadLocalRandom.current().nextInt(total);
+    for (int i = 0; i < total; i++) {
+      int candidate = (start + i) & (total - 1);
+      if (candidate != current && (observedPeerNodes.get(candidate >>> 6) & (1L << (candidate & 63))) == 0L) {
+        return candidate;
+      }
+    }
+    return (current + 1L) & NodeIdentity.MAX_NODE_ID;
   }
 }

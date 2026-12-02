@@ -15,7 +15,6 @@
  */
 package io.github.hyshmily.zeta.util.version;
 
-import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
@@ -35,8 +34,8 @@ import org.jspecify.annotations.Nullable;
  *       leases. {@code nodeId} and {@code epoch} are node-local: a different node id
  *       accepts on arrival, while the same node compares epoch and then
  *       {@code decisionVersion}.</li>
- *   <li><b>Data space</b> — {@link #shouldSkipForSync} (an equal stamp skips) and
- *       {@link #shouldSkipForRefresh} (an equal stamp applies), one numeric
+ *   <li><b>Data space</b> — {@link #shouldSkipValueWrite} (an equal stamp skips) and
+ *       {@link #shouldSkipRemoval} (an equal stamp applies), one numeric
  *       comparison over {@code dataVersion} (design decisions: version stamps).</li>
  * </ul>
  *
@@ -147,8 +146,9 @@ public final class VersionGuard {
   }
 
   /**
-   * CacheSyncListener guard for use inside an atomic {@code compute} block: the caller
-   * already holds the existing entry reference.
+   * Value-write guard for use inside an atomic {@code compute} block: the caller already holds the
+   * existing entry reference. A writer that sees its own stamp resident has already landed, so the
+   * second copy re-fetches nothing and restarts no TTL.
    *
    * <p>Single stamp space (design decisions: version stamps): a resident stamp of
    * {@code 0} (unknown) accepts any incoming stamp; otherwise the comparison is numeric
@@ -160,14 +160,14 @@ public final class VersionGuard {
    * @return {@code true} if the incoming update should be skipped;
    *         {@code false} if it should be applied
    */
-  public static boolean shouldSkipForSync(@Nullable CacheEntry existing, long incomingDataVersion) {
+  public static boolean shouldSkipValueWrite(@Nullable CacheEntry existing, long incomingDataVersion) {
     return skip(existing, incomingDataVersion, false);
   }
 
   /**
-   * CacheSyncListener guard for the <b>REFRESH receiver</b>: identical to
-   * {@link #shouldSkipForSync} except that an <b>equal</b> version applies instead of
-   * skipping — only a strictly newer existing version is skipped.
+   * Removal guard: identical to {@link #shouldSkipValueWrite} except that an <b>equal</b> version
+   * applies instead of skipping — only a strictly newer resident outranks a removal. A removal must
+   * win at its own stamp, or a soft-expired entry that was already condemned would survive it.
    *
    * <p>Rationale (design decisions: version comparison): replaying an equal-version refresh re-fetches the
    * authoritative value (or falls back to a local invalidation when no value channel
@@ -180,13 +180,13 @@ public final class VersionGuard {
    * @return {@code true} if the incoming refresh should be skipped (existing entry is
    *         strictly newer); {@code false} if it should be applied
    */
-  public static boolean shouldSkipForRefresh(@Nullable CacheEntry existing, long incomingDataVersion) {
+  public static boolean shouldSkipRemoval(@Nullable CacheEntry existing, long incomingDataVersion) {
     return skip(existing, incomingDataVersion, true);
   }
 
   /**
-   * Single-space comparison behind {@link #shouldSkipForSync} and
-   * {@link #shouldSkipForRefresh}: the two receivers differ in exactly one cell —
+   * Single-space comparison behind {@link #shouldSkipValueWrite} and
+   * {@link #shouldSkipRemoval}: the two receivers differ in exactly one cell —
    * how an <b>equal</b> version is treated.
    *
    * @param entry        the existing cache entry; may be {@code null} (returns {@code false})
@@ -207,34 +207,5 @@ public final class VersionGuard {
       return false;
     }
     return equalApplies ? version > incoming : version >= incoming;
-  }
-
-  /**
-   * REFRESH-receiver guard with a cache-level fast path: fetches the existing entry
-   * from the L1 cache and delegates to the entry-level overload.
-   *
-   * <p>Used <em>outside</em> atomic {@code compute} blocks as a cheap first-pass
-   * check (DCL pattern). A second guard inside the {@code compute} block is still
-   * needed for correctness.
-   *
-   * <p>The lookup is a policy-quiet probe ({@code Cache#policy().getIfPresentQuietly}): a
-   * sync-plane pre-check is not a caller read, so it records no hit/miss and offers nothing to
-   * Caffeine's read buffer or frequency sketch. A replacement {@link Cache} that rejects
-   * {@code policy()} falls back to {@link Cache#asMap()}, which is stats-quiet but
-   * policy-active. The entry-level overload is called directly, with no capturing predicate.
-   *
-   * @param cache               the local Caffeine L1 cache; must not be null
-   * @param cacheKey            the cache key to look up; must not be null
-   * @param incomingDataVersion the data stamp from the incoming REFRESH message
-   * @return {@code true} if the incoming refresh should be skipped;
-   *         {@code false} if it should be applied
-   * @see #shouldSkipForRefresh(CacheEntry, long)
-   */
-  public static boolean shouldSkipForRefresh(
-    Cache<String, CacheEntry> cache,
-    String cacheKey,
-    long incomingDataVersion
-  ) {
-    return shouldSkipForRefresh(cache.policy().getIfPresentQuietly(cacheKey), incomingDataVersion);
   }
 }

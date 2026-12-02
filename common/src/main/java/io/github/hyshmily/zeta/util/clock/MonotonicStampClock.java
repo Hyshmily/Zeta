@@ -130,11 +130,10 @@ public class MonotonicStampClock implements StampClock {
   private final long maxForwardDriftMs;
 
   /**
-   * This node's static low bits: the 10-bit node identity shifted into
-   * position. Constant for the lifetime of the clock (pinned at construction
-   * from the node id argument).
+   * This node's low bits: the 10-bit node identity shifted into position.
+   * Replaced only by {@link #reassignNodeId(long)} after an observed collision.
    */
-  private final long nodeBase;
+  private volatile long nodeBase;
 
   /**
    * Creates a clock with an explicit node id and forward-drift bound.
@@ -168,6 +167,14 @@ public class MonotonicStampClock implements StampClock {
   private static LongSupplier physicalClock() {
     TimeSource.start();
     return TimeSource::currentTimeMillis;
+  }
+
+  @Override
+  public void reassignNodeId(long nodeId) {
+    if (nodeId < 0 || nodeId >= (1L << NODE_BITS)) {
+      throw new IllegalArgumentException("nodeId must be 0.." + ((1L << NODE_BITS) - 1) + ", got " + nodeId);
+    }
+    this.nodeBase = nodeId << NODE_SHIFT;
   }
 
   @Override
@@ -222,12 +229,13 @@ public class MonotonicStampClock implements StampClock {
       throw clockBeforeEpoch(nowTs);
     }
 
-    // The node base is invariant across retries: hoisting it out of the CAS loop
-    // keeps every spin a pure base + compareAndExchange, with no volatile
-    // re-reads between attempts.
+    // The node base is sampled once per allocation: hoisting it out of the CAS loop keeps every
+    // spin a pure base + compareAndExchange. A concurrent reassignNodeId lands on the next
+    // allocation, and the floor check below still orders that stamp above every earlier one.
+    long nodeBits = nodeBase;
     long cur = last.get();
     for (;;) {
-      long first = base(count, cur, nowTs, nodeBase);
+      long first = base(count, cur, nowTs, nodeBits);
       // base() answers -1 for a window past the 41-bit timestamp field: shifting it would
       // drop the high bits and mint a stamp from the past. The tail bound is a subtraction:
       // adding it to a base near Long.MAX_VALUE would wrap negative and let the block escape

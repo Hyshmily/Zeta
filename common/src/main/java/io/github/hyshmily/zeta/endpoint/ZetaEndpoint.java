@@ -145,6 +145,9 @@ public class ZetaEndpoint {
     Map<String, Object> info = new LinkedHashMap<>();
 
     info.put("instanceId", identity.instanceId());
+    // The node id can change at runtime (collision self-heal), so the endpoint reports the current
+    // one instead of whatever the configuration resolved at startup.
+    info.put("nodeId", identity.nodeId());
     info.put("jvmId", NodeIdentity.getJvmId());
 
     putIfNotEmpty(info, "local", buildLocalSection(topLimit));

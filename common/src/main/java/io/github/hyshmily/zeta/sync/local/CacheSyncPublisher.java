@@ -76,7 +76,8 @@ public class CacheSyncPublisher {
   ) {
     this.syncSink = syncSink;
     this.identity = identity;
-    // Normalize blank to null so rolling-upgrade receivers keep processing unlabelled messages.
+    // A blank name declares no tenant, which disables this side's stamping (and makes a receiver
+    // that does declare one treat these frames as foreign).
     this.appName = (appName != null && !appName.isBlank()) ? appName : null;
     this.recentBroadcasts = Caffeine.newBuilder()
       .expireAfterWrite(properties.getDedupWindowSeconds(), TimeUnit.SECONDS)
@@ -301,7 +302,24 @@ public class CacheSyncPublisher {
    * @param version the data version of the claimed send
    * @param type    the sync type of the claimed send
    */
-  private record BroadcastClaim(long version, SyncType type) {
+  /**
+   * One key's deduplication claim.
+   *
+   * <p>A plain class, not a record: {@code publishDeduped} releases its own claim with
+   * {@code Map.remove(key, claim)}, which compares by {@code equals}. A value-equal record would let
+   * a failing publisher remove a claim another thread installed for the same {@code (version, type)}
+   * and reopen the duplicate window. Identity is the claim's identity.
+   */
+  private static final class BroadcastClaim {
+
+    private final long version;
+    private final SyncType type;
+
+    private BroadcastClaim(long version, SyncType type) {
+      this.version = version;
+      this.type = type;
+    }
+
     /**
      * Whether this claim suppresses an incoming {@code (version, type)} send. A strictly newer
      * version wins outright; on an equal version the higher-priority type wins, so a control

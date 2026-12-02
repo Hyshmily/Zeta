@@ -1133,7 +1133,7 @@ public class HotKeyCache {
     return (
       entry != null &&
       !ttlPolicy.isLogicallyExpired(entry, now) &&
-      (equalApplies ? VersionGuard.shouldSkipForRefresh(entry, stamp) : VersionGuard.shouldSkipForSync(entry, stamp))
+      (equalApplies ? VersionGuard.shouldSkipRemoval(entry, stamp) : VersionGuard.shouldSkipValueWrite(entry, stamp))
     );
   }
 
@@ -1169,7 +1169,7 @@ public class HotKeyCache {
       .asMap()
       .computeIfPresent(key, (k, entry) -> entry.getDataVersion() > stamp ? entry : null);
     if (remaining == null) {
-      cancelWarm(key);
+      cancelWarm(key, stamp);
     }
   }
 
@@ -1280,7 +1280,7 @@ public class HotKeyCache {
         .asMap()
         .computeIfPresent(candidate.getKey(), (key, entry) -> entry.getDataVersion() > versionCeiling ? entry : null);
       if (remaining == null) {
-        cancelWarm(candidate.getKey());
+        cancelWarm(candidate.getKey(), versionCeiling);
       }
     }
   }
@@ -1326,14 +1326,16 @@ public class HotKeyCache {
   }
 
   /**
-   * Cancels any scheduled renewal for {@code key} when {@link #warmScheduler} is installed.
+   * Cancels the renewal for {@code key} when it is bound to a data version at or below
+   * {@code versionCeiling}, so a task armed for a newer resident survives.
    *
-   * @param key the removed physical key
+   * @param key            the removed physical key
+   * @param versionCeiling the highest data version this removal covers
    */
-  private void cancelWarm(String key) {
+  private void cancelWarm(String key, long versionCeiling) {
     WarmScheduler scheduler = warmScheduler;
     if (scheduler != null) {
-      scheduler.cancel(key);
+      scheduler.cancel(key, versionCeiling);
     }
   }
 

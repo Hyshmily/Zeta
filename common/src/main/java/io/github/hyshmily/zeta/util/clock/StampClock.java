@@ -145,6 +145,21 @@ public interface StampClock {
   boolean observe(long stamp);
 
   /**
+   * Moves this generator to another {@code dataVersion} node id after a collision was observed.
+   *
+   * <p>The node bits are part of every stamp, so the id has to move with the
+   * {@link NodeIdentity} that reports it; changing one without the other makes the stamps this
+   * node mints claim an identity the rest of the process does not report. Allocation keeps its
+   * strict monotonicity: the new bits are only a base, and every minted stamp still sorts above the
+   * previous floor. A generator that cannot change its identity leaves this unsupported.
+   *
+   * @param nodeId the new id in {@code [0, 2^NODE_BITS - 1]}
+   */
+  default void reassignNodeId(long nodeId) {
+    throw new UnsupportedOperationException("this stamp clock has a fixed node id");
+  }
+
+  /**
    * How far behind the fastest observed stamp this node currently is, in milliseconds.
    *
    * <p>This is the quantity that bounds convergence (design decisions: version stamps consequence 1) and is

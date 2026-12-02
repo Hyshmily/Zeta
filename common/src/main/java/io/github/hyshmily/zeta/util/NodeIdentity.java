@@ -22,7 +22,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Immutable identity of one application instance: the {@code instanceId} used in queue names and
+ * Identity of one application instance: the stable {@code instanceId} used in queue names and
  * message origin headers, and the 10-bit {@code nodeId} embedded in {@code dataVersion} stamps.
  *
  * <p>Supplied as a Spring bean per context rather than a process-global mutable singleton, so
@@ -37,15 +37,17 @@ import org.jspecify.annotations.Nullable;
  * </ul>
  *
  * <p>Two instances sharing a {@code nodeId} can mint identical stamps within the same millisecond,
- * causing equal-version guards to skip updates in both directions. Configure unique explicit node
- * IDs for larger deployments.
+ * causing equal-version guards to skip updates in both directions. The {@code nodeId} is therefore
+ * mutable: {@link #reassignNodeId(long)} lets the sync plane move this instance to an unoccupied id
+ * when a collision is observed, without replacing the bean every collaborator holds.
  *
  * @param instanceId unique non-blank instance identifier
  * @param nodeId     10-bit {@code dataVersion} node identifier in {@code [0, MAX_NODE_ID]}
  */
 @Internal
 @Slf4j
-public record NodeIdentity(String instanceId, long nodeId) {
+public final class NodeIdentity {
+
   /** Bit width of the node identity carried in the low bits of a {@code dataVersion} stamp. */
   public static final int NODE_BITS = 10;
 
@@ -62,14 +64,68 @@ public record NodeIdentity(String instanceId, long nodeId) {
    */
   private static final long JVM_ID = UUID.randomUUID().getMostSignificantBits() & Long.MAX_VALUE;
 
-  /** Validates that {@code instanceId} is non-blank and {@code nodeId} fits in 10 bits. */
-  public NodeIdentity {
+  private final String instanceId;
+
+  /** Written only by {@link #reassignNodeId(long)}; readers on every plane see one volatile read. */
+  private volatile long nodeId;
+
+  /**
+   * Creates an identity.
+   *
+   * @param instanceId unique non-blank instance identifier
+   * @param nodeId     10-bit {@code dataVersion} node identifier in {@code [0, MAX_NODE_ID]}
+   * @throws IllegalArgumentException when the instance id is blank or the node id is out of range
+   */
+  public NodeIdentity(String instanceId, long nodeId) {
     if (instanceId.isBlank()) {
       throw new IllegalArgumentException("instanceId must not be blank");
     }
+    requireNodeId(nodeId);
+    this.instanceId = instanceId;
+    this.nodeId = nodeId;
+  }
+
+  /**
+   * Returns the unique non-blank instance identifier.
+   *
+   * @return the instance id
+   */
+  public String instanceId() {
+    return instanceId;
+  }
+
+  /**
+   * Returns the 10-bit {@code dataVersion} node identifier.
+   *
+   * @return the node id in {@code [0, MAX_NODE_ID]}
+   */
+  public long nodeId() {
+    return nodeId;
+  }
+
+  /**
+   * Moves this instance to another node id after a collision was observed.
+   *
+   * <p>The stamp clock that embeds this id must be reassigned in the same step; the sync listener
+   * owns that pairing.
+   *
+   * @param nodeId the new id in {@code [0, MAX_NODE_ID]}
+   * @throws IllegalArgumentException when the id is outside the 10-bit range
+   */
+  public void reassignNodeId(long nodeId) {
+    requireNodeId(nodeId);
+    this.nodeId = nodeId;
+  }
+
+  private static void requireNodeId(long nodeId) {
     if (nodeId < 0L || nodeId > MAX_NODE_ID) {
       throw new IllegalArgumentException("nodeId must be 0.." + MAX_NODE_ID + ", got " + nodeId);
     }
+  }
+
+  @Override
+  public String toString() {
+    return "NodeIdentity[instanceId=" + instanceId + ", nodeId=" + nodeId + ']';
   }
 
   /**

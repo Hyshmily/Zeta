@@ -43,6 +43,6 @@ class LaggingClockConvergesTest {
 
     assertThat(next).isGreaterThan(observed);
     // A peer that holds the observed stamp accepts this write (no rollback).
-    assertThat(VersionGuard.shouldSkipForRefresh(StampTestSupport.entry("peer", observed), next)).isFalse();
+    assertThat(VersionGuard.shouldSkipRemoval(StampTestSupport.entry("peer", observed), next)).isFalse();
   }
 }

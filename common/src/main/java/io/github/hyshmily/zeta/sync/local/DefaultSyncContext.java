@@ -85,8 +85,14 @@ public class DefaultSyncContext {
   /** Highest full-clear stamp already applied; a duplicate forwarded clear at or below it is a no-op. */
   private final AtomicLong appliedFullClearStamp = new AtomicLong();
 
-  /** Highest applied prefix-clear stamp per prefix, bounded below by {@link #MAX_TRACKED_PREFIX_CLEARS}. */
-  private final ConcurrentHashMap<String, Long> appliedPrefixClearStamps = new ConcurrentHashMap<>();
+  /**
+   * Highest applied prefix-clear stamp per prefix, bounded by {@link #MAX_TRACKED_PREFIX_CLEARS}.
+   * Eviction only forgets a duplicate-suppression hint, never a correctness guard: the durable
+   * watermarks live in {@link EntryLifecycle}, so a forgotten prefix re-sweeps at worst.
+   */
+  private final Cache<String, Long> appliedPrefixClearStamps = Caffeine.newBuilder()
+    .maximumSize(MAX_TRACKED_PREFIX_CLEARS)
+    .build();
 
   /**
    * Stable local re-stamp for a peer version the anti-drift guard refused. The same peer version
@@ -258,8 +264,10 @@ public class DefaultSyncContext {
     SyncSkipReason stale = staleReason(key, current, version, true);
     if (stale != null) {
       // A tombstone refuses the value, not the removal the batch carries: the covered INVALIDATE
-      // still has to land as a hard eviction.
-      if (stale == SyncSkipReason.INVALIDATION_TOMBSTONE) {
+      // still has to land as a hard eviction. A covered stamp above this value is the drift
+      // inversion of the same case — the batch's removal is newer than its own value, so the value
+      // is refused and the removal applied, exactly as if the removal had arrived alone.
+      if (stale == SyncSkipReason.INVALIDATION_TOMBSTONE || coveredVersion > version) {
         rejectValue(event, key, stale, coveredVersion);
       } else {
         fireOnSkipped(event, stale);
@@ -282,7 +290,7 @@ public class DefaultSyncContext {
         return;
       }
       case INVALIDATE_LOCAL -> {
-        degradeToInvalidate(batch, event, key, version, SyncSkipReason.DEGRADED_TO_INVALIDATE);
+        degradeWithCovered(batch, event, key, version, SyncSkipReason.DEGRADED_TO_INVALIDATE, coveredVersion);
         return;
       }
       case PROCEED -> {
@@ -294,7 +302,7 @@ public class DefaultSyncContext {
     if (!EntryView.isLive(current)) {
       SyncSkipReason refusal = coldRefusal(resolvedPolicy, key);
       if (refusal != null) {
-        degradeToInvalidate(batch, event, key, version, refusal);
+        degradeWithCovered(batch, event, key, version, refusal, coveredVersion);
         return;
       }
     }
@@ -302,7 +310,7 @@ public class DefaultSyncContext {
     // A namespace's own loader wins over the deployment-wide fallback.
     CacheLoader<String, Object> loader = resolvedPolicy != null ? resolvedPolicy.loader() : clusterLoader;
     if (loader == null) {
-      degradeToInvalidate(batch, event, key, version, SyncSkipReason.VALUE_NOT_FOUND);
+      degradeWithCovered(batch, event, key, version, SyncSkipReason.VALUE_NOT_FOUND, coveredVersion);
       return;
     }
     scheduleAsyncRefresh(new RefreshTask(batch, event, resolvedPolicy, loader, policy, coveredVersion));
@@ -411,7 +419,9 @@ public class DefaultSyncContext {
    * Settles a value that lost a guard after its loader work. A version-stale value needs nothing
    * further (the resident already outranks it, and every covered stamp is below it), while a
    * tombstone refuses the value but not the removal the same batch carried: the covered INVALIDATE
-   * is hard-removed here, exactly as a standalone INVALIDATE would have been.
+   * is hard-removed here, exactly as a standalone INVALIDATE would have been. A covered stamp above
+   * the value is the same obligation expressed numerically — the batch's removal outranks the value
+   * it arrived with, so the removal still lands.
    *
    * @return the highest covered stamp this settle satisfied
    */
@@ -423,7 +433,8 @@ public class DefaultSyncContext {
     long coveredVersion,
     @Nullable RefreshSlot slot
   ) {
-    if (reason != SyncSkipReason.INVALIDATION_TOMBSTONE) {
+    long covered = effectiveCovered(coveredVersion, slot);
+    if (reason != SyncSkipReason.INVALIDATION_TOMBSTONE && covered <= version) {
       fireOnSkipped(event, reason);
       return version;
     }
@@ -432,7 +443,6 @@ public class DefaultSyncContext {
       fireOnSkipped(event, reason);
       return 0L;
     }
-    long covered = effectiveCovered(coveredVersion, slot);
     rejectValue(event, key, reason, covered);
     return covered;
   }
@@ -551,6 +561,9 @@ public class DefaultSyncContext {
     if (released.pending() != null) {
       degradeToInvalidate(released.pending(), reason, allowSoft);
     }
+    // Both tasks evicted at their own versions; a removal folded into the slot may sit above them
+    // and has no task left to carry it, so it is applied here or lost with the slot.
+    applyCoveredInvalidateFallback(key, Math.max(activeCovered, released.coveredVersion()));
   }
 
   /**
@@ -626,13 +639,12 @@ public class DefaultSyncContext {
       return settleStaleValue(task.event(), task.key(), task.version(), stale, activeCovered, slot);
     }
 
-    long covered = Math.max(activeCovered, slot.activeCovered);
     if (!EntryView.isLive(preLoad)) {
       // The entry may have expired or been evicted while this task waited in the refresh queue, so
       // the cold-load policy is re-checked here instead of only at apply time.
       SyncSkipReason refusal = coldRefusal(task.resolvedPolicy(), task.key());
       if (refusal != null) {
-        return degradeToInvalidate(task, refusal, covered == 0L);
+        return degradeToInvalidate(task, refusal, effectiveCovered(activeCovered, slot) == 0L);
       }
     }
 
@@ -649,7 +661,7 @@ public class DefaultSyncContext {
         return 0L;
       }
       log.warn("refresh: load failed for key={}", task.key(), e);
-      return degradeToInvalidate(task, SyncSkipReason.REFRESH_FAILED, covered == 0L);
+      return degradeToInvalidate(task, SyncSkipReason.REFRESH_FAILED, effectiveCovered(activeCovered, slot) == 0L);
     }
 
     if (isSuperseded(slot, task.version())) {
@@ -657,10 +669,14 @@ public class DefaultSyncContext {
       return 0L;
     }
     if (loaded == null) {
-      return degradeToInvalidate(task, SyncSkipReason.VALUE_NOT_FOUND, covered == 0L);
+      return degradeToInvalidate(task, SyncSkipReason.VALUE_NOT_FOUND, effectiveCovered(activeCovered, slot) == 0L);
     }
     if (!admitsValue(task.loader(), task.key(), loaded)) {
-      return degradeToInvalidate(task, SyncSkipReason.VALUE_DECLINED_BY_LOADER, covered == 0L);
+      return degradeToInvalidate(
+        task,
+        SyncSkipReason.VALUE_DECLINED_BY_LOADER,
+        effectiveCovered(activeCovered, slot) == 0L
+      );
     }
     return finishValue(
       task.batch(),
@@ -671,7 +687,7 @@ public class DefaultSyncContext {
       task.resolvedPolicy(),
       task.loader(),
       task.policy(),
-      covered,
+      activeCovered,
       slot
     );
   }
@@ -704,7 +720,7 @@ public class DefaultSyncContext {
       CacheEntry resident = liveResident(existing);
       // A value event is idempotent at an equal stamp: the resident already carries that version,
       // so a redelivered REFRESH must not re-fetch the source or restart the entry's TTLs.
-      if (resident != null && VersionGuard.shouldSkipForSync(resident, version)) {
+      if (resident != null && VersionGuard.shouldSkipValueWrite(resident, version)) {
         refuseReason[0] = SyncSkipReason.VERSION_STALE;
         return existing;
       }
@@ -789,7 +805,7 @@ public class DefaultSyncContext {
         outcome[0] = EVICT_HARD;
         removed[0] = false;
         CacheEntry resident = liveResident(existing);
-        if (resident != null && VersionGuard.shouldSkipForRefresh(resident, version)) {
+        if (resident != null && VersionGuard.shouldSkipRemoval(resident, version)) {
           outcome[0] = EVICT_STALE;
           return existing;
         }
@@ -824,7 +840,7 @@ public class DefaultSyncContext {
         return null;
       });
     if (removed[0] && warmScheduler != null) {
-      warmScheduler.cancel(key);
+      warmScheduler.cancel(key, version);
     }
     return outcome[0];
   }
@@ -911,7 +927,7 @@ public class DefaultSyncContext {
 
       // Lock-free pre-filter: skip bin locks for live residents already newer than the clear.
       CacheEntry resident = liveResident(entry.getValue());
-      if (resident != null && VersionGuard.shouldSkipForRefresh(resident, stamp)) {
+      if (resident != null && VersionGuard.shouldSkipRemoval(resident, stamp)) {
         continue;
       }
       outcome[0] = SWEEP_KEPT;
@@ -922,7 +938,7 @@ public class DefaultSyncContext {
           // Reset on every attempt: a contended bin can re-run this function against a different image.
           outcome[0] = SWEEP_KEPT;
           boolean live = liveResident(existing) != null;
-          if (live && VersionGuard.shouldSkipForRefresh(existing, stamp)) {
+          if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
             return existing;
           }
           // An entry past its hard deadline is already unservable: it still has to be removed (and
@@ -935,7 +951,7 @@ public class DefaultSyncContext {
         removed++;
       }
       if (outcome[0] != SWEEP_KEPT && warmScheduler != null) {
-        warmScheduler.cancel(key);
+        warmScheduler.cancel(key, stamp);
       }
     }
     return removed;
@@ -1074,6 +1090,28 @@ public class DefaultSyncContext {
   }
 
   /**
+   * Degrades a refused value and still lands the removal its batch carried.
+   *
+   * <p>The eviction runs at the value's own version, so a soft-expiring hot entry keeps serving
+   * stale only when the batch carried no removal; the covered INVALIDATE is then applied at its own
+   * — possibly higher — stamp. Without the second step a drift-inverted batch left the key resident
+   * forever, because the value was refused by policy and the removal was never looked at.
+   *
+   * @param coveredVersion the covered removal's effective stamp, or {@code 0}
+   */
+  private void degradeWithCovered(
+    Batch.Value batch,
+    SyncEvent event,
+    String key,
+    long version,
+    SyncSkipReason reason,
+    long coveredVersion
+  ) {
+    degradeToInvalidate(batch, event, key, version, reason, coveredVersion == 0L);
+    applyCoveredInvalidateFallback(key, coveredVersion);
+  }
+
+  /**
    * Applies the batch's covered INVALIDATE when its winning value message did not write. A value can
    * be refused by policy, by a loader or by a guard; in every case the covered removal is still
    * granted and must land at its effective stamp. Without this fallback a batch carrying both a value
@@ -1105,23 +1143,24 @@ public class DefaultSyncContext {
    * redundant hook event.
    */
   private static ClearMarks collectMarks(List<SyncEvent> batch, Map<Long, Long> effective) {
-    long rawFull = 0L;
+    long fullStamp = 0L;
     Map<String, Long> prefixStamps = new HashMap<>(2);
     for (SyncEvent event : batch) {
+      // Map each stamp before comparing: a clock-ahead peer's larger stamp is re-stamped lower, so
+      // taking the raw maximum first would publish a stamp the local clock never accepted.
+      long stamp = effective.getOrDefault(event.version(), event.version());
       switch (event.type()) {
-        case INVALIDATE_ALL -> rawFull = Math.max(rawFull, event.version());
-        case INVALIDATE_PREFIX -> prefixStamps.merge(Objects.requireNonNull(event.key()), event.version(), Math::max);
+        case INVALIDATE_ALL -> fullStamp = Math.max(fullStamp, stamp);
+        case INVALIDATE_PREFIX -> prefixStamps.merge(Objects.requireNonNull(event.key()), stamp, Math::max);
         default -> {
         }
       }
     }
-
-    long fullStamp = rawFull > 0L ? effective.getOrDefault(rawFull, rawFull) : 0L;
-    prefixStamps.replaceAll((prefix, stamp) -> effective.getOrDefault(stamp, stamp));
-    if (fullStamp > 0L) {
-      prefixStamps.values().removeIf(prefixStamp -> prefixStamp <= fullStamp);
+    long appliedFull = fullStamp;
+    if (appliedFull > 0L) {
+      prefixStamps.values().removeIf(prefixStamp -> prefixStamp <= appliedFull);
     }
-    return new ClearMarks(fullStamp, Map.copyOf(prefixStamps));
+    return new ClearMarks(appliedFull, Map.copyOf(prefixStamps));
   }
 
   /**
@@ -1171,7 +1210,8 @@ public class DefaultSyncContext {
       return true;
     }
     String prefix = event.prefix();
-    return prefix != null && appliedPrefixClearStamps.getOrDefault(prefix, 0L) >= version;
+    Long applied = prefix == null ? null : appliedPrefixClearStamps.getIfPresent(prefix);
+    return applied != null && applied >= version;
   }
 
   /**
@@ -1183,14 +1223,14 @@ public class DefaultSyncContext {
     if (fullStamp > 0L) {
       entryLifecycle.recordClear(fullStamp);
       appliedFullClearStamp.accumulateAndGet(fullStamp, Math::max);
-      appliedPrefixClearStamps.values().removeIf(stamp -> stamp <= fullStamp);
+      appliedPrefixClearStamps
+        .asMap()
+        .values()
+        .removeIf(stamp -> stamp <= fullStamp);
     }
     if (!prefixStamps.isEmpty()) {
       entryLifecycle.recordPrefixClears(prefixStamps);
-      if (appliedPrefixClearStamps.size() >= MAX_TRACKED_PREFIX_CLEARS) {
-        appliedPrefixClearStamps.clear();
-      }
-      prefixStamps.forEach((prefix, stamp) -> appliedPrefixClearStamps.merge(prefix, stamp, Math::max));
+      prefixStamps.forEach((prefix, stamp) -> appliedPrefixClearStamps.asMap().merge(prefix, stamp, Math::max));
     }
   }
 
