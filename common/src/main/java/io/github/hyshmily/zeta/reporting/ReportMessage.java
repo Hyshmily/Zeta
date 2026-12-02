@@ -48,6 +48,13 @@ public record ReportMessage(
   long[] counts,
   int size
 ) {
+  /**
+   * Largest entry count one frame may declare. A report is assembled from a local tide snapshot, so
+   * a larger batch is a decoder-side failure, not a legitimate message: without the cap the declared
+   * count alone sizes two arrays before a byte of payload is validated.
+   */
+  public static final int MAX_ENTRIES = 100_000;
+
   /** Validates the one invariant every reader relies on: {@code size} addresses both arrays. */
   public ReportMessage {
     Objects.requireNonNull(appName, "appName must not be null");

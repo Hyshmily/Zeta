@@ -526,26 +526,32 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
         continue;
       }
 
-      long remainingNanos = hasBudget ? Math.max(0L, deadlineNanos - System.nanoTime()) : 0L;
-      ShardBatch batch = new ShardBatch(
-        target,
-        targetEpoch,
-        timestamp,
-        bucket.keys,
-        bucket.counts,
-        bucket.size,
-        enqueuedAt
-      );
-      if (!current.enqueue(batch, remainingNanos)) {
-        long dropped = droppedCounter.addAndGet(bucket.size);
-        log.debug(
-          "report queue full, dropped target={} keys={}, depth={}/{}, cumulativeDrops={}",
+      // One frame may not declare more entries than the wire's decoder accepts. A shard larger than
+      // that is split here, where the arrays are still local; a shard that already fits is handed
+      // over without a copy.
+      for (int offset = 0; offset < bucket.size; offset += ReportMessage.MAX_ENTRIES) {
+        int size = Math.min(ReportMessage.MAX_ENTRIES, bucket.size - offset);
+        ShardBatch batch = new ShardBatch(
           target,
-          bucket.size,
-          current.depth(),
-          queueCapacity,
-          dropped
+          targetEpoch,
+          timestamp,
+          offset == 0 && size == bucket.size ? bucket.keys : Arrays.copyOfRange(bucket.keys, offset, offset + size),
+          offset == 0 && size == bucket.size ? bucket.counts : Arrays.copyOfRange(bucket.counts, offset, offset + size),
+          size,
+          enqueuedAt
         );
+        long remainingNanos = hasBudget ? Math.max(0L, deadlineNanos - System.nanoTime()) : 0L;
+        if (!current.enqueue(batch, remainingNanos)) {
+          long dropped = droppedCounter.addAndGet(size);
+          log.debug(
+            "report queue full, dropped target={} keys={}, depth={}/{}, cumulativeDrops={}",
+            target,
+            size,
+            current.depth(),
+            queueCapacity,
+            dropped
+          );
+        }
       }
     }
   }

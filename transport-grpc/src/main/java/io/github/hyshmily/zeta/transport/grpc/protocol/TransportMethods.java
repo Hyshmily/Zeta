@@ -22,6 +22,7 @@ import io.grpc.Drainable;
 import io.grpc.KnownLength;
 import io.grpc.MethodDescriptor;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -50,6 +51,22 @@ public final class TransportMethods {
    * a different layout; both ends of a deployment must carry the same service name.
    */
   public static final String SERVICE = "io.github.hyshmily.zeta.transport.v4.Transport";
+
+  /** Handshake ceiling: two short strings, so a larger message is a malformed peer. */
+  private static final int HELLO_MAX_BYTES = 4 * 1024;
+
+  /** One four-byte counter; any other length is a protocol error. */
+  private static final int ACK_MAX_BYTES = Integer.BYTES;
+
+  /**
+   * Frame ceiling independent of the configured inbound limit: the reader must have a hard bound
+   * before it sizes an array, and the configured limit is enforced by gRPC on the server and by
+   * {@code GrpcTransport.send} on the client.
+   */
+  private static final int FRAME_MAX_BYTES = 64 * 1024 * 1024;
+
+  /** Chunk size for a stream that cannot report its length up front. */
+  private static final int READ_CHUNK_BYTES = 8 * 1024;
 
   /** Reports and cache-sync frames travel App to Worker on this stream. */
   public static final MethodDescriptor<WireFrame, Ack> UPLINK = MethodDescriptor.<WireFrame, Ack>newBuilder()
@@ -94,7 +111,7 @@ public final class TransportMethods {
 
     @Override
     public WireFrame parse(InputStream stream) {
-      return new WireFrame(readBytes(stream));
+      return new WireFrame(readBytes(stream, FRAME_MAX_BYTES));
     }
   }
 
@@ -111,9 +128,13 @@ public final class TransportMethods {
 
     @Override
     public Hello parse(InputStream stream) {
-      byte[] bytes = readBytes(stream);
-      ByteReader reader = new ByteReader(bytes, 0, bytes.length);
-      return new Hello(reader.readString(), reader.readString());
+      byte[] bytes = readBytes(stream, HELLO_MAX_BYTES);
+      ByteReader reader = new ByteReader(bytes, 0);
+      Hello hello = new Hello(reader.readString(), reader.readString());
+      if (reader.remaining() != 0) {
+        throw new IllegalArgumentException("Trailing bytes in Hello message");
+      }
+      return hello;
     }
   }
 
@@ -129,36 +150,64 @@ public final class TransportMethods {
 
     @Override
     public Ack parse(InputStream stream) {
-      byte[] bytes = readBytes(stream);
-      ByteReader reader = new ByteReader(bytes, 0, bytes.length);
-      return new Ack(reader.readInt());
+      byte[] bytes = readBytes(stream, ACK_MAX_BYTES);
+      ByteReader reader = new ByteReader(bytes, 0);
+      Ack ack = new Ack(reader.readInt());
+      if (reader.remaining() != 0) {
+        throw new IllegalArgumentException("Trailing bytes in Ack message");
+      }
+      return ack;
     }
   }
 
   /**
-   * Reads one whole gRPC message into a single array, avoiding
-   * {@link InputStream#readAllBytes()}'s intermediate 8 KiB chunks for a large frame.
+   * Reads one whole gRPC message into a single array, bounded by the protocol's own ceiling.
    *
-   * @param stream the message stream
+   * <p>A length-reporting stream allocates exactly its declared length, which is why the ceiling is
+   * checked before the allocation. A stream that cannot report its length is read in fixed chunks
+   * and stopped at the ceiling instead of buffering an unbounded message.
+   *
+   * @param stream   the message stream
+   * @param maxBytes the protocol's ceiling for this message type
    * @return the bytes; empty when the peer sent no payload
    */
-  private static byte[] readBytes(InputStream stream) {
+  private static byte[] readBytes(InputStream stream, int maxBytes) {
     try {
-      if (!(stream instanceof KnownLength)) {
-        return stream.readAllBytes();
-      }
-      // gRPC hands over a KnownLength stream whose available() is exactly the message length.
-      int length = stream.available();
-      byte[] out = new byte[length];
-      int offset = 0;
-      while (offset < length) {
-        int read = stream.read(out, offset, length - offset);
-        if (read < 0) {
-          throw new IllegalArgumentException("Truncated transport message");
+      if (stream instanceof KnownLength) {
+        // gRPC hands over a KnownLength stream whose available() is exactly the message length.
+        int length = stream.available();
+        if (length < 0 || length > maxBytes) {
+          throw new IllegalArgumentException("Transport message length " + length + " exceeds " + maxBytes);
         }
-        offset += read;
+
+        byte[] out = new byte[length];
+        int offset = 0;
+        while (offset < length) {
+          int read = stream.read(out, offset, length - offset);
+          if (read < 0) {
+            throw new IllegalArgumentException("Truncated transport message");
+          }
+          offset += read;
+        }
+        return out;
       }
-      return out;
+
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      byte[] chunk = new byte[READ_CHUNK_BYTES];
+      int total = 0;
+      for (;;) {
+        int read = stream.read(chunk);
+        if (read < 0) {
+          return out.toByteArray();
+        }
+
+        total += read;
+        if (total > maxBytes) {
+          throw new IllegalArgumentException("Transport message exceeds " + maxBytes + " bytes");
+        }
+
+        out.write(chunk, 0, read);
+      }
     } catch (IOException e) {
       throw new UncheckedIOException("Cannot read a transport message", e);
     }

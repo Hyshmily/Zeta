@@ -31,29 +31,26 @@ import org.jspecify.annotations.Nullable;
 public final class ByteReader {
 
   private final byte[] buffer;
-  private final int limit;
   private int position;
 
   /**
-   * Creates a reader over a range of one array.
+   * Creates a reader over one frame's array.
    *
    * @param buffer the frame bytes
    * @param offset the first byte to read
-   * @param limit  one past the last readable byte
    */
-  public ByteReader(byte[] buffer, int offset, int limit) {
+  public ByteReader(byte[] buffer, int offset) {
     this.buffer = buffer;
     this.position = offset;
-    this.limit = limit;
   }
 
   /**
    * Returns the unread byte count.
    *
-   * @return {@code limit - position}
+   * @return {@code buffer.length - position}
    */
   public int remaining() {
-    return limit - position;
+    return buffer.length - position;
   }
 
   /**
@@ -109,6 +106,11 @@ public final class ByteReader {
     int result = 0;
     for (int shift = 0; shift < Integer.SIZE; shift += 7) {
       byte next = buffer[position++];
+      // The fifth group carries only four payload bits: anything above them would be shifted out of
+      // the int and silently truncate the value.
+      if (shift == 28 && (next & 0xF0) != 0) {
+        throw new IllegalArgumentException("Malformed varint");
+      }
       result |= (next & 0x7F) << shift;
       if ((next & 0x80) == 0) {
         return result;
@@ -127,6 +129,10 @@ public final class ByteReader {
     long result = 0L;
     for (int shift = 0; shift < Long.SIZE; shift += 7) {
       byte next = buffer[position++];
+      // The tenth group carries a single payload bit: the rest would shift past bit 63 and be lost.
+      if (shift == 63 && (next & 0xFE) != 0) {
+        throw new IllegalArgumentException("Malformed varlong");
+      }
       result |= (long) (next & 0x7F) << shift;
       if ((next & 0x80) == 0) {
         return result;
@@ -153,6 +159,11 @@ public final class ByteReader {
    */
   public @Nullable String readNullableString() {
     int encoded = readVarInt();
+    // A negative encoding would subtract into Integer.MIN_VALUE-adjacent lengths; only a positive
+    // count can describe a stored string.
+    if (encoded < 0) {
+      throw new IllegalArgumentException("Malformed nullable string length: " + encoded);
+    }
     return encoded == 0 ? null : readStringBytes(encoded - 1);
   }
 

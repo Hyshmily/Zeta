@@ -69,7 +69,7 @@ public final class RecordingDecisionSink implements Consumer<WireFrame> {
   @Override
   public void accept(WireFrame frame) {
     byte[] bytes = frame.bytes();
-    ByteReader reader = new ByteReader(bytes, 1, bytes.length);
+    ByteReader reader = new ByteReader(bytes, 1);
     reader.readNullableString();
     DecisionKind kind = DecisionKind.fromWire(reader.readByte());
     long version = reader.readLong();

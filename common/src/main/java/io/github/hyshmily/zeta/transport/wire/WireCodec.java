@@ -96,8 +96,9 @@ public final class WireCodec {
     long targetEpoch = reader.readLong();
     int size = reader.readVarInt();
     // Each entry needs at least a one-byte key length and a one-byte count varint; the key itself may
-    // be empty, so two bytes is the wire format's true minimum per entry.
-    if (size < 0 || size > reader.remaining() / 2) {
+    // be empty, so two bytes is the wire format's true minimum per entry. The absolute cap rejects a
+    // count that fits the frame's byte budget only because the payload is still truncated.
+    if (size < 0 || size > ReportMessage.MAX_ENTRIES || size > reader.remaining() / 2) {
       throw new IllegalArgumentException("Malformed report entry count: " + size);
     }
     String[] keys = new String[size];
@@ -175,7 +176,7 @@ public final class WireCodec {
     long id = reader.readLong();
     String nodeId = reader.readNullableString();
     String cacheKey = reader.readString();
-    if (invalidCacheKey(cacheKey)) {
+    if (invalidCacheKey(cacheKey) || reader.remaining() != 0) {
       return null;
     }
     return new WorkerDecision(id, cacheKey, new DecisionStamp(version, nodeId, epoch, kind));
@@ -214,7 +215,11 @@ public final class WireCodec {
     long epoch = reader.readLong();
     boolean ready = reader.readByte() != 0;
     String workerId = reader.readString();
-    return workerId.isBlank() ? null : new WorkerHeartbeatMessage(id, workerId, epoch, ready, appName);
+    // A negative epoch is not an incarnation this or any Worker could have minted; letting it into
+    // the health table would make every same-node comparison treat the record as the newest.
+    return workerId.isBlank() || epoch < 0L || reader.remaining() != 0
+      ? null
+      : new WorkerHeartbeatMessage(id, workerId, epoch, ready, appName);
   }
 
   /**
@@ -364,7 +369,7 @@ public final class WireCodec {
       return null;
     }
     String key = type == SyncType.INVALIDATE_ALL ? null : reader.readString();
-    if (key != null && invalidCacheKey(key)) {
+    if ((key != null && invalidCacheKey(key)) || reader.remaining() != 0) {
       return null;
     }
     return new DecodedSync(origin, originNodeId, new SyncEvent(id, key, type, version), null);
@@ -377,7 +382,9 @@ public final class WireCodec {
     long id
   ) {
     int count = reader.readVarInt();
-    if (count <= 0 || count > SyncEntry.MAX_BATCH_ENTRIES) {
+    // Each entry costs a one-byte key length, an eight-byte version and at least a zero-byte key,
+    // so nine bytes is the format's true minimum per entry.
+    if (count <= 0 || count > SyncEntry.MAX_BATCH_ENTRIES || count > reader.remaining() / 9) {
       return null;
     }
     List<SyncEvent> entries = new ArrayList<>(count);
@@ -413,8 +420,7 @@ public final class WireCodec {
   }
 
   private static ByteReader body(WireFrame frame) {
-    byte[] bytes = frame.bytes();
-    return new ByteReader(bytes, 1, bytes.length);
+    return new ByteReader(frame.bytes(), 1);
   }
 
   /**
