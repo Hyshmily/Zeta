@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
@@ -72,11 +73,17 @@ public final class GrpcAppLinks implements AutoCloseable {
   private final TransportTuning tuning;
   private final WorkerDiscovery discovery;
   private final ConcurrentMap<String, GrpcTransport> byNodeId = new ConcurrentHashMap<>();
+  /**
+   * Transports already detached from {@link #byNodeId} but not yet forced down. Guarded by
+   * {@link #refreshLock}, so {@link #close()} can reclaim them: a retired channel that no refresh
+   * ever revisits must still be shut down with the links.
+   */
+  private final Set<GrpcTransport> retiring = ConcurrentHashMap.newKeySet();
   private final Map<String, WorkerEndpoint> endpoints = new HashMap<>();
   private final ReentrantLock refreshLock = new ReentrantLock();
   private final ScheduledExecutorService scheduler;
   private final ExecutorService callExecutor;
-  private final long refreshSeconds;
+  private final long refreshMillis;
   private final AtomicBoolean started = new AtomicBoolean();
 
   /** The connections as of the last refresh that changed them; replaced, never mutated. */
@@ -111,7 +118,8 @@ public final class GrpcAppLinks implements AutoCloseable {
    * @param discovery      where the Worker endpoints come from
    * @param downlink       receives every frame the Workers push
    * @param tuning         the resolved stream tuning, shared by every link
-   * @param refreshSeconds the discovery cadence; {@code 0} resolves once and never again
+   * @param refreshMillis the discovery cadence in milliseconds; {@code 0} resolves once and never
+   *                      again
    * @return the live links
    */
   public static GrpcAppLinks open(
@@ -120,9 +128,9 @@ public final class GrpcAppLinks implements AutoCloseable {
     WorkerDiscovery discovery,
     Consumer<WireFrame> downlink,
     TransportTuning tuning,
-    long refreshSeconds
+    long refreshMillis
   ) {
-    GrpcAppLinks links = create(appName, identity, discovery, downlink, tuning, refreshSeconds);
+    GrpcAppLinks links = create(appName, identity, discovery, downlink, tuning, refreshMillis);
     links.start();
     return links;
   }
@@ -135,7 +143,8 @@ public final class GrpcAppLinks implements AutoCloseable {
    * @param discovery      where the Worker endpoints come from
    * @param downlink       receives every frame the Workers push
    * @param tuning         the resolved stream tuning, shared by every link
-   * @param refreshSeconds the discovery cadence; {@code 0} resolves once and never again
+   * @param refreshMillis the discovery cadence in milliseconds; {@code 0} resolves once and never
+   *                      again
    * @return a link container that has not connected yet
    */
   static GrpcAppLinks create(
@@ -144,9 +153,9 @@ public final class GrpcAppLinks implements AutoCloseable {
     WorkerDiscovery discovery,
     Consumer<WireFrame> downlink,
     TransportTuning tuning,
-    long refreshSeconds
+    long refreshMillis
   ) {
-    return new GrpcAppLinks(appName, identity, discovery, downlink, tuning, refreshSeconds);
+    return new GrpcAppLinks(appName, identity, discovery, downlink, tuning, refreshMillis);
   }
 
   private GrpcAppLinks(
@@ -155,13 +164,13 @@ public final class GrpcAppLinks implements AutoCloseable {
     WorkerDiscovery discovery,
     Consumer<WireFrame> downlink,
     TransportTuning tuning,
-    long refreshSeconds
+    long refreshMillis
   ) {
     Objects.requireNonNull(identity, "identity must not be null");
     this.discovery = Objects.requireNonNull(discovery, "discovery must not be null");
     this.downlink = Objects.requireNonNull(downlink, "downlink must not be null");
     this.tuning = Objects.requireNonNull(tuning, "tuning must not be null");
-    this.refreshSeconds = refreshSeconds;
+    this.refreshMillis = refreshMillis;
     this.hello = new TransportMethods.Hello(
       Objects.requireNonNull(appName, "appName must not be null"),
       identity.instanceId()
@@ -169,7 +178,7 @@ public final class GrpcAppLinks implements AutoCloseable {
     // Two threads when DNS discovery is enabled: a JNDI lookup can block for seconds, and a single
     // thread would freeze every Worker's reconnect timer for that long. A static list needs one.
     this.scheduler = Executors.newScheduledThreadPool(
-      refreshSeconds > 0L ? 2 : 1,
+      refreshMillis > 0L ? 2 : 1,
       new ZetaThreadFactory("zeta-transport-scheduler")
     );
     this.callExecutor = Executors.newFixedThreadPool(
@@ -195,9 +204,9 @@ public final class GrpcAppLinks implements AutoCloseable {
       close();
       throw e;
     }
-    if (refreshSeconds > 0L) {
+    if (refreshMillis > 0L) {
       try {
-        scheduler.scheduleWithFixedDelay(this::refreshQuietly, refreshSeconds, refreshSeconds, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(this::refreshQuietly, refreshMillis, refreshMillis, TimeUnit.MILLISECONDS);
       } catch (RejectedExecutionException e) {
         // A concurrent close won the race; the maps and the executor are already gone.
       }
@@ -335,13 +344,39 @@ public final class GrpcAppLinks implements AutoCloseable {
     if (retired.isEmpty()) {
       return;
     }
+
+    refreshLock.lock();
+    try {
+      retiring.addAll(retired);
+    } finally {
+      refreshLock.unlock();
+    }
     for (GrpcTransport transport : retired) {
       transport.beginClose();
     }
+
     try {
-      scheduler.schedule(() -> retired.forEach(GrpcTransport::forceClose), RETIRE_GRACE_SECONDS, TimeUnit.SECONDS);
+      scheduler.schedule(
+        () -> {
+          retired.forEach(GrpcTransport::forceClose);
+          refreshLock.lock();
+          try {
+            retiring.removeAll(retired);
+          } finally {
+            refreshLock.unlock();
+          }
+        },
+        RETIRE_GRACE_SECONDS,
+        TimeUnit.SECONDS
+      );
     } catch (RejectedExecutionException e) {
       retired.forEach(GrpcTransport::forceClose);
+      refreshLock.lock();
+      try {
+        retiring.removeAll(retired);
+      } finally {
+        refreshLock.unlock();
+      }
     }
   }
 
@@ -362,9 +397,19 @@ public final class GrpcAppLinks implements AutoCloseable {
     scheduler.shutdownNow();
     List<GrpcTransport> toClose;
     refreshLock.lock();
+
     try {
-      toClose = List.copyOf(byNodeId.values());
+      toClose = new ArrayList<>(byNodeId.values());
+      // A transport retired by an earlier refresh is no longer in the live map; it is still this
+      // container's channel and must be shut down here rather than left to its delayed task.
+      for (GrpcTransport transport : retiring) {
+        if (!byNodeId.containsValue(transport)) {
+          toClose.add(transport);
+        }
+      }
+
       byNodeId.clear();
+      retiring.clear();
       endpoints.clear();
       snapshot = new GrpcTransport[0];
     } finally {
@@ -375,19 +420,28 @@ public final class GrpcAppLinks implements AutoCloseable {
       transport.beginClose();
     }
 
+    boolean interrupted = false;
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RETIRE_GRACE_SECONDS);
-    for (GrpcTransport transport : toClose) {
-      transport.awaitClose(deadline);
-    }
-
-    callExecutor.shutdown();
     try {
-      if (!callExecutor.awaitTermination(2L, TimeUnit.SECONDS)) {
-        callExecutor.shutdownNow();
+      for (GrpcTransport transport : toClose) {
+        interrupted |= transport.awaitClose(deadline);
       }
-    } catch (InterruptedException e) {
-      callExecutor.shutdownNow();
-      Thread.currentThread().interrupt();
+
+      callExecutor.shutdown();
+      try {
+        if (!callExecutor.awaitTermination(2L, TimeUnit.SECONDS)) {
+          callExecutor.shutdownNow();
+        }
+      } catch (InterruptedException e) {
+        callExecutor.shutdownNow();
+        interrupted = true;
+      }
+    } finally {
+      // Restored only after every channel and the executor are down: setting it earlier makes the
+      // remaining blocking waits throw immediately and leaves channels to the delayed force-close.
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 }

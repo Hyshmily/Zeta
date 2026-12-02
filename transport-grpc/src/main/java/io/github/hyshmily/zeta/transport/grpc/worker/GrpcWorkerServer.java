@@ -87,8 +87,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
 
   private final SessionRegistry sessions = new SessionRegistry();
 
-  private volatile Server server;
-  private volatile ExecutorService callExecutor;
+  /** Serializes {@link #start()} and {@link #close()}, so one call cannot publish a closed server. */
+  private final Object lifecycleLock = new Object();
+
+  /** Set by close(); read under {@link #lifecycleLock} and by {@link #start()}. */
+  private boolean closed;
+
+  private volatile @Nullable Server server;
+  private volatile @Nullable ExecutorService callExecutor;
 
   /**
    * Creates a single-tenant server that rejects a downlink handshake for any other app name.
@@ -127,29 +133,39 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * @throws IOException when the port cannot be bound
    */
   public void start() throws IOException {
-    // gRPC's default application executor is one shared unbounded cached pool for every channel and
-    // server in the JVM. Under a report burst that pool grows a thread per concurrent callback; a
-    // Worker with hundreds of App sessions would pay the context switches, not the detection work.
-    int threads = Math.max(4, Runtime.getRuntime().availableProcessors() * 2);
-    ExecutorService executor = Executors.newFixedThreadPool(threads, new ZetaThreadFactory("zeta-grpc-worker"));
-    try {
-      server = NettyServerBuilder.forPort(port)
-        .executor(executor)
-        .maxInboundMessageSize(tuning.maxInboundMessageBytes())
-        .flowControlWindow(tuning.flowControlWindowBytes())
-        .keepAliveTime(tuning.keepAliveMillis(), TimeUnit.MILLISECONDS)
-        .keepAliveTimeout(tuning.keepAliveTimeoutMillis(), TimeUnit.MILLISECONDS)
-        .permitKeepAliveTime(tuning.permitKeepAliveMillis(), TimeUnit.MILLISECONDS)
-        .permitKeepAliveWithoutCalls(tuning.keepAliveWithoutCalls())
-        .addService(service())
-        .build()
-        .start();
+    synchronized (lifecycleLock) {
+      if (closed) {
+        throw new IllegalStateException("Worker stream endpoint is closed");
+      }
+      // gRPC's default application executor is one shared unbounded cached pool for every channel
+      // and server in the JVM. Under a report burst that pool grows a thread per concurrent
+      // callback; a Worker with hundreds of App sessions would pay the context switches, not the
+      // detection work.
+      int threads = Math.max(4, Runtime.getRuntime().availableProcessors() * 2);
+      ExecutorService executor = Executors.newFixedThreadPool(threads, new ZetaThreadFactory("zeta-grpc-worker"));
+      Server started;
+      try {
+        started = NettyServerBuilder.forPort(port)
+          .executor(executor)
+          .maxInboundMessageSize(tuning.maxInboundMessageBytes())
+          .flowControlWindow(tuning.flowControlWindowBytes())
+          .keepAliveTime(tuning.keepAliveMillis(), TimeUnit.MILLISECONDS)
+          .keepAliveTimeout(tuning.keepAliveTimeoutMillis(), TimeUnit.MILLISECONDS)
+          .permitKeepAliveTime(tuning.permitKeepAliveMillis(), TimeUnit.MILLISECONDS)
+          .permitKeepAliveWithoutCalls(tuning.keepAliveWithoutCalls())
+          .addService(service())
+          .build()
+          .start();
+      } catch (IOException | RuntimeException e) {
+        executor.shutdownNow();
+        throw e;
+      }
+      // Published before the server can dispatch a callback: close() releases exactly what these
+      // fields name, so a callback must never observe a started server with no executor.
       callExecutor = executor;
-    } catch (IOException | RuntimeException e) {
-      executor.shutdownNow();
-      throw e;
+      server = started;
+      log.info("Worker stream endpoint listening on {}", started.getPort());
     }
-    log.info("Worker stream endpoint listening on {}", server.getPort());
   }
 
   /** Returns the bound port, or {@code -1} before {@link #start()}. */
@@ -194,24 +210,38 @@ public final class GrpcWorkerServer implements AutoCloseable {
    */
   @Override
   public void close() {
-    Server current = server;
+    @Nullable
+    Server current;
+    @Nullable
+    ExecutorService executor;
+    synchronized (lifecycleLock) {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      current = server;
+      executor = callExecutor;
+      server = null;
+      callExecutor = null;
+    }
     if (current != null) {
       current.shutdown();
     }
+
     sessions.closeAll();
-    if (current == null) {
-      return;
-    }
-    try {
-      if (!current.awaitTermination(5, TimeUnit.SECONDS)) {
+    boolean interrupted = false;
+    if (current != null) {
+      try {
+        if (!current.awaitTermination(5, TimeUnit.SECONDS)) {
+          current.shutdownNow();
+        }
+      } catch (InterruptedException e) {
         current.shutdownNow();
+        interrupted = true;
       }
-    } catch (InterruptedException e) {
-      current.shutdownNow();
-      Thread.currentThread().interrupt();
     }
+
     // A terminated server dispatches no further callbacks; the pool it borrowed is ours.
-    ExecutorService executor = callExecutor;
     if (executor != null) {
       executor.shutdown();
       try {
@@ -220,8 +250,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
         }
       } catch (InterruptedException e) {
         executor.shutdownNow();
-        Thread.currentThread().interrupt();
+        interrupted = true;
       }
+    }
+    // Restored only after both waits: re-asserting it here would make the executor wait throw
+    // immediately and leave the pool to its own termination timeout.
+    if (interrupted) {
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -297,6 +332,15 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   private void downlink(TransportMethods.Hello hello, StreamObserver<WireFrame> responseObserver) {
+    if (hello.appName().isBlank() || hello.instanceId().isBlank()) {
+      // An empty tenant or instance would enter the session index under a key no broadcast can
+      // address and no relay can exclude, so the handshake is refused instead of registered.
+      responseObserver.onError(
+        Status.INVALID_ARGUMENT.withDescription("appName and instanceId must not be blank").asRuntimeException()
+      );
+      log.warn("Rejected downlink handshake with a blank app name or instance id");
+      return;
+    }
     if (appName != null && !appName.equals(hello.appName())) {
       responseObserver.onError(
         Status.PERMISSION_DENIED.withDescription(

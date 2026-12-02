@@ -32,7 +32,7 @@ class TransportTuningTest {
     assertThat(tuning.outboundQueueBytes()).isEqualTo(1024 * 1024);
     assertThat(tuning.flowControlWindowBytes()).isEqualTo(256 * 1024);
     assertThat(tuning.keepAliveMillis()).isEqualTo(30_000L);
-    // Three quarters of the interval: a client pings from its last read, so its ping can arrive
+    // A quarter-interval margin: a client pings from its last read, so its ping can arrive
     // slightly early relative to the server's receipt and must still be accepted.
     assertThat(tuning.permitKeepAliveMillis()).isEqualTo(22_500L);
     assertThat(tuning.permitKeepAliveMillis()).isLessThan(tuning.keepAliveMillis());
@@ -62,12 +62,22 @@ class TransportTuningTest {
   }
 
   @Test
-  void aSubSecondIntervalStillPermitsAReasonableFloor() {
+  void aSubSecondIntervalStillKeepsThePermitBelowThePing() {
     TransportProperties grpc = new TransportProperties();
     grpc.setKeepAliveTime(Duration.ofMillis(200));
 
-    // 3/4 of 200 ms would be 150 ms; the floor keeps the permit from becoming unmeasurable.
-    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isEqualTo(1_000L);
+    // 200 - 50 = 150 ms: the permit stays below the interval instead of being clamped above it.
+    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isEqualTo(150L);
+    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isLessThan(200L);
+  }
+
+  @Test
+  void aOneMillisecondIntervalYieldsAZeroPermitBelowThePing() {
+    TransportProperties grpc = new TransportProperties();
+    grpc.setKeepAliveTime(Duration.ofMillis(1));
+
+    // The margin is at least one millisecond, so the permit cannot reach the interval itself.
+    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isZero();
   }
 
   @Test

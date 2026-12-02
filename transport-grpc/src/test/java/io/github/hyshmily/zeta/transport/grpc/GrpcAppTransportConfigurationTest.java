@@ -73,6 +73,7 @@ class GrpcAppTransportConfigurationTest {
       .withPropertyValues(
         "zeta.app-name=order",
         "zeta.local.instance-id=app-1",
+        "zeta.report.enabled=true",
         "zeta.sync.enabled=true",
         // Nothing listens on this port: a Worker that is down must not fail App startup.
         "zeta.transport.discovery=static",

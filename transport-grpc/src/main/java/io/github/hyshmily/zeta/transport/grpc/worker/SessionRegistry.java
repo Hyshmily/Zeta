@@ -253,8 +253,10 @@ public final class SessionRegistry {
     /** Cache-sync frames; bounded by payload bytes so a sync burst cannot own the session. */
     private final ArrayDeque<WireFrame> syncPending = new ArrayDeque<>();
 
-    private int controlPendingBytes;
-    private int syncPendingBytes;
+    /** Payload bytes queued per plane; {@code long} because a byte budget is configurable and an
+     * {@code int} sum could overflow at extreme settings. */
+    private long controlPendingBytes;
+    private long syncPendingBytes;
     private volatile boolean closed;
     /** Whether this session was published to the registry, and therefore counted in {@code opened}. */
     private volatile boolean registered;
@@ -336,7 +338,7 @@ public final class SessionRegistry {
         }
       }
       if (notifyClose) {
-        onClosed.accept(this);
+        finishClose();
       }
       return accepted;
     }
@@ -368,7 +370,7 @@ public final class SessionRegistry {
         }
       }
       if (notifyClose) {
-        onClosed.accept(this);
+        finishClose();
       }
     }
 
@@ -379,7 +381,7 @@ public final class SessionRegistry {
         notifyClose = closeLocked();
       }
       if (notifyClose) {
-        onClosed.accept(this);
+        finishClose();
       }
     }
 
@@ -390,16 +392,29 @@ public final class SessionRegistry {
       closed = true;
       controlPending.clear();
       syncPending.clear();
-      controlPendingBytes = 0;
-      syncPendingBytes = 0;
-      // Tell a displaced peer to stop using this stream; a client whose downlink dies rebuilds
-      // both directions. A cancelled call rejects onCompleted, which is the same outcome.
+      controlPendingBytes = 0L;
+      syncPendingBytes = 0L;
+      return true;
+    }
+
+    /**
+     * Completes the stream and deregisters the session, outside the session monitor.
+     *
+     * <p>{@code onCompleted} can synchronously reach a cancel handler that re-enters the registry's
+     * bin lock, while a broadcast holding that bin lock may be waiting for this session's monitor.
+     * Running the callback outside the monitor removes that AB-BA pair; the deregistration hook is
+     * idempotent, so a concurrent close that lost the race is harmless.
+     */
+    private void finishClose() {
       try {
+        // Tell a displaced peer to stop using this stream; a client whose downlink dies rebuilds
+        // both directions. A cancelled call rejects onCompleted, which is the same outcome.
         observer.onCompleted();
       } catch (RuntimeException e) {
         // Already cancelled or completed; nothing to tell.
+      } finally {
+        onClosed.accept(this);
       }
-      return true;
     }
 
     /** Returns the frames still queued for this session across both queues. */
@@ -408,7 +423,7 @@ public final class SessionRegistry {
     }
 
     /** Returns the payload bytes still queued for this session across both queues. */
-    public synchronized int pendingBytes() {
+    public synchronized long pendingBytes() {
       return controlPendingBytes + syncPendingBytes;
     }
 

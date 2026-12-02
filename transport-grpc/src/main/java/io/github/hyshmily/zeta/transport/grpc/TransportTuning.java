@@ -24,9 +24,10 @@ import io.github.hyshmily.zeta.transport.TransportProperties;
  * <p>Keep-alive is deliberately one value rather than a client interval plus a server permit. The
  * server rejects pings that arrive sooner than its permit, and a client's ping interval is measured
  * from its last read, which precedes the server's receipt — equal values would trip the limiter on
- * ordinary clock skew. {@link #permitKeepAliveMillis()} is therefore derived as three quarters of
- * {@link #keepAliveMillis()}, leaving room for that offset while still refusing a peer that pings
- * far faster than this deployment declares.
+ * ordinary clock skew. {@link #permitKeepAliveMillis()} is therefore derived below
+ * {@link #keepAliveMillis()} by a fixed margin, leaving room for that offset while still refusing a
+ * peer that pings far faster than this deployment declares. The derivation holds for every legal
+ * interval, including the millisecond values a test declares.
  *
  * @param maxInboundMessageBytes the largest frame either end accepts
  * @param outboundCapacity       frames a Worker session may queue in each of its control and sync queues
@@ -47,8 +48,7 @@ public record TransportTuning(
   boolean keepAliveWithoutCalls,
   long permitKeepAliveMillis
 ) {
-  /** Fraction of the ping interval the server accepts, leaving room for clock offset. */
-  private static final long PERMIT_NUMERATOR = 3L;
+  /** Divisor of the margin the server leaves below the client's ping interval. */
   private static final long PERMIT_DENOMINATOR = 4L;
 
   /**
@@ -82,7 +82,11 @@ public record TransportTuning(
       keepAlive,
       properties.getKeepAliveTimeout().toMillis(),
       properties.isKeepAliveWithoutCalls(),
-      Math.max(1_000L, (keepAlive * PERMIT_NUMERATOR) / PERMIT_DENOMINATOR)
+      // A quarter-interval margin, expressed as a subtraction: a clamped lower bound of 1s made a
+      // sub-second interval produce a permit above the ping it was supposed to allow, and the
+      // multiplication could overflow for a very large interval. Any positive keep-alive therefore
+      // yields 0 <= permit < keep-alive.
+      Math.max(0L, keepAlive - Math.max(1L, keepAlive / PERMIT_DENOMINATOR))
     );
   }
 

@@ -81,9 +81,11 @@ public final class GrpcTransport implements AutoCloseable {
   private volatile @Nullable ClientCallStreamObserver<WireFrame> uplink;
   private volatile boolean closed;
 
-  /** Identifies the current stream pair; a callback from another generation is ignored. */
-  @GuardedBy("uplinkLock")
-  private int generation;
+  /**
+   * Identifies the current stream pair; a callback from another generation is ignored. Written under
+   * {@link #uplinkLock} and read lock-free by the downlink callback guard, so it is volatile.
+   */
+  private volatile int generation;
 
   @GuardedBy("uplinkLock")
   private @Nullable ClientCall<WireFrame, TransportMethods.Ack> uplinkCall;
@@ -263,16 +265,26 @@ public final class GrpcTransport implements AutoCloseable {
       }
     );
 
-    ClientCall<TransportMethods.Hello, WireFrame> newDownlinkCall = channel.newCall(
-      TransportMethods.DOWNLINK,
-      CallOptions.DEFAULT
-    );
+    ClientCall<TransportMethods.Hello, WireFrame> newDownlinkCall;
+    try {
+      newDownlinkCall = channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT);
+    } catch (RuntimeException e) {
+      // The uplink call was opened first; releasing it here keeps a failed reopen from leaking a
+      // half-open stream pair until the channel is closed.
+      cancelQuietly(newUplinkCall);
+      throw e;
+    }
     ClientCalls.asyncServerStreamingCall(
       newDownlinkCall,
       hello,
       new StreamObserver<>() {
         @Override
         public void onNext(WireFrame frame) {
+          // A frame from a superseded attempt must not reach the listener after a reopen: it
+          // belongs to a stream the transport already replaced.
+          if (closed || current != generation) {
+            return;
+          }
           // Only a delivered frame proves the Worker is reachable; a connect attempt that has not
           // failed yet must not reset the backoff that the previous failures earned.
           attempt.set(0);
@@ -327,6 +339,11 @@ public final class GrpcTransport implements AutoCloseable {
    *         closed flow-control window, or a frame over the peer's inbound limit)
    */
   public boolean send(WireFrame frame) {
+    if (closed || !isConnected()) {
+      // One entry check for every refusal: a closed transport, or one whose channel has no
+      // established connection, cannot deliver the frame.
+      return false;
+    }
     if (frame.size() > maxFrameBytes) {
       // Both ends read the same max-inbound-message-bytes. A larger frame makes the peer reset this
       // stream with RESOURCE_EXHAUSTED, and a failed half cancels its sibling on this side, so one
@@ -358,9 +375,9 @@ public final class GrpcTransport implements AutoCloseable {
         failedGeneration = generation;
       }
     }
-    if (failedGeneration >= 0) {
-      onStreamClosed(failedGeneration);
-    }
+    // An onNext failure means this stream is unusable. The generation is read under the same lock
+    // that produced the failure, so a wrap-around cannot turn it into a "skip the cleanup" sentinel.
+    onStreamClosed(failedGeneration);
     return false;
   }
 
@@ -380,7 +397,9 @@ public final class GrpcTransport implements AutoCloseable {
   @Override
   public void close() {
     beginClose();
-    awaitClose(System.nanoTime() + TimeUnit.SECONDS.toNanos(SHUTDOWN_GRACE_SECONDS));
+    if (awaitClose(System.nanoTime() + TimeUnit.SECONDS.toNanos(SHUTDOWN_GRACE_SECONDS))) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   /**
@@ -425,11 +444,16 @@ public final class GrpcTransport implements AutoCloseable {
   /**
    * Waits until the channel terminates or the shared deadline passes, then forces it down.
    *
+   * <p>An interrupt is reported rather than re-asserted: the caller is closing several links under
+   * one deadline, and re-asserting here would abort the remaining channels and the executor drain
+   * on the next blocking call. The caller restores the flag after it has closed everything.
+   *
    * @param deadlineNanos the {@link System#nanoTime()} instant shared by every link being closed
+   * @return {@code true} when the wait was interrupted
    */
-  void awaitClose(long deadlineNanos) {
+  boolean awaitClose(long deadlineNanos) {
     if (!(channel instanceof ManagedChannel managed)) {
-      return;
+      return false;
     }
 
     long remaining = deadlineNanos - System.nanoTime();
@@ -437,9 +461,10 @@ public final class GrpcTransport implements AutoCloseable {
       if (remaining <= 0L || !managed.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
         managed.shutdownNow();
       }
+      return false;
     } catch (InterruptedException e) {
       managed.shutdownNow();
-      Thread.currentThread().interrupt();
+      return true;
     }
   }
 

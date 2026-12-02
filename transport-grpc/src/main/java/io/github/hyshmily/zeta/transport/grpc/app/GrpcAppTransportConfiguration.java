@@ -110,7 +110,7 @@ public class GrpcAppTransportConfiguration {
       downlink,
       TransportTuning.of(transport),
       transport.getDiscovery() == TransportProperties.Discovery.DNS
-        ? Math.max(1L, transport.getDns().getRefreshInterval().toSeconds())
+        ? Math.max(1L, transport.getDns().getRefreshInterval().toMillis())
         : 0L
     );
   }
