@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.cache.cachesupport.policy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import java.util.function.LongSupplier;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Immutable per-invocation read options: pure data carrying the resolved
@@ -75,7 +76,7 @@ import java.util.function.LongSupplier;
 public record GetPolicy(
   LongSupplier hardTtlMs,
   LongSupplier softTtlMs,
-  StalePolicy stalePolicy,
+  @Nullable StalePolicy stalePolicy,
   boolean report,
   boolean callerRunsLoader
 ) {
@@ -154,7 +155,12 @@ public record GetPolicy(
    *                      {@code null} = unspecified (engine default)
    * @return a new options instance
    */
-  public static GetPolicy create(long hardTtlMs, long softTtlMs, boolean reportEnabled, StalePolicy stalePolicy) {
+  public static GetPolicy create(
+    long hardTtlMs,
+    long softTtlMs,
+    boolean reportEnabled,
+    @Nullable StalePolicy stalePolicy
+  ) {
     return create(hardTtlMs, softTtlMs, reportEnabled, stalePolicy, false);
   }
 
@@ -176,10 +182,16 @@ public record GetPolicy(
     long hardTtlMs,
     long softTtlMs,
     boolean reportEnabled,
-    StalePolicy stalePolicy,
+    @Nullable StalePolicy stalePolicy,
     boolean callerRunsLoader
   ) {
-    return new GetPolicy(ttlSupplier(hardTtlMs), softTtlSupplier(softTtlMs), stalePolicy, reportEnabled, callerRunsLoader);
+    return new GetPolicy(
+      ttlSupplier(hardTtlMs),
+      softTtlSupplier(softTtlMs),
+      stalePolicy,
+      reportEnabled,
+      callerRunsLoader
+    );
   }
 
   /**
@@ -215,7 +227,8 @@ public record GetPolicy(
    * @param hardTtlMs the lazy override, or {@code null} for no override
    * @return a new policy carrying every other knob unchanged
    */
-  public GetPolicy setHardTtl(LongSupplier hardTtlMs) {
+  @SuppressWarnings("NullAway") // the compact constructor normalizes a null supplier to a zero one
+  public GetPolicy setHardTtl(@Nullable LongSupplier hardTtlMs) {
     return new GetPolicy(hardTtlMs, softTtlMs, stalePolicy, report, callerRunsLoader);
   }
 
@@ -238,7 +251,8 @@ public record GetPolicy(
    * @param softTtlMs the lazy override, or {@code null} for no override
    * @return a new policy carrying every other knob unchanged
    */
-  public GetPolicy setSoftTtl(LongSupplier softTtlMs) {
+  @SuppressWarnings("NullAway") // the compact constructor normalizes a null supplier to a zero one
+  public GetPolicy setSoftTtl(@Nullable LongSupplier softTtlMs) {
     return new GetPolicy(hardTtlMs, softTtlMs, stalePolicy, report, callerRunsLoader);
   }
 
@@ -249,7 +263,7 @@ public record GetPolicy(
    *                    enclosing advice decides)
    * @return a new policy carrying every other knob unchanged
    */
-  public GetPolicy setStalePolicy(StalePolicy stalePolicy) {
+  public GetPolicy setStalePolicy(@Nullable StalePolicy stalePolicy) {
     return new GetPolicy(hardTtlMs, softTtlMs, stalePolicy, report, callerRunsLoader);
   }
 

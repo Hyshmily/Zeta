@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.cache.cachesupport.policy;
 
 import java.util.function.LongSupplier;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Immutable per-invocation write options, carrying the resolved storage-side
@@ -120,7 +121,8 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    * @param hardTtlMs the lazy override, or {@code null} for no override
    * @return a new policy carrying the other knobs unchanged
    */
-  public PutPolicy setHardTtl(LongSupplier hardTtlMs) {
+  @SuppressWarnings("NullAway") // the compact constructor normalizes a null supplier to a zero one
+  public PutPolicy setHardTtl(@Nullable LongSupplier hardTtlMs) {
     return new PutPolicy(hardTtlMs, softTtlMs, sync);
   }
 
@@ -143,7 +145,8 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    * @param softTtlMs the lazy override, or {@code null} for no override
    * @return a new policy carrying the other knobs unchanged
    */
-  public PutPolicy setSoftTtl(LongSupplier softTtlMs) {
+  @SuppressWarnings("NullAway") // the compact constructor normalizes a null supplier to a zero one
+  public PutPolicy setSoftTtl(@Nullable LongSupplier softTtlMs) {
     return new PutPolicy(hardTtlMs, softTtlMs, sync);
   }
 

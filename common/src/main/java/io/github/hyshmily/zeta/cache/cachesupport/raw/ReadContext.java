@@ -86,7 +86,7 @@ public final class ReadContext {
 
   private ReadContext(
     @Nullable CacheLoader<String, Object> loader,
-    StalePolicy stalePolicy,
+    @Nullable StalePolicy stalePolicy,
     boolean report,
     boolean callerRunsLoader,
     LongSupplier rawHardTtlMs,

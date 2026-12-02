@@ -55,7 +55,7 @@ public final class ZetaExceptionHandler {
    *
    * @param exceptionHandler the handler to use on this thread, or {@code null} to clear it
    */
-  public static void setThreadExceptionHandler(Handler exceptionHandler) {
+  public static void setThreadExceptionHandler(@Nullable Handler exceptionHandler) {
     if (exceptionHandler == null) {
       THREAD_LOCAL_HANDLER.remove();
     } else {
@@ -71,7 +71,7 @@ public final class ZetaExceptionHandler {
    *
    * @param exceptionHandler the handler to inherit, or {@code null} to clear it
    */
-  public static void setInheritableExceptionHandler(Handler exceptionHandler) {
+  public static void setInheritableExceptionHandler(@Nullable Handler exceptionHandler) {
     if (exceptionHandler == null) {
       INHERITED_HANDLER.remove();
     } else {
@@ -96,7 +96,7 @@ public final class ZetaExceptionHandler {
    *                fallback log
    * @param t       the throwable to handle; {@code null} is a no-op
    */
-  public static void handleException(String context, Throwable t) {
+  public static void handleException(String context, @Nullable Throwable t) {
     if (t == null) {
       return;
     }

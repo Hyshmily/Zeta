@@ -157,7 +157,7 @@ public final class CacheKeysPolicy {
    * @param cacheKey the key to validate (may be {@code null})
    * @return {@code true} if the key is {@code null} or blank
    */
-  public static boolean invalidCacheKey(String cacheKey) {
+  public static boolean invalidCacheKey(@Nullable String cacheKey) {
     return cacheKey == null || cacheKey.isBlank();
   }
 
