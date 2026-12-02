@@ -251,20 +251,17 @@ kubectl -n order edit configmap zeta-worker-config
 kubectl -n order rollout restart statefulset/zeta-worker
 ```
 
-#### 方式 D：自建 Spring Boot Worker 进程
+#### 方式 D：在 JVM 上直接运行 Worker JAR
 
-```java
-// zeta-worker 未发布到 Maven Central：先从仓库构建（mvn -pl worker -am install，需 JDK 21+）
-@SpringBootApplication
-public class MyWorkerApplication {
+模块打出来的是可执行 jar——类在 `BOOT-INF/` 下，不能作为库依赖引入。构建后可用外部配置文件覆盖默认值（没有该文件也能启动）：
 
-  public static void main(String[] args) {
-    SpringApplication.run(MyWorkerApplication.class, args);
-  }
-}
+```bash
+# 构建需 JDK 21+；jar 运行在 17+
+mvn clean package -pl worker -am
+java -jar worker/target/zeta-worker-2.0.0.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
 
-配套 `application.yml`：
+`/etc/zeta/application.yml`（包内默认配置已开启 Worker 与默认检测规则）：
 
 ```yaml
 zeta:

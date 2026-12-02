@@ -251,20 +251,17 @@ kubectl -n order edit configmap zeta-worker-config
 kubectl -n order rollout restart statefulset/zeta-worker
 ```
 
-#### Option D: your own Spring Boot Worker process
+#### Option D: run the Worker JAR on a JVM
 
-```java
-// zeta-worker is not on Maven Central: build it first (mvn -pl worker -am install, needs JDK 21+)
-@SpringBootApplication
-public class MyWorkerApplication {
+The module ships as an executable jar — its classes live under `BOOT-INF/`, so it cannot be added as a library dependency. Build it and run it with an optional external config file:
 
-  public static void main(String[] args) {
-    SpringApplication.run(MyWorkerApplication.class, args);
-  }
-}
+```bash
+# needs JDK 21+ to build; the jar runs on 17+
+mvn clean package -pl worker -am
+java -jar worker/target/zeta-worker-2.0.0.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
 
-with this `application.yml`:
+`/etc/zeta/application.yml` — the packaged defaults already enable the Worker and the default detection rule:
 
 ```yaml
 zeta:
