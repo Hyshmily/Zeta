@@ -52,19 +52,16 @@ import org.springframework.context.annotation.Bean;
  *       default enabled; inspection only — routing always uses the ring).</li>
  * </ul>
  *
- * <p>All dependencies for {@link ZetaEndpoint} are injected via
- * {@link ObjectProvider} so that the endpoint can be created in any deployment mode:
- * <ul>
- *   <li><b>App-only</b> &mdash; app-side TopK, cache, and SingleFlight available</li>
- *   <li><b>Worker-only</b> &mdash; only Worker-side TopK is available</li>
- *   <li><b>Coexistence</b> &mdash; both TopK instances, cache, and SingleFlight</li>
- * </ul>
- * Missing dependencies are silently passed as {@code null} and guarded
- * inside each endpoint.
+ * <p>Every dependency of {@link ZetaEndpoint} is injected via {@link ObjectProvider}, so the
+ * endpoint is created from whatever the application context provides: an App slice answers from the
+ * L1 table, the app-side TopK and SingleFlight; an actuator-only slice reports the identity and
+ * leaves the sections it cannot serve empty. A missing collaborator is passed as {@code null} and
+ * guarded inside the endpoint.
  */
 @Internal
 @AutoConfiguration(after = ZetaFacadeAutoConfiguration.class)
 @ConditionalOnClass(name = "org.springframework.boot.actuate.endpoint.annotation.Endpoint")
+@ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
 public class ZetaActuatorAutoConfiguration {
 
   /**

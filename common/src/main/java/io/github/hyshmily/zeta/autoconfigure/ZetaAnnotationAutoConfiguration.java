@@ -89,7 +89,7 @@ public class ZetaAnnotationAutoConfiguration {
    * its properties, the namespace keys and the user's cluster loader ahead of their
    * post-processing.
    *
-   * @param beanFactory the bean factory backing {@code @beanName} SpEL and
+   * @param beanFactory the bean factory backing
    *                    {@code ${...}} attribute placeholders
    * @param contracts   supplies the namespace contract registry, absent only in a deployment
    *                    without an L1 engine

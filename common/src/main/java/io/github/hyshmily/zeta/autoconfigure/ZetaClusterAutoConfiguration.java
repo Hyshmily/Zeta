@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.heat.HeatDirectory;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.heat.HotKeyContextFactory;
@@ -46,7 +47,6 @@ import io.github.hyshmily.zeta.sync.worker.WorkerListenerProperties;
 import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.util.Internal;
-import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.clock.StampClock;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -72,13 +72,13 @@ import org.springframework.context.annotation.Configuration;
  * or a {@link SyncSink} and its inbound messages as decoded envelopes, so a plane never learns how
  * a frame reached it. The transport module supplies the sinks.
  *
- * <p>The conditions are the planes' own: {@code zeta.report.enabled} (default {@code true}),
- * {@code zeta.sync.enabled}, and {@code zeta.worker-listener.enabled}. A Worker-only process
- * disables all three and creates none of these beans.
+ * <p>The conditions are the planes' own: {@code zeta.report.enabled} (default {@code false}),
+ * {@code zeta.sync.enabled}, and {@code zeta.worker-listener.enabled}. A Worker process runs none
+ * of them: every plane is conditional on {@code zeta.worker.enabled=false}.
  */
 @Internal
 @AutoConfiguration(after = ZetaFacadeAutoConfiguration.class)
-@EnableConfigurationProperties({ ZetaProperties.class, ZetaAppProperties.class, CacheSyncProperties.class, WorkerListenerProperties.class })
+@EnableConfigurationProperties({ ZetaProperties.class, ZetaAppProperties.class, WorkerListenerProperties.class })
 public class ZetaClusterAutoConfiguration {
 
   /**
@@ -105,7 +105,7 @@ public class ZetaClusterAutoConfiguration {
    * Worker that owns each key.
    */
   @Configuration(proxyBeanMethods = false)
-  @ConditionalOnProperty(prefix = "zeta.report", name = "enabled", havingValue = "true", matchIfMissing = true)
+  @ConditionalOnProperty(prefix = "zeta.report", name = "enabled", havingValue = "true")
   @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   static class ReportPlane {
 
@@ -177,6 +177,7 @@ public class ZetaClusterAutoConfiguration {
    */
   @Configuration(proxyBeanMethods = false)
   @ConditionalOnProperty(prefix = "zeta.sync", name = "enabled", havingValue = "true")
+  @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   static class SyncPlane {
 
     /**
@@ -208,8 +209,8 @@ public class ZetaClusterAutoConfiguration {
      * loads run on the dedicated peer-refresh executor, so this pool only runs O(1) ordering and
      * control work.
      *
-     * <p>Pool size is the larger of {@code zeta.sync.scheduler-pool-size} (default 4) and
-     * {@code zeta.sync.concurrent-consumers × 2}.
+     * <p>Pool size is {@code zeta.sync.scheduler-pool-size} (default 6): every refresh runs on the
+     * peer-refresh executor, so the scheduler only ever holds O(1) ordering work.
      *
      * @param properties the sync configuration
      * @return the sync scheduler

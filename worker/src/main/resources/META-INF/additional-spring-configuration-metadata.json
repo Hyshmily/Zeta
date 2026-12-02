@@ -25,12 +25,6 @@
       "defaultValue": ""
     },
     {
-      "name": "zeta.app-name",
-      "type": "java.lang.String",
-      "description": "Logical application name (tenant discriminator) for queue routing. Shared with the App side (zeta.app-name) so report bindings and decision headers always agree.",
-      "defaultValue": "default"
-    },
-    {
       "name": "zeta.worker.report-consumer.staleness-threshold-ms",
       "type": "java.lang.Long",
       "description": "Optional consumer-side staleness filter in milliseconds; 0 disables it. The stream transport has no queue TTL, so enabling it opts into a cross-host wall-clock comparison.",
@@ -130,53 +124,7 @@
     {
       "name": "zeta.worker.detection.rules",
       "type": "java.util.List<io.github.hyshmily.zeta.worker.config.WorkerProperties$Rule>",
-      "description": "Ordered rules; each one must be complete (match + hot-qps + cool)."
-    },
-    {
-      "name": "zeta.worker.detection.rules[].id",
-      "type": "java.lang.String",
-      "description": "Stable rule id used in metrics tags; defaults to rule-<index>."
-    },
-    {
-      "name": "zeta.worker.detection.rules[].match.type",
-      "type": "io.github.hyshmily.zeta.worker.detection.rule.MatchType",
-      "description": "exact, prefix or regex. Effective exact rules are indexed by key and checked before the global promotion floor."
-    },
-    {
-      "name": "zeta.worker.detection.rules[].match.key",
-      "type": "java.lang.String",
-      "description": "Exact key, prefix, or regex source (whole-key match)."
-    },
-    {
-      "name": "zeta.worker.detection.rules[].priority",
-      "type": "java.lang.Integer",
-      "description": "Higher wins; the primary sort key, so a regex rule can outrank an exact one.",
-      "defaultValue": 0
-    },
-    {
-      "name": "zeta.worker.detection.rules[].hot-qps",
-      "type": "java.lang.Integer",
-      "description": "HOT threshold in QPS; converted against the effective window."
-    },
-    {
-      "name": "zeta.worker.detection.rules[].cool.strategy",
-      "type": "io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy",
-      "description": "COOL_FOR_LOW_QPS or COOL_FOR_EXPIRE; required in full, nothing is inherited from defaults."
-    },
-    {
-      "name": "zeta.worker.detection.rules[].cool.cool-qps",
-      "type": "java.lang.Integer",
-      "description": "COOL_FOR_LOW_QPS cool-band ceiling; must convert to a coolCount strictly below hotCount."
-    },
-    {
-      "name": "zeta.worker.detection.rules[].cool.low-qps-for",
-      "type": "java.time.Duration",
-      "description": "How long the key must stay below cool-qps before it cools; must be at least the window duration."
-    },
-    {
-      "name": "zeta.worker.detection.rules[].cool.cool-after",
-      "type": "java.time.Duration",
-      "description": "COOL_FOR_EXPIRE HOT lifetime; at least 1s."
+      "description": "Ordered rules; each one must be complete (match + hot-qps + cool). match.type accepts exact, prefix, namespace or regex: namespace matches `name:...` and `name\\u0000...` (the bare cache name, never the full key) and ranks between exact and prefix."
     },
     {
       "name": "zeta.worker.detection.cooling.low-qps-check-interval",

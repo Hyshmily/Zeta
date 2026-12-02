@@ -73,9 +73,9 @@ import org.springframework.context.annotation.Bean;
  * Worker is disabled or the property is absent.
  */
 @Internal
-@AutoConfiguration
+@AutoConfiguration(after = ZetaFacadeAutoConfiguration.class)
 @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
-@EnableConfigurationProperties(ZetaProperties.class)
+@EnableConfigurationProperties({ ZetaProperties.class, CacheSyncProperties.class })
 @Slf4j
 public class ZetaAutoConfiguration {
 
@@ -107,7 +107,7 @@ public class ZetaAutoConfiguration {
     log.warn(
       "zeta.local.executor-rejection=CALLER_RUNS is honored only by the hotKeyExecutor pool. The interruptible-load " +
         "and broadcast-send pools always abort: running their task on the submitting thread would move a load " +
-        "inside SingleFlight's lock or a broker send onto the commit thread."
+        "inside SingleFlight's lock or a transport send onto the commit thread."
     );
   }
 

@@ -470,7 +470,7 @@ public class ZetaProperties {
 
   /**
    * Capacity of the reporter dispatch work queue, in batches. Consumers blocked on a
-   * publish cannot drain, so this is the bound on a stalled broker's backlog; 1024
+   * publish cannot drain, so this is the bound on a stalled transport's backlog; 1024
    * batches covers one 5 s staleness window at up to ~200 batches/s.
    */
   @Min(1)
@@ -553,7 +553,7 @@ public class ZetaProperties {
   private ConsistentHashing consistentHashing = new ConsistentHashing();
 
   /**
-   * Explicit instance ID for queue naming and node-id derivation.
+   * Explicit instance ID for message origins and node-id derivation.
    * Falls back to {@code server.port-HOSTNAME} (or {@code server.port-UUID} if {@code HOSTNAME} is unset) if empty.
    */
   private String instanceId = "";

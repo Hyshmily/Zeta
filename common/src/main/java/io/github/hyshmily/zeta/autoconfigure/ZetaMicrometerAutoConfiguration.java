@@ -101,7 +101,7 @@ public class ZetaMicrometerAutoConfiguration {
    * estimated size, and max size.
    *
    * <p>Uses {@link ObjectProvider} so the bean is created safely even when the
-   * L1 cache is absent (e.g. Worker-only mode), in which case no metrics are
+   * L1 cache is absent (an actuator-only slice), in which case no metrics are
    * registered.
    *
    * @param hotLocalCacheProvider provider for the L1 Caffeine cache (may be absent)
@@ -116,7 +116,9 @@ public class ZetaMicrometerAutoConfiguration {
   }
 
   /**
-   * Registers HotKey-specific business metrics for local and worker-side components.
+   * Registers the app-side business metrics. Together with {@link #hotKeyCaffeineMetrics} and the
+   * {@code zetaLateMetrics} initializer, this configuration publishes two {@link MeterBinder} beans
+   * and one {@link SmartInitializingSingleton}.
    *
    * <p>Each meter is gated by component availability via {@link ObjectProvider} —
    * if a component is not present in the current deployment mode, its corresponding
@@ -148,7 +150,7 @@ public class ZetaMicrometerAutoConfiguration {
    *   <tr><td>{@code zeta.expire.refresh.available}</td><td>Available refresh limiter permits</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.version.clock.skew}</td><td>Observed clock lead of the data-stamp clock, in milliseconds</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.worker.alive}</td><td>Whether the heartbeat view passes the cluster gate</td><td>&mdash;</td></tr>
-   *   <tr><td>{@code zeta.sync.send.failed.total}</td><td>Cumulative sync-plane publish failures (broker errors)</td><td>&mdash;</td></tr>
+   *   <tr><td>{@code zeta.sync.send.failed.total}</td><td>Cumulative sync-plane publish failures (transport errors)</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.sync.nodeid.collision.total}</td><td>Inbound messages from a peer sharing this node's dataVersion node id</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.worker.decision.cool.rejected.total}</td><td>COOL decisions the ordered dispatcher refused (re-applied inline)</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.worker.decision.epoch.regress.skip.total}</td><td>Decisions skipped for a same-nodeId epoch rollback</td><td>&mdash;</td></tr>
@@ -405,7 +407,7 @@ public class ZetaMicrometerAutoConfiguration {
    * <table>
    *   <tr><th>Metric name</th><th>Meaning</th><th>Source</th></tr>
    *   <tr><td>{@code zeta.stall.broadcast_storm.stopped.total}</td><td>Refresh broadcasts lost to
-   *       broker send failures or a saturated send executor</td><td>BroadcastBuffer</td></tr>
+   *       transport send failures or a saturated send executor</td><td>BroadcastBuffer</td></tr>
    *   <tr><td>{@code zeta.sync.invalidate.dropped.total}</td><td>INVALIDATE-family messages
    *       dropped because the send executor refused them (counted per message)</td><td>BroadcastBuffer</td></tr>
    *   <tr><td>{@code zeta.stall.source_degraded.stopped}</td><td>1 while the circuit breaker is

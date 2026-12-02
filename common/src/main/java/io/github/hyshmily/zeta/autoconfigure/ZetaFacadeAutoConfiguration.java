@@ -48,19 +48,12 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 
 /**
- * Always-active auto-configuration that creates a single {@link Zeta} facade bean
- * and initializes the instance ID for queue naming.
+ * Always-active auto-configuration that creates a single {@link Zeta} facade bean and the
+ * context's {@link NodeIdentity}.
  *
- * <p>The facade's optional dependencies are injected via {@link ObjectProvider} so the
- * bean can be created in any deployment mode:
- * <ul>
- *   <li><b>App-only</b> — receives the {@link HotKeyCache} and the app-side
- *       {@link TopK} sketch</li>
- *   <li><b>Worker-only</b> — cache and app detector are absent; the facade answers
- *       queries from the Worker-side components and rejects data-plane calls with
- *       {@code ZetaModeException}</li>
- *   <li><b>Coexistence</b> — receives everything the context provides</li>
- * </ul>
+ * <p>The facade's collaborators are injected via {@link ObjectProvider}: a context without an L1
+ * table or an app-side {@link TopK} sketch still gets the bean, and a data-plane call on it fails
+ * with {@code ZetaModeException} instead of dereferencing a missing engine.
  *
  * <p>Always active: the {@link Zeta} facade singleton and the {@link NodeIdentity} bean are
  * context-wide, so every other Zeta auto-configuration resolves the same deployment identity.
@@ -69,7 +62,7 @@ import org.springframework.context.annotation.Bean;
  */
 @Internal
 @AutoConfiguration
-@EnableConfigurationProperties({ ZetaProperties.class, CacheSyncProperties.class })
+@EnableConfigurationProperties(ZetaProperties.class)
 @Slf4j
 public class ZetaFacadeAutoConfiguration {
 
@@ -84,7 +77,7 @@ public class ZetaFacadeAutoConfiguration {
 
   /**
    * The context's deployment identity. One immutable instance value per context, so two
-   * contexts in one JVM get distinct queue names and message origins.
+   * contexts in one JVM get distinct instance ids and message origins.
    *
    * @param properties the HotKey configuration properties
    * @return the resolved identity

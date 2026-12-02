@@ -3,8 +3,8 @@
     {
       "name": "zeta.report.enabled",
       "type": "java.lang.Boolean",
-      "description": "Enable app-to-Worker report aggregation and publishing over the transport.",
-      "defaultValue": true
+      "description": "Enable app-to-Worker report aggregation and publishing over the transport. Off by default: a deployment opts in.",
+      "defaultValue": false
     },
     {
       "name": "zeta.local.top-k",
@@ -145,6 +145,12 @@
       "defaultValue": 8
     },
     {
+      "name": "zeta.scheduling.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Enable the framework's shared scheduler and its periodic maintenance. Disabling it leaves every cadence to the deployment's own wiring.",
+      "defaultValue": true
+    },
+    {
       "name": "zeta.local.expelled-queue-capacity",
       "type": "java.lang.Integer",
       "description": "Capacity of the expelled-key queue (for keys evicted from the top-K ranking).",
@@ -227,6 +233,16 @@
       "type": "java.lang.Long",
       "description": "Maximum lead time before a renewal deadline; the effective lead is also capped at a quarter of the remaining window.",
       "defaultValue": 30000
+    },
+    {
+      "name": "zeta.local.warm.overrides.caches",
+      "type": "java.util.Map<java.lang.String, io.github.hyshmily.zeta.autoconfigure.ZetaProperties$Warm$Overrides$TriggerOverride>",
+      "description": "Operator trigger overrides keyed by annotation cache name. An entry is registered under both physical delimiters; only the trigger can be overridden, never a TTL or a loader."
+    },
+    {
+      "name": "zeta.local.warm.overrides.prefixes",
+      "type": "java.util.Map<java.lang.String, io.github.hyshmily.zeta.autoconfigure.ZetaProperties$Warm$Overrides$TriggerOverride>",
+      "description": "Operator trigger overrides keyed by a bare programmatic key prefix (extended with ':' the way a physical key is split). An override naming no registered namespace fails startup."
     },
     {
       "name": "zeta.local.refresh-max-pools",
@@ -415,13 +431,13 @@
     },
     {
       "name": "zeta.local.circuit-breaker.exclude-exceptions",
-      "type": "java.util.List",
+      "type": "java.util.List<java.lang.String>",
       "description": "Exception class names that should NOT trip the breaker.",
       "defaultValue": []
     },
     {
       "name": "zeta.local.circuit-breaker.include-exceptions",
-      "type": "java.util.List",
+      "type": "java.util.List<java.lang.String>",
       "description": "Exception class names that SHOULD trip the breaker (empty = all; a name that cannot be loaded matches nothing).",
       "defaultValue": []
     },

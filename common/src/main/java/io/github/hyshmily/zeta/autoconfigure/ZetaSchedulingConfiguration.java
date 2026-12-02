@@ -47,9 +47,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
  * so every registered TopK implementation is maintained — the app-side
  * {@code HotKeyDetector} is not a {@code TopK} bean, so the sketch is decayed
  * exactly once per tick even when a custom implementation is registered
- * alongside it.  (This configuration is
- * disabled entirely in Worker-only mode, so the Worker's own TopK is
- * maintained by the Worker's scheduling.)
+ * alongside it.
  *
  * <p>A tick is registered only when its collaborator exists: no L1 table means
  * no cleanup tick. The optional collaborators are resolved once at construction,
