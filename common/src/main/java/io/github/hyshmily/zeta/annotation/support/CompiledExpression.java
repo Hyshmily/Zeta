@@ -171,6 +171,7 @@ public final class CompiledExpression {
     Expression expression = parse(text, parser, role, method);
     if (expression instanceof SpelExpression spel) {
       SpelNode root = spel.getAST();
+      inspect(root);
       AstInspector inspector = new AstInspector(text, role, method, bindings, resultAllowed);
       inspector.inspect(root, false, false);
       String singleVariable = root instanceof VariableReference ref ? variableName(ref) : null;
@@ -259,7 +260,7 @@ public final class CompiledExpression {
   /**
    * Returns whether this expression depends on invocation state other than {@code #result}, such as
    * a parameter variable, {@code #root}/{@code #this}, an implicit root property/method/indexer
-   * access, or a {@code @beanName} reference.
+   * access.
    *
    * @return {@code true} if non-result invocation context is referenced
    */
@@ -270,7 +271,7 @@ public final class CompiledExpression {
   /**
    * Returns whether evaluating this expression needs the {@code #root} object, either because it
    * names {@code #root}/{@code #this} or because it accesses a member of the implicit root. A
-   * parameter-only or {@code @bean} expression answers {@code false}, so its evaluation context can
+   * parameter-only expression answers {@code false}, so its evaluation context can
    * omit the root and the {@code TypedValue} wrapper entirely.
    *
    * @return {@code true} if the expression reads the invocation root
@@ -465,6 +466,29 @@ public final class CompiledExpression {
       return parser.parseExpression(text);
     } catch (RuntimeException e) {
       throw new IllegalStateException(role + " '" + text + "' cannot be parsed for " + method, e);
+    }
+  }
+
+  /**
+   * Rejects every node that names a type, builds an object, or reads a bean from the context.
+   *
+   * <p>These three node kinds are the only ways an expression can reach code no annotation author
+   * wrote. The type locator, constructor resolver list and bean resolver are already disabled, so
+   * such a node could only fail at the first evaluation; rejecting the tree at resolution keeps the
+   * failure at bean creation and names the construct instead of surfacing as an EL error per call.
+   *
+   * @param node the AST root, or {@code null}
+   * @throws IllegalStateException when the tree contains a forbidden node
+   */
+  static void inspect(@Nullable SpelNode node) {
+    if (node == null) {
+      return;
+    }
+    if (node instanceof TypeReference || node instanceof ConstructorReference || node instanceof BeanReference) {
+      throw new IllegalStateException("Forbidden SpEL AST node: " + node.getClass().getSimpleName());
+    }
+    for (int i = 0; i < node.getChildCount(); i++) {
+      inspect(node.getChild(i));
     }
   }
 

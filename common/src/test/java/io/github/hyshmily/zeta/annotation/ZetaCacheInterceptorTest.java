@@ -745,17 +745,16 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("@beanName expressions resolve through the bean factory")
-  void beanReferenceInKey() {
+  @DisplayName("@beanName expressions are rejected at resolution")
+  void beanReferenceInKeyIsRejected() {
     StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
     beanFactory.addBean("keys", new KeyHelper());
     resolver = new PlanResolver(beanFactory);
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
-    missRunsBody();
 
-    proxy(new BeanReferenceKey()).load("42");
-
-    assertThat(lastKey).isEqualTo(key("users", "k-42"));
+    assertThatThrownBy(() -> proxy(new BeanReferenceKey()))
+      .hasRootCauseInstanceOf(IllegalStateException.class)
+      .hasRootCauseMessage("Forbidden SpEL AST node: BeanReference");
   }
 
   static class UnlessService {
@@ -1650,7 +1649,7 @@ class ZetaCacheInterceptorTest {
 
   interface RenamedParameterReader {
     /** The interface declares {@code id}; the implementation declares {@code value}. */
-    @ZetaCached(cache = "users", key = "#id + ':' + #root.method.declaringClass.simpleName")
+    @ZetaCached(cache = "users", key = "#id + ':' + #root.methodName + ':' + #root.targetClass.simpleName")
     String load(String id);
   }
 
@@ -1670,7 +1669,7 @@ class ZetaCacheInterceptorTest {
     RenamedParameterReader service = jdkProxy(new RenamedParameterReaderImpl(), RenamedParameterReader.class);
 
     assertThat(service.load("42")).isEqualTo("impl-42");
-    assertThat(lastKey).isEqualTo(key("users", "42:RenamedParameterReaderImpl"));
+    assertThat(lastKey).isEqualTo(key("users", "42:load:RenamedParameterReaderImpl"));
   }
 
   static class InheritedCachedReader {
@@ -3316,7 +3315,7 @@ class ZetaCacheInterceptorTest {
     }
   }
 
-  static class TrailingZeroBigDecimalTtlReader {
+  static class ConstructorTtlReader {
 
     @ZetaCached(cache = "users", key = "#p0", hardTtl = "new java.math.BigDecimal('100.00')")
     public String load(String id) {
@@ -3325,13 +3324,11 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a BigDecimal TTL whose fraction is only trailing zeros is still integral")
-  void trailingZeroBigDecimalTtlIsFolded() {
-    TrailingZeroBigDecimalTtlReader service = proxy(new TrailingZeroBigDecimalTtlReader());
-    missRunsBody();
-    service.load("42");
-
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(100L);
+  @DisplayName("a constructor TTL is rejected when the bean is proxied")
+  void constructorTtlIsRejectedAtResolution() {
+    assertThatThrownBy(() -> proxy(new ConstructorTtlReader()))
+      .hasRootCauseInstanceOf(IllegalStateException.class)
+      .hasRootCauseMessage("Forbidden SpEL AST node: ConstructorReference");
   }
 
   static class ConstantTtlFailureReader {
@@ -3657,20 +3654,11 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a context-free expression that is not a constant is evaluated on every write")
-  void typeReferenceWriteTtlIsEvaluatedOnEveryWrite() {
-    TtlSourceFixture.reset();
-    ArgumentCaptor<PutPolicy> options = ArgumentCaptor.forClass(PutPolicy.class);
-    TypeReferenceTtlWriter service = proxy(new TypeReferenceTtlWriter());
-
-    service.save("1");
-    service.save("2");
-
-    verify(zeta, times(2)).put(anyString(), any(), options.capture());
-    assertThat(options.getAllValues().get(0).hardTtlMs().getAsLong()).isEqualTo(1_000L);
-    assertThat(options.getAllValues().get(1).hardTtlMs().getAsLong())
-      .as("a type-reference TTL is read where the write happens, not folded when the bean is proxied")
-      .isEqualTo(2_000L);
+  @DisplayName("a type-reference TTL is rejected when the bean is proxied")
+  void typeReferenceWriteTtlIsRejected() {
+    assertThatThrownBy(() -> proxy(new TypeReferenceTtlWriter()))
+      .hasRootCauseInstanceOf(IllegalStateException.class)
+      .hasRootCauseMessage("Forbidden SpEL AST node: TypeReference");
   }
 
   static class DynamicTtlWriter {

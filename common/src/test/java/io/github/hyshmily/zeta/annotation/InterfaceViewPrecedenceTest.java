@@ -70,10 +70,10 @@ class InterfaceViewPrecedenceTest {
   @DisplayName("the covariant declaration owns the plan when the wider interface is scanned first")
   void covariantDeclarationWinsRegardlessOfOrder() {
     ZetaCacheInterceptor interceptor = interceptor();
-    assertThat(call(interceptor, ObjectView.class, TextView.class)).contains("TextView:42");
+    assertThat(call(interceptor, ObjectView.class, TextView.class)).contains("load:42");
 
     lastKey.set(null);
-    assertThat(call(interceptor, TextView.class, ObjectView.class)).contains("TextView:42");
+    assertThat(call(interceptor, TextView.class, ObjectView.class)).contains("load:42");
   }
 
   interface ObjectView {
@@ -81,7 +81,7 @@ class InterfaceViewPrecedenceTest {
   }
 
   interface TextView {
-    @ZetaCached(cache = "users", key = "#root.method.declaringClass.simpleName + ':' + #p0")
+    @ZetaCached(cache = "users", key = "#root.methodName + ':' + #p0")
     String load(String id);
   }
 }

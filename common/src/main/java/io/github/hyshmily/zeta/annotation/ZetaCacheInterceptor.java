@@ -795,7 +795,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     private @Nullable Thread invocationThread;
     private @Nullable MethodInvocation chain;
     private @Nullable ZetaEvaluationContext foregroundContext;
-    private PlanResolver.@Nullable InvocableMethod invocable;
+    private volatile PlanResolver.@Nullable InvocableMethod invocable;
 
     /**
      * Creates a loader bound to one foreground read invocation and its snapshotted arguments.

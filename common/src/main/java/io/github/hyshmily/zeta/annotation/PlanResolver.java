@@ -44,13 +44,11 @@ import org.springframework.aop.framework.AopProxyUtils;
 import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
-import org.springframework.context.expression.BeanFactoryResolver;
 import org.springframework.core.*;
 import org.springframework.core.annotation.AnnotationFilter;
 import org.springframework.core.annotation.MergedAnnotation;
 import org.springframework.core.annotation.MergedAnnotations;
 import org.springframework.core.annotation.RepeatableContainers;
-import org.springframework.expression.BeanResolver;
 import org.springframework.expression.spel.SpelCompilerMode;
 import org.springframework.expression.spel.SpelParserConfiguration;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
@@ -109,8 +107,6 @@ public final class PlanResolver {
   /** Resolved key-format registry, falling back to a TYPED-only instance when absent. */
   private volatile @Nullable NamespaceKeys keys;
 
-  private final @Nullable BeanResolver beanResolver;
-
   /**
    * SpEL parser in {@link SpelCompilerMode#MIXED} mode, bound to the bean factory's class loader
    * (or the default class loader when none is configured).
@@ -150,9 +146,8 @@ public final class PlanResolver {
    * Creates a standalone resolver with no namespace registries: plans are built and validated, no
    * contracts are published, and every namespace uses {@link KeyFormat#TYPED}.
    *
-   * @param beanFactory the bean factory backing {@code @beanName} SpEL and, when it is a
-   *                    {@link ConfigurableBeanFactory}, {@code ${...}} placeholders; may be
-   *                    {@code null} to disable both
+   * @param beanFactory the bean factory backing {@code ${...}} placeholders when it is a
+   *                    {@link ConfigurableBeanFactory}; may be {@code null} to disable them
    * @throws IllegalStateException if no class loader is available for SpEL
    */
   public PlanResolver(@Nullable BeanFactory beanFactory) {
@@ -162,8 +157,8 @@ public final class PlanResolver {
   /**
    * Creates a plan resolver with lazy namespace registries.
    *
-   * @param beanFactory the bean factory backing {@code @beanName} SpEL and {@code ${...}}
-   *                    placeholders; may be {@code null} to disable both
+   * @param beanFactory the bean factory backing {@code ${...}} placeholders when it is a
+   *                    {@link ConfigurableBeanFactory}; may be {@code null} to disable them
    * @param contracts   supplier returning the registry for namespace TTL and warming contracts, or
    *                    supplying {@code null} to disable contract publication
    * @param keys        supplier returning the plan-time key-format registry, or supplying
@@ -178,10 +173,9 @@ public final class PlanResolver {
     this.contractsSupplier = contracts;
     this.keysSupplier = keys;
     this.beanFactory = beanFactory instanceof ConfigurableBeanFactory configurable ? configurable : null;
-    this.beanResolver = beanFactory == null ? null : new BeanFactoryResolver(beanFactory);
     ClassLoader classLoader = resolveClassLoader(this.beanFactory);
     this.parser = new SpelExpressionParser(new SpelParserConfiguration(SpelCompilerMode.MIXED, classLoader));
-    this.expressionSupport = new ZetaEvaluationContext.ExpressionSupport(classLoader);
+    this.expressionSupport = new ZetaEvaluationContext.ExpressionSupport();
   }
 
   /**
@@ -260,7 +254,6 @@ public final class PlanResolver {
       plan.specific(),
       args,
       plan.bindings(),
-      beanResolver,
       expressionSupport,
       plan.needsRoot()
     );
@@ -557,16 +550,28 @@ public final class PlanResolver {
    * @return the published {@link PlanTable}
    */
   private PlanTable scanUnderLock(Class<?> receiverClass, Set<Class<?>> roots) {
-    Object lock = scanLocks.computeIfAbsent(receiverClass, key -> new Object());
-    synchronized (lock) {
-      try {
-        PlanTable existing = classPlans.get(receiverClass);
-        if (existing != null) {
-          return existing;
+    while (true) {
+      Object lock = scanLocks.computeIfAbsent(receiverClass, key -> new Object());
+      synchronized (lock) {
+        if (scanLocks.get(receiverClass) != lock) {
+          // Another scan finished and dropped this lock while this thread was waiting for it, so a
+          // second lock now owns the class. Publishing here would scan the same class twice and
+          // race the first scan's warm-spec and key-format publication.
+          PlanTable existing = classPlans.get(receiverClass);
+          if (existing != null) {
+            return existing;
+          }
+          continue;
         }
-        return register(receiverClass, receiverClass, scanRoots(roots));
-      } finally {
-        scanLocks.remove(receiverClass, lock);
+        try {
+          PlanTable existing = classPlans.get(receiverClass);
+          if (existing != null) {
+            return existing;
+          }
+          return register(receiverClass, receiverClass, scanRoots(roots));
+        } finally {
+          scanLocks.remove(receiverClass, lock);
+        }
       }
     }
   }
@@ -646,10 +651,7 @@ public final class PlanResolver {
     BuiltPlans built = buildPlansForGroups(roots, groups, keyStaging);
     // Nothing is published until every group in this scan has validated: when a later method fails,
     // an earlier method's TTL, trigger or key-format declaration must not survive in the registry.
-    commitScanState(built.warmed(), keyStaging);
-    for (PendingContract contract : built.contracts()) {
-      registerContract(contract.prefix(), contract.hard(), contract.soft(), contract.prewarm(), contract.keepWarm());
-    }
+    commitScanState(built.warmed(), keyStaging, built.contracts());
     return Map.copyOf(built.resolved());
   }
 
@@ -824,21 +826,35 @@ public final class PlanResolver {
   }
 
   /**
-   * Publishes one scan's warm specifications and key-format declarations as one step: the batch is
-   * first validated against itself and the loaders already published, then the key-format staging is
-   * committed, and only then are the warm specs merged. A commit failure therefore leaves neither a
-   * warm loader nor a namespace format behind, which is the publication contract the scan guard
-   * promises. The lock order is {@code warmSpecs} → {@code NamespaceKeys}; no path takes them in the
-   * other order.
+   * Publishes one scan's warm specifications, key-format declarations and namespace contracts as
+   * one step: the batch is first validated against itself and the loaders already published, then
+   * the key-format staging is committed — validating every staged format and running the contract
+   * publication inside the same critical section — and only then are the warm specs merged. A
+   * commit failure therefore leaves neither a warm loader, a namespace format nor a contract
+   * behind, which is the publication contract the scan guard promises. The lock order is
+   * {@code warmSpecs} → {@code NamespaceKeys} → {@code NamespacePolicyRegistry}; no path takes them
+   * in the other order, and the registry lookup itself runs before any of them.
    *
    * @param warmed     the warm specifications collected from one scan
    * @param keyStaging the same scan's provisional key-format declarations
-   * @throws IllegalStateException if two distinct loaders claim the same physical namespace or the
-   *                               key-format commit fails
+   * @param contracts  the namespace contracts awaiting publication
+   * @throws IllegalStateException if two distinct loaders claim the same physical namespace, the
+   *                               key-format commit fails, or two contracts disagree
    */
-  private void commitScanState(List<WarmSpec> warmed, NamespaceKeys.Staging keyStaging) {
+  private void commitScanState(
+    List<WarmSpec> warmed,
+    NamespaceKeys.Staging keyStaging,
+    List<PendingContract> contracts
+  ) {
+    // Resolved before any monitor is taken: the supplier can ask the bean factory for the engine,
+    // and Spring holds its singleton lock while creating that bean. Taking the PlanResolver or
+    // warm-spec monitor first and then waiting for the factory is the AB-BA pair that stalls
+    // startup, so the registry is looked up on the caller's plain stack.
+    NamespacePolicyRegistry registry = contracts.isEmpty() ? null : contracts();
+    Runnable publishContracts =
+      registry == null ? () -> {} : () -> registry.registerAnnotatedNamespaces(toDeclarations(contracts));
     if (warmed.isEmpty()) {
-      keyStaging.commit();
+      keyStaging.commit(publishContracts);
       return;
     }
     synchronized (warmSpecs) {
@@ -866,7 +882,7 @@ public final class PlanResolver {
         }
         batch.merge(prefix, spec, PlanResolver::moreSpecificWarmSpec);
       }
-      keyStaging.commit();
+      keyStaging.commit(publishContracts);
       batch.forEach((prefix, spec) -> warmSpecs.merge(prefix, spec, PlanResolver::moreSpecificWarmSpec));
     }
   }
@@ -1514,34 +1530,31 @@ public final class PlanResolver {
   }
 
   /**
-   * Publishes one namespace's TTL and warming contract to the registry when a registry is bound.
+   * Converts one scan's pending contracts to the registry's declaration shape.
    *
-   * @param namespace the physical namespace prefix
-   * @param hard      the resolved hard TTL
-   * @param soft      the resolved soft TTL
-   * @param prewarm   the effective prewarm trigger, or {@code null}
-   * @param keepWarm  the effective keep-warm trigger, or {@code null}
+   * <p>A contract is constant only when both TTL attributes folded to a constant; a dynamic one has
+   * no static baseline to publish and is marked dynamic so a cold prewarm is refused instead of
+   * guessed.
+   *
+   * @param contracts the scan's pending contracts
+   * @return the declarations, in scan order
    */
-  private void registerContract(
-    String namespace,
-    CachePlan.Ttl hard,
-    CachePlan.Ttl soft,
-    @Nullable HeatTrigger prewarm,
-    @Nullable HeatTrigger keepWarm
-  ) {
-    NamespacePolicyRegistry registry = contracts();
-    if (registry == null) {
-      return;
+  private static List<NamespacePolicyRegistry.AnnotatedDeclaration> toDeclarations(List<PendingContract> contracts) {
+    List<NamespacePolicyRegistry.AnnotatedDeclaration> declarations = new ArrayList<>(contracts.size());
+    for (PendingContract contract : contracts) {
+      boolean constant = contract.hard().isConstant() && contract.soft().isConstant();
+      declarations.add(
+        new NamespacePolicyRegistry.AnnotatedDeclaration(
+          contract.prefix(),
+          constant ? contract.hard().evaluate(null) : 0L,
+          constant ? contract.soft().evaluate(null) : 0L,
+          !constant,
+          contract.prewarm(),
+          contract.keepWarm()
+        )
+      );
     }
-    boolean constant = hard.isConstant() && soft.isConstant();
-    registry.registerAnnotatedNamespace(
-      namespace,
-      constant ? hard.evaluate(null) : 0L,
-      constant ? soft.evaluate(null) : 0L,
-      !constant,
-      prewarm,
-      keepWarm
-    );
+    return declarations;
   }
 
   /**
@@ -2671,9 +2684,14 @@ public final class PlanResolver {
      * @return the resolved {@link CachePlan.Ttl}
      */
     private CachePlan.Ttl ttl(String role, @Nullable String raw, boolean resultAllowed, boolean disableAllowed) {
+      if (raw != null && raw.contains("${")) {
+        // A resolved placeholder is data: the attribute author wrote a property key, not SpEL, so
+        // the value must already be an integer literal and is never compiled as expression source.
+        return CachePlan.Ttl.ofLiteral(role, resolvePlaceholders(role, raw, specific), specific, disableAllowed);
+      }
       return CachePlan.Ttl.of(
         role,
-        resolvePlaceholders(role, raw, specific),
+        raw,
         parser,
         expressionSupport.emptyContext(),
         specific,

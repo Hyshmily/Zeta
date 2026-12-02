@@ -159,15 +159,17 @@ public final class NamespaceKeys {
     if (!pin && explicit == null) {
       return existing != null ? existing : new Entry(new KeyEncoding(namespace, defaultFormat), Origin.UNPINNED);
     }
-    KeyFormat target = explicit != null
-      ? explicit
-      : existing != null && existing.origin() == Origin.CONFIGURED
-        ? existing.encoding().format()
-        : defaultFormat;
+    KeyFormat target =
+      explicit != null
+        ? explicit
+        : existing != null && existing.origin() == Origin.CONFIGURED
+          ? existing.encoding().format()
+          : defaultFormat;
     if (existing == null || existing.origin() == Origin.UNPINNED) {
-      KeyEncoding encoding = existing != null && existing.encoding().format() == target
-        ? existing.encoding()
-        : new KeyEncoding(namespace, target);
+      KeyEncoding encoding =
+        existing != null && existing.encoding().format() == target
+          ? existing.encoding()
+          : new KeyEncoding(namespace, target);
       return new Entry(encoding, Origin.ANNOTATED);
     }
     if (existing.encoding().format() != target) {
@@ -192,9 +194,10 @@ public final class NamespaceKeys {
       return existing.origin() == Origin.UNPINNED ? new Entry(existing.encoding(), Origin.ANNOTATED) : existing;
     }
     if (existing == null || existing.origin() == Origin.UNPINNED) {
-      KeyEncoding encoding = existing != null && existing.encoding().format() == requested
-        ? existing.encoding()
-        : new KeyEncoding(namespace, requested);
+      KeyEncoding encoding =
+        existing != null && existing.encoding().format() == requested
+          ? existing.encoding()
+          : new KeyEncoding(namespace, requested);
       return new Entry(encoding, Origin.CONFIGURED);
     }
     if (existing.encoding().format() != requested) {
@@ -215,12 +218,7 @@ public final class NamespaceKeys {
     );
   }
 
-  private static IllegalStateException drifted(
-    String namespace,
-    KeyFormat committed,
-    KeyFormat staged,
-    Method method
-  ) {
+  private static IllegalStateException drifted(String namespace, KeyFormat committed, KeyFormat staged, Method method) {
     return new IllegalStateException(
       "namespace '" +
         namespace +
@@ -298,7 +296,26 @@ public final class NamespaceKeys {
      *                               key format
      */
     public void commit() {
+      commit(() -> {});
+    }
+
+    /**
+     * Publishes every staged declaration under one lock, running {@code afterValidated} between the
+     * validation pass and the publication.
+     *
+     * <p>The callback publishes the same scan's namespace contracts. It runs after every staged
+     * format has been validated against the committed registry — so a format conflict aborts before
+     * any contract is recorded — and before {@code byName} is updated, so a key can never resolve to
+     * a format whose contract is still missing. A scan with nothing staged still runs the callback:
+     * the contracts and the table are two independent publications of one scan.
+     *
+     * @param afterValidated the publication to run inside the same critical section
+     * @throws IllegalStateException when a concurrent registration changed a pinned namespace's
+     *                               key format, or the callback rejects a declaration
+     */
+    public void commit(Runnable afterValidated) {
       if (staged.isEmpty()) {
+        afterValidated.run();
         return;
       }
       synchronized (NamespaceKeys.this) {
@@ -315,15 +332,11 @@ public final class NamespaceKeys {
           );
 
           if (pending.pinned() && next.encoding().format() != pending.entry().encoding().format()) {
-            throw drifted(
-              namespace,
-              next.encoding().format(),
-              pending.entry().encoding().format(),
-              pending.method()
-            );
+            throw drifted(namespace, next.encoding().format(), pending.entry().encoding().format(), pending.method());
           }
           resolved.put(namespace, next);
         }
+        afterValidated.run();
         byName.putAll(resolved);
       }
     }

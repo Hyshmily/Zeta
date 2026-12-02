@@ -19,13 +19,12 @@ import io.github.hyshmily.zeta.annotation.support.KeyEncoding;
 import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.util.Internal;
-import org.jspecify.annotations.Nullable;
-import org.springframework.util.ClassUtils;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
+import org.jspecify.annotations.Nullable;
+import org.springframework.util.ClassUtils;
 
 /**
  * The default {@link WarmRegistry}. It derives the physical prefix from the namespace's resolved
@@ -167,6 +166,11 @@ public final class DefaultWarmRegistry implements WarmRegistry {
     public void register() {
       if (loader == null && prewarm == null && keepWarm == null) {
         throw new IllegalStateException("namespace '" + name + "' declares neither a loader nor a trigger");
+      }
+      if (!raw && loader != null) {
+        // A typed loader is reverse-decoded through its single argument's scalar type; rejecting an
+        // unsupported key type here names the declaration instead of failing on the first warm key.
+        KeyEncoding.ScalarType.require(keyType);
       }
       KeyEncoding encoding = keys.registerProgrammatic(name, format);
       CacheLoader<String, Object> adapted =

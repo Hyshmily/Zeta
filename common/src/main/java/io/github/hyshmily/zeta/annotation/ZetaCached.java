@@ -121,9 +121,8 @@ public @interface ZetaCached {
    * annotation, falling back to the most-specific method when the declaring view
    * has no parameter metadata, so an interface method without metadata still
    * binds by name.
-   * {@code #root.methodName}, {@code #root.method}, {@code #root.target},
-   * {@code #root.targetClass}, {@code #root.args} and
-   * {@code @beanName.method(...)}
+   * {@code #root.methodName}, {@code #root.target},
+   * {@code #root.targetClass} and {@code #root.args}
    * are available. {@code #result} is not: the key is resolved before the body
    * runs.
    *

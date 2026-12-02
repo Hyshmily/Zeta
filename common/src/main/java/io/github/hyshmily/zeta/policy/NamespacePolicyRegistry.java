@@ -26,6 +26,7 @@ import io.github.hyshmily.zeta.util.Merge;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -63,6 +64,8 @@ import org.springframework.util.Assert;
  *
  * <p><b>Thread-safety.</b> Registration happens while beans are being proxied; reads happen on
  * decision, prewarm and scheduler threads. All maps are concurrent and their values immutable.
+ * Writers serialize on one lock: a registration that raced {@link #validateAndFreeze()} would
+ * otherwise land after the snapshot it should have been part of, or observe a half-frozen registry.
  */
 @Internal
 @Slf4j
@@ -76,6 +79,8 @@ public final class NamespacePolicyRegistry {
   }
 
   private final ZetaProperties properties;
+  /** Serializes every writer against the freeze; see the class's thread-safety note. */
+  private final Object writeLock = new Object();
   private final Map<String, AnnotationPolicy> yamlOverrides;
   private final ConcurrentMap<String, AnnotationPolicy> annotations = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, ProgrammaticWarm> programmaticWarms = new ConcurrentHashMap<>();
@@ -120,41 +125,79 @@ public final class NamespacePolicyRegistry {
     @Nullable HeatTrigger prewarm,
     @Nullable HeatTrigger keepWarm
   ) {
-    if (frozen != null) {
-      log.warn("Annotated namespace registered after freeze, ignored: namespace='{}'", displayNamespace(namespace));
-      return;
+    registerAnnotatedNamespaces(
+      List.of(new AnnotatedDeclaration(namespace, hardTtlMs, softTtlMs, dynamicTtl, prewarm, keepWarm))
+    );
+  }
+
+  /**
+   * Registers one scan's annotated declarations as one step: every declaration is merged and
+   * validated first, and the table is updated only when all of them are accepted. A later conflict
+   * therefore leaves no earlier namespace of the same scan behind, which is what keeps the warm
+   * specs, the key formats and the contracts of one scan consistent.
+   *
+   * @param declarations the declarations collected from one scan
+   */
+  public void registerAnnotatedNamespaces(List<AnnotatedDeclaration> declarations) {
+    synchronized (writeLock) {
+      if (frozen != null) {
+        for (AnnotatedDeclaration declaration : declarations) {
+          log.warn(
+            "Annotated namespace registered after freeze, ignored: namespace='{}'",
+            displayNamespace(declaration.namespace())
+          );
+        }
+        return;
+      }
+      Map<String, AnnotationPolicy> staged = new LinkedHashMap<>(declarations.size());
+      for (AnnotatedDeclaration declaration : declarations) {
+        String namespace = declaration.namespace();
+        AnnotationPolicy base = staged.containsKey(namespace) ? staged.get(namespace) : annotations.get(namespace);
+        staged.put(namespace, mergeAnnotated(base, declaration));
+      }
+      annotations.putAll(staged);
     }
-    TtlContract candidateTtl = dynamicTtl
+  }
+
+  /**
+   * Merges one declaration into the policy already recorded for its namespace.
+   *
+   * @param existing  the recorded policy, or {@code null}
+   * @param candidate the declaration being registered
+   * @return the merged policy
+   * @throws IllegalStateException when a warming trigger disagrees
+   */
+  private AnnotationPolicy mergeAnnotated(@Nullable AnnotationPolicy existing, AnnotatedDeclaration candidate) {
+    String namespace = candidate.namespace();
+    TtlContract candidateTtl = candidate.dynamicTtl()
       ? new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), true)
       : new TtlContract(
-          TtlPolicy.resolveHardTtl(hardTtlMs, properties.getHardTtlMs()),
-          TtlPolicy.resolveSoftTtl(softTtlMs, properties.getSoftTtlMs()),
+          TtlPolicy.resolveHardTtl(candidate.hardTtlMs(), properties.getHardTtlMs()),
+          TtlPolicy.resolveSoftTtl(candidate.softTtlMs(), properties.getSoftTtlMs()),
           false
         );
     String display = displayNamespace(namespace);
-    // One compute keeps the triggers and the TTL baseline of a namespace consistent: a conflicting
-    // declaration throws before any part of it is recorded.
-    annotations.compute(namespace, (key, existing) -> {
-      HeatTrigger mergedPrewarm = mergeTrigger(
-        existing == null ? null : existing.prewarm(),
-        prewarm,
-        display,
-        "prewarm"
-      );
-      HeatTrigger mergedKeepWarm = mergeTrigger(
-        existing == null ? null : existing.keepWarm(),
-        keepWarm,
-        display,
-        "keepWarm"
-      );
-      // Declarations are compared by their effective TTL values, so an empty attribute and an
-      // explicit value equal to the global default agree; any real disagreement is dynamic.
-      TtlContract mergedTtl =
-        existing == null || candidateTtl.equals(existing.ttl())
-          ? candidateTtl
-          : new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), true);
-      return new AnnotationPolicy(mergedPrewarm, mergedKeepWarm, mergedTtl, false);
-    });
+    // One computation keeps the triggers and the TTL baseline of a namespace consistent: a
+    // conflicting declaration throws before any part of it is recorded.
+    HeatTrigger mergedPrewarm = mergeTrigger(
+      existing == null ? null : existing.prewarm(),
+      candidate.prewarm(),
+      display,
+      "prewarm"
+    );
+    HeatTrigger mergedKeepWarm = mergeTrigger(
+      existing == null ? null : existing.keepWarm(),
+      candidate.keepWarm(),
+      display,
+      "keepWarm"
+    );
+    // Declarations are compared by their effective TTL values, so an empty attribute and an
+    // explicit value equal to the global default agree; any real disagreement is dynamic.
+    TtlContract mergedTtl =
+      existing == null || candidateTtl.equals(existing.ttl())
+        ? candidateTtl
+        : new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), true);
+    return new AnnotationPolicy(mergedPrewarm, mergedKeepWarm, mergedTtl, false);
   }
 
   /**
@@ -174,31 +217,34 @@ public final class NamespacePolicyRegistry {
     @Nullable CacheLoader<String, ?> loader
   ) {
     Assert.isTrue(CacheKeysPolicy.hasTrailingDelimiter(namespace), "namespace must end with a key delimiter");
-    assertNotFrozen("register namespace '" + displayNamespace(namespace) + "'");
-    programmaticWarms.compute(namespace, (key, existing) -> {
-      if (existing == null) {
-        return new ProgrammaticWarm(prewarm, keepWarm, loader);
-      }
-      if (existing.loader() != null && loader != null) {
-        throw new IllegalStateException(
-          "namespace '" + key + "' already has a background loader; keep one registration"
+    synchronized (writeLock) {
+      assertNotFrozen("register namespace '" + displayNamespace(namespace) + "'");
+      String display = displayNamespace(namespace);
+      programmaticWarms.compute(namespace, (key, existing) -> {
+        if (existing == null) {
+          return new ProgrammaticWarm(prewarm, keepWarm, loader);
+        }
+        if (existing.loader() != null && loader != null) {
+          throw new IllegalStateException(
+            "namespace '" + display + "' already has a background loader; keep one registration"
+          );
+        }
+        return new ProgrammaticWarm(
+          mergeTrigger(existing.prewarm(), prewarm, display, "prewarm"),
+          mergeTrigger(existing.keepWarm(), keepWarm, display, "keepWarm"),
+          loader != null ? loader : existing.loader()
+        );
+      });
+      AnnotationPolicy override = yamlOverrides.get(namespace);
+      if (
+        override != null &&
+        ((prewarm != null && override.prewarm() != null) || (keepWarm != null && override.keepWarm() != null))
+      ) {
+        log.warn(
+          "YAML warm override shadows the programmatic registration for namespace '{}'; the override wins",
+          display
         );
       }
-      return new ProgrammaticWarm(
-        mergeTrigger(existing.prewarm(), prewarm, key, "prewarm"),
-        mergeTrigger(existing.keepWarm(), keepWarm, key, "keepWarm"),
-        loader != null ? loader : existing.loader()
-      );
-    });
-    AnnotationPolicy override = yamlOverrides.get(namespace);
-    if (
-      override != null &&
-      ((prewarm != null && override.prewarm() != null) || (keepWarm != null && override.keepWarm() != null))
-    ) {
-      log.warn(
-        "YAML warm override shadows the programmatic registration for namespace '{}'; the override wins",
-        displayNamespace(namespace)
-      );
     }
   }
 
@@ -210,12 +256,14 @@ public final class NamespacePolicyRegistry {
    *                               already registered
    */
   public void setFallbackLoader(@Nullable CacheLoader<String, Object> loader) {
-    assertNotFrozen("set the fallback loader");
-    Assert.isTrue(
-      fallbackLoader == null || loader == null,
-      "a fallback loader is already registered; keep one registration"
-    );
-    this.fallbackLoader = loader;
+    synchronized (writeLock) {
+      assertNotFrozen("set the fallback loader");
+      Assert.isTrue(
+        fallbackLoader == null || loader == null,
+        "a fallback loader is already registered; keep one registration"
+      );
+      this.fallbackLoader = loader;
+    }
   }
 
   /**
@@ -229,6 +277,13 @@ public final class NamespacePolicyRegistry {
    *                               has no loader, or a prewarm has no static TTL
    */
   public void validateAndFreeze() {
+    synchronized (writeLock) {
+      freezeLocked();
+    }
+  }
+
+  /** Validates and publishes the snapshot; the caller holds {@link #writeLock}. */
+  private void freezeLocked() {
     if (frozen != null) {
       return;
     }
@@ -456,6 +511,25 @@ public final class NamespacePolicyRegistry {
       throw new IllegalStateException("NamespacePolicyRegistry is already frozen; cannot " + action);
     }
   }
+
+  /**
+   * One annotated method's resolved declaration, in the shape the registry stores.
+   *
+   * @param namespace  the physical namespace prefix (ends with the delimiter)
+   * @param hardTtlMs  declared hard TTL ({@code 0}/{@code -1} = inherit)
+   * @param softTtlMs  declared soft TTL ({@code 0} = inherit, {@code -1} = disabled)
+   * @param dynamicTtl whether a TTL attribute is evaluated per call
+   * @param prewarm    declared prewarm trigger, or {@code null}
+   * @param keepWarm   declared keep-warm trigger, or {@code null}
+   */
+  public record AnnotatedDeclaration(
+    String namespace,
+    long hardTtlMs,
+    long softTtlMs,
+    boolean dynamicTtl,
+    @Nullable HeatTrigger prewarm,
+    @Nullable HeatTrigger keepWarm
+  ) {}
 
   /** The same logical namespace under the other physical delimiter, or {@code null}. */
   private static @Nullable String alternateDelimiter(String namespace) {

@@ -408,6 +408,20 @@ class CompiledExpressionTest {
   }
 
   @Test
+  @DisplayName("type, constructor and bean references are rejected at resolution")
+  void forbiddenAstNodesAreRejected() {
+    assertThatThrownBy(() -> compiled("@cacheConfig"))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("Forbidden SpEL AST node: BeanReference");
+    assertThatThrownBy(() -> compiled("T(java.lang.Math).abs(-1)"))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("Forbidden SpEL AST node: TypeReference");
+    assertThatThrownBy(() -> compiled("new java.math.BigDecimal('1')"))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("Forbidden SpEL AST node: ConstructorReference");
+  }
+
+  @Test
   @DisplayName("only an AST of literals and operators is a pure constant")
   void pureConstantClassification() {
     assertThat(compiled("1 + 1").isPureConstant()).isTrue();
@@ -415,9 +429,6 @@ class CompiledExpressionTest {
     assertThat(compiled("true ? 'a' : 'b'").isPureConstant()).isTrue();
     assertThat(compiled("#p0").isPureConstant()).isFalse();
     assertThat(compiled("#root.args[0]").isPureConstant()).isFalse();
-    assertThat(compiled("@cacheConfig").isPureConstant()).isFalse();
-    assertThat(compiled("T(java.lang.Math).abs(-1)").isPureConstant()).isFalse();
-    assertThat(compiled("new java.math.BigDecimal('1')").isPureConstant()).isFalse();
     assertThat(compiled("'abc'.length()").isPureConstant()).isFalse();
     assertThat(CompiledExpression.ABSENT.isPureConstant()).isFalse();
   }
@@ -440,7 +451,7 @@ class CompiledExpressionTest {
     assertThat(context).isSameAs(SUPPORT.emptyContext());
     assertThatThrownBy(() -> context.setVariable("x", 1)).isInstanceOf(UnsupportedOperationException.class);
     assertThat(context.lookupVariable("x")).isNull();
-    assertThat(compiled("T(java.lang.String).valueOf(1)").getValue(null)).isEqualTo("1");
+    assertThat(compiled("1 + 1").getValue(null)).isEqualTo(2);
   }
 
   @Test

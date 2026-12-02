@@ -42,56 +42,54 @@ class CachePlanTest {
   private static final SpelExpressionParser PARSER = new SpelExpressionParser();
 
   @Test
-  @DisplayName("a BigInteger below Long.MIN_VALUE fails instead of wrapping to a positive TTL")
-  void negativeBigIntegerIsRejected() {
-    CachePlan.Ttl ttl = ttl(
-      "hardTtl",
-      "new java.math.BigInteger('-18446744073709551615')",
-      method("oneArg", String.class),
-      false
-    );
+  @DisplayName("a constructor reference is rejected at resolution, not evaluated")
+  void constructorReferenceIsRejected() {
+    Method method = method("noArgs");
 
-    assertThatThrownBy(() -> ttl.evaluate(null))
+    assertThatThrownBy(() -> ttl("hardTtl", "new java.math.BigInteger('1')", method, false))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("exceeds the long range");
+      .hasMessageContaining("Forbidden SpEL AST node: ConstructorReference");
   }
 
   @Test
-  @DisplayName("a BigInteger that maps to -1 after wrapping never reaches the disable sentinel")
-  void negativeBigIntegerNeverDisablesASoftWindow() {
-    CachePlan.Ttl ttl = ttl("softTtl", "new java.math.BigInteger('-18446744073709551617')", method("noArgs"), true);
+  @DisplayName("a constructor reference in a soft TTL is rejected before any sentinel is decided")
+  void constructorReferenceCannotReachTheDisableSentinel() {
+    Method method = method("noArgs");
 
-    assertThatThrownBy(() -> ttl.evaluate(null))
+    assertThatThrownBy(() -> ttl("softTtl", "new java.math.BigDecimal('-1')", method, true))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("exceeds the long range");
+      .hasMessageContaining("Forbidden SpEL AST node: ConstructorReference");
   }
 
   @Test
-  @DisplayName("a BigDecimal above Long.MAX_VALUE fails instead of keeping its low 64 bits")
-  void outOfRangeBigDecimalIsRejected() {
-    CachePlan.Ttl ttl = ttl("hardTtl", "new java.math.BigDecimal('18446744073709551617')", method("noArgs"), false);
+  @DisplayName("a type reference is rejected at resolution, not evaluated lazily")
+  void typeReferenceIsRejected() {
+    Method method = method("noArgs");
 
-    assertThatThrownBy(() -> ttl.evaluate(null))
+    assertThatThrownBy(() -> ttl("hardTtl", "T(java.lang.Math).abs(-60000)", method, false))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("within the long range");
+      .hasMessageContaining("Forbidden SpEL AST node: TypeReference");
   }
 
   @Test
-  @DisplayName("a BigDecimal with a zero fraction is still an integral TTL")
-  void integralBigDecimalIsAccepted() {
-    CachePlan.Ttl ttl = ttl("hardTtl", "new java.math.BigDecimal('60000.0')", method("noArgs"), false);
+  @DisplayName("a type reference in a key is rejected before the key is resolved")
+  void typeReferenceKeyIsRejected() {
+    Method method = method("noArgs");
 
-    assertThat(ttl.evaluate(null)).isEqualTo(60_000L);
+    assertThatThrownBy(() -> compiled("T(java.lang.Math).max(1, 2)", method))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("Forbidden SpEL AST node: TypeReference");
   }
 
   @Test
-  @DisplayName("a negative BigDecimal -1 keeps the disable sentinel it spells")
-  void negativeOneBigDecimalKeepsTheSentinel() {
-    CachePlan.Ttl enabled = ttl("softTtl", "new java.math.BigDecimal('-1')", method("noArgs"), true);
-    CachePlan.Ttl disabled = ttl("hardTtl", "new java.math.BigDecimal('-1')", method("noArgs"), false);
+  @DisplayName("a constant key folds without a per-invocation context")
+  void constantKeyNeedsNoContext() {
+    Method method = method("noArgs");
+    CachePlan.Key key = CachePlan.Key.of(encoding(method), method, compiled("1 + 1", method), bindings(method));
 
-    assertThat(enabled.evaluate(null)).isEqualTo(-1L);
-    assertThat(disabled.evaluate(null)).isZero();
+    assertThat(key).isInstanceOf(CachePlan.Key.Constant.class);
+    assertThat(key.needsContext()).isFalse();
+    assertThat(key.resolve(new Object[0], null)).isEqualTo("users\u0000[I:2]");
   }
 
   @Test
@@ -124,32 +122,6 @@ class CachePlanTest {
       .hasMessageContaining("hardTtl")
       .hasMessageContaining("cannot be evaluated at startup")
       .hasMessageContaining(method.toString());
-  }
-
-  @Test
-  @DisplayName("a type reference is not a constant, so it stays lazily evaluated")
-  void typeReferenceStaysLazy() {
-    CachePlan.Ttl ttl = ttl("hardTtl", "T(java.lang.Math).abs(-60000)", method("noArgs"), false);
-
-    assertThat(ttl.isConstant()).isFalse();
-    assertThat(ttl.needsContext()).isFalse();
-    assertThat(ttl.evaluate(null)).isEqualTo(60_000L);
-  }
-
-  @Test
-  @DisplayName("a type-reference key needs no per-invocation context")
-  void typeReferenceKeyNeedsNoContext() {
-    Method method = method("noArgs");
-    CachePlan.Key key = CachePlan.Key.of(
-      encoding(method),
-      method,
-      compiled("T(java.lang.Math).max(1, 2)", method),
-      bindings(method)
-    );
-
-    assertThat(key).isInstanceOf(CachePlan.Key.Expression.class);
-    assertThat(key.needsContext()).isFalse();
-    assertThat(key.resolve(new Object[0], null)).isEqualTo("users\u0000[I:2]");
   }
 
   @Test

@@ -80,7 +80,7 @@ class ZetaEvaluationContextTest {
   }
 
   private ZetaEvaluationContext context(Method method, Object[] args, ZetaEvaluationContext.ExpressionSupport support) {
-    return ZetaEvaluationContext.create(target, Fixture.class, method, args, bindings(method), null, support, true);
+    return ZetaEvaluationContext.create(target, Fixture.class, method, args, bindings(method), support, true);
   }
 
   private static ZetaEvaluationContext.Root root(ZetaEvaluationContext context) {
@@ -92,12 +92,14 @@ class ZetaEvaluationContextTest {
   }
 
   @Test
-  @DisplayName("#root exposes methodName, method, args, target and targetClass")
+  @DisplayName("#root exposes methodName, args, target and targetClass but not the Method object")
   void rootExposesTheInvocation() {
     ZetaEvaluationContext context = context();
 
     assertThat(parser.parseExpression("#root.methodName").getValue(context)).isEqualTo("find");
-    assertThat(parser.parseExpression("#root.method").getValue(context)).isSameAs(method);
+    assertThatThrownBy(() -> parser.parseExpression("#root.method").getValue(context))
+      .isInstanceOf(org.springframework.expression.spel.SpelEvaluationException.class)
+      .hasMessageContaining("method");
     assertThat(parser.parseExpression("#root.args[0]").getValue(context)).isEqualTo("ACME");
     assertThat(parser.parseExpression("#root.args[1]").getValue(context)).isEqualTo(7);
     assertThat(parser.parseExpression("#root.target").getValue(context)).isSameAs(target);
@@ -143,7 +145,6 @@ class ZetaEvaluationContextTest {
       method,
       arguments,
       bindings(method),
-      null,
       support,
       false
     );
@@ -281,7 +282,6 @@ class ZetaEvaluationContextTest {
       join,
       args,
       ParameterBindings.of(Fixture.class, join, names),
-      null,
       support,
       true
     );

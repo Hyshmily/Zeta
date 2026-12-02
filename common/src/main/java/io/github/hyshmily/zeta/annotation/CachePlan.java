@@ -45,7 +45,7 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
  * interceptor owns the per-invocation orchestration and the evaluation context.
  */
 sealed interface CachePlan {
-  /** The group's most-specific method: {@code #root.method} and the reflective refresh. */
+  /** The group's most-specific method: the reflective refresh target and {@code #root.methodName}. */
   Method specific();
 
   /** The plan's parameter slot table, built once at resolution. */
@@ -1013,17 +1013,9 @@ sealed interface CachePlan {
       if (literal == null || literal.isEmpty()) {
         return new Constant(0L);
       }
-      String numeric =
-        literal.endsWith("L") || literal.endsWith("l") ? literal.substring(0, literal.length() - 1) : literal;
-      if (isDigits(numeric)) {
-        try {
-          return constant(role, Long.parseLong(numeric), literal, method, disableAllowed);
-        } catch (NumberFormatException overflow) {
-          throw new IllegalStateException(
-            role + " literal '" + literal + "' on " + method + " exceeds the long range",
-            overflow
-          );
-        }
+      Ttl parsedLiteral = tryParseLiteral(role, literal, method, disableAllowed);
+      if (parsedLiteral != null) {
+        return parsedLiteral;
       }
       CompiledExpression compiled = CompiledExpression.of(
         literal,
@@ -1038,6 +1030,62 @@ sealed interface CachePlan {
         return new Dynamic(compiled, role, method, disableAllowed);
       }
       return new Constant(fold(role, literal, method, compiled, disableAllowed));
+    }
+
+    /**
+     * Resolves an attribute whose {@code ${...}} placeholder already produced its text.
+     *
+     * <p>The resolved value is data, not expression source: only an optionally signed integer
+     * literal (with an optional {@code L} suffix) is accepted, and anything else fails startup with
+     * the role and method. Compiling it instead would let a configuration value such as
+     * {@code "1/0"} or {@code "T(java.lang.Runtime)"} run as code the annotation author never wrote.
+     *
+     * @param role           the attribute role for diagnostics
+     * @param raw            the resolved text, or {@code null}
+     * @param method         the annotated method
+     * @param disableAllowed whether {@code -1} keeps its disable meaning
+     * @return the constant TTL; {@code 0} when the text is absent
+     * @throws IllegalStateException when the text is not an integer millisecond literal
+     */
+    static Ttl ofLiteral(String role, @Nullable String raw, Method method, boolean disableAllowed) {
+      String literal = raw == null ? null : raw.strip();
+      if (literal == null || literal.isEmpty()) {
+        return new Constant(0L);
+      }
+      Ttl parsed = tryParseLiteral(role, literal, method, disableAllowed);
+      if (parsed != null) {
+        return parsed;
+      }
+      throw new IllegalStateException(
+        role +
+          " placeholder resolved to '" +
+          literal +
+          "' on " +
+          method +
+          ", which is not an integer millisecond literal"
+      );
+    }
+
+    /**
+     * Parses an optionally signed integer literal with an optional {@code L} suffix.
+     *
+     * @return the constant TTL, or {@code null} when the text is not a numeric literal
+     * @throws IllegalStateException when the literal is numeric but outside the {@code long} range
+     */
+    private static @Nullable Ttl tryParseLiteral(String role, String literal, Method method, boolean disableAllowed) {
+      String numeric =
+        literal.endsWith("L") || literal.endsWith("l") ? literal.substring(0, literal.length() - 1) : literal;
+      if (!isDigits(numeric)) {
+        return null;
+      }
+      try {
+        return constant(role, Long.parseLong(numeric), literal, method, disableAllowed);
+      } catch (NumberFormatException overflow) {
+        throw new IllegalStateException(
+          role + " literal '" + literal + "' on " + method + " exceeds the long range",
+          overflow
+        );
+      }
     }
 
     /**
