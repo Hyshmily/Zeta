@@ -1177,13 +1177,19 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // against. One volatile read instead of two also drops a per-miss
     // acquire on weak memory models (AArch64: ldar → ldr for the cached
     // local); a no-op on x86 (TSO).
-    Reservoir res = reservoir;
-    ConcurrentHashMap<String, LongAdder> table = res.map;
-    LongAdder cell = table.get(key);
-    if (cell != null) {
-      cell.add(delta);
-    } else {
-      coldInsert(res, table, key, delta, h);
+    for (;;) {
+      Reservoir res = reservoir;
+      ConcurrentHashMap<String, LongAdder> table = res.map;
+      LongAdder cell = table.get(key);
+      if (cell != null) {
+        cell.add(delta);
+        return;
+      }
+      if (coldInsert(res, table, key, delta, h)) {
+        return;
+      }
+      // The reservoir retired between the read and the insert: the rotation has already snapshotted
+      // that table, so this count would be lost. Retry against the fresh one instead.
     }
   }
 
@@ -1197,8 +1203,10 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @param key   the absent key
    * @param delta the count to insert
    * @param h     the avalanched key hash
+   * @return {@code true} when the record is settled (inserted or dropped at capacity),
+   *         {@code false} when the reservoir retired first and the caller must retry
    */
-  private void coldInsert(Reservoir res, ConcurrentHashMap<String, LongAdder> table, String key, long delta, int h) {
+  private boolean coldInsert(Reservoir res, ConcurrentHashMap<String, LongAdder> table, String key, long delta, int h) {
     // Soft capacity guard: only NEW keys at capacity are dropped — keys
     // already tracked keep counting, so the bound limits memory (key
     // cardinality) without biasing established counters. The guard is paid
@@ -1213,12 +1221,15 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // plus one atomic read, and the unbounded case skips it entirely.
     if (bounded && res.approxSize() >= capacityLimit) {
       coldCapacityDrops.increment();
-      return;
+      return true;
     }
     // (quiescence-gate): only a real insert marks the flag — the capacity
-    // drop above returns first. The ordering (mark before visibility) and
-    // the read-gating live on Reservoir#markColdWrite.
-    res.markColdWrite();
+    // drop above returns first. The mark and the retirement share one word, so a rotation that
+    // retired this reservoir first is reported here instead of letting the insert land in a table
+    // that has already been snapshotted.
+    if (!res.markColdWriteIfActive()) {
+      return false;
+    }
     LongAdder fresh = new LongAdder();
     LongAdder prev = table.putIfAbsent(key, fresh);
     if (prev == null) {
@@ -1227,6 +1238,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     } else {
       prev.add(delta);
     }
+    return true;
   }
 
   /**
@@ -1685,8 +1697,10 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   private Reservoir captureAndReserve() {
     for (;;) {
       Reservoir current = reservoir;
+      // A reservation implies an in-flight merge that may insert, so tryReserve arms the
+      // quiescence mark in the same CAS: the rotation can never retire the table after seeing the
+      // mark clear and before the insert lands.
       if (current.tryReserve()) {
-        current.markColdWrite();
         return current;
       }
     }
@@ -1837,20 +1851,28 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     /** Sign bit of {@link #state}: no new reservation is accepted. */
     private static final int RETIRED_MASK = Integer.MIN_VALUE;
 
+    /**
+     * Quiescence flag inside {@link #state}: a shared-table insert happened this cycle, so the
+     * rotation must wait out its window before snapshotting.
+     */
+    private static final int COLD_WRITE_MASK = 1 << 30;
+
+    /** Live reservation count inside {@link #state}. */
+    private static final int IN_FLIGHT_MASK = COLD_WRITE_MASK - 1;
+
     private static final VarHandle STATE = varHandle(Reservoir.class, "state", int.class);
-    private static final VarHandle COLD_WRITE = varHandle(Reservoir.class, "coldWriteSeen", boolean.class);
     private static final VarHandle APPROX_SIZE = varHandle(Reservoir.class, "approximateSize", long.class);
 
     /** The shared accumulation map for one delivery cycle. */
     final ConcurrentHashMap<String, LongAdder> map;
 
-    /** Reservation count (low 31 bits) plus the retired flag (sign bit); only RMWs touch it. */
+    /**
+     * Packed cycle state: {@code [sign bit | cold-write flag | reservation count]}. Every field of
+     * the rotation protocol lives here so a reservation, a quiescence mark and a retirement are
+     * ordered against each other by one CAS instead of three independent variables.
+     */
     @SuppressWarnings("unused")
     private int state;
-
-    /** Whether a shared-table insert happened this cycle (the quiescence gate). */
-    @SuppressWarnings("unused")
-    private boolean coldWriteSeen;
 
     /** 128B isolation: the sampled estimate write must not share a line with map/state/flag. */
     @SuppressWarnings("unused")
@@ -1885,7 +1907,9 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     boolean tryReserve() {
       int s;
       while ((s = (int) STATE.getOpaque(this)) >= 0) {
-        if (STATE.compareAndSet(this, s, s + 1)) {
+        // A reserved merge may insert into this table, so the reservation arms the quiescence
+        // mark: one CAS decides both, and a later retirement observes it.
+        if (STATE.compareAndSet(this, s, (s + 1) | COLD_WRITE_MASK)) {
           return true;
         }
       }
@@ -1904,19 +1928,35 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
 
     /** @return whether any reserved merge has not settled yet */
     boolean hasInFlight() {
-      return ((int) STATE.getAcquire(this) & Integer.MAX_VALUE) != 0;
+      return ((int) STATE.getAcquire(this) & IN_FLIGHT_MASK) != 0;
     }
 
     /** Mark the quiescence gate (read-gated: only the first mark of a cycle pays a store). */
     void markColdWrite() {
-      if (!(boolean) COLD_WRITE.getOpaque(this)) {
-        COLD_WRITE.setRelease(this, true);
+      if (((int) STATE.getOpaque(this) & COLD_WRITE_MASK) == 0) {
+        STATE.getAndBitwiseOr(this, COLD_WRITE_MASK);
       }
+    }
+
+    /**
+     * Mark the quiescence gate only if this table still accepts inserts.
+     *
+     * <p>The mark and the retirement are the same word, so this either publishes the mark before
+     * the rotation can read it, or reports that the rotation already snapshotted this table.
+     *
+     * @return {@code true} when the caller may insert into this table
+     */
+    boolean markColdWriteIfActive() {
+      int s = (int) STATE.getOpaque(this);
+      if ((s & COLD_WRITE_MASK) != 0) {
+        return (s & RETIRED_MASK) == 0;
+      }
+      return ((int) STATE.getAndBitwiseOr(this, COLD_WRITE_MASK) & RETIRED_MASK) == 0;
     }
 
     /** @return whether a shared-table insert happened this cycle */
     boolean isColdWriteSeen() {
-      return (boolean) COLD_WRITE.getAcquire(this);
+      return ((int) STATE.getAcquire(this) & COLD_WRITE_MASK) != 0;
     }
 
     /** @return the sampled distinct-key estimate of this cycle's table */
@@ -3562,6 +3602,9 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         size = 0;
         lastKey = null;
         prevKey = null;
+        // A pooled map keeps its deliverer request unless it is cleared here: the next owner would
+        // pay a discharge on its very first hot add and lose the map's accumulation every cycle.
+        RESET_REQUESTED.setVolatile(this, false);
         return true;
       } finally {
         lock.unlock();
@@ -3799,10 +3842,23 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * @return the minimum add count a key must earn this window
      */
     int effectiveFloor(long windowMs) {
-      if (positions.floor == QUIET_FLOOR) {
+      return effectiveFloorFor(positions.floor, windowMs);
+    }
+
+    /**
+     * The gate one floor position produces in a tide window of {@code windowMs}. The rounding is
+     * what makes a short tide insensitive to small floor moves: several positions collapse onto the
+     * same gate, so a walk must clear the quantization to be observable.
+     *
+     * @param floor    the floor position in {@link #REF_WINDOW_MS} units
+     * @param windowMs the tide's measured window in milliseconds
+     * @return the minimum add count a key must earn this window
+     */
+    private static int effectiveFloorFor(int floor, long windowMs) {
+      if (floor == QUIET_FLOOR) {
         return QUIET_FLOOR;
       }
-      return Math.max(2, (int) Math.round(positions.floor * (windowMs / REF_WINDOW_MS)));
+      return Math.max(2, (int) Math.round(floor * (windowMs / REF_WINDOW_MS)));
     }
 
     /**
@@ -3975,6 +4031,13 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     private @Nullable Walk walk;
 
     /**
+     * The window the current tide was measured over, in milliseconds; sampled once per
+     * {@link #onTide(TideReading)} so every step prices the gate on the same axis as
+     * {@link #effectiveFloor(long)}.
+     */
+    private long tideWindowMs = Math.round(REF_WINDOW_MS);
+
+    /**
      * Advance the governor by one promoted tide.
      *
      * <p>
@@ -3994,6 +4057,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       double hotColdRatio = reading.hotColdRatio();
       int distinct = reading.distinct();
       long intervalMs = reading.intervalMs();
+      tideWindowMs = Math.max(1L, intervalMs);
 
       ladder.tick(RAISE); // each ladder serves one backoff tide
       ladder.tick(RELEASE);
@@ -4428,36 +4492,86 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     }
 
     /**
-     * One raise step: a boundary above the floor is crossed directly to {@code boundary + 1}, which
-     * jumps the dead zone in one tide; otherwise the stride is priced by the hot/cold density
+     * One raise step: a boundary strictly above the floor is crossed directly to {@code boundary},
+     * which jumps the dead zone in one tide; otherwise the stride is priced by the hot/cold density
      * shortfall — {@code clamp(round(STEP_INITIAL * min(1, -log2(ratio))), 1, STEP_INITIAL)} — so
      * the walk creeps as the ratio approaches the 1.0 gate. A saturated set that is not
      * under-earning by density still creeps one count: the raise's purpose there is to shed the
      * marginal slot, and a walk that can never step would burn a probe and a ladder crash every
      * cycle.
+     *
+     * <p>A boundary equal to the floor is NOT a step: rewriting the same position would return
+     * without consulting the density and saturation fallbacks, so a set sitting exactly on its
+     * cutoff could never move again.
      */
     private void stepRaiseFloor(double hotColdRatio, long boundary, int remain, int hotLimit) {
-      if (boundary >= positions.floor) {
+      int curFloor = positions.floor;
+      int nextFloor = curFloor;
+      if (boundary > curFloor) {
         // Up to the cutoff, never past it: every key tied at the cutoff is a legitimate member the
         // top-k already selected, so excluding the whole tie band would empty the candidate set for
         // one tide (renewal 0, which the flood detector reads as an attack).
-        positions.floor = Math.min(FLOOR_MAX, (int) Math.min(Integer.MAX_VALUE, boundary));
-        return;
-      }
-      if (Double.isFinite(hotColdRatio) && hotColdRatio > 0.0 && hotColdRatio < 1.0) {
+        nextFloor = Math.min(FLOOR_MAX, (int) Math.min(Integer.MAX_VALUE, boundary));
+      } else if (Double.isFinite(hotColdRatio) && hotColdRatio > 0.0 && hotColdRatio < 1.0) {
         double magnitude = -Math.log1p(hotColdRatio - 1.0) * INV_LN_2;
         int stride = Math.max(1, (int) Math.round(STEP_INITIAL * Math.min(1.0, magnitude)));
-        positions.floor = Math.min(FLOOR_MAX, positions.floor + stride);
-        return;
+        nextFloor = Math.min(FLOOR_MAX, curFloor + stride);
+      } else if (remain >= SATURATION_FRACTION * hotLimit) {
+        nextFloor = Math.min(FLOOR_MAX, curFloor + 1);
       }
-      if (remain >= SATURATION_FRACTION * hotLimit) {
-        positions.floor = Math.min(FLOOR_MAX, positions.floor + 1);
-      }
+      positions.floor = clearQuantizationDeadZone(curFloor, nextFloor);
     }
 
     /** The next release position: one noise-priced stride down, clamped at the seed. */
     private int computeNextReleaseStep() {
-      return Math.max(PROMOTION_FLOOR, positions.floor - releaseStride());
+      int curFloor = positions.floor;
+      int nextFloor = Math.max(PROMOTION_FLOOR, curFloor - releaseStride());
+      if (nextFloor <= PROMOTION_FLOOR) {
+        return nextFloor;
+      }
+      int curEffective = effectiveFloorFor(curFloor, tideWindowMs);
+      if (effectiveFloorFor(nextFloor, tideWindowMs) != curEffective) {
+        return nextFloor;
+      }
+      if (curEffective <= effectiveFloorFor(PROMOTION_FLOOR, tideWindowMs)) {
+        // The seed already sits on this gate: no lower position can change it.
+        return PROMOTION_FLOOR;
+      }
+      // Largest position whose gate is strictly below this one: the closed-form inverse of the
+      // rounding in effectiveFloorFor.
+      int maxPrevious = (int) Math.ceil(((curEffective - 0.5) * REF_WINDOW_MS) / Math.max(1L, tideWindowMs)) - 1;
+      if (maxPrevious > PROMOTION_FLOOR && effectiveFloorFor(maxPrevious, tideWindowMs) >= curEffective) {
+        maxPrevious--;
+      }
+      return Math.max(PROMOTION_FLOOR, Math.min(nextFloor, maxPrevious));
+    }
+
+    /**
+     * Lifts a raised position to the smallest one that actually changes the effective floor.
+     *
+     * <p>{@link #effectiveFloorFor(int, long)} rounds {@code floor * window / 500}, so on a short
+     * tide several positions collapse onto the same gate: a one-count raise leaves the gate where
+     * it was, the walk re-tests the identical regime, and the governor reads the raise as a failure
+     * (a 500 ms window collapses every position onto itself, so the raise is a no-op there by
+     * construction). The closed form inverts the rounding, so one step is always a visible step.
+     *
+     * @param curFloor  the position the tide started from
+     * @param nextFloor the position the stride proposed
+     * @return {@code nextFloor}, lifted when it would not move the gate
+     */
+    private int clearQuantizationDeadZone(int curFloor, int nextFloor) {
+      if (nextFloor <= curFloor || nextFloor >= FLOOR_MAX) {
+        return nextFloor;
+      }
+      int curEffective = effectiveFloorFor(curFloor, tideWindowMs);
+      if (effectiveFloorFor(nextFloor, tideWindowMs) != curEffective) {
+        return nextFloor;
+      }
+      int minNext = (int) Math.ceil(((curEffective + 0.5) * REF_WINDOW_MS) / Math.max(1L, tideWindowMs));
+      if (minNext < FLOOR_MAX && effectiveFloorFor(minNext, tideWindowMs) <= curEffective) {
+        minNext++;
+      }
+      return Math.min(FLOOR_MAX, Math.max(nextFloor, minNext));
     }
 
     /**

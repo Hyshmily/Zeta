@@ -114,20 +114,20 @@ class HeavyKeeperTest {
     assertThat(keeper.contains("hot")).isFalse();
 
     Class<?> nodeType = staleMember.getClass();
-    Field fingerprintField = nodeType.getDeclaredField("fp");
-    fingerprintField.setAccessible(true);
-    int fingerprint = (int) fingerprintField.get(staleMember);
+    Field hashField = nodeType.getDeclaredField("hash64");
+    hashField.setAccessible(true);
+    long hash64 = (long) hashField.get(staleMember);
     Method admit = HeavyKeeper.class.getDeclaredMethod(
       "admit",
       String.class,
       long.class,
-      int.class,
+      long.class,
       nodeType,
       boolean.class
     );
     admit.setAccessible(true);
 
-    AddResult result = (AddResult) admit.invoke(keeper, "hot", 150L, fingerprint, staleMember, true);
+    AddResult result = (AddResult) admit.invoke(keeper, "hot", 150L, hash64, staleMember, true);
 
     assertThat(result.isHotKey()).isTrue();
     assertThat(keeper.contains("hot")).as("the ghost member must be re-admitted").isTrue();
@@ -524,10 +524,10 @@ class HeavyKeeperTest {
   @Test
   void bucketIndex_shouldGiveCorrelatedFingerprintsIndependentRows() throws Exception {
     HeavyKeeper hk = new HeavyKeeper(10, 1024, 4, 0.9, 1, 10, 2, false);
-    Method bucketIndex = HeavyKeeper.class.getDeclaredMethod("bucketIndex", int.class, int.class);
+    Method bucketIndex = HeavyKeeper.class.getDeclaredMethod("bucketIndex", long.class, int.class);
     bucketIndex.setAccessible(true);
-    int first = 0x12345678;
-    int second = first ^ 0x400; // same low 10 bits, so row zero collides under the mask
+    long first = 0x12345678L;
+    long second = first ^ 0x400L; // same low 10 bits, so row zero collides under the mask
 
     boolean differsInSomeRow = false;
     for (int row = 0; row < 4 && !differsInSomeRow; row++) {
@@ -573,16 +573,17 @@ class HeavyKeeperTest {
   }
 
   /**
-   * Equal-size collisions at the least protective decay consume the slot, and the newcomer's
-   * estimate is its own {@code delta} — never the evicted occupant's count.
+   * Equal-size collisions at the least protective decay consume the slot, and the newcomer pays
+   * for what it displaced: the slot restarts at the batch's remainder above the occupant's count
+   * (floored at one), never at the evicted occupant's total.
    */
   @Test
-  void collisionWithFullDecay_shouldAdmitStrangerOnItsOwnDelta() {
+  void collisionWithFullDecay_shouldChargeTheStrangerForTheDisplacedCount() {
     HeavyKeeper hk = new HeavyKeeper(3, 1, 1, 1.0, 1, 100, 3, false);
     hk.addDirect("occupant", 4);
     AddResult result = hk.addDirect("stranger", 4);
     assertThat(result.isHotKey()).isTrue();
-    assertThat(memberCount(hk, "stranger")).isEqualTo(4L);
+    assertThat(memberCount(hk, "stranger")).isEqualTo(1L);
   }
 
   /**
@@ -715,16 +716,16 @@ class HeavyKeeperTest {
    * A hard-coded {@code 0} would tell every downstream consumer (expelled
    * drain, stats) that a 25-add key expired identically to an empty one.
    *
-   * <p>Reaching a non-zero departure add requires the fallback path: a larger
-   * batch takes over the member's only sketch row, so the sketch can no longer
-   * see the key and the add halves instead of syncing to the window.
+   * <p>Reaching a non-zero departure add requires the fallback path: a full-decay collision takes
+   * the member's only sketch row over, so the sketch can no longer see the key and the add halves
+   * instead of syncing to the window.
    */
   @Test
   void fading_expelledMember_shouldReportActualCountNotZero() {
-    HeavyKeeper hk = new HeavyKeeper(3, 1, 1, 0.9, 50, 100, 3, false);
+    HeavyKeeper hk = new HeavyKeeper(3, 1, 1, 1.0, 50, 100, 3, false);
     hk.addDirect("fading", 200);
-    // Outweighs the occupant, so the single row changes hands and probeSketch
-    // returns -1 for "fading" from here on.
+    // Full decay: the colliding batch clears the occupant, so the single row changes hands and
+    // probeSketch returns -1 for "fading" from here on.
     hk.addDirect("usurper", 100_000);
     hk.fading(); // 100
     hk.fading(); // 50

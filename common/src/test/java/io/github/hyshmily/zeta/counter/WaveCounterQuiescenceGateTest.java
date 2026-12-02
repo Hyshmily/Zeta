@@ -55,12 +55,25 @@ class WaveCounterQuiescenceGateTest {
     throw new NoSuchFieldException(name);
   }
 
+  /**
+   * A reservoir the rotation already retired refuses the cold-write mark, so the caller retries
+   * against the fresh table instead of inserting into one that has already been snapshotted.
+   */
+  @Test
+  void retiredReservoir_refusesTheColdWriteMark() {
+    WaveCounter.Reservoir res = new WaveCounter.Reservoir();
+    assertThat(res.markColdWriteIfActive()).isTrue();
+    res.retire();
+    assertThat(res.markColdWriteIfActive()).isFalse();
+  }
+
+  /** Reads the quiescence flag, which lives in the reservoir's packed state word (bit 30). */
   private static boolean readFlag(WaveCounter c) {
     try {
       Object reservoir = declaredField(WaveCounter.class, "reservoir").get(c);
-      Field f = reservoir.getClass().getDeclaredField("coldWriteSeen");
-      f.setAccessible(true);
-      return (boolean) f.get(reservoir);
+      Field state = reservoir.getClass().getDeclaredField("state");
+      state.setAccessible(true);
+      return ((int) state.get(reservoir) & (1 << 30)) != 0;
     } catch (ReflectiveOperationException e) {
       throw new RuntimeException(e);
     }

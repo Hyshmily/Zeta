@@ -37,11 +37,16 @@ import org.springframework.util.Assert;
  * keys.
  *
  * <p>Each key hashes into one bucket per row. A matching fingerprint increments the bucket; a
- * collision is resolved by a strictly larger batch taking over the slot, or by probabilistic
- * occupant decay with per-unit probability {@code decay^count}, exponentially protecting hot
- * keys from cold churn. A per-slot ring of {@link #windowCount} windows rotates on every
- * {@link #fading()} call so estimates reflect the most recent
- * {@code windowCount * decayInterval}.
+ * collision is resolved by probabilistic occupant decay with per-unit probability
+ * {@code decay^count}, exponentially protecting hot keys from cold churn. A per-slot ring of
+ * {@link #windowCount} windows rotates on every {@link #fading()} call so estimates reflect the most
+ * recent {@code windowCount * decayInterval}.
+ *
+ * <p><b>Key hash.</b> The sketch hashes the key itself — four UTF-16 chars per SplitMix64 round —
+ * instead of {@link String#hashCode()}, which maps every anagram and every key written in a language
+ * that only occupies the low byte onto the same value. A 32-bit hash also fed both the bucket index
+ * and the fingerprint, so a handful of colliding keys filled one bucket column in every row and the
+ * sketch could not tell them apart at all.
  *
  * <p><b>Thread safety.</b> Striped monitors guard compound sketch slot updates; each monitor owns
  * one contiguous block of slots, so neighbouring slots never sit under two different locks on the
@@ -90,8 +95,11 @@ public class HeavyKeeper implements TopK {
   /** Tombstone written into {@link Node#count} when a member leaves {@link #members}. */
   private static final int DETACHED = -1;
 
-  /** Golden-ratio 32-bit mixing constant used to derive independent row hashes. */
-  private static final int ROW_MIX_CONSTANT = 0x9e3779b9;
+  /** Golden-ratio 64-bit mixing constant that separates the row hashes of one key. */
+  private static final long ROW_MIX_CONSTANT_64 = 0x9e3779b97f4a7c15L;
+
+  /** Scan-and-evict attempts per admission before the newcomer waits for the next tide. */
+  private static final int ADMIT_ATTEMPTS = 2;
 
   /** Maximum sketch width that can be rounded up to a power of two without int overflow. */
   private static final int MAX_AUTO_ALIGN_WIDTH = 1 << 30;
@@ -104,7 +112,8 @@ public class HeavyKeeper implements TopK {
   private static final int MAX_LOCK_STRIPES = 2048;
 
   /** Thresholds governing direct vs. normal vs. Poisson sampling in {@link #sampleBinomial}. */
-  private static final long BINOMIAL_DIRECT_LIMIT = 10L;
+  private static final long BINOMIAL_DIRECT_LIMIT = 64L;
+
   private static final double BINOMIAL_NORMAL_VARIANCE_THRESHOLD = 5.0d;
 
   static {
@@ -435,8 +444,10 @@ public class HeavyKeeper implements TopK {
    * Captures a consistent snapshot of {@link #members}, sorts by count descending and key
    * ascending, and truncates to at most {@code limit} entries.
    *
-   * <p>A node observed with the {@link #DETACHED} tombstone has already left the Top-K and is
-   * skipped: exposing it would publish a zero-count key that no longer belongs to the ranking.
+   * <p>A node below {@link #expelBelowCount} or carrying the {@link #DETACHED} tombstone is
+   * skipped: it has already lost its standing in the sketch (taken over, or decayed under the
+   * admission floor) and only waits for the next sweep to leave the map, so publishing it would
+   * report a key the Top-K no longer holds.
    *
    * @param limit maximum number of entries to return
    * @return sorted, detached list of {@link Item} entries
@@ -448,7 +459,7 @@ public class HeavyKeeper implements TopK {
     List<Item> snapshot = new ArrayList<>(members.size());
     for (Node node : members.values()) {
       int count = node.count;
-      if (count >= 0) {
+      if (count >= expelBelowCount) {
         snapshot.add(new Item(node.key, count));
       }
     }
@@ -472,23 +483,24 @@ public class HeavyKeeper implements TopK {
    */
   private AddResult addOne(String key, long delta, boolean needResult) {
     Node member = members.get(key);
-    int itemFingerprint = member != null ? member.fp : fingerprint(key);
-    long maxCount = addToSketch(itemFingerprint, delta);
-    return admit(key, maxCount, itemFingerprint, member, needResult);
+    long hash64 = member != null ? member.hash64 : Hashes.mix64(key);
+    long maxCount = addToSketch(hash64, delta);
+    return admit(key, maxCount, hash64, member, needResult);
   }
 
   /**
    * Applies {@code delta} across all {@link #depth} sketch rows under per-slot striped locks and
    * returns the maximum matching slot sum observed.
    *
-   * @param itemFingerprint the key's 32-bit non-zero fingerprint
-   * @param delta           the positive, {@code int}-saturated increment
-   * @return the maximum cross-row slot estimate observed for {@code itemFingerprint}
+   * @param hash64 the key's 64-bit hash
+   * @param delta  the positive, {@code int}-saturated increment
+   * @return the maximum cross-row slot estimate observed for {@code hash64}
    */
-  private long addToSketch(int itemFingerprint, long delta) {
+  private long addToSketch(long hash64, long delta) {
+    int itemFingerprint = fingerprint(hash64);
     long maxCount = 0L;
     for (int row = 0; row < depth; row++) {
-      int index = row * width + bucketIndex(itemFingerprint, row);
+      int index = row * width + bucketIndex(hash64, row);
       int base = index * slotStride;
       synchronized (lockStripes[index >>> stripeShift]) {
         int active = activeWindow;
@@ -497,9 +509,10 @@ public class HeavyKeeper implements TopK {
           maxCount = updateEmptySlot(base, active, itemFingerprint, delta, maxCount);
         } else if (table[base] == itemFingerprint) {
           maxCount = applyIncrement(base, active, delta, maxCount);
-        } else if (delta > cur) {
-          maxCount = takeoverSlot(base, active, itemFingerprint, delta, maxCount);
         } else {
+          // A colliding batch never takes a slot for free, however large it is: takeover still
+          // costs the occupant's full count through the same decay draw, or a burst of cold keys
+          // would evict a hot slot on volume alone.
           maxCount = decayCollisionSlot(base, active, itemFingerprint, delta, cur, maxCount);
         }
       }
@@ -572,6 +585,10 @@ public class HeavyKeeper implements TopK {
    * the occupant is fully depleted, otherwise proportionally decrements each window using
    * Bresenham remainder carry while contributing nothing to the colliding caller's estimate.
    *
+   * <p>A takeover charges the incoming batch for the count it displaced: the slot restarts at
+   * {@code delta - cur} (at least one unit) rather than at {@code delta}, so a batch that merely
+   * overwhelmed a colder neighbour cannot re-enter the ranking at its full, unspent size.
+   *
    * @param base            the slot's starting index in {@link #table}
    * @param active          the active window index
    * @param itemFingerprint the colliding key's fingerprint
@@ -586,7 +603,7 @@ public class HeavyKeeper implements TopK {
       return maxCount;
     }
     if (decays >= cur) {
-      return takeoverSlot(base, active, itemFingerprint, delta, maxCount);
+      return takeoverSlot(base, active, itemFingerprint, Math.max(1L, delta - cur), maxCount);
     }
 
     int winBase = base + SLOT_WINDOWS_OFFSET;
@@ -612,16 +629,17 @@ public class HeavyKeeper implements TopK {
 
   /**
    * Lock-free seqlock probe returning the maximum running slot sum across rows currently owned by
-   * {@code itemFingerprint}, or {@code -1} if every row has been taken over by other keys.
+   * {@code hash64}'s fingerprint, or {@code -1} if every row has been taken over by other keys.
    *
-   * @param itemFingerprint the member's captured fingerprint
+   * @param hash64 the member's captured 64-bit hash
    * @return the current non-negative estimate, or {@code -1} when no row carries the fingerprint
    */
-  private long probeSketch(int itemFingerprint) {
+  private long probeSketch(long hash64) {
+    int itemFingerprint = fingerprint(hash64);
     long max = 0L;
     boolean present = false;
     for (int row = 0; row < depth; row++) {
-      int base = (row * width + bucketIndex(itemFingerprint, row)) * slotStride;
+      int base = (row * width + bucketIndex(hash64, row)) * slotStride;
       if ((int) SLOT.getAcquire(table, base) != itemFingerprint) {
         continue;
       }
@@ -699,27 +717,31 @@ public class HeavyKeeper implements TopK {
   }
 
   /**
-   * Computes the column index for {@code itemFingerprint} on {@code row}, using bitmasking when
-   * {@link #width} is a power of two and FastRange mapping otherwise.
+   * Computes the column index for {@code hash64} on {@code row}, using bitmasking when
+   * {@link #width} is a power of two and FastRange mapping otherwise. Row 0 uses the hash's low
+   * half directly; every other row re-mixes it with a distinct constant, so one key's rows are
+   * uncorrelated.
    *
-   * @param itemFingerprint the key's 32-bit fingerprint
-   * @param row             the zero-based row index
+   * @param hash64 the key's 64-bit hash
+   * @param row    the zero-based row index
    * @return the bucket column index in {@code [0, width)}
    */
-  private int bucketIndex(int itemFingerprint, int row) {
-    int hash = row == 0 ? itemFingerprint : Hashes.mix32(itemFingerprint + row * ROW_MIX_CONSTANT);
+  private int bucketIndex(long hash64, int row) {
+    long mixed = row == 0 ? hash64 : Hashes.mix64(hash64 + row * ROW_MIX_CONSTANT_64);
+    int hash = (int) mixed;
     return widthIsPow2 ? (hash & widthMask) : (int) (((hash & 0xFFFFFFFFL) * width) >>> 32);
   }
 
   /**
-   * Computes a non-zero 32-bit Murmur3-mixed fingerprint for {@code key} ({@code 0} is reserved as
-   * the slot-transition sentinel).
+   * Derives the non-zero 32-bit slot fingerprint from a key hash's high half ({@code 0} is reserved
+   * as the slot-transition sentinel). The low half drives the bucket index, so a fingerprint match
+   * can only happen between keys the hash actually confused.
    *
-   * @param key the non-null key
+   * @param hash64 the key's 64-bit hash
    * @return a non-zero 32-bit fingerprint
    */
-  private static int fingerprint(String key) {
-    int fp = Hashes.mix32(key.hashCode());
+  private static int fingerprint(long hash64) {
+    int fp = (int) (hash64 >>> 32);
     return fp == 0 ? 1 : fp;
   }
 
@@ -732,18 +754,12 @@ public class HeavyKeeper implements TopK {
    *
    * @param key             the candidate key
    * @param maxCount        the current sketch estimate
-   * @param itemFingerprint the key's 32-bit fingerprint
+   * @param hash64          the key's 64-bit hash
    * @param resolvedMember  previously looked-up {@link Node}, or {@code null}
    * @param needResult      {@code false} for a batch ingest that discards the result
    * @return the {@link AddResult}, or {@link #ADMITTED_SILENT} when the result is not requested
    */
-  private AddResult admit(
-    String key,
-    long maxCount,
-    int itemFingerprint,
-    @Nullable Node resolvedMember,
-    boolean needResult
-  ) {
+  private AddResult admit(String key, long maxCount, long hash64, @Nullable Node resolvedMember, boolean needResult) {
     if (maxCount < expelBelowCount) {
       return AddResult.cold();
     }
@@ -768,7 +784,7 @@ public class HeavyKeeper implements TopK {
       if (members.size() >= k && maxCount <= minMemberCount) {
         return AddResult.cold();
       }
-      result = admitOrEvict(key, maxCount, itemFingerprint);
+      result = admitOrEvict(key, maxCount, hash64);
       newlyAdmitted = result.isHotKey();
     } finally {
       admissionLock.unlock();
@@ -781,16 +797,21 @@ public class HeavyKeeper implements TopK {
 
   /**
    * Inserts a new member or evicts the minimum member when {@link #members} is full; caller holds
-   * {@link #admissionLock}. Reuses one O(k) scan to resolve both the victim and runner-up floor.
+   * {@link #admissionLock}.
    *
-   * @param key             the incoming key
-   * @param maxCount        the incoming key's sketch estimate
-   * @param itemFingerprint the incoming key's fingerprint
+   * <p>The scan and the eviction are separate steps, and a member can be raised lock-free between
+   * them. The victim is therefore detached with a compare-and-exchange on the exact count the scan
+   * read: a failed exchange means the set moved and the newcomer is judged again instead of
+   * displacing a member that just became hotter than it.
+   *
+   * @param key      the incoming key
+   * @param maxCount the incoming key's sketch estimate
+   * @param hash64   the incoming key's 64-bit hash
    * @return the resulting {@link AddResult}
    */
-  private AddResult admitOrEvict(String key, long maxCount, int itemFingerprint) {
+  private AddResult admitOrEvict(String key, long maxCount, long hash64) {
     if (members.size() < k) {
-      members.put(key, new Node(key, maxCount, itemFingerprint));
+      members.put(key, new Node(key, maxCount, hash64));
       if (members.size() >= k) {
         // This insert filled the set: the fast-reject floor becomes meaningful now.
         Node min = findMinMember();
@@ -802,61 +823,58 @@ public class HeavyKeeper implements TopK {
       return new AddResult(null, true, key);
     }
 
-    MinPair pair = findTwoSmallest();
-    if (maxCount <= pair.minCount()) {
-      minMemberCount = pair.minCount();
-      return AddResult.cold();
-    }
-    if (isStaleMinimum(pair, maxCount)) {
-      pair = findTwoSmallest();
+    for (int attempt = 0; attempt < ADMIT_ATTEMPTS; attempt++) {
+      MinPair pair = findTwoSmallest();
       if (maxCount <= pair.minCount()) {
         minMemberCount = pair.minCount();
         return AddResult.cold();
       }
-    }
-
-    String expelledKey = evictMinAndPut(key, maxCount, itemFingerprint, pair.min());
-    minMemberCount = Math.min(maxCount, pair.secondCount());
-    return new AddResult(expelledKey, true, key);
-  }
-
-  /**
-   * Checks whether a lock-free count raise pushed {@code pair.min()} above either the runner-up or
-   * the newcomer since the scan completed.
-   *
-   * @param pair     the scanned minimum and runner-up
-   * @param maxCount the newcomer's estimate
-   * @return {@code true} if the minimum must be re-resolved before eviction
-   */
-  private boolean isStaleMinimum(MinPair pair, long maxCount) {
-    Node min = pair.min();
-    if (min == null) {
-      return false;
-    }
-    long liveMinCount = min.count;
-    return liveMinCount > pair.secondCount() || liveMinCount >= maxCount;
-  }
-
-  /**
-   * Tombstones and removes {@code min} from {@link #members}, offers it to {@link #expelledQueue},
-   * and inserts the newcomer {@code key}. Caller holds {@link #admissionLock}.
-   *
-   * @param key             the incoming key
-   * @param count           the incoming key's count
-   * @param itemFingerprint the incoming key's fingerprint
-   * @param min             the victim node to evict, or {@code null}
-   * @return the evicted key, or {@code null} if none was evicted
-   */
-  private @Nullable String evictMinAndPut(String key, long count, int itemFingerprint, @Nullable Node min) {
-    String expelledKey = null;
-    if (min != null) {
-      int finalCount = (int) MEMBER_COUNT.getAndSet(min, DETACHED);
-      if (members.remove(min.key, min)) {
-        expelledKey = min.key;
-        offerExpelled(expelledKey, Math.max(0, finalCount), "expelled key");
+      Node victim = pair.min();
+      if (victim == null) {
+        // Only reachable if the set emptied between the size test and the scan.
+        members.put(key, new Node(key, maxCount, hash64));
+        return new AddResult(null, true, key);
+      }
+      String expelledKey = tryEvictMinAndPut(key, maxCount, hash64, victim);
+      if (expelledKey != null) {
+        minMemberCount = Math.min(maxCount, pair.secondCount());
+        return new AddResult(expelledKey, true, key);
       }
     }
-    members.put(key, new Node(key, count, itemFingerprint));
+    Node min = findMinMember();
+    minMemberCount = min == null ? 0L : min.count;
+    return AddResult.cold();
+  }
+
+  /**
+   * Tombstones {@code min} only if it still holds the count the scan read, offers it to
+   * {@link #expelledQueue}, and inserts the newcomer {@code key}. Caller holds
+   * {@link #admissionLock}.
+   *
+   * @param key      the incoming key
+   * @param count    the incoming key's count
+   * @param hash64   the incoming key's 64-bit hash
+   * @param min      the victim node to evict
+   * @return the evicted key, or {@code null} when the victim was raised concurrently
+   */
+  private @Nullable String tryEvictMinAndPut(String key, long count, long hash64, Node min) {
+    int cur;
+    for (;;) {
+      cur = min.count;
+      if (cur < 0 || cur >= count) {
+        // Already detached, or raised past the newcomer: this admission no longer displaces it.
+        return null;
+      }
+      if ((int) MEMBER_COUNT.compareAndExchange(min, cur, DETACHED) == cur) {
+        break;
+      }
+    }
+    String expelledKey = null;
+    if (members.remove(min.key, min)) {
+      expelledKey = min.key;
+      offerExpelled(expelledKey, cur, "expelled key");
+    }
+    members.put(key, new Node(key, count, hash64));
     return expelledKey;
   }
 
@@ -939,7 +957,7 @@ public class HeavyKeeper implements TopK {
   private void synchronizeMemberCount(Node node) {
     for (;;) {
       int prev = node.count;
-      long observed = probeSketch(node.fp);
+      long observed = probeSketch(node.hash64);
       int next = observed >= 0L ? (int) Math.min(observed, Integer.MAX_VALUE) : prev >> 1;
       if (next == prev || (int) MEMBER_COUNT.compareAndExchange(node, prev, next) == prev) {
         return;
@@ -1053,7 +1071,7 @@ public class HeavyKeeper implements TopK {
   }
 
   /**
-   * Allocates the striped monitor array: one plain monitor per contiguous slot block.
+   * Allocates the striped monitor array: one padded monitor per contiguous slot block.
    *
    * @param stripes the number of blocks the sketch geometry resolves to
    * @return the lock-stripe array
@@ -1061,9 +1079,20 @@ public class HeavyKeeper implements TopK {
   private static Object[] createLockStripes(int stripes) {
     Object[] lockArray = new Object[stripes];
     for (int i = 0; i < stripes; i++) {
-      lockArray[i] = new Object();
+      lockArray[i] = new PaddedLock();
     }
     return lockArray;
+  }
+
+  /**
+   * Cache-line-isolated monitor. A monitor's state lives in the object's mark word, so two monitors
+   * allocated back to back would otherwise share one line; the padding fields push the next
+   * allocation onto the following line.
+   */
+  private static final class PaddedLock {
+
+    @SuppressWarnings("unused")
+    private long p01, p02, p03, p04, p05, p06, p07;
   }
 
   /**
@@ -1154,8 +1183,8 @@ public class HeavyKeeper implements TopK {
     /** The tracked cache key. */
     final String key;
 
-    /** Precomputed 32-bit sketch fingerprint for {@link #key}. */
-    final int fp;
+    /** Precomputed 64-bit sketch hash for {@link #key}. */
+    final long hash64;
 
     /** Current estimated count, or {@link #DETACHED} once removed from {@link #members}. */
     volatile int count;
@@ -1163,13 +1192,13 @@ public class HeavyKeeper implements TopK {
     /**
      * Creates an attached membership node.
      *
-     * @param key   the tracked key
-     * @param count the initial count (saturated at {@link Integer#MAX_VALUE})
-     * @param fp    the key's 32-bit sketch fingerprint
+     * @param key    the tracked key
+     * @param count  the initial count (saturated at {@link Integer#MAX_VALUE})
+     * @param hash64 the key's 64-bit sketch hash
      */
-    private Node(String key, long count, int fp) {
+    private Node(String key, long count, long hash64) {
       this.key = key;
-      this.fp = fp;
+      this.hash64 = hash64;
       this.count = (int) Math.min(count, Integer.MAX_VALUE);
     }
   }

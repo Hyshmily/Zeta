@@ -376,6 +376,10 @@ class WaveCounterTest {
         // fall through
       }
       invokeDeliver(c);
+      // One last look after the final tide with every writer stopped: "cand" is the dominant key,
+      // so that tide re-promotes it, while a deliverer starved under a loaded machine may never
+      // have sampled the beacon mid-run.
+      promotedSeen.compareAndSet(false, wasPromoted(c, "cand"));
     });
     deliverer.start();
 
