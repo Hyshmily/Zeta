@@ -243,7 +243,7 @@ kubectl apply -f worker/kubernetes.yaml
 - **部署前提**：`image:` 要能被集群拉取（GHCR 上的镜像公开可拉）；`epoch-*` PVC 需要默认 StorageClass；CNI 需支持 NetworkPolicy，且把 `app: order` 换成 App 标签。
 - **命名空间**：对象里的 `order`、`kubernetes.io/metadata.name` 选择器和 App 的 `dns.service` 要一起改。
 - **为何使用 StatefulSet**：每副本需要稳定 node id（取 `metadata.name`）和独立 epoch 卷；`discovery: dns` 下扩容不用改 App。
-- **扩容**：`kubectl -n order scale statefulset/zeta-worker --replicas=3`；新 Pod 自动以名字作 node id 并获得独立 epoch PVC。
+- **扩缩容**：`kubectl -n order scale statefulset/zeta-worker --replicas=3`（缩容用同一条命令）；新 Pod 以名字作 node id 并获得独立 epoch PVC，缩掉的序号保留 PVC 供下次扩容复用（彻底不再使用该序号时才删 `pvc/epoch-zeta-worker-<n>`），`discovery: dns` 自动跟随，静态列表需增删对应条目。
 - **改规则**：规则在 ConfigMap（挂载 `/etc/zeta`，经 `SPRING_CONFIG_ADDITIONAL_LOCATION` 加载），改完滚动重启即可，无需重建镜像：
 
 ```bash

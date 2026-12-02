@@ -243,7 +243,7 @@ The manifest creates the Namespace, a ConfigMap (`zeta-worker-config`), the head
 - **Before applying**: `image:` must be pullable (the published GHCR image is public); `epoch-*` PVCs need a default StorageClass; the CNI must enforce NetworkPolicy, and `app: order` must become the App's label.
 - **Namespace**: change `order` in every object, the `kubernetes.io/metadata.name` selector and the App's `dns.service`.
 - **Why a StatefulSet**: each replica needs a stable node id (`metadata.name`) and its own epoch volume; with `discovery: dns`, scaling needs no App change.
-- **Scaling**: `kubectl -n order scale statefulset/zeta-worker --replicas=3`; a new pod takes its name as the node id and gets its own epoch PVC.
+- **Scaling**: `kubectl -n order scale statefulset/zeta-worker --replicas=3` (the same command scales down); a new pod takes its name as the node id and gets its own epoch PVC, a removed ordinal keeps its PVC for the next scale-up (`delete pvc/epoch-zeta-worker-<n>` only when that ordinal is gone for good), `discovery: dns` follows the change while a static list must add or drop the entry.
 - **Rules**: they live in the ConfigMap (mounted at `/etc/zeta`, loaded through `SPRING_CONFIG_ADDITIONAL_LOCATION`), so editing plus a rollout restart is enough — no rebuild:
 
 ```bash
