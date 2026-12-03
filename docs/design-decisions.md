@@ -168,6 +168,21 @@ sync traffic. The byte bound still stops one frame from multiplying by every ses
 frame bound catches a long run of tiny decisions. A peer that stops reading must not stall the funnel
 that serves every other peer. Owner: `SessionRegistry`, `TransportTuning`.
 
+**A session with a backlog is never written by the broadcaster.** `broadcast` runs on
+`DecisionDispatcher`'s single drain thread, so a write performed there — or a session monitor held
+across a write — prices every peer's delivery at the slowest peer's write speed. `Session.offer`
+therefore only appends the frame under the monitor and claims the single-writer token (`draining`);
+the thread that claims it performs the writes outside the monitor, in batches bounded by a frame
+budget (8 frames inline, 64 on the drain executor), and re-queues itself when the budget runs out.
+An idle session is still drained inline, so the common case costs one `onNext` and no thread hand-off
+— the executor is only involved once a backlog exists. The failure this closes is head-of-line
+blocking on the decision funnel: a peer that stalled for a second accumulated a backlog, and the old
+drain held its monitor for the whole backlog while `broadcast` waited behind that monitor, so one
+recovering App delayed decisions for every instance of the tenant. Because writes now happen outside
+the monitor, `close()` cannot call `onCompleted` itself while a write is in flight; it marks the
+session closed and the writer finishes the stream when it observes that flag, which keeps `onNext`
+and `onCompleted` from overlapping on one call. Owner: `SessionRegistry.Session`.
+
 **A displaced session's close is identity-checked.** The index is `app -> instance -> session`, so a
 reconnecting instance replaces its predecessor in one bin operation, and deregistration removes only
 the exact session object it belongs to. Keying the index by instance and removing by instance value

@@ -332,6 +332,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   private void downlink(TransportMethods.Hello hello, StreamObserver<WireFrame> responseObserver) {
+    ExecutorService drainExecutor = callExecutor;
+    if (drainExecutor == null) {
+      // The server was closed while this stream was being established: there is no executor left
+      // to drain a backlog, and a session nobody can drain would hold a stream open forever.
+      responseObserver.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
+      return;
+    }
     if (hello.appName().isBlank() || hello.instanceId().isBlank()) {
       // An empty tenant or instance would enter the session index under a key no broadcast can
       // address and no relay can exclude, so the handshake is refused instead of registered.
@@ -355,7 +362,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
       hello,
       observer,
       tuning.outboundCapacity(),
-      tuning.outboundQueueBytes()
+      tuning.outboundQueueBytes(),
+      drainExecutor
     );
     if (session.isClosed()) {
       log.debug(

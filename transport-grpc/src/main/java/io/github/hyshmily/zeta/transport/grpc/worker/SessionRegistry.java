@@ -23,6 +23,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -39,6 +41,16 @@ import org.jspecify.annotations.Nullable;
  * exhausting the byte budget that a decision needs — and from putting a zero-byte heartbeat behind a
  * megabyte of sync traffic. A frame that finds its queue's bound reached is dropped for that session
  * and counted; the App converges through its hard TTL and the next transition.
+ *
+ * <p><b>Enqueueing never writes to the stream.</b> {@link Session#offer} holds the session monitor
+ * only long enough to append the frame and, when the session was idle, claim the single-writer
+ * token ({@code draining}). The thread that claims it — the broadcaster for an idle session, the
+ * gRPC callback for a {@code onReady} wake-up, or the drain executor for a backlog — performs the
+ * writes outside the monitor, in bounded batches. A session recovering from a stall therefore
+ * cannot hold the monitor for the length of its backlog while {@code broadcast} waits behind it:
+ * the broadcaster's cost per session is one short critical section, not the peer's write speed.
+ * Because only the token holder writes, {@code onNext} is never concurrent with itself or with the
+ * {@code onCompleted} of a close, which is what the gRPC stream API requires.
  *
  * <p>One live session per {@code (appName, instanceId)}: a reconnecting instance replaces its own
  * predecessor in a single map bin operation, and the displaced session's close cannot remove the
@@ -70,15 +82,17 @@ public final class SessionRegistry {
    * @param observer     the downlink response stream
    * @param capacity     the per-session outbound frame capacity
    * @param byteCapacity the per-session outbound payload-byte capacity
+   * @param drainExecutor runs the drain of a session with a backlog; must not be {@code null}
    * @return the session, already closed when the registry refused it
    */
   public Session open(
     TransportMethods.Hello hello,
     ServerCallStreamObserver<WireFrame> observer,
     int capacity,
-    int byteCapacity
+    int byteCapacity,
+    Executor drainExecutor
   ) {
-    Session session = new Session(hello, observer, capacity, byteCapacity, this::onClosed);
+    Session session = new Session(hello, observer, capacity, byteCapacity, drainExecutor, this::onClosed);
     Session[] displaced = new Session[1];
     byApp.compute(hello.appName(), (appName, sessions) -> {
       synchronized (session) {
@@ -236,10 +250,16 @@ public final class SessionRegistry {
   }
 
   /**
-   * One connected App instance: its handshake identity, its bounded outbound queue and the observer
-   * that writes to its downlink stream.
+   * One connected App instance: its handshake identity, its bounded outbound queues and the
+   * single-writer token that serialises writes to its downlink stream.
    */
   public static final class Session {
+
+    /** Frames a scheduled drain writes before yielding the executor to another session. */
+    private static final int SCHEDULED_BUDGET = 64;
+
+    /** Frames the offering thread writes inline when the session was idle; a backlog is scheduled. */
+    private static final int INLINE_BUDGET = 8;
 
     private final String id;
     private final String appName;
@@ -247,6 +267,7 @@ public final class SessionRegistry {
     private final ServerCallStreamObserver<WireFrame> observer;
     private final int capacity;
     private final int byteCapacity;
+    private final Executor drainExecutor;
     private final Consumer<Session> onClosed;
     /** Decisions and heartbeats; drained before {@link #syncPending}. */
     private final ArrayDeque<WireFrame> controlPending = new ArrayDeque<>();
@@ -260,12 +281,21 @@ public final class SessionRegistry {
     private volatile boolean closed;
     /** Whether this session was published to the registry, and therefore counted in {@code opened}. */
     private volatile boolean registered;
+    /**
+     * The single-writer token: exactly one thread may call {@code observer.onNext}. Claimed under
+     * the monitor by the thread that transitions it to {@code true}, released by whoever finishes
+     * the drain. Guarded by {@code this}.
+     */
+    private boolean draining;
+    /** Whether {@link #finishClose()} already ran; guarded by {@code this}. */
+    private boolean finished;
 
     private Session(
       TransportMethods.Hello hello,
       ServerCallStreamObserver<WireFrame> observer,
       int capacity,
       int byteCapacity,
+      Executor drainExecutor,
       Consumer<Session> onClosed
     ) {
       this.id = hello.appName() + ':' + hello.instanceId();
@@ -274,8 +304,9 @@ public final class SessionRegistry {
       this.observer = observer;
       this.capacity = capacity;
       this.byteCapacity = byteCapacity;
+      this.drainExecutor = drainExecutor;
       this.onClosed = onClosed;
-      observer.setOnReadyHandler(this::drain);
+      observer.setOnReadyHandler(this::onReady);
       observer.setOnCancelHandler(this::close);
     }
 
@@ -299,90 +330,215 @@ public final class SessionRegistry {
     }
 
     /**
-     * Offers one frame, writing immediately when the stream is ready and both queues are empty.
+     * Appends one frame and, when the session was idle, claims the writer token for the caller.
+     *
+     * <p>The monitor covers only the append, the bound checks and the token transition; no write
+     * happens inside it. An idle session is drained inline by the offering thread — the common
+     * case costs one {@code onNext} and no thread hand-off — while a session that already has a
+     * backlog schedules the drain and returns immediately, so the broadcaster pays a bounded cost
+     * per session regardless of how far behind that peer is.
      *
      * <p>The queue choice is the plane separation: a frame that is not {@link WireFrame#TAG_SYNC}
      * (a decision or a heartbeat) is admitted by frame count only, while a sync frame must also fit
-     * the payload-byte budget. A fast path never bypasses the byte budget for a large sync frame
-     * beyond the fact that an empty, ready queue does not retain it.
+     * the payload-byte budget.
      *
      * @param frame the frame to deliver
-     * @return {@code true} when the frame was written or queued, {@code false} when it was dropped
+     * @return {@code true} when the frame was queued, {@code false} when it was dropped
      */
     boolean offer(WireFrame frame) {
-      boolean notifyClose = false;
-      boolean accepted = false;
+      boolean inline;
       synchronized (this) {
         if (closed) {
           return false;
         }
-        if (controlPending.isEmpty() && syncPending.isEmpty() && observer.isReady()) {
-          if (writeLocked(frame)) {
-            accepted = true;
-          } else {
-            notifyClose = closeLocked();
-          }
-        } else {
-          int size = frame.size();
-          if (frame.tag() != WireFrame.TAG_SYNC) {
-            if (controlPending.size() < capacity) {
-              controlPending.addLast(frame);
-              controlPendingBytes += size;
-              accepted = true;
-            }
-          } else if (syncPending.size() < capacity && size <= byteCapacity - syncPendingBytes) {
-            syncPending.addLast(frame);
-            syncPendingBytes += size;
-            accepted = true;
-          }
+        boolean idle = controlPending.isEmpty() && syncPending.isEmpty();
+        if (!enqueueLocked(frame)) {
+          return false;
         }
+        if (draining) {
+          return true;
+        }
+        draining = true;
+        inline = idle;
       }
-      if (notifyClose) {
-        finishClose();
+      if (inline) {
+        // An idle session is drained here, so the caller learns the frame's fate: a write that
+        // closed the stream means this frame was lost, while a not-ready stream keeps it queued.
+        return drain(INLINE_BUDGET) || !closed;
       }
-      return accepted;
+      scheduleDrain();
+      return true;
+    }
+
+    /**
+     * Re-arms the drain when the stream reports readiness after a stall.
+     *
+     * <p>Runs on the gRPC callback thread; the token hand-off keeps a concurrent {@code offer}
+     * from starting a second writer.
+     */
+    private void onReady() {
+      synchronized (this) {
+        if (closed || draining || !hasPendingLocked()) {
+          return;
+        }
+        draining = true;
+      }
+      // Already on the call executor: draining here saves the task hand-off, and the budget still
+      // bounds how long this callback runs.
+      drain(SCHEDULED_BUDGET);
     }
 
     /**
      * Writes queued frames while the stream reports ready, always draining control before sync.
      *
-     * <p>A decision or heartbeat already queued cannot be displaced by a sync frame that arrives
-     * while the stream is slow; the sync queue is only reached once the control queue is empty.
+     * <p>The budget bounds how long one session holds the writer token: a peer that is ready but
+     * far behind yields the executor after {@code budget} frames and is re-queued, so it cannot
+     * monopolise a drain thread. Writes happen outside the monitor, which is what keeps a
+     * recovering peer from blocking {@code broadcast} for the length of its backlog.
+     *
+     * @param budget frames this pass may write before yielding
+     * @return whether this pass wrote at least one frame
      */
-    void drain() {
-      boolean notifyClose = false;
-      synchronized (this) {
-        while (!closed && observer.isReady()) {
-          WireFrame next = controlPending.pollFirst();
-          if (next != null) {
-            controlPendingBytes -= next.size();
+    boolean drain(int budget) {
+      int remaining = budget;
+      boolean wrote = false;
+      for (;;) {
+        WireFrame next;
+        boolean close = false;
+        synchronized (this) {
+          if (closed) {
+            draining = false;
+            close = claimFinishLocked();
+            next = null;
+          } else if (!observer.isReady()) {
+            draining = false;
+            next = null;
           } else {
-            next = syncPending.pollFirst();
+            next = pollLocked();
             if (next == null) {
-              break;
+              draining = false;
+              return wrote;
             }
-            syncPendingBytes -= next.size();
-          }
-          if (!writeLocked(next)) {
-            notifyClose = closeLocked();
-            break;
           }
         }
+        if (close) {
+          finishClose();
+          return wrote;
+        }
+        if (next == null) {
+          return wrote;
+        }
+        remaining--;
+        if (!write(next)) {
+          boolean notify;
+          synchronized (this) {
+            closeLocked();
+            draining = false;
+            notify = claimFinishLocked();
+          }
+          if (notify) {
+            finishClose();
+          }
+          return wrote;
+        }
+        wrote = true;
+        if (remaining <= 0) {
+          boolean more;
+          synchronized (this) {
+            more = !closed && observer.isReady() && hasPendingLocked();
+            if (!more) {
+              draining = false;
+            }
+          }
+          if (more) {
+            scheduleDrain();
+          }
+          return wrote;
+        }
       }
-      if (notifyClose) {
+    }
+
+    /** Hands the writer token's next batch to the drain executor, or closes if it refuses. */
+    private void scheduleDrain() {
+      try {
+        drainExecutor.execute(() -> drain(SCHEDULED_BUDGET));
+      } catch (RejectedExecutionException e) {
+        // The server is shutting down and will accept no more tasks; complete the stream here
+        // rather than leave a queue that nobody drains and a monitor that nobody releases.
+        boolean notify;
+        synchronized (this) {
+          closeLocked();
+          draining = false;
+          notify = claimFinishLocked();
+        }
+        if (notify) {
+          finishClose();
+        }
+      }
+    }
+
+    /**
+     * Marks the session closed and releases its queue.
+     *
+     * <p>When a drain holds the writer token, the close is completed by that drain as soon as it
+     * observes {@code closed}: calling {@code onCompleted} here would race the {@code onNext} it is
+     * in the middle of, which the gRPC stream API forbids.
+     */
+    void close() {
+      boolean notify;
+      synchronized (this) {
+        if (!closeLocked()) {
+          return;
+        }
+        notify = !draining && claimFinishLocked();
+      }
+      if (notify) {
         finishClose();
       }
     }
 
-    /** Marks the session closed, releases its queue and runs the deregistration hook once. */
-    void close() {
-      boolean notifyClose;
-      synchronized (this) {
-        notifyClose = closeLocked();
+    private boolean enqueueLocked(WireFrame frame) {
+      int size = frame.size();
+      if (frame.tag() != WireFrame.TAG_SYNC) {
+        if (controlPending.size() >= capacity) {
+          return false;
+        }
+        controlPending.addLast(frame);
+        controlPendingBytes += size;
+        return true;
       }
-      if (notifyClose) {
-        finishClose();
+      if (syncPending.size() >= capacity || size > byteCapacity - syncPendingBytes) {
+        return false;
       }
+      syncPending.addLast(frame);
+      syncPendingBytes += size;
+      return true;
+    }
+
+    private @Nullable WireFrame pollLocked() {
+      WireFrame next = controlPending.pollFirst();
+      if (next != null) {
+        controlPendingBytes -= next.size();
+        return next;
+      }
+      next = syncPending.pollFirst();
+      if (next != null) {
+        syncPendingBytes -= next.size();
+      }
+      return next;
+    }
+
+    private boolean hasPendingLocked() {
+      return !controlPending.isEmpty() || !syncPending.isEmpty();
+    }
+
+    /** Claims the right to run {@link #finishClose()} exactly once. */
+    private boolean claimFinishLocked() {
+      if (finished) {
+        return false;
+      }
+      finished = true;
+      return true;
     }
 
     private boolean closeLocked() {
@@ -427,7 +583,8 @@ public final class SessionRegistry {
       return controlPendingBytes + syncPendingBytes;
     }
 
-    private boolean writeLocked(WireFrame frame) {
+    /** Writes one frame; the caller holds the writer token and therefore is the only writer. */
+    private boolean write(WireFrame frame) {
       try {
         observer.onNext(frame);
         return true;
