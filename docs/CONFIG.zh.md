@@ -51,6 +51,7 @@ zeta:
 | `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`。对端版本戳允许领先本地物理时间的最大毫秒数。超限版本戳不会抬高本地逻辑时钟（防止坏时钟污染全集群），但对应消息仍会正常应用；`0` 表示仅接受不晚于本地当前时间的戳。                    |
 | `zeta.worker.enabled`                   | `false`   | `true` 启用纯 Worker 模式：不创建 L1 缓存与本地组件，调用 `get()`/`put()` 将抛出 `ZetaModeException`。                                                                                        |
 | `zeta.worker-listener.enabled`          | `false`   | `true` 使 App 接收 Worker 心跳与 `HOT`/`COOL` 决策。**若已部署 Worker 集群但未开启此项，App 无法感知 Worker 存活，上报会被静默丢弃。**                                                        |
+| `zeta.monitor.redact-keys`              | `false`   | `true` 时 Actuator 诊断端点将业务 Key 渲染为进程内 HMAC 令牌（`k#…(len=N)`），而非明文。令牌在单进程内稳定、无法离线反推；端点本身仍需独立的访问控制。                                        |
 
 ---
 

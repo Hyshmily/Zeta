@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.config;
 
 import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.endpoint.KeyRedactor;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
@@ -57,6 +58,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -620,13 +622,16 @@ public class WorkerAutoConfiguration {
      * <p>Declared explicitly because {@code @Endpoint} is not a stereotype. The explicit bean name
      * keeps it distinct from the App-side {@code ZetaEndpoint} bean. The shipped
      * {@code application.yml} exposes only {@code health}; an operator opts in by adding
-     * {@code hotkeyworker} to the web exposure include and mapping its path.
+     * {@code hotkeyworker} to the web exposure include and mapping its path. The endpoint echoes the
+     * queried key verbatim unless {@code zeta.monitor.redact-keys=true}, which renders it as a
+     * process-local token.
      *
-     * @param rules    the rule resolver
-     * @param window   the effective window geometry
-     * @param registry the HOT set
-     * @param cooling  the cool-down scheduler
-     * @param detector the window table
+     * @param rules         the rule resolver
+     * @param window        the effective window geometry
+     * @param registry      the HOT set
+     * @param cooling       the cool-down scheduler
+     * @param detector      the window table
+     * @param redactKeys    {@code zeta.monitor.redact-keys}: render the queried key as a token
      * @return a new {@link HotKeyEndpoint}
      */
     @Bean("hotKeyWorkerEndpoint")
@@ -636,9 +641,10 @@ public class WorkerAutoConfiguration {
       WindowGeometry window,
       HotKeyRegistry registry,
       CoolingScheduler cooling,
-      SlidingWindowDetector detector
+      SlidingWindowDetector detector,
+      @Value("${zeta.monitor.redact-keys:false}") boolean redactKeys
     ) {
-      return new HotKeyEndpoint(rules, window, registry, cooling, detector);
+      return new HotKeyEndpoint(rules, window, registry, cooling, detector, KeyRedactor.of(!redactKeys));
     }
   }
 

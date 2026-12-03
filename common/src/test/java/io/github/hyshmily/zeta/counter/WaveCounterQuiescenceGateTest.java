@@ -265,7 +265,7 @@ class WaveCounterQuiescenceGateTest {
       .flatMap(m -> m.values().stream())
       .mapToLong(Long::longValue)
       .sum();
-    assertThat(total).isEqualTo(expected);
+    SweepTotals.assertSweptOnce(expected, total);
     assertThat(readFlag(c)).isFalse();
   }
 

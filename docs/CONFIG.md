@@ -51,6 +51,7 @@ zeta:
 | `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`. How far a peer's version stamp may lead local physical time. A stamp past the bound does not raise the local logical clock (so one broken clock cannot poison the cluster), but its message is still applied; `0` accepts only stamps not later than local time.            |
 | `zeta.worker.enabled`                   | `false`   | `true` selects Worker-only mode: no L1 cache or App-side components are created, and `get()`/`put()` throw `ZetaModeException`.                                                                                                                                                     |
 | `zeta.worker-listener.enabled`          | `false`   | `true` makes the App consume Worker heartbeats and `HOT`/`COOL` decisions. **With a Worker cluster deployed and this off, the App cannot see Worker liveness and its reports are silently discarded.**                                                                              |
+| `zeta.monitor.redact-keys`              | `false`   | `true` renders business keys in the Actuator diagnostics endpoints as process-local HMAC tokens (`k#…(len=N)`) instead of verbatim. The token is stable within one process and cannot be reversed offline; the endpoints still need their own access control.                        |
 
 ---
 

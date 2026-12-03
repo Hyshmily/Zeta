@@ -51,10 +51,11 @@ import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
  * <p>Runs on the management plane (port, exposure, and roles honored via the
  * standard {@code management.*} configuration), unlike a plain MVC controller.
  *
- * <p><b>Security:</b> This endpoint returns sensitive runtime data including
- * actual cache key names and cluster topology. Protect it via Spring Security
- * (e.g. {@code management.endpoint.hotkey.roles=ADMIN}) to prevent information
- * leakage in production environments.
+ * <p><b>Key names.</b> Business keys are returned verbatim by default. Set
+ * {@code zeta.monitor.redact-keys=true} to render them through {@link KeyRedactor} as process-local
+ * tokens instead — for a management plane that must not carry the keys themselves. Access control
+ * through {@code management.endpoint.hotkey.roles} or a separate management port still applies to
+ * the topology and traffic figures.
  */
 @Internal
 @Builder
@@ -119,6 +120,10 @@ public class ZetaEndpoint {
 
   /** This context's deployment identity. */
   private final NodeIdentity identity;
+
+  /** Renders business keys for this response under the configured exposure policy. */
+  @Builder.Default
+  private final KeyRedactor keyRedactor = KeyRedactor.of(true);
 
   /**
    * Collect all diagnostic metrics into a three-section response map:
@@ -291,10 +296,13 @@ public class ZetaEndpoint {
    * @param items the TopK items to convert
    * @return a list of maps, each containing {@code "key"} and {@code "count"}
    */
-  private static List<Map<String, Object>> toTopKEntries(List<Item> items) {
+  private List<Map<String, Object>> toTopKEntries(List<Item> items) {
     List<Map<String, Object>> entries = new ArrayList<>(items.size());
     for (Item item : items) {
-      entries.add(Map.of("key", item.key(), "count", item.count()));
+      Map<String, Object> entry = new LinkedHashMap<>(4);
+      entry.put("key", keyRedactor.redact(item.key()));
+      entry.put("count", item.count());
+      entries.add(entry);
     }
     return entries;
   }

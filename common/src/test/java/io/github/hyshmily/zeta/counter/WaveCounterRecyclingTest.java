@@ -743,7 +743,7 @@ class WaveCounterRecyclingTest {
     deliverer.join(10_000);
     counter.destroy();
 
-    assertThat(mergedTotal(batches)).isEqualTo(expected);
+    SweepTotals.assertSweptOnce(expected, mergedTotal(batches));
   }
 
   private static boolean isBeaconMember(WaveCounter c, String key) {

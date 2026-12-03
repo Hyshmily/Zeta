@@ -7630,6 +7630,18 @@ a permanent zero without a registry, so the endpoint could report zero matches/p
 while `aborts` was non-zero and the seat ledger invariant broke. The adders keep the total correct
 for every backend; the cost is one extra add per rule event. Owner: `RuleCounters`.
 
+**Every diagnostic surface renders keys through one redactor, and the redaction is keyed, not
+hashed.** The Actuator endpoints return business keys by default because that is what an operator
+correlates against a slow query or a support ticket; `zeta.monitor.redact-keys=true` swaps in a
+process-local HMAC token (`k#9f2c1ab7d4e0(len=13)`) for a management plane that must not carry key
+names. The failure the keyed digest prevents: an un-salted hash of a phone number, an email or a
+numeric id is inverted by enumeration in seconds, so "redaction" built on `hash(key)` leaks the very
+value it claims to hide while looking safe in review — and a per-call salt would defeat the only
+thing the token is good for, correlating one key across two responses in the same process. The salt
+is 256 random bits drawn once per process, so tokens are unguessable, stable for that process's
+lifetime and meaningless after a restart. Owner: `KeyRedactor`, `ZetaEndpoint`, `RingEndpoint`,
+`HotKeyEndpoint`.
+
 ---
 
 ## Class layout

@@ -113,7 +113,8 @@ class ZetaActuatorAutoConfigurationTest {
       healthViewProvider,
       syncListenerProvider,
       workerListenerProvider,
-      new NodeIdentity("test", 1L)
+      new NodeIdentity("test", 1L),
+      false
     );
 
     assertThat(endpoint).isNotNull();
@@ -155,7 +156,8 @@ class ZetaActuatorAutoConfigurationTest {
       healthViewProvider,
       syncListenerProvider,
       workerListenerProvider,
-      new NodeIdentity("test", 1L)
+      new NodeIdentity("test", 1L),
+      false
     );
 
     assertThat(endpoint).isNotNull();
@@ -224,7 +226,8 @@ class ZetaActuatorAutoConfigurationTest {
       healthViewProvider,
       syncListenerProvider,
       workerListenerProvider,
-      new NodeIdentity("test", 1L)
+      new NodeIdentity("test", 1L),
+      false
     );
 
     assertThat(endpoint).isNotNull();

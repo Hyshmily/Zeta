@@ -60,8 +60,8 @@ management:
 #       roles: ADMIN
 ```
 
-> [!WARNING]
-> `/actuator/hotkey`、`/actuator/hotkeyring` 与 `/actuator/hotkey-worker` 均会返回真实的业务 Key 名称、流量或拓扑地址。生产环境务必通过管理端口隔离或 Spring Security 严格限制访问权限。
+> [!NOTE]
+> 端点默认返回真实业务 Key、流量与拓扑地址。如需隐藏 Key，设置 `zeta.monitor.redact-keys=true`，Key 将渲染为进程内令牌（如 `k#9f2c1ab7d4e0(len=13)`）。无论是否脱敏，都应将端点放在独立管理端口或 Spring Security（`management.endpoint.hotkey.roles=ADMIN`）之后。
 
 ### Worker 双探针设计
 
@@ -114,7 +114,7 @@ curl -s "$APP/actuator/hotkey" | jq '{
   "instanceId": "a1b2c3d4", // zeta.local.instance-id（或其自动派生值）
   "jvmId": 7263819201938475, // 进程级随机 JVM 标识
   "local": {
-    "topK": [{ "key": "cache:shop:17", "count": 1523 }], // 本地 HeavyKeeper 排行
+    "topK": [{ "key": "cache:shop:17", "count": 1523 }], // 本地 HeavyKeeper 排行；redact-keys=true 时为令牌
     "totalRequests": 158392,
     "cacheSize": 87, // L1 缓存预估条目数
     "inFlightSize": 3, // 当前正在执行回源的加载器数
@@ -379,8 +379,8 @@ curl -s "$APP/actuator/prometheus" | grep -E '^(zeta_|cache_)'
 | `zeta.topk.count`                           | Gauge           | `type=local` | 经衰减调整后的本地追踪访问量（随流量回落而下降）   |
 | `zeta.expelled.queue.size`                  | Gauge           | —            | 被挤出 Top-K 的 Key 暂存队列积压数                 |
 | `zeta.singleflight.inflight`                | Gauge           | —            | 当前正在执行的回源 Loader 数                       |
-| `zeta.stall.source_degraded.stopped`        | Gauge           | —            | 熔断器打开时为 `1`（回源快速失败，优先返回陈旧值） |
-| `zeta.stall.source_degraded.timeouts.total` | FunctionCounter | —            | 触发单次加载超时的 Leader 回源累计数               |
+| `zeta.stall.source.degraded.stopped`        | Gauge           | —            | 熔断器打开时为 `1`（回源快速失败，优先返回陈旧值） |
+| `zeta.stall.source.degraded.timeouts.total` | FunctionCounter | —            | 触发单次加载超时的 Leader 回源累计数               |
 
 ### 5.4 上报与自适应调谐
 
@@ -395,7 +395,7 @@ curl -s "$APP/actuator/prometheus" | grep -E '^(zeta_|cache_)'
 | `zeta.reporter.feedloop.interval`          | Gauge           | 自适应调谐基准间隔（ms）；`shadow` 模式下展示建议值（仅 `tuning != off` 时注册） |
 | `zeta.reporter.feedloop.score`             | Gauge           | 调谐得分（基点 bp，`10000` 表示正中目标批大小）                                  |
 | `zeta.reporter.feedloop.batch`             | Gauge           | 按当前评估间隔投影的单批 Key 数量                                                |
-| `zeta.stall.broadcast_storm.stopped.total` | FunctionCounter | 因传输错误或发送线程池饱和而丢失的刷新/写入广播数                                |
+| `zeta.stall.broadcast.storm.stopped.total` | FunctionCounter | 因传输错误或发送线程池饱和而丢失的刷新/写入广播数                                |
 | `zeta.sync.invalidate.dropped.total`       | FunctionCounter | 未送达发布器的 `INVALIDATE` 族消息数：发布失败，或同时无回退路径时的发送线程池拒收（按消息条数计数，非 Key 数） |
 
 ### 5.5 刷新、时钟偏移与多节点同步

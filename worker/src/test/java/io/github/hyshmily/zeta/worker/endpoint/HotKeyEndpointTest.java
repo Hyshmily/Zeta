@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.github.hyshmily.zeta.endpoint.KeyRedactor;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
@@ -37,6 +38,16 @@ import org.junit.jupiter.api.Test;
 /** The summary exposes effective runtime state only; the two elapsed fields never go negative. */
 class HotKeyEndpointTest {
 
+  private static HotKeyEndpoint newEndpoint(
+    RuleResolver rules,
+    HotKeyRegistry registry,
+    CoolingScheduler cooling,
+    SlidingWindowDetector detector,
+    KeyRedactor keyRedactor
+  ) {
+    return new HotKeyEndpoint(rules, WindowGeometry.of(1_000, 16), registry, cooling, detector, keyRedactor);
+  }
+
   @Test
   void durationsAreNonNegativeWhenTheEntrySnapshotIsAheadOfTheClock() {
     HotKeyRule rule = new HotKeyRule("r", MatchType.EXACT, "k", 0, 0, 1, 0L, 0L, 60_000L, null);
@@ -52,12 +63,12 @@ class HotKeyEndpointTest {
     SlidingWindowDetector detector = mock(SlidingWindowDetector.class);
     when(detector.windowSum("k")).thenReturn(0L);
 
-    HotKeyEndpoint endpoint = new HotKeyEndpoint(
+    HotKeyEndpoint endpoint = newEndpoint(
       mock(RuleResolver.class),
-      WindowGeometry.of(1_000, 16),
       registry,
       mock(CoolingScheduler.class),
-      detector
+      detector,
+      KeyRedactor.of(true)
     );
 
     Map<String, Object> view = endpoint.info("k");
@@ -65,6 +76,35 @@ class HotKeyEndpointTest {
     assertThat(view.get("promotedForMs")).isEqualTo(0L);
     assertThat(view.get("belowForMs")).isEqualTo(0L);
     assertThat(view.get("promotedVersion")).isEqualTo(7L);
+    assertThat(view).containsEntry("key", "k");
+  }
+
+  /**
+   * A per-key view answers with the key it was asked about. Redaction is opt-in and changes only the
+   * rendering: the lookup still uses the raw key, so the window state stays correct.
+   */
+  @Test
+  void aKeyViewRedactsTheBusinessKeyWhenRedactionIsOn() {
+    HotKeyRule rule = new HotKeyRule("r", MatchType.EXACT, "k", 0, 0, 1, 0L, 0L, 60_000L, null);
+    HotKeyRegistry registry = mock(HotKeyRegistry.class);
+    HE entry = mock(HE.class);
+    when(registry.entry("k")).thenReturn(entry);
+    when(entry.rule()).thenReturn(rule);
+    when(entry.promotedAt()).thenReturn(0L);
+    when(entry.belowSince()).thenReturn(HE.NOT_BELOW);
+    when(entry.nextCheckAt()).thenReturn(Long.MAX_VALUE);
+    when(entry.version()).thenReturn(1L);
+
+    Map<String, Object> view = newEndpoint(
+      mock(RuleResolver.class),
+      registry,
+      mock(CoolingScheduler.class),
+      mock(SlidingWindowDetector.class),
+      KeyRedactor.of(false)
+    ).info("k");
+
+    assertThat(view).containsEntry("hot", true);
+    assertThat((String) view.get("key")).startsWith("k#").contains("(len=1)");
   }
 
   /**
@@ -83,12 +123,12 @@ class HotKeyEndpointTest {
     when(entry.nextCheckAt()).thenReturn(1L);
     when(entry.version()).thenReturn(1L);
 
-    HotKeyEndpoint endpoint = new HotKeyEndpoint(
+    HotKeyEndpoint endpoint = newEndpoint(
       mock(RuleResolver.class),
-      WindowGeometry.of(1_000, 16),
       registry,
       mock(CoolingScheduler.class),
-      mock(SlidingWindowDetector.class)
+      mock(SlidingWindowDetector.class),
+      KeyRedactor.of(true)
     );
 
     assertThat((Long) endpoint.info("k").get("nextCheckInMs")).isNegative();
@@ -113,12 +153,12 @@ class HotKeyEndpointTest {
       when(entry.nextCheckAt()).thenReturn(Long.MAX_VALUE);
       when(entry.version()).thenReturn(1L);
 
-      HotKeyEndpoint endpoint = new HotKeyEndpoint(
+      HotKeyEndpoint endpoint = newEndpoint(
         mock(RuleResolver.class),
-        WindowGeometry.of(1_000, 16),
         registry,
         mock(CoolingScheduler.class),
-        mock(SlidingWindowDetector.class)
+        mock(SlidingWindowDetector.class),
+        KeyRedactor.of(true)
       );
 
       assertThat(endpoint.info("k").get("nextCheckInMs")).isEqualTo(Long.MAX_VALUE);
@@ -139,12 +179,12 @@ class HotKeyEndpointTest {
     CoolingScheduler cooling = mock(CoolingScheduler.class);
     when(cooling.scheduled()).thenReturn(900);
 
-    HotKeyEndpoint endpoint = new HotKeyEndpoint(
+    HotKeyEndpoint endpoint = newEndpoint(
       rules,
-      WindowGeometry.of(1_000, 16),
       registry,
       cooling,
-      mock(SlidingWindowDetector.class)
+      mock(SlidingWindowDetector.class),
+      KeyRedactor.of(true)
     );
 
     Map<String, Object> summary = endpoint.info(null);

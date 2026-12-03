@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.autoconfigure;
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.endpoint.KeyRedactor;
 import io.github.hyshmily.zeta.endpoint.RingEndpoint;
 import io.github.hyshmily.zeta.endpoint.ZetaEndpoint;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
@@ -32,6 +33,7 @@ import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.clock.StampClock;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -57,6 +59,10 @@ import org.springframework.context.annotation.Bean;
  * L1 table, the app-side TopK and SingleFlight; an actuator-only slice reports the identity and
  * leaves the sections it cannot serve empty. A missing collaborator is passed as {@code null} and
  * guarded inside the endpoint.
+ *
+ * <p>Business keys are rendered through {@link KeyRedactor}. The endpoints return them verbatim by
+ * default; {@code zeta.monitor.redact-keys=true} turns them into process-local tokens for a
+ * management plane that must not carry key names.
  */
 @Internal
 @AutoConfiguration(after = ZetaFacadeAutoConfiguration.class)
@@ -99,6 +105,8 @@ public class ZetaActuatorAutoConfiguration {
    * @param workerListenerProvider      provider for the decision-plane listener whose ordered
    *                                    dispatcher gate is reported (may be absent)
    * @param identity                    this context's deployment identity; never {@code null}
+   * @param redactKeys                  {@code zeta.monitor.redact-keys}: render business keys as
+   *                                    process-local tokens instead of verbatim
    * @return a new {@link ZetaEndpoint} instance
    */
   @Bean
@@ -116,10 +124,12 @@ public class ZetaActuatorAutoConfiguration {
     ObjectProvider<HealthView> healthViewProvider,
     ObjectProvider<CacheSyncListener> syncListenerProvider,
     ObjectProvider<WorkerListener> workerListenerProvider,
-    NodeIdentity identity
+    NodeIdentity identity,
+    @Value("${zeta.monitor.redact-keys:false}") boolean redactKeys
   ) {
     return ZetaEndpoint.builder()
       .identity(identity)
+      .keyRedactor(KeyRedactor.of(!redactKeys))
       .hotKeyDetector(hotKeyDetectorProvider.getIfUnique(defaultTopKProvider::getIfAvailable))
       .caffeineCache(hotLocalCacheProvider.getIfAvailable())
       .singleFlight(singleFlightProvider.getIfAvailable())
@@ -146,6 +156,8 @@ public class ZetaActuatorAutoConfiguration {
    * @param ringProvider       optional provider for the consistent-hash ring; absent when
    *                           the report plane (which creates it) is not wired
    * @param healthViewProvider optional provider for the cluster health view (may be absent)
+   * @param redactKeys         {@code zeta.monitor.redact-keys}: render the echoed key as a token
+   *                           instead of echoing it verbatim
    * @return a new {@link RingEndpoint} instance
    */
   @Bean
@@ -158,8 +170,13 @@ public class ZetaActuatorAutoConfiguration {
   @ConditionalOnMissingBean
   public RingEndpoint ringEndpoint(
     ObjectProvider<ConsistentHashRing> ringProvider,
-    ObjectProvider<HealthView> healthViewProvider
+    ObjectProvider<HealthView> healthViewProvider,
+    @Value("${zeta.monitor.redact-keys:false}") boolean redactKeys
   ) {
-    return new RingEndpoint(ringProvider.getIfAvailable(), healthViewProvider.getIfAvailable());
+    return new RingEndpoint(
+      ringProvider.getIfAvailable(),
+      healthViewProvider.getIfAvailable(),
+      KeyRedactor.of(!redactKeys)
+    );
   }
 }

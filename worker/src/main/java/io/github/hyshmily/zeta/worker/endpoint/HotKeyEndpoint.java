@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.worker.endpoint;
 
+import io.github.hyshmily.zeta.endpoint.KeyRedactor;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
@@ -47,10 +48,11 @@ import org.springframework.lang.Nullable;
  * under either policy; {@code belowForMs} exists only for {@code COOL_FOR_LOW_QPS} while the key is
  * actually below the band. A single {@code sinceMs} would silently change meaning with the policy.
  *
- * <p>Returns real key names and their traffic, so the shipped Worker exposes only {@code health}
- * by default. Opting in requires the endpoint id {@code hotkeyworker} in the web exposure include
- * and a path mapping (the documented public path is {@code /actuator/hotkey-worker}); protect it
- * like the App's {@code hotkey} endpoint (roles/security) in production.
+ * <p>A per-key view echoes the queried key verbatim by default; {@code zeta.monitor.redact-keys=true}
+ * renders it as a process-local token instead. The shipped Worker exposes only {@code health} by
+ * default; opting in requires the endpoint id {@code hotkeyworker} in the web exposure include and a
+ * path mapping (the documented public path is {@code /actuator/hotkey-worker}); protect it like the
+ * App's {@code hotkey} endpoint (roles/security) in production.
  */
 @Internal
 @Endpoint(id = "hotkeyworker")
@@ -62,27 +64,33 @@ public class HotKeyEndpoint {
   private final CoolingScheduler cooling;
   private final SlidingWindowDetector detector;
 
+  /** Renders the queried key under the configured exposure policy. */
+  private final KeyRedactor keyRedactor;
+
   /**
    * Creates the endpoint.
    *
-   * @param rules    the published rule set and its counters
-   * @param window   the effective window geometry
-   * @param registry the HOT set
-   * @param cooling  the cool-down scheduler
-   * @param detector the window table
+   * @param rules       the published rule set and its counters
+   * @param window      the effective window geometry
+   * @param registry    the HOT set
+   * @param cooling     the cool-down scheduler
+   * @param detector    the window table
+   * @param keyRedactor the renderer applied to the queried key; must not be {@code null}
    */
   public HotKeyEndpoint(
     RuleResolver rules,
     WindowGeometry window,
     HotKeyRegistry registry,
     CoolingScheduler cooling,
-    SlidingWindowDetector detector
+    SlidingWindowDetector detector,
+    KeyRedactor keyRedactor
   ) {
     this.rules = rules;
     this.window = window;
     this.registry = registry;
     this.cooling = cooling;
     this.detector = detector;
+    this.keyRedactor = keyRedactor;
   }
 
   /**
@@ -168,7 +176,7 @@ public class HotKeyEndpoint {
     HotKeyRule rule = entry != null ? entry.rule() : rules.snapshot().resolveRule(key);
 
     Map<String, Object> view = new LinkedHashMap<>();
-    view.put("key", key);
+    view.put("key", keyRedactor.redact(key));
     view.put("hot", entry != null);
     view.put("rule", rule.id());
     view.put("windowSum", detector.windowSum(key));

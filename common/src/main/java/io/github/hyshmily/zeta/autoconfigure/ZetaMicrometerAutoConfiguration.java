@@ -406,13 +406,13 @@ public class ZetaMicrometerAutoConfiguration {
    *
    * <table>
    *   <tr><th>Metric name</th><th>Meaning</th><th>Source</th></tr>
-   *   <tr><td>{@code zeta.stall.broadcast_storm.stopped.total}</td><td>Refresh broadcasts lost to
+   *   <tr><td>{@code zeta.stall.broadcast.storm.stopped.total}</td><td>Refresh broadcasts lost to
    *       transport send failures or a saturated send executor</td><td>BroadcastBuffer</td></tr>
    *   <tr><td>{@code zeta.sync.invalidate.dropped.total}</td><td>INVALIDATE-family messages
    *       dropped because the send executor refused them (counted per message)</td><td>BroadcastBuffer</td></tr>
-   *   <tr><td>{@code zeta.stall.source_degraded.stopped}</td><td>1 while the circuit breaker is
+   *   <tr><td>{@code zeta.stall.source.degraded.stopped}</td><td>1 while the circuit breaker is
    *       open (loads fast-fail; reads degrade to stale values)</td><td>SingleFlight</td></tr>
-   *   <tr><td>{@code zeta.stall.source_degraded.timeouts.total}</td><td>Cumulative dedup loads
+   *   <tr><td>{@code zeta.stall.source.degraded.timeouts.total}</td><td>Cumulative dedup loads
    *       resolved empty by a reader timeout</td><td>SingleFlight</td></tr>
    * </table>
    */
@@ -422,12 +422,12 @@ public class ZetaMicrometerAutoConfiguration {
     ObjectProvider<BroadcastBuffer> broadcastBufferProvider
   ) {
     broadcastBufferProvider.ifAvailable(bb -> {
-      counter(registry, "zeta.stall.broadcast_storm.stopped.total", bb, b -> b.sendFailures() + b.saturationDrops());
+      counter(registry, "zeta.stall.broadcast.storm.stopped.total", bb, b -> b.sendFailures() + b.saturationDrops());
       counter(registry, "zeta.sync.invalidate.dropped.total", bb, BroadcastBuffer::invalidatesDropped);
     });
     singleFlightProvider.ifAvailable(sf -> {
-      gauge(registry, "zeta.stall.source_degraded.stopped", sf, s -> s.isBreakerOpen() ? 1L : 0L);
-      counter(registry, "zeta.stall.source_degraded.timeouts.total", sf, SingleFlight::loadTimeoutCount);
+      gauge(registry, "zeta.stall.source.degraded.stopped", sf, s -> s.isBreakerOpen() ? 1L : 0L);
+      counter(registry, "zeta.stall.source.degraded.timeouts.total", sf, SingleFlight::loadTimeoutCount);
     });
   }
 }

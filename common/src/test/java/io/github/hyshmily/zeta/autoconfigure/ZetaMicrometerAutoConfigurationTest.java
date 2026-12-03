@@ -223,10 +223,10 @@ class ZetaMicrometerAutoConfigurationTest {
     assertGaugeValue("zeta.version.clock.skew", 7.0);
     assertGaugeValue("zeta.worker.alive", 1.0);
     // Stall-cause meters: only the causes with no other series.
-    assertCounterValue("zeta.stall.broadcast_storm.stopped.total", 3.0);
+    assertCounterValue("zeta.stall.broadcast.storm.stopped.total", 3.0);
     assertCounterValue("zeta.sync.invalidate.dropped.total", 4.0);
-    assertGaugeValue("zeta.stall.source_degraded.stopped", 0.0);
-    assertCounterValue("zeta.stall.source_degraded.timeouts.total", 0.0);
+    assertGaugeValue("zeta.stall.source.degraded.stopped", 0.0);
+    assertCounterValue("zeta.stall.source.degraded.timeouts.total", 0.0);
     // Removed duplicates/derivations must not come back.
     assertThat(registry.find("zeta.expelled.queue.remaining").gauge()).isNull();
     assertThat(registry.find("zeta.reporter.queue.expired.total").gauge()).isNull();

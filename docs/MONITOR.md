@@ -61,8 +61,11 @@ management:
 #       roles: ADMIN
 ```
 
-> [!WARNING]
-> `/actuator/hotkey`, `/actuator/hotkeyring` and `/actuator/hotkey-worker` all return real business key names, traffic figures or topology addresses. In production, restrict access through a separate management port or Spring Security.
+> [!NOTE]
+> The endpoints return real business keys, traffic figures and topology addresses. Set
+> `zeta.monitor.redact-keys=true` to render keys as process-local tokens (`k#9f2c1ab7d4e0(len=13)`)
+> instead, and keep the endpoints on a separate management port or behind Spring Security
+> (`management.endpoint.hotkey.roles=ADMIN`).
 
 ### The Worker's two probes
 
@@ -115,7 +118,7 @@ The structure below assumes every plane is enabled; a disabled component's secti
   "instanceId": "a1b2c3d4", // zeta.local.instance-id (or its derived value)
   "jvmId": 7263819201938475, // process-wide random JVM identifier
   "local": {
-    "topK": [{ "key": "cache:shop:17", "count": 1523 }], // local HeavyKeeper ranking
+    "topK": [{ "key": "cache:shop:17", "count": 1523 }], // local HeavyKeeper ranking; a token when zeta.monitor.redact-keys=true
     "totalRequests": 158392,
     "cacheSize": 87, // estimated L1 entry count
     "inFlightSize": 3, // loads currently executing
@@ -323,6 +326,8 @@ curl -s "$WORKER/actuator/hotkey-worker?key=user:42" | jq
 }
 ```
 
+- **Redacted key**: with `zeta.monitor.redact-keys=true` the echoed `key` is a token; the lookup
+  still uses the key from the request.
 - **Non-hot key**: when `hot` is `false`, `promotedForMs`, `belowForMs`, `nextCheckInMs` and `promotedVersion` are all `null`.
 - **Why two time fields**: `promotedForMs` means "hot for this long" under either strategy; `belowForMs` is set only under `COOL_FOR_LOW_QPS` while the window is actually below the cool band, and is always `null` under `COOL_FOR_EXPIRE`.
 - **A negative `nextCheckInMs`**: the check is due but not yet consumed by a wheel (or is waiting for the repair sweep). It reads as "overdue by this much" and is not an error.
@@ -380,8 +385,8 @@ Zeta uses Micrometer's standard `cache.*` namespace rather than `zeta.l1.*`. Bec
 | `zeta.topk.count`                           | Gauge           | `type=local` | Decay-adjusted local tracked volume (falls as traffic falls)            |
 | `zeta.expelled.queue.size`                  | Gauge           | —            | Backlog of keys expelled from the Top-K                                 |
 | `zeta.singleflight.inflight`                | Gauge           | —            | Loaders currently executing                                             |
-| `zeta.stall.source_degraded.stopped`        | Gauge           | —            | `1` while the breaker is open (loads fail fast, stale values preferred) |
-| `zeta.stall.source_degraded.timeouts.total` | FunctionCounter | —            | Leader loads that hit the per-load timeout                              |
+| `zeta.stall.source.degraded.stopped`        | Gauge           | —            | `1` while the breaker is open (loads fail fast, stale values preferred) |
+| `zeta.stall.source.degraded.timeouts.total` | FunctionCounter | —            | Leader loads that hit the per-load timeout                              |
 
 ### 5.4 Reporting and adaptive tuning
 
@@ -396,7 +401,7 @@ Zeta uses Micrometer's standard `cache.*` namespace rather than `zeta.l1.*`. Bec
 | `zeta.reporter.feedloop.interval`          | Gauge           | Tuned base interval (ms); in `shadow` mode the suggested value (registered only when `tuning != off`) |
 | `zeta.reporter.feedloop.score`             | Gauge           | Tuner score in basis points (`10000` means exactly on the target batch size)                          |
 | `zeta.reporter.feedloop.batch`             | Gauge           | Projected keys per batch at the current interval                                                      |
-| `zeta.stall.broadcast_storm.stopped.total` | FunctionCounter | Refresh/write broadcasts lost to a transport error or a saturated send pool                           |
+| `zeta.stall.broadcast.storm.stopped.total` | FunctionCounter | Refresh/write broadcasts lost to a transport error or a saturated send pool                           |
 | `zeta.sync.invalidate.dropped.total`       | FunctionCounter | `INVALIDATE`-family messages that never reached the publisher — publisher failure or, without a fallback, a refusing send pool (messages, not keys) |
 
 ### 5.5 Refresh, clock skew and multi-node sync

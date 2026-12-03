@@ -7,6 +7,12 @@
       "defaultValue": false
     },
     {
+      "name": "zeta.monitor.redact-keys",
+      "type": "java.lang.Boolean",
+      "description": "Render business keys in the Actuator diagnostics endpoints as process-local HMAC tokens instead of verbatim. Off by default; enable it on a management plane that must not carry key names.",
+      "defaultValue": false
+    },
+    {
       "name": "zeta.local.top-k",
       "type": "java.lang.Integer",
       "description": "HeavyKeeper top-K capacity (maximum number of tracked hot keys).",

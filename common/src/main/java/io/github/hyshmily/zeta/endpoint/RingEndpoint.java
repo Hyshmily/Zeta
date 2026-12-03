@@ -48,6 +48,9 @@ import org.springframework.util.StringUtils;
  * <p>Both operations reconcile the ring from the wired health view before answering;
  * without one they report the current published snapshot (design decisions: topology).
  *
+ * <p><b>Key names.</b> The single-key operation echoes the key it was asked about verbatim by
+ * default; {@code zeta.monitor.redact-keys=true} renders it as a process-local token instead.
+ *
  * <p><b>Security:</b> This endpoint exposes cluster topology (live node addresses)
  * and per-key routing information. Protect it via Spring Security
  * (e.g. {@code management.endpoint.hotkeyring.roles=ADMIN}) to prevent
@@ -71,17 +74,22 @@ public class RingEndpoint {
   @Nullable
   private final HealthView healthView;
 
+  /** Renders the echoed key under the configured exposure policy. */
+  private final KeyRedactor keyRedactor;
+
   /**
    * Creates a new ring endpoint.
    *
-   * @param ring       the ring to inspect, or {@code null} when the report
-   *                   plane (which creates it) is not wired
-   * @param healthView the cluster health view used for key routing, or {@code null}
-   *                   when no view is wired
+   * @param ring        the ring to inspect, or {@code null} when the report
+   *                    plane (which creates it) is not wired
+   * @param healthView  the cluster health view used for key routing, or {@code null}
+   *                    when no view is wired
+   * @param keyRedactor the renderer applied to the echoed key; must not be {@code null}
    */
-  public RingEndpoint(@Nullable ConsistentHashRing ring, @Nullable HealthView healthView) {
+  public RingEndpoint(@Nullable ConsistentHashRing ring, @Nullable HealthView healthView, KeyRedactor keyRedactor) {
     this.ring = ring;
     this.healthView = healthView;
+    this.keyRedactor = keyRedactor;
   }
 
   /**
@@ -123,7 +131,7 @@ public class RingEndpoint {
       return new WebEndpointResponse<>(Map.of(), SERVICE_UNAVAILABLE);
     }
     Map<String, Object> result = new LinkedHashMap<>(4);
-    result.put("key", key);
+    result.put("key", keyRedactor.redact(key));
     HealthView view = healthView;
     result.put("nodeId", view != null ? activeRing.locateNode(key, view) : activeRing.locateNode(key));
     return new WebEndpointResponse<>(result);

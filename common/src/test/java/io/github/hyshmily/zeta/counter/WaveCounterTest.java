@@ -219,7 +219,7 @@ class WaveCounterTest {
     pool.shutdown();
     counter.destroy();
 
-    assertThat(mergedTotal(batches)).isEqualTo(expected);
+    SweepTotals.assertSweptOnce(expected, mergedTotal(batches));
   }
 
   /**
@@ -438,7 +438,7 @@ class WaveCounterTest {
       .flatMap(m -> m.values().stream())
       .mapToLong(Long::longValue)
       .sum();
-    assertThat(total).isEqualTo(expected);
+    SweepTotals.assertSweptOnce(expected, total);
     // sanity: the candidate key was actually promoted (observed mid-run —
     // see the deliverer loop; the beacon decays a quiet key within 4 tides).
     assertThat(promotedSeen.get()).isTrue();

@@ -43,7 +43,7 @@ class RingEndpointTest {
   void setUp() {
     ring = mock(ConsistentHashRing.class);
     healthView = mock(HealthView.class);
-    endpoint = new RingEndpoint(ring, healthView);
+    endpoint = new RingEndpoint(ring, healthView, KeyRedactor.of(true));
   }
 
   @Test
@@ -70,7 +70,7 @@ class RingEndpointTest {
    */
   @Test
   void keyMapping_shouldUseTheSnapshotWhenNoHealthViewIsWired() {
-    RingEndpoint unwired = new RingEndpoint(ring, null);
+    RingEndpoint unwired = new RingEndpoint(ring, null, KeyRedactor.of(true));
     when(ring.locateNode("k")).thenReturn("node1");
 
     Map<String, Object> result = unwired.keyMapping(new String[] { "k" }).getBody();
@@ -82,7 +82,7 @@ class RingEndpointTest {
 
   @Test
   void ringInfo_withoutHealthView_doesNotRebuildTheRing() {
-    RingEndpoint unwired = new RingEndpoint(ring, null);
+    RingEndpoint unwired = new RingEndpoint(ring, null, KeyRedactor.of(true));
     when(ring.getNodes()).thenReturn(Set.of("node1"));
 
     assertThat(unwired.ringInfo().getBody()).containsEntry("nodes", List.of("node1"));
@@ -97,6 +97,17 @@ class RingEndpointTest {
     assertThat(endpoint.keyMapping(new String[] { "a", "b" }).getBody())
       .containsEntry("key", "a/b")
       .containsEntry("nodeId", "node2");
+  }
+
+  @Test
+  void keyMapping_shouldRedactTheEchoWhenRedactionIsOn() {
+    when(ring.locateNode("a/b", healthView)).thenReturn("node2");
+    RingEndpoint redacting = new RingEndpoint(ring, healthView, KeyRedactor.of(false));
+
+    Map<String, Object> body = redacting.keyMapping(new String[] { "a", "b" }).getBody();
+
+    assertThat(body).containsEntry("nodeId", "node2").doesNotContainEntry("key", "a/b");
+    assertThat((String) body.get("key")).startsWith("k#").contains("(len=3)");
   }
 
   @Test
@@ -120,21 +131,21 @@ class RingEndpointTest {
 
   @Test
   void ringInfo_shouldBeServiceUnavailableWhenRingIsAbsent() {
-    RingEndpoint unwired = new RingEndpoint(null, healthView);
+    RingEndpoint unwired = new RingEndpoint(null, healthView, KeyRedactor.of(true));
 
     assertThat(unwired.ringInfo().getStatus()).isEqualTo(503);
   }
 
   @Test
   void keyMapping_shouldBeServiceUnavailableWhenRingIsAbsent() {
-    RingEndpoint unwired = new RingEndpoint(null, healthView);
+    RingEndpoint unwired = new RingEndpoint(null, healthView, KeyRedactor.of(true));
 
     assertThat(unwired.keyMapping(new String[] { "myKey" }).getStatus()).isEqualTo(503);
   }
 
   @Test
   void keyMapping_shouldRejectBlankKeyBeforeCheckingTheRing() {
-    RingEndpoint unwired = new RingEndpoint(null, healthView);
+    RingEndpoint unwired = new RingEndpoint(null, healthView, KeyRedactor.of(true));
 
     assertThatThrownBy(() -> unwired.keyMapping(new String[] { " " })).isInstanceOf(
       InvalidEndpointRequestException.class

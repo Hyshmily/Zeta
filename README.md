@@ -821,7 +821,7 @@ public class ZetaStrategyConfiguration {
 
 ## Monitoring and documentation map
 
-Zeta provides both **Actuator diagnostic endpoints** (`/actuator/hotkey`, `/actuator/hotkeyring`, `/actuator/hotkey-worker`) and **Micrometer meters**.
+Zeta provides both **Actuator diagnostic endpoints** (`/actuator/hotkey`, `/actuator/hotkeyring`, `/actuator/hotkey-worker`) and **Micrometer meters**. Set `zeta.monitor.redact-keys=true` to render business keys as process-local tokens instead of verbatim.
 
 - Every property, default, validation rule and tuning hint: [Configuration reference (CONFIG.md)](docs/CONFIG.md)
 - Endpoint request examples, response fields and the full meter list: [Monitoring guide (MONITOR.md)](docs/MONITOR.md)

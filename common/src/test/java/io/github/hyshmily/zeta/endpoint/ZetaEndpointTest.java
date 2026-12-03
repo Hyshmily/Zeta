@@ -79,6 +79,7 @@ class ZetaEndpointTest {
   private ZetaEndpoint endpointWithAll() {
     return ZetaEndpoint.builder()
       .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .keyRedactor(KeyRedactor.of(true))
       .hotKeyDetector(hotKeyDetector)
       .caffeineCache(caffeineCache)
       .singleFlight(singleFlight)
@@ -94,6 +95,45 @@ class ZetaEndpointTest {
   private void mockTopK(TopK topK, List<Item> items, long total) {
     when(topK.listTopN(100)).thenReturn(items);
     when(topK.total()).thenReturn(total);
+  }
+
+  /**
+   * The default response carries the business key as-is: an operator reading the ranking needs the
+   * key they can look up elsewhere. Redaction is the opt-in.
+   */
+  @Test
+  void defaultEndpointReturnsTheBusinessKey() {
+    mockTopK(hotKeyDetector, List.of(new Item("13800000000", 3)), 3L);
+    ZetaEndpoint endpoint = ZetaEndpoint.builder()
+      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .hotKeyDetector(hotKeyDetector)
+      .build();
+
+    Map<String, Object> local = (Map<String, Object>) endpoint.hotKeyInfo(100).get("local");
+
+    List<Map<String, Object>> topK = (List<Map<String, Object>>) local.get("topK");
+    assertThat(topK.get(0)).containsEntry("key", "13800000000").containsEntry("count", 3L);
+  }
+
+  /**
+   * With redaction turned on, the ranking keeps its shape and counts but carries a token whose
+   * length suffix keeps two different-length keys distinguishable.
+   */
+  @Test
+  void redactingEndpointRendersTopKKeysAsTokens() {
+    mockTopK(hotKeyDetector, List.of(new Item("13800000000", 3)), 3L);
+    ZetaEndpoint endpoint = ZetaEndpoint.builder()
+      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .keyRedactor(KeyRedactor.of(false))
+      .hotKeyDetector(hotKeyDetector)
+      .build();
+
+    Map<String, Object> local = (Map<String, Object>) endpoint.hotKeyInfo(100).get("local");
+
+    List<Map<String, Object>> topK = (List<Map<String, Object>>) local.get("topK");
+    assertThat(topK.get(0)).containsEntry("count", 3L);
+    String rendered = (String) topK.get(0).get("key");
+    assertThat(rendered).startsWith("k#").endsWith("(len=11)").doesNotContain("13800000000");
   }
 
   /* all components present */

@@ -148,12 +148,17 @@
                     <limit>
                       <counter>LINE</counter>
                       <value>COVEREDRATIO</value>
-                      <minimum>0.50</minimum>
+                      <!--
+                        A regression floor just under the weakest module's measured ratio
+                        (transport-grpc ~79% line), not the aggregate: a 50% floor let a
+                        multi-point slide land without failing the build.
+                      -->
+                      <minimum>0.75</minimum>
                     </limit>
                     <limit>
                       <counter>BRANCH</counter>
                       <value>COVEREDRATIO</value>
-                      <minimum>0.45</minimum>
+                      <minimum>0.60</minimum>
                     </limit>
                   </limits>
                 </rule>

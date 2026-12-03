@@ -818,7 +818,7 @@ public class ZetaStrategyConfiguration {
 
 ## 监控与文档导航
 
-Zeta 同时提供 **Actuator 诊断端点**（`/actuator/hotkey`、`/actuator/hotkeyring`、`/actuator/hotkey-worker`）与 **Micrometer 指标**。
+Zeta 同时提供 **Actuator 诊断端点**（`/actuator/hotkey`、`/actuator/hotkeyring`、`/actuator/hotkey-worker`）与 **Micrometer 指标**。设置 `zeta.monitor.redact-keys=true` 可将业务 Key 渲染为进程内令牌而非明文。
 
 - 完整配置项、默认值、校验规则与调优建议：[配置参考（CONFIG.zh.md）](docs/CONFIG.zh.md)
 - 端点请求示例、返回字段详解与全量指标说明：[监控指南（MONITOR.zh.md）](docs/MONITOR.zh.md)
