@@ -112,6 +112,7 @@ curl -s "$APP/actuator/hotkey" | jq '{
 ```jsonc
 {
   "instanceId": "a1b2c3d4", // zeta.local.instance-id（或其自动派生值）
+  "nodeId": 412, // 10 位 dataVersion 节点 ID（0..1023）
   "jvmId": 7263819201938475, // 进程级随机 JVM 标识
   "local": {
     "topK": [{ "key": "cache:shop:17", "count": 1523 }], // 本地 HeavyKeeper 排行；redact-keys=true 时为令牌
@@ -145,10 +146,11 @@ curl -s "$APP/actuator/hotkey" | jq '{
 
 **实例身份**
 
-| 字段         | 说明                                                                   | 关联配置                            |
-| ------------ | ---------------------------------------------------------------------- | ----------------------------------- |
-| `instanceId` | 用于会话命名与版本戳派生的实例标识，随 `zeta.local.instance-id` 变化。 | [§1](CONFIG.zh.md#1-部署与租户身份) |
-| `jvmId`      | 进程级随机标识，每次重启重新生成。                                     | —                                   |
+| 字段         | 说明                                                                        | 关联配置                            |
+| ------------ | --------------------------------------------------------------------------- | ----------------------------------- |
+| `instanceId` | 用于会话命名与版本戳派生的实例标识，随 `zeta.local.instance-id` 变化。      | [§1](CONFIG.zh.md#1-部署与租户身份) |
+| `nodeId`     | 10 位 `dataVersion` 节点标识（`0..1023`），显式指定或由 `instanceId` 派生。 | [§1](CONFIG.zh.md#1-部署与租户身份) |
+| `jvmId`      | 进程级随机标识，每次重启重新生成。                                          | —                                   |
 
 **`local`：本地检测、缓存与回源**
 
@@ -322,6 +324,7 @@ curl -s "$WORKER/actuator/hotkey-worker?key=user:42" | jq
 }
 ```
 
+- **脱敏 Key**：开启 `zeta.monitor.redact-keys=true` 时响应回显的 `key` 为脱敏令牌，实际查询仍使用请求参数传入的原始 Key。
 - **非热 Key**：当 `hot` 为 `false` 时，`promotedForMs`、`belowForMs`、`nextCheckInMs`、`promotedVersion` 均为 `null`。
 - **双时间字段设计**：`promotedForMs` 在两种冷却策略下均表示“已持续 HOT 的毫秒数”；`belowForMs` 仅在 `COOL_FOR_LOW_QPS` 且当前窗口低于冷却带时有值，`COOL_FOR_EXPIRE` 恒为 `null`。
 - **`nextCheckInMs` 为负数**：表示冷却检查已到期但尚未被时间轮消费（或等待修复扫描接管），属于“已逾期时长”的直观读数，并非异常。
@@ -384,19 +387,19 @@ curl -s "$APP/actuator/prometheus" | grep -E '^(zeta_|cache_)'
 
 ### 5.4 上报与自适应调谐
 
-| 指标名                                     | 类型            | 含义                                                                             |
-| ------------------------------------------ | --------------- | -------------------------------------------------------------------------------- |
-| `zeta.reporter.queue.depth`                | Gauge           | 上报分发队列当前等待批次数（未启动时为 `-1`）                                    |
-| `zeta.reporter.queue.dropped.total`        | FunctionCounter | 因队满、停机撤回或健康探针失败丢弃的累计批次数                                   |
-| `zeta.reporter.publish.failed.total`       | FunctionCounter | 传输层发布抛异常的累计批次数                                                     |
-| `zeta.reporter.queue.expired.dead.total`   | FunctionCounter | 因目标 Worker 已宕机而过期的批次数                                               |
-| `zeta.reporter.queue.expired.stale.total`  | FunctionCounter | 在队列中滞留超过 5 秒而过期的批次数                                              |
-| `zeta.reporter.pending.keys`               | Gauge           | 共享访问计数器中缓冲的待上报 Key 数                                              |
-| `zeta.reporter.feedloop.interval`          | Gauge           | 自适应调谐基准间隔（ms）；`shadow` 模式下展示建议值（仅 `tuning != off` 时注册） |
-| `zeta.reporter.feedloop.score`             | Gauge           | 调谐得分（基点 bp，`10000` 表示正中目标批大小）                                  |
-| `zeta.reporter.feedloop.batch`             | Gauge           | 按当前评估间隔投影的单批 Key 数量                                                |
-| `zeta.stall.broadcast.storm.stopped.total` | FunctionCounter | 因传输错误或发送线程池饱和而丢失的刷新/写入广播数                                |
-| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | 未送达发布器的 `INVALIDATE` 族消息数：发布失败，或同时无回退路径时的发送线程池拒收（按消息条数计数，非 Key 数） |
+| 指标名                                     | 类型            | 含义                                                                                                                 |
+| ------------------------------------------ | --------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `zeta.reporter.queue.depth`                | Gauge           | 上报分发队列当前等待批次数（未启动时为 `-1`）                                                                        |
+| `zeta.reporter.queue.dropped.total`        | FunctionCounter | 因队满、停机撤回或健康探针失败丢弃的累计批次数                                                                       |
+| `zeta.reporter.publish.failed.total`       | FunctionCounter | 传输层发布抛异常的累计批次数                                                                                         |
+| `zeta.reporter.queue.expired.dead.total`   | FunctionCounter | 因目标 Worker 已宕机而过期的批次数                                                                                   |
+| `zeta.reporter.queue.expired.stale.total`  | FunctionCounter | 在队列中滞留超过 5 秒而过期的批次数                                                                                  |
+| `zeta.reporter.pending.keys`               | Gauge           | 共享访问计数器中缓冲的待上报 Key 数                                                                                  |
+| `zeta.reporter.feedloop.interval`          | Gauge           | 自适应调谐基准间隔（ms）；`shadow` 模式下展示建议值（仅 `tuning != off` 时注册）                                     |
+| `zeta.reporter.feedloop.score`             | Gauge           | 调谐得分（基点 bp，`10000` 表示正中目标批大小）                                                                      |
+| `zeta.reporter.feedloop.batch`             | Gauge           | 按当前评估间隔投影的单批 Key 数量                                                                                    |
+| `zeta.stall.broadcast.storm.stopped.total` | FunctionCounter | 因待发区饱和、发送线程池拒收或传输错误而丢失的刷新广播数                                                             |
+| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | 发布失败或返回 `false` 的 `INVALIDATE` 族消息数（发送线程池拒收会自动回退到调用线程执行；按消息条数计数，非 Key 数） |
 
 ### 5.5 刷新、时钟偏移与多节点同步
 
@@ -412,28 +415,29 @@ curl -s "$APP/actuator/prometheus" | grep -E '^(zeta_|cache_)'
 
 ### 5.6 Worker 检测与广播面
 
-| 指标名                                                | 类型                    | 含义                                                                             |
-| ----------------------------------------------------- | ----------------------- | -------------------------------------------------------------------------------- |
-| `zeta.worker.alive`                                   | Gauge                   | 集群心跳健康时为 `1`（由 App 侧读取）                                            |
-| `zeta.worker.detector.keys`                           | Gauge                   | 当前持有活跃滑动窗口的 Key 数量                                                  |
-| `zeta.worker.detector.capacity.evictions`             | FunctionCounter         | 在 `max-tracked-keys` 上限触发采样时实际回收的空闲窗口数                         |
-| `zeta.worker.detector.capacity.rejections`            | FunctionCounter         | 因硬余量满或 50ms 饱和窗口生效而拒绝的新 Key 准入数                              |
-| `zeta.worker.hot.active`                              | Gauge                   | 当前持有 HOT 名额的 Key 数                                                       |
-| `zeta.worker.hot.capacity`                            | Gauge                   | HOT 名额总容量（`detection.limits.max-active-hot-keys`）                         |
-| `zeta.worker.hot.rejected`                            | FunctionCounter         | 因名额已满被拒绝的晋升次数                                                       |
-| `zeta.worker.hot.aborted`                             | Counter                 | 因 HOT 决策未达传输层而被撤销的晋升次数（名额已归还）                            |
-| `zeta.worker.decisions.hot` / `.cool`                 | Counter                 | 已无异常交由传输层发送的 HOT / COOL 决策数                                       |
-| `zeta.worker.decisions.dropped`                       | Counter（tag `type`）   | 进入投递但未达传输层的决策数（发布失败、队列满、drain 异常或停机）               |
-| `zeta.worker.decisions.elided`                        | Counter（tag `type`）   | 内存省略的无变化决策数（100ms 同类型去抖或已接受版本重放；新 COOL 不会被省略）   |
-| `zeta.worker.decisions.superseded`                    | Counter（tag `type`）   | 被更新版本取代、或注册表已不再持有该 HOT 晋升而淘汰的旧决策数                    |
-| `zeta.worker.decisions.expired`                       | Counter（tag `type`）   | 排队超过 `max-decision-age-ms` 而过期丢弃的决策数                                |
-| `zeta.worker.broadcast.hot.depth` / `.cool.depth`     | Gauge                   | HOT / COOL 待发队列当前深度                                                      |
-| `zeta.worker.cooling.scheduled`                       | Gauge                   | 冷却时间轮中当前挂载的检查任务数                                                 |
-| `zeta.worker.cooling.lateness`                        | Timer                   | 时间轮触发的到期冷却检查的处理延迟                                               |
-| `zeta.worker.cooling.recheck`                         | Counter                 | `LOW_QPS` 复核时窗口仍高于等于冷却带的次数（`EXPIRE` 策略不计入）                |
-| `zeta.worker.cooling.reason`                          | Counter（tag `reason`） | 按触发原因统计的冷却次数，预注册两条序列：`low_qps` 与 `expire`                  |
-| `zeta.worker.rule.matches` / `.promotions` / `.cools` | Counter（tag `rule`）   | 按规则统计的达标上报、晋升与冷却次数（随生效规则预注册，移除规则时同步注销序列） |
-| `zeta.worker.reports.epoch.dropped`                   | Counter                 | 被代际围栏拦截丢弃的上报批次数                                                   |
-| `zeta.worker.reports.stale.dropped`                   | Counter                 | 被可选陈旧过滤器丢弃的上报批次数                                                 |
-| `zeta.worker.detection.disabled.dropped`              | Counter                 | `detection.enabled=false` 时跳过的上报条数                                       |
-| `zeta.worker.report.eval`                             | Timer                   | 单批上报评估耗时（单调时钟纳秒精度；全畸形未进入管线的批次不采样）               |
+| 指标名                                                | 类型                          | 含义                                                                                                                |
+| ----------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `zeta.worker.alive`                                   | Gauge                         | 集群心跳健康时为 `1`（由 App 侧读取）                                                                               |
+| `zeta.worker.detector.keys`                           | Gauge                         | 当前持有活跃滑动窗口的 Key 数量                                                                                     |
+| `zeta.worker.detector.capacity.evictions`             | FunctionCounter               | 在 `max-tracked-keys` 上限触发采样时实际回收的空闲窗口数                                                            |
+| `zeta.worker.detector.capacity.rejections`            | FunctionCounter               | 在 `max-tracked-keys` 上限被拒绝的新 Key 准入数（含 50ms 饱和窗口期内、争抢采样锁失败或采样未回收到空闲窗口的拒绝） |
+| `zeta.worker.hot.active`                              | Gauge                         | 当前持有 HOT 名额的 Key 数                                                                                          |
+| `zeta.worker.hot.capacity`                            | Gauge                         | HOT 名额总容量（`detection.limits.max-active-hot-keys`）                                                            |
+| `zeta.worker.hot.rejected`                            | FunctionCounter               | 因名额已满被拒绝的晋升次数                                                                                          |
+| `zeta.worker.hot.aborted`                             | Counter                       | 因 HOT 决策未送达任何 App 会话而被撤销的晋升次数（发送失败、无会话、过期或已被取代；名额已归还）                    |
+| `zeta.worker.decisions.hot` / `.cool`                 | Counter                       | 至少被一个 App 会话接收的 HOT / COOL 决策数                                                                         |
+| `zeta.worker.decisions.undelivered`                   | Counter（tag `type`）         | 传输层未送达任何会话的决策数（无 App 连接或所有会话队列已满），集群状态未改变                                       |
+| `zeta.worker.decisions.dropped`                       | Counter（tag `type`）         | 进入投递但未达传输层的决策数（发布失败、队列满、drain 异常或停机）                                                  |
+| `zeta.worker.decisions.elided`                        | Counter（tag `type`）         | 内存省略的无变化决策数（100ms 同类型去抖或已接受版本重放；新 COOL 不会被省略）                                      |
+| `zeta.worker.decisions.superseded`                    | Counter（tag `type`）         | 被更新版本取代、或注册表已不再持有该 HOT 晋升而淘汰的旧决策数                                                       |
+| `zeta.worker.decisions.expired`                       | Counter（tag `type`）         | 排队超过 `max-decision-age-ms` 而过期丢弃的决策数                                                                   |
+| `zeta.worker.broadcast.hot.depth` / `.cool.depth`     | Gauge                         | HOT / COOL 待发队列当前深度                                                                                         |
+| `zeta.worker.cooling.scheduled`                       | Gauge                         | 冷却时间轮中当前挂载的检查任务数                                                                                    |
+| `zeta.worker.cooling.lateness`                        | Timer                         | 时间轮触发的到期冷却检查的处理延迟                                                                                  |
+| `zeta.worker.cooling.recheck`                         | Counter                       | `LOW_QPS` 复核时窗口仍高于等于冷却带的次数（`EXPIRE` 策略不计入）                                                   |
+| `zeta.worker.cooling.reason`                          | Counter（tag `reason`）       | 按触发原因统计的冷却次数，预注册两条序列：`low_qps` 与 `expire`                                                     |
+| `zeta.worker.rule.matches` / `.promotions` / `.cools` | FunctionCounter（tag `rule`） | 按规则统计的达标上报、晋升与冷却次数（启动期随不可变规则集一次性预注册）                                            |
+| `zeta.worker.reports.epoch.dropped`                   | Counter                       | 被代际围栏拦截丢弃的上报批次数                                                                                      |
+| `zeta.worker.reports.stale.dropped`                   | Counter                       | 被可选陈旧过滤器丢弃的上报批次数                                                                                    |
+| `zeta.worker.detection.disabled.dropped`              | Counter                       | `detection.enabled=false` 时跳过的上报条数                                                                          |
+| `zeta.worker.report.eval`                             | Timer                         | 单批上报评估耗时（单调时钟纳秒精度；全畸形未进入管线的批次不采样）                                                  |

@@ -141,6 +141,19 @@ receiver; without it every sync frame fell into the default debug line while the
 still reported success, so the instances diverged until their hard TTL. Owner:
 `GrpcAppTransportConfiguration.DownlinkDispatcher`.
 
+**The downlink planes are resolved and the links opened from a lifecycle callback.** `WarmRegistryFinalizer`
+freezes the namespace/warm policy registry and attaches the renewal scheduler in
+`afterSingletonsInstantiated`, and those callbacks run in bean-definition order. This configuration is
+ordered *before* the cluster planes so the sinks it publishes gate them with `@ConditionalOnBean`,
+which put the link start ahead of the freeze: the first HOT or REFRESH frame of a freshly started App
+reached a registry that was not frozen and a keep-warm scheduler that was not attached yet, and both
+silently skipped their work — a warm-up that never happened, with nothing in the log. Starting the
+links from `SmartLifecycle` puts the same two steps (resolve the dispatcher, open the streams) after
+every initializing-singleton callback by construction, and still before the first frame: nothing is
+subscribed until `start()`. Stopping closes the links while the pools they dispatch into are alive;
+the bean's `destroyMethod` remains the fallback for a context that fails before the lifecycle starts.
+Owner: `GrpcAppTransportConfiguration.grpcLinksBootstrap`, `WarmRegistryFinalizer`.
+
 **A session replaces the report fence.** A reconnect rebuilds both directions, and the outbound
 report buffer dies with the connection, so a pre-restart window cannot be replayed into the new
 incarnation. That is why `ReportMessage.targetEpoch` no longer has a consumer-side check to perform;
@@ -156,7 +169,7 @@ broadcast cheap: the Worker encodes a decision once and `SessionRegistry` offers
 to every session of the tenant, with no per-session copy, re-encode or head-plus-payload merge. The
 downlink handshake is the one message the transport reads instead of forwarding: `Hello` carries the
 tenant and the instance id — together the session key — and nothing else, because a handshake field
-neither side reads is a second contract nobody checks. The gRPC service name carries a `v4` segment,
+neither side reads is a second contract nobody checks. The gRPC service name carries a `v5` segment,
 so a mixed-version peer fails with `UNIMPLEMENTED` instead of feeding its frames to a decoder that
 reads a different layout. Owner: `WireFrame`, `WireCodec`, `TransportMethods`, `SessionRegistry`.
 
@@ -168,23 +181,41 @@ sync traffic. The byte bound still stops one frame from multiplying by every ses
 frame bound catches a long run of tiny decisions. A peer that stops reading must not stall the funnel
 that serves every other peer. Owner: `SessionRegistry`, `TransportTuning`.
 
+**A stream that is not ready gets no drain task.** The offer queues the frame and returns; the
+`onReady` callback is the only wake-up. Scheduling a drain anyway bought nothing — the task would test
+`isReady`, fail, and exit — while putting one task per broadcast frame onto the executor this session
+shares with every healthy peer's uplink callback. That is how a single App that stopped reading
+degraded the whole Worker: its backlog turned the shared pool into a queue of no-op tasks, and the
+report path of every other App queued behind them. Owner: `SessionRegistry.Session.offer`.
+
 **A session with a backlog is never written by the broadcaster.** `broadcast` runs on
 `DecisionDispatcher`'s single drain thread, so a write performed there — or a session monitor held
 across a write — prices every peer's delivery at the slowest peer's write speed. `Session.offer`
 therefore only appends the frame under the monitor and claims the single-writer token (`draining`);
 the thread that claims it performs the writes outside the monitor, in batches bounded by a frame
-budget (8 frames inline, 64 on the drain executor), and re-queues itself when the budget runs out.
-An idle session is still drained inline, so the common case costs one `onNext` and no thread hand-off
-— the executor is only involved once a backlog exists. The failure this closes is head-of-line
+budget (exactly the frame it was handed inline, 64 on the drain executor), and re-queues itself when
+the budget runs out. An idle session is still drained inline, so the common case costs one `onNext`
+and no thread hand-off — the executor is only involved once a backlog exists. The inline budget is
+one rather than eight because the offering thread is not always the broadcaster: the Worker's
+control-plane thread offers a heartbeat through the same path, and a budget above one let that
+heartbeat write the sync frames queued behind it — up to seven frames of cache invalidation on the
+thread that must keep the membership cadence. The failure this closes is head-of-line
 blocking on the decision funnel: a peer that stalled for a second accumulated a backlog, and the old
 drain held its monitor for the whole backlog while `broadcast` waited behind that monitor, so one
 recovering App delayed decisions for every instance of the tenant. Because writes now happen outside
 the monitor, `close()` cannot call `onCompleted` itself while a write is in flight; it marks the
 session closed and the writer finishes the stream when it observes that flag, which keeps `onNext`
-and `onCompleted` from overlapping on one call. Owner: `SessionRegistry.Session`.
+and `onCompleted` from overlapping on one call. That delegation is a promise the writer has to honour
+on **every** exit that releases the token, including the one taken when the frame budget runs out —
+which is exactly where a close that raced the last budgeted write lands. A budget exit that only
+cleared the token left the closed session in the index and its stream never completed: `onCompleted`
+never ran, deregistration never ran, the tenant kept a dead session, and the server's graceful
+termination waited out its whole five-second deadline on every shutdown. Owner:
+`SessionRegistry.Session`.
 
-**A displaced session's close is identity-checked.** The index is `app -> instance -> session`, so a
-reconnecting instance replaces its predecessor in one bin operation, and deregistration removes only
+**A displaced session's close is identity-checked.** The index is one flat `instance -> session` map:
+the endpoint refuses a handshake for any tenant but its own, so a second level would group sessions
+no broadcast can distinguish. A reconnecting instance replaces its predecessor in one bin operation, and deregistration removes only
 the exact session object it belongs to. Keying the index by instance and removing by instance value
 made a late close from the old stream delete the new one: the stream stayed alive at HTTP/2 and the
 Worker never broadcast to it again, so the App kept a healthy connection that received no decision.
@@ -194,7 +225,7 @@ session write. Owner: `SessionRegistry`.
 
 **A shutdown closes sessions through the bin lock that opens them.** `GrpcWorkerServer.close()` stops
 accepting new streams before it completes the live downlinks, and `SessionRegistry.closeAll()` refuses
-later sessions while collecting the victims under the per-tenant bin lock `open()` holds. The previous
+later sessions while the instance bin lock `open()` holds publishes them. The previous
 order completed the sessions first and only then stopped the server, so a downlink accepted in
 between registered a session that nobody completed: `awaitTermination` ran its full five seconds on
 every shutdown and then killed the server. Registration also counts inside the session's own monitor,
@@ -202,7 +233,7 @@ which `Session.close()` takes, so a cancel that lands before the put is counted 
 closed. The old hook incremented `closed` unconditionally while that path skipped `opened`, which
 skewed the two counters for the life of the process, and a cancel inside the check-then-put window
 could leave a session in the index with no live stream behind it. The sweep still starts from a
-key-set copy, and CHM traversal skips a bin whose head is a compute reservation — a tenant whose
+key-set copy, and CHM traversal skips a bin whose head is a compute reservation — an instance whose
 first session is being published at that instant. `open` completes that session itself: the
 reservation proves the publish had not landed when the key set was copied, so the flag, written
 before the copy, is already visible to the check that runs after the publish. Owner:
@@ -287,6 +318,17 @@ before asking for more left it idle while the handler ran, so every window paid 
 exceeds the prefetch, because a refill only replaces what was consumed — so the worst case is four
 frames times `max-inbound-message-bytes` (32 MiB at the 8 MiB default) per session, independent of
 the HTTP/2 window. Owner: `GrpcWorkerServer`, `TransportTuning`.
+
+**A slow peer's backlog drains on its own pool.** The endpoint used one `zeta-grpc-worker` pool for
+four different workloads: report detection, the sync fan-out, the drain of a session that is behind,
+and the handshake callbacks. A session drain blocks on the peer's flow control, so a single App that
+stopped reading could hold one of those threads for as long as the peer stayed stalled — and every
+session's reports needed the pool the drain was parked on. The backlog now drains on
+`zeta-grpc-drain`, sized to the number of sessions that can be behind at once, while the callback
+pool keeps dispatching frames. `TAG_SYNC` stays on the callback thread on purpose: the uplink's
+prefetch is what bounds inbound memory, and handing the relay to an unbounded pool would break that
+backpressure for a frame that only needs a fan-out. Owner: `GrpcWorkerServer`,
+`SessionRegistry.Session.drain`.
 
 **Keep-alive is one interval with a derived permit.** gRPC's server limiter accepts a ping only when
 it arrives at least `permitKeepAliveTime` after the previous one and answers the third violation with
@@ -710,7 +752,14 @@ not re-arm that deadline and the write-back would store an entry the next mainte
 and the next read treats as absent. A hard renewal applies to any remaining resident — including
 one that crossed its hard deadline while the load ran — because the ticket only exists if the
 entry was live when the renewal was requested, and re-arming both windows is the natural
-expiry-and-reload the caller paid for one source query earlier. Before this shape one check
+expiry-and-reload the caller paid for one source query earlier. Production L1 expiry is aligned with
+`hardExpireAtMs`, so that crossing is not "a remaining resident" at write-back time: Caffeine hands
+the compute an `entry == null` and the loaded value was dropped, which also stopped the keep-warm
+chain that reschedules from the settled resident. The ticket's own snapshot closes it: a hard
+renewal rebuilds the entry from the snapshot when, and only when, that snapshot has itself become
+hard-expired — the one state that proves the resident left by its deadline rather than by capacity
+eviction, since a settlement still never revives a value the table dropped for space. Owner:
+`DefaultBackgroundRefresher.RefreshTicket.settleLoaded`. Before this shape one check
 (`entry == null || logically expired`) treated soft and hard alike: a hard renewal that straddled
 the deadline discarded the value it had just loaded, exactly when a slow source most needs the
 renewal, so every following read fell through to the source, while a soft refresh _rebuilt_ an
@@ -720,13 +769,20 @@ Owner: `DefaultBackgroundRefresher.submitTicket`,
 
 **A failed or empty refresh closes the retry window and never extends a deadline.** The entry
 keeps serving until the hard TTL its owner declared; what the settlement removes is the reason to
-retry, by moving the soft deadline up to that hard deadline. The identity guard covers the same
-logical entry (`dataVersion` and `hardExpireAtMs` unchanged), and a peer `INVALIDATE` at or above
-the ticket's snapshot stamp wins: a condemned entry keeps the window the invalidation closed. Without the close, every read re-arms the failing
-source for the rest of the hard window — a retry loop that looks like a load storm, not like
-degradation. With it, the next explicit write or the hard expiry is the recovery point, and
-"bounded staleness" is a property of the declared TTL rather than of a lease the framework invented.
-Owner: `DefaultBackgroundRefresher.RefreshTicket.closeRetryWindow`.
+retry, by moving the soft deadline up to that hard deadline. The guard is the resident's **identity**
+against the entry the ticket sampled: any write, eviction, peer soft close or replacement installs a
+different `CacheEntry`, and a ticket that lost its resident has no window left to close. A version
+comparison cannot answer that question. A peer `REFRESH` that degraded to a soft close records its
+invalidation tombstone at a version *above* the resident's while deliberately keeping the resident, so
+a `staleAgainstInvalidation(key, ticketVersion)` test was true on every attempt: the close never
+happened, the soft deadline stayed in the past, every read started another soft refresh, and every one
+of them went back to the failing source for the whole tombstone window — a self-sustaining load storm
+produced by the very degradation meant to bound it. Identity closes it: the ticket either still owns
+the exact entry (close the window) or the key has moved on (leave it alone). Without the close, every
+read re-arms the failing source for the rest of the hard window — a retry loop that looks like a load
+storm, not like degradation. With it, the next explicit write or the hard expiry is the recovery
+point, and "bounded staleness" is a property of the declared TTL rather than of a lease the framework
+invented. Owner: `DefaultBackgroundRefresher.RefreshTicket.closeRetryWindow`.
 
 **A refresh re-declares the lifetime from the resident's own durations.** `refresh` / `refreshAll`
 use the resident's stored hard/soft durations and fall back to the configured defaults only for an
@@ -735,8 +791,12 @@ declaration. A background (soft) refresh re-arms only the soft window, leaving t
 bound absolute. The version is allocated before the resident probe and the load, so a concurrent
 write is either visible to the probe or holds a newer stamp and refuses the refresh. A
 `CacheLoader` refresh uses `reload` and `isCacheable`, so an after-commit or scheduler refresh
-cannot resume caller-bound state and a declined value never enters L1. Owner:
-`HotKeyCache.executeRefreshNow`, `EntryLifecycle.writeValue`.
+cannot resume caller-bound state and a declined value never enters L1. The resident probe is also
+repeated **inside the write's bin lock**: sampling TTLs only before the blocking load chose the
+global 5-minute default for an absent key, and a resident installed during that I/O with a short
+declared TTL was then overwritten with the default, outliving the bound its owner declared. The
+pre-load sample is now just a fallback for a key with no live resident at write time. Owner:
+`HotKeyCache.executeRefreshNow`, `HotKeyCache.applyRefreshWrite`, `EntryLifecycle.writeValue`.
 
 ---
 
@@ -930,14 +990,34 @@ is what lets a `REQUIRES_NEW` call from inside the callback defer again: the nes
 suspends this synchronization list and installs its own, so the recorded instance is no longer part
 of it. With a depth counter the nested transaction inherited "inside afterCommit", ran its cache
 write on the caller's thread before it committed, and a rollback left that write applied with no
-source of truth. The check also treats a cleared list as "still this transaction": Spring clears the
-list *before* invoking `afterCompletion`, and `isSynchronizationActive()` is false there, so a
-sibling callback's deferred work would otherwise be mistaken for a live read-write transaction and
-skip L1 entirely. Owner: `TransactionSupport.isInCurrentTransactionAfterCommit`. A callback registered by a different synchronization's
+source of truth. The discriminator is only ever the list: the recorded synchronization must still be **in** the
+current thread's list. That single rule covers all four phases a callback can observe. Inside its own
+`afterCommit` the list contains it. Inside a nested `REQUIRES_NEW` the list is replaced (or, with
+`SYNCHRONIZATION_NEVER`, absent) and does not contain it, so deferral resumes and the read side
+isolates again. Inside its own `afterCompletion` Spring has already cleared the list, so the answer is
+"not this transaction" and the read side treats whatever is in scope as live — the conservative
+direction, since a hook there can only be running inside a transaction it started. Resolving the
+cleared list the other way — treating any missing list as the current callback's transaction, which a
+per-phase flag has to do to let a nested `SYNCHRONIZATION_NEVER` transaction answer correctly in
+`afterCommit` — let that nested transaction inherit the committed transaction's answers, so it shared
+uncommitted rows with followers and stored them in L1. Owner:
+`TransactionSupport.isInOwnCallbackWork`. A callback registered by a different synchronization's
 `afterCommit` callback is likewise absent from that snapshot; its own `afterCompletion` runs it when
 the transaction committed, instead of discarding it. The failure this closes is a committed write
 whose cache update is silently dropped, leaving L1 stale until its hard TTL; the previous shape
 checked only `isSynchronizationActive()` and lost both the nested task and the listener's task.
+
+**spring-tx is optional, and the write path cannot depend on it.** `spring-tx` is declared
+`optional` because a gateway or a plain HTTP/Redis service joins no transaction, yet every deployment
+runs the L1 write path. Every `org.springframework.transaction.*` reference therefore lives in one
+private bridge that is instantiated only after the package is proven present; without it the policy
+degrades to "run inline, never isolate". Previously the references sat in the public class, so the
+first `put`, `invalidate`, `clear` or caller-runs load on such an application threw
+`NoClassDefFoundError` — the library failed at exactly the call it exists to serve. The probe is a
+`Class.forName(name, false, ownLoader)` inside a `catch (ClassNotFoundException | LinkageError)`: a
+partially resolvable spring-tx (a broken jar, a shaded copy without its dependencies) must degrade
+like an absent one instead of failing the first cache write. Owner: `TransactionSupport`,
+`TransactionSupport.SpringTxBridge`.
 
 **A synchronization is not a transaction.** `isSynchronizationActive()` alone is also true for the
 empty transaction status Spring creates when `SUPPORTS`, `NOT_SUPPORTED` or `NEVER` runs without an
@@ -1401,14 +1481,16 @@ control loop — a tuner that slows reporting under pressure would otherwise slo
 it. The configured interval is a floor, not a ceiling: a tide slower than it stretches the ingest
 with it.
 
-**Without a reporter the tide already is the sketch cadence.** The detector accumulator exists to
-bridge a 50 ms tide to a 500 ms ingest, so when no reporter is wired the fresh tide goes straight to
-`HotKeyDetector.ingest` and no accumulator is allocated. Keeping the buffer turned every tide into a
-full `HashMap.merge` copy of up to 16,383 keys plus a deferred 1 ms flush task, because the cadence
-check compared wall-clock samples: a tide that fired 1 ms early was "not due", merged the whole
-snapshot into the residual and re-armed a flush one millisecond later — then the next cycle landed
-1 ms early again and repeated it. The local mode now pays one ingest per tide and no second map, no
-copy and no extra scheduled task. Owner: `AccessCounter.mergeIntoSketches`, `AccessCounter`.
+**Without a reporter the accumulator is still the cadence bridge.** The tide base is the detector's
+cadence, but the pacer is not a fixed batch: under a scan it compresses the tide toward 50 ms to
+drain the reservoir. Direct-ingesting every no-reporter tide therefore handed the sketch up to 10x
+the configured ingest rate exactly during the burst the accumulator exists to batch. The accumulator
+is now allocated unconditionally. The old reason for not allocating it — every tide fired 1 ms early,
+was judged "not due", copied up to 16,383 keys into the residual and armed a 1 ms flush, repeating
+every cycle — is closed by a 2 ms clock-granularity slack on the due check while nothing is
+buffered: the steady-state 500 ms tide is still ingested directly in its flat form (zero copy), and
+only genuinely early burst tides are merged. Owner: `AccessCounter.mergeIntoSketches`,
+`AccessCounter.DETECTOR_DUE_TOLERANCE_MS`.
 
 **The sketch kernel owns key validity.** `HeavyKeeper` throws on a `null` key and treats the empty
 string as a legitimate one; `HotKeyDetector` is the cache-side edge that maps `null`/blank to
@@ -1416,17 +1498,28 @@ string as a legitimate one; `HotKeyDetector` is the cache-side edge that maps `n
 flush, while the public batch API still fails fast like the single-key path. Keeping the policy in
 one place is what lets `hotkeydetector` drop its dependency on `cache.CacheKeysPolicy`.
 
-**The accumulator stays bounded under a scan.** The detector-side map's 16,384-key ceiling is a
+**The detector accumulator is a primitive dense table, not a boxed map.** The residual between two
+sketch ingests used to be a `HashMap<String, Long>` filled with `merge(key, count, Long::sum)` on
+every tide: at a 50 ms cadence and a few hundred thousand reads per second that is the same number
+of `Long` allocations and `HashMap.Node` allocations per second, on the thread that also builds the
+snapshot, and the sketch immediately unboxes every one of them in `ingestBatch`. `AccessCounter`
+now keeps two dense arrays (`String[] keys`, `long[] counts`) over a primitive index
+(`int[] entry + 1`, `0` = free): a merge is one hash and a few compares, a hit adds into the
+`long[]`, and the flush hands those arrays to `HotKeyDetector.ingest(String[], long[], int)` with
+no copy and no boxing. The table stays at most half full, so a probe always meets a free slot.
+Owner: `AccessCounter.DetectorAccumulator`, `AccessCounter.flushBatch`.
+
+**The accumulator stays bounded under a scan.** The detector-side buffer's 16,384-key ceiling is a
 flush trigger: crossing it hands the merged batch to the sketch immediately, and a single tide
 that alone reaches the ceiling is handed over directly instead of being merged (the reporter
 reservoir can carry up to 100,000 keys). The post-merge check is deliberate — a stable hot set
 overlaps almost completely, so a pre-merge sum would flush every other tide at twice the sketch
-update cost — and it lets one merge overshoot by at most the snapshot's own size. A flush replaces
-the map only when the flushed batch exceeds the burst watermark, instead of only calling
-`clear()`: `HashMap.clear()` retains its `Node[]` table, so a scan burst would otherwise pin its
-peak capacity for the process lifetime, while replacing at the initial capacity made steady-state
-cardinality rehash every cadence. The initial table is sized for its entry target at the default
-load factor, and a small batch just clears the reused map.
+update cost — and it lets one merge overshoot by at most the snapshot's own size. A flush replaces the
+buffer only when the flushed batch exceeds the burst watermark, instead of only calling `clear()`:
+the dense arrays are retained by `clear()` (only the keys above `size` are nulled and the index is
+zeroed), so a scan burst would otherwise pin its peak arrays for the process lifetime, while
+replacing at the initial capacity made steady-state cardinality grow them again every cadence. A
+small batch just clears the reused buffer.
 
 **The detector is not a `TopK` bean.** It used to implement the interface while delegating every
 call to the `HeavyKeeper` bean, so `List<TopK>` injection saw the same sketch twice and decayed it
@@ -1437,12 +1530,21 @@ the lenient membership probe `contains(...)`, but it deliberately does not imple
 `DETECT_ONLY` adds synchronously to the sketch and `REPORT_ONLY` publishes a single-key batch.
 Both are rare, opt-in paths.
 
+**A non-reporting read is not an opt-in tag mode.** `GetPolicy.report = false` is a per-read default,
+so routing it through `addDirect` took the sketch's stripe locks on every hit of an ordinary hot key
+and bypassed `ReadObserver` entirely: `KeepWarm` never saw evidence of a local read and silently
+stopped renewing the key. Such a read is now buffered into the detector leg and drained on the next
+tide, while `ReadObserver.onRead` delivers its evidence immediately without allocating a snapshot.
+When no reporter is wired, `report` has nothing to exclude and the read takes the normal merged
+reservoir. Owner: `AccessCounter.record(String, boolean)`, `ReadObserver.onRead`, `KeepWarm.onRead`.
+
 **No reporter ⇒ detector-only counter.** The tide base becomes the detector's cadence and the
 report leg is skipped, so App-only deployments keep buffered counting. The cadence is still not a
 fixed batch: the tide pacer compresses a burst toward 50 ms to drain the reservoir, so
 `mergeIntoSketches` keeps the accumulator as the sketch-cadence bridge. _Ruled out:_
 direct-ingesting a no-reporter tide — it would hand the sketch up to 10× the configured ingest rate
-exactly during the scan the accumulator exists to batch.
+exactly during the scan the accumulator exists to batch, re-feeding the sketch stripe locks the read
+path was rewritten to avoid. Owner: `AccessCounter`, `AccessCounter.mergeIntoSketches`.
 
 **An empty tide is not an ingest.** The reporter's feed loop samples zero-arrival windows, so
 `onTide` receives empty snapshots. `mergeIntoSketches` must return before `flushNow` when the
@@ -1614,6 +1716,17 @@ Every departure, write-path eviction and decay drop alike, goes through
 `HeavyKeeper.admitOrEvict`, `findTwoSmallest`, `isStaleMinimum`, `evictMinAndPut`,
 `decayMembership`.
 
+**The floor is the scanned count, never the victim's live field.** `findMinMember` returned the
+victim `Node` and then read `min.count` again; a lock-free `raiseCount` between the scan and that
+read turned a floor of 15 into 10 000, and the fast-reject path refused every newcomer between the
+two real counts until the next decay sweep — up to a full decay interval in which a genuinely hot key
+was treated as cold. The scan's own `minCount()` is the only value the floor may be derived from. The
+same sweep used to lower a member's count without re-probing: a concurrent `addOne` that updated the
+sketch but skipped its member CAS (because the estimate did not beat the old count) was swallowed by
+`CAS(1000 -> 0)`, and `fading()` then expelled a key the sketch had just called hot. A lowering CAS
+now re-probes and lifts the member with no deadband. Owner: `HeavyKeeper.scannedMinCount`,
+`HeavyKeeper.synchronizeMemberCount`, `HeavyKeeper.raiseCountWithoutDeadband`.
+
 **The promotion floor is a fast reject, zero while the set is not full.** `minMemberCount` is a
 volatile lower bound of the coldest seat, so a candidate at or below it cannot win a seat and is
 refused without taking `admissionLock`; the authoritative re-check still runs under the lock. While
@@ -1673,6 +1786,44 @@ Owner: `HeavyKeeper`, `HotKeyDetector`, `WaveCounter`, `AccessCounter`.
 ---
 
 ## Load protection
+
+**Every background reload is one guarded path.** `BackgroundReloader` owns the three guarantees a
+reload needs and cannot get separately: a **budget**, an **interrupt**, and the **circuit breaker**.
+The soft refresh, the hard renewal, the keep-warm renewal and a peer `REFRESH` all submit through it,
+so none of them can quietly implement two of the three. Two of the paths shipped without it: a peer
+`REFRESH` called `CacheLoader.reload` directly on its worker thread, so a source that never answered
+pinned that thread and the key's `RefreshSlot` for good (the slot is released by the settle that never
+ran), and both the peer and the local refresh skipped the breaker entirely, so after a shard tripped
+the read path stopped calling the source while the two background paths kept hammering it — the
+outage was re-fed by the code meant to protect it. A denied admission is `BreakerOpenException`, which
+callers degrade like a failure but report as a skip: the source was never called, and charging it as a
+second failure would double-count the outage that opened the breaker. Owner: `BackgroundReloader`,
+`DefaultBackgroundRefresher.dispatchTicket`, `DefaultSyncContext.executeRefreshTask`.
+
+**The breaker settles before any caller sees the outcome.** `reload` returns the *dependent* future
+produced by `whenComplete(settle)`, not the load future. JDK dependents run in LIFO order, so a
+caller that attached to the load future ran before the breaker recorded the load: a HALF_OPEN probe
+that had just succeeded still held its slot, so the next request was refused as "probe in flight"
+(and a failure still admitted traffic until the callback ran). The comment claimed the opposite
+ordering because it read registration order, not stack order. Returning the chain makes the order a
+property of the returned future. `reloadNow` waits with `get()`: an interrupt cancels the execution
+and abandons the probe slot (a shutdown must not trip a breaker against the source, and the calling
+thread must not be pinned for the full 30 s refresh budget), and both entry points abandon on *any*
+submission failure, not only on `RejectedExecutionException` — a leaked probe slot is a HALF_OPEN
+episode that never closes. Owner: `BackgroundReloader.reload`, `BackgroundReloader.reloadNow`.
+
+**A timeout publishes off the shared timer thread.** `orTimeout` fires on the JDK's single,
+JVM-global delayer thread, and completing a future there runs every attached callback inline: a
+Caffeine bin lock, a breaker update, a log write, a scheduler re-arm, the leader's L1 commit, or the
+caller's own `whenComplete` on `prewarmIfAbsent`. One slow callback therefore froze *every*
+`CompletableFuture` timeout in the JVM, including the ones meant to release the very load that was
+stuck. `InterruptingAsync` still interrupts the worker inline — that part must be prompt, and it is
+what frees the pool thread — but publishes the terminal outcome on a supplied completion executor.
+Settlements run on a small dedicated pool, never on the load pool: the settlements that matter most
+are those of loads that outlived their budget, and a pool wedged in exactly those loads cannot run
+them. The success path still publishes on the worker thread, so the hot path keeps its thread
+locality. Owner: `InterruptingAsync`, `ZetaAutoConfiguration.reloadSettlementExecutor`,
+`SingleFlight.submitReader`.
 
 **One settlement point per flight.** Breaker settlement, the L1 commit and the flight's completion
 all run in `SingleFlight.finishFlight`, and only after one thread claimed the flight's settlement
@@ -1803,6 +1954,13 @@ pays off in a very-high-success window, and it cost a packed 16/48-bit watermark
 maintained across every rotation and reset — the maintenance itself became the defect (see _Ruled
 out_). Each bucket is one atomic read of a packed word, so the pair it contributes always comes from
 one slice; a rotation between two buckets is inherent and bounded by the ring width.
+
+**An empty window has no failure rate.** `requestVolumeThreshold` is `@Min(0)`, so a configuration
+of `0` is legal. When `record` discarded a late out-of-order failure, the caller still evaluated
+`fail / volume` over an empty window: `0.0 / 0.0` is `NaN`, and `NaN <= failThreshold` is false, so a
+healthy breaker opened on a failure that was never counted. `record` now reports whether it changed
+a bucket, and `evaluateThreshold` returns on `volume == 0`. Owner: `CircuitBreaker.record`,
+`CircuitBreaker.evaluateThreshold`.
 
 **Probe credit is asymmetric, and the episode is the unit.** A failed recovery episode multiplies
 the `HALF_OPEN` probe quota by 0.8; a recovered one by 1.1, both floored at 0.25 and capped at 1.0.
@@ -2220,18 +2378,22 @@ Owner: `WaveCounter.captureAndReserve`, `Reservoir.tryReserve/retire`.
 
 **The pads separate the zones they are between, and only those.** A 128-byte run of padding
 guarantees that a field before it and a field after it never share a 64-byte line, no matter where
-the object base lands. What it cannot do is separate two fields that HotSpot places on the same side
-of the run, and the JVM's layout groups fields by width across the whole hierarchy — an inheritance
-boundary is not a cache-line boundary. Measured with JOL on this class: in `Ceils` the writer's slot
-arrays and MRU keys (offsets 144-167) and the deliverer's `drained[]`/`lock` (428-435) sit on
-opposite sides of the two pads, which is the split the drain protocol needs; in `WaveCounter` the
-`beacon` reference (164) and the `reservoir` reference (172) still share a line, because both are
-references and the pad class's longs are placed before them. A five-class
+the object base lands: two offsets more than 64 bytes apart cannot collide. What a pad cannot do is
+separate two fields that HotSpot places on the same side of the run, and the JVM's layout groups
+fields by width across the whole hierarchy — an inheritance boundary is not a cache-line boundary,
+so a 4-byte `int` lands in the header gap and every reference is packed together after it. Measured
+with `Unsafe.objectFieldOffset` on this class: in `Ceils` the writer's slot arrays and MRU keys
+(144-164) and the deliverer's `resetRequested`/`drained[]`/`lock` (296-304) sit on opposite sides of
+one pad (168-295), which is the split the drain protocol needs. A second 128-byte block added
+nothing to that gap and cost 128 bytes on every writer's `ThreadLocal` value, so the chain is
+`CeilsPad0 → CeilsWriterFields → CeilsPad1 → Ceils`. In `WaveCounter` the `beacon` reference (164)
+and the `reservoir` reference (172) still share a line, because both are references and the pad
+class's longs are placed before them. A five-class
 `LeadPad → HotRoFields → HotPad → HotRwFields → HotPad → WaveCounter` split, proposed to isolate
 `reservoir` and `hotLocals` the same way, was measured to leave `reservoir` adjacent to `hotLocals`
 and the beacon while adding ~250 bytes per counter — see _Ruled out_. `@Contended` was ruled out
 because it needs `-XX:-RestrictContended` on the user class path. Owner: `WaveCounterHotFields/HotPad`,
-`CeilsPad0/1/2`.
+`CeilsPad0/1`.
 
 **The cold path is approximate.** A cold writer that captured the table reference just before the
 tide swap may write into the old table after the snapshot. The 1 ms quiescence window reduces this
@@ -2361,22 +2523,40 @@ wheel owns cool-down scheduling. A rule's `hotCount`/`coolCount` and the window 
 decision inputs; there is no per-key Bayesian state, momentum history or CV ring between the window
 and the decision.
 
+**A report batch is judged by its header, before its keys are decoded.** The ingest gates —
+tenant, detection switch, incarnation fence, optional staleness — read only fixed-width fields, so the
+decoder applies them through one `ReportGate` immediately after the frame's count: a refused batch is
+dropped without allocating the key and count arrays or UTF-8 decoding a single key. The previous shape
+decoded the whole batch first and asked afterwards, which cost two arrays and up to
+`ReportMessage.MAX_ENTRIES` strings for a fact the header already carried. The one batch that made
+that visible was the bulk replay after a restart: every App's dispatcher still held reports addressed
+to the previous incarnation, and the Worker decoded all of them only to compare an epoch it had
+already read. Owner: `WireCodec.decodeReport`, `WireCodec.ReportGate`,
+`ReportConsumer.acceptHeader`.
+
 **The Worker's lifecycle phases follow the report path.** Spring starts `SmartLifecycle` beans
 lowest phase first and stops them highest first, and components sharing a phase have no defined
 order. The shipped ladder is `DecisionDispatcher` (`MAX_VALUE - 20`) → `CoolingScheduler`
-(`MAX_VALUE - 10`) → `WorkerScheduling`
+(`MAX_VALUE - 10`) → the stream endpoint (`MAX_VALUE - 5`) → `WorkerScheduling`
 (`DEFAULT_PHASE`, `MAX_VALUE`). Starting therefore readies the final drain and the cool-down wheels
-before the heartbeat runs; stopping reverses it, so `WorkerScheduling` cancels
-the heartbeat before the dispatcher drains in-flight reports, and the drain stops before the last
-COOL. A default-phase consumer and `WorkerScheduling` in the same phase made that
-order a race in both directions: on shutdown the heartbeat kept advertising `ready = true` while
-the report ingress was still draining, delaying the App's view of the Worker leaving the ring, and on
-startup a `ready-grace-ms = 0` heartbeat could declare readiness before any frame had arrived. The
-report-listener rung (`MAX_VALUE - 5`) is gone with the Spring AMQP container: report ingress is the
-gRPC inbound stream, whose `GrpcWorkerServer` is closed as a context-time bean after every
-`SmartLifecycle` has stopped, so no phase is needed to order it. Owner:
-`WorkerAutoConfiguration.WorkerScheduling`, `CoolingScheduler.getPhase`,
-`DecisionDispatcher.getPhase`.
+before the endpoint binds, and starts the heartbeat last; stopping reverses it, so `WorkerScheduling`
+cancels the heartbeat before anything else moves, and the drain stops before the last COOL. A
+default-phase consumer and `WorkerScheduling` in the same phase made that order a race in both
+directions: on shutdown the heartbeat kept advertising the Worker while the report ingress was still
+draining, delaying the App's view of it leaving the ring.
+
+**One phase cannot order both ends of the endpoint, so shutdown is split in two.** The endpoint must
+start last (no frame may arrive before its handlers are registered and the planes are running) and
+close last (a decision still queued must reach a live downlink). Stopping runs highest first, so the
+bean that starts last stops first; closing the server there completed every session *before*
+`CoolingScheduler` stopped and before `DecisionDispatcher` made its final drain, which then broadcast
+the leftover decisions into an empty session index, counted them `SENT`, and left the last COOLs of
+the process undelivered. `grpcServerLifecycle.stop()` now only stops accepting new streams
+(`Server.shutdown`: no new calls, established ones keep both directions), and the sessions are
+completed by the server bean's `destroyMethod`, which the container runs after every `SmartLifecycle`
+has stopped. The endpoint is therefore the first thing to stop taking work and the last thing to let
+go of it. Owner: `WorkerAutoConfiguration.GrpcWorkerTransportConfiguration`,
+`GrpcWorkerServer.stopAccepting`, `CoolingScheduler.getPhase`, `DecisionDispatcher.getPhase`.
 
 _How the thread owners follow that ladder._ `CoolingScheduler` and `DecisionDispatcher` create and
 start their threads in `start()` and stop them in `shutdown()`, never in the constructor. A
@@ -2391,7 +2571,11 @@ blocked in the drain made context close join the same 6-second bound twice (12 s
 
 **The admission bound is one locked pass.** `SamplingReclaimer.tryAdmit` owns the cap, the
 rejected/evicted counters, the relief signal, the saturation window and the Clock-style sweep
-hand. A new key at the cap takes the sample lock with `tryLock`, walks up to 32 table entries and
+hand. The cap is compared against the window map's own size
+(`ConcurrentHashMap.mappingCount()`): a second counter has to be kept in step with every creation,
+eviction and lost creation race, and a drift in either direction is a table that refuses keys while
+it is below its cap or grows past it. Below the cap the size comparison is the whole check. At the
+cap one admission takes the sample lock with `tryLock`, walks up to 32 table entries and
 applies the caller's eviction predicate inside that section; the predicate re-checks the candidate
 under the tombstone CAS that serializes it with mutations and removes it only when idle. The
 predicate's first test is a lock-free read of the candidate's `lastSlice`: an active window is
@@ -2401,128 +2585,68 @@ CASes its tombstone; its mapping is then removed with an identity-matched
 `windows.remove(key, window)` after the CAS, so no object monitor is taken and no `compute` lambda
 is allocated per victim. The predicate reports the tombstone, not the removal, as its verdict: a
 `remove` that returns false means a concurrent add already replaced the mapping with a fresh
-window, while the seat this pass tombstoned is the seat its own admission consumes. One pass both
-decides and reclaims, so the caller supplies no victim list. The lock order is reclaimer →
-tombstone CAS, then the CHM bin lock; no path holds the reclaimer lock from inside a bin lock, so
-the two orders cannot deadlock. Because two passes cannot overlap, the newest pass is the only evidence and
-the saturation verdict needs no epoch. A pass that removes nothing sets the 50 ms saturation window
-for the arrivals behind it — but only while the seat ledger is still at the cap: the periodic sweep
-does not take the sample lock, so it can release seats during the walk, and a pass over the
-survivors must not report a saturation that no longer holds. That same empty pass arms the relief
-signal for the accelerated sweep: without it, a trickle of new keys slower than one per 50 ms keeps
-spending the hard headroom while the periodic scan stays at its slow cadence, until the ledger is
-exhausted. Below the hard bound, the pass's own admission reserves one hard-headroom seat **before**
-the walk: the thread that paid for the walk is not the one admission the ledger should refuse while
-its contenders pass, and the window it just opened is what suppresses those contenders. A pass that
-removes a seat clears the window and admits; every reclaimed seat returns to the ledger because the
-admission already owns its reservation. A contended admission that bypasses the lock therefore
-cannot take the seat this pass reserved; the seats the pass frees are handed back to the ledger for
-the contenders. At the hard bound there is no seat to reserve, so the pass runs without one and
-transfers the **first** seat it reclaims to its own admission before a lock-free contender can see
-it; every later reclaimed seat is handed back. The predicate
-must therefore return true only when this pass tombstoned the candidate and returned its seat — to
-the ledger below the hard bound, or to its own admission at the hard bound. The
-sweep hand is weakly consistent and can still yield an entry another path already removed; treating
-that ghost as a reclaim would inflate `capacity.evictions` and spend the hard-headroom budget on a
-seat this pass did not free. The hand
-resumes where the previous pass stopped and is bounded by `min(sampleSize, map.size())`; an
-exhausted hand is rebuilt at the head. A CHM iterator pins the table array it was created over, so
-the periodic sweep drops the hand with a volatile clear rather than a `tryLock`: the sweep runs
-exactly when admissions contend the sample lock, and a contended drop left the old array pinned
-for the whole sweep interval, the one case the release exists for. The sampler reads the field
-into a local once per pass, not once per step: a clear between two field reads would restart the
-walk at the head and could skip the tail, and a dereference of the cleared field would NPE. The
-clear therefore never touches a pass in progress. A contended admission (`tryLock` fails)
-proceeds unless the ledger is at the hard limit: the holder may be releasing the seat it needs,
-and "no pass ran" is not evidence that nothing is idle. A reservation that reaches the lock after
-another pass opened the saturation window skips the walk and admits: the window is the newest
-evidence, and repeating the scan only burns the sampler's hold. The detector's `LongAdder` rejection counter spreads flood-time writes across
-cells, the relief/saturation flags are read before they are written because the sweep and the
-per-seat admission would otherwise bounce one cache line to store a value they already hold, and
-the rejection line's expensive `sum()` and varargs are built only when DEBUG is on. Owner: `SamplingReclaimer`, `SlidingWindowDetector`.
+window. One pass both decides and reclaims, so the caller supplies no victim list. The lock order
+is reclaimer → tombstone CAS, then the CHM bin lock; no path holds the reclaimer lock from inside a
+bin lock, so the two orders cannot deadlock. Because two passes cannot overlap, the newest pass is
+the only evidence and the saturation verdict needs no epoch.
 
-**The soft cap has a real hard headroom: a seat ledger.** A completed pass that reclaims one seat
-clears the saturation window, and the admissions that lost its `tryLock` proceed; that is the right
-default because the holder may be releasing the very seats they need. But if every round finds one
-newly idle window, those contended admissions add more than the pass released, and a pre-check of
-`ConcurrentHashMap.size()` cannot stop them: many threads see the same under-limit value and all
-create. `SamplingReclaimer` therefore reserves one atomic seat per window before creation; the
-reservation is consumed by the created window or released when a race finds an existing one, and
-the CAS that tombstones a window returns its seat. The soft cap plus `max(8, 1%)` is the ledger's
-hard limit, so the table cannot grow past it under any interleaving. Below the hard bound the pass's
-own admission is covered by one reservation taken before the walk: a bypassing admission cannot take
-that seat, and every seat the pass reclaims is returned to the ledger. At the hard bound no
-reservation exists, so the pass keeps the first reclaimed seat for its own admission and returns
-only the later ones. A key that already holds a HOT
-registry seat also takes a seat without the bound — a hot window's count feeds the LOW_QPS
-cool-down, and losing it would make a live hot key look quiet; the overshoot is bounded by
-`max-active-hot-keys`. The ledger initializes from a prefilled table for test/embedding callers.
-Owner: `SamplingReclaimer`, `SlidingWindowDetector`.
+Every other admission at the cap is refused — the arrival that loses `tryLock` to a running pass,
+and the pass's own admission when nothing idle is reclaimed while the table remains at the cap. The
+only overshoot left is concurrent arrivals that observed `mappingCount() < cap` together before
+inserting, bounded by one entry per thread crossing that boundary rather than growing round after
+round during a flood. Closing even that boundary overshoot needs a second ledger updated on every
+creation, eviction and lost race; the ledger's own failure modes (a release lost to an exception, a
+reservation that never publishes) are strictly worse than a handful of boundary entries, which are
+ordinary windows the next pass or sweep reclaims (see *An admission at the cap is refused, never
+waved through* below). Owner: `SamplingReclaimer.tryAdmit`, `SlidingWindowDetector`.
 
-**The failure this closes (the sampler refused after paying for the walk).** The pass used to sample
-first and call `reserve` only after releasing the lock. While it walked, contenders that lost
-`tryLock` reserved the remaining hard headroom; if the walk found nothing idle, the sampler's own
-reservation then failed at the full ledger. The one thread that had just scanned the table was the
-one admission refused, which made the cap look arbitrary under contention. Reserving the seat
-before the walk closes that window below the hard bound; each reclaimed seat is returned, so the
-reservation is the only seat the sampler can consume. At the hard bound no reservation exists, so
-the sampler keeps the first reclaimed seat instead of returning it to the ledger. Owner:
-`SamplingReclaimer.tryAdmit`.
+**A pass that finds nothing opens the saturation window.** A completed pass that reclaims nothing
+sets the 50 ms saturation window for the arrivals behind it, and an admission at the cap rejects
+without taking the sample lock while it is open: repeating the walk would only burn a scan to learn
+the same answer. The window is opened only while the map is still at the cap — the periodic sweep
+does not take the sample lock, so it can remove entries during the walk, and a pass over the
+survivors must not report a saturation that no longer holds. For the same reason the verdict is
+taken after the walk against `mappingCount()`, not against any earlier sample. The window expires on
+its own, so a seat freed by the sweep is usable within one report interval, and a pass that reclaims
+an entry clears it immediately. An admission that reaches the lock after another pass opened the
+window rejects again: the window is the newest evidence. That same empty pass arms the
+relief signal for the accelerated sweep: without it, a trickle of new keys slower than one per
+50 ms keeps running fruitless sampling passes and rejecting arrivals while the periodic scan stays
+at its slow cadence. Owner: `SamplingReclaimer.tryAdmit`.
 
-**The fast path reserves below the cap, never from the headroom.** The below-cap admission used the
-same hard-limit CAS as the sampling path. A burst that all observed the ledger one seat below the
-soft cap therefore spent the entire hard headroom without running one pass; the next arrival was
-rejected from a table that could still hold reclaimable idle windows. The fast path now CASes only
-below the cap: an arrival that loses the last below-cap seat falls through to the sampling gate, or
-to its saturation window, so headroom is spent only by an admission that reaches the sampling path —
-it walks the table, or loses the `tryLock` to the pass already walking it.
-The sampling admission still reserves its hard-headroom seat before the walk. Owner:
-`SamplingReclaimer.tryAdmit`, `SamplingReclaimer.tryReserveIfBelowCap`.
+**The sweep hand is a Clock hand over the table.** The walk resumes where the previous pass
+stopped and is bounded by `min(sampleSize, map.size())`; an exhausted hand is rebuilt at the head.
+A CHM iterator pins the table array it was created over, so the periodic sweep drops the hand with
+a volatile clear rather than a `tryLock`: the sweep runs exactly when admissions contend the sample
+lock, and a contended drop left the old array pinned for the whole sweep interval, the one case the
+release exists for. The sampler reads the field into a local once per pass, not once per step: a
+clear between two field reads would restart the walk at the head and could skip the tail, and a
+dereference of the cleared field would NPE. The clear therefore never touches a pass in progress. A
+contended admission (`tryLock` fails) is refused without waiting on the lock: the table is already at
+the cap and the running pass may find nothing idle, so the refused key retries on its next report
+once the pass has finished. The detector's `LongAdder` rejection counter
+spreads flood-time writes across cells, the relief/saturation flags are read before they are written
+because the sweep and the per-admission check would otherwise bounce one cache line to store a value
+they already hold, and the rejection line's expensive `sum()` and varargs are built only when DEBUG
+is on. Owner: `SamplingReclaimer`, `SlidingWindowDetector`.
 
-**The tombstone is the seat state, and the seat crosses the compute as a primitive.** A
-`KeyWindow` owns its seat for exactly the interval in which `lastSlice != EVICTED`; the eviction CAS
-winner returns the seat, and the absorbing tombstone means a second pass that finds it cannot release
-it again. A report that sampled the old tombstone reference therefore
-creates its replacement through the same admission gate as a first touch: the old seat is already
-back in the ledger, and a direct hard-headroom reservation would bypass the cap sample and leave
-reclaimable idle windows tracked. No separate `seatHeld` flag is needed: a boolean after the
+**The tombstone is the removal guard.** A
+`KeyWindow` is removable for exactly the interval in which `lastSlice != EVICTED`; the eviction CAS
+winner returns the tombstone verdict, and the absorbing state means a second pass that finds it
+cannot claim the removal a second time. No separate `removed` flag is needed: a boolean after the
 24-byte `header + int[] + long` layout would round the entry up to 32 bytes, costing 8 MB at the
-default one-million tracked-key cap. The admission verdict is likewise a `boolean`: the reclaimer
-reserves the seat before the publication, and `publishOrGetExisting` consumes it when it installs a window
-and calls `releaseSeat()` when a concurrent admission already published a live one. That removes the
-two short-lived objects (the reservation and its `AtomicBoolean`) that the admission path used to
-allocate per new key while keeping the seat ownership explicit in the call's stack frame. A
-publication that throws after the reservation — an OOM in the new window or the map node — returns
-the seat in the same call before rethrowing; without that, every failed admission permanently
-shrinks the ledger and the cap starts rejecting while the table is still below it. The admission
-gate reads only the ledger; the map size is read once per sampling pass, where the walk needs its
-bound. Owner: `SlidingWindowDetector`, `SamplingReclaimer`.
+default one-million tracked-key cap. A report that sampled the old tombstone reference therefore
+creates its replacement through the same admission gate as a first touch. The admission verdict is
+a `boolean`: `publishOrGetExisting` installs the fresh window with `putIfAbsent`/`replace`, and a
+thread that loses the creation race adds to the live window instead of replacing it. The admission
+gate reads only the map's size; the walk reads it once per pass, where it needs its bound. Owner:
+`SlidingWindowDetector`, `SamplingReclaimer`.
 
-**The failure this closes (tombstone reservation).** Before the tombstone branch entered
-`tryAdmitAtCapacity`, it called `tryReserve` directly. A report that sampled an evicted window —
-a normal race with the evictor, not a rare one — then bypassed the soft-cap sample and the
-saturation window: above the soft cap it consumed hard headroom while reclaimable idle windows
-stayed tracked, and a flood of such reports could push the table to the hard limit without ever
-running the pass that would have freed seats. The previous branch reasoned that a tombstone's seat
-was already returned, so the replacement was "a normal seat"; a normal seat is exactly a sampled
-admission.
-
-**The hard bound still gets one uncontended pass.** At the hard limit the seat ledger has no
-reservation to hand out, but an idle window can still be reclaimed. `tryAdmit` therefore takes the
-sample lock with `tryLock` once before rejecting: a pass that frees a seat admits the caller, a pass
-that finds nothing opens the saturation window, and a contender that loses the lock rejects. The
-pass transfers the first seat it reclaims to its own admission before any lock-free reservation can
-observe it, so a contender cannot take the seat the walker paid for; later reclaimed seats are
-returned to the ledger. The 50 ms saturation window keeps a pass that found nothing from repeating.
-Owner: `SamplingReclaimer.tryAdmit`.
-
-**The failure this closes (hard-limit lockout).** `tryAdmit` used to reject on
-`usedSeats >= hardLimit` before touching the sample lock, on the premise that the periodic sweep was
-the only recovery path there. With the default 30 s sweep cadence, a table at the hard bound but
-holding windows that had just gone idle refused every new key for up to half a minute, even though
-one bounded walk would have released a seat. The hard bound is still a true bound — the fallback
-never reserves above it, and a failed `tryLock` rejects — but an admission is no longer blind to
-reclaimable seats. Owner: `SamplingReclaimer.tryAdmit`.
+**A table at the cap still gets one uncontended pass.** At the cap an idle window can still be
+reclaimed, so `tryAdmit` takes the sample lock with `tryLock` before it can reject: a pass that
+frees an entry admits the caller, while a pass that finds nothing opens the saturation window and
+refuses its own caller, and a contender that loses the lock is refused as well. The 50 ms window
+keeps a pass that found nothing from repeating. Owner: `SamplingReclaimer.tryAdmit`.
 
 **The repair re-links only a lost check; the wheel is the only evaluator.** A check still linked in
 a wheel is late, not lost: the wheel will detach it when it catches up. An `UNSCHEDULED` node is
@@ -2652,21 +2776,27 @@ queued report headers, neither readable at boot, and under a shared file it may 
 node ever minted); allocating epochs from Redis or etcd (one stateful dependency).
 
 **The heartbeat carries state, not a bare ping.** Each heartbeat message carries the sender's
-`epoch` and the `ready` cold-start flag, so one periodic message serves restart detection and the
-health gate on the same cadence. A payload-free ping would need a second topic and a second
-schedule for facts the App reads together. The loaded rule set's fingerprint stays on the local
-detection endpoint: no component compares hashes across heartbeats, and the endpoint already
-answers the operator's question next to the rules it describes. The producer is a pure message
-builder; `WorkerScheduling` owns its cadence together with every other periodic task, so no
-producer starts work during bean construction. The heartbeat task starts immediately and runs at a
-fixed rate: the first **successful** beat anchors the ready grace without losing one interval, and
-a membership frame's send duration does not accumulate into the next period. Anchoring after the send is what
-keeps a transport outage at startup from consuming the grace before the Worker can accept frames; a
-failed attempt leaves the anchor unset, so the next successful beat starts the clock. The anchor is
-written with one CAS from the unset sentinel, so two concurrent senders cannot replace the first
-accepted instant with a later sample and stretch the grace period. The repair
-sweep keeps a fixed delay because its run time is work the next cadence should not absorb. Owner: `WorkerHeartbeatProducer`,
+`epoch`, so one periodic message serves restart detection and liveness on the same cadence. A
+payload-free ping would need a second topic and a second schedule for a fact the App reads with the
+arrival itself. The loaded rule set's fingerprint stays on the local detection endpoint: no component
+compares hashes across heartbeats, and the endpoint already answers the operator's question next to
+the rules it describes. The producer is a pure message builder; `WorkerScheduling` owns its cadence
+together with every other periodic task, so no producer starts work during bean construction. The
+heartbeat task starts immediately and runs at a fixed rate, and the repair sweep keeps a fixed delay
+because its run time is work the next cadence should not absorb. Owner: `WorkerHeartbeatProducer`,
 `WorkerHeartbeatMessage`, `WorkerAutoConfiguration.WorkerScheduling`.
+
+**A heartbeat is liveness evidence on its own, so there is no readiness flag.** The Worker binds its
+port before any frame can arrive, and the port is the last lifecycle step: a bound endpoint already
+means the drain, the wheels and the ingest handler exist. The removed flag was a start-up grace
+(`ready-grace-ms`) that reported the Worker unavailable for the first seconds of its life, and it
+could not do the job it described. The App's routing predicate dropped a Worker whose heartbeat said
+"not ready", so no report reached it and its HOT set stayed empty — the very condition the flag
+tested to decide when it had warmed up. The window therefore always ran its full length and then
+opened, which is plain added recovery latency after every restart. The first heartbeat a session
+receives now arrives the moment its downlink opens, so a newly scaled or reconnecting App learns the
+Worker's incarnation without waiting for the next ping. Owner: `ClusterHealth`,
+`WorkerHeartbeatProducer`, `GrpcWorkerServer.onSessionOpened`.
 
 **A heartbeat is tenant-scoped at the sender and checked at the receiver.** Under the removed shared
 broker the topic exchange and the `heartbeat.*` binding were global, so every App received every
@@ -2674,9 +2804,11 @@ Worker's heartbeat and put a foreign Worker into its ring. The stream scopes it 
 Worker's shared frame channel (`WorkerAutoConfiguration.GrpcWorkerTransportConfiguration.frameSender`)
 broadcasts a heartbeat frame only to the sessions registered under one `app-name`, and a session is
 registered by the `Hello` handshake. The frame still carries the sender's `zeta.app-name` alongside
-epoch and readiness, so a record names its tenant; the heartbeat arm
-(`GrpcAppTransportConfiguration.DownlinkDispatcher`) records it for the health view and the ring. A
-heartbeat from a sender that declares no tenant is still processed. Owner: `WorkerHeartbeatProducer`,
+the epoch, so a record names its tenant; the heartbeat arm
+(`GrpcAppTransportConfiguration.DownlinkDispatcher`) records it for the health view and the ring. The
+Worker's tenant is validated non-blank at startup (`zeta.app-name`), so every heartbeat it sends
+names one; the frame field stays nullable because the decoder must still accept a peer that declares
+none. Owner: `WorkerHeartbeatProducer`,
 `GrpcAppTransportConfiguration`.
 
 **Health is one third of observed Workers.** Healthy when at least `ceil(observedWorkers/3)`
@@ -2731,15 +2863,12 @@ overwritten with an older `ready`/arrival pair. The sample is therefore the firs
 the monitor, so the record mutation and the global watermark share one ordered instant. Owner:
 `ClusterHealth.onHeartbeat`.
 
-**One record word carries readiness and evidence.** A per-Worker record packs the `ready` flag into
-bit 0 of one volatile `long` and the last alive-evidence monotonic instant into bits 63..1, which an
-arithmetic right shift restores exactly. One volatile read in `isAlive` settles both, so a reader can
-never pair a stale flag with a newer timestamp, and the former separate arrival timestamp is gone —
-the alive-evidence instant is the arrival instant. The flag owns its own bit because the timestamp
-does not have one to spare: with readiness in the sign, a negative monotonic instant marked a ready
-Worker dead and `~now` — positive for any `now < 0` — marked an unready one alive, and
-`getLastAliveEvidenceTime` answered `999` for an arrival at `-1000`, polluting the adaptive estimator
-with a fabricated interval. Owner: `ClusterHealth.WorkerHealthRecord`.
+**One field carries the evidence instant, and only that.** A per-Worker record holds the last
+alive-evidence monotonic instant in one volatile `long`; one volatile read in `isAlive` settles
+liveness, and the same instant feeds the adaptive estimator. The field is the timestamp itself rather
+than a packed word, because the word's spare bit only ever held the readiness flag this design
+removed: packing it forced an arithmetic shift on every read and made a negative monotonic instant a
+special case to reason about. Owner: `ClusterHealth.WorkerHealthRecord`.
 
 **Liveness windows adapt per Worker (Jacobson/Karels).** The effective timeout for a Worker is
 the SRTT + RTTVAR estimate over its heartbeat inter-arrival — the Linux `tcp_rtt_estimator`
@@ -2904,6 +3033,60 @@ it prevents is a 1M default on a 512 MB container entering a GC death spiral bef
 rejects a key: the cap is a bound, not proof that the deployment fits. Owner:
 `DetectionSettings`, `docs/CONFIG.md`.
 
+**A key that spans no slice holds one word, and a key that left the window reuses it.** A tracked
+window starts as a single packed word — the absolute slice's low 32 bits and a saturating count — and
+only expands into the doubled ring when a write lands in a *different slice that is still inside* the
+window. Two writes in the same slice accumulate into that word with one CAS; a write whose resident
+slice has already slid out re-tags the word instead of expanding. The previous shape froze the first
+slice in a `final long` and kept the count in a separate `volatile int`, so the second write was
+always treated as "spans two slices": a key touched once every ten seconds, with both touches far
+apart in time, allocated a 272-byte ring for traffic that never shared a window, and at a retention of
+minutes a million such keys held rings that summed to zero. The packed word also makes the slice and
+the count change together, so a reader cannot pair a count with the wrong slice. The frozen word is
+resolved against the caller's anchor when the ring is published, which is exact for every slice inside
+the window; a frozen count a whole ring behind is dropped rather than re-attributed to a live slice.
+Owner: `SlidingWindowDetector.KeyWindow`, `SlidingWindowDetector.inflate`.
+
+**A single hit costs one bit, not one window.** With `max-tracked-keys` in force and no rule able to
+promote a key from fewer than three accesses, a brand-new key whose report carries exactly one access
+is recorded in a two-block rotating Bloom filter instead of the window table; the second hit creates
+the window with both accesses, so the absorbed hit is still counted. The failure this closes is a
+cold flood that blinds a real hotspot: a scan or crawl reports millions of distinct keys once each,
+every one becomes a window, and at the cap none of them is reclaimable — they are all inside the
+summation window — so the pass finds nothing idle and the arrivals behind it are refused, including a
+key whose single batch carries thousands of accesses. Only a report of exactly one access may be
+absorbed: a batch of 500 carries 500 accesses and folding it would lose 499 of them. Two fixed
+blocks rotate in place by the window length, so the filter never allocates on the rotation path, and
+the effective memory spans one to two windows. The gate is armed from `RuleSet.minHotCount()`, the
+same derived floor the resolver uses, so it can never be armed for a deployment where one access is
+promotable. Owner: `SlidingWindowDetector`, `SlidingWindowDetector.SingleHitGate`,
+`WorkerAutoConfiguration.slidingWindowDetector`.
+
+**The rotation marker only moves forward.** `clearedFor` records which window each block holds, and a
+batch asks for its own window's block only while the slot has not passed that window; a slot already
+ahead belongs to a newer window, so the batch reads nothing from it and clears nothing. The failure
+this closes: report batches are dispatched on several threads, so every boundary has a batch still
+walking the old window beside one that has rotated into the new one. Compared for equality alone, the
+older batch's request for the window before its own — a block the newer window had already taken over
+— matched "not this window", cleared the block the newer window had just written, and moved the
+marker back a window; the two rotations then cleared each other's block on every boundary, each clear
+an `Arrays.fill` of the whole 1 MiB block under the slot lock, while a key first reported in the new
+window lost its bit, was absorbed a second time, and started its window one access short. Owner:
+`SlidingWindowDetector.SingleHitGate.block`.
+
+**An admission at the cap is refused, never waved through.** The tracked-key cap compares against the
+window table's own size. At the cap one admission takes the sampler lock and walks a bounded sample;
+a miss opens a 50 ms saturation window. Every other admission at the cap is refused: the arrival that
+lost the lock to the running pass, and the pass's own key. The previous shape admitted both — "the
+overshoot is one entry per report thread" — which was true per pass and unbounded per flood: a cold
+burst reaches the cap on every report thread at once, each pass reclaimed nothing, and each round let
+`concurrent threads - reclaimed` entries through for as long as the burst lasted. That is exactly the
+unbounded growth the cap exists to stop, and it ended in an OOM that the soft cap had promised to
+prevent. A refusal costs the key one report interval; a pass that reclaims entries has already made
+the room. The pipeline still counts the batch it was handed (`max(windowSum, count)`), so a batch
+that clears its threshold on its own is promoted even when its window was refused — the one signal a
+full table must never be able to hide. Owner: `SamplingReclaimer.tryAdmit`, `DetectionPipeline`.
+
 **A duration that overflows milliseconds is a configuration error, not an exception.**
 `Duration.toMillis()` throws `ArithmeticException` for a seconds value near `Long.MAX_VALUE`. The
 validator converts inside its error sink, so the operator sees the property name alongside every
@@ -3004,43 +3187,18 @@ before it refused anything. The single-slice form costs about 40 B and one CAS; 
 by the keys whose traffic actually spans slices, which is the minority that also needs the extra
 arithmetic. Owner: `SlidingWindowDetector`, `SlidingWindowDetector.KeyWindow`.
 
-**The stale sweep returns seats in batches.** The sweep tombstones each idle window and releases its
-seat, and the seat ledger is the same cache line every admission updates with a CAS. Releasing one
-seat per reclaimed window made a large sweep the busiest writer on that line — at 500k reclaimed
-windows, half a million read-modify-writes racing the report threads — while the ledger's intermediate
-values are of no use to anyone. The sweep now commits its released seats every 64 entries and in a
-`finally`, so an interrupted or throwing pass still returns exactly the seats it took, and a pass that
-reclaims nothing releases nothing.
-
-The failure this prevents is a sweep that turns a low-latency admission path into a contended one for
-the duration of the walk: the scan runs on the scheduled thread and holds no lock, but every
-`decrementAndGet` invalidated the line the report threads were CASing, so a sweep over a large idle
-table measurably slowed every concurrent first-touch. Owner: `SlidingWindowDetector.evict`,
-`SamplingReclaimer.releaseSeats`.
-
-**A promotion captures a rule binding; a publication rebuilds bindings and preserves counters.**
-The resolver pairs each published rule with a fresh `RuleBinding`: the immutable rule and the
-`RuleCounters` of its id. The entry stores that binding, so the report path and the cooling check
-read the retained rule's thresholds by field access instead of resolving the rule through the
-published set, and a promotion, an abort and a cool-down advance the counters through the captured
-handles — no second lookup through the rule set, the active-id set and the metrics maps, and no
-per-call lambda. Counters are keyed by id and survive a publication that retains the id, so a
-threshold edit to one rule keeps every surviving id's statistics. Rebuilding every binding is what
-makes `binding.rule()` the rule instance in the published snapshot even when a recompiled regex or
-a reordered rule has an unchanged definition text; the binding is 24 bytes and publication is cold.
-An identical fingerprint **and an equal rule set** short-circuit the publication,
-keeping the match cache; the fingerprint alone is a 64-bit filter, not an equality proof, so a
-collision cannot suppress a real configuration change. Meters for newly added ids are registered
-only after the whole snapshot is built, so a
-publication that fails while deriving the exact index or the scan array leaves the previous snapshot
-and its meter set untouched; binding while building left an orphan series for an id no published
-rule owned. A removed id is retired: a late cool-down still finishes against its
-captured rule, but its update lands on counters whose meters the publication already removed, so no
-meter series is recreated. The endpoint reports the current rule set, so a retired rule's counters
-are intentionally not carried forward. An id duplicated across the default and the precedence list is
-rejected by `RuleSet.of`; otherwise two bindings would collapse onto one counter set, so a promotion
-under one rule would advance the other's counters and the endpoint would attribute both to one id.
-Owner: `RuleResolver`, `RuleBinding`, `WorkerDetectionMetrics`.
+**A promotion captures a rule binding, and the rule set is built once.** The resolver pairs each
+configured rule with a `RuleBinding`: the immutable rule and the `RuleCounters` of its id. The entry
+stores that binding, so the report path and the cooling check read the retained rule's thresholds by
+field access instead of resolving the rule through the rule set, and a promotion, an abort and a
+cool-down advance the counters through the captured handles — no second lookup through the rule set,
+the active-id set and the metrics maps, and no per-call lambda. The Worker's rules come from its
+startup configuration, so the snapshot, its bindings, its indexes and its match cache are built once
+in the constructor and never replaced: there is no publication to diff, no binding to roll back and
+no id to retire. An id duplicated across the default and the precedence list is rejected by
+`RuleSet.of`; otherwise two bindings would collapse onto one counter set, so a promotion under one
+rule would advance the other's counters and the endpoint would attribute both to one id. Owner:
+`RuleResolver`, `RuleBinding`, `WorkerDetectionMetrics`.
 
 **Rule metadata is not bit-packed, and `HE` is not pooled.** A rule set is an
 operator-authored constant (tens of entries), so packing priority, order, match type and strategy
@@ -3054,14 +3212,6 @@ the endpoint and the repair scan read them lock-free, so packing would trade a f
 for mask-and-sentinel decoding on those readers. The hot-path win comes from retaining the rule in `RuleBinding` —
 thresholds are final-field reads, not resolver lookups — and from scanning only non-`EXACT` rules.
 Owner: `HotKeyRule`, `RuleBinding`, `HotKeyRegistry`.
-
-**A live hot key's window is admitted at the tracked-key cap.** The already-hot report path calls
-`recordCountAtSlice`, which bypasses the new-key admission gate and the hard ledger: the key already
-holds a registry seat, so losing its count would make a live hot key look quiet to
-`COOL_FOR_LOW_QPS` and could cool it while traffic is still arriving. The overshoot above the hard
-limit is bounded by the HOT seat count, and the tracked-key cap was already an approximate admission
-bound. A brand-new key at the cap still reclaims an idle window first and is rejected only when the
-sample finds none. Owner: `SlidingWindowDetector`.
 
 **A resident window advances through one slot CAS, not the CHM bin lock.** A slice crossing writes
 only the absolute slice number, so re-entering the map would rehash the key and take the bin lock
@@ -3475,6 +3625,63 @@ shape steady-state traffic. Initializing the bucket at `min(rate, burst)` spends
 steady-state bucket would hold after one second and leaves the sustained rate unchanged; shutdown
 still spends only the tokens that exist when it begins. Owner: `DecisionDispatcher.drainLoop`.
 
+**A session starts from the Worker's state, not from the next decision.** A decision is broadcast
+once and never retried, so an instance that was not connected at that instant never learns it: a Pod
+added by the autoscaler and an instance reconnecting after a blip both ran with an empty lease table
+while the Worker stayed on the already-hot fast path for the whole lease — hours, under
+`COOL_FOR_LOW_QPS`. Refreshing the set on a timer would answer that with steady traffic proportional
+to the hot set. The Worker therefore pushes the set to a session the moment its downlink opens: one
+heartbeat first (a grant from an incarnation the receiver has not recorded is dropped as dead), then
+the HOT set in chunks of at most 48 KiB of entries.
+
+Two facts make the receiver's difference check safe. **It only runs on a complete sequence**: chunks
+carry `(snapshotId, chunkIndex, lastChunk)`, a partial or out-of-order sequence grants what it
+received and revokes nothing, because the keys of a lost chunk would otherwise be ended as absent.
+**And the walk is produced on the decision drain thread**, which is what makes the fence exact:
+`HotKeyRegistry.promote` allocates the version *before* it publishes the entry, so an entry the walk
+missed always owns a version above the `fenceVersion` read just before the walk, and a revocation is
+limited to leases at or below that fence. Sampling on a gRPC thread instead let a HOT be sent between
+two chunks of the snapshot that described it, and the following chunk then revoked the grant it had
+just missed.
+
+The revocation tombstone is written at the lease's **own** version, not at the fence: it is the only
+version provably at or below every decision the Worker has yet to send for that key, so it blocks a
+duplicate of the HOT being revoked without masking a re-promotion that already happened at the fence.
+The failure this closes is the permanent ghost HOT: a HOT lease has no finite lifetime, so a COOL lost
+while the App was disconnected left the key cluster-hot on that instance until the Worker restarted.
+
+**The difference check is queued, not performed on the transport thread.** It ends leases with a
+business `onCool` and a listener notification, so running it on the downlink thread raced the
+per-key dispatcher's `onHot` for the same key: `onCool` could precede the grant it ends, and a
+listener that records hot state on `onHot` and clears it on `onCool` was left permanently hot. The
+check now submits one `SnapshotRevoke` per key through the same ordered dispatcher as a live HOT,
+and the lease is matched again at apply time (owner, epoch, version <= fence), so a re-promotion
+that landed in between wins. A refused submission falls back to a lease-only recycle with no user
+hook, and `onSnapshot` refuses work after `destroy()`.
+
+**Its candidates include the dispatcher's pending keys, not just the table.** A HOT of the same
+incarnation can be queued but not applied when the last chunk arrives — a start-jitter park, a busy
+key — and it is invisible in the lease table. Walking the table alone skipped that key and the parked
+grant landed afterwards, resurrecting a key the snapshot had proved cold, permanently, because a HOT
+lease has no expiry. The candidate set is therefore the table's absent leases **union** the keys that
+still own queued work, minus the snapshot's own keys; the revoke is queued after the grant, so it
+applies second. Multi-chunk assemblies are concatenated inside `snapshots.compute`, bounded by an
+expiry sweep, and cleared on `destroy()`; two overlapping connections during a DNS pod switch used to
+mutate the same `seenKeys` set without synchronization, and a half-delivered assembly was never
+released.
+
+**A dead incarnation revokes nothing.** The snapshot names an incarnation; if that Worker restarted
+between the walk and the apply, its residual leases end through the passive incarnation-death path.
+Writing a COOL tombstone for them would report a business `onCool` for a lease that ended by death
+and leave a tombstone owned by an incarnation no later decision from that node can outrank. The same
+inside-the-bin check closes the grant TOCTOU: probing liveness outside `compute` let a Worker die
+between the probe and the CAS, so `resident` became `null`, the version guard was skipped, an old
+HOT(v5) overwrote HOT(v10) and a lease for a dead incarnation was installed.
+
+Owner: `HotSnapshot`, `HotSnapshotPublisher`, `DecisionDispatcher.submitSnapshot`,
+`WorkerListener.onSnapshot`, `WorkerListener.reconcileAbsent`, `KeyDispatcher.activeKeys`,
+`HeatDirectory.absentLeases`, `HeatDirectory.grant`, `HeatDirectory.revokeAbsent`.
+
 **One funnel.** `WorkerBroadcaster` is the only writer to the decision plane; the detection
 pipeline and the cool-down scheduler submit through `DecisionDispatcher`, whose single drain thread
 publishes through it. That is why the decision counters live there — emitted and dropped alike: the
@@ -3593,11 +3800,26 @@ promotion never entered a queue left such a key hot until the App's hard TTL, wi
 to correct it; the proof is narrower than the App's state and buys only one message. Owner:
 `HotKeyRegistry.markTerminal`, `DecisionDispatcher.submit`.
 
+**A decision no session accepted is counted, not called sent.** The Worker's frame channel returns
+the number of sessions that accepted the frame. `WorkerBroadcaster.emit` turns a zero count into
+`Delivery.UNDELIVERED`, increments `zeta.worker.decisions.undelivered{type=hot|cool}` and leaves the
+accepted record unconfirmed. The distinction is the difference between "the Worker decided" and "the
+cluster was told": folding both into `decisions.hot`/`decisions.cool` made a Worker with no connected
+App look healthy while every HOT was rolled back and re-promoted on the next report. An undelivered
+HOT returns its seat — the cluster never learned of it, and under `COOL_FOR_LOW_QPS` it would never
+cool — and the next report re-promotes it, which is the retry the fire-and-forget plane otherwise
+lacks. Unlike a failed send, an undelivered frame does not stop the round: there is no transport
+fault to back off from. Owner: `WorkerAutoConfiguration.frameSender`, `WorkerBroadcaster.emit`,
+`DecisionDispatcher.applyOutcome`.
+
 **The accepted record is wire truth, and only the drain thread writes it.** `WorkerBroadcaster`
 keeps `(version, sentAtMs, updatedAtMs, flags)` per key: `flags` packs the last confirmed wire type, a
 confirmation bit and the long-retention bit; `sentAtMs` is the monotonic send instant and
 `updatedAtMs` the instant of the record's own write. `emit` writes
-the record only after a HOT/COOL send returns; `settle`
+the record only after a send **at least one session accepted**: the frame channel returns the
+receiver count, and a zero count is not wire truth — the transport may have enqueued the frame for
+nobody, or every session queue may have been full. Such a send keeps the previous version and wire
+type but clears the confirmation, so the key is not treated as told; `settle`
 advances `version` for an elided decision and leaves the recorded HOT/COOL state alone, because that
 decision never touched the transport; the one exception is the long retention, which a debounced HOT
 takes back. An expired COOL gave it up because the Worker stopped being hot, but a re-promotion
@@ -4020,6 +4242,19 @@ captured epoch map as its liveness predicate: a concurrent ring rebuild may expo
 without a captured epoch, and the key walks past it to a captured node instead of being dropped as
 unroutable. Owner: `KeyReporterImpl`.
 
+**One admitted Worker routes without the ring; many prebuild their shards.** A flush used to ask
+the ring for every key (`FNV-1a`, a binary search over 150 virtual nodes, a wrap-around walk), then
+test the answer against the epoch map and look the shard up — three hash-table touches per key, and
+a fourth walk when the fast answer was not admitted. The shard table is now built once per flush
+from the captured epochs, and a key's bucket *is* the admission answer: one map read of the ring's
+node, with the walk repeated only when that node is not admitted. A flush with exactly one admitted
+Worker skips the ring and the read altogether — every key has the same target, so hashing it only
+to compare the result against a singleton map produced the same batch one probe later. A prebuilt
+bucket that received no keys is skipped before it becomes a batch. The per-shard initial capacity is
+the plain expected key count: the shard is a flat array pair, and sizing it with the `HashMap`
+constructor formula (`entries / 0.75`) allocated a third again as much memory as the entries could
+ever use. Owner: `KeyReporterImpl.Shards`, `KeyReporterImpl.enqueueShards`.
+
 **Every timed-out, interrupted or shutdown-withdrawn batch is visible in both ledgers.** The queue
 path counts a timed-out or shutdown-withdrawn batch in `DispatcherStats.dropped`; the path that
 exhausts the shared offer budget while routing the remaining targets must do the same, or the public
@@ -4359,7 +4594,12 @@ published value to at least `1`, so a synthetic negative offset cannot flip the 
 stopped encoding, and make the ticker exit on its next iteration. The test offset adjusts a running
 cached value by the delta and leaves a stopped floor raw, which keeps the existing time-jump tests
 exact. _Ruled out:_ a separate `running` flag — it made every read pay a second volatile load and
-let the flag and the cached value describe different instants.
+let the flag and the cached value describe different instants. `publishRunning()` and
+`publishStopped()` publish through a `compareAndExchange` loop that only ever moves the raw floor
+forward: they used to take the class monitor and do a plain read-then-write, so a start/stop or
+backoff recovery could overwrite a larger value a concurrent ticker or fallback had just CAS-ed in,
+and every subsequent stamp went backwards. Owner: `TimeSource.publishRunning`,
+`TimeSource.publishStopped`.
 
 **An interrupted ticker re-arms in place; the stop join runs outside the monitor.** An unexpected
 interrupt of the ticker's sleep is transient — the thread is alive — so it marks the clock stopped
@@ -4689,8 +4929,9 @@ loses the lock and is removed or observes the tombstone and is refused. Frames t
 origin instance are still processed. Owner: `CacheSyncListener.onFrame`.
 
 **Foreign-app isolation: session for the transport, field for the plane.** A decision and a
-heartbeat are broadcast only to the sessions registered under one `app-name` — the
-`app -> instance -> session` index filled by the `Hello` handshake — and a sync frame is forwarded by
+heartbeat are broadcast only to the sessions of this Worker's single tenant — the endpoint refuses a
+`Hello` that names another one, so the flat `instance -> session` index only ever holds sessions that
+served the same `app-name` — and a sync frame is forwarded by
 the receiving Worker to its own same-tenant sessions, excluding the sender's instance, so the stream
 never delivers another tenant's traffic. A downlink whose `Hello` names a different tenant is refused
 outright. Under the shared broker the isolation was a routing key for decisions (`send.<appName>` on
@@ -5577,6 +5818,19 @@ link's `get()`, so it returned `null` while `isDone()` was still false; a generi
 consumer — a timeout wait, `invokeAll`, a test harness — read that as completion and acted on a
 live chain. A caller that needs "wait for one run" owns a latch in the command, not the chain
 future. Owner: `PeriodicChain.get`.
+
+**A Worker process runs no application infrastructure.** The facade auto-configuration is
+always active because the `Zeta` singleton and the JVM-wide `TimeSource` lifecycle are context-wide,
+but three of its beans are app-only: the deployment identity, the data-version `StampClock` and the
+shared `hotKeyScheduler`. A Worker is not an application — it stamps no data versions, publishes no
+reports and owns no L1 table — yet it created all three: an identity nothing read, a clock no decision
+carries, and an eight-thread pool on which it scheduled exactly one period task. The identity had a
+second cost: the Worker resolved its own node id through a third fallback into
+`zeta.local.instance-id`, a property that deployment never sets, so the heartbeat stamp and the epoch
+file name could disagree with the decision node after a `NodeIdentity` re-resolution. The Worker now
+resolves its id from `zeta.worker.node-id` then `INSTANCE_ID` only, and its repair sweep runs on a
+one-thread `workerSweepScheduler` next to the control-plane thread. Owner: `ZetaFacadeAutoConfiguration`,
+`WorkerAutoConfiguration.workerIdentity`, `WorkerAutoConfiguration.workerSweepScheduler`.
 
 **A chain publishes its next link before a worker can see it.** `PeriodicScheduler`
 overrides `ScheduledThreadPoolExecutor.decorateTask` and installs the chain's `current` reference
@@ -6491,20 +6745,23 @@ Owner: `ZetaCacheInterceptor`, `PlanResolver`, `CachePlan`, `ZetaEvaluationConte
 
 ---
 
-**The annotation layer is resolved declaratively; the extra machinery is gone.** The layer now
-uses Spring's `MergedAnnotations` (`TYPE_HIERARCHY`), `BridgeMethodResolver` and
-`AopUtils.selectInvocableMethod` for annotation lookup, bridge folding and reflective target
-selection. The previous shape re-implemented interface dominance, maximal-interface pruning,
-method-view grouping, PLAIN namespace type inference and a SpEL AST constant folder; those
-mechanisms answered questions Spring already answers, and each had a hand-written edge case that
-the framework rule does not need. What remains is the part a framework does not provide: the
-unknown-variable check at resolution (a misspelt `#userId` must fail startup, not resolve to
-`null`), the TTL negative/range guard (a mistyped or 32-bit-overflowed TTL must not silently
-become the default), the `sync=true` permanent preflight (a business write must not commit before
-the configuration error surfaces), and the maximal-view verb conflict check (two independent
-interfaces that disagree on one method are a configuration error, not a scan-order choice).
+**Annotation lookup is Spring's; the questions Spring cannot answer stay explicit.** Verbs are
+read with `MergedAnnotations` and `SearchStrategy.DIRECT` — a hierarchy search would return the
+first interface's declaration and hide the second interface's differing attributes, which is
+exactly the conflict the maximal-view check must see — with a repeatable container for
+`@ZetaInvalidates`. Bridges are folded with `BridgeMethodResolver` and the reflective target is
+selected with `AopUtils.selectInvocableMethod`. Three questions remain hand-written because each
+answer must not depend on `Class.getDeclaredMethods()` order: which type contributes which
+class-level default (`resolveConfig`, `resolveInterfaceConfig`), which view of one method group is
+its most specific (`collectScanClasses`, `groupViewsBySignature`,
+`resolveGenericInterfaceOverride`), and which of two independent declarations is a startup error
+rather than a scan-order choice (`chooseWinner`, `mergeAttr`). Two independent interfaces that set
+one `@ZetaConfig` attribute differently still fail startup; a method attribute cannot mask the
+disagreement, and `@ZetaConfig` on the implementing type settles it. What the layer never
+re-implements is the parsing itself: the unknown-variable check, the TTL negative/range guard, the
+`sync=true` permanent preflight and the AST sandbox are validations a framework does not provide.
 
-The removals and their replacements:
+The removed machinery and its replacement:
 
 | Removed                                                        | Replaced by                                                                                    | Failure mode accepted                                                                                                                                    |
 | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -6514,7 +6771,6 @@ The removals and their replacements:
 | SpEL AST scope simulation / assignment checks                  | runtime evaluation, `ExpressionSupport.emptyContext()` for context-free expressions            | An assignment fails at evaluation (`setVariable` rejects it) instead of at parse; a non-boolean condition fails at the first call instead of at startup. |
 | PLAIN key-type locking (`@ZetaConfig.keyType`, `requiresType`) | the format prints the value text; the caller owns type identity                                | `Long 42` and `String "42"` share one PLAIN entry by design.                                                                                             |
 | final-method startup check                                     | Spring's proxy limitation, documented                                                          | A `final` method on a concrete class is not interceptable by CGLIB; the annotation is inert.                                                             |
-| sibling `@ZetaConfig` merge/conflict                           | nearest declaration wins                                                                       | Two independent interfaces that set the same `@ZetaConfig` attribute differently no longer fail startup.                                                 |
 
 Owner: `PlanResolver`, `CachePlan`, `ZetaCacheInterceptor`, `ParameterBindings`,
 `CompiledExpression`, `KeyEncoding`, `DefaultKey`.
@@ -7588,7 +7844,7 @@ failure and a frame whose body already ran is never counted as failed. Owner:
 | L1 eviction / hard expiry           | next read reloads through SingleFlight                                                                 | normal                                                                                                   |
 | Clock skew between nodes            | stamps merged on observe up to `clock-max-forward-drift-ms`; convergence bounded by skew + TTL         | later writes / TTL                                                                                       |
 | Send executor saturated             | message dropped, counter incremented                                                                   | peers converge by next write or TTL                                                                      |
-| Worker key flood                    | idle window reclaimed first; rejected past `max-tracked-keys` only when the sample finds none, counted | next scan admits (accelerated to the window length)                                                      |
+| Worker key flood                    | idle window reclaimed first; rejected at `max-tracked-keys` when contended or when the sample finds none, counted | next scan admits (accelerated to the window length); single batches above threshold still promote      |
 
 ---
 
@@ -7631,19 +7887,15 @@ successful early bind is harmless. The previous shape called the `@Bean` factory
 already existed, so one early meter — `zeta.version.clock.skew` or `zeta.worker.alive` — silently
 suppressed every late series. Owner: `ZetaMicrometerAutoConfiguration.zetaLateMetrics`.
 
-**A per-rule total is a `LongAdder`, and the Micrometer meter is a side channel.** `RuleCounters`
-holds four adders (`matches`, `promotions`, `cools`, `aborts`) plus three `Counter` handles
-registered when the rule is published. A rule event increments its adder and, when bound, the meter;
-the `RuleBinding` and the endpoint read the adder. A late cool-down after the id is retired still
-lands on the adder (the binding keeps its counters), while the removed meter is never scraped again.
-Registration happens only after the whole snapshot is built, so a publication that fails while
-deriving its indexes registers nothing. Owner: `WorkerDetectionMetrics`, `RuleResolver`,
-`RuleBinding`, `RuleCounters`.
-
-_Ruled out:_ reading `Counter.count()` as the total. It is a per-step delta on a step registry and
-a permanent zero without a registry, so the endpoint could report zero matches/promotions/cools
-while `aborts` was non-zero and the seat ledger invariant broke. The adders keep the total correct
-for every backend; the cost is one extra add per rule event. Owner: `RuleCounters`.
+**A per-rule total is a `LongAdder`, and its Micrometer meter is a `FunctionCounter` over that
+adder.** `RuleCounters` holds four adders (`matches`, `promotions`, `cools`, `aborts`); the
+`RuleBinding` and the endpoint read the adder, and the three meters are registered as function
+counters that read those adders on every scrape. A rule event is therefore one add, with no meter
+handle to null-check and no second increment. A plain `Counter` would have forced the double write
+and still could not be the total: its `count()` is a per-step delta on a step registry and a
+permanent zero without a registry, so the endpoint could report zero matches while `aborts` was
+non-zero and the `promotions == cools + aborted + active` invariant appeared broken. Owner:
+`WorkerDetectionMetrics`, `RuleResolver`, `RuleBinding`, `RuleCounters`.
 
 **Every diagnostic surface renders keys through one redactor, and the redaction is keyed, not
 hashed.** The Actuator endpoints return business keys by default because that is what an operator
@@ -7692,6 +7944,16 @@ doubles, benchmark stubs or caller-supplied loaders).
 
 **Small helpers live with their only caller.** The TTL-jitter arithmetic lives in `TtlPolicy`; a
 helper with one call site is a method with a name, not a file.
+
+**Proxy classification is one helper, not three parallel ones.** `ProxySupport` owns the nested-proxy
+unwrap walk, the authoritative target class, the business-view choice and the plain/proxy tests.
+`PlanResolver` (table and scan), the interceptor (dispatch and refresh target) and the warm loader
+(reflective reload) each need two or more of those answers for the same invocation, and three
+independent copies of "which object does a refresh invoke, and what class does `#root.targetClass`
+name" only stay in agreement by accident: one copy that unwraps one layer further refreshes a
+different object than the plan was built for, and a repository proxy silently loses the query chain
+its caller applied. Owner: `ProxySupport`, `PlanResolver.PlanTable.of`,
+`ZetaCacheInterceptor.resolveProxyPlan`, `AnnotatedWarmLoaderBinder.bind`.
 
 **Wire message plumbing is one type.** `Messages` holds the numeric-header/string readers
 and the nested `AppIsolationFilter` used by both listeners. The old split into a `util` reader
@@ -7841,18 +8103,18 @@ distinguishes the wire-state HOT bit from the retention bit, so a lost COOL can 
 without lying about the last state that reached the transport. Owner:
 `WorkerBroadcaster.AcceptedDecision`.
 
-**Reserving a tombstone replacement directly from the hard ledger.** A window sampled as
-`EVICTED` has already returned its seat, so replacing it is a new admission. Reserving directly
-bypassed the soft-cap sample and the saturation window: an admission could consume hard headroom
-while reclaimable idle windows stayed tracked, and the table could drift toward the hard limit
-without ever running the pass that would have freed them. The tombstone now enters the same
-`tryAdmit` gate as a first touch. Owner: `SlidingWindowDetector`.
+**Replacing a tombstone outside the admission gate.** A window sampled as `EVICTED` is already
+removed, so replacing it is a new admission. Replacing it directly bypassed the soft-cap sample and
+the saturation window: an admission could enter while reclaimable idle windows stayed tracked, and
+a flood of such reports could grow the table without ever running the pass that would have freed
+them. The tombstone now enters the same `tryAdmit` gate as a first touch. Owner:
+`SlidingWindowDetector`.
 
 **Releasing the capacity-sample lock before removing the victims.** The two-phase shape needed an
 epoch to decide which sample's verdict was newest, because removals ran after the lock and two
 walks could finish out of order; it also allocated an `ArrayList` of victims on every cap
 admission. The single locked pass removes the ordering question and the allocation; `tryLock`
-keeps the admission non-blocking, and the hard headroom bounds the longer hold. Owner:
+keeps the admission non-blocking, and one bounded walk bounds the hold. Owner:
 `SamplingReclaimer`.
 
 **Packing a window's slice number into its slot array.** A `ConcurrentHashMap<String, int[]>` whose
@@ -8419,7 +8681,8 @@ removed the replacement that had just been installed under the same id: the new 
 HTTP/2 and silently received no decision. The empty-set removal was also a check-then-act race — a
 concurrent `open` could add to the set between `isEmpty()` and `remove(appName, sessions)` — and
 closing a displaced session inside the map's `compute` inverted the lock order against the
-broadcast's session write. The index is now `app -> instance -> session`, removal is
+broadcast's session write. The index is now one flat `instance -> session` map (the endpoint is
+single-tenant, so a tenant level would group sessions no broadcast can distinguish), removal is
 `remove(instanceId, session)` identity-checked, and close hooks run outside every bin lock. Owner:
 `SessionRegistry`.
 
@@ -8441,6 +8704,50 @@ monotonically increasing sequence for one old frame: a REFRESH reloaded the sour
 and a local write that landed between two copies was overwritten by the second copy's higher stamp.
 The re-stamp is cached per peer version for a short bounded window. Owner:
 `DefaultSyncContext.resolveEffectiveVersion`.
+
+**An atomic seat ledger bounding the window table.** `SamplingReclaimer` reserved one seat per window
+before creation, released it from the tombstone CAS winner, and enforced the soft cap plus
+`max(8, 1%)` as a hard limit; a pre-walk reservation protected the sampling admission, the sweep
+returned its seats in batches, and a HOT key's window reserved outside the bound. It was a second
+accounting of something the map already knows, and every path that could miss a release — a
+publication that threw after reserving, a tombstone CAS that lost, a sweep that released an entry a
+sample had already reclaimed — became a silent, permanent disagreement: the ledger drifts down and
+the table refuses keys while it is below its cap, or drifts up and a "hard" bound no longer bounds
+anything. The cap is now the map's own `mappingCount()`, so there is nothing to keep in step; the
+overshoot is at most one entry per report thread racing the below-cap check, and those entries are
+ordinary windows the next pass or sweep removes. Owner: `SamplingReclaimer`, `SlidingWindowDetector`.
+
+**A republishable rule set.** `RuleResolver.publish` compared the incoming set's fingerprint and
+equality, rebuilt every binding, carried counters across a retained id, registered meters only after
+the snapshot was built, rolled a partial registration back and retired removed ids. No production
+caller republished: the Worker's rules come from its startup configuration, so the machinery existed
+only to preserve an invariant (bindings and meters describe the published set) that nothing could
+violate. The resolver builds the snapshot once in its constructor, and a failed registration fails
+startup instead of leaving a half-bound publication behind. Owner: `RuleResolver`.
+
+**Catching and rolling back inside every mutation.** `promoteLocked`, `rearmNextProbe`,
+`admitAndRecord`, `DecisionDispatcher.submit(HE)` and `abort` each caught a throw, undid a seat, a
+deadline or a map entry, and rethrew. The only throw these paths can see is an allocation failure (a
+new `HE`, a map node) or a defect in the same few lines, where the process is already failing — and
+the rollback was itself the risk, because a partially undone promotion can release a seat twice or
+leave an entry scheduled but unpublished. The registry, the window table and the dispatcher now let
+the throw reach the thread boundary that owns the component, and the repair sweep re-links an entry
+left unscheduled. Owner: `HotKeyRegistry`, `SlidingWindowDetector`, `DecisionDispatcher`.
+
+**Two exception boundaries inside one report frame.** `ReportConsumer.onFrame` caught a decode
+failure and `consume` caught a per-entry failure, so one frame had three boundaries counting the
+transport's handler catch. The transport already logs a throwing handler and drops the frame; the
+consumer's copies logged the same failure under a different level and, in the per-entry case,
+silently abandoned the rest of the batch. The consumer now propagates to the one boundary that owns
+the stream and its frame-drop contract. Owner: `ReportConsumer`, `GrpcWorkerServer.uplink`.
+
+**Restarting a lifecycle-owned thread after `stop()`.** `CoolingScheduler.start` checked that the
+previous owner had exited and created fresh threads; `DecisionDispatcher.start` did the same and
+reset its shutdown guard and pending permits. Spring calls `start()` once per context, and the
+restart path was the only reason for the alive check, the cleared thread list and the reset guard.
+Both now reject a start after `shutdown()` explicitly, so an unsupported restart fails at once
+instead of appending threads that the next stop would not join. Owner: `CoolingScheduler.start`,
+`DecisionDispatcher.start`.
 
 ## One model per plane
 
@@ -8527,16 +8834,19 @@ engine, and Spring holds the singleton lock while creating that bean, so taking 
 **A drift-inverted batch still lands its removal.** A batch carries a value and, separately, the
 highest removal it covered. Those stamps are resolved independently, and a clock-ahead peer can be
 re-stamped lower on one of them: the covered INVALIDATE may end up **above** the value it arrived
-with. The value is then refused and the covered removal applied at its own stamp — in the pre-check
-branch, in `settleStaleValue`, and on all three synchronous degradation paths (`INVALIDATE_LOCAL`, a
-cold refusal, no loader). The failure this closes: `applyValue` compared only the value's stamp
-against the resident, found nothing stale, degraded the value to an eviction at the *value's*
-version — below the resident — and returned, so the newer removal was never applied and the key
-served pre-invalidation data until its hard TTL. `degradeSlot` applies whatever covered stamp the
-released slot still owed before the slot disappears, and `collectMarks` maps each clear stamp to its
-effective value **before** taking the maximum: taking the raw maximum first published a stamp the
-local clock never accepted. Owner: `DefaultSyncContext.applyValue`, `settleStaleValue`,
-`degradeWithCovered`, `degradeSlot`, `collectMarks`.
+with. The value is then refused and the covered removal applied at its own stamp — in the
+pre-check branch, in `settleStaleValue`, and on all three synchronous degradation paths
+(`INVALIDATE_LOCAL`, a cold refusal, no loader). The comparison runs before the loader, not only on
+the stale branch: a drift-inverted value that reached the loader wrote L1 and fired
+`afterValueApplied` exactly before the covered fallback deleted the entry it had just announced.
+The failure this closes: `applyValue` compared only the value's stamp against the resident, found
+nothing stale, degraded the value to an eviction at the *value's* version — below the resident — and
+returned, so the newer removal was never applied and the key served pre-invalidation data until its
+hard TTL. `degradeSlot` applies whatever covered stamp the released slot still owed before the slot
+disappears, and `collectMarks` maps each clear stamp to its effective value **before** taking the
+maximum: taking the raw maximum first published a stamp the local clock never accepted. Owner:
+`DefaultSyncContext.applyValue`, `settleStaleValue`, `degradeWithCovered`, `degradeSlot`,
+`collectMarks`.
 
 **Prefix-clear watermarks are a bounded hint, not a ledger.** `appliedPrefixClearStamps` is a
 Caffeine cache with a hard maximum size, and a full clear invalidates its entries instead of
@@ -8632,3 +8942,122 @@ that collide in `String.hashCode()` (`"Aa"`/`"BB"`, patterned ids) landed on the
 for the life of the ring, so one Worker took every colliding key's reports while the others idled.
 A zero virtual-node count built an empty ring that routed nothing and never failed. Owner:
 `ConsistentHashRing`.
+
+**A victim is tombstoned at the count the admission scan read.** `tryEvictMinAndPut` exchanges the
+scanned count for `DETACHED` instead of re-reading `Node.count`, and gives up when the exchange
+misses. The scan and the eviction are two steps, and a member is raised lock-free between them; a
+fresh read would find a value the newcomer no longer outranks and tombstone it anyway. The failure
+this closes: a victim raised from 40 to 400 while a 50-count newcomer was admitted was expelled as
+if it still held 40 — the sketch lost its hottest key, and the promotion of the newcomer made the
+Top-K set a worse sketch than before it arrived. Owner: `HeavyKeeper.tryEvictMinAndPut`,
+`admitOrEvict`.
+
+**The raise deadband never leaves a member under the eviction floor.** A raise smaller than
+`max(16, cur / 32)` is skipped only when the count it would write already stands at or above
+`expelBelowCount`. The sweep drops anything below the floor, so a skipped write there decides a
+membership that no later code revisits. The failure this closes: a member holding 60 against a floor
+of 100 was raised to 70 by a hit that returned `isHotKey = true`, the write was skipped as
+"interior", and the same window's sweep then expelled the key — the caller was told the key is hot
+while `contains` said it was gone. Owner: `HeavyKeeper.raiseCount`.
+
+**Window inflation always migrates the inline count.** `inflate` writes the frozen single-slice
+count into its tagged ring slot whether or not the window has already advanced past that slice. The
+tag alone keeps an out-of-range slot out of every newer range, so writing it is safe; skipping it
+was not. The failure this closes: a concurrent writer advanced `lastSlice` past the single slice
+while a COOL_FOR_LOW_QPS reader still held the older value, the migration was skipped as
+unreachable, and the reader summed an empty range — zero QPS for a key that had never stopped
+receiving traffic, which is the one input a COOL decision must not get wrong. Owner:
+`SlidingWindowDetector.inflate`.
+
+**A clear is deduplicated against the one ledger every removal path writes.** `isClearAlreadyCovered`
+reads the full-clear stamp from `EntryLifecycle` and, for duplicates inside one batch, against the
+marks the batch has already accepted. A separate counter in the sync receiver could not see a local
+`clear()` that never passed through it. The failure this closes: a delayed peer `INVALIDATE_ALL` at
+or below a locally applied clear was admitted, swept the table again and called
+`SingleFlight.invalidateAll()` — killing loads that had started *after* the local clear, i.e. loads
+that were reading post-clear data. Inside one batch the same hole admitted the duplicate twice
+(two Workers forwarding one clear): the policy saw two events, the hooks reported two clears, and
+the repeat received no terminal skip callback. Owner: `DefaultSyncContext.isClearAlreadyCovered`,
+`applyClearBatch`, `EntryLifecycle.clearStamp`.
+
+**An equal stamp never applies to a local write.** `entryForWrite` uses the same guard as the peer
+receiver (`VersionGuard.shouldSkipValueWrite`): a resident carrying the incoming stamp is left
+alone. The write path used to allow an equal stamp to overwrite, which is only reachable when two
+nodes mint the same stamp — a 10-bit node-id collision with an equal counter. The failure this
+closes: the colliding node overwrote its own entry while its peer skipped the forwarded copy, so the
+two L1 tables held different values for one key with no message in between to reconcile them, and
+the divergence survived until the next write. Owner: `HotKeyCache.entryForWrite`, `writeRefused`.
+
+**A counted cell is published with its count, and the reset request is read before the fast path.**
+`coldInsert` and `mergeHotKey` add to the fresh `LongAdder` before `putIfAbsent`, so a tide snapshot
+never observes the key at zero; `count` checks `resetRequested` before the MRU probe, not only after
+both probes miss. The failure this closes: (a) a snapshot that walked the table between the insert
+and the add published `(key, 0)` — a real key reported as silent for one window, and the first add
+paid the adder's cell expansion while the snapshot was reading it; (b) a writer whose traffic
+narrowed to the two MRU keys never reached the staleness check, so up to a full local table of keys
+the router no longer sends it stayed pinned for the life of the thread. Owner:
+`WaveCounter.coldInsert`, `mergeHotKey`, `count`, `Ceils.resetRequested`.
+
+**A report frame is bounded by bytes, not only by entries.** `ReportMessage.MAX_FRAME_BYTES` caps
+the encoded frame (128 KiB, inside the default 256 KiB HTTP/2 window), and `enqueueShards` cuts a
+shard at that budget as well as at `MAX_ENTRIES`. The entry cap bounds nothing about the payload:
+100 000 keys of ~100 bytes are ~10 MB, which `GrpcTransport.send` refuses outright. The failure
+this closes: one long-keyed shard became a frame over the peer's inbound limit, the transport
+dropped the whole frame silently, and every key in it lost its window — with only one WARN per
+process to say so. Owner: `ReportMessage`, `KeyReporterImpl.frameSize`. The budget check itself had to be **before**
+adding an entry's bytes and had to include the frame header (tag, app name, fixed 24-byte head and
+size varint): the old loop appended the oversized key first and only then broke, so 500 normal keys
+were packed behind one oversized key and the whole frame was rejected — 500 innocent keys lost their
+window because of one. A single entry's worst case is `3 * chars + 14` (5-byte length prefix plus a
+9-byte positive varlong), not `+13`. Owner: `KeyReporterImpl.frameSize`,
+`KeyReporterImpl.encodedEntryBytes`.
+
+**Decode validation precedes allocation and accounting.** `decodeHotSnapshot` used to allocate and
+decode up to 100 000 entries before checking `workerId`, `epoch`, `fenceVersion` and `chunkIndex`,
+and `decodeReport` passed `size` to `ReportGate.accept` before checking its byte budget — with
+Worker detection off, one malformed 30-byte frame could inflate the size metric toward
+`Integer.MAX_VALUE` and let an absent payload drive allocation. Both checks now run before the first
+entry is read. Owner: `WireCodec.decodeHotSnapshot`, `WireCodec.decodeReport`.
+
+**A heartbeat from another tenant is not evidence about this one.** The App compares a heartbeat's
+stamped application name with its own and drops a foreign one, accepting only an unstamped sender
+(which claims nothing). The failure this closes: a Worker dedicated to another tenant broadcasts on
+the same streams, and this App's health view — and therefore its ring — counted a Worker that serves
+none of its keys, so a cluster of one usable Worker looked healthy while keys routed to the other.
+Owner: `GrpcAppTransportConfiguration.DownlinkDispatcher`.
+
+**A proxy's view outranks the receiver's table.** `ZetaCacheInterceptor` resolves the proxy's plan
+first when the invoked method is declared on an interface, and skips the receiver's table entirely
+when the receiver cannot even be the declaring view. A repository proxy's target implements the
+parent interface, so its table describes the parent — the proxy is the only object that knows the
+annotated child. The failure this closes: a call made through the parent view took the parent's
+namespace (two keys for one entry) and refreshed through the base body, dropping the child's
+`@Query`, `@EntityGraph` and lock that the foreground call ran under. Owner:
+`ZetaCacheInterceptor.invoke`, `moreSpecificProxyView`.
+
+**A diamond's own `@ZetaConfig` resolves its parents' conflict.** `interfaceConfig` resolves the
+parents with the type's own declaration already merged in and lets the seeded result decide, so an
+attribute the diamond fixes settles both branches; `sameMethod` compares bridged forms so a generic
+sub-interface's bridge is not mistaken for a second method. The failure this closes: the conflict
+message told the author to declare `@ZetaConfig` on the type whose methods the interfaces serve, and
+doing exactly that threw the same exception — the only offered fix did not work — while a
+specialized child view reported two warm loaders for one body. Owner: `PlanResolver.interfaceConfig`,
+`resolveInterfaceConfig`, `sameMethod`.
+
+**The optimal property accessor is used only where the guarded read answers identically.** SpEL
+resolves a property through `canRead`, then swaps in `createOptimalAccessor(...)` and reads through
+that, so the sandbox has to refuse the optimal path for a `Class` target and for a restricted type,
+and its candidate filter has to exclude static members. The failure this closes: `#root.targetClass.name`
+resolved the target class's own `public static String getName()` and returned its value as the class
+name — a wrong cache key, not an exception — while a static getter on an ordinary bean answered a
+property read that the sandbox promises to limit to the instance, and a restricted type could be
+reached through the unguarded optimal accessor. Owner: `ZetaEvaluationContext.SafePropertyAccessor`.
+
+**A Worker context does not build App-only beans, and a fatal error is not a task failure.**
+`hotKey` and `clusterHealthView` are conditional on `zeta.worker.enabled=false`; the maintenance
+tick rethrows a `VirtualMachineError` instead of reporting it as a failed tick. The failure this
+closes: a Worker started a facade and a health view it never used, and printed the
+"min-alive-workers is not configured" warning about a threshold that deployment does not have — the
+first line an operator reads on a Worker start, and a false one. An `OutOfMemoryError` swallowed by
+the tick guard left the scheduler running a task that could no longer allocate, with no OOM on the
+console. Owner: `ZetaFacadeAutoConfiguration`, `ZetaSchedulingConfiguration.scheduleGuarded`.

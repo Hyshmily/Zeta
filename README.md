@@ -24,6 +24,19 @@ It needs no external coordination store such as Redis or ZooKeeper and no messag
 > [!NOTE]
 > Zeta `2.0.0` requires **Java 17+** with **Spring Boot 3.5.x**.
 
+## Contents
+
+- [Core features](#core-features)
+- [Core mechanisms and benchmarks](#core-mechanisms-and-benchmarks)
+- [Quick start](#quick-start)
+- [Declarative annotations](#declarative-annotations)
+- [Programmatic API and loaders](#programmatic-api-and-loaders)
+- [Extension points and event listeners](#extension-points-and-event-listeners)
+- [Monitoring and documentation map](#monitoring-and-documentation-map)
+- [Acknowledgements and license](#acknowledgements-and-license)
+- [Configuration reference (CONFIG.md)](docs/CONFIG.md)
+- [Monitoring guide (MONITOR.md)](docs/MONITOR.md)
+
 ## Core features
 
 - **No external middleware**: single-node mode works out of the box; cluster mode only needs stateless or lightly stateful Worker nodes, and Apps talk to them over direct bidirectional gRPC streams.
@@ -52,7 +65,7 @@ Product cached = zeta.peek("product:123");
 ```
 
 - **Local layer (on by default)**: every instance runs a HeavyKeeper Top-K sketch. A key entering the Top-K set is marked **local-hot**; that is its own evidence for local prewarm and keep-warm renewal and it is exposed as observability data, but it **never rewrites the TTL the application declared**. A read miss coalesces concurrent requests through SingleFlight; background refresh of soft-expired entries is off by default.
-- **Cluster layer (on demand)**: each instance reports access counts over the gRPC stream to the Worker that owns the key on the consistent-hash ring. The Worker keeps a sliding window per key; thresholds are declared in **QPS** (`hot-qps` / `cool-qps`) and converted to window counts against the window actually in force at startup, then compared with the window sum (rules are ordered by `priority` descending, then by match specificity `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX`). `HOT` / `COOL` decisions are broadcast back to every instance of that tenant over the same bidirectional stream.
+- **Cluster layer (on demand)**: each instance reports access counts over the gRPC stream to the Worker that owns the key on the consistent-hash ring. The Worker keeps a sliding window per key; thresholds are declared in **QPS** (`hot-qps` / `cool-qps`) and converted to window counts against the window actually in force at startup, then compared with the window sum (rules are ordered by `priority` descending, then by match specificity `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX`). `HOT` / `COOL` decisions are broadcast back to every instance of that tenant over the same bidirectional stream, and an instance that connects (a scale-out Pod, a reconnect) receives the Worker's live HOT set on the spot instead of waiting for the next transition.
 
 ### Multi-node cache coherence
 
@@ -65,7 +78,9 @@ Zeta borrows the log-replication idea from databases and builds lightweight even
 
 ### Benchmarks
 
-**Local hot-path throughput** (`HotHitBenchmark`, Intel Ultra 9 285H, JDK 26):
+#### Faster: local hot-path throughput
+
+`HotHitBenchmark`, Intel Ultra 9 285H, JDK 26:
 
 | Operation                            | Throughput      | Latency    | Path                                            |
 | ------------------------------------ | --------------- | ---------- | ----------------------------------------------- |
@@ -74,7 +89,9 @@ Zeta borrows the log-replication idea from databases and builds lightweight even
 | `get` (L1 hit, 8 threads aggregated) | **~99M ops/s**  | 80.8 ns/op | Full hot path (TopK + reporter included)        |
 | `get` (L1 hit, 1 KB String value)    | **~39M ops/s**  | 25.9 ns/op | Full hot path                                   |
 
-**Cluster control plane and sync latency** (2 Apps + 2 Workers on one host, loopback, 2 ms polling, in ms):
+#### Lower latency: cluster control plane
+
+2 Apps + 2 Workers on one host, loopback, 2 ms polling, in ms:
 
 <p align="left">
   <img src="docs/img/zeta_cluster_latency.png" alt="End-to-end propagation latency of the direct gRPC control plane: synced write to peer invalidation p50 7 ms / p99 18 ms, REFRESH to peer reload p50 28 ms / p99 58 ms, traffic burst to HOT lease on both Apps p50 77 ms / p99 122 ms" width="820">
@@ -85,6 +102,22 @@ Zeta borrows the log-replication idea from databases and builds lightweight even
 | Traffic burst → both Apps hold a HOT lease |           8 |  77 | 122 | 122 | 122 |
 | Synced write → peer local copy invalidated |          20 |   7 |  17 |  18 |  18 |
 | `REFRESH` → peer reload written            |          20 |  28 |  45 |  58 |  58 |
+
+#### Lighter: memory and GC
+
+3-min phases + 30-min soak (1,000 new keys/s + 1,000 reads/s, 160k tracked keys), JDK 21, G1, App 256 MB / Worker 512 MB:
+
+| Metric                            |                       App |                Worker |
+| --------------------------------- | ------------------------: | --------------------: |
+| Zeta classes, idle                |                   0.11 MB |               0.03 MB |
+| Per cached entry                  |              0.33–0.45 KB |                     — |
+| Per tracked key (12/76/268 chars) |                         — | 0.14 / 0.16 / 0.36 KB |
+| 10k entries / 60k keys            |                   +3–4 MB |               +7.3 MB |
+| 30-min live set                   |            33.3 → 33.5 MB | 47.0 / 50.3 / 77.4 MB |
+| Young GC (30 min, ~1.6k ops/s)    | 29–30/min, p99 2.1–2.8 ms |        0–1 per 10 min |
+| JVM CPU (30 min, ~1.6k ops/s)     |            0.37–0.44 core |        0.02–0.04 core |
+
+<small>Phase-end live sets; full GCs are diagnostic. First row counts Zeta class instances only; key strings/arrays are JDK-attributed. Window 1 s / 16 slices, 3-min retention, 160k tracked keys.</small>
 
 ## Quick start
 
@@ -113,6 +146,7 @@ zeta:
     hard-ttl-ms: 300000 # hard expiry (default 5 minutes; Long.MAX_VALUE means never)
     soft-ttl-ms: 0 # background refresh on soft expiry (0 and -1 both mean off)
     key-format: TYPED # physical key encoding: TYPED (collision-safe) | PLAIN (cache:value)
+    key-formats: {} # per-namespace overrides, e.g. {products: PLAIN}
     warm:
       enabled: true # global switch for prewarm and keep-warm
       prewarm:
@@ -122,7 +156,7 @@ zeta:
 ```
 
 > [!TIP]
-> `zeta.report.enabled` defaults to `false`. Turn it on with `zeta.report.enabled=true` to feed a Worker cluster; the reporter also needs a `ReportSink` from the transport, so with only `zeta` on the classpath (no `zeta-transport-grpc`) neither the reporter nor the hash ring is created and access counts only reach the local HeavyKeeper.
+> `zeta.report.enabled` defaults to `false` (so neither the reporter nor the hash ring is created by default). Turn it on with `zeta.report.enabled=true` to feed a Worker cluster; the reporter also needs a `ReportSink` from the transport, so with only `zeta` on the classpath (no `zeta-transport-grpc`) no reporter is created and access counts only reach the local HeavyKeeper.
 
 To expose the runtime diagnostic endpoints, add `spring-boot-starter-actuator` and expose them:
 
@@ -230,7 +264,7 @@ docker run -d --name zeta-worker \
 ```
 
 > [!WARNING]
-> In production always set a stable `ZETA_WORKER_NODE_ID` and mount a persistent volume for the `epoch` file. Without a node id the Worker falls back to `INSTANCE_ID`, then `zeta.local.instance-id`, and finally generates one per start, so a statically configured App no longer matches it and epoch persistence across restarts is lost.
+> In production always set a stable `ZETA_WORKER_NODE_ID` and mount a persistent volume for the `epoch` file. Without a node id the Worker falls back to `INSTANCE_ID` and finally generates one per start, so a statically configured App no longer matches it and epoch persistence across restarts is lost.
 
 #### Option C: Kubernetes StatefulSet
 
@@ -327,40 +361,13 @@ Zeta's annotations follow the Spring Cache style but with stricter semantics:
 | `@ZetaCached`     | Method, annotation type              | Read-through: a hit returns directly, a miss runs the body once and caches a non-`null` result. `condition` is evaluated before key resolution; `Optional<T>` is unwrapped and the domain value stored. |
 | `@ZetaPut`        | Method, annotation type              | Write-through: the body runs first, then a non-`null` result is cached. A key may reference `#result` (evaluated after the body); `sync = true` (default) broadcasts an invalidation to peers.          |
 | `@ZetaInvalidate` | Method, annotation type (repeatable) | Invalidation: after the body returns by default (may use `#result`); `beforeInvocation = true` invalidates first. Supports `eachKey` expansion and `allEntries` namespace clearing.                     |
-| `@ZetaConfig`     | Type, annotation type                | Class-level defaults (`cache` / `hardTtl` / `softTtl` / `prewarm` / `keepWarm` / `keyFormat`), merged attribute by attribute from the nearest declaration.                                              |
 
 > [!NOTE]
 > A method may declare only one read/write/invalidate verb (`@ZetaCached`, `@ZetaPut` and `@ZetaInvalidate` are mutually exclusive), but `@ZetaInvalidate` may be repeated on the same method.
 
-### Class-level defaults and composed annotations
+### Composed annotations
 
-```java
-// class-level defaults
-@ZetaConfig(
-  cache = "products",
-  hardTtl = "300000",
-  softTtl = "15000",
-  prewarm = HeatTrigger.Option.CLUSTER,
-  keepWarm = HeatTrigger.Option.ANY,
-  keyFormat = KeyFormat.Option.PLAIN // applies only to methods inheriting this cache
-)
-public abstract class BaseProductService {}
-
-// a subclass overrides one attribute and inherits the rest
-@ZetaConfig(hardTtl = "600000")
-@Service
-public class DetailedProductService extends BaseProductService {
-
-  // a non-empty attribute overrides: "0" falls back to the global default, "-1" switches soft refresh off
-  @ZetaCached(key = "#id", hardTtl = "0", softTtl = "-1")
-  public Optional<Product> findRaw(Long id) {
-    return productRepository.findById(id); // Optional.empty() is never cached
-  }
-}
-```
-
-- **Namespace isolation rule**: when a method declares a `cache` different from the class-level `@ZetaConfig`, it does not inherit that class's `keyFormat` / `prewarm` / `keepWarm` (to avoid accidental cross-namespace reuse), but `hardTtl` / `softTtl` still apply. A class-level `@ZetaConfig` without `cache` governs every namespace in that class.
-- **Composed annotations**: `@AliasFor` can wrap business-semantic annotations with identical effect, and layers compose:
+`@AliasFor` can wrap business-semantic annotations with identical effect:
 
 ```java
 @Target(ElementType.METHOD)
@@ -426,7 +433,7 @@ public class OrderGuardService {
 }
 
 // 4. PLAIN encoding plus a self-registering background warm loader (at most one per namespace)
-@ZetaConfig(cache = "products", keyFormat = KeyFormat.Option.PLAIN)
+// configure the format once: zeta.local.key-formats.products=PLAIN
 @Service
 public class ProductWarmReadService {
 
@@ -435,6 +442,7 @@ public class ProductWarmReadService {
   // unless may only read #result, and prewarming needs a static TTL
   // a transaction or security aspect on the method logs a startup WARN; register through ZetaWarmConfigurer instead
   @ZetaCached(
+    cache = "products",
     key = "#id",
     prewarm = HeatTrigger.Option.CLUSTER,
     keepWarm = HeatTrigger.Option.ANY,
@@ -539,8 +547,8 @@ public class ConfigWriteService {
 
 Inject the `Zeta` bean to reach the full programmatic surface:
 
-- **Data plane**: `get` / `getAll`, `put` / `putAll`, `invalidate` (single or batch) / `clearPrefix` / `clearAll`, `refresh` / `refreshAll`, `peek`, `tag` / `tagAll`.
-- **Diagnostics and escape hatches**: `stats()` (L1 statistics), `detector()` (local Top-K queries), `unsafe()` (direct access to the underlying Caffeine table).
+- **Data plane**: `get` / `getAll`, `put` / `putAll`, `invalidate` (single or batch) / `clearNamespace` / `clearPrefix` / `clearAll`, `refresh` / `refreshAll`, `peek`, `tag` / `tagAll`.
+- **Diagnostics and escape hatches**: `isCacheAvailable()`, `warmPolicies()`, `stats()` (L1 statistics), `detector()` (local Top-K queries), `unsafe()` (direct access to the underlying Caffeine table).
 
 ### The `CacheLoader` SPI
 
@@ -580,11 +588,11 @@ User user = zeta.get("user:1", userLoader);
 
 **Behaviour without a registered namespace loader**:
 
-| Framework component                  | Loader registered                                           | No loader                                                         |
-| ------------------------------------ | ----------------------------------------------------------- | ----------------------------------------------------------------- |
-| `HotKeyHandler` prewarm              | Loads the missing value asynchronously on a valid HOT lease | Skips prewarming; HOT still fires `HotKeyListener`                |
-| `CacheSyncListener` (peer `REFRESH`) | Reloads asynchronously and updates L1                       | Degrades to a versioned local invalidation; the next read reloads |
-| `SyncPolicy.settle`                  | May rewrite the loaded value before it lands in L1          | Writes as-is, still subject to `isCacheable`                      |
+| Framework component                  | Loader registered                                           | No loader                                                                                                                |
+| ------------------------------------ | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `HotKeyHandler` prewarm              | Loads the missing value asynchronously on a valid HOT lease | Skips prewarming; HOT still fires `HotKeyListener`                                                                       |
+| `CacheSyncListener` (peer `REFRESH`) | Reloads asynchronously and updates L1                       | Degrades to a versioned local invalidation (unless `fallbackLoader` is set); the next read reloads                       |
+| `SyncPolicy.settle`                  | May rewrite the loaded value before it lands in L1          | Not reached without a loader (`VALUE_NOT_FOUND` invalidates first); under `fallbackLoader`, writes as-is (`isCacheable`) |
 
 ### Programmatic warming (`ZetaWarmConfigurer`)
 
@@ -598,9 +606,9 @@ public class WarmConfiguration {
   ZetaWarmConfigurer warmConfig(UserRepository userRepo, QuoteFeed quoteFeed, GenericSource fallbackSource) {
     return (registry) -> {
       // 1. typed namespace: the framework decodes the physical key back to the key type, so the loader takes Long
+      // (key format comes from zeta.local.key-formats.<name>, defaulting to zeta.local.key-format = TYPED)
       registry
         .namespace("users", Long.class)
-        .format(KeyFormat.PLAIN) // omit to inherit the annotation or the global default; a conflict fails startup
         .cacheLoader(
           new CacheLoader<Long, User>() {
             @Override
@@ -619,9 +627,9 @@ public class WarmConfiguration {
         .register();
 
       // 2. raw-key namespace: the loader receives the whole physical key, for custom parsing or PLAIN multi-shape keys
+      // with zeta.local.key-formats.quotes=PLAIN, physical keys use the "quotes:" prefix
       registry
         .namespaceRaw("quotes")
-        .format(KeyFormat.PLAIN)
         .loader((physicalKey) -> quoteFeed.snapshot(physicalKey.substring("quotes:".length())))
         .prewarm(HeatTrigger.ANY)
         .keepWarm(HeatTrigger.CLUSTER)
@@ -641,7 +649,7 @@ public class WarmConfiguration {
 | `.fallbackLoader(loader)`   | Full physical key               | Namespaces outside the registry, e.g. dynamic tenant prefixes |
 
 > [!IMPORTANT]
-> `.loader(Function)` and `.cacheLoader(CacheLoader)` are alternatives; each namespace binds at most one loader (and that is mutually exclusive with `@ZetaCached(selfWarmLoader = true)`). A duplicate registration or a `format` conflict fails startup.
+> `.loader(Function)` and `.cacheLoader(CacheLoader)` are alternatives; each namespace binds at most one loader (and that is mutually exclusive with `@ZetaCached(selfWarmLoader = true)`). Key formats are declared solely via `zeta.local.key-formats.<name>`; a duplicate namespace registration fails startup.
 
 ## Extension points and event listeners
 
@@ -719,17 +727,17 @@ public class ZetaObserverConfiguration {
 
 **Callback timing cheat sheet**:
 
-| Extension        | Callback                          | Trigger and enum values                                                                                                                                                                                       |
-| ---------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HotKeyListener` | `onHot(decision, newlyHot)`       | A valid HOT lease was granted (`newlyHot` is `false` for a renewal broadcast)                                                                                                                                 |
-| `HotKeyListener` | `onCool(lease, reason)`           | A live HOT lease ended: `COOL`, `INCARNATION_DEAD`, `EVICTED`                                                                                                                                                 |
-| `HotKeyListener` | `onHotSkipped(decision, reason)`  | HOT refused: `VERSION_STALE`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                 |
-| `HotKeyListener` | `onCoolSkipped(decision, reason)` | COOL refused: `VERSION_STALE`, `GHOST_COOL`, `COVERED_BY_NEWER_DECISION`                                                                                                                                      |
-| `SyncHook`       | `afterValueApplied`               | A peer `REFRESH` reloaded successfully and wrote L1                                                                                                                                                           |
-| `SyncHook`       | `afterValueDegraded`              | A value sync degraded to a local invalidation: `VALUE_NOT_FOUND`, `VALUE_DECLINED_BY_LOADER`, `DEGRADED_TO_INVALIDATE`, `ABSENT_NOT_PREWARMABLE`, `TTL_NOT_PREWARMABLE`, `REFRESH_REJECTED`, `REFRESH_FAILED` |
-| `SyncHook`       | `afterInvalidate`                 | A peer `INVALIDATE` was applied                                                                                                                                                                               |
-| `SyncHook`       | `afterClear`                      | A merged clear scan finished                                                                                                                                                                                  |
-| `SyncHook`       | `onSkipped`                       | A sync event had no effect: `VERSION_STALE`, `INVALIDATION_TOMBSTONE`, `COVERED_BY_NEWER_EVENT`, `POLICY_REJECTED`, `POLICY_FAILED`                                                                           |
+| Extension        | Callback                          | Trigger and enum values                                                                                                                                                                                                                                        |
+| ---------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyListener` | `onHot(decision, newlyHot)`       | A valid HOT lease was granted (`newlyHot` is `false` for a renewal broadcast)                                                                                                                                                                                  |
+| `HotKeyListener` | `onCool(lease, reason)`           | A live HOT lease ended: `COOL`, `INCARNATION_DEAD`, `EVICTED`                                                                                                                                                                                                  |
+| `HotKeyListener` | `onHotSkipped(decision, reason)`  | HOT refused: `VERSION_STALE`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                                                                  |
+| `HotKeyListener` | `onCoolSkipped(decision, reason)` | COOL refused: `VERSION_STALE`, `GHOST_COOL`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                                                   |
+| `SyncHook`       | `afterValueApplied`               | A peer `REFRESH` reloaded successfully and wrote L1                                                                                                                                                                                                            |
+| `SyncHook`       | `afterValueDegraded`              | A value sync degraded to a local invalidation: `VALUE_NOT_FOUND`, `VALUE_DECLINED_BY_LOADER`, `DEGRADED_TO_INVALIDATE`, `ABSENT_NOT_PREWARMABLE`, `TTL_NOT_PREWARMABLE`, `REFRESH_REJECTED`, `REFRESH_SUPPRESSED_BREAKER`, `REFRESH_TIMEOUT`, `REFRESH_FAILED` |
+| `SyncHook`       | `afterInvalidate`                 | A peer `INVALIDATE` was applied                                                                                                                                                                                                                                |
+| `SyncHook`       | `afterClear`                      | A merged clear scan finished                                                                                                                                                                                                                                   |
+| `SyncHook`       | `onSkipped`                       | A sync event had no effect: `VERSION_STALE`, `INVALIDATION_TOMBSTONE`, `COVERED_BY_NEWER_EVENT`, `POLICY_REJECTED`, `POLICY_FAILED`                                                                                                                            |
 
 ---
 

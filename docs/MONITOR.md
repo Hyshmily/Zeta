@@ -116,6 +116,7 @@ The structure below assumes every plane is enabled; a disabled component's secti
 ```jsonc
 {
   "instanceId": "a1b2c3d4", // zeta.local.instance-id (or its derived value)
+  "nodeId": 412, // 10-bit dataVersion node id (0..1023)
   "jvmId": 7263819201938475, // process-wide random JVM identifier
   "local": {
     "topK": [{ "key": "cache:shop:17", "count": 1523 }], // local HeavyKeeper ranking; a token when zeta.monitor.redact-keys=true
@@ -152,6 +153,7 @@ The structure below assumes every plane is enabled; a disabled component's secti
 | Field        | Meaning                                                                                                   | Related configuration                            |
 | ------------ | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
 | `instanceId` | Instance identity used for session naming and version-stamp derivation; follows `zeta.local.instance-id`. | [§1](CONFIG.md#1-deployment-and-tenant-identity) |
+| `nodeId`     | 10-bit `dataVersion` node identifier (`0..1023`), explicit or CRC32-derived from `instanceId`.            | [§1](CONFIG.md#1-deployment-and-tenant-identity) |
 | `jvmId`      | Process-wide random identifier, regenerated on every restart.                                             | —                                                |
 
 **`local`: local detection, cache and loading**
@@ -390,19 +392,19 @@ Zeta uses Micrometer's standard `cache.*` namespace rather than `zeta.l1.*`. Bec
 
 ### 5.4 Reporting and adaptive tuning
 
-| Meter                                      | Type            | Meaning                                                                                               |
-| ------------------------------------------ | --------------- | ----------------------------------------------------------------------------------------------------- |
-| `zeta.reporter.queue.depth`                | Gauge           | Batches waiting in the report dispatch queue (`-1` when the dispatcher is not started)                |
-| `zeta.reporter.queue.dropped.total`        | FunctionCounter | Cumulative batches dropped by a full queue, shutdown withdrawal or a failed health probe              |
-| `zeta.reporter.publish.failed.total`       | FunctionCounter | Cumulative batches whose transport publish threw                                                      |
-| `zeta.reporter.queue.expired.dead.total`   | FunctionCounter | Cumulative batches expired because their target Worker was gone                                       |
-| `zeta.reporter.queue.expired.stale.total`  | FunctionCounter | Cumulative batches expired after waiting more than 5 s in the queue                                   |
-| `zeta.reporter.pending.keys`               | Gauge           | Keys buffered in the shared access counter                                                            |
-| `zeta.reporter.feedloop.interval`          | Gauge           | Tuned base interval (ms); in `shadow` mode the suggested value (registered only when `tuning != off`) |
-| `zeta.reporter.feedloop.score`             | Gauge           | Tuner score in basis points (`10000` means exactly on the target batch size)                          |
-| `zeta.reporter.feedloop.batch`             | Gauge           | Projected keys per batch at the current interval                                                      |
-| `zeta.stall.broadcast.storm.stopped.total` | FunctionCounter | Refresh/write broadcasts lost to a transport error or a saturated send pool                           |
-| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | `INVALIDATE`-family messages that never reached the publisher — publisher failure or, without a fallback, a refusing send pool (messages, not keys) |
+| Meter                                      | Type            | Meaning                                                                                                                              |
+| ------------------------------------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `zeta.reporter.queue.depth`                | Gauge           | Batches waiting in the report dispatch queue (`-1` when the dispatcher is not started)                                               |
+| `zeta.reporter.queue.dropped.total`        | FunctionCounter | Cumulative batches dropped by a full queue, shutdown withdrawal or a failed health probe                                             |
+| `zeta.reporter.publish.failed.total`       | FunctionCounter | Cumulative batches whose transport publish threw                                                                                     |
+| `zeta.reporter.queue.expired.dead.total`   | FunctionCounter | Cumulative batches expired because their target Worker was gone                                                                      |
+| `zeta.reporter.queue.expired.stale.total`  | FunctionCounter | Cumulative batches expired after waiting more than 5 s in the queue                                                                  |
+| `zeta.reporter.pending.keys`               | Gauge           | Keys buffered in the shared access counter                                                                                           |
+| `zeta.reporter.feedloop.interval`          | Gauge           | Tuned base interval (ms); in `shadow` mode the suggested value (registered only when `tuning != off`)                                |
+| `zeta.reporter.feedloop.score`             | Gauge           | Tuner score in basis points (`10000` means exactly on the target batch size)                                                         |
+| `zeta.reporter.feedloop.batch`             | Gauge           | Projected keys per batch at the current interval                                                                                     |
+| `zeta.stall.broadcast.storm.stopped.total` | FunctionCounter | Refresh broadcasts lost to buffer saturation, a refusing send pool or a transport error                                              |
+| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | `INVALIDATE`-family messages whose publisher failed or returned `false` (a refusing send pool falls back inline; messages, not keys) |
 
 ### 5.5 Refresh, clock skew and multi-node sync
 
@@ -418,28 +420,29 @@ Zeta uses Micrometer's standard `cache.*` namespace rather than `zeta.l1.*`. Bec
 
 ### 5.6 Worker detection and broadcast plane
 
-| Meter                                                 | Type                   | Meaning                                                                                                                                         |
-| ----------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.worker.alive`                                   | Gauge                  | `1` when cluster heartbeats are healthy (read from the App side)                                                                                |
-| `zeta.worker.detector.keys`                           | Gauge                  | Keys currently holding a live sliding window                                                                                                    |
-| `zeta.worker.detector.capacity.evictions`             | FunctionCounter        | Idle windows actually reclaimed by sampling at the `max-tracked-keys` cap                                                                       |
-| `zeta.worker.detector.capacity.rejections`            | FunctionCounter        | New-key admissions refused by the hard headroom or the 50 ms saturation window                                                                  |
-| `zeta.worker.hot.active`                              | Gauge                  | Keys currently holding a HOT seat                                                                                                               |
-| `zeta.worker.hot.capacity`                            | Gauge                  | HOT seat capacity (`detection.limits.max-active-hot-keys`)                                                                                      |
-| `zeta.worker.hot.rejected`                            | FunctionCounter        | Promotions refused because every seat was taken                                                                                                 |
-| `zeta.worker.hot.aborted`                             | Counter                | Promotions withdrawn because the HOT decision never reached the transport (the seat was returned)                                               |
-| `zeta.worker.decisions.hot` / `.cool`                 | Counter                | HOT / COOL decisions handed to the transport without an exception                                                                               |
-| `zeta.worker.decisions.dropped`                       | Counter (tag `type`)   | Decisions that entered delivery but never reached the transport (publish failure, full queue, drain error, shutdown)                            |
-| `zeta.worker.decisions.elided`                        | Counter (tag `type`)   | Decisions elided in memory because nothing would change (a 100 ms same-kind debounce or an accepted-version replay; a new COOL is never elided) |
-| `zeta.worker.decisions.superseded`                    | Counter (tag `type`)   | Older decisions displaced by a newer version, or dropped because the registry no longer holds that HOT promotion                                |
-| `zeta.worker.decisions.expired`                       | Counter (tag `type`)   | Decisions queued longer than `max-decision-age-ms` and dropped as expired                                                                       |
-| `zeta.worker.broadcast.hot.depth` / `.cool.depth`     | Gauge                  | Current depth of the pending HOT / COOL queues                                                                                                  |
-| `zeta.worker.cooling.scheduled`                       | Gauge                  | Checks currently linked in the cool-down wheels                                                                                                 |
-| `zeta.worker.cooling.lateness`                        | Timer                  | Processing delay of a wheel-fired due cool-down check                                                                                           |
-| `zeta.worker.cooling.recheck`                         | Counter                | `LOW_QPS` re-checks whose window was still at or above the cool band (not counted for `EXPIRE`)                                                 |
-| `zeta.worker.cooling.reason`                          | Counter (tag `reason`) | Cool-downs by trigger, with two pre-registered series: `low_qps` and `expire`                                                                   |
-| `zeta.worker.rule.matches` / `.promotions` / `.cools` | Counter (tag `rule`)   | Per-rule matched reports, promotions and cool-downs (pre-registered with the effective rules and unregistered when a rule is removed)           |
-| `zeta.worker.reports.epoch.dropped`                   | Counter                | Report batches dropped by the incarnation fence                                                                                                 |
-| `zeta.worker.reports.stale.dropped`                   | Counter                | Report batches dropped by the optional staleness filter                                                                                         |
-| `zeta.worker.detection.disabled.dropped`              | Counter                | Reports skipped while `detection.enabled=false`                                                                                                 |
-| `zeta.worker.report.eval`                             | Timer                  | Per-batch evaluation latency (monotonic-nanosecond precision; an all-malformed batch never enters the pipeline and is not sampled)              |
+| Meter                                                 | Type                         | Meaning                                                                                                                                         |
+| ----------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.worker.alive`                                   | Gauge                        | `1` when cluster heartbeats are healthy (read from the App side)                                                                                |
+| `zeta.worker.detector.keys`                           | Gauge                        | Keys currently holding a live sliding window                                                                                                    |
+| `zeta.worker.detector.capacity.evictions`             | FunctionCounter              | Idle windows actually reclaimed by sampling at the `max-tracked-keys` cap                                                                       |
+| `zeta.worker.detector.capacity.rejections`            | FunctionCounter              | New-key admissions refused at the `max-tracked-keys` cap (open 50 ms saturation window, contended sampling pass, or empty pass)                 |
+| `zeta.worker.hot.active`                              | Gauge                        | Keys currently holding a HOT seat                                                                                                               |
+| `zeta.worker.hot.capacity`                            | Gauge                        | HOT seat capacity (`detection.limits.max-active-hot-keys`)                                                                                      |
+| `zeta.worker.hot.rejected`                            | FunctionCounter              | Promotions refused because every seat was taken                                                                                                 |
+| `zeta.worker.hot.aborted`                             | Counter                      | Promotions withdrawn because the HOT decision reached no App session (send failure, no session, expiry, supersede; the seat was returned)       |
+| `zeta.worker.decisions.hot` / `.cool`                 | Counter                      | HOT / COOL decisions at least one App session accepted                                                                                          |
+| `zeta.worker.decisions.undelivered`                   | Counter (tag `type`)         | Decisions the transport accepted for no session (no connected App, or every session queue full); the cluster's state did not change             |
+| `zeta.worker.decisions.dropped`                       | Counter (tag `type`)         | Decisions that entered delivery but never reached the transport (publish failure, full queue, drain error, shutdown)                            |
+| `zeta.worker.decisions.elided`                        | Counter (tag `type`)         | Decisions elided in memory because nothing would change (a 100 ms same-kind debounce or an accepted-version replay; a new COOL is never elided) |
+| `zeta.worker.decisions.superseded`                    | Counter (tag `type`)         | Older decisions displaced by a newer version, or dropped because the registry no longer holds that HOT promotion                                |
+| `zeta.worker.decisions.expired`                       | Counter (tag `type`)         | Decisions queued longer than `max-decision-age-ms` and dropped as expired                                                                       |
+| `zeta.worker.broadcast.hot.depth` / `.cool.depth`     | Gauge                        | Current depth of the pending HOT / COOL queues                                                                                                  |
+| `zeta.worker.cooling.scheduled`                       | Gauge                        | Checks currently linked in the cool-down wheels                                                                                                 |
+| `zeta.worker.cooling.lateness`                        | Timer                        | Processing delay of a wheel-fired due cool-down check                                                                                           |
+| `zeta.worker.cooling.recheck`                         | Counter                      | `LOW_QPS` re-checks whose window was still at or above the cool band (not counted for `EXPIRE`)                                                 |
+| `zeta.worker.cooling.reason`                          | Counter (tag `reason`)       | Cool-downs by trigger, with two pre-registered series: `low_qps` and `expire`                                                                   |
+| `zeta.worker.rule.matches` / `.promotions` / `.cools` | FunctionCounter (tag `rule`) | Per-rule matched reports, promotions and cool-downs (pre-registered once at startup from the immutable rule set)                                |
+| `zeta.worker.reports.epoch.dropped`                   | Counter                      | Report batches dropped by the incarnation fence                                                                                                 |
+| `zeta.worker.reports.stale.dropped`                   | Counter                      | Report batches dropped by the optional staleness filter                                                                                         |
+| `zeta.worker.detection.disabled.dropped`              | Counter                      | Reports skipped while `detection.enabled=false`                                                                                                 |
+| `zeta.worker.report.eval`                             | Timer                        | Per-batch evaluation latency (monotonic-nanosecond precision; an all-malformed batch never enters the pipeline and is not sampled)              |

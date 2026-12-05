@@ -24,6 +24,19 @@
 > [!NOTE]
 > Zeta `2.0.0` 要求 **Java 17+** 与 **Spring Boot 3.5.x**。
 
+## 目录
+
+- [核心特性](#核心特性)
+- [核心机制与性能基准](#核心机制与性能基准)
+- [快速开始](#快速开始)
+- [声明式注解](#声明式注解)
+- [编程式 API 与数据加载器](#编程式-api-与数据加载器)
+- [扩展点与事件监听](#扩展点与事件监听)
+- [监控与文档导航](#监控与文档导航)
+- [致谢与许可](#致谢与许可)
+- [配置参考（CONFIG.zh.md）](docs/CONFIG.zh.md)
+- [监控指南（MONITOR.zh.md）](docs/MONITOR.zh.md)
+
 ## 核心特性
 
 - **零外部中间件依赖**：单机模式开箱即用；集群模式仅需部署无状态/轻量有状态的 Worker 节点，App 与 Worker 通过 gRPC 双向流直连通信。
@@ -52,7 +65,7 @@ Product cached = zeta.peek("product:123");
 ```
 
 - **本地层（默认开启）**：每个实例运行 HeavyKeeper Top-K 草图。进入 Top-K 即标记为**本地热（Local-Hot）**，可作为本地预热/续鲜（Keep-Warm）的触发依据并输出可观测数据，但**绝不改写业务声明的 TTL**。读未命中自动通过 SingleFlight 合并并发请求；软过期后台刷新默认关闭。
-- **集群层（按需开启）**：各实例将访问计数按一致性哈希环经 gRPC 流上报至对应 Worker。Worker 为每个 Key 维护滑动窗口；阈值以 **QPS** 声明（`hot-qps` / `cool-qps`），启动时按实际生效窗口换算为窗口计数，再与窗口访问和比对（规则按 `priority` 降序，其次按类型特异性 `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX` 匹配）。`HOT` / `COOL` 决策沿同一双向流广播回该租户下的全部应用实例。
+- **集群层（按需开启）**：各实例将访问计数按一致性哈希环经 gRPC 流上报至对应 Worker。Worker 为每个 Key 维护滑动窗口；阈值以 **QPS** 声明（`hot-qps` / `cool-qps`），启动时按实际生效窗口换算为窗口计数，再与窗口访问和比对（规则按 `priority` 降序，其次按类型特异性 `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX` 匹配）。`HOT` / `COOL` 决策沿同一双向流广播回该租户下的全部应用实例；新建立连接的实例（扩容 Pod、断线重连）会立即收到 Worker 当前的 HOT 集合，而不必等待下一次状态变化。
 
 ### 多节点缓存一致性
 
@@ -65,7 +78,9 @@ Zeta 借鉴数据库日志复制思路，借助 App 与 Worker 之间的双向�
 
 ### 性能基准
 
-**本地热路径吞吐**（`HotHitBenchmark`，Intel Ultra 9 285H，JDK 26）：
+#### 更快：本地热路径吞吐
+
+`HotHitBenchmark`，Intel Ultra 9 285H，JDK 26：
 
 | 操作场景                        | 吞吐量          | 单次耗时   | 路径说明                         |
 | ------------------------------- | --------------- | ---------- | -------------------------------- |
@@ -74,7 +89,9 @@ Zeta 借鉴数据库日志复制思路，借助 App 与 Worker 之间的双向�
 | `get`（L1 命中，8 线程聚合）    | **~99M ops/s**  | 80.8 ns/op | 完整热路径（含 TopK + Reporter） |
 | `get`（L1 命中，1KB String 值） | **~39M ops/s**  | 25.9 ns/op | 完整热路径                       |
 
-**集群控制面与同步延迟**（单机 2 App + 2 Worker，loopback，2 ms 轮询，单位：ms）：
+#### 延迟更低：集群控制面
+
+单机 2 App + 2 Worker，loopback，2 ms 轮询，单位：ms：
 
 <p align="left">
   <img src="docs/img/zeta_cluster_latency.png" alt="直连 gRPC 控制面的端到端传播延迟：同步写到对端失效 p50 7 ms / p99 18 ms，REFRESH 到对端回源写入 p50 28 ms / p99 58 ms，流量突发到双 App 获得 HOT 租约 p50 77 ms / p99 122 ms" width="820">
@@ -85,6 +102,22 @@ Zeta 借鉴数据库日志复制思路，借助 App 与 Worker 之间的双向�
 | 流量突发 → 双 App 均获得 HOT 租约 |          8 |  77 | 122 | 122 | 122 |
 | 同步写 → 对端本地副本失效         |         20 |   7 |  17 |  18 |  18 |
 | `REFRESH` → 对端回源写入完成      |         20 |  28 |  45 |  58 |  58 |
+
+#### 更轻：内存与 GC
+
+3 分钟分阶段 + 30 分钟 soak（1,000 新建 key/s + 1,000 读/s，16 万跟踪 key），JDK 21，G1，App 256 MB / Worker 512 MB：
+
+| 指标                             |                         App |                Worker |
+| -------------------------------- | --------------------------: | --------------------: |
+| Zeta 类实例（idle）              |                     0.11 MB |               0.03 MB |
+| 每缓存条                         |                0.33–0.45 KB |                     — |
+| 每跟踪 key（12/76/268 字符）     |                           — | 0.14 / 0.16 / 0.36 KB |
+| 10k 条 / 60k key                 |                     +3–4 MB |               +7.3 MB |
+| 30 分钟 live set                 |              33.3 → 33.5 MB | 47.0 / 50.3 / 77.4 MB |
+| young GC（30 分钟，~1.6k ops/s） | 29–30 次/分，p99 2.1–2.8 ms |     每 10 分钟 0–1 次 |
+| JVM CPU（30 分钟，~1.6k ops/s）  |              0.37–0.44 core |        0.02–0.04 core |
+
+<small>阶段末 full GC 后的 live set；full GC 为诊断操作。第一行仅统计 Zeta 类实例（key 字符串/数组归 JDK）。窗口 1 s / 16 slices，保留 3 分钟，16 万跟踪 key。</small>
 
 ## 快速开始
 
@@ -113,6 +146,7 @@ zeta:
     hard-ttl-ms: 300000 # 硬过期时间（默认 5 分钟；Long.MAX_VALUE 表示永不过期）
     soft-ttl-ms: 0 # 软过期后台刷新（0 或 -1 均表示默认关闭）
     key-format: TYPED # 物理 Key 编码格式：TYPED（防碰撞）| PLAIN（cache:value）
+    key-formats: {} # 按命名空间覆盖，例如 {products: PLAIN}
     warm:
       enabled: true # 预热与续鲜总开关
       prewarm:
@@ -122,7 +156,7 @@ zeta:
 ```
 
 > [!TIP]
-> `zeta.report.enabled` 默认为 `false`。需要把访问计数送入 Worker 集群时显式设置 `zeta.report.enabled=true`；上报器还依赖传输层提供的 `ReportSink`，只引入 `zeta`（未引入 `zeta-transport-grpc`）时不存在该通道，上报器与哈希环都不会创建，访问计数只送本地 HeavyKeeper。
+> `zeta.report.enabled` 默认为 `false`（因此默认也不会创建上报器与一致性哈希环）。需要把访问计数送入 Worker 集群时显式设置 `zeta.report.enabled=true`；上报器还依赖传输层提供的 `ReportSink`，只引入 `zeta`（未引入 `zeta-transport-grpc`）时不存在该通道，不会创建上报器，访问计数只送本地 HeavyKeeper。
 
 如需暴露运行时诊断端点，引入 `spring-boot-starter-actuator` 并放开端点：
 
@@ -230,7 +264,7 @@ docker run -d --name zeta-worker \
 ```
 
 > [!WARNING]
-> 生产环境务必显式配置稳定的 `ZETA_WORKER_NODE_ID` 并挂载持久卷保存 `epoch` 文件。若未指定节点 ID，Worker 会依次回退尝试 `INSTANCE_ID`、`zeta.local.instance-id`，最终每次重启随机生成，导致静态配置的 App 无法匹配且重启代际（Epoch）持久化失效。
+> 生产环境务必显式配置稳定的 `ZETA_WORKER_NODE_ID` 并挂载持久卷保存 `epoch` 文件。若未指定节点 ID，Worker 会回退尝试 `INSTANCE_ID`，最终每次重启随机生成，导致静态配置的 App 无法匹配且重启代际（Epoch）持久化失效。
 
 #### 方式 C：Kubernetes StatefulSet
 
@@ -327,40 +361,13 @@ Zeta 提供与 Spring Cache 风格贴近、但语义更严谨的声明式注解�
 | `@ZetaCached`     | 方法、注解类型           | 读穿透：命中直接返回，未命中执行一次并缓存非 `null` 结果。`condition` 在 Key 解析前生效；`Optional<T>` 自动拆包存储领域值。                     |
 | `@ZetaPut`        | 方法、注解类型           | 写穿透：先执行方法体再缓存非 `null` 结果。支持在 Key 中引用 `#result`（方法体返回后求值）；默认开启 `sync = true` 向对端广播失效。              |
 | `@ZetaInvalidate` | 方法、注解类型（可重复） | 缓存失效：默认方法体返回后执行（可用 `#result`）；`beforeInvocation = true` 改为前置失效。支持 `eachKey` 批量展开与 `allEntries` 清空命名空间。 |
-| `@ZetaConfig`     | 类、注解类型             | 类级公共默认值（`cache` / `hardTtl` / `softTtl` / `prewarm` / `keepWarm` / `keyFormat`），按就近原则逐属性继承合并。                            |
 
 > [!NOTE]
 > 单个方法上只能声明一种读/写/失效动词（`@ZetaCached`、`@ZetaPut`、`@ZetaInvalidate` 互斥），但 `@ZetaInvalidate` 可在同一方法上重复声明多个。
 
-### 类级默认配置与组合注解
+### 组合注解
 
-```java
-// 类级默认配置
-@ZetaConfig(
-  cache = "products",
-  hardTtl = "300000",
-  softTtl = "15000",
-  prewarm = HeatTrigger.Option.CLUSTER,
-  keepWarm = HeatTrigger.Option.ANY,
-  keyFormat = KeyFormat.Option.PLAIN // 仅对继承本类 cache 的方法生效
-)
-public abstract class BaseProductService {}
-
-// 子类按属性覆盖：仅修改 hardTtl，其余属性继承父类
-@ZetaConfig(hardTtl = "600000")
-@Service
-public class DetailedProductService extends BaseProductService {
-
-  // 非空即覆盖："0" 回退至全局默认，"-1" 显式关闭软刷新；均不再继承类级值
-  @ZetaCached(key = "#id", hardTtl = "0", softTtl = "-1")
-  public Optional<Product> findRaw(Long id) {
-    return productRepository.findById(id); // Optional.empty() 永不缓存
-  }
-}
-```
-
-- **命名空间隔离规则**：当方法指定了与类级 `@ZetaConfig` 不同的 `cache` 时，不会继承该类的 `keyFormat` / `prewarm` / `keepWarm`（避免跨命名空间误复用），但 `hardTtl` / `softTtl` 仍会继承。若类级 `@ZetaConfig` 未声明 `cache`，则其配置对该类下所有命名空间均生效。
-- **组合注解**：支持使用 `@AliasFor` 封装业务语义注解，效果与直接标注等价，且支持多层叠加：
+支持使用 `@AliasFor` 封装业务语义注解，效果与直接标注等价：
 
 ```java
 @Target(ElementType.METHOD)
@@ -425,7 +432,7 @@ public class OrderGuardService {
 }
 
 // 4. PLAIN 编码 + 自注册后台预热 Loader（同一命名空间至多声明一个）
-@ZetaConfig(cache = "products", keyFormat = KeyFormat.Option.PLAIN)
+// 格式只需配置一次：zeta.local.key-formats.products=PLAIN
 @Service
 public class ProductWarmReadService {
 
@@ -433,6 +440,7 @@ public class ProductWarmReadService {
   // 约束：Key 必须可逆（无参常量 / 单标量参数）、禁止配置 condition、unless 仅允许读取 #result、预热需静态 TTL
   // 若方法上存在事务或安全切面，启动期会输出 WARN 提示，此类场景建议改用 ZetaWarmConfigurer 注册
   @ZetaCached(
+    cache = "products",
     key = "#id",
     prewarm = HeatTrigger.Option.CLUSTER,
     keepWarm = HeatTrigger.Option.ANY,
@@ -537,8 +545,8 @@ public class ConfigWriteService {
 
 注入 `Zeta` Bean 即可调用完整编程式接口：
 
-- **数据面**：`get` / `getAll`、`put` / `putAll`、`invalidate`（单个或批量）/ `clearPrefix` / `clearAll`、`refresh` / `refreshAll`、`peek`、`tag` / `tagAll`。
-- **诊断与底层逃生口**：`stats()`（L1 统计）、`detector()`（本地 Top-K 查询）、`unsafe()`（直访底层 Caffeine 表）。
+- **数据面**：`get` / `getAll`、`put` / `putAll`、`invalidate`（单个或批量）/ `clearNamespace` / `clearPrefix` / `clearAll`、`refresh` / `refreshAll`、`peek`、`tag` / `tagAll`。
+- **诊断与底层逃生口**：`isCacheAvailable()`、`warmPolicies()`、`stats()`（L1 统计）、`detector()`（本地 Top-K 查询）、`unsafe()`（直访底层 Caffeine 表）。
 
 ### `CacheLoader` SPI
 
@@ -577,11 +585,11 @@ User user = zeta.get("user:1", userLoader);
 
 **当未注册命名空间 Loader 时的降级行为**：
 
-| 框架组件                              | 已注册 Loader                 | 未注册 Loader                             |
-| ------------------------------------- | ----------------------------- | ----------------------------------------- |
-| `HotKeyHandler` 预热                  | 在有效 HOT 租约上异步加载缺值 | 跳过预热；HOT 仍正常触发 `HotKeyListener` |
-| `CacheSyncListener`（对端 `REFRESH`） | 异步回源并更新 L1             | 降级为按版本本地失效，下次读取时回源      |
-| `SyncPolicy.settle`                   | 可改写回源结果后再落 L1       | 按原样写入，仍受 `isCacheable` 约束       |
+| 框架组件                              | 已注册 Loader                 | 未注册 Loader                                                                                                                      |
+| ------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyHandler` 预热                  | 在有效 HOT 租约上异步加载缺值 | 跳过预热；HOT 仍正常触发 `HotKeyListener`                                                                                          |
+| `CacheSyncListener`（对端 `REFRESH`） | 异步回源并更新 L1             | 降级为按版本本地失效（除非配置了全局 `fallbackLoader`），下次读取时回源                                                            |
+| `SyncPolicy.settle`                   | 可改写回源结果后再落 L1       | 不会进入此步骤（未配任何 Loader 时直接按 `VALUE_NOT_FOUND` 失效）；若命中 `fallbackLoader` 则按原样写入（仍受 `isCacheable` 约束） |
 
 ### 编程式预热注册（`ZetaWarmConfigurer`）
 
@@ -595,9 +603,9 @@ public class WarmConfiguration {
   ZetaWarmConfigurer warmConfig(UserRepository userRepo, QuoteFeed quoteFeed, GenericSource fallbackSource) {
     return (registry) -> {
       // 1. 类型化命名空间：框架自动按 Key 类型反解物理 Key，Loader 直接接收 Long
+      // Key 格式由配置 zeta.local.key-formats.<name> 指定，未配置时使用全局默认（TYPED）
       registry
         .namespace("users", Long.class)
-        .format(KeyFormat.PLAIN) // 省略时继承注解或全局默认；若与注解冲突则启动失败
         .cacheLoader(
           new CacheLoader<Long, User>() {
             @Override
@@ -616,9 +624,9 @@ public class WarmConfiguration {
         .register();
 
       // 2. 原始 Key 命名空间：Loader 直接接收完整物理 Key，适合自定义解析或 PLAIN 多形态 Key
+      // 若配置 zeta.local.key-formats.quotes=PLAIN，则物理 Key 以 "quotes:" 开头
       registry
         .namespaceRaw("quotes")
-        .format(KeyFormat.PLAIN)
         .loader((physicalKey) -> quoteFeed.snapshot(physicalKey.substring("quotes:".length())))
         .prewarm(HeatTrigger.ANY)
         .keepWarm(HeatTrigger.CLUSTER)
@@ -638,7 +646,7 @@ public class WarmConfiguration {
 | `.fallbackLoader(loader)`   | 完整物理 Key           | 动态多租户前缀等未注册命名空间                  |
 
 > [!IMPORTANT]
-> `.loader(Function)` 与 `.cacheLoader(CacheLoader)` 二选一；每个命名空间至多绑定一个 Loader（与 `@ZetaCached(selfWarmLoader = true)` 互斥），重复注册或 `format` 冲突均会在启动期直接报错。
+> `.loader(Function)` 与 `.cacheLoader(CacheLoader)` 二选一；每个命名空间至多绑定一个 Loader（与 `@ZetaCached(selfWarmLoader = true)` 互斥）。Key 格式统一由 `zeta.local.key-formats.<name>` 声明，重复注册同一命名空间会在启动期直接报错。
 
 ## 扩展点与事件监听
 
@@ -716,17 +724,17 @@ public class ZetaObserverConfiguration {
 
 **回调触发时机速查**：
 
-| 扩展接口         | 回调方法                          | 触发条件与枚举值                                                                                                                                                                     |
-| ---------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `HotKeyListener` | `onHot(decision, newlyHot)`       | 有效 HOT 租约授予（重复续租广播时 `newlyHot` 为 `false`）                                                                                                                            |
-| `HotKeyListener` | `onCool(lease, reason)`           | 活跃 HOT 租约终止：`COOL`、`INCARNATION_DEAD`、`EVICTED`                                                                                                                             |
-| `HotKeyListener` | `onHotSkipped(decision, reason)`  | HOT 被拒绝：`VERSION_STALE`、`COVERED_BY_NEWER_DECISION`、`INCARNATION_DEAD`                                                                                                         |
-| `HotKeyListener` | `onCoolSkipped(decision, reason)` | COOL 被拒绝：`VERSION_STALE`、`GHOST_COOL`、`COVERED_BY_NEWER_DECISION`                                                                                                              |
-| `SyncHook`       | `afterValueApplied`               | 对端 `REFRESH` 回源成功并写入 L1                                                                                                                                                     |
-| `SyncHook`       | `afterValueDegraded`              | 值同步降级为本地失效：`VALUE_NOT_FOUND`、`VALUE_DECLINED_BY_LOADER`、`DEGRADED_TO_INVALIDATE`、`ABSENT_NOT_PREWARMABLE`、`TTL_NOT_PREWARMABLE`、`REFRESH_REJECTED`、`REFRESH_FAILED` |
-| `SyncHook`       | `afterInvalidate`                 | 对端 `INVALIDATE` 已应用                                                                                                                                                             |
-| `SyncHook`       | `afterClear`                      | 批量 clear 合并扫描完成                                                                                                                                                              |
-| `SyncHook`       | `onSkipped`                       | 同步事件未生效：`VERSION_STALE`、`INVALIDATION_TOMBSTONE`、`COVERED_BY_NEWER_EVENT`、`POLICY_REJECTED`、`POLICY_FAILED`                                                              |
+| 扩展接口         | 回调方法                          | 触发条件与枚举值                                                                                                                                                                                                                      |
+| ---------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyListener` | `onHot(decision, newlyHot)`       | 有效 HOT 租约授予（重复续租广播时 `newlyHot` 为 `false`）                                                                                                                                                                             |
+| `HotKeyListener` | `onCool(lease, reason)`           | 活跃 HOT 租约终止：`COOL`、`INCARNATION_DEAD`、`EVICTED`                                                                                                                                                                              |
+| `HotKeyListener` | `onHotSkipped(decision, reason)`  | HOT 被拒绝：`VERSION_STALE`、`COVERED_BY_NEWER_DECISION`、`INCARNATION_DEAD`                                                                                                                                                          |
+| `HotKeyListener` | `onCoolSkipped(decision, reason)` | COOL 被拒绝：`VERSION_STALE`、`GHOST_COOL`、`COVERED_BY_NEWER_DECISION`、`INCARNATION_DEAD`                                                                                                                                           |
+| `SyncHook`       | `afterValueApplied`               | 对端 `REFRESH` 回源成功并写入 L1                                                                                                                                                                                                      |
+| `SyncHook`       | `afterValueDegraded`              | 值同步降级为本地失效：`VALUE_NOT_FOUND`、`VALUE_DECLINED_BY_LOADER`、`DEGRADED_TO_INVALIDATE`、`ABSENT_NOT_PREWARMABLE`、`TTL_NOT_PREWARMABLE`、`REFRESH_REJECTED`、`REFRESH_SUPPRESSED_BREAKER`、`REFRESH_TIMEOUT`、`REFRESH_FAILED` |
+| `SyncHook`       | `afterInvalidate`                 | 对端 `INVALIDATE` 已应用                                                                                                                                                                                                              |
+| `SyncHook`       | `afterClear`                      | 批量 clear 合并扫描完成                                                                                                                                                                                                               |
+| `SyncHook`       | `onSkipped`                       | 同步事件未生效：`VERSION_STALE`、`INVALIDATION_TOMBSTONE`、`COVERED_BY_NEWER_EVENT`、`POLICY_REJECTED`、`POLICY_FAILED`                                                                                                               |
 
 ---
 
