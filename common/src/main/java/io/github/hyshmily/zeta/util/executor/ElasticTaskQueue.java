@@ -60,6 +60,9 @@ import org.springframework.util.Assert;
 @Internal
 public class ElasticTaskQueue extends LinkedTransferQueue<Runnable> {
 
+  /** Serializes the force path with {@code shutdownNow}'s STOP-and-drain transition. */
+  private final Object lifecycleLock = new Object();
+
   /**
    * Owning executor. Written once by {@link #attach} and read lock-free by {@link #offer}; volatile
    * so a thread that attaches after construction is still seen by an unsynchronized offer.
@@ -80,9 +83,6 @@ public class ElasticTaskQueue extends LinkedTransferQueue<Runnable> {
     );
     this.executor = executor;
   }
-
-  /** Serializes the force path with {@code shutdownNow}'s STOP-and-drain transition. */
-  private final Object lifecycleLock = new Object();
 
   /**
    * The lock shared with the owning executor's {@code shutdownNow()}. A forced
@@ -120,17 +120,15 @@ public class ElasticTaskQueue extends LinkedTransferQueue<Runnable> {
       if (owner == null || owner.isShutdown() || !super.offer(task)) {
         return false;
       }
-      boolean workerStarted;
       try {
-        workerStarted = owner.prestartCoreThread();
+        if (owner.prestartCoreThread()) {
+          return true;
+        }
       } catch (RuntimeException | Error e) {
         // A thread factory failure must not leave the inserted task behind: undo the insert and
         // let the caller's rejection handler own the failure. A concurrent worker may already
         // have taken the task; remove() then returns false and the task is being executed.
         return !super.remove(task);
-      }
-      if (workerStarted) {
-        return true;
       }
       if (owner.getPoolSize() > 0) {
         // A non-core worker exists; the pool's own shutdown path also handles the queue.

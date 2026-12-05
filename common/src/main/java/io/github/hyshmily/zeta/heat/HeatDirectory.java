@@ -19,6 +19,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.RemovalCause;
+import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
@@ -27,6 +28,8 @@ import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -171,13 +174,19 @@ public final class HeatDirectory {
   @SuppressWarnings("all")
   public LeaseOutcome grant(WorkerDecision decision) {
     DecisionStamp incoming = decision.stamp();
-    if (!isIncarnationAlive(incoming)) {
-      return LeaseOutcome.SKIPPED_DEAD;
-    }
     LeaseOutcome[] result = new LeaseOutcome[1];
     clusterLeases
       .asMap()
       .compute(decision.cacheKey(), (key, existing) -> {
+        // Liveness is judged inside the bin lock, at the same instant as the resident's: probing
+        // before the lock let a Worker die in between, so a dead resident (aliveHot = false)
+        // stopped carrying its stamp, the version guard had nothing to compare against, and an
+        // older HOT of the same node overwrote a newer lease and installed one whose incarnation
+        // was already gone.
+        if (!isIncarnationAlive(incoming)) {
+          result[0] = LeaseOutcome.SKIPPED_DEAD;
+          return existing;
+        }
         boolean aliveHot = existing != null && existing.isHot() && isIncarnationAlive(existing.stamp());
         DecisionStamp resident = existing != null && (existing.isCool() || aliveHot) ? existing.stamp() : null;
         if (resident != null && VersionGuard.shouldSkipForWorker(resident, incoming)) {
@@ -232,17 +241,15 @@ public final class HeatDirectory {
         }
 
         boolean incomingAlive = isIncarnationAlive(incoming);
-        boolean aliveResident = existing != null && isIncarnationAlive(existing.stamp());
+        boolean sameOwner = existing != null && sameIncarnation(existing.stamp(), incoming);
+        // A resident of the same incarnation shares the probe above: asking twice could split the
+        // verdict (alive for the COOL, dead for the lease) and pick INCARNATION_DEAD for a pair
+        // that is in fact one live incarnation cooling its own grant.
+        boolean aliveResident = existing != null && (sameOwner ? incomingAlive : isIncarnationAlive(existing.stamp()));
         if (!incomingAlive) {
           // A delayed COOL from a dead incarnation may still pair-close the HOT it issued in the
           // same incarnation; it must never revoke a lease owned by a live or newer incarnation.
-          if (
-            existing != null &&
-            existing.isHot() &&
-            !aliveResident &&
-            existing.stamp().sameNodeAs(incoming) &&
-            existing.stamp().decisionEpoch() == incoming.decisionEpoch()
-          ) {
+          if (existing != null && existing.isHot() && sameOwner) {
             result[0] = LeaseOutcome.revoked(existing, HeatLease.EndReason.INCARNATION_DEAD);
             return null;
           }
@@ -257,10 +264,10 @@ public final class HeatDirectory {
         }
 
         if (existing != null && existing.isHot()) {
-          boolean sameIncarnation = aliveResident && !isSameNodeNewerEpoch(existing, incoming);
+          boolean liveOwner = aliveResident && !isSameNodeNewerEpoch(existing, incoming);
           result[0] = LeaseOutcome.revoked(
             existing,
-            sameIncarnation ? HeatLease.EndReason.COOL : HeatLease.EndReason.INCARNATION_DEAD
+            liveOwner ? HeatLease.EndReason.COOL : HeatLease.EndReason.INCARNATION_DEAD
           );
         } else {
           result[0] = LeaseOutcome.APPLIED_UNCHANGED;
@@ -269,6 +276,89 @@ public final class HeatDirectory {
         return new HeatLease(k, incoming, TimeSource.monotonicMillis());
       });
     return result[0];
+  }
+
+  /**
+   * Lists the live HOT leases of one Worker incarnation that a connect-time snapshot did not list.
+   *
+   * <p>A decision is broadcast once, so a COOL the Worker sent while this instance was disconnected
+   * was never received, and a HOT lease has no finite lifetime: without this pass the key stays
+   * cluster-hot on this instance until the Worker restarts. The snapshot's difference check is the
+   * only signal that can revoke it.
+   *
+   * <p>The walk reads only, and returns leases rather than ending them: the caller owns the
+   * per-key ordering that turns a candidate into a revocation (see
+   * {@link #revokeAbsent(String, String, long, long)}), and this method runs on the transport
+   * thread that must not run user callbacks or take a bin lock.
+   *
+   * <p>A lease at or below the fence whose key the snapshot listed is left alone even when the
+   * grant has not been applied yet: it is live heat either way.
+   *
+   * @param workerId     the Worker whose set the snapshot describes
+   * @param epoch        that Worker's incarnation
+   * @param fenceVersion the snapshot's version fence; leases above it were granted after the walk
+   * @param present      the keys the snapshot listed
+   * @return the candidate leases, in no particular order
+   */
+  public List<HeatLease> absentLeases(String workerId, long epoch, long fenceVersion, Set<String> present) {
+    List<HeatLease> absent = new ArrayList<>();
+    for (HeatLease lease : clusterLeases.asMap().values()) {
+      if (matchesFence(lease, workerId, epoch, fenceVersion) && !present.contains(lease.key())) {
+        absent.add(lease);
+      }
+    }
+    return absent;
+  }
+
+  /**
+   * Tombstones one lease that a snapshot proved gone, but only while the snapshot's incarnation is
+   * still current and the lease is still the one the snapshot spoke for.
+   *
+   * <p>The match is (owner, epoch, version at or below the fence). Version is what makes the check
+   * exact: a re-promotion that landed between the walk and this call owns a higher version and is
+   * left alone, and a grant that replaced the lease for any other reason fails the owner/epoch part
+   * and is left alone too — so the tombstone can never end heat granted after the snapshot.
+   *
+   * <p>The tombstone is written at the lease's <b>own</b> version rather than at the fence: it is the
+   * only version provably at or below every decision the Worker has yet to send for that key, so it
+   * blocks a duplicate of the HOT being revoked without masking a re-promotion that already happened
+   * at the fence.
+   *
+   * <p><b>A dead incarnation revokes nothing.</b> The snapshot names an incarnation, and a Worker
+   * that restarted between the walk and this call (or a stale endpoint behind a DNS record) leaves
+   * leases whose owner is already gone. Tombstoning them here would report them as {@code COOL}
+   * — a business clean-up for a lease that ended by incarnation death — and write a COOL tombstone
+   * owned by an incarnation no later decision can ever outrank on its own node. Their passive end
+   * belongs to {@link #isClusterHot} and the health view, which report
+   * {@link HeatLease.EndReason#INCARNATION_DEAD}.
+   *
+   * @param key          the key the snapshot did not list
+   * @param workerId     the Worker that granted the lease
+   * @param epoch        that Worker's incarnation
+   * @param fenceVersion the snapshot's version fence
+   * @return the ended lease, or {@code null} when no lease matched or the incarnation is gone
+   */
+  public @Nullable HeatLease revokeAbsent(String key, String workerId, long epoch, long fenceVersion) {
+    if (!isIncarnationAlive(workerId, epoch)) {
+      return null;
+    }
+    HeatLease[] ended = new HeatLease[1];
+    clusterLeases
+      .asMap()
+      .computeIfPresent(key, (k, existing) -> {
+        if (!matchesFence(existing, workerId, epoch, fenceVersion)) {
+          return existing;
+        }
+        ended[0] = existing;
+        DecisionStamp tombstone = new DecisionStamp(
+          existing.stamp().decisionVersion(),
+          workerId,
+          epoch,
+          DecisionKind.COOL
+        );
+        return new HeatLease(k, tombstone, TimeSource.monotonicMillis());
+      });
+    return ended[0];
   }
 
   /**
@@ -322,16 +412,45 @@ public final class HeatDirectory {
   }
 
   private boolean isIncarnationAlive(DecisionStamp stamp) {
+    return isIncarnationAlive(stamp.decisionNodeId(), stamp.decisionEpoch());
+  }
+
+  /**
+   * Whether the named incarnation is still the Worker's current one, judged without allocating a
+   * stamp for a caller that only has the identity (a snapshot header, a lease's owner).
+   *
+   * @param nodeId the Worker node id, or {@code null}/blank for an anonymous decision
+   * @param epoch  the incarnation
+   * @return {@code true} when the health view cannot refute the incarnation
+   */
+  private boolean isIncarnationAlive(@Nullable String nodeId, long epoch) {
     HealthView view = healthView;
     if (view == null) {
       return true;
     }
 
-    String nodeId = stamp.decisionNodeId();
     // An anonymous decision names no incarnation to check: its liveness cannot be refuted, so it is
     // treated as alive. Treating blank as dead would invert the anonymous-decision rule applied by
     // VersionGuard and let a ghost-COOL guard reject every unlabelled grant.
-    return nodeId == null || nodeId.isBlank() || view.isCurrentIncarnation(nodeId, stamp.decisionEpoch());
+    return nodeId == null || nodeId.isBlank() || view.isCurrentIncarnation(nodeId, epoch);
+  }
+
+  /** Whether a lease is an active HOT grant owned by {@code (workerId, epoch)} at or below {@code fenceVersion}. */
+  private static boolean matchesFence(HeatLease lease, String workerId, long epoch, long fenceVersion) {
+    if (!lease.isHot()) {
+      return false;
+    }
+    DecisionStamp stamp = lease.stamp();
+    return (
+      stamp.decisionEpoch() == epoch &&
+      stamp.decisionVersion() <= fenceVersion &&
+      workerId.equals(stamp.decisionNodeId())
+    );
+  }
+
+  /** Whether two stamps name the same Worker incarnation. */
+  private static boolean sameIncarnation(DecisionStamp first, DecisionStamp second) {
+    return first.sameNodeAs(second) && first.decisionEpoch() == second.decisionEpoch();
   }
 
   /**
@@ -398,8 +517,8 @@ public final class HeatDirectory {
     HeatLease.@Nullable EndReason endReason,
     @Nullable DecisionSkipReason skipReason
   ) {
-    static final LeaseOutcome SKIPPED_STALE = new LeaseOutcome(false, null, null, DecisionSkipReason.VERSION_STALE);
     static final LeaseOutcome SKIPPED_DEAD = new LeaseOutcome(false, null, null, DecisionSkipReason.INCARNATION_DEAD);
+    static final LeaseOutcome SKIPPED_STALE = new LeaseOutcome(false, null, null, DecisionSkipReason.VERSION_STALE);
     static final LeaseOutcome SKIPPED_GHOST = new LeaseOutcome(false, null, null, DecisionSkipReason.GHOST_COOL);
     static final LeaseOutcome APPLIED_UNCHANGED = new LeaseOutcome(false, null, null, null);
     static final LeaseOutcome NEWLY_HOT = new LeaseOutcome(true, null, null, null);

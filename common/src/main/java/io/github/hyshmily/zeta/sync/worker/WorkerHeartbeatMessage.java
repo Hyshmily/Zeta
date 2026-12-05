@@ -22,34 +22,26 @@ import org.jspecify.annotations.Nullable;
 /**
  * Structured heartbeat message sent periodically by the Worker.
  *
- * <p>Broadcast to every App instance of the application. Every App instance consumes each
- * heartbeat and matches it against its own app name before recording it in the local
- * {@link io.github.hyshmily.zeta.sharding.HealthView}.
+ * <p>Broadcast to every App instance of the application, and also unicast to a session that has just
+ * opened its downlink so a newly connected instance learns the Worker's incarnation immediately.
+ * Every App instance consumes each heartbeat and matches it against its own app name before
+ * recording it in the local {@link io.github.hyshmily.zeta.sharding.HealthView}.
  *
  * <p><b>Fields:</b>
  * <ul>
  *   <li>{@code epoch} — Worker restart counter. Handles the case where a Worker dies and its
  *       in-memory version counters reset, letting App instances detect restarts.</li>
- *   <li>{@code readyToServe} — cold-start guard; {@code false} before the grace period elapses
- *       with an empty HOT set.</li>
  * </ul>
  *
  * <p>The frame layout lives in {@link io.github.hyshmily.zeta.transport.wire.WireCodec}.
  *
- * @param id           time-sortable message trace ID; {@code 0} when the sender declared none
- * @param workerId     unique identifier of the originating Worker node; must not be {@code null}
- * @param epoch        Worker restart counter
- * @param readyToServe {@code false} during cold start
- * @param appName      the sending application name, or {@code null} when the sender declares none
+ * @param id       time-sortable message trace ID; {@code 0} when the sender declared none
+ * @param workerId unique identifier of the originating Worker node; must not be {@code null}
+ * @param epoch    Worker restart counter
+ * @param appName  the sending application name, or {@code null} when the sender declares none
  */
 @Internal
-public record WorkerHeartbeatMessage(
-  long id,
-  String workerId,
-  long epoch,
-  boolean readyToServe,
-  @Nullable String appName
-) {
+public record WorkerHeartbeatMessage(long id, String workerId, long epoch, @Nullable String appName) {
   /** Normalizes the identity and the optional tenant; a missing identity cannot be recorded. */
   public WorkerHeartbeatMessage {
     workerId = Objects.requireNonNull(workerId, "workerId must not be null").trim();

@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.sync.worker;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.heat.*;
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.DecisionStamp;
@@ -25,14 +26,17 @@ import io.github.hyshmily.zeta.transport.AppIsolationFilter;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
 import jakarta.annotation.PreDestroy;
-import java.util.List;
+import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
+
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
-import lombok.extern.slf4j.Slf4j;
-import org.jspecify.annotations.Nullable;
 
 /**
  * Inbound listener for Worker HOT/COOL heat decisions, applying them to {@link HeatDirectory}
@@ -43,24 +47,51 @@ import org.jspecify.annotations.Nullable;
  * actions, and {@link HotKeyListener}s observe settled transitions. Nothing on this plane alters
  * an entry's TTL.
  *
+ * <p><b>Every heat transition runs on the per-key dispatcher.</b> That is the only thread that
+ * runs {@link HotKeyHandler} and {@link HotKeyListener} callbacks, so the order in which a key's
+ * decisions are submitted is the order in which its business callbacks run. The receiving
+ * transport thread only decodes and submits: a callback there would race the dispatcher's
+ * {@code onHot} for the same key (letting {@code onCool} precede the grant it ends) and would run
+ * user code on the stream that carries every other key's traffic.
+ *
  * <p><b>Best-effort delivery.</b> Workers broadcast each decision once. When the ordered dispatcher
  * refuses a COOL decision, its lease is still revoked inline on the receiving thread (without user
  * callbacks to keep that thread non-blocking); a refused HOT decision is dropped.
+ *
+ * <p><b>Connect-time truth.</b> A once-only broadcast leaves two moments uncovered: an instance that
+ * joins the cluster after a key became hot never hears about it, and one that was disconnected when
+ * the COOL was sent keeps the lease for the life of the process. {@link #onSnapshot(WireFrame)}
+ * closes both — the Worker pushes its live HOT set on every downlink open, and a complete snapshot
+ * revokes the leases it did not list.
  */
 @Slf4j
 @Internal
 public class WorkerListener {
 
-  private final KeyDispatcher<WorkerDecision> dispatcher;
-  private final HeatDirectory heatDirectory;
+  /** Upper bound on snapshot sequences being reassembled at the same time. */
+  private static final int MAX_PENDING_SNAPSHOTS = 32;
+
+  /** How long a chunk sequence may stay incomplete before its assembly is dropped. */
+  private static final long SNAPSHOT_ASSEMBLY_TTL_MS = 60_000L;
+
   private final HotKeyHandler handler;
-  private final List<HotKeyListener> listeners;
-  private final HotKeyContextFactory contexts;
-  private final @Nullable WarmScheduler warmScheduler;
+  private final HeatDirectory heatDirectory;
   private final AppIsolationFilter isolation;
+  private final HotKeyContextFactory contexts;
+  private final List<HotKeyListener> listeners;
+  private final @Nullable WarmScheduler warmScheduler;
+  private final KeyDispatcher<DispatchTask> dispatcher;
 
   private final LongAdder coolDispatchRejections = new LongAdder();
   private volatile boolean closed;
+
+  /**
+   * Snapshot sequences being reassembled, keyed by the Worker <b>and</b> the sequence: two downlinks
+   * of one Worker overlap while a DNS record switches Pods, and a shared per-Worker slot let the
+   * older session's chunks land in the newer sequence (or replace it mid-walk) and corrupt the key
+   * set the difference check is computed from.
+   */
+  private final ConcurrentHashMap<SnapshotKey, SnapshotAssembly> snapshots = new ConcurrentHashMap<>();
 
   /**
    * Creates a Worker decision listener and wires the passive lease-end callback on
@@ -106,12 +137,16 @@ public class WorkerListener {
     });
   }
 
-  /** Closes the ordered dispatcher and detaches the lease table's passive-end callback. */
+  /**
+   * Closes the ordered dispatcher, detaches the lease table's passive-end callback, and drops any
+   * snapshot assembly still waiting for its remaining chunks.
+   */
   @PreDestroy
   public void destroy() {
     closed = true;
     heatDirectory.setPassiveEndSink(null);
     dispatcher.close();
+    snapshots.clear();
   }
 
   /**
@@ -131,9 +166,10 @@ public class WorkerListener {
       return;
     }
     DecisionKind kind = decision.kind();
+    DispatchTask task = new LiveDecision(decision);
     boolean accepted = kind.isControl()
-      ? dispatcher.submitControl(decision.cacheKey(), decision)
-      : dispatcher.submit(decision.cacheKey(), decision, 1, kind.needsJitter());
+      ? dispatcher.submitControl(decision.cacheKey(), task)
+      : dispatcher.submit(decision.cacheKey(), task, 1, kind.needsJitter());
     if (!accepted) {
       onDispatchRejected(decision);
     }
@@ -142,6 +178,62 @@ public class WorkerListener {
   /** Returns the cumulative count of foreign-application Worker decisions dropped since startup. */
   public long foreignAppDrops() {
     return isolation.drops();
+  }
+
+  /**
+   * Entry point for one chunk of the Worker's live HOT set, pushed when a downlink opens.
+   *
+   * <p>Every listed key is granted through the same ordered dispatcher a live HOT uses, so the
+   * version guard, the handler and the listeners behave identically — a snapshot grant is a HOT
+   * decision that simply arrives out of band. The difference check runs only on the last chunk of a
+   * complete sequence: it revokes this incarnation's live leases that the snapshot did not list,
+   * which is what clears a COOL this instance missed while it was disconnected.
+   *
+   * <p><b>The difference check is submitted, not performed.</b> Its candidates are this Worker's
+   * leases that the snapshot did not list <em>plus</em> the keys that still hold queued work: a
+   * HOT of this incarnation that was submitted before the snapshot but has not been applied yet
+   * (a start-jitter park, a busy key) is invisible in the lease table, and revoking only what the
+   * table already holds let that older HOT land afterwards and resurrect a key the snapshot proved
+   * cold — permanently, because a HOT lease never expires. Both come back as one ordered
+   * {@link SnapshotRevoke} per key, so the queued HOT applies first and the revoke then ends it at
+   * its own version.
+   *
+   * <p>A chunk that arrives out of order breaks its sequence: the missing chunk's keys would be
+   * revoked as absent, so a broken assembly grants what it received and reconciles nothing.
+   *
+   * @param frame the received frame, never {@code null}
+   */
+  public void onSnapshot(WireFrame frame) {
+    if (closed) {
+      return;
+    }
+    HotSnapshot chunk = WireCodec.decodeHotSnapshot(frame, app -> !isolation.dropIfForeign(app, log, "hot snapshot"));
+    if (chunk == null) {
+      return;
+    }
+
+    SnapshotKey sequence = new SnapshotKey(chunk.workerId(), chunk.snapshotId());
+    SnapshotAssembly assembly =
+      chunk.chunkIndex() == 0
+        ? snapshots.compute(sequence, (id, previous) -> new SnapshotAssembly(chunk))
+        : snapshots.get(sequence);
+
+    if (assembly == null) {
+      applySnapshotEntries(chunk);
+      pruneSnapshotAssemblies();
+      return;
+    }
+
+    boolean complete = assembly.append(chunk);
+    applySnapshotEntries(chunk);
+
+    if (complete) {
+      snapshots.remove(sequence, assembly);
+      reconcileAbsent(chunk.workerId(), chunk.epoch(), assembly.fenceVersion(), assembly.seenKeys());
+    } else if (assembly.broken()) {
+      snapshots.remove(sequence, assembly);
+    }
+    pruneSnapshotAssemblies();
   }
 
   /** Returns the most recently dropped foreign sender app name, or {@code null} if none. */
@@ -155,16 +247,47 @@ public class WorkerListener {
   }
 
   /**
-   * Applies one granted per-key decision batch, folding same-node runs down to at most one COOL
+   * Applies one granted per-key batch in submission order: every live decision run is folded, and a
+   * snapshot revoke is applied exactly where it was submitted.
+   *
+   * <p>The revoke is deliberately not folded into the run around it. Folding compares versions of
+   * one incarnation to drop superseded decisions; a revoke is a decision <em>about the absence</em>
+   * of a key, so the only meaningful order is the one the transport produced.
+   *
+   * @param batch non-empty list of tasks for one key in arrival order
+   */
+  private void dispatchBatch(List<DispatchTask> batch) {
+    if (batch.size() == 1) {
+      applyTask(batch.get(0));
+      return;
+    }
+    List<WorkerDecision> run = new ArrayList<>(batch.size());
+    for (DispatchTask task : batch) {
+      if (task instanceof SnapshotRevoke revoke) {
+        applyDecisions(run);
+        run.clear();
+        applyTask(revoke);
+      } else {
+        run.add(((LiveDecision) task).decision());
+      }
+    }
+    applyDecisions(run);
+  }
+
+  /**
+   * Applies one run of live decisions for a key, folding same-node runs down to at most one COOL
    * followed by one HOT so redundant prewarms and duplicate cool callbacks are avoided.
    *
    * <p>Cross-node or anonymous batches are non-comparable and execute verbatim in arrival order.
    * Stale candidates report {@link DecisionSkipReason#VERSION_STALE}; superseded kept candidates
    * report {@link DecisionSkipReason#COVERED_BY_NEWER_DECISION}.
    *
-   * @param batch non-empty list of decisions for one key in arrival order
+   * @param batch live decisions for one key in arrival order; may be empty
    */
-  private void dispatchBatch(List<WorkerDecision> batch) {
+  private void applyDecisions(List<WorkerDecision> batch) {
+    if (batch.isEmpty()) {
+      return;
+    }
     if (batch.size() == 1) {
       applyDecision(batch.get(0));
       return;
@@ -178,9 +301,9 @@ public class WorkerListener {
 
     // Fold against the same liveness rule grant() applies so a dead incarnation's stamp cannot
     // suppress decisions from the replacement incarnation.
-    DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).cacheKey());
-    WorkerDecision cool = null;
     WorkerDecision hot = null;
+    WorkerDecision cool = null;
+    DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).cacheKey());
     for (WorkerDecision candidate : batch) {
       if (VersionGuard.shouldSkipForWorker(effective, candidate.stamp())) {
         notifySkipped(candidate, DecisionSkipReason.VERSION_STALE);
@@ -209,6 +332,19 @@ public class WorkerListener {
     }
     if (hot != null) {
       applyDecision(hot);
+    }
+  }
+
+  /**
+   * Applies one dispatched task.
+   *
+   * @param task the live decision or snapshot revocation
+   */
+  private void applyTask(DispatchTask task) {
+    if (task instanceof LiveDecision live) {
+      applyDecision(live.decision());
+    } else {
+      applySnapshotRevoke((SnapshotRevoke) task);
     }
   }
 
@@ -249,6 +385,39 @@ public class WorkerListener {
       }
     } catch (Exception e) {
       log.warn("Error processing WorkerDecision: {}", decision, e);
+    }
+  }
+
+  /**
+   * Ends one lease a complete snapshot proved absent, reporting it exactly like a COOL that arrived
+   * on the wire: the handler's clean-up runs and listeners observe the end.
+   *
+   * <p>The lease is matched again here, at apply time, because the candidate list is a snapshot of
+   * the table taken on the transport thread: a re-promotion, a shard takeover or a newer COOL that
+   * landed in between must win over a revocation derived from older state.
+   *
+   * @param revoke the queued revocation
+   */
+  private void applySnapshotRevoke(SnapshotRevoke revoke) {
+    try {
+      HeatLease lease = heatDirectory.revokeAbsent(
+        revoke.cacheKey(),
+        revoke.workerId(),
+        revoke.epoch(),
+        revoke.fenceVersion()
+      );
+      if (lease == null) {
+        return;
+      }
+      WorkerDecision cool = new WorkerDecision(
+        0L,
+        lease.key(),
+        new DecisionStamp(lease.stamp().decisionVersion(), revoke.workerId(), revoke.epoch(), DecisionKind.COOL)
+      );
+      invokeHandler(cool, false);
+      notifyCool(lease, HeatLease.EndReason.COOL);
+    } catch (Exception e) {
+      log.warn("Error reconciling a snapshot-absent lease: {}", revoke, e);
     }
   }
 
@@ -341,5 +510,202 @@ public class WorkerListener {
   /** Dispatches a listener callback safely through {@link DecisionPlaneSupport#fireHooks}. */
   private void fireListeners(String hookName, String key, Consumer<HotKeyListener> callback) {
     DecisionPlaneSupport.fireHooks(listeners, "HotKeyListener", hookName, key, callback, log);
+  }
+
+  /**
+   * Submits every key of one snapshot chunk as a grant through the ordered dispatcher.
+   *
+   * <p>A refusal is dropped, never applied here. Applying a grant on the receiving thread would
+   * race the worker already applying that key — the two would interleave the version guard, the
+   * handler and the listeners — and after {@link #destroy()} it would run a prewarm against a
+   * closed listener. The key stays cold until the next live HOT or the next reconnect, which is
+   * the correct trade for keeping every heat transition on one ordered thread.
+   *
+   * @param chunk one chunk of a snapshot sequence
+   */
+  private void applySnapshotEntries(HotSnapshot chunk) {
+    for (HotSnapshot.Entry entry : chunk.entries()) {
+      WorkerDecision decision = new WorkerDecision(
+        0L,
+        entry.key(),
+        new DecisionStamp(entry.version(), chunk.workerId(), chunk.epoch(), DecisionKind.HOT)
+      );
+      if (!dispatcher.submitControl(entry.key(), new LiveDecision(decision))) {
+        log.debug(
+          "Snapshot grant refused by the dispatcher, leaving key cold until the next decision: key={}, worker={}",
+          entry.key(),
+          chunk.workerId()
+        );
+      }
+    }
+  }
+
+  /**
+   * Queues one ordered revocation for every key of this incarnation that a complete snapshot did
+   * not list.
+   *
+   * <p>Candidates come from two places because a lease and its decision are not the same thing: the
+   * lease table holds what was already applied, and the dispatcher's active keys hold what may not
+   * have been applied yet (design decisions: decision delivery).
+   *
+   * @param workerId     the Worker whose set the snapshot describes
+   * @param epoch        that Worker's incarnation
+   * @param fenceVersion the snapshot's version fence
+   * @param present      the keys the snapshot listed
+   */
+  private void reconcileAbsent(String workerId, long epoch, long fenceVersion, Set<String> present) {
+    Set<String> candidates = new LinkedHashSet<>();
+    for (HeatLease lease : heatDirectory.absentLeases(workerId, epoch, fenceVersion, present)) {
+      candidates.add(lease.key());
+    }
+    for (Object key : dispatcher.activeKeys()) {
+      if (key instanceof String cacheKey && !present.contains(cacheKey)) {
+        candidates.add(cacheKey);
+      }
+    }
+    for (String cacheKey : candidates) {
+      if (dispatcher.submitControl(cacheKey, new SnapshotRevoke(cacheKey, workerId, epoch, fenceVersion))) {
+        continue;
+      }
+      // A refused revocation still ends the lease — an unrefused ghost HOT would outlive the
+      // Worker — but runs no user hook, exactly like a refused COOL.
+      if (heatDirectory.revokeAbsent(cacheKey, workerId, epoch, fenceVersion) != null) {
+        cancelColdRenewal(cacheKey);
+      }
+    }
+  }
+
+  /**
+   * Drops chunk sequences that will never complete: a downlink that died mid-walk leaves an
+   * assembly behind, and nothing else would ever remove it.
+   *
+   * <p>The age bound and the cap are independent. An abandoned assembly is one map entry however
+   * many keys it holds, so a sweep gated on the entry count would never revisit it: one half-sent
+   * sequence of a large HOT set would pin its keys for the life of the process. The empty check
+   * keeps the steady state free — no clock read, no traversal — and a snapshot in flight pays one
+   * pass over the few assemblies it holds.
+   */
+  private void pruneSnapshotAssemblies() {
+    if (snapshots.isEmpty()) {
+      return;
+    }
+    long now = TimeSource.monotonicMillis();
+    snapshots.entrySet().removeIf(entry -> now - entry.getValue().lastActivityMonoMs() >= SNAPSHOT_ASSEMBLY_TTL_MS);
+    while (snapshots.size() > MAX_PENDING_SNAPSHOTS) {
+      SnapshotKey oldest = null;
+      long oldestActivity = Long.MAX_VALUE;
+      for (Map.Entry<SnapshotKey, SnapshotAssembly> entry : snapshots.entrySet()) {
+        long activity = entry.getValue().lastActivityMonoMs();
+        if (activity < oldestActivity) {
+          oldestActivity = activity;
+          oldest = entry.getKey();
+        }
+      }
+      if (oldest == null) {
+        return;
+      }
+      snapshots.remove(oldest);
+    }
+  }
+
+  /**
+   * One task the per-key dispatcher can order: a live Worker decision, or a revocation derived from
+   * a completed snapshot. Both compete for the same key's queue, which is what keeps a grant and
+   * the end of that grant in transport order.
+   */
+  private sealed interface DispatchTask permits LiveDecision, SnapshotRevoke {}
+
+  /**
+   * A decision as it arrived on the wire.
+   *
+   * @param decision the decoded decision
+   */
+  private record LiveDecision(WorkerDecision decision) implements DispatchTask {}
+
+  /**
+   * A key a complete snapshot did not list, to be ended if it is still the lease that snapshot
+   * spoke for.
+   *
+   * @param cacheKey     the missing key
+   * @param workerId     the Worker whose set the snapshot described
+   * @param epoch        that Worker's incarnation
+   * @param fenceVersion the snapshot's version fence
+   */
+  private record SnapshotRevoke(
+    String cacheKey,
+    String workerId,
+    long epoch,
+    long fenceVersion
+  ) implements DispatchTask {}
+
+  /**
+   * Identity of one snapshot sequence: a Worker may hold two downlinks at once while a DNS record
+   * switches Pods, and each session numbers its own sequences.
+   *
+   * @param workerId   the sending Worker
+   * @param snapshotId the sequence id it assigned
+   */
+  private record SnapshotKey(String workerId, long snapshotId) {}
+
+  /**
+   * One snapshot sequence being reassembled from its chunks.
+   *
+   * <p>Chunks of one sequence arrive in order on one downlink stream, so an unexpected index means a
+   * chunk was lost. The keys of a lost chunk are absent from {@link #seenKeys()}, and revoking them
+   * on that basis would end live leases — the sequence is marked broken and never reconciles.
+   */
+  private static final class SnapshotAssembly {
+
+    private final long epoch;
+    private final long fenceVersion;
+
+    @GuardedBy("this")
+    private final Set<String> seenKeys = new HashSet<>();
+
+    @GuardedBy("this")
+    private int nextChunk;
+
+    @GuardedBy("this")
+    private boolean broken;
+
+    private volatile long lastActivityMonoMs;
+
+    SnapshotAssembly(HotSnapshot first) {
+      this.epoch = first.epoch();
+      this.fenceVersion = first.fenceVersion();
+      this.lastActivityMonoMs = TimeSource.monotonicMillis();
+    }
+
+    /**
+     * @param chunk the next chunk of this sequence
+     * @return {@code true} when the chunk completed an unbroken sequence
+     */
+    synchronized boolean append(HotSnapshot chunk) {
+      lastActivityMonoMs = TimeSource.monotonicMillis();
+      if (chunk.epoch() != epoch || chunk.chunkIndex() != nextChunk) {
+        broken = true;
+      }
+      nextChunk++;
+      for (HotSnapshot.Entry entry : chunk.entries()) {
+        seenKeys.add(entry.key());
+      }
+      return chunk.lastChunk() && !broken;
+    }
+
+    long fenceVersion() {
+      return fenceVersion;
+    }
+
+    synchronized Set<String> seenKeys() {
+      return Set.copyOf(seenKeys);
+    }
+
+    synchronized boolean broken() {
+      return broken;
+    }
+
+    long lastActivityMonoMs() {
+      return lastActivityMonoMs;
+    }
   }
 }

@@ -161,7 +161,7 @@ public final class VersionGuard {
    *         {@code false} if it should be applied
    */
   public static boolean shouldSkipValueWrite(@Nullable CacheEntry existing, long incomingDataVersion) {
-    return skip(existing, incomingDataVersion, false);
+    return skip(existing, false, incomingDataVersion);
   }
 
   /**
@@ -181,7 +181,7 @@ public final class VersionGuard {
    *         strictly newer); {@code false} if it should be applied
    */
   public static boolean shouldSkipRemoval(@Nullable CacheEntry existing, long incomingDataVersion) {
-    return skip(existing, incomingDataVersion, true);
+    return skip(existing, true, incomingDataVersion);
   }
 
   /**
@@ -190,13 +190,13 @@ public final class VersionGuard {
    * how an <b>equal</b> version is treated.
    *
    * @param entry        the existing cache entry; may be {@code null} (returns {@code false})
-   * @param incoming     the data stamp from the incoming sync message
    * @param equalApplies {@code true} → an <b>equal</b> stamp applies (strictly-newer skip,
    *                     the REFRESH receiver, design decisions: version comparison); {@code false} → an equal stamp
    *                     skips
+   * @param incoming     the data stamp from the incoming sync message
    * @return {@code true} if the incoming message should be skipped; {@code false} if it should be applied
    */
-  private static boolean skip(@Nullable CacheEntry entry, long incoming, boolean equalApplies) {
+  private static boolean skip(@Nullable CacheEntry entry, boolean equalApplies, long incoming) {
     if (entry == null) {
       return false;
     }

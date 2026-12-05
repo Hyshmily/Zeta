@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -86,6 +87,7 @@ final class TestSync {
       singleFlight,
       Runnable::run,
       Runnable::run,
+      new BackgroundReloader(Runnable::run, Runnable::run, 30_000L, null),
       stampClock,
       null,
       null,

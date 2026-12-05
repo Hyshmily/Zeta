@@ -65,79 +65,28 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * clears the list before it invokes {@code afterCompletion}. A write deferred from inside
  * another synchronization's {@code afterCommit} is therefore missed by that phase and runs
  * from {@code afterCompletion(STATUS_COMMITTED)} instead (see
- * {@link #registerAfterCommit(Runnable)}); one registered from inside {@code afterCompletion}
+ * {@code SpringTxBridge#registerAfterCommit}); one registered from inside {@code afterCompletion}
  * is never visited at all, so such a hook must run the operation immediately
  * ({@code InvalidatePolicy.immediate(true)} for an invalidation) or after the
  * transaction has fully completed.
+ *
+ * <p><b>spring-tx is optional.</b> This class is on the L1 write path of every deployment, while
+ * {@code spring-tx} is an optional dependency: a gateway or a plain HTTP/Redis service that joins
+ * no transaction must still be able to {@code put}/{@code invalidate}. Every reference to
+ * {@code org.springframework.transaction.*} therefore lives in {@link SpringTxBridge}, which is
+ * instantiated only after that package is proven present. Without it the policy degrades to
+ * {@link InlineBridge}: no deferral and no isolation, because there is no transaction to defer to.
  */
 @Internal
 public final class TransactionSupport {
 
-  /**
-   * The synchronization whose {@code afterCommit} / {@code afterCompletion} callback this thread is
-   * running, or {@code null} outside one.
-   *
-   * <p>Recording the instance rather than a depth counter is what separates "the transaction whose
-   * afterCommit is running" from "a new transaction started from inside it": a {@code REQUIRES_NEW}
-   * call suspends this transaction's synchronization list and installs its own, so the recorded
-   * instance is no longer part of the current thread's list and deferral applies to the new
-   * transaction again.
-   *
-   * <p>No initial value: {@code null} is "not in an after-commit callback", so a business thread
-   * that never runs one creates no {@code ThreadLocalMap} entry.
-   */
-  private static final ThreadLocal<TransactionSynchronization> AFTER_COMMIT_SYNC = new ThreadLocal<>();
+  /** The single transaction-boundary policy this facade delegates to. */
+  private static final Bridge BRIDGE = createBridge();
 
   /**
    * Utility class — no instantiation.
    */
   private TransactionSupport() {}
-
-  /**
-   * Whether this thread is still inside the after-commit work of the transaction it is currently
-   * bound to, as opposed to a transaction nested inside that work.
-   *
-   * <p>The list check is the discriminator: a suspended-and-replaced list does not contain the
-   * recorded synchronization, while the same transaction's list always does. After Spring clears
-   * the list for {@code afterCompletion}, an absent list still names the transaction the callback
-   * belongs to.
-   *
-   * @return {@code true} when deferral must be suppressed for the transaction in scope
-   */
-  private static boolean isInCurrentTransactionAfterCommit() {
-    TransactionSynchronization active = AFTER_COMMIT_SYNC.get();
-    if (active == null) {
-      return false;
-    }
-    return (
-      !TransactionSynchronizationManager.isSynchronizationActive() ||
-      TransactionSynchronizationManager.getSynchronizations().contains(active)
-    );
-  }
-
-  /**
-   * Whether a real Spring transaction is active on the current thread and the caller is not already
-   * inside one of this class's {@code afterCommit} callbacks.
-   *
-   * <p>Write paths consult this to decide version-allocation timing: inside a transaction the
-   * version bump must wait for {@code afterCommit} (registration order = version order),
-   * otherwise an uncommitted bump leaks on rollback and a same-transaction put-then-invalidate
-   * inverts versions. {@link TransactionSynchronizationManager#isSynchronizationActive()} alone is
-   * not evidence of a transaction: under the default {@code SYNCHRONIZATION_ALWAYS} strategy a
-   * {@code SUPPORTS}/{@code NOT_SUPPORTED}/{@code NEVER} call with no outer transaction still
-   * initializes a synchronization while the data source runs in auto-commit, and deferring there
-   * drops the write entirely when the method later throws. The flag also stays true for the whole
-   * {@code afterCommit} phase, so it cannot gate a nested write on its own either.
-   *
-   * @return {@code true} when deferred work would run in {@code afterCommit} of a real transaction
-   */
-  private static boolean isTransactionActive() {
-    return (
-      TransactionSynchronizationManager.isSynchronizationActive() &&
-      TransactionSynchronizationManager.isActualTransactionActive() &&
-      !isInCurrentTransactionAfterCommit()
-    );
-  }
 
   /**
    * Whether a write-path task must wait for {@code afterCommit}: the transaction is
@@ -148,7 +97,7 @@ public final class TransactionSupport {
    * @return {@code true} when the task belongs in {@code afterCommit}
    */
   public static boolean isDeferred(boolean immediate) {
-    return !immediate && isTransactionActive();
+    return BRIDGE.isDeferred(immediate);
   }
 
   /**
@@ -156,20 +105,12 @@ public final class TransactionSupport {
    * already executing inside an {@code afterCommit} callback.
    *
    * <p>A read performed inside one may observe that transaction's own uncommitted writes, so its
-   * loaded value must not be shared with a concurrent follower or stored in L1. This deliberately
-   * does not require {@link TransactionSynchronizationManager#isSynchronizationActive()}: with
-   * {@code SYNCHRONIZATION_NEVER} a real transaction has no synchronization, and the read must
-   * still be isolated. A read-only transaction declared none of its own writes, so its value is
-   * committed data and may be shared and stored like any other read.
+   * loaded value must not be shared with a concurrent follower or stored in L1.
    *
    * @return {@code true} only when an actual transaction is active and not marked read-only
    */
   public static boolean isReadWriteTransactionActive() {
-    return (
-      TransactionSynchronizationManager.isActualTransactionActive() &&
-      !TransactionSynchronizationManager.isCurrentTransactionReadOnly() &&
-      !isInCurrentTransactionAfterCommit()
-    );
+    return BRIDGE.isReadWriteTransactionActive();
   }
 
   /**
@@ -186,66 +127,235 @@ public final class TransactionSupport {
    * @param task      the task to execute
    */
   public static void run(boolean immediate, Runnable task) {
-    if (isDeferred(immediate)) {
-      registerAfterCommit(task);
-    } else {
+    BRIDGE.run(immediate, task);
+  }
+
+  /**
+   * Resolves the policy once, at class initialization.
+   *
+   * <p>{@code Class.forName} with {@code initialize = false} is the cheapest probe that does not
+   * link the probed class, and passing this class's own loader keeps the answer consistent with
+   * the loader that must link {@link SpringTxBridge}. A {@link LinkageError} is caught alongside
+   * the absence: a partially resolvable spring-tx (a broken jar, a shaded copy without its
+   * dependencies) must degrade like an absent one rather than fail the first cache write.
+   *
+   * @return the Spring bridge when spring-tx is present, otherwise the inline fallback
+   */
+  private static Bridge createBridge() {
+    try {
+      Class.forName(
+        "org.springframework.transaction.support.TransactionSynchronizationManager",
+        false,
+        TransactionSupport.class.getClassLoader()
+      );
+      return new SpringTxBridge();
+    } catch (ClassNotFoundException | LinkageError absent) {
+      return InlineBridge.INSTANCE;
+    }
+  }
+
+  /**
+   * The transaction-boundary policy every public method delegates to. Implementations own the
+   * whole decision — deferral, isolation and execution — so the facade holds no transaction state
+   * of its own and stays loadable without spring-tx.
+   */
+  private interface Bridge {
+    /**
+     * @param immediate the caller's immediate flag
+     * @return whether the task belongs in {@code afterCommit}
+     */
+    boolean isDeferred(boolean immediate);
+
+    /** @return whether an actual read-write transaction is in scope that is not yet committed */
+    boolean isReadWriteTransactionActive();
+
+    /**
+     * @param immediate the caller's immediate flag
+     * @param task      the task to execute
+     */
+    void run(boolean immediate, Runnable task);
+  }
+
+  /**
+   * The no-transaction policy: spring-tx is absent, so no transaction boundary exists to defer to.
+   * Every task runs on the caller's thread and every read is treated as committed data — the same
+   * answers a transaction-free deployment gets from {@link SpringTxBridge}.
+   */
+  private static final class InlineBridge implements Bridge {
+
+    static final InlineBridge INSTANCE = new InlineBridge();
+
+    @Override
+    public boolean isDeferred(boolean immediate) {
+      return false;
+    }
+
+    @Override
+    public boolean isReadWriteTransactionActive() {
+      return false;
+    }
+
+    @Override
+    public void run(boolean immediate, Runnable task) {
       task.run();
     }
   }
 
   /**
-   * Registers the task on the current transaction's afterCommit hook. The caller
-   * has already established that a synchronization is active.
-   *
-   * <p>A task registered by another synchronization's {@code afterCommit} callback is absent from
-   * the snapshot Spring is already iterating. Its own {@code afterCommit} is therefore skipped, so
-   * it runs from {@code afterCompletion} when the transaction committed instead of being silently
-   * discarded at cleanup.
-   *
-   * @param task the task to run after commit
+   * The Spring policy. Every {@code org.springframework.transaction.*} reference in this class lives
+   * here and only method bodies touch those types, so the class links without spring-tx: it is
+   * instantiated only after {@link #createBridge()} proved the package present.
    */
-  private static void registerAfterCommit(Runnable task) {
-    TransactionSynchronizationManager.registerSynchronization(
-      new TransactionSynchronization() {
-        private boolean ran;
+  private static final class SpringTxBridge implements Bridge {
 
-        @Override
-        public void afterCommit() {
-          ran = true;
-          // The committing thread runs one deferred task; a failure reaches the commit caller
-          // as a transaction-system error instead of being silently skipped.
-          runInAfterCommit(this, task);
-        }
+    /**
+     * The synchronization whose {@code afterCommit} / {@code afterCompletion} callback this thread
+     * is running, or {@code null} outside one. Held as {@link Object} on purpose: a field of a
+     * spring-tx type would make this class's own layout depend on the optional artifact.
+     *
+     * <p>Recording the instance rather than a depth counter is what separates "the transaction whose
+     * afterCommit is running" from "a new transaction started from inside it": a {@code REQUIRES_NEW}
+     * call suspends this transaction's synchronization list and installs its own, so the recorded
+     * instance is no longer part of the current thread's list and deferral applies to the new
+     * transaction again.
+     *
+     * <p>No initial value: {@code null} is "not in an after-commit callback", so a business thread
+     * that never runs one creates no {@code ThreadLocalMap} entry.
+     */
+    private final ThreadLocal<Object> runningCallback = new ThreadLocal<>();
 
-        @Override
-        public void afterCompletion(int status) {
-          if (!ran && status == STATUS_COMMITTED) {
+    @Override
+    public boolean isDeferred(boolean immediate) {
+      return !immediate && isTransactionActive();
+    }
+
+    @Override
+    public boolean isReadWriteTransactionActive() {
+      return (
+        TransactionSynchronizationManager.isActualTransactionActive() &&
+        !TransactionSynchronizationManager.isCurrentTransactionReadOnly() &&
+        !isInOwnCallbackWork()
+      );
+    }
+
+    @Override
+    public void run(boolean immediate, Runnable task) {
+      if (isDeferred(immediate)) {
+        registerAfterCommit(task);
+      } else {
+        task.run();
+      }
+    }
+
+    /**
+     * Whether a real Spring transaction is active on the current thread and the caller is not already
+     * inside one of this class's {@code afterCommit} callbacks.
+     *
+     * <p>Write paths consult this to decide version-allocation timing: inside a transaction the
+     * version bump must wait for {@code afterCommit} (registration order = version order),
+     * otherwise an uncommitted bump leaks on rollback and a same-transaction put-then-invalidate
+     * inverts versions. {@link TransactionSynchronizationManager#isSynchronizationActive()} alone is
+     * not evidence of a transaction: under the default {@code SYNCHRONIZATION_ALWAYS} strategy a
+     * {@code SUPPORTS}/{@code NOT_SUPPORTED}/{@code NEVER} call with no outer transaction still
+     * initializes a synchronization while the data source runs in auto-commit, and deferring there
+     * drops the write entirely when the method later throws.
+     *
+     * <p>Requiring an active synchronization is also what keeps a task out of the two callback
+     * phases that can no longer register: {@code afterCompletion} runs after Spring cleared the
+     * list, and a {@code REQUIRES_NEW} with {@code SYNCHRONIZATION_NEVER} never had one. Both run
+     * inline, and neither can be handed a callback the commit would still visit.
+     *
+     * @return {@code true} when deferred work would run in {@code afterCommit} of a real transaction
+     */
+    private boolean isTransactionActive() {
+      return (
+        TransactionSynchronizationManager.isSynchronizationActive() &&
+        TransactionSynchronizationManager.isActualTransactionActive() &&
+        !isInOwnCallbackWork()
+      );
+    }
+
+    /**
+     * Whether this thread is still executing the after-commit work of the transaction it is bound
+     * to, as opposed to work belonging to a transaction nested inside that work.
+     *
+     * <p>The list check is the discriminator: a suspended-and-replaced list does not contain the
+     * recorded synchronization, while the same transaction's list always does. A nested
+     * {@code REQUIRES_NEW} that keeps synchronizations installs its own list, and one that runs
+     * {@code SYNCHRONIZATION_NEVER} installs none — neither list contains this callback's
+     * synchronization, so both are correctly seen as a different transaction scope.
+     *
+     * <p>An absent list after {@code afterCompletion} cleared it is deliberately <b>not</b> treated
+     * as "this callback's transaction": the committed transaction is over, and the only transaction
+     * that can be in scope there is one a hook started. Resolving that ambiguity toward "a real
+     * transaction" keeps a read from that hook out of L1 and off the follower path (design
+     * decisions: write path).
+     *
+     * @return {@code true} when the transaction in scope is provably the one whose callback runs
+     */
+    private boolean isInOwnCallbackWork() {
+      Object callback = runningCallback.get();
+      return (
+        callback != null &&
+        TransactionSynchronizationManager.isSynchronizationActive() &&
+        TransactionSynchronizationManager.getSynchronizations().contains(callback)
+      );
+    }
+
+    /**
+     * Registers the task on the current transaction's afterCommit hook. The caller
+     * has already established that a synchronization is active.
+     *
+     * <p>A task registered by another synchronization's {@code afterCommit} callback is absent from
+     * the snapshot Spring is already iterating. Its own {@code afterCommit} is therefore skipped, so
+     * it runs from {@code afterCompletion} when the transaction committed instead of being silently
+     * discarded at cleanup.
+     *
+     * @param task the task to run after commit
+     */
+    private void registerAfterCommit(Runnable task) {
+      TransactionSynchronizationManager.registerSynchronization(
+        new TransactionSynchronization() {
+          private boolean ran;
+
+          @Override
+          public void afterCommit() {
             ran = true;
-            runInAfterCommit(this, task);
+            // The committing thread runs one deferred task; a failure reaches the commit caller
+            // as a transaction-system error instead of being silently skipped.
+            runInCallback(this, task);
+          }
+
+          @Override
+          public void afterCompletion(int status) {
+            if (!ran && status == STATUS_COMMITTED) {
+              ran = true;
+              runInCallback(this, task);
+            }
           }
         }
-      }
-    );
-  }
+      );
+    }
 
-  /**
-   * Runs one deferred task with {@code sync} recorded as the transaction whose after-commit work is
-   * executing, so a cache write it triggers runs inline instead of registering a callback the
-   * current commit cannot visit.
-   *
-   * @param sync the synchronization owning this deferred work
-   * @param task the deferred task
-   */
-  private static void runInAfterCommit(TransactionSynchronization sync, Runnable task) {
-    TransactionSynchronization previous = AFTER_COMMIT_SYNC.get();
-    AFTER_COMMIT_SYNC.set(sync);
-    try {
-      task.run();
-    } finally {
-      if (previous == null) {
-        AFTER_COMMIT_SYNC.remove();
-      } else {
-        AFTER_COMMIT_SYNC.set(previous);
+    /**
+     * Runs one deferred task with {@code callback} recorded as the synchronization whose
+     * after-commit work is executing, so a cache write it triggers runs inline instead of
+     * registering a callback the current commit cannot visit.
+     *
+     * @param callback the synchronization owning this deferred work
+     * @param task     the deferred task
+     */
+    private void runInCallback(TransactionSynchronization callback, Runnable task) {
+      Object previous = runningCallback.get();
+      runningCallback.set(callback);
+      try {
+        task.run();
+      } finally {
+        if (previous == null) {
+          runningCallback.remove();
+        } else {
+          runningCallback.set(previous);
+        }
       }
     }
   }

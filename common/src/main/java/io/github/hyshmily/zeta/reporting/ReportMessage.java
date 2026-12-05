@@ -55,6 +55,15 @@ public record ReportMessage(
    */
   public static final int MAX_ENTRIES = 100_000;
 
+  /**
+   * Largest encoded report frame the reporter assembles. The entry cap alone bounds nothing about
+   * the payload: 100 000 keys of ~100 bytes are ~10 MB, which the transport refuses outright, so
+   * the whole frame — every key in it — is dropped without a trace. The budget also keeps a frame
+   * inside the default 256 KiB HTTP/2 flow-control window, so one report does not stall the stream
+   * until the peer refills it.
+   */
+  public static final int MAX_FRAME_BYTES = 128 * 1024;
+
   /** Validates the one invariant every reader relies on: {@code size} addresses both arrays. */
   public ReportMessage {
     Objects.requireNonNull(appName, "appName must not be null");

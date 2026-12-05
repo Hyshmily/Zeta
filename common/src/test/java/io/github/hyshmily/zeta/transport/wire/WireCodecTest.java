@@ -21,12 +21,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
-
-import io.github.hyshmily.zeta.sync.local.SyncType;
-import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
-import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
+import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
+import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -41,6 +41,9 @@ class WireCodecTest {
 
   private static final Predicate<String> ACCEPT_ALL = app -> true;
 
+  /** The report gate sees the whole header, so its accept-all form ignores every field. */
+  private static final WireCodec.ReportGate ACCEPT_ALL_REPORT = (app, timestamp, epoch, size) -> true;
+
   @Test
   void aReportBatchRoundTripsWithItsCountsAndEpoch() {
     ReportMessage original = new ReportMessage(
@@ -53,7 +56,7 @@ class WireCodecTest {
       2
     );
 
-    ReportMessage decoded = WireCodec.decodeReport(WireCodec.encodeReport(original), ACCEPT_ALL);
+    ReportMessage decoded = WireCodec.decodeReport(WireCodec.encodeReport(original), ACCEPT_ALL_REPORT);
 
     assertThat(decoded).isNotNull();
     assertThat(decoded.appName()).isEqualTo("order");
@@ -69,7 +72,7 @@ class WireCodecTest {
   void aForeignReportIsRejectedByTheGate() {
     ReportMessage original = new ReportMessage(1L, "other", 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
 
-    assertThat(WireCodec.decodeReport(WireCodec.encodeReport(original), app -> false)).isNull();
+    assertThat(WireCodec.decodeReport(WireCodec.encodeReport(original), (app, ts, epoch, size) -> false)).isNull();
   }
 
   @Test
@@ -78,7 +81,7 @@ class WireCodecTest {
     byte[] frame = WireCodec.encodeReport(original).bytes();
     byte[] trailing = java.util.Arrays.copyOf(frame, frame.length + 1);
 
-    assertThatThrownBy(() -> WireCodec.decodeReport(new WireFrame(trailing), ACCEPT_ALL))
+    assertThatThrownBy(() -> WireCodec.decodeReport(new WireFrame(trailing), ACCEPT_ALL_REPORT))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("Trailing bytes");
   }
@@ -145,7 +148,7 @@ class WireCodecTest {
 
   @Test
   void aHeartbeatRoundTripsAndDropsAMissingWorkerIdentity() {
-    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(3L, "worker-1", 17L, true, "order");
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order");
 
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
 
@@ -154,10 +157,36 @@ class WireCodecTest {
     writer.writeNullableString("order");
     writer.writeLong(1L);
     writer.writeLong(1L);
-    writer.writeByte(1);
     writer.writeString("   ");
 
     assertThat(WireCodec.decodeHeartbeat(new WireFrame(writer.toByteArray()))).isNull();
+  }
+
+  @Test
+  void aHotSnapshotChunkRoundTripsAndKeepsItsHeader() {
+    HotSnapshot original = new HotSnapshot(
+      7L,
+      "worker-1",
+      3L,
+      42L,
+      2,
+      true,
+      List.of(new HotSnapshot.Entry("user:42", 41L), new HotSnapshot.Entry("user:43", 42L)),
+      "order"
+    );
+
+    HotSnapshot decoded = WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original), ACCEPT_ALL);
+
+    assertThat(decoded).isEqualTo(original);
+    assertThat(decoded.lastChunk()).isTrue();
+    assertThat(decoded.entries()).extracting(HotSnapshot.Entry::key).containsExactly("user:42", "user:43");
+  }
+
+  @Test
+  void aForeignHotSnapshotIsRejectedByTheGate() {
+    HotSnapshot original = new HotSnapshot(7L, "worker-1", 3L, 42L, 0, true, List.of(), "other");
+
+    assertThat(WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original), "order"::equals)).isNull();
   }
 
   @Test
@@ -208,13 +237,7 @@ class WireCodecTest {
 
   @Test
   void aBatchWithTrailingBytesIsRejectedWholesale() {
-    byte[] frame = WireCodec.encodeSyncBatch(
-      "order",
-      "inst-1",
-      7L,
-      11L,
-      List.of(new SyncEntry("a", 7L))
-    ).bytes();
+    byte[] frame = WireCodec.encodeSyncBatch("order", "inst-1", 7L, 11L, List.of(new SyncEntry("a", 7L))).bytes();
     byte[] trailing = java.util.Arrays.copyOf(frame, frame.length + 1);
 
     assertThat(WireCodec.decodeSync(new WireFrame(trailing), ACCEPT_ALL, "inst-2")).isNull();

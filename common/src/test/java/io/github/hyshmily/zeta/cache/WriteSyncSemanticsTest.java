@@ -17,8 +17,15 @@ package io.github.hyshmily.zeta.cache;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -97,6 +104,58 @@ class WriteSyncSemanticsTest {
 
       assertThat(support.cache.<String>peek("k")).isEqualTo("newer");
       assertThat(support.invalidations).isEmpty();
+    }
+  }
+
+  /**
+   * The refresh samples its TTL fallback before blocking I/O. A resident installed during that I/O
+   * owns the write, so its own (short) TTL must win over the global default sampled beforehand.
+   */
+  @Test
+  @DisplayName("a refresh keeps the TTL of a resident installed while its loader was in I/O")
+  void refreshKeepsTheResidentsTtlAcrossBlockingIo() throws Exception {
+    try (StampTestSupport support = new StampTestSupport()) {
+      CountDownLatch loaderEntered = new CountDownLatch(1);
+      CountDownLatch residentInstalled = new CountDownLatch(1);
+      ExecutorService pool = Executors.newSingleThreadExecutor();
+      try {
+        Future<?> refresh = pool.submit(() ->
+          support.cache.refresh(
+            "k",
+            () -> {
+              loaderEntered.countDown();
+              try {
+                assertThat(residentInstalled.await(5, TimeUnit.SECONDS)).isTrue();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+              }
+              return "fresh";
+            },
+            false
+          )
+        );
+        assertThat(loaderEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+        // A lower-versioned resident with a short declared TTL lands while the loader is away.
+        CacheEntry shortLived = EntryDraft.blank(null)
+          .value("short")
+          .version(0L)
+          .ttl(1_000L, 500L)
+          .expiryAt(Long.MAX_VALUE, Long.MAX_VALUE)
+          .build();
+        support.l1.put("k", shortLived);
+        residentInstalled.countDown();
+        refresh.get(5, TimeUnit.SECONDS);
+      } finally {
+        residentInstalled.countDown();
+        pool.shutdownNow();
+      }
+
+      CacheEntry stored = support.l1.getIfPresent("k");
+      assertThat(stored).isNotNull();
+      assertThat(stored.getHardTtlMs()).as("the live resident's TTL, not the pre-I/O default").isEqualTo(1_000L);
+      assertThat(stored.getSoftTtlMs()).isEqualTo(500L);
     }
   }
 

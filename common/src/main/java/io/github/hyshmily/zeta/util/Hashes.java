@@ -16,34 +16,17 @@
 package io.github.hyshmily.zeta.util;
 
 /**
- * 32-bit hash mixing shared by the routing and detection paths.
+ * 64-bit hash mixing shared by the routing, sketch and sliding-window paths.
  *
- * <p>{@link String#hashCode()} is cheap and cached but weakly distributed for
- * patterned keys. Applying the Murmur3 finalizer ({@code fmix32}) gives full
- * avalanche with two multiplies and three shifts, turning it into a
- * well-spread index for the consistent-hash ring, sketch fingerprints and
- * lock stripes.
+ * <p>Applying the Murmur3 finalizer ({@code fmix64}) and FNV-1a over the full character sequence
+ * avoids {@link String#hashCode()} collisions on patterned keys and gives well-spread values for
+ * the consistent-hash ring, sketch fingerprints and detector slots.
  *
- * <p>Deterministic across JVMs: the same input always yields the same mixed
- * value, so App instances agree on consistent-hash ring placement.
+ * <p>Deterministic across JVMs: the same input always yields the same mixed value, so App
+ * instances agree on consistent-hash ring placement.
  */
 @Internal
 public final class Hashes {
-
-  /**
-   * Avalanche-mix a 32-bit value (Murmur3 x86_32 finalizer).
-   *
-   * @param hash the raw value, typically {@link String#hashCode()}
-   * @return the mixed value
-   */
-  public static int mix32(int hash) {
-    hash ^= hash >>> 16;
-    hash *= 0x85ebca6b;
-    hash ^= hash >>> 13;
-    hash *= 0xc2b2ae35;
-    hash ^= hash >>> 16;
-    return hash;
-  }
 
   /**
    * Avalanche-mix a 64-bit value (Murmur3 x86_64 finalizer).

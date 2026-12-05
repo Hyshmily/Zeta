@@ -46,8 +46,9 @@ import org.mockito.ArgumentCaptor;
  * <p>A fresh counter anchors {@code lastDetectorFlushMs} at construction, so its first tide
  * accumulates like every other one instead of flushing a partial batch immediately.
  *
- * <p>The accumulator exists only when a reporter is wired: without one the tide interval already is
- * the detector interval and each tide is ingested directly.
+ * <p>The accumulator exists with or without a reporter: a boundary tide is ingested directly
+ * (zero copy), while a burst compressed toward 50 ms is merged into it and flushed once per
+ * detector interval.
  */
 class AccessCounterTideTest {
 
@@ -114,22 +115,50 @@ class AccessCounterTideTest {
   }
 
   /**
-   * Without a reporter the tide already runs at the detector cadence: each snapshot goes straight
-   * to the sketch instead of being copied through a second buffer and a deferred 1 ms flush.
+   * Without a reporter a boundary tide still goes straight to the sketch in its flat form: no
+   * accumulator copy and no deferred 1 ms flush. The clock slack keeps this true when the
+   * scheduler lands the tide a millisecond or two early.
    */
   @Test
-  void withoutReporter_eachTideIsIngestedDirectly() {
+  void withoutReporter_aBoundaryTideIsIngestedDirectly() {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     AccessCounter counter = new AccessCounter(detector, null, mock(ScheduledExecutorService.class), 50L, 500L);
 
-    counter.onTide(snap(Map.of("k", 1L), 500L));
+    try {
+      TimeSource.setTimeOffsetForTest(0L, 600L);
+      counter.onTide(snap(Map.of("k", 1L), 500L));
+    } finally {
+      TimeSource.setTimeOffsetForTest(0L, 0L);
+    }
 
-    // No reporter: the snapshot goes straight to the sketch in its flat form — no intermediate map.
     ArgumentCaptor<String[]> keys = ArgumentCaptor.forClass(String[].class);
     ArgumentCaptor<long[]> counts = ArgumentCaptor.forClass(long[].class);
     verify(detector, times(1)).ingest(keys.capture(), counts.capture(), eq(1));
     assertThat(keys.getValue()[0]).isEqualTo("k");
     assertThat(counts.getValue()[0]).isEqualTo(1L);
+  }
+
+  /**
+   * A scan compresses the tide pacer toward 50 ms. Without the accumulator that handed the sketch
+   * ten times the configured ingest rate exactly during the burst it exists to batch.
+   */
+  @Test
+  void withoutReporter_aBurstOfEarlyTidesIsBatchedIntoOneIngest() {
+    HotKeyDetector detector = mock(HotKeyDetector.class);
+    AccessCounter counter = new AccessCounter(detector, null, mock(ScheduledExecutorService.class), 50L, 500L);
+
+    try {
+      for (int tide = 1; tide <= 10; tide++) {
+        TimeSource.setTimeOffsetForTest(0L, 50L * tide);
+        counter.onTide(snap(Map.of("k", 1L), 50L));
+      }
+    } finally {
+      TimeSource.setTimeOffsetForTest(0L, 0L);
+    }
+
+    ArgumentCaptor<long[]> counts = ArgumentCaptor.forClass(long[].class);
+    verify(detector, times(1)).ingest(any(String[].class), counts.capture(), eq(1));
+    assertThat(counts.getValue()[0]).as("ten tides merged into one sketch update").isEqualTo(10L);
   }
 
   /**

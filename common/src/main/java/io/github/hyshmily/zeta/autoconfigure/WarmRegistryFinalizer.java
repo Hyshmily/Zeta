@@ -45,33 +45,33 @@ import org.springframework.beans.factory.SmartInitializingSingleton;
 @Internal
 public final class WarmRegistryFinalizer implements SmartInitializingSingleton {
 
-  private final NamespacePolicyRegistry policies;
-  private final NamespaceKeys keys;
-  private final ObjectProvider<ZetaWarmConfigurer> configurers;
-  private final ObjectProvider<WarmLoaderBinder> binders;
   private final HotKeyCache cache;
-  private final AccessCounter accessCounter;
+  private final NamespaceKeys keys;
   private final HotKeyDetector detector;
+  private final AccessCounter accessCounter;
+  private final NamespacePolicyRegistry policies;
   private final ObjectProvider<KeepWarm> keepWarm;
+  private final ObjectProvider<WarmLoaderBinder> binders;
+  private final ObjectProvider<ZetaWarmConfigurer> configurers;
 
   public WarmRegistryFinalizer(
-    NamespacePolicyRegistry policies,
-    NamespaceKeys keys,
-    ObjectProvider<ZetaWarmConfigurer> configurers,
-    ObjectProvider<WarmLoaderBinder> binders,
     HotKeyCache cache,
-    AccessCounter accessCounter,
+    NamespaceKeys keys,
     HotKeyDetector detector,
-    ObjectProvider<KeepWarm> keepWarm
+    AccessCounter accessCounter,
+    NamespacePolicyRegistry policies,
+    ObjectProvider<KeepWarm> keepWarm,
+    ObjectProvider<WarmLoaderBinder> binders,
+    ObjectProvider<ZetaWarmConfigurer> configurers
   ) {
-    this.policies = policies;
-    this.keys = keys;
-    this.configurers = configurers;
-    this.binders = binders;
     this.cache = cache;
-    this.accessCounter = accessCounter;
+    this.keys = keys;
     this.detector = detector;
+    this.accessCounter = accessCounter;
+    this.policies = policies;
     this.keepWarm = keepWarm;
+    this.binders = binders;
+    this.configurers = configurers;
   }
 
   @Override

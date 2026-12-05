@@ -19,6 +19,7 @@ import static io.github.hyshmily.zeta.constants.ZetaConstants.TOPK_INCR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -54,14 +55,34 @@ class AccessCounterRecordTest {
   }
 
   @Test
-  void readPathNoReportFeedsTheSketchDirectly() {
+  void readPathNoReportBuffersLocallyAndNotifiesTheObserver() {
     AccessCounter counter = counter();
+    ReadObserver observer = mock(ReadObserver.class);
+    counter.setReadObserver(observer);
 
     counter.record("k", false);
 
-    verify(detector).addDirect("k", TOPK_INCR);
+    verify(detector, never()).addDirect(anyString(), anyLong());
     assertThat(counter.pendingKeyCount()).isZero();
     verify(reporter, never()).publishDirect(anyMap());
+    verify(observer).onRead(eq("k"), anyLong());
+  }
+
+  /** The buffered detection leg reaches the sketch on the next tide, not on the read thread. */
+  @Test
+  void readPathNoReportFeedsTheSketchOnTheNextTide() {
+    AccessCounter counter = counter();
+    counter.record("k", false);
+    try {
+      io.github.hyshmily.zeta.util.TimeSource.setTimeOffsetForTest(0L, 600L);
+      counter.onTide(io.github.hyshmily.zeta.counter.TideSnapshot.empty(50L));
+    } finally {
+      io.github.hyshmily.zeta.util.TimeSource.setTimeOffsetForTest(0L, 0L);
+    }
+
+    org.mockito.ArgumentCaptor<String[]> keys = org.mockito.ArgumentCaptor.forClass(String[].class);
+    verify(detector).ingest(keys.capture(), org.mockito.ArgumentMatchers.any(long[].class), eq(1));
+    assertThat(keys.getValue()[0]).isEqualTo("k");
   }
 
   @Test

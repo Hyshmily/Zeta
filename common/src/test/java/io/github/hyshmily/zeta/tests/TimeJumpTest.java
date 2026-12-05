@@ -26,6 +26,7 @@ import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.util.TimeSource;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -37,13 +38,24 @@ import org.junit.jupiter.api.Test;
  */
 class TimeJumpTest {
 
+  /**
+   * Starts every test from the unsynthesized axis. The offsets are absolute and JVM-global, so an
+   * offset left behind by another class in the same fork would be the baseline every heartbeat below
+   * is recorded against, and the steps this class applies would land relative to it.
+   */
+  @BeforeEach
+  void resetClock() {
+    TimeSource.setTimeOffsetForTest(0, 0);
+  }
+
+  /** Hands the clock back unsynthesized so this class cannot leak its own offsets into later classes. */
   @AfterEach
   void tearDown() {
     TimeSource.setTimeOffsetForTest(0, 0);
   }
 
   private static WorkerHeartbeatMessage heartbeat(String workerId, long epoch) {
-    return new WorkerHeartbeatMessage(0L, workerId, epoch, true, null);
+    return new WorkerHeartbeatMessage(0L, workerId, epoch, null);
   }
 
   // ── TimeSource semantics ──
@@ -146,33 +158,28 @@ class TimeJumpTest {
   }
 
   /**
-   * Verifies that a monotonic axis anchored below zero still answers readiness and liveness
-   * correctly, and that the cached cluster verdict expires there. The record packs the readiness
-   * flag and the evidence instant into one word, and the health cache stores its computation
-   * instant against this view's own base: a negative sample must neither flip the two readings nor
-   * pin a stale "healthy" answer for the life of the process.
+   * Verifies that a monotonic axis anchored below zero still answers liveness correctly, and that the
+   * cached cluster verdict expires there. The record holds the evidence instant as a signed
+   * monotonic value, and the health cache stores its computation instant against this view's own
+   * base: a negative sample must not be mistaken for anything but an instant, and must not pin a
+   * stale "healthy" answer for the life of the process.
    */
   @Test
-  void negativeMonotonicAxis_shouldKeepReadinessAndTheHealthCacheHonest() {
+  void negativeMonotonicAxis_shouldKeepLivenessAndTheHealthCacheHonest() {
     long base = -TimeSource.monotonicMillis() - 1_000L;
     TimeSource.setTimeOffsetForTest(0, base);
 
     HealthView view = new ClusterHealth(5_000);
-    view.onHeartbeat(heartbeat("ready", 1L));
-    view.onHeartbeat(notReady("warming", 1L));
+    view.onHeartbeat(heartbeat("w1", 1L));
 
-    assertThat(view.getAliveWorkerIds()).as("a negative instant is not a readiness flag").containsExactly("ready");
+    assertThat(view.getAliveWorkerIds()).as("a negative instant is a real evidence stamp").containsExactly("w1");
     assertThat(view.isClusterHealthy()).isTrue();
 
     TimeSource.setTimeOffsetForTest(0, base + 7_000L);
 
-    assertThat(view.getAliveWorkerIds()).as("the heartbeat window elapsed").doesNotContain("ready");
+    assertThat(view.getAliveWorkerIds()).as("the heartbeat window elapsed").doesNotContain("w1");
     assertThat(view.isClusterHealthy())
       .as("a cached verdict expires after its TTL on a negative axis instead of pinning itself")
       .isFalse();
-  }
-
-  private static WorkerHeartbeatMessage notReady(String workerId, long epoch) {
-    return new WorkerHeartbeatMessage(0L, workerId, epoch, false, null);
   }
 }

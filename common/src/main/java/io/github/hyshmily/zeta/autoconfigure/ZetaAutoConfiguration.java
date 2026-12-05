@@ -26,6 +26,7 @@ import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -82,11 +83,14 @@ public class ZetaAutoConfiguration {
   /** Thread-name prefix for the interruptible load pool, local to this assembly. */
   private static final String PREFIX_LOAD = "zeta-load";
 
+  /** Thread-name prefix for the broadcast send pool (design decisions: buffering and ordering). */
+  private static final String PREFIX_SEND = "zeta-send";
+
   /** Thread-name prefix for the peer-REFRESH load pool, local to this assembly. */
   private static final String PREFIX_PEER_REFRESH = "zeta-peer-refresh";
 
-  /** Thread-name prefix for the broadcast send pool (design decisions: buffering and ordering). */
-  private static final String PREFIX_SEND = "zeta-send";
+  /** Thread-name prefix for the pool that settles timed-out background reloads. */
+  private static final String PREFIX_RELOAD_SETTLE = "zeta-reload-settle";
 
   private final ZetaProperties properties;
 
@@ -168,7 +172,7 @@ public class ZetaAutoConfiguration {
    * Create the app-side {@link HotKeyDetector} — the write edge of the local
    * sketch.
    *
-   * <p>Since design decisions: access counting the detector owns no buffering:
+   * <p>The detector owns no buffering (design decisions: access counting):
    * the read path counts once in the shared {@link AccessCounter}, whose tide
    * delivers merged batches to {@link HotKeyDetector#ingest(Map)}. It is
    * deliberately <b>not</b> a {@link TopK} bean: queries (actuator, Micrometer,
@@ -265,11 +269,12 @@ public class ZetaAutoConfiguration {
    * rather than duplicating the load. Configuration parameters (max in-flight entries,
    * TTL, timeout) are read from {@link ZetaProperties}.
    *
-   * @param properties      the HotKey configuration properties (never {@code null})
-   * @param loadExecutor    the interruptible pool reserved for
-   *                        {@link io.github.hyshmily.zeta.util.InterruptingAsync}
-   *                        loads (never {@code null})
-   * @param breakerRegistry the per-prefix breaker shards protecting remote load calls (never {@code null})
+   * @param properties          the HotKey configuration properties (never {@code null})
+   * @param loadExecutor        the interruptible pool reserved for
+   *                            {@link io.github.hyshmily.zeta.util.InterruptingAsync}
+   *                            loads (never {@code null})
+   * @param settlementExecutor  where a timed-out leader settles, off the shared timer thread
+   * @param breakerRegistry     the per-prefix breaker shards protecting remote load calls (never {@code null})
    * @return a new SingleFlight instance
    */
   @Bean
@@ -277,6 +282,7 @@ public class ZetaAutoConfiguration {
   public SingleFlight singleFlight(
     ZetaProperties properties,
     @Qualifier("interruptibleLoadExecutor") Executor loadExecutor,
+    @Qualifier("reloadSettlementExecutor") Executor settlementExecutor,
     CircuitBreakerRegistry breakerRegistry
   ) {
     return new SingleFlight(
@@ -284,6 +290,7 @@ public class ZetaAutoConfiguration {
       properties.getInFlightTtlSeconds(),
       properties.getInFlightTimeoutSeconds(),
       loadExecutor,
+      settlementExecutor,
       breakerRegistry
     );
   }
@@ -296,6 +303,7 @@ public class ZetaAutoConfiguration {
    * layers, and a namespace whose methods disagree becomes non-prewarmable rather than guessing.
    *
    * @param properties             the HotKey configuration properties (never {@code null})
+   * @param keys                   the configured key formats (never {@code null})
    * @param clusterLoaderProvider  the optional deployment-wide warmable loader
    * @return a new policy registry
    */
@@ -303,15 +311,16 @@ public class ZetaAutoConfiguration {
   @ConditionalOnMissingBean
   public NamespacePolicyRegistry namespacePolicyRegistry(
     ZetaProperties properties,
+    NamespaceKeys keys,
     ObjectProvider<CacheLoader<String, Object>> clusterLoaderProvider
   ) {
-    return new NamespacePolicyRegistry(properties, clusterLoaderProvider.getIfAvailable());
+    return new NamespacePolicyRegistry(properties, keys, clusterLoaderProvider.getIfAvailable());
   }
 
   /**
-   * Create the plan-time namespace format registry. It owns only each namespace's key format and
-   * locked PLAIN type; loaders and triggers stay in the warm registry, so a plan can be built
-   * while a bean is proxied without instantiating a user configurer.
+   * Create the namespace format registry from configuration. It owns only each namespace's key
+   * format; loaders and triggers stay in the warm registry, so a plan can be built while a bean is
+   * proxied without instantiating a user configurer.
    *
    * @param properties the HotKey configuration properties (never {@code null})
    * @return a new format registry
@@ -319,7 +328,7 @@ public class ZetaAutoConfiguration {
   @Bean
   @ConditionalOnMissingBean
   public NamespaceKeys namespaceKeys(ZetaProperties properties) {
-    return new NamespaceKeys(properties.getKeyFormat());
+    return new NamespaceKeys(properties.getKeyFormat(), properties.getKeyFormats());
   }
 
   /**
@@ -337,14 +346,12 @@ public class ZetaAutoConfiguration {
 
   /**
    * Create the background soft-expire refresh executor: per-key dedup, a
-   * global refresh limiter, timeout protection, and a closed retry window on
+   * global refresh limiter, a bounded interruptible load, and a closed retry window on
    * failure. Shares the entry lifecycle, so an in-flight refresh is
    * refused by the same invalidation tombstones as every other fill.
    *
    * @param hotLocalCache     the L1 Caffeine cache (never {@code null})
-   * @param loadExecutor      the interruptible pool reserved for
-   *                          {@link io.github.hyshmily.zeta.util.InterruptingAsync}
-   *                          refresh loads (never {@code null})
+   * @param reloader          the guarded background-load path (never {@code null})
    * @param entryLifecycle    the entry lifecycle (TTL policy and tombstones, never {@code null})
    * @param properties        the HotKey configuration properties (never {@code null})
    * @return a new DefaultBackgroundRefresher instance
@@ -353,16 +360,15 @@ public class ZetaAutoConfiguration {
   @ConditionalOnMissingBean
   public BackgroundRefresher backgroundRefresher(
     Cache<String, CacheEntry> hotLocalCache,
-    @Qualifier("interruptibleLoadExecutor") Executor loadExecutor,
+    BackgroundReloader reloader,
     EntryLifecycle entryLifecycle,
     ZetaProperties properties
   ) {
     return new DefaultBackgroundRefresher(
       hotLocalCache,
-      loadExecutor,
+      reloader,
       entryLifecycle,
-      properties.effectiveRefreshMaxPools(),
-      properties.getRefreshTimeoutMs()
+      properties.effectiveRefreshMaxPools()
     );
   }
 
@@ -430,16 +436,69 @@ public class ZetaAutoConfiguration {
   }
 
   /**
+   * Create the pool that publishes timed-out background reloads.
+   *
+   * <p>A reload's {@code orTimeout} fires on the JDK's single, JVM-global delayer thread, and
+   * completing the future there would run the settlement — a cache bin lock, a breaker update, a log
+   * write, a scheduler re-arm, the caller's own callbacks — on it. One slow settlement then froze
+   * every timeout in the process. This pool takes that publication instead.
+   *
+   * <p>Deliberately <b>not</b> the load pool: the settlements that matter most are the ones for loads
+   * that outlived their budget, and a pool whose threads are wedged in exactly those loads cannot run
+   * them. Two threads, so one long settlement cannot delay every other key's; the queue is unbounded
+   * because each settlement corresponds to one in-flight reload and dropping one would strand a
+   * refresh reservation and its waiters.
+   *
+   * @return the settlement executor
+   */
+  @Bean(name = "reloadSettlementExecutor", destroyMethod = "shutdown")
+  @ConditionalOnMissingBean(name = "reloadSettlementExecutor")
+  public Executor reloadSettlementExecutor() {
+    return Executors.newFixedThreadPool(2, new ZetaThreadFactory(PREFIX_RELOAD_SETTLE));
+  }
+
+  /**
+   * Create the single guarded path every background reload goes through: the soft refresh, the hard
+   * renewal and a peer {@code REFRESH}.
+   *
+   * @param loadExecutor         the interrupt-owned pool the loads run on
+   * @param settlementExecutor   where a timed-out load publishes its outcome
+   * @param breakerRegistryProvider the per-prefix breakers, when present
+   * @param properties           the live configuration
+   * @return the background reloader
+   */
+  @Bean
+  @ConditionalOnMissingBean
+  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
+  public BackgroundReloader backgroundReloader(
+    @Qualifier("interruptibleLoadExecutor") Executor loadExecutor,
+    @Qualifier("reloadSettlementExecutor") Executor settlementExecutor,
+    ObjectProvider<CircuitBreakerRegistry> breakerRegistryProvider,
+    ZetaProperties properties
+  ) {
+    return new BackgroundReloader(
+      loadExecutor,
+      settlementExecutor,
+      properties.getRefreshTimeoutMs(),
+      breakerRegistryProvider.getIfAvailable()
+    );
+  }
+
+  /**
    * Create the executor for blocking peer REFRESH loads.
    *
    * <p>A peer REFRESH is background work triggered by another instance, not by a local caller.
-   * Sharing the interruptible load pool let a REFRESH burst park the read-miss SingleFlight loads
-   * and the local renewal behind it. The pool is bounded and aborts on saturation; the sync
-   * context turns that rejection into a versioned local invalidation instead of blocking the
-   * dispatcher. Its concurrency reuses the refresh limiter's bound.
+   * Sharing the interruptible load pool for the <em>task body</em> let a REFRESH burst park the
+   * read-miss SingleFlight loads and the local renewal behind it. The pool is bounded and aborts on
+   * saturation; the sync context turns that rejection into a versioned local invalidation instead of
+   * blocking the dispatcher. Its concurrency reuses the refresh limiter's bound.
+   *
+   * <p>The source call inside that body does not run here: it goes through the
+   * {@link BackgroundReloader}, which bounds it and settles it on the load pool, so a wedged source
+   * costs a bounded wait instead of this thread.
    *
    * @param properties the HotKey configuration properties (never {@code null})
-   * @return a bounded executor reserved for peer refresh loads
+   * @return a bounded executor reserved for peer refresh task bodies
    */
   @Bean(name = "peerRefreshExecutor", destroyMethod = "shutdownNow")
   @ConditionalOnMissingBean(name = "peerRefreshExecutor")
@@ -551,9 +610,9 @@ public class ZetaAutoConfiguration {
     // ABORT (default) throws on saturation — upstream read paths swallow the
     // failure as a cache miss. CALLER_RUNS back-pressures the submitting thread
     // instead of dropping the async work.
-    var rejectionHandler = callerRuns
-      ? (RejectedExecutionHandler) new ThreadPoolExecutor.CallerRunsPolicy()
-      : (RejectedExecutionHandler) (r, exe) -> {
+    RejectedExecutionHandler rejectionHandler = callerRuns
+      ? new ThreadPoolExecutor.CallerRunsPolicy()
+      : (r, exe) -> {
           log.debug(
             "Zeta executor task rejected: pool={}, active={}, poolSize={}/{}, queueSize={}",
             threadPrefix,
@@ -722,14 +781,14 @@ public class ZetaAutoConfiguration {
     ObjectProvider<KeepWarm> keepWarm
   ) {
     return new WarmRegistryFinalizer(
-      policies,
-      keys,
-      configurers,
-      binders,
       hotKeyCache,
-      accessCounter,
+      keys,
       hotKeyDetector,
-      keepWarm
+      accessCounter,
+      policies,
+      keepWarm,
+      binders,
+      configurers
     );
   }
 

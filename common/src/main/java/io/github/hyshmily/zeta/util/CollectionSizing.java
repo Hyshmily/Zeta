@@ -28,14 +28,14 @@ package io.github.hyshmily.zeta.util;
 @Internal
 public final class CollectionSizing {
 
-  private static final float DEFAULT_LOAD_FACTOR = 0.75f;
+  private static final double DEFAULT_LOAD_FACTOR = 0.75d;
 
   /**
    * @param expectedEntries the number of entries the container must hold
    * @return a constructor capacity that avoids a rehash at the default load factor
    */
   public static int capacity(int expectedEntries) {
-    return (int) Math.ceil(expectedEntries / (double) DEFAULT_LOAD_FACTOR);
+    return (int) Math.ceil(expectedEntries / DEFAULT_LOAD_FACTOR);
   }
 
   private CollectionSizing() {}

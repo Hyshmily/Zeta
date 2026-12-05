@@ -53,6 +53,12 @@ public enum SyncSkipReason {
   /** The async refresh executor rejected the load under backpressure; degraded locally. */
   REFRESH_REJECTED,
 
+  /** The key's circuit breaker denied the peer REFRESH, so the source was never queried. */
+  REFRESH_SUPPRESSED_BREAKER,
+
+  /** The peer REFRESH load outlived the background reload budget; degraded locally. */
+  REFRESH_TIMEOUT,
+
   /** A peer REFRESH loader threw; the value event was degraded locally instead of retried. */
   REFRESH_FAILED,
 }

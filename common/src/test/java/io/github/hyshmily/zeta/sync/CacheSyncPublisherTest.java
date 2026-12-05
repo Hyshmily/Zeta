@@ -19,13 +19,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
-
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.sync.local.SyncType;
 import io.github.hyshmily.zeta.transport.RecordingSyncSink;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
-import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;

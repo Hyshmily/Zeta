@@ -79,11 +79,13 @@ class WorkerListenerBatchFoldTest {
   }
 
   /**
-   * The fold is exercised through the production dispatcher callback; the method stays private so
-   * the listener exposes no test-only seam.
+   * The fold is exercised through the production run applier; the method stays private so the
+   * listener exposes no test-only seam. A batch may also carry snapshot revocations, which the
+   * dispatcher batch applies in submission order without folding — they are not versions of the
+   * same decision.
    */
   private static void dispatch(WorkerListener listener, List<WorkerDecision> batch) throws Exception {
-    Method method = WorkerListener.class.getDeclaredMethod("dispatchBatch", List.class);
+    Method method = WorkerListener.class.getDeclaredMethod("applyDecisions", List.class);
     method.setAccessible(true);
     method.invoke(listener, batch);
   }

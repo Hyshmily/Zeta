@@ -201,14 +201,14 @@ public class ClusterHealth implements HealthView {
       }
 
       if (record == null || hb.epoch() > record.epoch) {
-        records.put(hb.workerId(), new WorkerHealthRecord(hb.workerId(), hb.epoch(), now, hb.readyToServe()));
+        records.put(hb.workerId(), new WorkerHealthRecord(hb.workerId(), hb.epoch(), now));
         previousEpoch = record == null ? UNKNOWN_EPOCH : record.epoch;
         joined = record == null;
         rejoined = !joined;
         invalidate = true;
       } else {
         boolean wasAlive = aliveAt(record, now);
-        record.onHeartbeatSample(now, hb.readyToServe(), heartbeatTimeoutMs);
+        record.onHeartbeatSample(now, heartbeatTimeoutMs);
         invalidate = wasAlive != aliveAt(record, now);
         previousEpoch = UNKNOWN_EPOCH;
         rejoined = false;
@@ -253,13 +253,10 @@ public class ClusterHealth implements HealthView {
   /**
    * Returns whether the cluster is currently considered healthy.
    *
-   * <p>A Worker is considered alive when both conditions hold:
-   * <ul>
-   *   <li>{@code readyToServe == true} (Worker completed initialization)</li>
-   *   <li>Time since the last heartbeat is below the effective window — the
-   *       static heartbeat timeout, or the adaptive per-Worker estimate when an
-   *       adaptive floor is configured</li>
-   * </ul>
+   * <p>A Worker is considered alive while the time since its last heartbeat is below the effective
+   * window — the static heartbeat timeout, or the adaptive per-Worker estimate when an adaptive floor
+   * is configured. A heartbeat is liveness evidence on its own: the Worker binds its port before the
+   * first frame can arrive, so there is no start-up state a peer has to wait out.
    *
    * <p>The cluster is healthy when the count of alive Workers is at least the
    * minimum threshold. When {@code minAliveWorkers} is not configured ({@code <= 0}),
@@ -312,9 +309,9 @@ public class ClusterHealth implements HealthView {
    * @return {@code true} if the minimum alive Worker threshold is met
    */
   private boolean computeClusterHealthy(long now) {
-    int minAlive = minAliveWorkers;
     int observed = 0;
     int aliveCount = 0;
+    int minAlive = minAliveWorkers;
     for (WorkerHealthRecord record : records.values()) {
       observed++;
       if (aliveAt(record, now)) {
@@ -337,8 +334,8 @@ public class ClusterHealth implements HealthView {
   }
 
   /**
-   * Returns the set of Worker IDs that are currently alive: ready to serve and with
-   * liveness evidence inside their effective window. The judgment is exactly
+   * Returns the set of Worker IDs that are currently alive: heartbeats arriving inside their
+   * effective window. The judgment is exactly
    * {@link WorkerHealthRecord#isAlive(long, long, long)}, shared with
    * {@link #isAlive(String)} and the cluster-health computation — one liveness predicate
    * for every consumer.
@@ -397,7 +394,7 @@ public class ClusterHealth implements HealthView {
   /**
    * Whether the given Worker is currently considered alive — the same
    * freshness-based judgment as {@link #getAliveWorkerIds()} and the ring /
-   * report path: ready to serve and inside its effective liveness window.
+   * report path: inside its effective liveness window.
    * Unknown Workers are never alive. O(1) per-record lookup — safe on the
    * read path.
    *
@@ -455,15 +452,14 @@ public class ClusterHealth implements HealthView {
   /**
    * Per-Worker health state tracked within the cluster health view.
    *
-   * <p>Each record captures the Worker's current epoch, liveness timing and
-   * readiness. Records are created on first heartbeat, mutated in place while the
-   * epoch is unchanged, and replaced on epoch change under the health view's record
-   * lock.
+   * <p>Each record captures the Worker's current epoch and liveness timing. Records are created on
+   * first heartbeat, mutated in place while the epoch is unchanged, and replaced on epoch change
+   * under the health view's record lock.
    *
    * <p>A Worker transitions through these states:
    * <ul>
-   *   <li><b>Startup:</b> not ready until the first detection cycle completes</li>
-   *   <li><b>Healthy:</b> ready, heartbeats arriving within the window</li>
+   *   <li><b>Joined:</b> a heartbeat arrived; the record is alive until its window elapses</li>
+   *   <li><b>Healthy:</b> heartbeats arriving within the window</li>
    *   <li><b>Restarted:</b> New epoch detected; old record replaced entirely</li>
    * </ul>
    */
@@ -479,10 +475,8 @@ public class ClusterHealth implements HealthView {
     public final long epoch;
 
     /**
-     * Bit 0 carries the readiness flag, bits 63..1 the last alive-evidence instant as a signed
-     * monotonic value. One volatile write updates both, so a reader can never pair a stale flag
-     * with a newer timestamp. The flag owns its own bit rather than borrowing the timestamp's sign,
-     * so every instant — negative, zero or positive — round-trips with its readiness intact.
+     * The last alive-evidence instant on the monotonic axis. One volatile write publishes a new
+     * heartbeat, so a reader never pairs a fresh sample with a stale estimator state.
      */
     private volatile long aliveState;
 
@@ -503,42 +497,28 @@ public class ClusterHealth implements HealthView {
      * @param workerId the Worker node ID; immutable for the life of the record
      * @param epoch    the Worker's restart counter; immutable for the life of the record
      * @param now      the monotonic instant of the heartbeat that created the record
-     * @param ready    the readiness flag carried by that heartbeat
      */
-    public WorkerHealthRecord(String workerId, long epoch, long now, boolean ready) {
+    public WorkerHealthRecord(String workerId, long epoch, long now) {
       this.epoch = epoch;
       this.workerId = workerId;
-      this.aliveState = packAliveState(now, ready);
+      this.aliveState = now;
     }
 
-    /** The last heartbeat arrival instant, independent of the readiness flag. */
+    /** The last heartbeat arrival instant. */
     public long getLastAliveEvidenceTime() {
-      return aliveState >> 1;
-    }
-
-    /**
-     * Packs readiness and a monotonic instant into one word: bit 0 is the flag, the signed
-     * timestamp occupies bits 63..1, which an arithmetic right shift restores exactly.
-     *
-     * @param now   the monotonic instant of the evidence
-     * @param ready the readiness flag carried by that heartbeat
-     * @return the packed state word
-     */
-    private static long packAliveState(long now, boolean ready) {
-      return (now << 1) | (ready ? 1L : 0L);
+      return aliveState;
     }
 
     /**
      * Feeds one heartbeat arrival: the inter-arrival delta updates the estimator and
-     * the same volatile write publishes the new evidence instant and readiness.
+     * the same volatile write publishes the new evidence instant.
      * Runs under the owning health view's record lock.
      *
      * @param now           the heartbeat's monotonic arrival instant
-     * @param ready         the readiness flag carried by the heartbeat
      * @param maxIntervalMs the static liveness window; an interval at or beyond it is an outage
      *                      sample and does not feed the estimator
      */
-    void onHeartbeatSample(long now, boolean ready, long maxIntervalMs) {
+    void onHeartbeatSample(long now, long maxIntervalMs) {
       long intervalMs = now - getLastAliveEvidenceTime();
       // An interval at or beyond the static ceiling means the Worker was already considered dead;
       // feeding that outage-length gap to the estimator would pin the adaptive window at the
@@ -562,7 +542,7 @@ public class ClusterHealth implements HealthView {
         long state = estimateOrWarmup;
         estimateOrWarmup = state < -1L ? state + 1L : srttMs + rttVar4xMs;
       }
-      aliveState = packAliveState(now, ready);
+      aliveState = now;
     }
 
     /**
@@ -570,20 +550,19 @@ public class ClusterHealth implements HealthView {
      * shared by the alive set, the cluster-health count, the routing predicate and the
      * Decision-Validity probe.
      *
-     * <p>Both conditions must hold: the Worker is ready, and the elapsed monotonic
-     * time since the last heartbeat is less than the effective liveness window. The
-     * monotonic clock means NTP wall-clock jumps cannot kill workers.
+     * <p>The elapsed monotonic time since the last heartbeat must be less than the
+     * effective liveness window; the monotonic clock means NTP wall-clock jumps cannot
+     * kill workers.
      *
      * @param timeoutMs       the static heartbeat timeout window in milliseconds (the
      *                        warm-up window and the adaptive ceiling); must be positive
      * @param floorMs         lower clamp for the adaptive window; {@code 0} disables
      *                        adaptive timeouts (see {@link #effectiveTimeoutMs})
-     * @return {@code true} if this Worker is ready and has provided liveness
-     *         evidence within the effective timeout window
+     * @return {@code true} if this Worker has provided liveness evidence within the
+     *         effective timeout window
      */
     public boolean isAlive(long now, long timeoutMs, long floorMs) {
-      long state = aliveState;
-      return (state & 1L) != 0L && now - (state >> 1) < effectiveTimeoutMs(timeoutMs, floorMs);
+      return now - aliveState < effectiveTimeoutMs(timeoutMs, floorMs);
     }
 
     /**

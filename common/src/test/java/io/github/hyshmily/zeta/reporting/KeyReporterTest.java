@@ -97,7 +97,7 @@ class KeyReporterTest {
   }
 
   private static void registerWorker(HealthView hv, String workerId) {
-    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, true, null));
+    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, null));
   }
 
   private static void record(AccessCounter counter, String key) {
@@ -371,7 +371,8 @@ class KeyReporterTest {
     // onFlush() first materialises the alive set via rebuildIfPossible; without this stub
     // the mock returns null, onFlush NPEs on aliveNodes.isEmpty() and the routing-failure counter
     // path is never exercised.
-    when(failingRing.rebuildIfPossible(any())).thenReturn(Set.of("worker-1"));
+    // Two admitted targets: with one, routing answers that target without consulting the ring.
+    when(failingRing.rebuildIfPossible(any())).thenReturn(Set.of("worker-1", "worker-2"));
     // Route to a node the admission did not capture so the reporter exercises the admitted-target
     // fallback, which owns the simulated failure.
     when(failingRing.locateNode(anyString())).thenReturn("new-worker");
@@ -400,6 +401,7 @@ class KeyReporterTest {
     );
     failingCounter.afterPropertiesSet();
     registerWorker(healthView, "worker-1");
+    registerWorker(healthView, "worker-2");
     failing.start();
     try {
       // First flush: locateNode throws inside the detached routing task.

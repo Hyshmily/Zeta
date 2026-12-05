@@ -370,10 +370,13 @@ class KeyDispatcherTest {
       0
     );
     started.observeCloseVia(d);
-    Thread closer = new Thread(() -> {
-      awaitUninterruptibly(batchEntered);
-      d.close();
-    }, "close-race");
+    Thread closer = new Thread(
+      () -> {
+        awaitUninterruptibly(batchEntered);
+        d.close();
+      },
+      "close-race"
+    );
     ExecutorService callers = Executors.newSingleThreadExecutor();
     try {
       closer.start();
@@ -1275,7 +1278,7 @@ class KeyDispatcherTest {
    * A scheduler that parks its first {@link #execute(Runnable)} until the test releases it,
    * then rejects that call; later submissions run normally. Reproduces a submit racing the
    * creator's executor admission.
-   */  private static class BlockingFirstRejectingExecutor extends ScheduledThreadPoolExecutor {
+   */ private static class BlockingFirstRejectingExecutor extends ScheduledThreadPoolExecutor {
 
     private final CountDownLatch firstEntered = new CountDownLatch(1);
     private final CountDownLatch releaseFirst = new CountDownLatch(1);

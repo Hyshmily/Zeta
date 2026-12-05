@@ -491,11 +491,8 @@ public class BroadcastBuffer implements DisposableBean {
    * @throws RejectedExecutionException if {@link #scheduler} rejects the flush task
    */
   private void ensureFlushScheduled(boolean immediate) {
-    ScheduledFuture<?> scheduled = scheduledFlush;
-    if (scheduled != null && !scheduled.isDone()) {
-      if (!immediate || scheduled.getDelay(TimeUnit.MILLISECONDS) <= 0L) {
-        return;
-      }
+    if (keepsArmedFlush(scheduledFlush, immediate)) {
+      return;
     }
 
     synchronized (scheduleLock) {
@@ -503,14 +500,18 @@ public class BroadcastBuffer implements DisposableBean {
         return;
       }
       ScheduledFuture<?> current = scheduledFlush;
+      if (keepsArmedFlush(current, immediate)) {
+        return;
+      }
       if (current != null && !current.isDone()) {
-        if (!immediate || current.getDelay(TimeUnit.MILLISECONDS) <= 0L) {
-          return;
-        }
         cancelScheduledFlush();
       }
       scheduledFlush = scheduler.schedule(this::flush, immediate ? 0L : flushDelayMs, TimeUnit.MILLISECONDS);
     }
+  }
+
+  private static boolean keepsArmedFlush(@Nullable ScheduledFuture<?> future, boolean immediate) {
+    return future != null && !future.isDone() && (!immediate || future.getDelay(TimeUnit.MILLISECONDS) <= 0L);
   }
 
   /**

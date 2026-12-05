@@ -171,9 +171,9 @@ public class ConsistentHashRing {
       }
     }
 
+    int index = 0;
     int[] hashes = new int[unique];
     int[] indexes = new int[unique];
-    int index = 0;
     for (long pair : packed) {
       int hash = (int) (pair >> 32);
       if (index == 0 || hash != hashes[index - 1]) {
@@ -247,8 +247,8 @@ public class ConsistentHashRing {
     long now
   ) {
     int[] hashes = ring.hashes;
-    int[] indexes = ring.indexes;
     String[] nodes = ring.nodes;
+    int[] indexes = ring.indexes;
     int slots = hashes.length;
     if (slots == 0) {
       return null;
@@ -308,11 +308,10 @@ public class ConsistentHashRing {
     @Nullable HealthView healthView,
     long now
   ) {
-    if (healthView != null) {
-      return healthView.isAlive(ring.nodes[node], now);
-    }
-    Predicate<String> predicate = Objects.requireNonNull(isAlive, "isAlive is required without a health view");
-    return predicate.test(ring.nodes[node]);
+    String nodeId = ring.nodes[node];
+    return healthView != null
+      ? healthView.isAlive(nodeId, now)
+      : Objects.requireNonNull(isAlive, "isAlive is required without a health view").test(nodeId);
   }
 
   /**
@@ -353,8 +352,7 @@ public class ConsistentHashRing {
       if (alive.equals(ring.live)) {
         return ring.live;
       }
-      RingState next = applyRebuild(alive);
-      rebuilt = next;
+      rebuilt = applyRebuild(alive);
       previous = ring;
     }
     // Logged outside the monitor: the rebuild log is per membership change, and a blocking appender

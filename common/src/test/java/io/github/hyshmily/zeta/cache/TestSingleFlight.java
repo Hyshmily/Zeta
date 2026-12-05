@@ -38,7 +38,8 @@ final class TestSingleFlight extends SingleFlight {
     java.util.concurrent.Executor executor,
     CircuitBreakerRegistry registry
   ) {
-    super(maxSize, ttlSec, timeoutSeconds, executor, registry);
+    // Timing-out loads settle on the executing thread, so a test observes the outcome synchronously.
+    super(maxSize, ttlSec, timeoutSeconds, executor, Runnable::run, registry);
   }
 
   <T> LoaderOutcome<T> loadOutcome(String cacheKey, Supplier<T> reader) {

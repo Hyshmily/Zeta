@@ -19,9 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sync.local.Batch;
-
-import io.github.hyshmily.zeta.sync.local.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
+import io.github.hyshmily.zeta.sync.local.SyncType;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -41,7 +40,7 @@ class BatchTest {
   }
 
   @Test
-  @DisplayName("a covered INVALIDATE forbids a soft-expire fallback")
+  @DisplayName("a covered INVALIDATE is retained so the sync context hard-removes")
   void coveredInvalidateForbidsSoftExpire() {
     SyncEvent invalidate = new SyncEvent(1L, "key", SyncType.INVALIDATE, 1L);
     SyncEvent refresh = new SyncEvent(2L, "key", SyncType.REFRESH, 2L);
@@ -50,7 +49,7 @@ class BatchTest {
 
     assertThat(batch.winner().type()).isEqualTo(SyncType.REFRESH);
     assertThat(batch.coveredInvalidate()).isSameAs(invalidate);
-    assertThat(batch.allowSoftExpire()).isFalse();
+    assertThat(batch.coveredInvalidate()).isNotNull();
   }
 
   @Test
@@ -65,7 +64,7 @@ class BatchTest {
     assertThat(batch.winner()).isSameAs(refresh);
     assertThat(batch.covered()).containsExactly(invalidate8, invalidate9);
     assertThat(batch.coveredInvalidate()).isSameAs(invalidate9);
-    assertThat(batch.allowSoftExpire()).isFalse();
+    assertThat(batch.coveredInvalidate().version()).isEqualTo(9L);
   }
 
   @Test
@@ -92,6 +91,6 @@ class BatchTest {
     assertThat(batch.winner()).isSameAs(message);
     assertThat(batch.covered()).isEmpty();
     assertThat(batch.coveredInvalidate()).isNull();
-    assertThat(batch.allowSoftExpire()).isTrue();
+    assertThat(batch.winner().type()).isEqualTo(SyncType.REFRESH);
   }
 }

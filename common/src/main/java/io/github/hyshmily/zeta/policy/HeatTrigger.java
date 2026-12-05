@@ -67,7 +67,7 @@ public enum HeatTrigger {
 
   /** Annotation-facing form: {@link #INHERIT} keeps the enclosing declaration or global default. */
   public enum Option {
-    /** No declaration here; inherit the class-level or global value. */
+    /** No declaration here; inherit the global value. */
     INHERIT(null),
     /** Never trigger. */
     OFF(HeatTrigger.OFF),

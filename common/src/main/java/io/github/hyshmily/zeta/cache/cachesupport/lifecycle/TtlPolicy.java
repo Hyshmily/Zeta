@@ -200,10 +200,7 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    * @return the effective soft TTL in milliseconds, or {@code 0} when disabled
    */
   public long resolveRefreshSoftTtl(CacheEntry entry, long softTtlOverrideMs) {
-    if (softTtlOverrideMs != INHERIT) {
-      return resolveSoftTtl(softTtlOverrideMs);
-    }
-    return entry.getSoftTtlMs();
+    return softTtlOverrideMs != INHERIT ? resolveSoftTtl(softTtlOverrideMs) : entry.getSoftTtlMs();
   }
 
   /**
@@ -216,10 +213,7 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    */
   @Override
   public long hardExpireAt(long hardTtlMs) {
-    if (hardTtlMs == Long.MAX_VALUE) {
-      return Long.MAX_VALUE;
-    }
-    return expireAtFromNow(hardTtlMs, jitterOffset(hardTtlMs));
+    return hardTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : expireAtFromNow(hardTtlMs);
   }
 
   /**
@@ -232,23 +226,19 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    */
   @Override
   public long softExpireAt(long softTtlMs) {
-    if (softTtlMs <= 0L || softTtlMs == Long.MAX_VALUE) {
-      return Long.MAX_VALUE;
-    }
-    return expireAtFromNow(softTtlMs, jitterOffset(softTtlMs));
+    return softTtlMs <= 0L || softTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : expireAtFromNow(softTtlMs);
   }
 
   /**
-   * Computes a saturating deadline {@code now + max(1, ttlMs + jitterMs)} so arithmetic never
-   * wraps past {@link Long#MAX_VALUE}.
+   * Computes a saturating deadline {@code now + max(1, ttlMs + jitterOffset(ttlMs))} so
+   * arithmetic never wraps past {@link Long#MAX_VALUE}.
    *
-   * @param ttlMs    the resolved TTL duration in milliseconds
-   * @param jitterMs the non-positive jitter offset in milliseconds
+   * @param ttlMs the resolved TTL duration in milliseconds
    * @return the saturated monotonic-millisecond deadline
    */
-  private static long expireAtFromNow(long ttlMs, long jitterMs) {
+  private long expireAtFromNow(long ttlMs) {
     long now = TimeSource.monotonicMillis();
-    long delta = Math.max(1L, ttlMs + jitterMs);
+    long delta = Math.max(1L, ttlMs + jitterOffset(ttlMs));
     return now > Long.MAX_VALUE - delta ? Long.MAX_VALUE : now + delta;
   }
 

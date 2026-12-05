@@ -29,30 +29,30 @@ class WorkerHeartbeatMessageTest {
 
   @Test
   void constructor_shouldSetAllFields() {
-    WorkerHeartbeatMessage hb = new WorkerHeartbeatMessage(3L, "w-1", 2L, true, null);
+    WorkerHeartbeatMessage hb = new WorkerHeartbeatMessage(3L, "w-1", 2L, null);
 
     assertThat(hb.id()).isEqualTo(3L);
     assertThat(hb.workerId()).isEqualTo("w-1");
     assertThat(hb.epoch()).isEqualTo(2L);
-    assertThat(hb.readyToServe()).isTrue();
+    assertThat(hb.appName()).isNull();
   }
 
   /** A padded id is one Worker on the wire, whichever end trimmed it. */
   @Test
   void constructor_trimsTheWorkerId() {
-    assertThat(new WorkerHeartbeatMessage(0L, "  w-42  ", 0L, false, null).workerId()).isEqualTo("w-42");
+    assertThat(new WorkerHeartbeatMessage(0L, "  w-42  ", 0L, null).workerId()).isEqualTo("w-42");
   }
 
   @Test
   void constructor_rejectsANullWorkerId() {
-    assertThatThrownBy(() -> new WorkerHeartbeatMessage(0L, null, 0L, false, null))
+    assertThatThrownBy(() -> new WorkerHeartbeatMessage(0L, null, 0L, null))
       .isInstanceOf(NullPointerException.class)
       .hasMessageContaining("workerId");
   }
 
   @Test
   void constructor_rejectsABlankWorkerId() {
-    assertThatThrownBy(() -> new WorkerHeartbeatMessage(0L, "   ", 0L, false, null))
+    assertThatThrownBy(() -> new WorkerHeartbeatMessage(0L, "   ", 0L, null))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("workerId");
   }
@@ -60,6 +60,6 @@ class WorkerHeartbeatMessageTest {
   /** A blank tenant declares nothing, so it is the same state as an absent one. */
   @Test
   void constructor_normalizesABlankAppNameToNull() {
-    assertThat(new WorkerHeartbeatMessage(0L, "w-1", 0L, false, "   ").appName()).isNull();
+    assertThat(new WorkerHeartbeatMessage(0L, "w-1", 0L, "   ").appName()).isNull();
   }
 }

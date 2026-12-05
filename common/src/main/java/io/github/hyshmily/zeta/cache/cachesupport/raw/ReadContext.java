@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.cache.cachesupport.raw;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.function.LongSupplier;
 import org.jspecify.annotations.Nullable;
@@ -74,7 +73,6 @@ public final class ReadContext {
   /** The single value source, or {@code null} when this call carries no source. */
   private final @Nullable CacheLoader<String, Object> loader;
 
-  private final StalePolicy stalePolicy;
   private final boolean callerRunsLoader;
   private final boolean report;
 
@@ -86,22 +84,16 @@ public final class ReadContext {
 
   private ReadContext(
     @Nullable CacheLoader<String, Object> loader,
-    @Nullable StalePolicy stalePolicy,
-    boolean report,
-    boolean callerRunsLoader,
     LongSupplier rawHardTtlMs,
-    LongSupplier rawSoftTtlMs
+    LongSupplier rawSoftTtlMs,
+    boolean callerRunsLoader,
+    boolean report
   ) {
     this.loader = loader;
-    this.report = report;
     this.rawHardTtlMs = rawHardTtlMs;
     this.rawSoftTtlMs = rawSoftTtlMs;
     this.callerRunsLoader = callerRunsLoader;
-    // Engine boundary for the tri-state policy: an unspecified (null) policy
-    // becomes the default here, as in the read path's hit classification. The
-    // annotation layer resolves the merge upstream, so the engine below this
-    // point only sees a concrete value.
-    this.stalePolicy = StalePolicy.orDefault(stalePolicy);
+    this.report = report;
   }
 
   /**
@@ -118,11 +110,10 @@ public final class ReadContext {
   public static ReadContext of(@Nullable CacheLoader<String, ?> loader, GetPolicy options) {
     return new ReadContext(
       (CacheLoader<String, Object>) loader,
-      options.stalePolicy(),
-      options.report(),
-      options.callerRunsLoader(),
       options.hardTtlMs(),
-      options.softTtlMs()
+      options.softTtlMs(),
+      options.callerRunsLoader(),
+      options.report()
     );
   }
 
@@ -166,10 +157,6 @@ public final class ReadContext {
    */
   public boolean admits(Object value) {
     return value != null && (loader == null || loader.isCacheable(value));
-  }
-
-  public StalePolicy stalePolicy() {
-    return stalePolicy;
   }
 
   /** @return whether this read feeds the Worker detection/reporting plane */

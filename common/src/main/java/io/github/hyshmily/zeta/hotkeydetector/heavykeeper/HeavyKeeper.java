@@ -42,11 +42,9 @@ import org.springframework.util.Assert;
  * {@link #windowCount} windows rotates on every {@link #fading()} call so estimates reflect the most
  * recent {@code windowCount * decayInterval}.
  *
- * <p><b>Key hash.</b> The sketch hashes the key itself — four UTF-16 chars per SplitMix64 round —
- * instead of {@link String#hashCode()}, which maps every anagram and every key written in a language
- * that only occupies the low byte onto the same value. A 32-bit hash also fed both the bucket index
- * and the fingerprint, so a handful of colliding keys filled one bucket column in every row and the
- * sketch could not tell them apart at all.
+ * <p><b>Key hash.</b> The sketch hashes the full key with {@link Hashes#mix64(String)}, using its
+ * low half for row-independent bucket indexing and its high half as the slot fingerprint
+ * (design decisions: sketch).
  *
  * <p><b>Thread safety.</b> Striped monitors guard compound sketch slot updates; each monitor owns
  * one contiguous block of slots, so neighbouring slots never sit under two different locks on the
@@ -131,14 +129,14 @@ public class HeavyKeeper implements TopK {
   private final int k;
   private final int width;
   private final int depth;
-  private final int expelBelowCount;
-  private final int windowCount;
-  private final int windowMask;
-  private final int slotStride;
-  private final int totalSlots;
   private final int widthMask;
-  private final boolean widthIsPow2;
+  private final int totalSlots;
+  private final int slotStride;
+  private final int windowMask;
+  private final int windowCount;
   private final double decayBase;
+  private final int expelBelowCount;
+  private final boolean widthIsPow2;
   private final double[] decayPowers;
 
   /** Flattened per-slot state: {@code [fingerprint, slotSum, w0..w(windowCount-1)]}. */
@@ -373,10 +371,7 @@ public class HeavyKeeper implements TopK {
   @Override
   public List<Item> listTopN(int limit) {
     Assert.isTrue(limit >= 0, "limit must be non-negative, but got: " + limit);
-    if (limit == 0 || members.isEmpty()) {
-      return Collections.emptyList();
-    }
-    return snapshotItemsSorted(limit);
+    return limit == 0 ? Collections.emptyList() : snapshotItemsSorted(limit);
   }
 
   /**
@@ -812,14 +807,8 @@ public class HeavyKeeper implements TopK {
   private AddResult admitOrEvict(String key, long maxCount, long hash64) {
     if (members.size() < k) {
       members.put(key, new Node(key, maxCount, hash64));
-      if (members.size() >= k) {
-        // This insert filled the set: the fast-reject floor becomes meaningful now.
-        Node min = findMinMember();
-        minMemberCount = min == null ? 0L : min.count;
-      } else {
-        // The set is not full: every fresh candidate is admissible, so the floor is 0.
-        minMemberCount = 0L;
-      }
+      // Only enforce the fast-reject floor once the insert fills the set.
+      minMemberCount = members.size() >= k ? scannedMinCount() : 0L;
       return new AddResult(null, true, key);
     }
 
@@ -835,14 +824,13 @@ public class HeavyKeeper implements TopK {
         members.put(key, new Node(key, maxCount, hash64));
         return new AddResult(null, true, key);
       }
-      String expelledKey = tryEvictMinAndPut(key, maxCount, hash64, victim);
+      String expelledKey = tryEvictMinAndPut(key, maxCount, hash64, victim, pair.minCount());
       if (expelledKey != null) {
         minMemberCount = Math.min(maxCount, pair.secondCount());
         return new AddResult(expelledKey, true, key);
       }
     }
-    Node min = findMinMember();
-    minMemberCount = min == null ? 0L : min.count;
+    minMemberCount = scannedMinCount();
     return AddResult.cold();
   }
 
@@ -855,24 +843,26 @@ public class HeavyKeeper implements TopK {
    * @param count    the incoming key's count
    * @param hash64   the incoming key's 64-bit hash
    * @param min      the victim node to evict
+   * @param scannedCount the count the admission scan observed for {@code min}
    * @return the evicted key, or {@code null} when the victim was raised concurrently
    */
-  private @Nullable String tryEvictMinAndPut(String key, long count, long hash64, Node min) {
-    int cur;
-    for (;;) {
-      cur = min.count;
-      if (cur < 0 || cur >= count) {
-        // Already detached, or raised past the newcomer: this admission no longer displaces it.
-        return null;
-      }
-      if ((int) MEMBER_COUNT.compareAndExchange(min, cur, DETACHED) == cur) {
-        break;
-      }
+  private @Nullable String tryEvictMinAndPut(String key, long count, long hash64, Node min, long scannedCount) {
+    if (scannedCount < 0L || scannedCount > Integer.MAX_VALUE) {
+      // Not a count a Node can hold: treat it as a moved set and let the caller rescan rather than
+      // exchanging a value that would cast onto the DETACHED tombstone.
+      return null;
+    }
+    // The exchange is against the count the scan read, never against a fresh read: a member can be
+    // raised lock-free between the scan and this call, and a fresh read would tombstone the member
+    // that just became hotter than the newcomer.
+    int scanned = (int) scannedCount;
+    if ((int) MEMBER_COUNT.compareAndExchange(min, scanned, DETACHED) != scanned) {
+      return null;
     }
     String expelledKey = null;
     if (members.remove(min.key, min)) {
       expelledKey = min.key;
-      offerExpelled(expelledKey, cur, "expelled key");
+      offerExpelled(expelledKey, scannedCount, "expelled key");
     }
     members.put(key, new Node(key, count, hash64));
     return expelledKey;
@@ -880,7 +870,8 @@ public class HeavyKeeper implements TopK {
 
   /**
    * Lock-free max-raise of an existing member's count with a deadband of {@code max(16, cur / 32)}
-   * for safe interior members while raising eagerly near {@link #minMemberCount}.
+   * for safe interior members while raising eagerly near {@link #minMemberCount} and below
+   * {@link #expelBelowCount}.
    *
    * @param node     the member node
    * @param maxCount the new sketch estimate
@@ -895,7 +886,10 @@ public class HeavyKeeper implements TopK {
       return true;
     }
     int step = Math.max(RAISE_DEADBAND_FLOOR, cur >>> 5);
-    if (maxCount - cur < step && cur > minMemberCount + step) {
+    // The deadband may only skip a write that leaves the member above the eviction floor: a count
+    // below expelBelowCount is what the next decay sweep drops, so a raise that would lift it over
+    // the floor has to be written even when the step is small.
+    if (maxCount - cur < step && cur > minMemberCount + step && cur >= expelBelowCount) {
       return true;
     }
     for (;;) {
@@ -940,8 +934,7 @@ public class HeavyKeeper implements TopK {
         }
       }
       if (members.size() >= k) {
-        Node min = findMinMember();
-        minMemberCount = min == null ? 0L : min.count;
+        minMemberCount = scannedMinCount();
       }
     } finally {
       admissionLock.unlock();
@@ -959,19 +952,57 @@ public class HeavyKeeper implements TopK {
       int prev = node.count;
       long observed = probeSketch(node.hash64);
       int next = observed >= 0L ? (int) Math.min(observed, Integer.MAX_VALUE) : prev >> 1;
-      if (next == prev || (int) MEMBER_COUNT.compareAndExchange(node, prev, next) == prev) {
+      if (next == prev) {
+        return;
+      }
+      if ((int) MEMBER_COUNT.compareAndExchange(node, prev, next) != prev) {
+        continue;
+      }
+      if (next < prev) {
+        // A lowering write can swallow a raise that landed while the sketch was being read: the
+        // writer updates the sketch first and skips its member CAS when the estimate does not beat
+        // the member's count, so the ordering the sweep observed is already stale. Re-probe once and
+        // lift the member again, or the next decay step tombstones a key the sketch still calls hot.
+        long recheck = probeSketch(node.hash64);
+        if (recheck > next) {
+          raiseCountWithoutDeadband(node, (int) Math.min(recheck, Integer.MAX_VALUE));
+        }
+      }
+      return;
+    }
+  }
+
+  /**
+   * Raises a member's count to {@code target} with no deadband, for a value the sketch has already
+   * reported and that must not be skipped by the rate-limiting heuristic.
+   *
+   * @param node   the member to raise
+   * @param target the count to publish
+   */
+  private static void raiseCountWithoutDeadband(Node node, int target) {
+    for (;;) {
+      int cur = node.count;
+      if (cur < 0 || cur >= target) {
+        return;
+      }
+      if ((int) MEMBER_COUNT.compareAndExchange(node, cur, target) == cur) {
         return;
       }
     }
   }
 
   /**
-   * Returns the minimum member under deterministic eviction ordering, or {@code null} when empty.
+   * Returns the smallest count one scan observes, or {@code 0} when the set is empty — the only
+   * value the lock-free admission floor may be derived from.
    *
-   * @return the minimum {@link Node}, or {@code null}
+   * <p>Reads the scan's own count rather than re-reading the victim node's live field, which can
+   * be raised lock-free between the scan and the read (design decisions: sketch).
+   *
+   * @return the scanned minimum count, or {@code 0} for an empty set
    */
-  private @Nullable Node findMinMember() {
-    return findTwoSmallest().min();
+  private long scannedMinCount() {
+    MinPair pair = findTwoSmallest();
+    return pair.min() == null ? 0L : pair.minCount();
   }
 
   /**
@@ -981,10 +1012,10 @@ public class HeavyKeeper implements TopK {
    * @return {@link MinPair} containing the victim, its scanned count, and the runner-up count
    */
   private MinPair findTwoSmallest() {
+    Node min = null;
+    String minKey = null;
     long minVal = Long.MAX_VALUE;
     long secondVal = Long.MAX_VALUE;
-    String minKey = null;
-    Node min = null;
 
     for (Node node : members.values()) {
       long count = node.count;

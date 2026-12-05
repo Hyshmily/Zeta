@@ -828,6 +828,47 @@ class CircuitBreakerTest {
   }
 
   /**
+   * A settlement discarded as out of order changes no bucket. With
+   * {@code requestVolumeThreshold = 0} (allowed by {@code @Min(0)}), evaluating the failure rate
+   * over that empty window produced {@code 0.0 / 0.0 = NaN}, and NaN compares false against every
+   * threshold, so a healthy breaker opened on a failure that was never counted.
+   */
+  @Test
+  void discardedLateFailureWithZeroVolumeThreshold_doesNotOpenAHealthyBreaker() throws Exception {
+    config.setRequestVolumeThreshold(0);
+    breaker = new CircuitBreaker(config);
+
+    java.lang.reflect.Field bucketsField = CircuitBreaker.class.getDeclaredField("buckets");
+    bucketsField.setAccessible(true);
+    java.util.concurrent.atomic.AtomicLongArray buckets =
+      (java.util.concurrent.atomic.AtomicLongArray) bucketsField.get(breaker);
+    java.lang.reflect.Field sizeField = CircuitBreaker.class.getDeclaredField("bucketSize");
+    sizeField.setAccessible(true);
+    int size = (int) sizeField.get(breaker);
+    java.lang.reflect.Field maskField = CircuitBreaker.class.getDeclaredField("WINDOW_MASK");
+    maskField.setAccessible(true);
+    long mask = (long) maskField.get(null);
+    java.lang.reflect.Field shiftField = CircuitBreaker.class.getDeclaredField("WINDOW_SHIFT");
+    shiftField.setAccessible(true);
+    int shift = (int) shiftField.get(null);
+
+    java.lang.reflect.Method windowMethod = CircuitBreaker.class.getDeclaredMethod("currentWindowIndex", long.class);
+    windowMethod.setAccessible(true);
+    long window = ((long) windowMethod.invoke(breaker, TimeSource.monotonicMillis())) & mask;
+    // The ring index is derived from the unbounded slice, so every bucket is advanced: whichever
+    // bin this settlement lands in, it is two slices behind and must be discarded. Zero counts
+    // leave an empty window behind it.
+    long advanced = ((window + 2) & mask) << shift;
+    for (int i = 0; i < size; i++) {
+      buckets.set(i, advanced);
+    }
+
+    breaker.onFailure(new RuntimeException("late"), closedStamp(breaker));
+
+    assertThat(breaker.isOpen()).isFalse();
+  }
+
+  /**
    * Re-enabling a breaker must not inherit the window that was live when it was disabled:
    * the forced CLOSED advances the window floor in the same epoch CAS, so the first
    * failure afterwards evaluates a fresh window instead of the pre-disable surplus.

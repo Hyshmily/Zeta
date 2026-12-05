@@ -274,8 +274,10 @@ class ConsistentHashRingTest {
       assertThat(ring.locateNode(key, view)).isEqualTo(ring.locateNode(key, node -> view.isAlive(node)));
     }
 
-    // node-b dies while the ring still contains it: both liveness sources must skip it.
-    view.onHeartbeat(new WorkerHeartbeatMessage(0L, "node-b", 1L, false, null));
+    // node-b dies while the ring still contains it: both liveness sources must skip it. A heartbeat
+    // carries no readiness flag any more, so "dead" is a record that is gone (or a stamp older than
+    // the liveness window).
+    view.removeRecord("node-b");
     for (int i = 0; i < 500; i++) {
       String key = "health-key-" + i;
       String routed = ring.locateNode(key, view);
@@ -285,7 +287,7 @@ class ConsistentHashRingTest {
   }
 
   private static WorkerHeartbeatMessage heartbeat(String workerId) {
-    return new WorkerHeartbeatMessage(0L, workerId, 1L, true, null);
+    return new WorkerHeartbeatMessage(0L, workerId, 1L, null);
   }
 
   @Test

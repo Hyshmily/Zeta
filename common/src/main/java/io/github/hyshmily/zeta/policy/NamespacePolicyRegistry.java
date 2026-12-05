@@ -15,6 +15,8 @@
  */
 package io.github.hyshmily.zeta.policy;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
@@ -46,11 +48,10 @@ import org.springframework.util.Assert;
  * that already hold the key.
  *
  * <p><b>One key space.</b> Every internal table is keyed by the physical prefix a key resolves to
- * ({@code "users:"} or {@code "users\u0000"}), never by a bare logical name. A YAML
- * {@code overrides.caches} entry is registered under both possible delimiters because the format is
- * not known when the registry is constructed; a {@code overrides.prefixes} entry is registered as
- * {@code prefix + ':'} so it matches a programmatic key's first segment. With that one rule,
- * validation never has to guess which form an operator meant.
+ * ({@code "users:"} or {@code "users\u0000"}), never by a bare logical name. The prefix comes from
+ * {@link NamespaceKeys}, which owns the configured format, so one YAML {@code overrides} entry is
+ * registered under exactly the prefix its namespace resolves to. With that one rule, validation
+ * never has to guess which form an operator meant.
  *
  * <p><b>Freeze.</b> {@link #validateAndFreeze()} resolves every known namespace once and publishes
  * one immutable {@link FrozenSnapshot} holding the prefix map, the default policy and the keep-warm
@@ -78,13 +79,15 @@ public final class NamespacePolicyRegistry {
     void bindAll();
   }
 
+  /** The configured key format of each namespace, used to place operator overrides. */
+  private final NamespaceKeys keys;
   private final ZetaProperties properties;
   /** Serializes every writer against the freeze; see the class's thread-safety note. */
   private final Object writeLock = new Object();
   private final Map<String, AnnotationPolicy> yamlOverrides;
+  private final @Nullable CacheLoader<String, Object> globalLoader;
   private final ConcurrentMap<String, AnnotationPolicy> annotations = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, ProgrammaticWarm> programmaticWarms = new ConcurrentHashMap<>();
-  private final @Nullable CacheLoader<String, Object> globalLoader;
 
   /** Programmatic fallback registered by a {@link ZetaWarmConfigurer}; wins over the bean. */
   private volatile @Nullable CacheLoader<String, Object> fallbackLoader;
@@ -96,13 +99,40 @@ public final class NamespacePolicyRegistry {
   private volatile @Nullable FrozenSnapshot frozen;
 
   /**
+   * Creates a registry that derives the key formats from the same properties.
+   *
    * @param properties   the live configuration supplying global defaults
    * @param globalLoader the optional deployment-wide warmable loader
    */
   public NamespacePolicyRegistry(ZetaProperties properties, @Nullable CacheLoader<String, Object> globalLoader) {
+    this(properties, new NamespaceKeys(properties.getKeyFormat(), properties.getKeyFormats()), globalLoader);
+  }
+
+  /**
+   * @param properties   the live configuration supplying global defaults
+   * @param keys         the configured key formats, used to place operator overrides
+   * @param globalLoader the optional deployment-wide warmable loader
+   */
+  public NamespacePolicyRegistry(
+    ZetaProperties properties,
+    NamespaceKeys keys,
+    @Nullable CacheLoader<String, Object> globalLoader
+  ) {
     this.properties = properties;
+    this.keys = keys;
     this.globalLoader = globalLoader;
     this.yamlOverrides = buildOverrides(properties.getWarm().getOverrides());
+  }
+
+  /**
+   * Whether background warming may spend a source load at all. Read live, not at freeze time: the
+   * switch exists for an operator to close during a source outage, and a frozen answer would keep
+   * prewarming and cold peer REFRESHes running until the application restarted.
+   *
+   * @return {@code true} when prewarm and keep-warm are enabled
+   */
+  public boolean isWarmEnabled() {
+    return properties.getWarm().isEnabled();
   }
 
   /**
@@ -152,7 +182,10 @@ public final class NamespacePolicyRegistry {
       Map<String, AnnotationPolicy> staged = new LinkedHashMap<>(declarations.size());
       for (AnnotatedDeclaration declaration : declarations) {
         String namespace = declaration.namespace();
-        AnnotationPolicy base = staged.containsKey(namespace) ? staged.get(namespace) : annotations.get(namespace);
+        AnnotationPolicy base = staged.get(namespace);
+        if (base == null) {
+          base = annotations.get(namespace);
+        }
         staged.put(namespace, mergeAnnotated(base, declaration));
       }
       annotations.putAll(staged);
@@ -170,7 +203,7 @@ public final class NamespacePolicyRegistry {
   private AnnotationPolicy mergeAnnotated(@Nullable AnnotationPolicy existing, AnnotatedDeclaration candidate) {
     String namespace = candidate.namespace();
     TtlContract candidateTtl = candidate.dynamicTtl()
-      ? new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), true)
+      ? defaultTtlContract(true)
       : new TtlContract(
           TtlPolicy.resolveHardTtl(candidate.hardTtlMs(), properties.getHardTtlMs()),
           TtlPolicy.resolveSoftTtl(candidate.softTtlMs(), properties.getSoftTtlMs()),
@@ -180,30 +213,29 @@ public final class NamespacePolicyRegistry {
     // One computation keeps the triggers and the TTL baseline of a namespace consistent: a
     // conflicting declaration throws before any part of it is recorded.
     HeatTrigger mergedPrewarm = mergeTrigger(
-      existing == null ? null : existing.prewarm(),
-      candidate.prewarm(),
+      "prewarm",
       display,
-      "prewarm"
+      existing == null ? null : existing.prewarm(),
+      candidate.prewarm()
     );
     HeatTrigger mergedKeepWarm = mergeTrigger(
-      existing == null ? null : existing.keepWarm(),
-      candidate.keepWarm(),
+      "keepWarm",
       display,
-      "keepWarm"
+      existing == null ? null : existing.keepWarm(),
+      candidate.keepWarm()
     );
     // Declarations are compared by their effective TTL values, so an empty attribute and an
     // explicit value equal to the global default agree; any real disagreement is dynamic.
     TtlContract mergedTtl =
-      existing == null || candidateTtl.equals(existing.ttl())
-        ? candidateTtl
-        : new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), true);
-    return new AnnotationPolicy(mergedPrewarm, mergedKeepWarm, mergedTtl, false);
+      existing == null || candidateTtl.equals(existing.ttl()) ? candidateTtl : defaultTtlContract(true);
+    return new AnnotationPolicy(mergedPrewarm, mergedKeepWarm, mergedTtl);
   }
 
   /**
    * Registers one programmatic declaration under an already resolved physical prefix.
    *
-   * @param namespace the physical prefix, including the format delimiter
+   * @param namespace the non-blank physical prefix ending with its format delimiter (guaranteed by
+   *                  the caller)
    * @param prewarm   the trigger for loading a missing entry, or {@code null} to inherit
    * @param keepWarm  the trigger for renewing a resident entry, or {@code null} to inherit
    * @param loader    the namespace-scoped loader, or {@code null}
@@ -216,10 +248,9 @@ public final class NamespacePolicyRegistry {
     @Nullable HeatTrigger keepWarm,
     @Nullable CacheLoader<String, ?> loader
   ) {
-    Assert.isTrue(CacheKeysPolicy.hasTrailingDelimiter(namespace), "namespace must end with a key delimiter");
+    String display = displayNamespace(namespace);
     synchronized (writeLock) {
-      assertNotFrozen("register namespace '" + displayNamespace(namespace) + "'");
-      String display = displayNamespace(namespace);
+      assertNotFrozen("register namespace '" + display + "'");
       programmaticWarms.compute(namespace, (key, existing) -> {
         if (existing == null) {
           return new ProgrammaticWarm(prewarm, keepWarm, loader);
@@ -230,8 +261,8 @@ public final class NamespacePolicyRegistry {
           );
         }
         return new ProgrammaticWarm(
-          mergeTrigger(existing.prewarm(), prewarm, display, "prewarm"),
-          mergeTrigger(existing.keepWarm(), keepWarm, display, "keepWarm"),
+          mergeTrigger("prewarm", display, existing.prewarm(), prewarm),
+          mergeTrigger("keepWarm", display, existing.keepWarm(), keepWarm),
           loader != null ? loader : existing.loader()
         );
       });
@@ -282,7 +313,8 @@ public final class NamespacePolicyRegistry {
     }
   }
 
-  /** Validates and publishes the snapshot; the caller holds {@link #writeLock}. */
+  /** Validates and publishes the snapshot. */
+  @GuardedBy("writeLock")
   private void freezeLocked() {
     if (frozen != null) {
       return;
@@ -290,25 +322,15 @@ public final class NamespacePolicyRegistry {
     Set<String> known = new LinkedHashSet<>();
     known.addAll(annotations.keySet());
     known.addAll(programmaticWarms.keySet());
-    for (Map.Entry<String, AnnotationPolicy> entry : yamlOverrides.entrySet()) {
-      String namespace = entry.getKey();
-      if (known.contains(namespace)) {
-        continue;
+    for (String namespace : yamlOverrides.keySet()) {
+      if (!known.contains(namespace)) {
+        throw new IllegalStateException(
+          "zeta.local.warm.overrides names unknown namespace '" +
+            displayNamespace(namespace) +
+            "'; known namespaces: " +
+            known
+        );
       }
-      // Only a caches override is registered under both physical forms. A prefixes entry is
-      // registered as prefix + ':' and must match exactly: accepting its alternate form let an
-      // operator's emergency stop for a TYPED namespace pass startup validation and then never
-      // match the key at runtime.
-      String alternate = entry.getValue().dualRegistered() ? alternateDelimiter(namespace) : null;
-      if (alternate != null && known.contains(alternate)) {
-        continue;
-      }
-      throw new IllegalStateException(
-        "zeta.local.warm.overrides names unknown namespace '" +
-          displayNamespace(namespace) +
-          "'; known namespaces: " +
-          known
-      );
     }
 
     Map<String, ResolvedNamespacePolicy> snapshot = new HashMap<>(CollectionSizing.capacity(known.size()));
@@ -340,14 +362,18 @@ public final class NamespacePolicyRegistry {
             " but its TTL is dynamic or conflicting and cannot be cold-prewarmed"
         );
       }
-      anyKeepWarm |= policy.keepWarm() != HeatTrigger.OFF && policy.loader() != null;
+      anyKeepWarm |= isKeepWarmActive(policy);
       snapshot.put(namespace, policy);
     }
     // A key with no namespace resolves against this default, so its own keep-warm policy is part
     // of the aggregate the scheduler short-circuits on.
     ResolvedNamespacePolicy defaultPolicy = computePolicy(null);
-    anyKeepWarm |= defaultPolicy.keepWarm() != HeatTrigger.OFF && defaultPolicy.loader() != null;
+    anyKeepWarm |= isKeepWarmActive(defaultPolicy);
     this.frozen = new FrozenSnapshot(Map.copyOf(snapshot), defaultPolicy, anyKeepWarm);
+  }
+
+  private static boolean isKeepWarmActive(ResolvedNamespacePolicy policy) {
+    return policy.keepWarm() != HeatTrigger.OFF && policy.loader() != null;
   }
 
   /**
@@ -405,15 +431,15 @@ public final class NamespacePolicyRegistry {
    */
   private ResolvedNamespacePolicy computePolicy(@Nullable String namespace) {
     AnnotationPolicy yaml = namespace == null ? null : yamlOverrides.get(namespace);
-    ProgrammaticWarm programmatic = namespace == null ? null : programmaticWarms.get(namespace);
     AnnotationPolicy annotation = namespace == null ? null : annotations.get(namespace);
+    ProgrammaticWarm programmatic = namespace == null ? null : programmaticWarms.get(namespace);
     // A dynamic declaration has no single baseline to publish, so it reports the global contract and
     // marks itself dynamic: cold prewarm is refused rather than guessed, while a renewal still uses
     // the resident's stored durations.
     TtlContract ttl =
       annotation != null
         ? Objects.requireNonNull(annotation.ttl(), "an annotation declaration carries a TTL contract")
-        : new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), false);
+        : defaultTtlContract(false);
 
     TriggerChoice prewarm = resolveTrigger(
       yaml == null ? null : yaml.prewarm(),
@@ -421,8 +447,8 @@ public final class NamespacePolicyRegistry {
       annotation == null ? null : annotation.prewarm(),
       properties.getWarm().getPrewarm().getTrigger()
     );
-    // keepWarm is independent of softTtl. A soft window is a read-path stale policy; a renewal is
-    // a background-load policy, and coupling them made a soft-TTL edit silently enable spending.
+    // keepWarm is independent of softTtl: a soft window is a read-path stale policy, whereas a
+    // renewal is a background-load policy (design decisions: heat plane).
     TriggerChoice keepWarm = resolveTrigger(
       yaml == null ? null : yaml.keepWarm(),
       programmatic == null ? null : programmatic.keepWarm(),
@@ -475,11 +501,15 @@ public final class NamespacePolicyRegistry {
     return new TriggerChoice(globalDefault, ResolvedNamespacePolicy.Source.GLOBAL);
   }
 
+  private TtlContract defaultTtlContract(boolean dynamicTtl) {
+    return new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs(), dynamicTtl);
+  }
+
   private static @Nullable HeatTrigger mergeTrigger(
-    @Nullable HeatTrigger existing,
-    @Nullable HeatTrigger candidate,
+    String attribute,
     String namespace,
-    String attribute
+    @Nullable HeatTrigger existing,
+    @Nullable HeatTrigger candidate
   ) {
     return Merge.mergeOrThrow(
       existing,
@@ -531,73 +561,36 @@ public final class NamespacePolicyRegistry {
     @Nullable HeatTrigger keepWarm
   ) {}
 
-  /** The same logical namespace under the other physical delimiter, or {@code null}. */
-  private static @Nullable String alternateDelimiter(String namespace) {
-    int end = namespace.length() - 1;
-    if (end < 0) {
-      return null;
-    }
-    char last = namespace.charAt(end);
-    if (last == CacheKeysPolicy.PLAIN_DELIMITER) {
-      return namespace.substring(0, end) + CacheKeysPolicy.NAMESPACE_DELIMITER;
-    }
-    if (last == CacheKeysPolicy.NAMESPACE_DELIMITER) {
-      return namespace.substring(0, end) + CacheKeysPolicy.PLAIN_DELIMITER;
-    }
-    return null;
-  }
-
   /**
-   * Read the operator overrides into the physical prefixes a key resolves to.
+   * Reads the operator overrides into the physical prefixes a key resolves to.
    *
-   * <p>An override is written against a logical name, but every internal table is keyed by the
-   * physical prefix, and the format that chooses the delimiter is declared later by an annotation
-   * or a programmatic registration. A {@code caches} entry is therefore registered under both
-   * possible prefixes; exactly one of them can match a key. A {@code prefixes} entry names a bare
-   * prefix and is extended the same way a programmatic key is split.
+   * <p>One map, one rule: an entry names a bare namespace — an annotation cache name or a
+   * programmatic prefix — and {@link NamespaceKeys#physicalPrefixOf(String)} places it under the
+   * configured delimiter. Annotations and programmatic registrations resolve to the same prefix, so
+   * the two former maps were aliases with two different validation messages and a bogus "declared in
+   * both" conflict that could only fire for the same key written twice.
    *
-   * @param overrides the configured overrides
+   * @param overrides the configured overrides, keyed by bare namespace
    * @return an immutable prefix-to-declaration map
    */
-  private static Map<String, AnnotationPolicy> buildOverrides(ZetaProperties.Warm.Overrides overrides) {
+  private Map<String, AnnotationPolicy> buildOverrides(
+    Map<String, ZetaProperties.Warm.TriggerOverride> overrides
+  ) {
     Map<String, AnnotationPolicy> resolved = new LinkedHashMap<>();
-    overrides
-      .getCaches()
-      .forEach((cache, override) -> {
-        if (cache != null && !cache.isBlank() && override != null) {
-          if (CacheKeysPolicy.containsDelimiter(cache)) {
-            throw new IllegalStateException(
-              "zeta.local.warm.overrides.caches key '" + cache + "' must be a bare cache name without ':' or U+0000"
-            );
-          }
-          AnnotationPolicy value = AnnotationPolicy.yaml(override.getPrewarm(), override.getKeepWarm(), true);
-          // The format is not known when the registry is constructed, so one logical cache name is
-          // registered under both physical prefixes. A namespace resolves to exactly one of them.
-          resolved.put(CacheKeysPolicy.namespacePrefix(cache), value);
-          resolved.put(cache + CacheKeysPolicy.PLAIN_DELIMITER, value);
-        }
-      });
-    overrides
-      .getPrefixes()
-      .forEach((prefix, override) -> {
-        if (prefix == null || prefix.isBlank() || override == null) {
-          return;
-        }
-        // A physical prefix is what resolve() looks up; a bare prefix must be extended exactly as
-        // physicalPrefixOf("prefix:id") would, or the override can never match.
-        if (CacheKeysPolicy.containsDelimiter(prefix)) {
-          throw new IllegalStateException(
-            "zeta.local.warm.overrides.prefixes key '" + prefix + "' must be a bare prefix without ':' or U+0000"
-          );
-        }
-        String plainPrefix = prefix + CacheKeysPolicy.PLAIN_DELIMITER;
-        if (resolved.containsKey(plainPrefix)) {
-          throw new IllegalStateException(
-            "zeta.local.warm.overrides defines '" + prefix + "' in both caches and prefixes"
-          );
-        }
-        resolved.put(plainPrefix, AnnotationPolicy.yaml(override.getPrewarm(), override.getKeepWarm(), false));
-      });
+    overrides.forEach((namespace, override) -> {
+      if (namespace == null || namespace.isBlank() || override == null) {
+        return;
+      }
+      if (CacheKeysPolicy.containsDelimiter(namespace)) {
+        throw new IllegalStateException(
+          "zeta.local.warm.overrides key '" + namespace + "' must be a bare namespace without ':' or U+0000"
+        );
+      }
+      resolved.put(
+        keys.physicalPrefixOf(namespace),
+        AnnotationPolicy.yaml(override.getPrewarm(), override.getKeepWarm())
+      );
+    });
     return Map.copyOf(resolved);
   }
 
@@ -615,21 +608,18 @@ public final class NamespacePolicyRegistry {
    * One namespace declaration: its two triggers and, for an annotation, the TTL baseline its entries
    * are created with. A YAML override carries no TTL — an operator may only stop a trigger.
    *
-   * @param prewarm        the declared prewarm trigger, or {@code null} to inherit
-   * @param keepWarm       the declared keep-warm trigger, or {@code null} to inherit
-   * @param ttl            the TTL contract for an annotation declaration, or {@code null} for YAML
-   * @param dualRegistered whether a {@code caches} override registered this entry under both
-   *                       physical delimiters, so the alternate form is not a typo
+   * @param prewarm  the declared prewarm trigger, or {@code null} to inherit
+   * @param keepWarm the declared keep-warm trigger, or {@code null} to inherit
+   * @param ttl      the TTL contract for an annotation declaration, or {@code null} for YAML
    */
   private record AnnotationPolicy(
     @Nullable HeatTrigger prewarm,
     @Nullable HeatTrigger keepWarm,
-    @Nullable TtlContract ttl,
-    boolean dualRegistered
+    @Nullable TtlContract ttl
   ) {
-    /** One YAML override: triggers only, with the dual-registration flag of its source key. */
-    private static AnnotationPolicy yaml(@Nullable HeatTrigger prewarm, @Nullable HeatTrigger keepWarm, boolean dual) {
-      return new AnnotationPolicy(prewarm, keepWarm, null, dual);
+    /** One YAML override: triggers only. */
+    private static AnnotationPolicy yaml(@Nullable HeatTrigger prewarm, @Nullable HeatTrigger keepWarm) {
+      return new AnnotationPolicy(prewarm, keepWarm, null);
     }
   }
 

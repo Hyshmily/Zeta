@@ -116,7 +116,8 @@ public class ZetaSchedulingConfiguration {
    * scheduler thread: on the shared {@link io.github.hyshmily.zeta.util.executor.PeriodicScheduler}
    * the cadence survives by contract, and a substituted plain executor would otherwise silently
    * lose the tick. Routing through the handler keeps one failure policy for the whole engine
-   * instead of a private ERROR line here.
+   * instead of a private ERROR line here. A {@link VirtualMachineError} is the one exception: it is
+   * rethrown so the JVM's own handling sees it.
    *
    * @param tickName the tick's name (for the handler context)
    * @param tick     the tick body
@@ -128,6 +129,11 @@ public class ZetaSchedulingConfiguration {
         () -> {
           try {
             tick.run();
+          } catch (VirtualMachineError fatal) {
+            // The JVM is out of heap, out of stack or out of metaspace: a maintenance tick cannot
+            // recover from that, and swallowing it hides the failure from the thread's own
+            // uncaught-exception path (design decisions: review hardening).
+            throw fatal;
           } catch (Throwable e) {
             ZetaExceptionHandler.handleException("Scheduled " + tickName + " failed", e);
           }

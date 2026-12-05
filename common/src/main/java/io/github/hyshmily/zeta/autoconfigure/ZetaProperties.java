@@ -22,7 +22,9 @@ import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import lombok.Data;
 import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -55,12 +57,20 @@ public class ZetaProperties {
   private static final int CACHED_PROCESSORS = Runtime.getRuntime().availableProcessors();
 
   /**
-   * Physical key format for annotation namespaces that do not declare one. {@code TYPED} keeps
-   * the type-tagged, collision-safe encoding; {@code PLAIN} produces {@code namespace:value} and
-   * is available only to single-scalar namespaces.
+   * Physical key format for every namespace that has no per-namespace override. {@code TYPED} keeps
+   * the type-tagged, collision-safe encoding; {@code PLAIN} produces {@code namespace:value} and is
+   * available only to single-scalar namespaces.
    */
   @NotNull
   private KeyFormat keyFormat = KeyFormat.TYPED;
+
+  /**
+   * Per-namespace physical key format overrides, keyed by logical cache name
+   * ({@code zeta.local.key-formats.users=PLAIN}). This is the only place a namespace's format is
+   * declared: annotations and {@code ZetaWarmConfigurer} registrations read it, never write it.
+   */
+  @NotNull
+  private Map<String, KeyFormat> keyFormats = new LinkedHashMap<>();
 
   /** Number of top hot keys to track. */
   @Min(1)
@@ -384,9 +394,11 @@ public class ZetaProperties {
   }
 
   /**
-   * Execution budget of one background soft refresh or hard renewal. The refresh permit and the
-   * key's dedup slot are held for the whole budget, so a stuck source blocks that key's next
-   * refresh for this long; keep it below the shortest hard TTL the application declares.
+   * Execution budget of one background reload: a soft refresh, a hard renewal or a peer
+   * {@code REFRESH}. The load is interrupted when the budget elapses and degrades to a local
+   * invalidation; the refresh permit and the key's dedup slot are held for the whole budget, so a
+   * stuck source blocks that key's next refresh for this long. Keep it below the shortest hard TTL
+   * the application declares.
    */
   @Min(1)
   private long refreshTimeoutMs = 30_000L;
@@ -782,9 +794,12 @@ public class ZetaProperties {
     @Valid
     private KeepWarm keepWarm = new KeepWarm();
 
-    /** Operator trigger overrides, keyed by annotation cache name or programmatic prefix. */
+    /**
+     * Operator trigger overrides keyed by namespace (an annotation cache name or a programmatic
+     * key prefix). Both forms resolve to the same physical prefix, so one map is enough.
+     */
     @Valid
-    private Overrides overrides = new Overrides();
+    private Map<String, TriggerOverride> overrides = new LinkedHashMap<>();
 
     /** Cold-load configuration. */
     @Data
@@ -793,10 +808,6 @@ public class ZetaProperties {
       /** Which signal may prewarm. {@code OFF}: a namespace must opt in explicitly. */
       @NotNull
       private HeatTrigger trigger = HeatTrigger.OFF;
-
-      /** Maximum random delay before a prewarm, staggering nodes that receive one broadcast. */
-      @Min(0)
-      private long jitterMs = 50;
     }
 
     /** Resident-renewal configuration. */
@@ -821,17 +832,6 @@ public class ZetaProperties {
       /** Maximum lead time before the deadline. */
       @Min(1)
       private long leadMaxMs = 30_000;
-    }
-
-    /** Operator overrides. Only triggers are overridable; TTLs and loaders stay single-owned. */
-    @Data
-    public static class Overrides {
-
-      /** Annotation cache name to trigger override. */
-      private java.util.Map<String, TriggerOverride> caches = new java.util.LinkedHashMap<>();
-
-      /** Programmatic key prefix to trigger override. */
-      private java.util.Map<String, TriggerOverride> prefixes = new java.util.LinkedHashMap<>();
     }
 
     /** One namespace's trigger override; a null field leaves the declared value in place. */

@@ -80,7 +80,7 @@ class ZetaFacadeAutoConfigurationTest {
       .run(ctx -> {
         assertThat(ctx).hasSingleBean(HealthView.class);
         HealthView view = ctx.getBean(HealthView.class);
-        view.onHeartbeat(new WorkerHeartbeatMessage(0L, "worker-1", 1L, true, null));
+        view.onHeartbeat(new WorkerHeartbeatMessage(0L, "worker-1", 1L, null));
         // One observed alive Worker meets the derived threshold but not the configured one.
         assertThat(view.isClusterHealthy()).isFalse();
       });

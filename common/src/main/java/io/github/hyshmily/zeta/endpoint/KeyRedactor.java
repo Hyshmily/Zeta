@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.endpoint;
 
 import io.github.hyshmily.zeta.util.Internal;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.HexFormat;
 import javax.crypto.Mac;
@@ -52,11 +53,9 @@ public final class KeyRedactor {
 
   private static final HexFormat HEX = HexFormat.of();
 
-  private static final KeyRedactor REDACTING = new KeyRedactor(false);
+  private static final KeyRedactor EXPOSING = new KeyRedactor(null);
 
-  private static final KeyRedactor EXPOSING = new KeyRedactor(true);
-
-  private final boolean exposeRawKeys;
+  private static final KeyRedactor REDACTING = new KeyRedactor(randomSalt());
 
   /** Null when raw keys are exposed: the exposing instance has no salt to hold. */
   private final @Nullable SecretKeySpec salt;
@@ -71,15 +70,14 @@ public final class KeyRedactor {
     return exposeRawKeys ? EXPOSING : REDACTING;
   }
 
-  private KeyRedactor(boolean exposeRawKeys) {
-    this.exposeRawKeys = exposeRawKeys;
-    if (exposeRawKeys) {
-      this.salt = null;
-      return;
-    }
+  private KeyRedactor(@Nullable SecretKeySpec salt) {
+    this.salt = salt;
+  }
+
+  private static SecretKeySpec randomSalt() {
     byte[] bytes = new byte[SALT_BYTES];
     new SecureRandom().nextBytes(bytes);
-    this.salt = new SecretKeySpec(bytes, MAC_ALGORITHM);
+    return new SecretKeySpec(bytes, MAC_ALGORITHM);
   }
 
   /**
@@ -90,11 +88,8 @@ public final class KeyRedactor {
    *         process-local token
    */
   public @Nullable String redact(@Nullable String key) {
-    if (key == null || exposeRawKeys) {
-      return key;
-    }
     SecretKeySpec keySpec = salt;
-    if (keySpec == null) {
+    if (key == null || keySpec == null) {
       return key;
     }
     try {
@@ -102,7 +97,7 @@ public final class KeyRedactor {
       mac.init(keySpec);
       byte[] digest = mac.doFinal(key.getBytes(StandardCharsets.UTF_8));
       return TOKEN_PREFIX + HEX.formatHex(digest, 0, KEPT_BYTES) + "(len=" + key.length() + ')';
-    } catch (java.security.GeneralSecurityException e) {
+    } catch (GeneralSecurityException e) {
       // Every JDK ships HmacSHA256; a failure here means the runtime is unusable, and silently
       // returning the raw key would turn a broken JVM into a leak.
       throw new IllegalStateException("HmacSHA256 is unavailable", e);

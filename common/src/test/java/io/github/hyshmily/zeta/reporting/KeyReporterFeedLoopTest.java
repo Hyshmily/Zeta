@@ -111,7 +111,7 @@ class KeyReporterFeedLoopTest {
   }
 
   private static void registerWorker(HealthView hv, String workerId) {
-    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, true, null));
+    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, null));
   }
 
   /** Reads the shared counter's current tide base (the value apply-mode moves) — design decisions: access counting. */

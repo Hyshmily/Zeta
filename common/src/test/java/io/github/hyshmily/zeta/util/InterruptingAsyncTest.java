@@ -18,11 +18,19 @@ package io.github.hyshmily.zeta.util;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
-/** Boundary tests for {@link InterruptingAsync}: a non-positive budget never runs the task. */
+/** Boundary tests for {@link InterruptingAsync}: a non-positive budget never runs the task, and a
+ * timeout never publishes on the shared timer thread. */
 class InterruptingAsyncTest {
 
   @Test
@@ -47,5 +55,53 @@ class InterruptingAsyncTest {
     assertThatThrownBy(() ->
       InterruptingAsync.supplyAsync(() -> "v", Runnable::run, -1, TimeUnit.SECONDS)
     ).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  /**
+   * A timeout fires on the JDK's single, JVM-global delayer thread. Completing the future there runs
+   * every attached callback on it, so one slow settlement froze every other timeout in the process.
+   * The configured completion executor must own that publication instead — and the interrupt must
+   * still reach the wedged worker, which is what releases the pool thread.
+   */
+  @Test
+  void supplyAsync_shouldPublishATimeoutOnTheCompletionExecutorNotTheTimerThread() throws Exception {
+    ExecutorService load = Executors.newSingleThreadExecutor();
+    ExecutorService settle = Executors.newSingleThreadExecutor();
+    CountDownLatch running = new CountDownLatch(1);
+    CountDownLatch settled = new CountDownLatch(1);
+    AtomicReference<String> callbackThread = new AtomicReference<>();
+    try {
+      CompletableFuture<String> future = InterruptingAsync.supplyAsync(
+        () -> {
+          running.countDown();
+          try {
+            Thread.sleep(20_000L);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          return "late";
+        },
+        load,
+        1_500L,
+        TimeUnit.MILLISECONDS,
+        settle
+      );
+      assertThat(running.await(5, TimeUnit.SECONDS)).isTrue();
+      future.whenComplete((value, failure) -> {
+        callbackThread.set(Thread.currentThread().getName());
+        settled.countDown();
+      });
+
+      assertThatThrownBy(future::get).isInstanceOf(ExecutionException.class).hasCauseInstanceOf(TimeoutException.class);
+      assertThat(settled.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(callbackThread.get())
+        .as("the timeout settlement must not run on the JVM-global delayer or the caller")
+        .isNotNull()
+        .doesNotContain("DelayScheduler")
+        .isNotEqualTo(Thread.currentThread().getName());
+    } finally {
+      load.shutdownNow();
+      settle.shutdownNow();
+    }
   }
 }

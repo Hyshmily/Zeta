@@ -297,12 +297,6 @@ public class CacheSyncPublisher {
   }
 
   /**
-   * Per-key deduplication record tracking the last claimed version and sync type.
-   *
-   * @param version the data version of the claimed send
-   * @param type    the sync type of the claimed send
-   */
-  /**
    * One key's deduplication claim.
    *
    * <p>A plain class, not a record: {@code publishDeduped} releases its own claim with

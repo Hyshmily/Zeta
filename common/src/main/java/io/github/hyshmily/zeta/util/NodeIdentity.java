@@ -40,9 +40,6 @@ import org.jspecify.annotations.Nullable;
  * causing equal-version guards to skip updates in both directions. The {@code nodeId} is therefore
  * mutable: {@link #reassignNodeId(long)} lets the sync plane move this instance to an unoccupied id
  * when a collision is observed, without replacing the bean every collaborator holds.
- *
- * @param instanceId unique non-blank instance identifier
- * @param nodeId     10-bit {@code dataVersion} node identifier in {@code [0, MAX_NODE_ID]}
  */
 @Internal
 @Slf4j

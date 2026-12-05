@@ -17,12 +17,12 @@ package io.github.hyshmily.zeta.sync.local;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.sync.local.SyncEntry;
+import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.transport.RecordingSyncSink;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
-import io.github.hyshmily.zeta.sync.local.SyncEntry;
-import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
@@ -64,11 +64,7 @@ class CacheSyncPublisherTest {
   @Test
   void invalidEntriesAreDroppedAtTheWireBoundary() {
     publisher.broadcastInvalidateBatch(
-      List.of(
-        new SyncEntry("", 1L),
-        new SyncEntry("blank-version", 0L),
-        new SyncEntry("kept", 2L)
-      )
+      List.of(new SyncEntry("", 1L), new SyncEntry("blank-version", 0L), new SyncEntry("kept", 2L))
     );
 
     assertThat(sink.sent()).hasSize(1);

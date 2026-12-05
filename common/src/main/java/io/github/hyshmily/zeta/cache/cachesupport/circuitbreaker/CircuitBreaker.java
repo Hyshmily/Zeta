@@ -125,8 +125,8 @@ public class CircuitBreaker {
    */
   private static final double PROBE_PENALTY_RATIO = 0.8;
   private static final double PROBE_RECOVER_RATIO = 1.1;
-  private static final double PROBE_CREDIT_BASELINE = 1.0;
   private static final double PROBE_CREDIT_FLOOR = 0.25;
+  private static final double PROBE_CREDIT_BASELINE = 1.0;
 
   private static final Class<?>[] EMPTY_CLASSES = new Class<?>[0];
 
@@ -170,9 +170,9 @@ public class CircuitBreaker {
   /**
    * Creates a shard from pre-validated, pre-resolved window constants.
    *
-   * <p>Every shard of one configuration shares a single {@link Spec}, so the window validation and
-   * the {@code ClassUtils.forName} resolution of the exception filters run once per configuration
-   * instead of once per prefix (which also re-logged every unloadable class name per shard).
+   * <p>Every shard of one configuration shares a single {@link Spec}, so window validation and
+   * exception-filter resolution run once per configuration instead of once per prefix (design
+   * decisions: load protection).
    *
    * @param config circuit breaker configuration, read live on every decision
    * @param spec   window geometry and resolved exception filters shared by every shard
@@ -206,8 +206,8 @@ public class CircuitBreaker {
    */
   static final class Spec {
 
-    final int bucketSize;
     final long slideMs;
+    final int bucketSize;
     final long halfRingMs;
     final Class<?>[] excludeClasses;
     final Class<?>@Nullable [] includeClasses;
@@ -216,7 +216,7 @@ public class CircuitBreaker {
       validateConfig(config);
       this.bucketSize = config.getWindowBuckets();
       this.slideMs = config.getWindowTimeMs() / bucketSize;
-      this.halfRingMs = HALF_WINDOW_RANGE > Long.MAX_VALUE / slideMs ? Long.MAX_VALUE : HALF_WINDOW_RANGE * slideMs;
+      this.halfRingMs = HALF_WINDOW_RANGE * slideMs;
       this.excludeClasses = resolveClasses(config.getExcludeExceptions());
       this.includeClasses = resolveIncludeClasses(config.getIncludeExceptions());
     }
@@ -401,8 +401,9 @@ public class CircuitBreaker {
     if (currentEpoch() != current) {
       return;
     }
-    record(current, success, now);
-    if (!success) {
+    // Only evaluate when record() modified a bucket; a discarded out-of-order failure adds nothing
+    // to the window (design decisions: load protection).
+    if (record(current, success, now) && !success) {
       evaluateThreshold(current, now);
     }
   }
@@ -474,8 +475,10 @@ public class CircuitBreaker {
    * @param current the {@code CLOSED} epoch sampled by the caller
    * @param success {@code true} to increment successes, {@code false} to increment failures
    * @param now     the caller's monotonic clock sample
+   * @return {@code true} when the settlement changed a bucket; {@code false} when it was discarded
+   *     as out of order, rotated away or saturated
    */
-  private void record(Epoch current, boolean success, long now) {
+  private boolean record(Epoch current, boolean success, long now) {
     long windowIndex = effectiveSlice(current, now);
     long window = windowIndex & WINDOW_MASK;
     int index = (int) Math.floorMod(windowIndex, (long) bucketSize);
@@ -494,22 +497,22 @@ public class CircuitBreaker {
         next = packBucket(window, increment);
       } else if (forward == 0L) {
         if (((raw >>> shift) & COUNT_MASK) >= COUNT_MASK) {
-          return;
+          return false;
         }
         next = raw + increment;
       } else if (forward <= bucketSize) {
         // Bucket already advanced by at most one window; discard out-of-order late settlement.
-        return;
+        return false;
       } else if (forward <= HALF_WINDOW_RANGE) {
         // Cold path: sample the live clock and confirm the caller's generation is still current, so
         // a stalled caller cannot apply a closed epoch's offset to a newer window's bucket.
         long liveNow = monotonicMillis();
         if (currentEpoch() != current) {
-          return;
+          return false;
         }
         long liveWindow = effectiveSlice(current, liveNow) & WINDOW_MASK;
         if (isWithinWindow(liveWindow, stored)) {
-          return;
+          return false;
         }
         next = packBucket(window, increment);
       } else {
@@ -518,7 +521,7 @@ public class CircuitBreaker {
       }
 
       if (buckets.compareAndSet(index, raw, next)) {
-        return;
+        return true;
       }
     }
   }
@@ -539,8 +542,8 @@ public class CircuitBreaker {
     long currentWindow = effectiveSlice(current, now) & WINDOW_MASK;
     boolean filterFloor = isFloorActive(current, now);
     long closedFloor = current.closedWindowIndex;
-    long totalFail = 0L;
     long totalSuccess = 0L;
+    long totalFail = 0L;
 
     for (int i = 0; i < bucketSize; i++) {
       long raw = buckets.get(i);
@@ -552,7 +555,9 @@ public class CircuitBreaker {
     }
 
     long volume = totalSuccess + totalFail;
-    if (volume < config.getRequestVolumeThreshold()) {
+    // A zero-volume window has no rate: (double) 0 / 0 is NaN, which compares false against
+    // <= failThreshold (design decisions: load protection).
+    if (volume == 0L || volume < config.getRequestVolumeThreshold()) {
       return;
     }
     double rate = (double) totalFail / volume;
@@ -670,7 +675,7 @@ public class CircuitBreaker {
   /**
    * Validates the arithmetic invariants of the circuit breaker window at construction time: the
    * bucket count bounds the integer division that derives the bucket width, and the 24-bit window
-   * range bounds the nanos-per-bucket scaling. The cross-field ordering of {@code window-time-ms}
+   * range bounds the millisecond-per-bucket scaling. The cross-field ordering of {@code window-time-ms}
    * against {@code window-buckets} is already enforced by the configuration binding.
    *
    * @param config the configuration to validate
@@ -694,7 +699,7 @@ public class CircuitBreaker {
    * @param classNames the configured fully qualified exception class names
    * @return a flat array of resolved {@link Class} instances
    */
-  private static Class<?>[] resolveClasses(List<String> classNames) {
+  private static Class<?>[] resolveClasses(@Nullable List<String> classNames) {
     if (classNames == null || classNames.isEmpty()) {
       return EMPTY_CLASSES;
     }

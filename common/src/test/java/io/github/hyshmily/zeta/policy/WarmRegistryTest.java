@@ -21,7 +21,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import java.lang.reflect.Method;
+import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -30,10 +30,6 @@ class WarmRegistryTest {
 
   private static NamespacePolicyRegistry policies() {
     return new NamespacePolicyRegistry(new ZetaProperties(), null);
-  }
-
-  private static Method sampleMethod() throws NoSuchMethodException {
-    return WarmRegistryTest.class.getDeclaredMethod("sample", Long.class);
   }
 
   @SuppressWarnings("unused")
@@ -83,13 +79,12 @@ class WarmRegistryTest {
   @DisplayName("a PLAIN loader decodes namespace:value")
   void plainLoader() {
     NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies);
+    WarmRegistry registry = DefaultWarmRegistry.create(
+      new NamespaceKeys(KeyFormat.TYPED, Map.of("users", KeyFormat.PLAIN)),
+      policies
+    );
 
-    registry
-      .namespace("users", Long.class)
-      .format(KeyFormat.PLAIN)
-      .loader(id -> "v-" + id)
-      .register();
+    registry.namespace("users", Long.class).loader(id -> "v-" + id).register();
 
     CacheLoader<String, Object> loader = policies.resolve("users:42").loader();
     assertThat(loader).isNotNull();
@@ -98,19 +93,13 @@ class WarmRegistryTest {
   }
 
   @Test
-  @DisplayName("an omitted format inherits the annotation's PLAIN format")
-  void omittedFormatInheritsTheAnnotation() throws Exception {
+  @DisplayName("a programmatic registration uses the configured format")
+  void registrationUsesTheConfiguredFormat() {
     NamespacePolicyRegistry policies = policies();
-    NamespaceKeys keys = new NamespaceKeys(KeyFormat.TYPED);
-    NamespaceKeys.Staging staging = keys.staging();
-    staging.stage("users", KeyFormat.Option.PLAIN, sampleMethod(), true);
-    staging.commit();
+    NamespaceKeys keys = new NamespaceKeys(KeyFormat.TYPED, Map.of("users", KeyFormat.PLAIN));
     WarmRegistry registry = DefaultWarmRegistry.create(keys, policies);
 
-    registry
-      .namespace("users", Long.class)
-      .loader(id -> "v-" + id)
-      .register();
+    registry.namespace("users", Long.class).loader(id -> "v-" + id).register();
 
     assertThat(policies.resolve("users:42").loader().load("users:42")).isEqualTo("v-42");
   }
@@ -119,17 +108,13 @@ class WarmRegistryTest {
   @DisplayName("a raw loader owns the physical key and works with a PLAIN format and no scalar type")
   void rawLoader() {
     NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies);
+    WarmRegistry registry = DefaultWarmRegistry.create(
+      new NamespaceKeys(KeyFormat.TYPED, Map.of("orders", KeyFormat.PLAIN)),
+      policies
+    );
 
-    registry
-      .namespaceRaw("raw")
-      .loader((String key) -> "raw-" + key)
-      .register();
-    registry
-      .namespaceRaw("orders")
-      .format(KeyFormat.PLAIN)
-      .loader((String key) -> "order-" + key)
-      .register();
+    registry.namespaceRaw("raw").loader((String key) -> "raw-" + key).register();
+    registry.namespaceRaw("orders").loader((String key) -> "order-" + key).register();
 
     assertThat(policies.resolve("raw\u0000anything").loader().load("raw\u0000anything")).isEqualTo(
       "raw-raw\u0000anything"

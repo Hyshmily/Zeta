@@ -72,9 +72,6 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class MonotonicStampClock implements StampClock {
 
-  /** Mask of the 12-bit sequence field. */
-  private static final long SEQ_MASK = (1L << SEQUENCE_BITS_FOR_RANGE) - 1;
-
   /**
    * Default cap on how far ahead of local physical time an observed peer stamp
    * may be. Mirrors the anti-drift guard in mature HLC implementations (uhlc
@@ -84,6 +81,17 @@ public class MonotonicStampClock implements StampClock {
    * broken stamps, not ordinary NTP skew.
    */
   public static final long DEFAULT_MAX_FORWARD_DRIFT_MS = 60_000L;
+
+  /**
+   * Largest timestamp offset that still fits the 41-bit field. Checked before
+   * shifting: a left shift silently drops the bits above 41, so an
+   * out-of-range physical clock would otherwise wrap into a plausible-looking
+   * window and issue stamps from the past instead of failing.
+   */
+  private static final long MAX_TIMESTAMP = (1L << (Long.SIZE - 1 - TIMESTAMP_SHIFT)) - 1L;
+
+  /** Mask of the 12-bit sequence field. */
+  private static final long SEQ_MASK = (1L << SEQUENCE_BITS_FOR_RANGE) - 1;
 
   /** How long a refused peer timestamp stays visible on the skew gauge. */
   private static final long REFUSED_PEER_RETENTION_MS = 60_000L;
@@ -96,14 +104,6 @@ public class MonotonicStampClock implements StampClock {
    * generator stops one value short of it.
    */
   private static final long MAX_STAMP = Long.MAX_VALUE - 1L;
-
-  /**
-   * Largest timestamp offset that still fits the 41-bit field. Checked before
-   * shifting: a left shift silently drops the bits above 41, so an
-   * out-of-range physical clock would otherwise wrap into a plausible-looking
-   * window and issue stamps from the past instead of failing.
-   */
-  private static final long MAX_TIMESTAMP = (1L << (Long.SIZE - 1 - TIMESTAMP_SHIFT)) - 1L;
 
   /**
    * Newest peer-stamp timestamp (epoch millis) refused by the forward-drift
@@ -147,9 +147,7 @@ public class MonotonicStampClock implements StampClock {
     // physicalClock() starts the TimeSource ticker, and the ticker must not
     // be started as a side effect of arguments that are about to be rejected
     // (a constructor that throws must not leak a background daemon).
-    if (nodeId < 0 || nodeId >= (1L << NODE_BITS)) {
-      throw new IllegalArgumentException("nodeId must be 0.." + ((1L << NODE_BITS) - 1) + ", got " + nodeId);
-    }
+    requireNodeId(nodeId);
     if (maxForwardDriftMs < 0L) {
       throw new IllegalArgumentException("maxForwardDriftMs must be >= 0, got " + maxForwardDriftMs);
     }
@@ -171,10 +169,14 @@ public class MonotonicStampClock implements StampClock {
 
   @Override
   public void reassignNodeId(long nodeId) {
-    if (nodeId < 0 || nodeId >= (1L << NODE_BITS)) {
-      throw new IllegalArgumentException("nodeId must be 0.." + ((1L << NODE_BITS) - 1) + ", got " + nodeId);
-    }
+    requireNodeId(nodeId);
     this.nodeBase = nodeId << NODE_SHIFT;
+  }
+
+  private static void requireNodeId(long nodeId) {
+    if (nodeId < 0L || nodeId > NodeIdentity.MAX_NODE_ID) {
+      throw new IllegalArgumentException("nodeId must be 0.." + NodeIdentity.MAX_NODE_ID + ", got " + nodeId);
+    }
   }
 
   @Override
@@ -241,7 +243,7 @@ public class MonotonicStampClock implements StampClock {
       // adding it to a base near Long.MAX_VALUE would wrap negative and let the block escape
       // the MAX_STAMP check. count <= MAX_ATOMIC_RANGE and MAX_STAMP > 4095 make this exact.
       if (first < 1L || first > MAX_STAMP - (count - 1L)) {
-        throw timestampSpaceExhausted(first, count, cur);
+        throw timestampSpaceExhausted(cur, count, first);
       }
       long top = first + (count - 1L);
       // compareAndExchange returns the witness on failure, so a retry does not
@@ -298,7 +300,7 @@ public class MonotonicStampClock implements StampClock {
     return nextTs <= MAX_TIMESTAMP ? (nextTs << TIMESTAMP_SHIFT) | nodeBits : -1L;
   }
 
-  private static IllegalStateException timestampSpaceExhausted(long base, long count, long cur) {
+  private static IllegalStateException timestampSpaceExhausted(long cur, int count, long base) {
     return new IllegalStateException(
       "stamp timestamp space exhausted (41 bits since " +
         EPOCH +

@@ -16,16 +16,19 @@
 package io.github.hyshmily.zeta.reporting;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
-import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.transport.ReportSink;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -96,7 +99,7 @@ class KeyReporterRoutingTest {
   }
 
   private static void registerWorker(HealthView hv, String workerId) {
-    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, true, null));
+    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, null));
   }
 
   private void awaitPublish(int minCount) throws InterruptedException {
@@ -124,6 +127,32 @@ class KeyReporterRoutingTest {
         .isGreaterThanOrEqualTo(1);
     } finally {
       zeroTimeout.stop();
+    }
+  }
+
+  @Test
+  void aSingleAdmittedTargetRoutesWithoutConsultingTheRing() throws Exception {
+    ConsistentHashRing failingRing = mock(ConsistentHashRing.class);
+    when(failingRing.rebuildIfPossible(any())).thenReturn(Set.of("worker-1"));
+    when(failingRing.locateNode(anyString())).thenThrow(new AssertionError("single target must not hash"));
+    KeyReporterImpl single = new KeyReporterImpl(
+      testPublisher,
+      "testApp",
+      QUEUE_CAPACITY,
+      0,
+      1,
+      failingRing,
+      healthView
+    );
+    single.start();
+    try {
+      registerWorker(healthView, "worker-1");
+      single.publishDirect(Map.of("only-key", 3L));
+
+      awaitPublish(1);
+      assertThat(testPublisher.targets).containsExactly("worker-1");
+    } finally {
+      single.stop();
     }
   }
 

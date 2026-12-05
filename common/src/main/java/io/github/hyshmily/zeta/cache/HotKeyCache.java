@@ -293,11 +293,11 @@ public class HotKeyCache {
     if (cacheKeys.isEmpty()) {
       return Map.of();
     }
-    List<String> misses = null;
     Map<String, T> results = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
     Set<String> seen = new HashSet<>(CollectionSizing.capacity(cacheKeys.size()));
-    long now = TimeSource.monotonicMillis();
     StalePolicy stalePolicy = StalePolicy.orDefault(options.stalePolicy());
+    long now = TimeSource.monotonicMillis();
+    List<String> misses = null;
     ReadContext ctx = null;
 
     for (String key : cacheKeys) {
@@ -471,11 +471,12 @@ public class HotKeyCache {
   public void invalidate(String cacheKey, InvalidatePolicy policy) {
     TransactionSupport.run(policy.immediate(), () -> {
       long stamp = nextStamp();
-      if (policy.scope() == InvalidatePolicy.Scope.REMOTE) {
-        broadcastBuffer.invalidate(cacheKey, stamp);
-        return;
+      if (policy.scope() != InvalidatePolicy.Scope.REMOTE) {
+        dropLocal(cacheKey, stamp);
       }
-      dropAndBroadcastInvalidate(cacheKey, stamp, policy.sync());
+      if (policy.sync()) {
+        broadcastBuffer.invalidate(cacheKey, stamp);
+      }
     });
   }
 
@@ -574,22 +575,27 @@ public class HotKeyCache {
     GetPolicy options
   ) {
     CacheEntry entry = caffeineCache.getIfPresent(key);
-    long now = TimeSource.monotonicMillis();
-    CacheEntry live = entry != null ? entryLifecycle.evictIfExpired(key, entry, now) : null;
-    StalePolicy policy = StalePolicy.orDefault(options.stalePolicy());
-    boolean softExpired = live != null && ttlPolicy.isSoftExpired(live, now);
-    T value = (live != null && !(softExpired && policy == StalePolicy.REVALIDATE)) ? unwrap(live) : null;
-
-    if (value == null) {
-      requestMisses.increment();
-      return loadAndCache(key, readContext(reader, loader, options));
+    if (entry != null) {
+      long now = TimeSource.monotonicMillis();
+      CacheEntry live = entryLifecycle.evictIfExpired(key, entry, now);
+      if (live != null) {
+        boolean softExpired = ttlPolicy.isSoftExpired(live, now);
+        StalePolicy policy = StalePolicy.orDefault(options.stalePolicy());
+        if (!(softExpired && policy == StalePolicy.REVALIDATE)) {
+          T value = unwrap(live);
+          if (value != null) {
+            requestHits.increment();
+            accessCounter.record(key, options.report());
+            if (softExpired && policy == StalePolicy.SOFT_REFRESH && (reader != null || loader != null)) {
+              refreshSoftExpire(key, live, readContext(reader, loader, options), now);
+            }
+            return value;
+          }
+        }
+      }
     }
-    requestHits.increment();
-    accessCounter.record(key, options.report());
-    if (live != null && softExpired && policy == StalePolicy.SOFT_REFRESH && (reader != null || loader != null)) {
-      refreshSoftExpire(key, live, readContext(reader, loader, options), now);
-    }
-    return value;
+    requestMisses.increment();
+    return loadAndCache(key, readContext(reader, loader, options));
   }
 
   /**
@@ -627,14 +633,11 @@ public class HotKeyCache {
    */
   private void refreshSoftExpire(String key, CacheEntry entry, ReadContext ctx, long now) {
     CacheLoader<String, Object> source = ctx.loader();
-    if (source == null || !ttlPolicy.isSoftExpired(entry, now)) {
+    if (source == null) {
       return;
     }
     CacheEntry current = caffeineCache.policy().getIfPresentQuietly(key);
-    if (current == null) {
-      return;
-    }
-    if (current != entry && !ttlPolicy.isSoftExpired(current, now)) {
+    if (current == null || (current != entry && !ttlPolicy.isSoftExpired(current, now))) {
       return;
     }
     long softTtl = ttlPolicy.resolveRefreshSoftTtl(current, ctx.softTtlMs());
@@ -680,11 +683,7 @@ public class HotKeyCache {
   private LoaderOutcome<VersionedValue> loadSingle(String key, ReadContext ctx, boolean uncommittedVisible) {
     // Stamped by the load that owns the key: a block reserved before the reads started would
     // outrank an invalidation that landed in between, and that fill would be refused.
-    Supplier<VersionedValue> stampedReader = () -> {
-      long stamp = nextStamp();
-      Object loaded = ctx.loadValue(key);
-      return loaded == null ? null : new VersionedValue(loaded, stamp);
-    };
+    Supplier<VersionedValue> stampedReader = () -> stampedLoad(key, ctx);
     return uncommittedVisible
       ? singleFlight.loadIsolated(key, stampedReader, value -> {})
       : singleFlight.load(key, stampedReader, ctx.callerRunsLoader(), value ->
@@ -733,14 +732,7 @@ public class HotKeyCache {
     } else {
       loaded = singleFlight.load(
         cacheKeys,
-        k -> {
-          // Stamped by the load that owns the key: a block reserved before the reads started would
-          // outrank an invalidation that landed in between, and that fill would be refused.
-          long stamp = nextStamp();
-          @SuppressWarnings("unchecked")
-          T value = (T) ctx.loadValue(k);
-          return value == null ? null : new VersionedValue(value, stamp);
-        },
+        k -> stampedLoad(k, ctx),
         (k, value) -> loadCacheEntry(k, ctx, value, WarmSignal.READ)
       );
     }
@@ -820,10 +812,17 @@ public class HotKeyCache {
   private <T> T resolveSuppressed(String key, LoadStatus status, boolean report) {
     T stale = serveStaleEntry(key, report);
     if (stale != null) {
-      logSuppressedLoad(key, status);
+      log.debug("HotKeyCache load suppressed for key={} (status={}; returning the stale entry)", key, status);
       return stale;
     }
     throw new ZetaSuppressedException(key, status);
+  }
+
+  /** Allocates a pre-read stamp and loads one key from {@code ctx}. */
+  private @Nullable VersionedValue stampedLoad(String key, ReadContext ctx) {
+    long stamp = nextStamp();
+    Object loaded = ctx.loadValue(key);
+    return loaded == null ? null : new VersionedValue(loaded, stamp);
   }
 
   /**
@@ -893,16 +892,6 @@ public class HotKeyCache {
     }
     accessCounter.record(key, report);
     return value;
-  }
-
-  /**
-   * Emits a debug log line when a suppressed load degrades cleanly to a stale entry.
-   *
-   * @param key    the physical key
-   * @param status the suppression reason
-   */
-  private void logSuppressedLoad(String key, LoadStatus status) {
-    log.debug("HotKeyCache load suppressed for key={} (status={}; returning the stale entry)", key, status);
   }
 
   /**
@@ -982,10 +971,12 @@ public class HotKeyCache {
     boolean sync
   ) {
     long stamp = nextStamp();
-    CacheEntry resident = caffeineCache.policy().getIfPresentQuietly(key);
-    CacheEntry live = ttlPolicy.isLive(resident) ? resident : null;
-    long hardTtlMs = live != null ? live.getHardTtlMs() : ttlPolicy.effectiveHardTtlMs();
-    long softTtlMs = live != null ? live.getSoftTtlMs() : ttlPolicy.effectiveSoftTtlMs();
+    CacheEntry sampled = caffeineCache.policy().getIfPresentQuietly(key);
+    CacheEntry sampledLive = ttlPolicy.isLive(sampled) ? sampled : null;
+    // Fallbacks only: a resident installed while the load is in I/O owns the write and its own TTL
+    // must win. Reading the live resident again inside the bin lock is what closes that gap.
+    long fallbackHardTtlMs = sampledLive != null ? sampledLive.getHardTtlMs() : ttlPolicy.effectiveHardTtlMs();
+    long fallbackSoftTtlMs = sampledLive != null ? sampledLive.getSoftTtlMs() : ttlPolicy.effectiveSoftTtlMs();
 
     V value = loader != null ? loader.reload(key) : reader.get();
 
@@ -997,7 +988,7 @@ public class HotKeyCache {
       log.debug("refresh loader declined cacheability for key={}, refresh skipped (L1 keeps current entry)", key);
       return;
     }
-    if (applyWrite(key, value, stamp, hardTtlMs, softTtlMs) != null && sync) {
+    if (applyRefreshWrite(key, value, stamp, fallbackHardTtlMs, fallbackSoftTtlMs) != null && sync) {
       // A REFRESH hint, not a value: peers reload the same key through their own loader.
       broadcastBuffer.record(key, stamp, version -> !entryLifecycle.staleAgainstInvalidation(key, version));
     }
@@ -1021,11 +1012,47 @@ public class HotKeyCache {
    * @return the applied entry, or {@code null} when the version guard refused the write
    */
   private @Nullable CacheEntry applyWrite(String key, Object value, long stamp, long hardTtl, long softTtl) {
-    EntryMutations.Applied applied = EntryMutations.apply(caffeineCache, key, entry ->
-      entryForWrite(key, entry, value, stamp, hardTtl, softTtl, true)
+    return finishWrite(
+      key,
+      EntryMutations.apply(caffeineCache, key, entry -> entryForWrite(key, entry, value, stamp, hardTtl, softTtl))
     );
-    CacheEntry stored = applied.changed() ? applied.current() : null;
+  }
 
+  /**
+   * Applies a refresh under the TTLs of the resident that is live <em>at write time</em>.
+   *
+   * <p>Re-reads the live resident inside the bin lock because blocking I/O precedes this write and a
+   * concurrent writer may install a custom TTL while the loader runs; when no live resident remains,
+   * the pre-load sample is the fallback (design decisions: expiry and refresh).
+   *
+   * @param key          the physical key
+   * @param value        the reloaded value
+   * @param stamp        the pre-allocated data version stamp
+   * @param fallbackHard hard TTL sampled before the load
+   * @param fallbackSoft soft TTL sampled before the load
+   * @return the applied entry, or {@code null} when the version guard refused the write
+   */
+  private @Nullable CacheEntry applyRefreshWrite(
+    String key,
+    Object value,
+    long stamp,
+    long fallbackHard,
+    long fallbackSoft
+  ) {
+    return finishWrite(
+      key,
+      EntryMutations.apply(caffeineCache, key, entry -> {
+        CacheEntry live = ttlPolicy.isLive(entry) ? entry : null;
+        long hardTtl = live != null ? live.getHardTtlMs() : fallbackHard;
+        long softTtl = live != null ? live.getSoftTtlMs() : fallbackSoft;
+        return entryForWrite(key, entry, value, stamp, hardTtl, softTtl);
+      })
+    );
+  }
+
+  /** Retires the key's in-flight flight and offers a landed write to {@link #warmScheduler}. */
+  private @Nullable CacheEntry finishWrite(String key, EntryMutations.Applied applied) {
+    CacheEntry stored = applied.changed() ? applied.current() : null;
     if (stored != null) {
       singleFlight.invalidate(key);
       offerWarm(key, stored, WarmSignal.WRITE);
@@ -1077,7 +1104,7 @@ public class HotKeyCache {
    */
   private void loadCacheEntry(String key, long hardTtl, long softTtl, VersionedValue loaded, WarmSignal signal) {
     EntryMutations.Applied applied = EntryMutations.apply(caffeineCache, key, entry ->
-      entryForWrite(key, entry, loaded.value(), loaded.dataVersion(), hardTtl, softTtl, false)
+      entryForWrite(key, entry, loaded.value(), loaded.dataVersion(), hardTtl, softTtl)
     );
 
     CacheEntry stored = applied.changed() ? applied.current() : null;
@@ -1090,13 +1117,16 @@ public class HotKeyCache {
    * Applies the shared L1 write-admission guard and builds a new {@link CacheEntry} if admitted,
    * otherwise returns {@code entry} unchanged.
    *
-   * @param key          the physical key
-   * @param entry        the current resident entry, or {@code null}
-   * @param value        the value to store
-   * @param stamp        the incoming data version stamp
-   * @param hardTtl      resolved hard TTL in milliseconds
-   * @param softTtl      resolved soft TTL in milliseconds
-   * @param equalApplies {@code true} when an equal stamp is allowed to apply (write/refresh path)
+   * <p>An equal stamp does not apply — the same rule the peer receiver uses
+   * ({@link VersionGuard#shouldSkipValueWrite}) — so two nodes colliding on a stamp never keep
+   * divergent values for one key (design decisions: review hardening).
+   *
+   * @param key     the physical key
+   * @param entry   the current resident entry, or {@code null}
+   * @param value   the value to store
+   * @param stamp   the incoming data version stamp
+   * @param hardTtl resolved hard TTL in milliseconds
+   * @param softTtl resolved soft TTL in milliseconds
    * @return the newly built entry, or {@code entry} unchanged when refused
    */
   private @Nullable CacheEntry entryForWrite(
@@ -1105,11 +1135,10 @@ public class HotKeyCache {
     Object value,
     long stamp,
     long hardTtl,
-    long softTtl,
-    boolean equalApplies
+    long softTtl
   ) {
     long now = TimeSource.monotonicMillis();
-    if (writeRefused(key, entry, stamp, equalApplies, now)) {
+    if (writeRefused(key, entry, stamp, now)) {
       return entry;
     }
     return entryLifecycle.writeValue(value, stamp, hardTtl, softTtl);
@@ -1117,38 +1146,19 @@ public class HotKeyCache {
 
   /**
    * Determines whether an L1 write at {@code stamp} is superseded by an applied invalidation/clear
-   * watermark or by a non-expired resident entry with a higher (or equal, depending on mode) stamp.
+   * watermark or by a non-expired resident entry carrying an equal or higher stamp.
    *
-   * @param key          the physical key
-   * @param entry        the resident entry, or {@code null}
-   * @param stamp        the incoming write stamp
-   * @param equalApplies {@code true} when an equal stamp is permitted to overwrite
-   * @param now          the current monotonic-millisecond timestamp
+   * @param key   the physical key
+   * @param entry the resident entry, or {@code null}
+   * @param stamp the incoming write stamp
+   * @param now   the current monotonic-millisecond timestamp
    * @return {@code true} if the write must be skipped
    */
-  private boolean writeRefused(String key, @Nullable CacheEntry entry, long stamp, boolean equalApplies, long now) {
+  private boolean writeRefused(String key, @Nullable CacheEntry entry, long stamp, long now) {
     if (entryLifecycle.staleAgainstInvalidation(key, stamp)) {
       return true;
     }
-    return (
-      entry != null &&
-      !ttlPolicy.isLogicallyExpired(entry, now) &&
-      (equalApplies ? VersionGuard.shouldSkipRemoval(entry, stamp) : VersionGuard.shouldSkipValueWrite(entry, stamp))
-    );
-  }
-
-  /**
-   * Drops a key locally and optionally broadcasts a versioned INVALIDATE message to peers.
-   *
-   * @param key       the physical key
-   * @param stamp     the pre-allocated invalidation stamp
-   * @param broadcast {@code true} to broadcast to peers
-   */
-  private void dropAndBroadcastInvalidate(String key, long stamp, boolean broadcast) {
-    dropLocal(key, stamp);
-    if (broadcast) {
-      broadcastBuffer.invalidate(key, stamp);
-    }
+    return entry != null && !ttlPolicy.isLogicallyExpired(entry, now) && VersionGuard.shouldSkipValueWrite(entry, stamp);
   }
 
   /**

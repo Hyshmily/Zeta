@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -49,8 +50,8 @@ import org.jspecify.annotations.Nullable;
 public class KeyDispatcher<T> implements AutoCloseable {
 
   public static final int DEFAULT_MAX_GLOBAL_PENDING_UNITS = 50_000;
-  public static final int DEFAULT_MAX_QUEUE_PER_KEY = 1024;
   public static final int DEFAULT_MAX_TASKS_PER_CYCLE = 64;
+  public static final int DEFAULT_MAX_QUEUE_PER_KEY = 1024;
 
   private static final int MAX_CAUSE_CHAIN_DEPTH = 8;
 
@@ -171,6 +172,20 @@ public class KeyDispatcher<T> implements AutoCloseable {
   }
 
   /**
+   * Returns the keys that currently own an active {@link KeyWorker} — queued, running, or parked on
+   * start jitter — as a stable snapshot.
+   *
+   * <p>A caller that must reason about "every task this key still has to run" needs this: the task
+   * itself is not observable once submitted, and a decision that is queued but not applied is
+   * invisible to any state the task would have changed.
+   *
+   * @return an immutable snapshot of the ordering keys with pending or running work
+   */
+  public Set<Object> activeKeys() {
+    return Set.copyOf(queues.keySet());
+  }
+
+  /**
    * Stops accepting new submissions, cancels parked jitter tasks, drops all queued entries, and
    * resets pending weight tracking. In-flight batches complete on their own worker threads.
    */
@@ -218,17 +233,17 @@ public class KeyDispatcher<T> implements AutoCloseable {
       if (existing == null) {
         KeyWorker created = new KeyWorker(key, task, effectiveWeight);
         globalPendingUnits.add(effectiveWeight);
-        boolean started;
+        boolean started = false;
 
         try {
           started = startWorker(created, jitter);
-        } catch (RuntimeException | Error failure) {
-          globalPendingUnits.add(-effectiveWeight);
-          throw failure;
+        } finally {
+          if (!started) {
+            globalPendingUnits.add(-effectiveWeight);
+          }
         }
 
         if (!started) {
-          globalPendingUnits.add(-effectiveWeight);
           return null;
         }
 
@@ -418,7 +433,7 @@ public class KeyDispatcher<T> implements AutoCloseable {
         }
       } catch (RuntimeException | Error e) {
         // A submission failure other than a plain rejection must still retire the worker: leaving
-        // it in RUNNING with a drained batch would swallow every later event for this key.
+        // it published with a drained batch would swallow every later event for this key.
         failure[0] = e;
       }
       dropped[0] = worker.discard();
@@ -494,20 +509,20 @@ public class KeyDispatcher<T> implements AutoCloseable {
 
     final Object key;
 
-    @Nullable
-    ArrayDeque<PendingTask<T>> queue;
-
-    long grantUnits;
-    volatile @Nullable List<T> grantTasks;
-    volatile boolean first;
-    volatile boolean hasQueued;
-    volatile @Nullable ScheduledFuture<?> jitterFuture;
-
     /**
      * Ownership of the pre-granted first cycle, so {@link #close()} either prevents the batch from
      * running or reports it as accepted — never both.
      */
     private final AtomicInteger firstState = new AtomicInteger(FIRST_PENDING);
+
+    @Nullable
+    ArrayDeque<PendingTask<T>> queue;
+
+    long grantUnits;
+    volatile boolean first;
+    volatile boolean hasQueued;
+    volatile @Nullable List<T> grantTasks;
+    volatile @Nullable ScheduledFuture<?> jitterFuture;
 
     /** Creates a worker with its initial single-task batch pre-granted. */
     private KeyWorker(Object key, T firstTask, int firstWeight) {

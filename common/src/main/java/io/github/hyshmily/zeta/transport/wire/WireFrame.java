@@ -43,8 +43,21 @@ public record WireFrame(byte[] bytes) {
   /** Tag of a Worker-to-App liveness heartbeat. */
   public static final byte TAG_HEARTBEAT = 4;
 
+  /**
+   * Tag of a Worker-to-App snapshot of the live HOT set, sent when a downlink opens. It is what a
+   * newly scaled or reconnected App needs to learn the heat it missed while it was not connected.
+   */
+  public static final byte TAG_HOT_SNAPSHOT = 5;
+
   /** One past the highest tag; the size a tag-indexed handler table needs. */
-  public static final int TAG_COUNT = 5;
+  public static final int TAG_COUNT = 6;
+
+  /**
+   * Hard ceiling on one encoded frame. A reader must bound the array it sizes before it knows
+   * anything about the payload, and a configured inbound limit above this would ask the marshaller
+   * to read past the stream instead of rejecting one frame.
+   */
+  public static final int MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
   /**
    * Wraps one already-encoded frame.

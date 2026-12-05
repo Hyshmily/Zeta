@@ -183,7 +183,7 @@ public class ZetaMicrometerAutoConfiguration {
     @Qualifier("heavyKeeper") ObjectProvider<TopK> defaultTopKProvider,
     ObjectProvider<SingleFlight> singleFlightProvider,
     ObjectProvider<KeyReporter> reporterProvider,
-    ObjectProvider<io.github.hyshmily.zeta.cache.AccessCounter> accessCounterProvider,
+    ObjectProvider<AccessCounter> accessCounterProvider,
     ObjectProvider<BroadcastBuffer> broadcastBufferProvider,
     ObjectProvider<BackgroundRefresher> backgroundRefresherProvider,
     ObjectProvider<StampClock> stampClockProvider,
@@ -201,8 +201,7 @@ public class ZetaMicrometerAutoConfiguration {
         gauge(registry, "zeta.singleflight.inflight", sf, SingleFlight::estimatedInFlightSize)
       );
       reporterProvider.ifAvailable(r -> registerReporterMeters(r, registry));
-      // design decisions: access counting: the counting reservoir lives on the shared access counter —
-      // its pending-keys gauge replaces the reporter-owned one.
+      // Pending keys live on the shared access counter (design decisions: access counting).
       accessCounterProvider.ifAvailable(counter ->
         gauge(registry, "zeta.reporter.pending.keys", counter, AccessCounter::pendingKeyCount)
       );
@@ -353,21 +352,21 @@ public class ZetaMicrometerAutoConfiguration {
    */
   private static void registerReporterMeters(KeyReporter reporter, MeterRegistry registry) {
     Gauge.builder("zeta.reporter.queue.depth", reporter, r ->
-      dispatcherStat(r, KeyReporter.DispatcherStats::depth, -1d)
+      dispatcherStat(r, -1d, KeyReporter.DispatcherStats::depth)
     ).register(registry);
     FunctionCounter.builder("zeta.reporter.queue.dropped.total", reporter, r ->
-      dispatcherStat(r, KeyReporter.DispatcherStats::dropped, 0d)
+      dispatcherStat(r, 0d, KeyReporter.DispatcherStats::dropped)
     ).register(registry);
     FunctionCounter.builder("zeta.reporter.publish.failed.total", reporter, r ->
-      dispatcherStat(r, KeyReporter.DispatcherStats::publishFailed, 0d)
+      dispatcherStat(r, 0d, KeyReporter.DispatcherStats::publishFailed)
     ).register(registry);
     // The two expiry causes select different actions: a dead target means topology/health,
     // a stale batch means backpressure. Their sum is not exposed — it can never disagree.
     FunctionCounter.builder("zeta.reporter.queue.expired.dead.total", reporter, r ->
-      dispatcherStat(r, KeyReporter.DispatcherStats::expiredDeadTarget, 0d)
+      dispatcherStat(r, 0d, KeyReporter.DispatcherStats::expiredDeadTarget)
     ).register(registry);
     FunctionCounter.builder("zeta.reporter.queue.expired.stale.total", reporter, r ->
-      dispatcherStat(r, KeyReporter.DispatcherStats::expiredStale, 0d)
+      dispatcherStat(r, 0d, KeyReporter.DispatcherStats::expiredStale)
     ).register(registry);
     // zeta.reporter.pending.keys is registered from the shared access counter: the reporter
     // owns no counting reservoir (design decisions: access counting).
@@ -388,8 +387,8 @@ public class ZetaMicrometerAutoConfiguration {
    */
   private static double dispatcherStat(
     KeyReporter reporter,
-    ToLongFunction<KeyReporter.DispatcherStats> extractor,
-    double fallbackWhenStopped
+    double fallbackWhenStopped,
+    ToLongFunction<KeyReporter.DispatcherStats> extractor
   ) {
     KeyReporter.DispatcherStats stats = reporter.dispatcherStats();
     return stats == null ? fallbackWhenStopped : (double) extractor.applyAsLong(stats);

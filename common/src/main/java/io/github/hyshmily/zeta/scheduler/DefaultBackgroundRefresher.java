@@ -18,12 +18,12 @@ package io.github.hyshmily.zeta.scheduler;
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
 import io.github.hyshmily.zeta.util.Internal;
-import io.github.hyshmily.zeta.util.InterruptingAsync;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.concurrent.*;
@@ -40,6 +40,11 @@ import org.jspecify.annotations.Nullable;
  * soft window while keeping the caller's hard deadline intact. A hard renewal replaces the value
  * and re-arms both soft and hard deadlines from the entry's stored durations. Neither operation
  * resurrects an evicted or invalidated entry.
+ *
+ * <p><b>Every load runs through the {@link BackgroundReloader}.</b> A soft refresh is triggered by
+ * the read path, so its load must be bounded, interruptible and breaker-gated exactly like a
+ * foreground miss: without that, a failing source is re-hit on every read of a soft-expired hot key
+ * while the breaker is open for the same key's reads.
  *
  * <p><b>In-flight soft-to-hard upgrade.</b> A hard renewal arriving while a soft refresh is active
  * upgrades the ticket atomically via {@link #TICKET_STATE} ({@code SOFT -> UPGRADED_HARD}) and
@@ -80,36 +85,32 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     }
   }
 
+  private final Semaphore limiter;
+  private final TtlPolicy ttlPolicy;
+  private final BackgroundReloader reloader;
   private final Cache<String, CacheEntry> cache;
   private final EntryLifecycle entryLifecycle;
-  private final TtlPolicy ttlPolicy;
-  private final Executor executor;
-  private final Semaphore limiter;
-  private final long refreshTimeoutMs;
   private final ConcurrentHashMap<String, RefreshTicket> refreshes = new ConcurrentHashMap<>();
 
   /**
    * Creates a background refresher bounded by {@code refreshMaxPools} concurrent loads.
    *
    * @param caffeineCache    the L1 Caffeine cache
-   * @param executor         the interruptible executor running background loads
+   * @param reloader         the guarded background-load path every refresh runs through
    * @param entryLifecycle   entry draft factory and invalidation guard manager
    * @param refreshMaxPools  maximum concurrent refreshes allowed across all keys
-   * @param refreshTimeoutMs per-refresh execution timeout in milliseconds
    */
   public DefaultBackgroundRefresher(
     Cache<String, CacheEntry> caffeineCache,
-    Executor executor,
+    BackgroundReloader reloader,
     EntryLifecycle entryLifecycle,
-    int refreshMaxPools,
-    long refreshTimeoutMs
+    int refreshMaxPools
   ) {
     this.cache = caffeineCache;
-    this.executor = executor;
+    this.reloader = reloader;
     this.entryLifecycle = entryLifecycle;
     this.ttlPolicy = entryLifecycle.ttlPolicy();
     this.limiter = new Semaphore(refreshMaxPools);
-    this.refreshTimeoutMs = refreshTimeoutMs;
   }
 
   /**
@@ -168,14 +169,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     if (snapshot == null || !limiter.tryAcquire()) {
       return;
     }
-    RefreshTicket ticket = new RefreshTicket(
-      cacheKey,
-      softTtlMs,
-      STATE_SOFT,
-      null,
-      snapshot.getDataVersion(),
-      snapshot.getHardExpireAtMs()
-    );
+    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_SOFT, snapshot, softTtlMs, null);
     if (refreshes.putIfAbsent(cacheKey, ticket) != null) {
       limiter.release();
       return;
@@ -201,14 +195,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       return raced != null ? raced.upgradeToHard() : LIMITER_SKIPPED;
     }
     CompletableFuture<RenewOutcome> hardFuture = new CompletableFuture<>();
-    RefreshTicket ticket = new RefreshTicket(
-      cacheKey,
-      0L,
-      STATE_HARD,
-      hardFuture,
-      snapshot.getDataVersion(),
-      snapshot.getHardExpireAtMs()
-    );
+    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_HARD, snapshot, 0L, hardFuture);
     RefreshTicket raced = refreshes.putIfAbsent(cacheKey, ticket);
     if (raced != null) {
       limiter.release();
@@ -231,8 +218,11 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   }
 
   /**
-   * Submits a reserved {@link RefreshTicket} to {@link #executor} with {@link #refreshTimeoutMs},
-   * retiring the ticket and releasing the limiter permit if submission throws.
+   * Submits a reserved {@link RefreshTicket} through the {@link BackgroundReloader}, retiring the
+   * ticket and releasing the limiter permit if submission throws.
+   *
+   * <p>A refused submission is the caller's business; a breaker that denies the load is settled here
+   * as a skip, because no source call was made and the ticket must not hold its key's reservation.
    *
    * @param cacheKey the physical cache key
    * @param ticket   the installed reservation ticket
@@ -241,19 +231,19 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    */
   private void dispatchTicket(String cacheKey, RefreshTicket ticket, Supplier<VersionedValue> reader, boolean hard) {
     try {
-      InterruptingAsync.supplyAsync(reader, executor, refreshTimeoutMs, TimeUnit.MILLISECONDS).whenComplete(ticket);
+      reloader.reload(cacheKey, reader).whenComplete(ticket);
     } catch (Throwable t) {
       // Retire before releasing the permit so the next acquirer cannot adopt this failed ticket.
-      boolean retired = refreshes.remove(cacheKey, ticket);
-      if (retired) {
-        limiter.release();
-      }
+      ticket.retire();
       boolean rejected = t instanceof RejectedExecutionException;
       if (rejected) {
         log.debug("Background refresh rejected by executor (saturated), key={}", cacheKey);
       }
       ticket.complete(rejected ? RenewOutcome.Skipped.EXECUTOR_REJECTED : new RenewOutcome.Failed(t));
-      if (!hard && !rejected) {
+      // An Error is never a degradable load outcome, whichever renewal mode submitted it: a hard
+      // renewal swallowing it would lose the JVM-level failure entirely, because its caller has
+      // only the future to observe and that future reports a plain load failure.
+      if (t instanceof Error || (!hard && !rejected)) {
         throw t;
       }
     }
@@ -271,15 +261,22 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   }
 
   /**
-   * Per-key refresh reservation, creation-time baseline snapshot, atomic upgrade state machine,
-   * and async completion callback.
+   * Per-key refresh reservation, the resident snapshot it was created for, atomic upgrade state
+   * machine, and async completion callback.
+   *
+   * <p>The ticket keeps the {@link CacheEntry} it sampled, not just its numbers: both the
+   * settlement guards and the failed-refresh retry window ask "is the resident still the entry this
+   * load was started for?", and a version/deadline comparison cannot answer that. A peer REFRESH
+   * that degraded to a soft close, for instance, writes an invalidation tombstone at a version
+   * <em>above</em> the resident's while leaving that resident in place; comparing versions then
+   * refuses the retry-window close forever, and every read of the soft-expired key starts another
+   * load against the failing source. Entry identity is exact and needs no such reasoning.
    */
   private final class RefreshTicket implements BiConsumer<VersionedValue, Throwable> {
 
     private final String key;
+    private final CacheEntry snapshot;
     private final long refreshSoftTtlMs;
-    private final long dataVersion;
-    private final long hardExpireAtMs;
 
     @SuppressWarnings("all")
     private int state;
@@ -292,26 +289,23 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      * Creates a refresh ticket bound to a live resident snapshot.
      *
      * @param key              the physical cache key
-     * @param refreshSoftTtlMs the soft TTL to apply on soft settlement
      * @param initialState     {@link #STATE_SOFT} or {@link #STATE_HARD}
+     * @param snapshot         the resident this ticket reserved, compared by identity on settlement
+     * @param refreshSoftTtlMs the soft TTL to apply on soft settlement
      * @param hardFuture       pre-allocated future for hard renewals, or {@code null} for soft
-     * @param dataVersion      the resident's version at reservation time
-     * @param hardExpireAtMs   the resident's hard deadline at reservation time
      */
     private RefreshTicket(
       String key,
-      long refreshSoftTtlMs,
       int initialState,
-      @Nullable CompletableFuture<RenewOutcome> hardFuture,
-      long dataVersion,
-      long hardExpireAtMs
+      CacheEntry snapshot,
+      long refreshSoftTtlMs,
+      @Nullable CompletableFuture<RenewOutcome> hardFuture
     ) {
       this.key = key;
+      this.snapshot = snapshot;
       this.refreshSoftTtlMs = refreshSoftTtlMs;
       this.state = initialState;
       this.completion = hardFuture;
-      this.dataVersion = dataVersion;
-      this.hardExpireAtMs = hardExpireAtMs;
     }
 
     /**
@@ -365,7 +359,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
         if (failure != null) {
           Throwable root = unwrapCause(failure);
           settleFailure(root);
-          outcome = new RenewOutcome.Failed(root);
+          outcome = failureOutcome(root);
         } else if (loaded != null && loaded.value() != null) {
           boolean hard = !TICKET_STATE.compareAndSet(this, STATE_SOFT, STATE_SETTLING_SOFT);
           outcome = settleLoaded(loaded, hard);
@@ -378,12 +372,30 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
         outcome = new RenewOutcome.Failed(t);
       } finally {
         // Retire and release before completing so chained callbacks observe a clean reservation slot.
-        // The successful removal owns the permit, keeping retirement and release idempotent.
-        if (refreshes.remove(key, this)) {
-          limiter.release();
-        }
+        retire();
       }
       complete(outcome);
+    }
+
+    /** Removes this ticket from {@link #refreshes} and releases its permit once. */
+    private void retire() {
+      if (refreshes.remove(key, this)) {
+        limiter.release();
+      }
+    }
+
+    /**
+     * Maps a settlement failure to its outcome. A breaker denial is a skip, not a loss: no call
+     * reached the source, and charging it as a second failure would double-count the outage that
+     * opened the breaker.
+     *
+     * @param root the unwrapped failure
+     * @return the outcome this ticket publishes
+     */
+    private RenewOutcome failureOutcome(Throwable root) {
+      return root instanceof BackgroundReloader.BreakerOpenException
+        ? RenewOutcome.Skipped.BREAKER_OPEN
+        : new RenewOutcome.Failed(root);
     }
 
     /**
@@ -393,7 +405,9 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      */
     private void settleFailure(@Nullable Throwable failure) {
       if (failure instanceof TimeoutException) {
-        log.warn("Background refresh timed out after {}ms: {}", refreshTimeoutMs, key);
+        log.warn("Background refresh timed out after {}ms: {}", reloader.timeoutMs(), key);
+      } else if (failure instanceof BackgroundReloader.BreakerOpenException) {
+        log.debug("Background refresh skipped, circuit breaker open: key={}", key);
       } else if (failure != null) {
         log.warn("Background refresh failed: {}", key, failure);
       }
@@ -405,6 +419,17 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     /**
      * Applies a loaded value inside the key's map bin under invalidation, residency, version, and
      * expiry guards, re-arming either both deadlines (hard) or only the soft window (soft).
+     *
+     * <p><b>A hard renewal restores a resident that expired while its load ran.</b> L1's physical
+     * expiry is aligned with the entry's own {@code hardExpireAtMs}, so a load that crosses that
+     * deadline enters this bin with {@code entry == null} even though the ticket reserved a live
+     * entry a moment earlier. A hard renewal is defined to survive exactly that crossing — it
+     * re-arms both windows, which is the expiry-and-reload the caller paid one source query for —
+     * so it rebuilds the entry from the ticket's snapshot, the only record of the durations the
+     * caller declared. The snapshot itself decides whether the crossing is what happened: it is
+     * still hard-valid when the resident was removed for another reason (capacity eviction, an
+     * invalidation the tombstone already refused), and then nothing is restored, exactly as for a
+     * soft refresh — a settlement never revives a value that was dropped for capacity.
      *
      * @param loaded the loaded value and its pre-load version stamp
      * @param hard   {@code true} to perform hard renewal, {@code false} for soft refresh
@@ -419,22 +444,25 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
             outcome[0] = RenewOutcome.Skipped.INVALIDATED;
             return entry;
           }
-          if (entry == null) {
+          if (entry == null && (!hard || !ttlPolicy.isLogicallyExpired(snapshot))) {
             outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
             return null;
           }
-          if (entry.getDataVersion() > dataVersion) {
-            outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
-            return entry;
+          if (entry != null) {
+            if (entry.getDataVersion() > snapshot.getDataVersion()) {
+              outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
+              return entry;
+            }
+            if (!hard && ttlPolicy.isLogicallyExpired(entry)) {
+              outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
+              return entry;
+            }
           }
-          if (!hard && ttlPolicy.isLogicallyExpired(entry)) {
-            outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
-            return entry;
-          }
+          CacheEntry base = entry != null ? entry : snapshot;
           EntryDraft draft = entryLifecycle
-            .editEntry(entry)
+            .editEntry(base)
             .value(loaded.value())
-            .version(Math.max(entry.getDataVersion(), loaded.dataVersion()));
+            .version(Math.max(base.getDataVersion(), loaded.dataVersion()));
           CacheEntry updated = (hard ? draft.rearmExpiry() : draft.softTtl(refreshSoftTtlMs)).build();
           if (hard) {
             outcome[0] = new RenewOutcome.Applied(updated);
@@ -446,7 +474,15 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
 
     /**
      * Moves the soft deadline to the existing hard deadline after a failed soft refresh so
-     * subsequent reads do not hammer a failing source, guarded by snapshot identity and tombstones.
+     * subsequent reads do not hammer a failing source.
+     *
+     * <p>The guard is the resident's <b>identity</b> against the entry this ticket sampled: any
+     * write, invalidation-time soft close, eviction or replacement installs a different
+     * {@link CacheEntry}, and a ticket that lost its resident has no retry window to close. A
+     * version comparison cannot express that — a peer REFRESH degradation records a tombstone above
+     * the resident's own version while deliberately keeping the resident, so a version test saw
+     * "stale" on every attempt, never closed the window, and every subsequent read of the
+     * soft-expired key launched one more doomed load.
      *
      * <p>A permanent entry has no hard deadline to park the soft window on: closing it there would
      * end soft refresh for that key forever after one failed load, so the window re-arms with the
@@ -457,12 +493,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       cache
         .asMap()
         .compute(key, (k, entry) -> {
-          if (
-            entry == null ||
-            entry.getDataVersion() != dataVersion ||
-            entry.getHardExpireAtMs() != hardExpireAtMs ||
-            entryLifecycle.staleAgainstInvalidation(key, dataVersion)
-          ) {
+          if (entry == null || entry != snapshot) {
             return entry;
           }
           closed[0] = true;

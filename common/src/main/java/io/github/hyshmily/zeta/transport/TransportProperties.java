@@ -15,7 +15,9 @@
  */
 package io.github.hyshmily.zeta.transport;
 
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -48,8 +50,13 @@ public class TransportProperties {
   @Max(65535)
   private int port = 9090;
 
-  /** Largest accepted frame; a report batch or a sync frame must fit. */
+  /**
+   * Largest accepted frame; a report batch or a sync frame must fit. Capped at
+   * {@link WireFrame#MAX_FRAME_BYTES}: the frame marshaller reads with that hard bound, so a larger
+   * value would tear the stream instead of rejecting one oversized frame.
+   */
   @Min(1024)
+  @Max(WireFrame.MAX_FRAME_BYTES)
   private int maxInboundMessageBytes = 8 * 1024 * 1024;
 
   /** Per-session frame capacity of the control queue and of the sync queue; a full queue drops. */
@@ -76,6 +83,25 @@ public class TransportProperties {
 
   /** How long a keep-alive ping may stay unanswered before the connection is torn down. */
   private Duration keepAliveTimeout = Duration.ofSeconds(10);
+
+  /**
+   * A zero or negative ping interval turns into a 1 ms loop once Netty's keep-alive floor is
+   * bypassed, so it is rejected here rather than at the first connection.
+   *
+   * @return {@code true} when the configured ping interval is at least one millisecond
+   */
+  @AssertTrue(message = "zeta.transport.keep-alive-time must be >= 1ms")
+  public boolean isKeepAliveTimePositive() {
+    return keepAliveTime != null && keepAliveTime.toMillis() >= 1L;
+  }
+
+  /**
+   * @return {@code true} when the configured ping timeout is at least one millisecond
+   */
+  @AssertTrue(message = "zeta.transport.keep-alive-timeout must be >= 1ms")
+  public boolean isKeepAliveTimeoutPositive() {
+    return keepAliveTimeout != null && keepAliveTimeout.toMillis() >= 1L;
+  }
 
   /** Whether to ping while no call is active, so a half-open connection is detected. */
   private boolean keepAliveWithoutCalls = true;
@@ -123,6 +149,17 @@ public class TransportProperties {
 
     /** How often the SRV records are re-read; new pods appear within roughly this window. */
     private Duration refreshInterval = Duration.ofSeconds(30);
+
+    /**
+     * A zero or negative interval asks CoreDNS for the SRV record on every scheduling pass; the
+     * discovery loop is not a retry budget and must not become one.
+     *
+     * @return {@code true} when the configured refresh interval is at least one millisecond
+     */
+    @AssertTrue(message = "zeta.transport.dns.refresh-interval must be >= 1ms")
+    public boolean isRefreshIntervalPositive() {
+      return refreshInterval != null && refreshInterval.toMillis() >= 1L;
+    }
   }
 
   /** One Worker endpoint as the deployment declares it. */

@@ -1,0 +1,237 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.sync.worker;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import io.github.hyshmily.zeta.heat.HeatDirectory;
+import io.github.hyshmily.zeta.heat.HotKeyContext;
+import io.github.hyshmily.zeta.heat.HotKeyContextFactory;
+import io.github.hyshmily.zeta.heat.HotKeyHandler;
+import io.github.hyshmily.zeta.heat.HotKeyListener;
+import io.github.hyshmily.zeta.model.DecisionKind;
+import io.github.hyshmily.zeta.model.DecisionStamp;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.TimeSource;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The connect-time HOT snapshot: a complete sequence grants the Worker's live set and revokes the
+ * leases it did not list, a partial one only grants, and a broken one reconciles nothing.
+ *
+ * <p>Every grant and every revocation is applied on the ordered per-key dispatcher, so the
+ * assertions wait for the dispatcher rather than for the transport call to return.
+ */
+class WorkerListenerSnapshotTest {
+
+  private static final String NODE = "worker-1";
+  private static final String APP = "app";
+  private static final long EPOCH = 1L;
+
+  private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+
+  /** Handler-observed transitions in order, as {@code hot:key} / {@code cool:key}. */
+  private final List<String> events = new CopyOnWriteArrayList<>();
+
+  private HeatDirectory heat;
+  private HotKeyContextFactory contexts;
+  private HotKeyHandler handler;
+  private WorkerListener listener;
+
+  @BeforeEach
+  void setUp() {
+    heat = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
+    handler = new HotKeyHandler() {
+      @Override
+      public void onHot(HotKeyContext context) {
+        events.add("hot:" + context.decision().cacheKey());
+      }
+
+      @Override
+      public void onCool(HotKeyContext context) {
+        events.add("cool:" + context.decision().cacheKey());
+      }
+    };
+    contexts = (decision, newlyHot) -> {
+      HotKeyContext context = mock(HotKeyContext.class);
+      when(context.decision()).thenReturn(decision);
+      when(context.isNewlyHot()).thenReturn(newlyHot);
+      return context;
+    };
+    listener = newListener(new WorkerListenerProperties());
+  }
+
+  @AfterEach
+  void tearDown() {
+    // The clock offsets are JVM-global and absolute: a test that leaves +61 s in place shifts the
+    // monotonic axis under every class that runs later in this fork.
+    TimeSource.setTimeOffsetForTest(0L, 0L);
+    listener.destroy();
+    scheduler.shutdownNow();
+  }
+
+  @Test
+  void aCompleteSnapshotGrantsItsKeysAndEndsTheLeasesItDidNotList() {
+    // A COOL the App never received: the lease survives until the snapshot's difference check.
+    seededLease("missed-cool");
+
+    listener.onSnapshot(frame(1L, 0, true, new HotSnapshot.Entry("fresh", 3L)));
+
+    await(() -> heat.isClusterHot("fresh"));
+    await(() -> events.contains("cool:missed-cool"));
+    assertThat(heat.isClusterHot("missed-cool")).isFalse();
+    assertThat(events).containsExactly("hot:fresh", "cool:missed-cool");
+  }
+
+  @Test
+  void aPartialSnapshotGrantsButReconcilesNothing() {
+    seededLease("missed-cool");
+
+    listener.onSnapshot(frame(1L, 0, false, new HotSnapshot.Entry("fresh", 3L)));
+    await(() -> heat.isClusterHot("fresh"));
+
+    assertThat(heat.isClusterHot("missed-cool"))
+      .as("a chunk that is not the last one cannot prove a key absent")
+      .isTrue();
+  }
+
+  @Test
+  void anOutOfOrderChunkReconcilesNothing() {
+    seededLease("missed-cool");
+
+    listener.onSnapshot(frame(1L, 0, false, new HotSnapshot.Entry("fresh", 3L)));
+    // The chunk between them was lost: its keys would be revoked as absent.
+    listener.onSnapshot(frame(1L, 2, true, new HotSnapshot.Entry("later", 4L)));
+
+    await(() -> events.contains("hot:later"));
+    assertThat(heat.isClusterHot("missed-cool")).isTrue();
+    assertThat(events)
+      .as("nothing was reconciled, so the only transitions are the two grants")
+      .containsExactlyInAnyOrder("hot:fresh", "hot:later");
+  }
+
+  /**
+   * A HOT of this incarnation parked on start jitter is queued, not leased: a difference check that
+   * only asked the lease table found nothing to end, and the parked grant then resurrected a key the
+   * snapshot had proved cold — permanently, because a HOT lease never expires. The revocation
+   * therefore covers the dispatcher's pending keys and runs after the grant it ends.
+   */
+  @Test
+  void aQueuedHotIsEndedByTheSnapshotThatDidNotListIt() {
+    WorkerListenerProperties parked = new WorkerListenerProperties();
+    parked.setJitterMs(300);
+    listener = newListener(parked);
+
+    listener.onFrame(WireCodec.encodeDecision("queued", DecisionKind.HOT, 3L, EPOCH, 1L, NODE, APP));
+    listener.onSnapshot(frame(1L, 0, true, new HotSnapshot.Entry("fresh", 3L)));
+
+    await(() -> events.contains("cool:queued"));
+    assertThat(events)
+      .as("the parked grant applies first, and the snapshot ends it afterwards")
+      .containsSubsequence("hot:queued", "cool:queued");
+    assertThat(heat.isClusterHot("queued")).isFalse();
+    assertThat(heat.isClusterHot("fresh")).isTrue();
+  }
+
+  /**
+   * The age bound is not gated on the entry count. One abandoned assembly is one map entry however
+   * many keys it holds, so a sweep that only ran above the cap would never revisit it: a downlink
+   * that died mid-walk would pin the keys it had already collected for the life of the process.
+   */
+  @Test
+  void anAbandonedAssemblyIsDroppedByItsAgeBoundEvenWhenItIsTheOnlyOne() {
+    seededLease("missed-cool");
+
+    // A chunk that is not the last one leaves the assembly behind; the link then dies.
+    listener.onSnapshot(frame(1L, 0, false, new HotSnapshot.Entry("a", 2L)));
+    await(() -> heat.isClusterHot("a"));
+
+    TimeSource.setTimeOffsetForTest(0L, 61_000L);
+
+    // Any later chunk re-runs the sweep, whether or not it belongs to that sequence.
+    listener.onSnapshot(frame(2L, 0, false, new HotSnapshot.Entry("b", 2L)));
+
+    // A late chunk of the pruned sequence still grants, but proves nothing absent.
+    listener.onSnapshot(frame(1L, 1, true, new HotSnapshot.Entry("c", 2L)));
+
+    await(() -> events.contains("hot:c"));
+    assertThat(heat.isClusterHot("missed-cool"))
+      .as("a pruned sequence cannot reconcile, so it revokes no lease")
+      .isTrue();
+  }
+
+  /** A closed listener ignores a snapshot: no grant, no prewarm, no business callback. */
+  @Test
+  void aSnapshotAfterDestroyGrantsNothing() {
+    listener.destroy();
+
+    listener.onSnapshot(frame(1L, 0, true, new HotSnapshot.Entry("fresh", 3L)));
+
+    assertThat(heat.isClusterHot("fresh")).isFalse();
+    assertThat(events).isEmpty();
+  }
+
+  private WorkerListener newListener(WorkerListenerProperties properties) {
+    // A non-empty listener list makes the notification branch run alongside the handler.
+    return new WorkerListener(
+      properties,
+      scheduler,
+      heat,
+      handler,
+      List.of(new HotKeyListener() {}),
+      contexts,
+      null,
+      APP
+    );
+  }
+
+  private void seededLease(String key) {
+    heat.grant(new WorkerDecision(1L, key, DecisionStamp.hot(1L, NODE, EPOCH)));
+    assertThat(heat.isClusterHot(key)).isTrue();
+  }
+
+  private static WireFrame frame(long snapshotId, int chunkIndex, boolean last, HotSnapshot.Entry... entries) {
+    return WireCodec.encodeHotSnapshot(
+      new HotSnapshot(snapshotId, NODE, EPOCH, 9L, chunkIndex, last, List.of(entries), APP)
+    );
+  }
+
+  private static void await(java.util.function.BooleanSupplier condition) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    while (System.nanoTime() < deadline) {
+      if (condition.getAsBoolean()) {
+        return;
+      }
+      try {
+        Thread.sleep(5L);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+    throw new AssertionError("condition not met within 3s");
+  }
+}

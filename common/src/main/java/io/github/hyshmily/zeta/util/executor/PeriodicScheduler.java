@@ -286,6 +286,11 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
   @SuppressWarnings({ "java:S3077", "java:S3078" })
   private final class PeriodicChain implements ScheduledFuture<Void>, Runnable {
 
+    /**
+     * Released once the chain reaches a terminal state. {@link #get()} waits on it, so
+     * {@code get()} and {@link #isDone()} report the same condition.
+     */
+    private final CountDownLatch terminal = new CountDownLatch(1);
     private final Runnable command;
     /** Positive = phase-anchored rate; negative = completion-relative delay. */
     private final long gapNanos;
@@ -316,12 +321,6 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
      */
     @SuppressWarnings("unused")
     private int state;
-
-    /**
-     * Released once the chain reaches a terminal state. {@link #get()} waits on it, so
-     * {@code get()} and {@link #isDone()} report the same condition.
-     */
-    private final CountDownLatch terminal = new CountDownLatch(1);
 
     private PeriodicChain(Runnable command, long gapNanos) {
       this.command = command;

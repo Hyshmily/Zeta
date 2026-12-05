@@ -28,7 +28,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAdder;
 import lombok.extern.slf4j.Slf4j;
@@ -67,14 +66,13 @@ public class CacheSyncListener {
   /** Bit shift converting frame byte length into ~1 KB dispatcher budget weight units. */
   private static final int KB_SHIFT = 10;
 
-  private final KeyDispatcher<SyncEvent> dispatcher;
   private final SyncPolicy policy;
-  private final DefaultSyncContext context;
   private final NodeIdentity identity;
+  private final DefaultSyncContext context;
   private final AppIsolationFilter isolation;
   private final @Nullable StampClock stampClock;
+  private final KeyDispatcher<SyncEvent> dispatcher;
 
-  private final AtomicBoolean nodeIdCollisionWarned = new AtomicBoolean();
   private final LongAdder nodeIdCollisions = new LongAdder();
   private final LongAdder syncDispatchRejections = new LongAdder();
 
@@ -266,10 +264,15 @@ public class CacheSyncListener {
    * Records one peer's node id and heals a collision with this instance's own id.
    *
    * <p>Two instances with the same node id mint stamps that compare equal, so each side's version
-   * guard skips the other's writes and the pair silently stops converging. The heal is unilateral
-   * but deterministic: the instance with the smaller instance id waits, the other moves to an
-   * unoccupied id and reassigns its stamp clock in the same critical section. Exactly one side
-   * therefore changes, and no negotiation round is needed.
+   * guard skips the other's writes and the pair silently stops converging.
+   *
+   * <p><b>Every observing instance heals itself.</b> Deferring to the peer with the larger instance
+   * id only works when both sides broadcast: a read-only instance never publishes a frame, so its
+   * peer can never observe the collision and never heals, and the reader keeps minting stamps that
+   * collide with the writer's at the same millisecond — each one discarded by the equal-version
+   * guard, for the life of the process. The heal is therefore unconditional here, and two sides
+   * that heal at the same instant pick independent random free ids; a residual collision is
+   * observable on the next frame and heals again.
    *
    * @param peerNodeId the id carried by the decoded frame
    * @param origin     the publishing instance, or {@code null} when the frame declared none
@@ -280,12 +283,6 @@ public class CacheSyncListener {
       return;
     }
     nodeIdCollisions.increment();
-    if (origin != null && identity.instanceId().compareTo(origin) < 0) {
-      if (nodeIdCollisionWarned.compareAndSet(false, true)) {
-        log.warn("dataVersion node id {} collided with peer '{}'; waiting for peer self-heal", peerNodeId, origin);
-      }
-      return;
-    }
 
     long replacement;
     synchronized (nodeIdHealLock) {

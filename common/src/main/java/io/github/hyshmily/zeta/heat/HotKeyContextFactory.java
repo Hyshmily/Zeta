@@ -171,12 +171,17 @@ record DefaultContext(
   /**
    * {@inheritDoc}
    *
-   * <p>A namespace with no loader or with {@code prewarm = OFF} is refused before the TTL and heat
-   * gates run, and every refusal shares one completed {@code false} future, so a refusal allocates
-   * nothing. The trigger probe reads only the heat sources its mask allows.
+   * <p>The global warm switch is the first gate: with it off, an outage does not keep every HOT
+   * broadcast prewarming from the source. A namespace with no loader or with {@code prewarm = OFF}
+   * is refused before the TTL and heat gates run, and every refusal shares one completed
+   * {@code false} future, so a refusal allocates nothing. The trigger probe reads only the heat
+   * sources its mask allows.
    */
   @Override
   public CompletableFuture<Boolean> prewarmIfAbsent() {
+    if (!policies.isWarmEnabled()) {
+      return FALSE;
+    }
     String key = key();
     ResolvedNamespacePolicy policy = policies.resolve(key);
     CacheLoader<String, ?> loader = policy.loader();
@@ -197,6 +202,9 @@ record DefaultContext(
    */
   @Override
   public CompletableFuture<Boolean> prewarmWith(CacheLoader<String, ?> loader) {
+    if (!policies.isWarmEnabled()) {
+      return FALSE;
+    }
     Objects.requireNonNull(loader, "loader");
     String key = key();
     ResolvedNamespacePolicy policy = policies.resolve(key);

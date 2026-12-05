@@ -27,8 +27,11 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.EntryView;
+import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
+import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -38,8 +41,8 @@ import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
-import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
+import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
@@ -79,6 +82,21 @@ class DefaultSyncContextRefreshTest {
   void aColdRefreshOutsideThePrewarmTrigger_shouldNotTouchTheLoader() {
     CacheLoader<String, Object> loader = mock(CacheLoader.class);
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    DefaultSyncContext context = context(Runnable::run);
+
+    context.apply(refresh(1L), new SyncPolicy() {});
+
+    assertThat(table.getIfPresent(KEY)).isNull();
+    verifyNoInteractions(loader);
+    assertThat(skips).containsExactly(SyncSkipReason.ABSENT_NOT_PREWARMABLE);
+  }
+
+  @Test
+  void aColdRefreshWithTheWarmSwitchOff_shouldNotTouchTheLoader() {
+    properties.getWarm().setEnabled(false);
+    when(detector.contains(KEY)).thenReturn(true);
+    CacheLoader<String, Object> loader = mock(CacheLoader.class);
+    policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, loader);
     DefaultSyncContext context = context(Runnable::run);
 
     context.apply(refresh(1L), new SyncPolicy() {});
@@ -349,6 +367,57 @@ class DefaultSyncContextRefreshTest {
     assertThat(table.getIfPresent(KEY).getValue()).isEqualTo("v30");
   }
 
+  /**
+   * A peer REFRESH used to call the loader directly, so it kept querying a source that the local
+   * read path had already stopped calling. The reload path admits through the same breaker: a denied
+   * load reaches no source and is reported as a skip, not as another source failure.
+   */
+  @Test
+  void aRefreshSuppressedByTheBreaker_shouldNotCallTheLoader() {
+    resident("old");
+    CountingLoader loader = new CountingLoader("fresh");
+    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+
+    context(Runnable::run, openBreakerReloader()).apply(refresh(2L), new SyncPolicy() {});
+
+    assertThat(loader.reloads.get()).isZero();
+    assertThat(table.getIfPresent(KEY)).isNull();
+    assertThat(skips).containsExactly(SyncSkipReason.REFRESH_SUPPRESSED_BREAKER);
+  }
+
+  /**
+   * Without a budget a wedged source owned the refresh worker thread and the key's slot for good.
+   * The reload path bounds the load, and a load past its budget degrades like any other failure.
+   */
+  @Test
+  void aRefreshThatOutlivesItsBudget_shouldReportTimeoutAndDegrade() {
+    resident("old");
+    CacheLoader<String, Object> loader = new CacheLoader<>() {
+      @Override
+      public Object load(String key) {
+        return "fresh";
+      }
+
+      @Override
+      public Object reload(String key) {
+        try {
+          Thread.sleep(400L);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException("interrupted", e);
+        }
+        return "late";
+      }
+    };
+    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    BackgroundReloader bounded = new BackgroundReloader(Runnable::run, Runnable::run, 30L, null);
+
+    context(Runnable::run, bounded).apply(refresh(2L), new SyncPolicy() {});
+
+    assertThat(table.getIfPresent(KEY)).isNull();
+    assertThat(skips).containsExactly(SyncSkipReason.REFRESH_TIMEOUT);
+  }
+
   private void resident(Object value) {
     table.put(KEY, EntryDraft.blank(new TtlPolicy(properties)).value(value).version(1L).ttl(60_000L, 0L).build());
   }
@@ -438,6 +507,79 @@ class DefaultSyncContextRefreshTest {
     assertThat(skips).containsExactly(SyncSkipReason.INVALIDATION_TOMBSTONE);
   }
 
+  /**
+   * A batch whose covered INVALIDATE outranks its own value — the drift inversion a clock-ahead
+   * peer produces when the removal is re-stamped above the winner — must not reach the loader. The
+   * old order loaded the source, wrote L1, fired {@code afterValueApplied} and then deleted the
+   * entry it had just announced.
+   */
+  @Test
+  void aValueOlderThanItsOwnCoveredRemovalNeverRunsTheLoader() {
+    resident("old");
+    CountingLoader loader = new CountingLoader("new");
+    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    DefaultSyncContext context = context(Runnable::run);
+
+    context.apply(refreshWithCoveredInvalidate(2L, 5L), new SyncPolicy() {});
+
+    assertThat(loader.reloads.get()).as("the value is older than the removal it arrived with").isZero();
+    assertThat(loader.loads.get()).isZero();
+    assertThat(table.getIfPresent(KEY)).as("the removal still lands").isNull();
+    assertThat(skips).contains(SyncSkipReason.COVERED_BY_NEWER_EVENT);
+  }
+
+  /**
+   * Two Workers forwarding one clear into the same batch must produce one admission and one sweep:
+   * the durable watermarks are recorded after the loop, so the duplicate has to be recognized
+   * against the batch's own accepted marks.
+   */
+  @Test
+  void aClearForwardedTwiceInOneBatchIsAdmittedOnce() {
+    resident("old");
+    AtomicInteger admits = new AtomicInteger();
+    AtomicInteger clears = new AtomicInteger();
+    SyncPolicy policy = new SyncPolicy() {
+      @Override
+      public SyncAdmission admit(SyncEvent event, EntryView current) {
+        admits.incrementAndGet();
+        return SyncAdmission.PROCEED;
+      }
+    };
+    SyncHook hook = new SyncHook() {
+      @Override
+      public void afterClear(List<SyncEvent> events, int affectedEntries) {
+        clears.incrementAndGet();
+      }
+
+      @Override
+      public void onSkipped(SyncEvent event, SyncSkipReason reason) {
+        skips.add(reason);
+      }
+    };
+    DefaultSyncContext context = new DefaultSyncContext(
+      table,
+      null,
+      lifecycle,
+      List.of(hook),
+      null,
+      Runnable::run,
+      Runnable::run,
+      defaultReloader(),
+      null,
+      heatView,
+      null,
+      policies
+    );
+
+    SyncEvent clear = new SyncEvent(0L, null, SyncType.INVALIDATE_ALL, 100L);
+    context.apply(new Batch.Clear(List.of(clear, clear)), policy);
+
+    assertThat(admits.get()).as("the duplicate is recognized before the policy").isEqualTo(1);
+    assertThat(clears.get()).isEqualTo(1);
+    assertThat(skips).containsExactly(SyncSkipReason.INVALIDATION_TOMBSTONE);
+    assertThat(table.getIfPresent(KEY)).isNull();
+  }
+
   private DefaultSyncContext context(Executor refreshExecutor) {
     return context(refreshExecutor, null, null);
   }
@@ -446,7 +588,29 @@ class DefaultSyncContextRefreshTest {
     return context(refreshExecutor, scheduler, null);
   }
 
+  private DefaultSyncContext context(Executor refreshExecutor, BackgroundReloader reloader) {
+    return context(refreshExecutor, reloader, null, null);
+  }
+
+  /** A reloader whose every shard denies admission, i.e. an open breaker. */
+  private static BackgroundReloader openBreakerReloader() {
+    CircuitBreaker open = mock(CircuitBreaker.class);
+    when(open.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_REJECTED);
+    CircuitBreakerRegistry registry = mock(CircuitBreakerRegistry.class);
+    when(registry.breakerFor(anyString())).thenReturn(open);
+    return new BackgroundReloader(Runnable::run, Runnable::run, 30_000L, registry);
+  }
+
   private DefaultSyncContext context(Executor refreshExecutor, WarmScheduler scheduler, SingleFlight singleFlight) {
+    return context(refreshExecutor, defaultReloader(), scheduler, singleFlight);
+  }
+
+  private DefaultSyncContext context(
+    Executor refreshExecutor,
+    BackgroundReloader reloader,
+    WarmScheduler scheduler,
+    SingleFlight singleFlight
+  ) {
     SyncHook hook = new SyncHook() {
       @Override
       public void afterValueApplied(SyncEvent event, EntryView entry) {}
@@ -469,11 +633,17 @@ class DefaultSyncContextRefreshTest {
       singleFlight,
       Runnable::run,
       refreshExecutor,
+      reloader,
       null,
       heatView,
       scheduler,
       policies
     );
+  }
+
+  /** A direct load executor keeps the refresh inline with the task the test runs. */
+  private static BackgroundReloader defaultReloader() {
+    return new BackgroundReloader(Runnable::run, Runnable::run, 30_000L, null);
   }
 
   private static Batch.Value refresh(long version) {

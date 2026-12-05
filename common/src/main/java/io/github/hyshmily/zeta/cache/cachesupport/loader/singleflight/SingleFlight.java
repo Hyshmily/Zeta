@@ -29,8 +29,20 @@ import jakarta.annotation.PreDestroy;
 import java.io.Serial;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -109,6 +121,13 @@ public class SingleFlight {
 
   private final Executor executor;
 
+  /**
+   * Where a timed-out leader publishes its settlement, keeping breaker settlement, backlog
+   * release, L1 commit, and waiter wakeups off the JVM-global {@code orTimeout} delayer thread
+   * (design decisions: load protection).
+   */
+  private final Executor settlementExecutor;
+
   /** Count of readers actively executing right now. */
   private final AtomicInteger runningLoads = new AtomicInteger();
 
@@ -127,21 +146,26 @@ public class SingleFlight {
   /**
    * Creates a load coordinator.
    *
-   * @param maxSize         maximum number of concurrent deduplication keys tracked
-   * @param ttlSec          retention bound for an unsettled flight in seconds (raised to at least
-   *                        {@code timeoutSeconds + 1} so active leaders are not evicted prematurely)
-   * @param timeoutSeconds  per-reader execution budget in seconds
-   * @param executor        executor running non-caller-affine readers
-   * @param breakerRegistry per-prefix circuit breaker registry
+   * @param maxSize            maximum number of concurrent deduplication keys tracked
+   * @param ttlSec             retention bound for an unsettled flight in seconds (raised to at least
+   *                           {@code timeoutSeconds + 1} so active leaders are not evicted prematurely)
+   * @param timeoutSeconds     per-reader execution budget in seconds
+   * @param executor           executor running non-caller-affine readers
+   * @param settlementExecutor where a timed-out leader publishes its settlement; must not be
+   *                           {@code executor}, or a pool wedged in the timed-out loads cannot run
+   *                           the settlement that releases their waiters
+   * @param breakerRegistry    per-prefix circuit breaker registry
    */
   public SingleFlight(
     int maxSize,
     int ttlSec,
     int timeoutSeconds,
     Executor executor,
+    Executor settlementExecutor,
     CircuitBreakerRegistry breakerRegistry
   ) {
     this.executor = executor;
+    this.settlementExecutor = settlementExecutor;
     this.breakerRegistry = breakerRegistry;
     this.inFlightMaxSize = maxSize;
     this.timeoutSeconds = timeoutSeconds;
@@ -176,9 +200,7 @@ public class SingleFlight {
       // Every step is idempotent: close() may already have processed this flight from either
       // snapshot, and the settlement bit keeps the breaker and the backlog count single-owner.
       detachedActive.remove(flight);
-      releasePending(flight);
-      abandonFlight(flight, new RejectedExecutionException("SingleFlight closed"));
-      flight.cancelTask();
+      failForClose(flight);
     }
   }
 
@@ -238,15 +260,15 @@ public class SingleFlight {
     boolean callerRuns,
     Consumer<? super T> leaderCommit
   ) {
+    if (!callerRuns) {
+      return settle(cacheKey, electAndSubmit(cacheKey, reader, leaderCommit));
+    }
     Election election = elect(cacheKey);
     InFlight flight = election.flight();
     // close() may have drained and failed the flight between election and dispatch; fall through
     // to settle() so the caller observes the rejection instead of running an orphaned reader.
     if (election.leader() && !flight.isDone()) {
-      if (callerRuns) {
-        return runInline(cacheKey, flight, reader, leaderCommit);
-      }
-      flight = submit(cacheKey, flight, reader, leaderCommit);
+      return runInline(cacheKey, flight, reader, leaderCommit);
     }
     return settle(cacheKey, flight);
   }
@@ -321,12 +343,7 @@ public class SingleFlight {
     Supplier<T> reader,
     Consumer<? super T> leaderCommit
   ) {
-    Election election = elect(cacheKey);
-    InFlight flight = election.flight();
-    if (election.leader() && !flight.isDone()) {
-      flight = submit(cacheKey, flight, reader, leaderCommit);
-    }
-    return settleAsync(cacheKey, flight);
+    return settleAsync(cacheKey, electAndSubmit(cacheKey, reader, leaderCommit));
   }
 
   /**
@@ -346,15 +363,12 @@ public class SingleFlight {
   ) {
     Map<String, InFlight> elections = new LinkedHashMap<>(mapCapacity(cacheKeys));
     for (String key : cacheKeys) {
-      if (elections.containsKey(key)) {
-        continue;
+      if (!elections.containsKey(key)) {
+        elections.put(
+          key,
+          electAndSubmit(key, () -> reader.apply(key), value -> leaderCommit.accept(key, value))
+        );
       }
-      Election election = elect(key);
-      InFlight flight = election.flight();
-      if (election.leader() && !flight.isDone()) {
-        flight = submit(key, flight, () -> reader.apply(key), value -> leaderCommit.accept(key, value));
-      }
-      elections.put(key, flight);
     }
 
     Map<String, LoaderOutcome<T>> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(elections.size()));
@@ -429,12 +443,24 @@ public class SingleFlight {
     inFlightLoads.invalidateAll();
     detachedActive.clear();
     for (InFlight flight : stranded) {
-      // Fail the waiters first: cancelling the task completes the flight with a cancellation, which
-      // would classify a coordinated shutdown as a failed load instead of a suppression.
-      releasePending(flight);
-      abandonFlight(flight, new RejectedExecutionException("SingleFlight closed"));
-      flight.cancelTask();
+      failForClose(flight);
     }
+  }
+
+  /**
+   * Elects a flight for {@code key} and submits the reader on {@link #executor} if this caller
+   * won an active election.
+   *
+   * @param key          the physical cache key
+   * @param reader       the value supplier
+   * @param leaderCommit the leader L1 commit callback
+   * @param <T>          the value type
+   * @return the flight or suppression sentinel to join
+   */
+  private <T> InFlight electAndSubmit(String key, Supplier<T> reader, Consumer<? super T> leaderCommit) {
+    Election election = elect(key);
+    InFlight flight = election.flight();
+    return election.leader() && !flight.isDone() ? submit(key, flight, reader, leaderCommit) : flight;
   }
 
   /**
@@ -492,6 +518,10 @@ public class SingleFlight {
    * closed, abandoned, or cancelled while queued — exits without calling the reader, so no
    * downstream source call is spent on a result that can no longer be committed.
    *
+   * <p>{@link #finishFlight} runs on the thread that publishes the outcome: the leader's own worker
+   * thread for a normal completion, {@link #settlementExecutor} for a timeout. Either way it stays
+   * off the shared timer thread.
+   *
    * @param key    the physical cache key
    * @param flight the elected leader flight
    * @param reader the value supplier
@@ -522,8 +552,8 @@ public class SingleFlight {
     // letting the cancellation settle the breaker as a failure. Abandoning is idempotent, so a
     // close() that already took this flight leaves nothing behind.
     if (closed.get()) {
-      abortLeaderElection(key, flight, new RejectedExecutionException("SingleFlight closed"));
-      flight.cancelTask();
+      inFlightLoads.asMap().remove(key, flight);
+      failForClose(flight);
     }
     logHighBacklog();
     return flight;
@@ -544,7 +574,8 @@ public class SingleFlight {
         reader,
         executor,
         timeoutSeconds,
-        TimeUnit.SECONDS
+        TimeUnit.SECONDS,
+        settlementExecutor
       );
       flight.claimPending();
       return submitted;
@@ -728,6 +759,20 @@ public class SingleFlight {
   }
 
   /**
+   * Releases a stranded flight's backlog slot, fails joined waiters with a shutdown suppression
+   * before cancelling the executor task, and cancels the task itself.
+   *
+   * @param flight the flight being retired on close
+   */
+  private void failForClose(InFlight flight) {
+    // Fail the waiters first: cancelling the task completes the flight with a cancellation, which
+    // would classify a coordinated shutdown as a failed load instead of a suppression.
+    releasePending(flight);
+    abandonFlight(flight, new RejectedExecutionException("SingleFlight closed"));
+    flight.cancelTask();
+  }
+
+  /**
    * Releases the breaker probe (at most once) and completes {@code flight} exceptionally.
    *
    * @param flight the flight being abandoned
@@ -799,12 +844,9 @@ public class SingleFlight {
     if (flight.isRunningOnCurrentThread()) {
       throw new IllegalStateException("re-entrant SingleFlight load for key: " + key);
     }
-    return flight.handle((result, error) -> {
-      if (error != null) {
-        return failureOutcome(error);
-      }
-      return LoaderOutcome.ofNullable((T) result);
-    });
+    return flight.handle((result, error) ->
+      error != null ? failureOutcome(error) : LoaderOutcome.ofNullable((T) result)
+    );
   }
 
   /**

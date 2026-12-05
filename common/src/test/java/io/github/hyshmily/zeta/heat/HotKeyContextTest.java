@@ -145,6 +145,18 @@ class HotKeyContextTest {
   }
 
   @Test
+  void prewarmIfAbsent_withTheWarmSwitchOff_shouldNeverQueryTheSource() {
+    properties.getWarm().setEnabled(false);
+    when(detector.contains(KEY)).thenReturn(true);
+    policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, key -> "v");
+    HotKeyContext context = context(mock(WarmScheduler.class));
+
+    assertThat(context.prewarmIfAbsent().join()).isFalse();
+
+    verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
+  }
+
+  @Test
   void hasLiveEntry_shouldRejectAnEntryPastItsHardDeadline() {
     TtlPolicy ttlPolicy = new TtlPolicy(properties);
     table.put(KEY, EntryDraft.blank(ttlPolicy).value("v").version(1L).ttl(60_000L, 0L).build());

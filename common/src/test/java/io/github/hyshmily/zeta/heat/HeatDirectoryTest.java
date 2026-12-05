@@ -196,4 +196,89 @@ class HeatDirectoryTest {
     assertThat(heat.isClusterHot(KEY)).isFalse();
     assertThat(ended).containsExactly("INCARNATION_DEAD:" + KEY);
   }
+
+  // ── connect-time snapshot difference ──
+
+  /**
+   * A COOL sent while this instance was disconnected was never received, and a HOT lease has no
+   * finite lifetime: the snapshot's difference check is the only thing that can end it.
+   */
+  @Test
+  void absentLeases_shouldListALeaseTheSnapshotDidNotList() {
+    HeatDirectory heat = directory(Runnable::run);
+    heat.grant(hot(4L, 1L));
+
+    List<HeatLease> absent = heat.absentLeases(NODE, 1L, 9L, java.util.Set.of("other-key"));
+
+    assertThat(absent).extracting(HeatLease::key).containsExactly(KEY);
+    assertThat(heat.revokeAbsent(KEY, NODE, 1L, 9L)).isNotNull();
+    assertThat(heat.isClusterHot(KEY)).isFalse();
+  }
+
+  /** A lease above the fence was granted after the walk passed its bin: the snapshot cannot judge it. */
+  @Test
+  void absentLeases_shouldLeaveALeaseAboveTheFence() {
+    HeatDirectory heat = directory(Runnable::run);
+    heat.grant(hot(10L, 1L));
+
+    assertThat(heat.absentLeases(NODE, 1L, 9L, java.util.Set.of())).isEmpty();
+    assertThat(heat.revokeAbsent(KEY, NODE, 1L, 9L)).isNull();
+    assertThat(heat.isClusterHot(KEY)).isTrue();
+  }
+
+  /** A listed key is live heat whether or not its grant has been applied yet. */
+  @Test
+  void absentLeases_shouldLeaveAListedKey() {
+    HeatDirectory heat = directory(Runnable::run);
+    heat.grant(hot(4L, 1L));
+
+    assertThat(heat.absentLeases(NODE, 1L, 9L, java.util.Set.of(KEY))).isEmpty();
+    assertThat(heat.isClusterHot(KEY)).isTrue();
+  }
+
+  /** Another incarnation's lease is not this snapshot's to revoke. */
+  @Test
+  void absentLeases_shouldIgnoreAnotherIncarnation() {
+    HeatDirectory heat = directory(Runnable::run);
+    heat.grant(hot(4L, 2L));
+
+    assertThat(heat.absentLeases(NODE, 1L, 9L, java.util.Set.of())).isEmpty();
+    assertThat(heat.revokeAbsent(KEY, NODE, 1L, 9L)).isNull();
+    assertThat(heat.isClusterHot(KEY)).isTrue();
+  }
+
+  /**
+   * A snapshot names an incarnation, and a Worker that restarted before the revocation was applied
+   * leaves leases whose owner is gone. Their end is the passive incarnation-death path, never a
+   * COOL tombstone owned by an incarnation no later decision can outrank.
+   */
+  @Test
+  void revokeAbsent_shouldRefuseWhenTheSnapshotIncarnationIsGone() {
+    HealthView health = mock(HealthView.class);
+    when(health.isCurrentIncarnation(NODE, 1L)).thenReturn(true);
+    HeatDirectory heat = new HeatDirectory(1_000, 60_000L, Runnable::run, health, null);
+    heat.grant(hot(4L, 1L));
+    when(health.isCurrentIncarnation(NODE, 1L)).thenReturn(false);
+
+    assertThat(heat.revokeAbsent(KEY, NODE, 1L, 9L)).isNull();
+    assertThat(heat.isClusterHot(KEY)).as("the passive path owns the end, not this revocation").isFalse();
+  }
+
+  /**
+   * The tombstone is written at the lease's own version, which is the only one provably at or below
+   * every decision the Worker has yet to send: a duplicate of the revoked HOT must not resurrect the
+   * lease, and a genuine re-promotion above it must still land.
+   */
+  @Test
+  void revokeAbsent_shouldBlockADuplicateHotAndAcceptANewerOne() {
+    HeatDirectory heat = directory(Runnable::run);
+    heat.grant(hot(4L, 1L));
+    heat.revokeAbsent(KEY, NODE, 1L, 9L);
+
+    assertThat(heat.grant(hot(4L, 1L)).applied()).as("the duplicated HOT is the lease just revoked").isFalse();
+    assertThat(heat.isClusterHot(KEY)).isFalse();
+
+    assertThat(heat.grant(hot(5L, 1L)).newlyHot()).isTrue();
+    assertThat(heat.isClusterHot(KEY)).isTrue();
+  }
 }

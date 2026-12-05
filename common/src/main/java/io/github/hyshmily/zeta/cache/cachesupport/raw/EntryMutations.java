@@ -70,17 +70,6 @@ public final class EntryMutations {
   }
 
   /**
-   * The no-op report for a caller that decided before the bin lock: the same
-   * entry is both images.
-   *
-   * @param entry the resident the caller observed, or {@code null}
-   * @return an unchanged report
-   */
-  public static Applied unchanged(@Nullable CacheEntry entry) {
-    return new Applied(entry, entry);
-  }
-
-  /**
    * The pre- and post-images of one mutation, captured inside the bin lock.
    *
    * <p>The post-image is the only reliable "did this call apply?" marker: a refused mutation

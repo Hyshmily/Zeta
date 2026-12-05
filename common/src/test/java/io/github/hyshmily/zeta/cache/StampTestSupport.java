@@ -26,6 +26,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -152,7 +153,12 @@ final class StampTestSupport implements AutoCloseable {
       l1,
       singleFlight,
       lifecycle,
-      new DefaultBackgroundRefresher(l1, Runnable::run, lifecycle, 10, props.getRefreshTimeoutMs()),
+      new DefaultBackgroundRefresher(
+        l1,
+        new BackgroundReloader(Runnable::run, Runnable::run, props.getRefreshTimeoutMs(), null),
+        lifecycle,
+        10
+      ),
       accessCounter,
       new RecordingBroadcastBuffer(),
       clock

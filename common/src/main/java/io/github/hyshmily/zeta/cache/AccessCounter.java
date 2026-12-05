@@ -23,16 +23,17 @@ import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.counter.WaveCounter;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
-import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.DisposableBean;
@@ -58,6 +59,11 @@ import org.springframework.beans.factory.InitializingBean;
  * {@link HotKeyDetector#addDirect}; {@link Zeta.TagMode#REPORT_ONLY} publishes directly to the
  * reporter without entering the local sketch; {@link Zeta.TagMode#SILENT} is a no-op.
  *
+ * <p><b>Non-reporting reads stay off the read thread's sketch locks.</b> A read whose
+ * {@code GetPolicy.report} is {@code false} is batched into the detector leg and drained on the
+ * next tide, while its read evidence is delivered to the {@link ReadObserver} immediately so a
+ * keep-warm task is still armed for a locally read key.
+ *
  * <p><b>Thread safety.</b> {@link #record(String, boolean)} is lock-free via {@link WaveCounter}.
  * Detector accumulation and scheduled flushes serialize on {@code this} so shutdown draining never
  * overlaps an active tide, while remote reporting executes outside the monitor.
@@ -75,15 +81,19 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   /** Default sketch ingest cadence in milliseconds when no tighter interval is configured. */
   public static final long DEFAULT_DETECTOR_INTERVAL_MS = 500L;
 
-  /** Initial logical capacity of the reused detector accumulator map. */
+  /** Initial dense capacity of the reused detector accumulator. */
   private static final int ACCUMULATOR_INITIAL_CAPACITY = 1024;
 
-  /** Backing table size holding {@link #ACCUMULATOR_INITIAL_CAPACITY} entries without resizing. */
-  private static final int ACCUMULATOR_INITIAL_TABLE_SIZE = CollectionSizing.capacity(ACCUMULATOR_INITIAL_CAPACITY);
+  /**
+   * Clock-granularity slack applied to a due check while nothing is buffered. A tide driven by the
+   * same detector cadence can land a millisecond or two early; without the slack that tide would be
+   * copied into the accumulator and a 1 ms flush armed for it, every cycle.
+   */
+  private static final long DETECTOR_DUE_TOLERANCE_MS = 2L;
 
   /**
-   * Flushed batch size above which the accumulator map is replaced rather than cleared, preventing
-   * a single scan burst from pinning peak heap capacity permanently.
+   * Flushed batch size above which the accumulator is replaced rather than cleared, preventing a
+   * single scan burst from pinning peak heap capacity permanently.
    */
   private static final int ACCUMULATOR_SHRINK_THRESHOLD = 4096;
 
@@ -91,22 +101,28 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   private static final int MAX_BUFFER_SIZE = 100_000;
 
   private final ScheduledExecutorService scheduler;
+  private final @Nullable KeyReporter reporter;
   private final HotKeyDetector detector;
   private final long detectorIntervalMs;
   private final int maxAccumulatedKeys;
-  private final @Nullable KeyReporter reporter;
   private final WaveCounter counter;
 
   /** Observer notified with the keys read on each tide; defaults to a no-op. */
   private volatile ReadObserver readObserver = ReadObserver.NONE;
 
   /**
-   * Accumulator batching reporter-cadence tides until {@link #detectorIntervalMs} elapses, or
-   * {@code null} when no reporter is wired: the tide then already runs at the detector cadence, so
-   * it feeds the sketch directly and a second buffer would only copy it.
+   * Accumulator batching every tide until {@link #detectorIntervalMs} elapses. It is the bridge
+   * between the tide pacer (which can compress a burst toward 50 ms) and the sketch's 500 ms
+   * ingest, so it exists with or without a reporter.
    */
   @GuardedBy("this")
-  private @Nullable HashMap<String, Long> detectorAccumulator;
+  private DetectorAccumulator detectorAccumulator;
+
+  /**
+   * Reads excluded from worker reporting, batched until the next tide drains them into the
+   * detector leg. Swapped wholesale on drain so the map never grows with the process's key space.
+   */
+  private volatile ConcurrentHashMap<String, AtomicLong> localOnlyReads = new ConcurrentHashMap<>();
 
   /** Armed one-shot task flushing {@link #detectorAccumulator} even when traffic goes idle. */
   @GuardedBy("this")
@@ -145,7 +161,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     this.lastDetectorFlushMs = TimeSource.monotonicMillis();
     this.detectorIntervalMs = Math.max(1L, detectorIntervalMs);
     long tideBaseMs = reporter != null ? Math.max(1L, reportIntervalMs) : this.detectorIntervalMs;
-    this.detectorAccumulator = reporter != null ? new HashMap<>(ACCUMULATOR_INITIAL_TABLE_SIZE) : null;
+    this.detectorAccumulator = new DetectorAccumulator(ACCUMULATOR_INITIAL_CAPACITY);
     this.counter = new WaveCounter(this::onTide, MAX_BUFFER_SIZE, scheduler, tideBaseMs);
   }
 
@@ -166,24 +182,40 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   @Override
   public void destroy() {
     counter.destroy();
+    TideSnapshot residual = drainLocalOnlyReads();
     synchronized (this) {
       cancelPendingDetectorFlush();
+      if (!residual.isEmpty()) {
+        mergeInto(detectorAccumulator, residual);
+      }
       flushBatch();
     }
   }
 
   /**
-   * Records a single read access: routes to the merged {@link WaveCounter} pipeline when
-   * {@code report} is {@code true}, or directly to {@link #detector} otherwise.
+   * Records a single read access. A reporting read (or any read when no reporter is wired) enters
+   * the merged {@link WaveCounter} pipeline; a non-reporting read is buffered into the detector leg
+   * and reported to the {@link ReadObserver} directly.
+   *
+   * <p>Buffering non-reporting reads keeps the read path off the sketch's stripe locks while
+   * notifying {@link ReadObserver} directly for keep-warm renewal (design decisions: access counting).
    *
    * @param cacheKey the accessed physical key
    * @param report   {@code true} to include this read in the worker reporting pipeline
    */
   void record(String cacheKey, boolean report) {
-    if (report) {
+    if (report || reporter == null) {
       counter.count(cacheKey, TOPK_INCR);
-    } else {
-      addDetection(cacheKey, TOPK_INCR);
+      return;
+    }
+    localOnlyReads.computeIfAbsent(cacheKey, unused -> new AtomicLong()).incrementAndGet();
+    ReadObserver observer = readObserver;
+    if (observer != ReadObserver.NONE) {
+      try {
+        observer.onRead(cacheKey, TimeSource.monotonicMillis());
+      } catch (RuntimeException e) {
+        log.debug("Read observer failed for a local-only read", e);
+      }
     }
   }
 
@@ -197,7 +229,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   public void record(String cacheKey, long count, Zeta.TagMode mode) {
     switch (mode) {
       case RECORD -> counter.count(cacheKey, count);
-      case DETECT_ONLY -> addDetection(cacheKey, count);
+      case DETECT_ONLY -> detector.addDirect(cacheKey, count);
       case REPORT_ONLY -> addReportOnly(cacheKey, count);
       case SILENT -> {
         // Intentionally ignored.
@@ -257,7 +289,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * @param snapshot the borrowed flat tide snapshot (may be empty; must not be retained)
    */
   void onTide(TideSnapshot snapshot) {
-    mergeIntoSketches(snapshot);
+    mergeIntoSketches(snapshot, drainLocalOnlyReads());
     try {
       readObserver.onReads(snapshot, TimeSource.monotonicMillis());
     } catch (RuntimeException e) {
@@ -267,16 +299,6 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       // Deliver empty snapshots too so the reporter's feed loop observes idle windows.
       reporter.publishBatch(snapshot);
     }
-  }
-
-  /**
-   * Records a detection-only access synchronously into {@link #detector} without reporting.
-   *
-   * @param cacheKey the accessed physical key
-   * @param count    the positive access count
-   */
-  private void addDetection(String cacheKey, long count) {
-    detector.addDirect(cacheKey, count);
   }
 
   /**
@@ -315,20 +337,21 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    *
    * @param snapshot the borrowed flat tide snapshot (may be empty)
    */
-  private synchronized void mergeIntoSketches(TideSnapshot snapshot) {
-    HashMap<String, Long> accumulator = detectorAccumulator;
-    if (accumulator == null) {
-      // No reporter: the tide interval already is the detector interval, so nothing needs merging.
-      ingestSafely(snapshot);
-      return;
-    }
+  private synchronized void mergeIntoSketches(TideSnapshot snapshot, TideSnapshot localReads) {
+    DetectorAccumulator accumulator = detectorAccumulator;
     long now = TimeSource.monotonicMillis();
-    boolean due = now - lastDetectorFlushMs >= detectorIntervalMs;
+    // With no reporter the tide base IS the detector interval, so a scheduler landing a millisecond
+    // early is still the boundary tide. Without the slack it would be copied into the accumulator
+    // and a 1 ms flush armed for it on every cycle; with it the steady state stays one zero-copy
+    // ingest per interval, while a burst compressed to 50 ms still merges into the accumulator.
+    long dueFloorMs = detectorIntervalMs - (accumulator.size() == 0 ? DETECTOR_DUE_TOLERANCE_MS : 0L);
+    boolean due = now - lastDetectorFlushMs >= dueFloorMs;
 
-    if (snapshot.isEmpty()) {
+    boolean empty = snapshot.isEmpty() && localReads.isEmpty();
+    if (empty) {
       // Empty tides must not advance the cadence anchor, or subsequent traffic after an idle
       // period would wait a full detector interval. Drain any due residual or keep its timer armed.
-      if (!accumulator.isEmpty()) {
+      if (accumulator.size() > 0) {
         if (due) {
           flushNow(now);
         } else {
@@ -338,24 +361,53 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       return;
     }
 
-    boolean oversize = snapshot.size() >= maxAccumulatedKeys;
-    boolean emptyAtBoundary = due && accumulator.isEmpty();
+    boolean oversize = snapshot.size() >= maxAccumulatedKeys || localReads.size() >= maxAccumulatedKeys;
+    boolean emptyAtBoundary = due && accumulator.size() == 0;
     if (oversize || emptyAtBoundary) {
       flushNow(now);
       ingestSafely(snapshot);
+      ingestSafely(localReads);
       return;
     }
 
-    String[] keys = snapshot.keys();
-    long[] counts = snapshot.counts();
-    int size = snapshot.size();
-    for (int i = 0; i < size; i++) {
-      accumulator.merge(keys[i], counts[i], Long::sum);
-    }
+    mergeInto(accumulator, snapshot);
+    mergeInto(accumulator, localReads);
     if (due || accumulator.size() >= maxAccumulatedKeys) {
       flushNow(now);
     } else {
       scheduleDetectorFlush(now);
+    }
+  }
+
+  /** Drains the non-reporting read buffer into one borrowed flat batch. */
+  private TideSnapshot drainLocalOnlyReads() {
+    ConcurrentHashMap<String, AtomicLong> drained = localOnlyReads;
+    if (drained.isEmpty()) {
+      return TideSnapshot.empty(1L);
+    }
+    localOnlyReads = new ConcurrentHashMap<>();
+    String[] keys = new String[drained.size()];
+    long[] counts = new long[drained.size()];
+    long sum = 0L;
+    int size = 0;
+    for (Map.Entry<String, AtomicLong> entry : drained.entrySet()) {
+      long count = entry.getValue().getAndSet(0L);
+      if (count > 0L) {
+        keys[size] = entry.getKey();
+        counts[size] = count;
+        sum += count;
+        size++;
+      }
+    }
+    return new TideSnapshot(keys, counts, size, sum, 1L);
+  }
+
+  /** Merges one flat batch into the dense accumulator. */
+  private static void mergeInto(DetectorAccumulator accumulator, TideSnapshot batch) {
+    String[] keys = batch.keys();
+    long[] counts = batch.counts();
+    for (int i = 0, n = batch.size(); i < n; i++) {
+      accumulator.merge(keys[i], counts[i]);
     }
   }
 
@@ -378,14 +430,14 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    */
   @GuardedBy("this")
   private void flushBatch() {
-    HashMap<String, Long> batch = detectorAccumulator;
-    if (batch == null || batch.isEmpty()) {
+    DetectorAccumulator batch = detectorAccumulator;
+    if (batch.size() == 0) {
       return;
     }
     int size = batch.size();
-    ingestSafely(batch);
+    ingestSafely(batch.keys(), batch.counts(), size);
     if (size > ACCUMULATOR_SHRINK_THRESHOLD) {
-      detectorAccumulator = new HashMap<>(ACCUMULATOR_INITIAL_TABLE_SIZE);
+      detectorAccumulator = new DetectorAccumulator(ACCUMULATOR_INITIAL_CAPACITY);
     } else {
       batch.clear();
     }
@@ -421,8 +473,8 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       return;
     }
     pendingDetectorFlush = null;
-    HashMap<String, Long> batch = detectorAccumulator;
-    if (batch == null || batch.isEmpty()) {
+    DetectorAccumulator batch = detectorAccumulator;
+    if (batch.size() == 0) {
       return;
     }
     lastDetectorFlushMs = TimeSource.monotonicMillis();
@@ -449,13 +501,114 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * @param batch the borrowed flat batch to ingest
    */
   private void ingestSafely(TideSnapshot batch) {
-    if (batch.isEmpty()) {
+    ingestSafely(batch.keys(), batch.counts(), batch.size());
+  }
+
+  /**
+   * Passes a non-empty flat batch to {@link HotKeyDetector#ingest(String[], long[], int)},
+   * isolating runtime failures so the tide loop is never disrupted.
+   */
+  private void ingestSafely(String[] keys, long[] counts, int size) {
+    if (size == 0) {
       return;
     }
     try {
-      detector.ingest(batch.keys(), batch.counts(), batch.size());
+      detector.ingest(keys, counts, size);
     } catch (RuntimeException e) {
-      log.debug("Detector ingest failed for a batch of {} keys", batch.size(), e);
+      log.debug("Detector ingest failed for a batch of {} keys", size, e);
+    }
+  }
+
+  /**
+   * Bounded key-to-count buffer for the detector leg: a dense pair of arrays over a primitive
+   * index, so a merge neither allocates a {@code Long} nor a {@code HashMap} node and the flush
+   * hands the arrays to {@link HotKeyDetector#ingest(String[], long[], int)} as they are.
+   *
+   * <p>Entries occupy {@code [0, size)} in arrival order and the index stores {@code entry + 1},
+   * so {@code 0} marks a free slot. The table stays at most half full, which bounds a probe to the
+   * first free slot and keeps the merge one hash plus a few compares. Keys must be non-null: the
+   * tide snapshot only carries keys the read path accepted.
+   */
+  private static final class DetectorAccumulator {
+
+    private String[] keys;
+    private long[] counts;
+    private int[] index;
+    private int mask;
+    private int size;
+
+    DetectorAccumulator(int capacity) {
+      int dense = Math.max(16, capacity);
+      this.keys = new String[dense];
+      this.counts = new long[dense];
+      rehash(dense);
+    }
+
+    void merge(String key, long count) {
+      if (size == keys.length) {
+        grow();
+      }
+      int slot = spread(key.hashCode()) & mask;
+      while (true) {
+        int entry = index[slot];
+        if (entry == 0) {
+          keys[size] = key;
+          counts[size] = count;
+          index[slot] = ++size;
+          return;
+        }
+        int at = entry - 1;
+        if (keys[at].equals(key)) {
+          counts[at] += count;
+          return;
+        }
+        slot = (slot + 1) & mask;
+      }
+    }
+
+    String[] keys() {
+      return keys;
+    }
+
+    long[] counts() {
+      return counts;
+    }
+
+    int size() {
+      return size;
+    }
+
+    /** Releases the keys and empties the index, keeping the allocated arrays for the next cycle. */
+    void clear() {
+      Arrays.fill(keys, 0, size, null);
+      size = 0;
+      Arrays.fill(index, 0);
+    }
+
+    private void grow() {
+      int next = keys.length << 1;
+      keys = Arrays.copyOf(keys, next);
+      counts = Arrays.copyOf(counts, next);
+      rehash(next);
+    }
+
+    private void rehash(int denseCapacity) {
+      int table = Integer.highestOneBit(Math.max(32, denseCapacity * 2 - 1)) << 1;
+      int[] rebuilt = new int[table];
+      int rebuiltMask = table - 1;
+      for (int at = 0; at < size; at++) {
+        int slot = spread(keys[at].hashCode()) & rebuiltMask;
+        while (rebuilt[slot] != 0) {
+          slot = (slot + 1) & rebuiltMask;
+        }
+        rebuilt[slot] = at + 1;
+      }
+      this.index = rebuilt;
+      this.mask = rebuiltMask;
+    }
+
+    private static int spread(int hash) {
+      return hash ^ (hash >>> 16);
     }
   }
 

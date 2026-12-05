@@ -19,6 +19,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -236,7 +237,8 @@ public class ZetaClusterAutoConfiguration {
      * @param singleFlightProvider       the single-flight guard, when present
      * @param syncHookProvider           the user sync hooks
      * @param syncScheduler              the ordered dispatcher scheduler
-     * @param refreshExecutor            the peer-refresh executor
+     * @param refreshExecutor            the peer-refresh task executor
+     * @param reloader                   the guarded background-load path a REFRESH runs through
      * @param stampClockProvider         the version clock, when present
      * @param heatViewProvider           the heat query, when present
      * @param warmProvider               the local renewal scheduler, when present
@@ -253,6 +255,7 @@ public class ZetaClusterAutoConfiguration {
       ObjectProvider<SyncHook> syncHookProvider,
       @Qualifier("hotKeySyncScheduler") ScheduledExecutorService syncScheduler,
       @Qualifier("peerRefreshExecutor") Executor refreshExecutor,
+      BackgroundReloader reloader,
       ObjectProvider<StampClock> stampClockProvider,
       ObjectProvider<HeatView> heatViewProvider,
       ObjectProvider<KeepWarm> warmProvider,
@@ -266,6 +269,7 @@ public class ZetaClusterAutoConfiguration {
         singleFlightProvider.getIfAvailable(),
         syncScheduler,
         refreshExecutor,
+        reloader,
         stampClockProvider.getIfAvailable(),
         heatViewProvider.getIfAvailable(),
         warmProvider.getIfAvailable(),

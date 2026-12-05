@@ -94,11 +94,11 @@ public final class EntryDraft {
 
   private final ExpiryArithmetic arithmetic;
 
-  private @Nullable Object value;
   private long hardExpireAtMs = Long.MAX_VALUE;
   private long softExpireAtMs = Long.MAX_VALUE;
-  private long dataVersion;
   private long hardTtlMs = Long.MAX_VALUE;
+  private @Nullable Object value;
+  private long dataVersion;
   private long softTtlMs;
 
   private EntryDraft(ExpiryArithmetic arithmetic) {
@@ -170,23 +170,13 @@ public final class EntryDraft {
    *                                  negative or unencodable
    */
   public EntryDraft ttl(long hardTtlMs, long softTtlMs) {
-    requireResolvedTtls(hardTtlMs, softTtlMs);
-    this.hardTtlMs = hardTtlMs;
-    this.softTtlMs = softTtlMs;
-    this.hardExpireAtMs = computedHardExpiryAt(hardTtlMs);
-    this.softExpireAtMs = computedSoftExpiryAt(softTtlMs);
-    return this;
-  }
-
-  /**
-   * Validate one resolved hard/soft duration pair.
-   *
-   * @param hardTtlMs the resolved hard TTL
-   * @param softTtlMs the resolved soft TTL
-   */
-  static void requireResolvedTtls(long hardTtlMs, long softTtlMs) {
     CacheEntry.requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
     CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
+    this.hardTtlMs = hardTtlMs;
+    this.softTtlMs = softTtlMs;
+    this.hardExpireAtMs = arithmetic.hardExpireAt(hardTtlMs);
+    this.softExpireAtMs = arithmetic.softExpireAt(softTtlMs);
+    return this;
   }
 
   /**
@@ -202,7 +192,7 @@ public final class EntryDraft {
   public EntryDraft softTtl(long softTtlMs) {
     CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
     this.softTtlMs = softTtlMs;
-    this.softExpireAtMs = computedSoftExpiryAt(softTtlMs);
+    this.softExpireAtMs = arithmetic.softExpireAt(softTtlMs);
     return this;
   }
 
@@ -245,8 +235,8 @@ public final class EntryDraft {
    * @return this draft
    */
   public EntryDraft rearmExpiry() {
-    this.hardExpireAtMs = computedHardExpiryAt(hardTtlMs);
-    this.softExpireAtMs = computedSoftExpiryAt(softTtlMs);
+    this.hardExpireAtMs = arithmetic.hardExpireAt(hardTtlMs);
+    this.softExpireAtMs = arithmetic.softExpireAt(softTtlMs);
     return this;
   }
 
@@ -259,13 +249,5 @@ public final class EntryDraft {
    */
   public CacheEntry build() {
     return new CacheEntry(value, dataVersion, hardTtlMs, hardExpireAtMs, softTtlMs, softExpireAtMs);
-  }
-
-  private long computedHardExpiryAt(long hardTtlMs) {
-    return arithmetic.hardExpireAt(hardTtlMs);
-  }
-
-  private long computedSoftExpiryAt(long softTtlMs) {
-    return arithmetic.softExpireAt(softTtlMs);
   }
 }

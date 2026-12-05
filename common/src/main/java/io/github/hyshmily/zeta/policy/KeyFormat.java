@@ -16,14 +16,13 @@
 package io.github.hyshmily.zeta.policy;
 
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
-import org.jspecify.annotations.Nullable;
 
 /**
- * The resolved physical key format of one namespace.
+ * The physical key format of one namespace.
  *
- * <p>This enum carries no {@code INHERIT}: an annotation declaration uses {@link Option} and is
- * resolved against the class/global default before a plan is built, so an unresolved value never
- * reaches the runtime path.
+ * <p>The format is configuration, not a declaration: it comes from
+ * {@code zeta.local.key-formats.<namespace>} or the global {@code zeta.local.key-format}, so every
+ * layer reads one value and no unresolved state reaches a plan.
  */
 public enum KeyFormat {
   /**
@@ -46,30 +45,5 @@ public enum KeyFormat {
    */
   public char delimiter() {
     return this == PLAIN ? CacheKeysPolicy.PLAIN_DELIMITER : CacheKeysPolicy.NAMESPACE_DELIMITER;
-  }
-
-  /** The declaration vocabulary; the runtime sees the resolved {@link KeyFormat} only. */
-  public enum Option {
-    /** Use the class-level or global default. */
-    INHERIT(null),
-    /** Use the type-tagged default-key encoding. */
-    TYPED(KeyFormat.TYPED),
-    /** Use the single-scalar, human-readable encoding. */
-    PLAIN(KeyFormat.PLAIN);
-
-    private final @Nullable KeyFormat format;
-
-    Option(@Nullable KeyFormat format) {
-      this.format = format;
-    }
-
-    /**
-     * Resolve this declaration to a runtime format.
-     *
-     * @return the concrete format, or {@code null} for {@link #INHERIT}
-     */
-    public @Nullable KeyFormat toFormat() {
-      return format;
-    }
   }
 }

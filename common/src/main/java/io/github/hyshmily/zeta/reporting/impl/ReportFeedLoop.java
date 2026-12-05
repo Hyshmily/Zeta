@@ -78,11 +78,11 @@ public final class ReportFeedLoop {
    */
   public record State(long intervalMs, long batchSize, long scoreBp) {}
 
+  private final Mode mode;
+  private final long targetBatch;
   private final long minIntervalMs;
   private final long maxIntervalMs;
   private final LongSupplier clock;
-  private final long targetBatch;
-  private final Mode mode;
 
   /** The single atomically published view (interval, projected batch, score). */
   private volatile State state;
@@ -125,8 +125,7 @@ public final class ReportFeedLoop {
     this.targetBatch = targetBatch;
     this.minIntervalMs = minIntervalMs;
     this.maxIntervalMs = maxIntervalMs;
-    long seed = Math.min(Math.max(seedIntervalMs, minIntervalMs), maxIntervalMs);
-    this.state = new State(seed, -1, -1);
+    this.state = new State(clampInterval(seedIntervalMs), -1, -1);
   }
 
   /**
@@ -167,8 +166,7 @@ public final class ReportFeedLoop {
     double rawProjected = ratePerMs * previous.intervalMs();
     long projected = Math.round(rawProjected);
     long scoreBp = scoreBp(rawProjected);
-    long next = nextInput(previous.intervalMs(), scoreBp, DEADBAND_BP);
-    next = Math.min(Math.max(next, minIntervalMs), maxIntervalMs);
+    long next = clampInterval(nextInput(previous.intervalMs(), scoreBp, DEADBAND_BP));
 
     State nextState = new State(next, projected, scoreBp);
     state = nextState;
@@ -198,6 +196,10 @@ public final class ReportFeedLoop {
     return state.scoreBp();
   }
 
+  private long clampInterval(long intervalMs) {
+    return Math.min(Math.max(intervalMs, minIntervalMs), maxIntervalMs);
+  }
+
   /**
    * Projected batch against the target in bp, computed from the unrounded projection so a
    * fractional batch still moves the loop, saturated at {@code Long.MAX_VALUE}. A zero
@@ -209,9 +211,8 @@ public final class ReportFeedLoop {
   }
 
   /**
-   * Next plant input from the previous one and the observed score — the
-   * {@code damon_feed_loop_next_input} port ({@code mm/damon/core.c}),
-   * rewritten as the plant's exact inverse.
+   * Next plant input from the previous one and the observed score — the inverse-law port of
+   * {@code damon_feed_loop_next_input} ({@code mm/damon/core.c}).
    *
    * <p>
    * Scores are basis points against {@link #GOAL_BP}. Inside
@@ -235,8 +236,8 @@ public final class ReportFeedLoop {
       return lastInput;
     }
 
-    long ideal = Math.round(((double) lastInput * GOAL_BP) / score);
     long lower = Math.max(1L, lastInput >> 1);
+    long ideal = Math.round(((double) lastInput * GOAL_BP) / score);
     long upper = lastInput > (Long.MAX_VALUE >> 1) ? Long.MAX_VALUE : lastInput << 1;
     long next = Math.min(Math.max(ideal, lower), upper);
 

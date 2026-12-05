@@ -23,6 +23,7 @@ import io.github.hyshmily.zeta.reporting.ReportMessage;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.util.Internal;
@@ -36,9 +37,10 @@ import org.jspecify.annotations.Nullable;
  * The one encoder and decoder of the four planes' frames.
  *
  * <p>Every frame starts with its {@link WireFrame#tag()} and the sender's application name, which is
- * a nullable string so an unlabelled sender stays decodable. The tenant gate runs inside the decoder
- * immediately after that name is read and before any array is sized from the frame: a foreign
- * application's batch is dropped without allocating the keys and counts it claims.
+ * a nullable string so an unlabelled sender stays decodable. A report's tenant, incarnation and
+ * staleness gates run inside the decoder from the frame's fixed header, before the entry count is
+ * trusted and long before the keys and counts are allocated: a Worker that is disabled, restarted or
+ * serving another application drops the batch without decoding a single key.
  *
  * <p>Fields are ordered so a frame that must be rejected is rejected before the work: a decision
  * carries its version ahead of the key, a report carries its entry count ahead of the entries, and a
@@ -77,29 +79,52 @@ public final class WireCodec {
   }
 
   /**
-   * Decodes one report batch, applying the tenant gate before the batch's arrays are allocated.
+   * The header of a report batch, judged before its entries are decoded.
    *
-   * @param frame      the report frame
-   * @param acceptApp  the tenant gate, applied to the sender's application name
-   * @return the batch, or {@code null} when the gate refuses the sender
+   * <p>The Worker's ingest gates — tenant, detection switch, incarnation fence, staleness — read
+   * only fixed-width fields, so they must run before the decoder sizes two arrays from a count and
+   * UTF-8 decodes up to {@link ReportMessage#MAX_ENTRIES} keys. A batch addressed to a previous
+   * incarnation arrives in bulk right after a restart; decoding it first burned the whole batch's
+   * allocation to learn a fact the frame header already carried.
+   */
+  @FunctionalInterface
+  public interface ReportGate {
+    /**
+     * @param appName     the sender's tenant, or {@code null} when the frame declares none
+     * @param timestamp   the batch's wall-clock send time
+     * @param targetEpoch the Worker incarnation the batch was addressed to
+     * @param size        the declared entry count, not yet validated
+     * @return {@code true} to decode the batch, {@code false} to drop it undecoded
+     */
+    boolean accept(@Nullable String appName, long timestamp, long targetEpoch, int size);
+  }
+
+  /**
+   * Decodes one report batch, applying the caller's header gate before the batch's arrays are
+   * allocated.
+   *
+   * @param frame the report frame
+   * @param gate  the ingest gate, applied to the frame's tenant and header fields
+   * @return the batch, or {@code null} when the gate refuses it
    * @throws IllegalArgumentException when the declared entry count cannot fit the frame or the frame
    *                                  carries bytes past its entries
    */
-  public static @Nullable ReportMessage decodeReport(WireFrame frame, Predicate<@Nullable String> acceptApp) {
+  public static @Nullable ReportMessage decodeReport(WireFrame frame, ReportGate gate) {
     ByteReader reader = body(frame);
     String appName = reader.readString();
-    if (!acceptApp.test(appName)) {
-      return null;
-    }
     long id = reader.readLong();
     long timestamp = reader.readLong();
     long targetEpoch = reader.readLong();
     int size = reader.readVarInt();
-    // Each entry needs at least a one-byte key length and a one-byte count varint; the key itself may
-    // be empty, so two bytes is the wire format's true minimum per entry. The absolute cap rejects a
-    // count that fits the frame's byte budget only because the payload is still truncated.
+    // Validated before the gate: every entry needs at least a one-byte key length and a one-byte
+    // count varint, so two bytes is the wire format's true minimum. A malformed 30-byte frame that
+    // declares a huge count must not reach a gate that counts what it drops — the count would be
+    // reported as a workload instead of a decode failure, and the metric could saturate.
     if (size < 0 || size > ReportMessage.MAX_ENTRIES || size > reader.remaining() / 2) {
       throw new IllegalArgumentException("Malformed report entry count: " + size);
+    }
+    if (!gate.accept(appName, timestamp, targetEpoch, size)) {
+      return null;
     }
     String[] keys = new String[size];
     long[] counts = new long[size];
@@ -185,7 +210,7 @@ public final class WireCodec {
   /**
    * Encodes one heartbeat.
    *
-   * <p>Layout: {@code [tag][appName][messageId][epoch][ready][workerId]}.
+   * <p>Layout: {@code [tag][appName][messageId][epoch][workerId]}.
    *
    * @param message the heartbeat
    * @return the frame
@@ -196,7 +221,6 @@ public final class WireCodec {
     writer.writeNullableString(message.appName());
     writer.writeLong(message.id());
     writer.writeLong(message.epoch());
-    writer.writeByte(message.readyToServe() ? 1 : 0);
     writer.writeString(message.workerId());
     return new WireFrame(writer.toByteArray());
   }
@@ -213,13 +237,87 @@ public final class WireCodec {
     String appName = reader.readNullableString();
     long id = reader.readLong();
     long epoch = reader.readLong();
-    boolean ready = reader.readByte() != 0;
     String workerId = reader.readString();
     // A negative epoch is not an incarnation this or any Worker could have minted; letting it into
     // the health table would make every same-node comparison treat the record as the newest.
     return workerId.isBlank() || epoch < 0L || reader.remaining() != 0
       ? null
-      : new WorkerHeartbeatMessage(id, workerId, epoch, ready, appName);
+      : new WorkerHeartbeatMessage(id, workerId, epoch, appName);
+  }
+
+  /**
+   * Encodes one chunk of a HOT snapshot.
+   *
+   * <p>Layout: {@code [tag][appName][snapshotId][workerId][epoch][fenceVersion][chunkIndex][last]
+   * [size]([key][version])*size}.
+   *
+   * @param snapshot the chunk
+   * @return the frame
+   */
+  public static WireFrame encodeHotSnapshot(HotSnapshot snapshot) {
+    int size = snapshot.entries().size();
+    ByteWriter writer = new ByteWriter(80 + size * 32);
+    writer.writeByte(WireFrame.TAG_HOT_SNAPSHOT);
+    writer.writeNullableString(snapshot.appName());
+    writer.writeLong(snapshot.snapshotId());
+    writer.writeString(snapshot.workerId());
+    writer.writeLong(snapshot.epoch());
+    writer.writeLong(snapshot.fenceVersion());
+    writer.writeVarInt(snapshot.chunkIndex());
+    writer.writeByte(snapshot.lastChunk() ? 1 : 0);
+    writer.writeVarInt(size);
+    for (HotSnapshot.Entry entry : snapshot.entries()) {
+      writer.writeString(entry.key());
+      writer.writeLong(entry.version());
+    }
+    return new WireFrame(writer.toByteArray());
+  }
+
+  /**
+   * Decodes one HOT snapshot chunk. Unusable entries are dropped rather than voiding the chunk: a
+   * blank key or a non-positive version names no lease, and the rest of the chunk still describes
+   * real heat. The header is validated after the tenant gate and before the entries, so a foreign
+   * sender's chunk is dropped without an array allocation.
+   *
+   * @param frame     the snapshot frame
+   * @param acceptApp the tenant gate, applied to the sender's application name
+   * @return the chunk, or {@code null} when the gate refuses the sender or the header is impossible
+   * @throws IllegalArgumentException when the declared entry count cannot fit the frame or the frame
+   *                                  carries bytes past its entries
+   */
+  public static @Nullable HotSnapshot decodeHotSnapshot(WireFrame frame, Predicate<@Nullable String> acceptApp) {
+    ByteReader reader = body(frame);
+    String appName = reader.readNullableString();
+    if (!acceptApp.test(appName)) {
+      return null;
+    }
+    long snapshotId = reader.readLong();
+    String workerId = reader.readString();
+    long epoch = reader.readLong();
+    long fenceVersion = reader.readLong();
+    int chunkIndex = reader.readVarInt();
+    boolean lastChunk = reader.readByte() != 0;
+    // The identity and position fields are judged before the entry count sizes an ArrayList: a
+    // negative epoch or index is decidable from eight bytes per field, and reading up to 100 000
+    // entries first spends the whole chunk's allocation to learn a fact the header already carried.
+    if (workerId.isBlank() || epoch < 0L || fenceVersion < 0L || chunkIndex < 0) {
+      return null;
+    }
+    int size = reader.readVarInt();
+    // Each entry costs a one-byte key length, an eight-byte version and at least a zero-byte key.
+    if (size < 0 || size > ReportMessage.MAX_ENTRIES || size > reader.remaining() / 9) {
+      throw new IllegalArgumentException("Malformed hot snapshot entry count: " + size);
+    }
+    List<HotSnapshot.Entry> entries = new ArrayList<>(size);
+    for (int i = 0; i < size; i++) {
+      String key = reader.readString();
+      long version = reader.readLong();
+      if (!invalidCacheKey(key) && version > 0L) {
+        entries.add(new HotSnapshot.Entry(key, version));
+      }
+    }
+    requireFullyConsumed(reader, "hot snapshot");
+    return new HotSnapshot(snapshotId, workerId, epoch, fenceVersion, chunkIndex, lastChunk, entries, appName);
   }
 
   /**

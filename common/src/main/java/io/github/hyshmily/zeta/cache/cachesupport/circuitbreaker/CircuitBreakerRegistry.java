@@ -21,6 +21,7 @@ import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.TimeUnit;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Per-key-prefix circuit-breaker shard map.
@@ -81,7 +82,7 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    * @param cacheKey the cache key (may be {@code null} → default bucket)
    * @return the responsible breaker (never {@code null})
    */
-  public CircuitBreaker breakerFor(String cacheKey) {
+  public CircuitBreaker breakerFor(@Nullable String cacheKey) {
     return breakers.get(CacheKeysPolicy.prefixOf(cacheKey, DEFAULT_BUCKET), prefix -> new CircuitBreaker(config, spec));
   }
 
@@ -93,7 +94,7 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    * @return {@code true} when the responsible breaker exists and is open
    */
   public boolean isOpen(String cacheKey) {
-    CircuitBreaker breaker = breakers.getIfPresent(CacheKeysPolicy.prefixOf(cacheKey, DEFAULT_BUCKET));
+    CircuitBreaker breaker = find(cacheKey);
     return breaker != null && breaker.isOpen();
   }
 
@@ -106,8 +107,12 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    * @return {@code true} when the responsible breaker exists and is in a degraded state
    */
   public boolean isDegraded(String cacheKey) {
-    CircuitBreaker breaker = breakers.getIfPresent(CacheKeysPolicy.prefixOf(cacheKey, DEFAULT_BUCKET));
+    CircuitBreaker breaker = find(cacheKey);
     return breaker != null && breaker.isDegraded();
+  }
+
+  private @Nullable CircuitBreaker find(String cacheKey) {
+    return breakers.getIfPresent(CacheKeysPolicy.prefixOf(cacheKey, DEFAULT_BUCKET));
   }
 
   /**

@@ -96,6 +96,8 @@ public interface BackgroundRefresher {
       LIMITER,
       /** The refresh executor refused the task. */
       EXECUTOR_REJECTED,
+      /** The key's circuit breaker denied the load, so the source was never called. */
+      BREAKER_OPEN,
       /** The in-flight ticket settled a soft refresh instead, which does not re-arm the hard window. */
       SOFT_REFRESH,
       /** An invalidation tombstone outranks the loaded value. */

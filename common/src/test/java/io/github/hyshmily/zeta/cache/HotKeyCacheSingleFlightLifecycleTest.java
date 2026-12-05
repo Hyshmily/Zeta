@@ -25,6 +25,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
@@ -91,7 +92,12 @@ class HotKeyCacheSingleFlightLifecycleTest {
       l1,
       singleFlight,
       lifecycle,
-      new DefaultBackgroundRefresher(l1, Runnable::run, lifecycle, 10, props.getRefreshTimeoutMs()),
+      new DefaultBackgroundRefresher(
+        l1,
+        new BackgroundReloader(Runnable::run, Runnable::run, props.getRefreshTimeoutMs(), null),
+        lifecycle,
+        10
+      ),
       new AccessCounter(detector, null, scheduler, 50L, AccessCounter.DEFAULT_DETECTOR_INTERVAL_MS),
       new BroadcastBuffer(scheduler, null, 500, null),
       new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS)

@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.autoconfigure;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.endpoint.KeyRedactor;
@@ -118,7 +119,7 @@ public class ZetaActuatorAutoConfiguration {
     ObjectProvider<Cache<String, CacheEntry>> hotLocalCacheProvider,
     ObjectProvider<SingleFlight> singleFlightProvider,
     ObjectProvider<KeyReporter> hotKeyReporterProvider,
-    ObjectProvider<io.github.hyshmily.zeta.cache.AccessCounter> accessCounterProvider,
+    ObjectProvider<AccessCounter> accessCounterProvider,
     ObjectProvider<BackgroundRefresher> backgroundRefresherProvider,
     ObjectProvider<StampClock> stampClockProvider,
     ObjectProvider<HealthView> healthViewProvider,

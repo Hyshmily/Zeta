@@ -27,7 +27,6 @@ import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -44,21 +43,27 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 
 /**
- * Always-active auto-configuration that creates a single {@link Zeta} facade bean and the
- * context's {@link NodeIdentity}.
+ * Always-active auto-configuration that creates a single {@link Zeta} facade bean and, on an App, the
+ * context's {@link NodeIdentity}, {@link StampClock} and shared scheduler.
  *
  * <p>The facade's collaborators are injected via {@link ObjectProvider}: a context without an L1
  * table or an app-side {@link TopK} sketch still gets the bean, and a data-plane call on it fails
  * with {@code ZetaModeException} instead of dereferencing a missing engine.
  *
- * <p>Always active: the {@link Zeta} facade singleton and the {@link NodeIdentity} bean are
- * context-wide, so every other Zeta auto-configuration resolves the same deployment identity.
- * {@link ZetaActuatorAutoConfiguration} is ordered after this class, so its actuator-only
- * identity fallback never displaces the configured one.
+ * <p>Always active: the {@link Zeta} facade singleton is context-wide, and the Worker's own planes
+ * still share the JVM-wide {@link TimeSource} lifecycle this class registers.
+ * {@link ZetaActuatorAutoConfiguration} is ordered after this class, so its actuator-only identity
+ * fallback never displaces the configured one.
+ *
+ * <p>The App-side beans ({@link NodeIdentity}, {@link StampClock}, {@link HealthView}, the
+ * {@link Zeta} facade and the shared scheduler) are skipped when {@code zeta.worker.enabled=true}:
+ * a Worker stamps no data versions, publishes no reports, consumes no peer health view, and runs
+ * its repair sweep on its own thread (design decisions: scheduling, review hardening).
  */
 @Internal
 @AutoConfiguration
@@ -84,6 +89,7 @@ public class ZetaFacadeAutoConfiguration {
    */
   @Bean
   @ConditionalOnMissingBean
+  @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   public NodeIdentity nodeIdentity(ZetaProperties properties) {
     return NodeIdentity.resolve(properties.getInstanceId(), properties.getNodeId());
   }
@@ -95,9 +101,13 @@ public class ZetaFacadeAutoConfiguration {
    * {@code zeta.local.scheduler-pool-size} (default 8).
    * Wrapped in a {@link PeriodicScheduler} so a throwing periodic task never
    * kills the cadence of the shared scheduler.
+   *
+   * <p>App-only: a Worker's only periodic work is its repair sweep, which owns a single thread ({@code
+   * workerSweepScheduler}).
    */
   @Bean(name = "hotKeyScheduler", destroyMethod = "shutdownNow")
   @ConditionalOnMissingBean(name = "hotKeyScheduler")
+  @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   public ScheduledExecutorService hotKeyScheduler() {
     return new PeriodicScheduler(
       properties.getSchedulerPoolSize(),
@@ -135,10 +145,14 @@ public class ZetaFacadeAutoConfiguration {
    * inconsistent instances with independent state. Consumers inject this bean
    * directly; a locally built fallback would never receive heartbeat updates.
    *
+   * <p>App-only: a Worker never consumes a health view of its peers or its
+   * {@code min-alive-workers} threshold (design decisions: review hardening).
+   *
    * @return a new {@link ClusterHealth} instance
    */
   @Bean
   @ConditionalOnMissingBean
+  @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   public HealthView clusterHealthView() {
     ClusterHealth view = defaultHealthView(properties);
     if (properties.getHeartbeat().getMinAliveWorkers() <= 0) {
@@ -159,13 +173,14 @@ public class ZetaFacadeAutoConfiguration {
    * @param properties the HotKey configuration properties (default source)
    * @return a new {@link ClusterHealth}
    */
-  static ClusterHealth defaultHealthView(ZetaProperties properties) {
+  private static ClusterHealth defaultHealthView(ZetaProperties properties) {
+    ZetaProperties.Heartbeat heartbeat = properties.getHeartbeat();
     return new ClusterHealth(
-      properties.getHeartbeat().getTimeoutMs(),
+      heartbeat.getTimeoutMs(),
       ClusterHealth.DEFAULT_HEALTH_CACHE_TTL_MS,
-      properties.getHeartbeat().isAdaptiveTimeout(),
-      properties.getHeartbeat().getAdaptiveFloorMs(),
-      properties.getHeartbeat().getMinAliveWorkers()
+      heartbeat.isAdaptiveTimeout(),
+      heartbeat.getAdaptiveFloorMs(),
+      heartbeat.getMinAliveWorkers()
     );
   }
 
@@ -176,8 +191,9 @@ public class ZetaFacadeAutoConfiguration {
    * (design decisions: version stamps).
    *
    * <p>Declared in the always-active facade configuration, not in
-   * {@link ZetaAutoConfiguration}, so the Worker (where the app-side
-   * configuration is skipped) still receives it.
+   * {@link ZetaAutoConfiguration}, so an application slice that loads only the facade still receives
+   * it. A Worker stamps no data versions — its decisions carry the node id and the epoch — so the
+   * bean is app-only.
    *
    * <p>The implementation is the lock-free {@link MonotonicStampClock}: one CAS
    * variable carrying the shared stamp layout, so stamps stay decodable via
@@ -185,6 +201,7 @@ public class ZetaFacadeAutoConfiguration {
    */
   @Bean
   @ConditionalOnMissingBean
+  @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   public StampClock stampClock(NodeIdentity identity) {
     return new MonotonicStampClock(identity.nodeId(), properties.getClockMaxForwardDriftMs());
   }
@@ -210,6 +227,7 @@ public class ZetaFacadeAutoConfiguration {
    */
   @Bean
   @ConditionalOnMissingBean
+  @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public Zeta hotKey(
     ObjectProvider<HotKeyCache> hotKeyCacheProvider,

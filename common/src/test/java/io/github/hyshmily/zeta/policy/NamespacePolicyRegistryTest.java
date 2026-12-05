@@ -40,16 +40,20 @@ class NamespacePolicyRegistryTest {
   }
 
   @Test
-  void aNameDeclaredInBothOverridesCachesAndPrefixes_failsInsteadOfSplitting() {
+  void oneOverridesMapCoversBothAnAnnotationNameAndAProgrammaticPrefix() {
     ZetaProperties props = properties();
     ZetaProperties.Warm.TriggerOverride override = new ZetaProperties.Warm.TriggerOverride();
-    override.setPrewarm(HeatTrigger.LOCAL);
-    props.getWarm().getOverrides().getCaches().put("quotes", override);
-    props.getWarm().getOverrides().getPrefixes().put("quotes", override);
+    override.setKeepWarm(HeatTrigger.OFF);
+    // The two former maps were aliases for the same physical prefix; one entry now covers both.
+    props.getWarm().getOverrides().put("quotes", override);
 
-    assertThatThrownBy(() -> new NamespacePolicyRegistry(props, null))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("both caches and prefixes");
+    NamespacePolicyRegistry registry = new NamespacePolicyRegistry(props, key -> "v");
+    registry.registerAnnotatedNamespace("quotes\u0000", 60_000L, 30_000L, false, null, HeatTrigger.LOCAL);
+    registry.registerProgrammaticNamespace("quotes\u0000", null, HeatTrigger.LOCAL, null);
+    registry.validateAndFreeze();
+
+    assertThat(registry.resolve(KEY).keepWarm()).isEqualTo(HeatTrigger.OFF);
+    assertThat(registry.resolve(KEY).keepWarmSource()).isEqualTo(ResolvedNamespacePolicy.Source.YAML_OVERRIDE);
   }
 
   @Test
@@ -138,19 +142,20 @@ class NamespacePolicyRegistryTest {
   @Test
   void yamlPrefixWithSeparator_shouldFailAtStartup() {
     ZetaProperties props = properties();
-    props.getWarm().getOverrides().getPrefixes().put("user:", new ZetaProperties.Warm.TriggerOverride());
+    props.getWarm().getOverrides().put("user:", new ZetaProperties.Warm.TriggerOverride());
 
     assertThatThrownBy(() -> new NamespacePolicyRegistry(props, null))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("bare prefix");
+      .hasMessageContaining("bare namespace");
   }
 
   @Test
   void yamlPrefixWithoutSeparator_shouldMatchAProgrammaticPrefix() {
     ZetaProperties props = properties();
+    props.getKeyFormats().put("order", KeyFormat.PLAIN);
     ZetaProperties.Warm.TriggerOverride override = new ZetaProperties.Warm.TriggerOverride();
     override.setKeepWarm(HeatTrigger.OFF);
-    props.getWarm().getOverrides().getPrefixes().put("order", override);
+    props.getWarm().getOverrides().put("order", override);
     NamespacePolicyRegistry registry = new NamespacePolicyRegistry(props, null);
     registry.registerAnnotatedNamespace("order:", 60_000L, 0L, false, null, HeatTrigger.LOCAL);
     registry.validateAndFreeze();
@@ -162,15 +167,15 @@ class NamespacePolicyRegistryTest {
   }
 
   @Test
-  void yamlPrefixForATypedNamespace_shouldFailAtStartupInsteadOfSilentlyNeverMatching() {
+  void yamlPrefixForAnUnknownNamespace_shouldFailAtStartupInsteadOfSilentlyNeverMatching() {
     ZetaProperties props = properties();
-    props.getWarm().getOverrides().getPrefixes().put("orders", new ZetaProperties.Warm.TriggerOverride());
+    props.getWarm().getOverrides().put("orders", new ZetaProperties.Warm.TriggerOverride());
     NamespacePolicyRegistry registry = new NamespacePolicyRegistry(props, null);
-    registry.registerAnnotatedNamespace("orders\u0000", 60_000L, 0L, false, null, HeatTrigger.LOCAL);
+    registry.registerAnnotatedNamespace("other\u0000", 60_000L, 0L, false, null, HeatTrigger.LOCAL);
 
     assertThatThrownBy(registry::validateAndFreeze)
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("unknown namespace 'orders:'");
+      .hasMessageContaining("unknown namespace 'orders\\u0000'");
   }
 
   @Test
@@ -178,7 +183,7 @@ class NamespacePolicyRegistryTest {
     ZetaProperties props = properties();
     ZetaProperties.Warm.TriggerOverride override = new ZetaProperties.Warm.TriggerOverride();
     override.setPrewarm(HeatTrigger.OFF);
-    props.getWarm().getOverrides().getCaches().put("quotes", override);
+    props.getWarm().getOverrides().put("quotes", override);
 
     NamespacePolicyRegistry registry = new NamespacePolicyRegistry(props, null);
     registry.registerAnnotatedNamespace("quotes\u0000", 60_000L, 30_000L, false, HeatTrigger.LOCAL, HeatTrigger.LOCAL);

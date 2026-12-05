@@ -30,6 +30,18 @@ public interface ReadObserver {
    */
   void onReads(TideSnapshot reads, long nowMonoMs);
 
+  /**
+   * Observes one read that the application excluded from worker reporting, without waiting for a
+   * tide. The default adapts it to the batch hook; an observer that owns per-key state may override
+   * it to avoid the one-element snapshot.
+   *
+   * @param cacheKey  the physical key that was read
+   * @param nowMonoMs one monotonic sample for this read
+   */
+  default void onRead(String cacheKey, long nowMonoMs) {
+    onReads(new TideSnapshot(new String[] { cacheKey }, new long[] { 1L }, 1, 1L, 1L), nowMonoMs);
+  }
+
   /** A no-op observer for deployments without a warm scheduler. */
   ReadObserver NONE = (reads, nowMonoMs) -> {};
 }

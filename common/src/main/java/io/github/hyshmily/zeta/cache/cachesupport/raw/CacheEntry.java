@@ -55,8 +55,8 @@ public class CacheEntry {
    */
   private static final int TTL_UNIT_SECONDS = 0x8000_0000;
   private static final long TTL_MAGNITUDE_MAX = Integer.MAX_VALUE;
-  private static final long TTL_MAX_MS = TTL_MAGNITUDE_MAX * 1_000L;
   private static final int TTL_ENCODE_INFINITE = Integer.MIN_VALUE;
+  private static final long TTL_MAX_MS = TTL_MAGNITUDE_MAX * 1_000L;
 
   /**
    * The cached value. Production read/write paths never cache {@code null}; a null here is only

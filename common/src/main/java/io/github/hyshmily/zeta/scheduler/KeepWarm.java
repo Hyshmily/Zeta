@@ -115,20 +115,10 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    */
   @Override
   public boolean scheduleIfEligible(String key, CacheEntry entry, WarmSignal signal) {
-    return scheduleIfEligible(key, entry, signal, TimeSource.monotonicMillis());
-  }
-
-  private boolean scheduleIfEligible(String key, CacheEntry entry, WarmSignal signal, long nowMono) {
-    if (inactive()) {
+    if (inactive() || !canKeepWarm(key)) {
       return false;
     }
-    ResolvedNamespacePolicy policy = policies.resolve(key);
-    // The loader check comes first: most namespaces never declare one, and the heat query must
-    // not run for a namespace that cannot spend a load at all.
-    if (policy.loader() == null || !matchesKeepWarm(policy, key)) {
-      return false;
-    }
-    return scheduleWithPolicy(key, entry, signal, nowMono);
+    return scheduleWithPolicy(key, entry, signal, TimeSource.monotonicMillis());
   }
 
   /**
@@ -274,55 +264,64 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     // Do not return on an empty task map or a missing cluster lease: a resident key can be read
     // for a while before either signal arrives, and this tide is the only place that can close
     // that gap without a read-path probe.
-    int maxTasks = config.getKeepWarm().getMaxTasks();
+    String[] keys = reads.keys();
     // One size sample per tide; the loop maintains an approximation and every schedule still
     // re-checks the real bound under the map's bin lock.
     int approxSize = tasks.size();
-    String[] keys = reads.keys();
+    int maxTasks = config.getKeepWarm().getMaxTasks();
     for (int k = 0, n = reads.size(); k < n; k++) {
-      String key = keys[k];
-      WarmTask task = tasks.get(key);
-      if (task != null) {
-        // One sample serves the whole tide, so a task re-armed mid-walk can already hold a newer
-        // read; the evidence only ever moves forward.
-        task.recordRead(nowMonoMs);
-        CacheEntry raw = cache.policy().getIfPresentQuietly(key);
-        if (raw == null) {
-          // The resident is gone; a task bound to it has nothing left to renew.
-          if (tasks.remove(key, task)) {
-            approxSize--;
-            task.cancel();
-          }
-          continue;
-        }
-        // A logically expired resident may be the subject of a renewal already in flight, so only
-        // a newer live version re-arms or retires the task from the tide.
-        if (raw.getDataVersion() > task.dataVersion && !ttlPolicy.isLogicallyExpired(raw)) {
-          ResolvedNamespacePolicy policy = policies.resolve(key);
-          if (policy.loader() != null && matchesKeepWarm(policy, key)) {
-            scheduleWithPolicy(key, raw, WarmSignal.READ, nowMonoMs);
-          } else if (tasks.remove(key, task)) {
-            approxSize--;
-            task.cancel();
-          }
-        }
-        continue;
-      }
-      if (approxSize >= maxTasks) {
-        continue;
-      }
-      // The policy is cheaper than the heat probe and rejects almost every key: its namespace
-      // either declares no loader or no keep-warm trigger. Probing heat first inverted that cost
-      // and queried the lease table for namespaces that could never spend a renewal.
-      ResolvedNamespacePolicy policy = policies.resolve(key);
-      if (policy.loader() == null || !matchesKeepWarm(policy, key)) {
-        continue;
-      }
-      CacheEntry resident = liveResident(key);
-      if (resident != null && scheduleWithPolicy(key, resident, WarmSignal.READ, nowMonoMs)) {
-        approxSize++;
-      }
+      approxSize = observeRead(keys[k], nowMonoMs, maxTasks, approxSize);
     }
+  }
+
+  /** One-key form for reads excluded from the reporting pipeline; no snapshot is allocated. */
+  @Override
+  public void onRead(String cacheKey, long nowMonoMs) {
+    if (inactive()) {
+      return;
+    }
+    observeRead(cacheKey, nowMonoMs, config.getKeepWarm().getMaxTasks(), tasks.size());
+  }
+
+  /** Applies one read's evidence to its warm task, returning the running task-count estimate. */
+  private int observeRead(String key, long nowMonoMs, int maxTasks, int approxSize) {
+    WarmTask task = tasks.get(key);
+    if (task != null) {
+      // One sample serves the whole tide, so a task re-armed mid-walk can already hold a newer
+      // read; the evidence only ever moves forward.
+      task.recordRead(nowMonoMs);
+      CacheEntry raw = cache.policy().getIfPresentQuietly(key);
+      if (raw == null) {
+        // The resident is gone; a task bound to it has nothing left to renew.
+        return retireObservedTask(key, task, approxSize);
+      }
+      // A logically expired resident may be the subject of a renewal already in flight, so only
+      // a newer live version re-arms or retires the task from the tide.
+      if (raw.getDataVersion() > task.dataVersion && !ttlPolicy.isLogicallyExpired(raw)) {
+        if (canKeepWarm(key)) {
+          scheduleWithPolicy(key, raw, WarmSignal.READ, nowMonoMs);
+        } else {
+          return retireObservedTask(key, task, approxSize);
+        }
+      }
+      return approxSize;
+    }
+    if (approxSize >= maxTasks || !canKeepWarm(key)) {
+      return approxSize;
+    }
+    CacheEntry resident = liveResident(key);
+    if (resident != null && scheduleWithPolicy(key, resident, WarmSignal.READ, nowMonoMs)) {
+      approxSize++;
+    }
+    return approxSize;
+  }
+
+  private int retireObservedTask(String key, WarmTask task, int approxSize) {
+    if (tasks.remove(key, task)) {
+      approxSize--;
+      task.cancel();
+    }
+    return approxSize;
   }
 
   /**
@@ -375,8 +374,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     if (current == null) {
       return;
     }
-    ResolvedNamespacePolicy policy = policies.resolve(key);
-    if (matchesKeepWarm(policy, key)) {
+    if (heatView.matches(policies.resolve(key).keepWarm(), key)) {
       return;
     }
     // Identity-compared under the bin lock: a task armed between the probe and this removal belongs
@@ -464,8 +462,15 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     }
   }
 
-  private boolean matchesKeepWarm(ResolvedNamespacePolicy policy, String key) {
-    return heatView.matches(policy.keepWarm(), key);
+  /**
+   * Whether the key's namespace declares a loader and its keep-warm trigger accepts the key. The
+   * policy check runs before the heat probe because most namespaces never declare a loader, whereas
+   * probing heat first would invert that cost and query the lease table for namespaces that can
+   * never spend a renewal.
+   */
+  private boolean canKeepWarm(String key) {
+    ResolvedNamespacePolicy policy = policies.resolve(key);
+    return policy.loader() != null && heatView.matches(policy.keepWarm(), key);
   }
 
   /**
@@ -543,13 +548,13 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     private final String key;
     private final long dataVersion;
     private final long armedAtMonoMs;
+    private volatile boolean cancelled;
     /**
      * Highest read evidence of this cycle, raised only through {@link #LAST_READ}. Volatile so the
      * plain reader in {@code scheduleWithPolicy} observes a whole value: the CAS-merged field is a
      * {@code long}, and a non-volatile read of it can tear.
      */
     private volatile long lastReadMonoMs;
-    private volatile boolean cancelled;
     private volatile @Nullable ScheduledFuture<?> future;
 
     /**

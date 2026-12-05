@@ -48,17 +48,7 @@ public sealed interface Batch permits Batch.Value, Batch.Clear {
    * @param covered           the superseded single-key events
    * @param coveredInvalidate the highest superseded INVALIDATE, or {@code null}
    */
-  record Value(SyncEvent winner, List<SyncEvent> covered, @Nullable SyncEvent coveredInvalidate) implements Batch {
-    /**
-     * Whether a load-failure fallback may soft-expire a Worker-managed entry. A batch that carried
-     * an explicit INVALIDATE — whether the winner or a covered event — must hard-remove it instead.
-     *
-     * @return {@code true} when no INVALIDATE participated in the batch
-     */
-    public boolean allowSoftExpire() {
-      return coveredInvalidate == null && winner.type() != SyncType.INVALIDATE;
-    }
-  }
+  record Value(SyncEvent winner, List<SyncEvent> covered, @Nullable SyncEvent coveredInvalidate) implements Batch {}
 
   /**
    * A clear batch: every event is a table-wide or prefix clear. The context applies the whole list

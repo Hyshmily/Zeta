@@ -26,10 +26,16 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 class ClusterHealthViewTest {
+
+  /** Advance applied by {@link #expire()}; larger than the 5 s window the view is built with. */
+  private static final long EXPIRE_STEP_MS = 6_000L;
+
+  private static long monoOffsetMs;
 
   private HealthView view;
 
@@ -38,54 +44,69 @@ class ClusterHealthViewTest {
     view = new ClusterHealth(5000);
   }
 
-  private static WorkerHeartbeatMessage hb(String workerId, long epoch, boolean ready) {
-    return new WorkerHeartbeatMessage(0L, workerId, epoch, ready, null);
+  @AfterEach
+  void resetClock() {
+    monoOffsetMs = 0L;
+    TimeSource.setTimeOffsetForTest(0, 0);
+  }
+
+  private static WorkerHeartbeatMessage hb(String workerId, long epoch) {
+    return new WorkerHeartbeatMessage(0L, workerId, epoch, null);
+  }
+
+  /**
+   * Moves the monotonic clock past the view's liveness window, so every Worker recorded before it is
+   * stale. A heartbeat carries no readiness flag: freshness is the only liveness evidence, so a test
+   * that needs a dead Worker moves the clock instead of sending an unready heartbeat.
+   */
+  private static void expire() {
+    monoOffsetMs += EXPIRE_STEP_MS;
+    TimeSource.setTimeOffsetForTest(0, monoOffsetMs);
   }
 
   // ── onHeartbeat ──
 
   @Test
   void shouldCreateRecordForNewWorker() {
-    view.onHeartbeat(hb("w1", 1, true));
+    view.onHeartbeat(hb("w1", 1));
     assertThat(view.getAllWorkerIds()).containsExactly("w1");
   }
 
   @Test
   void shouldRejectHeartbeatWithLowerEpoch() {
-    view.onHeartbeat(hb("w1", 2, true));
-    view.onHeartbeat(hb("w1", 1, false));
+    view.onHeartbeat(hb("w1", 2));
+    view.onHeartbeat(hb("w1", 1));
     assertThat(view.getAliveWorkerIds()).contains("w1");
   }
 
+  /** A same-epoch heartbeat is fresh evidence: it keeps a Worker alive that had gone stale. */
   @Test
   void shouldAcceptHeartbeatWithSameEpoch() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w1", 1, false));
+    view.onHeartbeat(hb("w1", 1));
+    expire();
     assertThat(view.getAliveWorkerIds()).doesNotContain("w1");
+
+    view.onHeartbeat(hb("w1", 1));
+    assertThat(view.getAliveWorkerIds()).contains("w1");
   }
 
   @Test
   void shouldReplaceRecordOnHigherEpoch() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w1", 3, false));
-    assertThat(view.getAliveWorkerIds()).doesNotContain("w1");
-  }
+    view.onHeartbeat(hb("w1", 1));
+    expire();
+    view.onHeartbeat(hb("w1", 3));
 
-  @Test
-  void shouldUpdateReadyToServe() {
-    view.onHeartbeat(hb("w1", 1, false));
-    assertThat(view.getAliveWorkerIds()).doesNotContain("w1");
-    view.onHeartbeat(hb("w1", 1, true));
     assertThat(view.getAliveWorkerIds()).contains("w1");
+    assertThat(view.epochOf("w1")).isEqualTo(3);
   }
 
   @Test
   void shouldUpdateLastAnyHeartbeatTime() {
     assertThat(view.getLastAnyHeartbeatTime()).isZero();
-    view.onHeartbeat(hb("w1", 1, true));
+    view.onHeartbeat(hb("w1", 1));
     long t1 = view.getLastAnyHeartbeatTime();
     assertThat(t1).isPositive();
-    view.onHeartbeat(hb("w2", 1, true));
+    view.onHeartbeat(hb("w2", 1));
     assertThat(view.getLastAnyHeartbeatTime()).isGreaterThanOrEqualTo(t1);
   }
 
@@ -98,8 +119,8 @@ class ClusterHealthViewTest {
 
   @Test
   void shouldReturnTrueWhenObservedWorkersAreAlive() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w2", 1, true));
+    view.onHeartbeat(hb("w1", 1));
+    view.onHeartbeat(hb("w2", 1));
     assertThat(view.isClusterHealthy()).isTrue();
   }
 
@@ -109,30 +130,34 @@ class ClusterHealthViewTest {
    */
   @Test
   void shouldReturnTrueWhenSingleWorkerOfThreeIsAlive() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w2", 1, false));
-    view.onHeartbeat(hb("w3", 1, false));
-    assertThat(view.getAliveWorkerIds()).containsExactly("w1");
+    view.onHeartbeat(hb("w1", 1));
+    expire();
+    view.onHeartbeat(hb("w2", 1));
+    expire();
+    view.onHeartbeat(hb("w3", 1));
+
+    assertThat(view.getAliveWorkerIds()).containsExactly("w3");
     assertThat(view.isClusterHealthy()).isTrue();
   }
 
   @Test
   void shouldReturnFalseWhenNoObservedWorkerIsAlive() {
-    view.onHeartbeat(hb("w1", 1, false));
+    view.onHeartbeat(hb("w1", 1));
+    expire();
     assertThat(view.isClusterHealthy()).isFalse();
   }
 
+  /** Every record still counts as observed; none of them is alive. */
   @Test
-  void shouldExcludeNotReadyWorkersFromHealthCheck() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w2", 1, true));
-    view.onHeartbeat(hb("w3", 1, true));
-    view.onHeartbeat(hb("w1", 1, false));
+  void shouldExcludeStaleWorkersFromHealthCheck() {
+    view.onHeartbeat(hb("w1", 1));
+    view.onHeartbeat(hb("w2", 1));
+    view.onHeartbeat(hb("w3", 1));
     assertThat(view.isClusterHealthy()).isTrue();
-    view.onHeartbeat(hb("w2", 1, false));
-    // 1 of 3 alive = one third (floor 1) → still healthy
-    assertThat(view.isClusterHealthy()).isTrue();
-    view.onHeartbeat(hb("w3", 1, false));
+
+    expire();
+    assertThat(view.getAllWorkerIds()).hasSize(3);
+    assertThat(view.getAliveWorkerIds()).isEmpty();
     assertThat(view.isClusterHealthy()).isFalse();
   }
 
@@ -143,14 +168,18 @@ class ClusterHealthViewTest {
   @Test
   void isClusterHealthy_oneThirdThresholdRoundedUp() {
     for (int i = 1; i <= 7; i++) {
-      view.onHeartbeat(hb("w" + i, 1, true));
+      view.onHeartbeat(hb("w" + i, 1));
     }
-    for (int i = 4; i <= 7; i++) {
-      view.onHeartbeat(hb("w" + i, 1, false));
+    expire();
+    for (int i = 1; i <= 3; i++) {
+      view.onHeartbeat(hb("w" + i, 1));
     }
     assertThat(view.getAliveWorkerIds()).hasSize(3);
     assertThat(view.isClusterHealthy()).isTrue();
-    view.onHeartbeat(hb("w3", 1, false));
+
+    expire();
+    view.onHeartbeat(hb("w1", 1));
+    view.onHeartbeat(hb("w2", 1));
     assertThat(view.getAliveWorkerIds()).hasSize(2);
     assertThat(view.isClusterHealthy()).isFalse();
   }
@@ -161,10 +190,10 @@ class ClusterHealthViewTest {
   @Test
   void minAliveWorkers_shouldOverrideDerivedThreshold() {
     view.setMinAliveWorkers(3);
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w2", 1, true));
+    view.onHeartbeat(hb("w1", 1));
+    view.onHeartbeat(hb("w2", 1));
     assertThat(view.isClusterHealthy()).isFalse();
-    view.onHeartbeat(hb("w3", 1, true));
+    view.onHeartbeat(hb("w3", 1));
     assertThat(view.isClusterHealthy()).isTrue();
   }
 
@@ -175,8 +204,8 @@ class ClusterHealthViewTest {
   @Test
   void isClusterHealthy_withAliveWorkersObserved_shouldReturnTrue() {
     HealthView empty = new ClusterHealth(5000);
-    empty.onHeartbeat(hb("w1", 1, true));
-    empty.onHeartbeat(hb("w2", 1, true));
+    empty.onHeartbeat(hb("w1", 1));
+    empty.onHeartbeat(hb("w2", 1));
     assertThat(empty.isClusterHealthy()).isTrue();
   }
 
@@ -198,7 +227,7 @@ class ClusterHealthViewTest {
   @Test
   void isClusterHealthy_shouldRefreshCacheAfterTtl() throws InterruptedException {
     HealthView fast = new ClusterHealth(300, 100, false, 0);
-    fast.onHeartbeat(hb("w1", 1, true));
+    fast.onHeartbeat(hb("w1", 1));
     assertThat(fast.isClusterHealthy()).isTrue();
 
     // w1's heartbeat expires (300ms); the TTL safety net (100ms) forces a
@@ -214,26 +243,10 @@ class ClusterHealthViewTest {
   @Test
   void isClusterHealthy_mutationHook_shouldReflectChangeImmediately() {
     HealthView fast = new ClusterHealth(300_000, 100_000, false, 0);
-    fast.onHeartbeat(hb("w1", 1, true));
+    fast.onHeartbeat(hb("w1", 1));
     assertThat(fast.isClusterHealthy()).isTrue();
     // Same TTL window, but the removal hook invalidates the cache.
     fast.removeRecord("w1");
-    assertThat(fast.isClusterHealthy()).isFalse();
-  }
-
-  /**
-   * A same-epoch heartbeat that flips the Worker's readiness must invalidate the cached
-   * verdict inside the same TTL window; only a heartbeat that leaves liveness unchanged
-   * may keep the cached judgment.
-   */
-  @Test
-  void isClusterHealthy_heartbeatLivenessTransition_shouldInvalidateImmediately() {
-    HealthView fast = new ClusterHealth(300_000, 100_000, false, 0);
-    fast.onHeartbeat(hb("w1", 1, true));
-    assertThat(fast.isClusterHealthy()).isTrue();
-
-    fast.onHeartbeat(hb("w1", 1, false));
-
     assertThat(fast.isClusterHealthy()).isFalse();
   }
 
@@ -241,9 +254,11 @@ class ClusterHealthViewTest {
 
   @Test
   void shouldReturnOnlyAliveWorkers() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w2", 1, false));
-    view.onHeartbeat(hb("w3", 1, false));
+    view.onHeartbeat(hb("w2", 1));
+    view.onHeartbeat(hb("w3", 1));
+    expire();
+    view.onHeartbeat(hb("w1", 1));
+
     assertThat(view.getAliveWorkerIds()).containsExactly("w1");
   }
 
@@ -251,24 +266,25 @@ class ClusterHealthViewTest {
 
   @Test
   void matchesAliveWorkers_shouldAgreeWithTheAliveSet() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w2", 1, true));
-    view.onHeartbeat(hb("w3", 1, false));
-    assertThat(view.matchesAliveWorkers(Set.of("w1", "w2"))).isTrue();
+    view.onHeartbeat(hb("w1", 1));
+    view.onHeartbeat(hb("w2", 1));
+    expire();
+    view.onHeartbeat(hb("w3", 1));
+    assertThat(view.matchesAliveWorkers(Set.of("w3"))).isTrue();
 
-    // A missing alive Worker, an extra expected ID and an unready Worker are all inequality.
-    assertThat(view.matchesAliveWorkers(Set.of("w1"))).isFalse();
+    // A missing alive Worker, an extra expected ID and a stale Worker are all inequality.
+    assertThat(view.matchesAliveWorkers(Set.of("w3", "w1"))).isFalse();
     assertThat(view.matchesAliveWorkers(Set.of("w1", "w2", "w3"))).isFalse();
-    assertThat(view.matchesAliveWorkers(Set.of("w1", "w2", "w9"))).isFalse();
+    assertThat(view.matchesAliveWorkers(Set.of("w3", "w9"))).isFalse();
   }
 
-  /** The probe must track liveness, not merely the record set: an unready Worker drops out. */
+  /** The probe must track liveness, not the record set: a stale Worker drops out. */
   @Test
   void matchesAliveWorkers_shouldFollowTheLivenessVerdict() {
-    view.onHeartbeat(hb("w1", 1, true));
+    view.onHeartbeat(hb("w1", 1));
     assertThat(view.matchesAliveWorkers(Set.of("w1"))).isTrue();
 
-    view.onHeartbeat(hb("w1", 1, false));
+    expire();
     assertThat(view.matchesAliveWorkers(Set.of("w1"))).isFalse();
     assertThat(view.matchesAliveWorkers(Set.of())).isTrue();
   }
@@ -277,8 +293,8 @@ class ClusterHealthViewTest {
 
   @Test
   void shouldReturnAllKnownWorkers() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w2", 1, false));
+    view.onHeartbeat(hb("w1", 1));
+    view.onHeartbeat(hb("w2", 1));
     assertThat(view.getAllWorkerIds()).containsExactlyInAnyOrder("w1", "w2");
   }
 
@@ -291,20 +307,21 @@ class ClusterHealthViewTest {
 
   @Test
   void isAliveShouldReflectAliveSet() {
-    view.onHeartbeat(hb("w1", 1, true));
+    view.onHeartbeat(hb("w1", 1));
     assertThat(view.isAlive("w1")).isTrue();
     assertThat(view.isAlive("w2")).isFalse();
   }
 
   @Test
   void isAliveShouldReturnFalseForDeadWorker() {
-    view.onHeartbeat(hb("w1", 1, false));
+    view.onHeartbeat(hb("w1", 1));
+    expire();
     assertThat(view.isAlive("w1")).isFalse();
   }
 
   @Test
   void epochOfShouldReturnStoredEpoch() {
-    view.onHeartbeat(hb("w1", 7, true));
+    view.onHeartbeat(hb("w1", 7));
     assertThat(view.epochOf("w1")).isEqualTo(7);
   }
 
@@ -315,40 +332,24 @@ class ClusterHealthViewTest {
 
   @Test
   void epochOfShouldReturnUnknownForRemovedWorker() {
-    view.onHeartbeat(hb("w1", 7, true));
+    view.onHeartbeat(hb("w1", 7));
     view.removeRecord("w1");
     assertThat(view.epochOf("w1")).isEqualTo(HealthView.UNKNOWN_EPOCH);
   }
 
   @Test
   void epochOfShouldReturnNewEpochAfterRestart() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w1", 2, true));
+    view.onHeartbeat(hb("w1", 1));
+    view.onHeartbeat(hb("w1", 2));
     assertThat(view.epochOf("w1")).isEqualTo(2);
   }
 
   // ── WorkerHealthRecord.isAlive ──
 
   @Test
-  void isAliveShouldReturnTrueWhenReadyAndWithinTimeout() {
-    ClusterHealth.WorkerHealthRecord r = new ClusterHealth.WorkerHealthRecord(
-      "w1",
-      1L,
-      TimeSource.monotonicMillis(),
-      true
-    );
+  void isAliveShouldReturnTrueWithinTimeout() {
+    ClusterHealth.WorkerHealthRecord r = new ClusterHealth.WorkerHealthRecord("w1", 1L, TimeSource.monotonicMillis());
     assertThat(r.isAlive(TimeSource.monotonicMillis(), 5000, 0L)).isTrue();
-  }
-
-  @Test
-  void isAliveShouldReturnFalseWhenNotReady() {
-    ClusterHealth.WorkerHealthRecord r = new ClusterHealth.WorkerHealthRecord(
-      "w1",
-      1L,
-      TimeSource.monotonicMillis(),
-      false
-    );
-    assertThat(r.isAlive(TimeSource.monotonicMillis(), 5000, 0L)).isFalse();
   }
 
   @Test
@@ -356,8 +357,7 @@ class ClusterHealthViewTest {
     ClusterHealth.WorkerHealthRecord r = new ClusterHealth.WorkerHealthRecord(
       "w1",
       1L,
-      TimeSource.monotonicMillis() - 100,
-      true
+      TimeSource.monotonicMillis() - 100
     );
     assertThat(r.isAlive(TimeSource.monotonicMillis(), 50, 0L)).isFalse();
   }
@@ -372,7 +372,7 @@ class ClusterHealthViewTest {
     for (int i = 0; i < threadCount; i++) {
       String wid = "w" + i;
       executor.submit(() -> {
-        view.onHeartbeat(hb(wid, 1, true));
+        view.onHeartbeat(hb(wid, 1));
         latch.countDown();
       });
     }
@@ -388,7 +388,7 @@ class ClusterHealthViewTest {
     CountDownLatch latch = new CountDownLatch(threadCount);
     for (int i = 0; i < threadCount; i++) {
       executor.submit(() -> {
-        view.onHeartbeat(hb("w1", 1, true));
+        view.onHeartbeat(hb("w1", 1));
         latch.countDown();
       });
     }
@@ -398,13 +398,16 @@ class ClusterHealthViewTest {
   }
 
   /**
-   * Verifies that an epoch change replaces the per-Worker record entirely.
+   * Verifies that an epoch change replaces the per-Worker record entirely and restarts its liveness
+   * window.
    */
   @Test
   void onHeartbeat_higherEpoch_shouldReplaceRecord() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w1", 2, false));
-    assertThat(view.getAliveWorkerIds()).doesNotContain("w1");
+    view.onHeartbeat(hb("w1", 1));
+    expire();
+    view.onHeartbeat(hb("w1", 2));
+    assertThat(view.getAliveWorkerIds()).contains("w1");
+    assertThat(view.epochOf("w1")).isEqualTo(2);
   }
 
   /**
@@ -415,15 +418,14 @@ class ClusterHealthViewTest {
     ClusterHealth.WorkerHealthRecord r = new ClusterHealth.WorkerHealthRecord(
       "w1",
       1L,
-      TimeSource.monotonicMillis() - 5000,
-      true
+      TimeSource.monotonicMillis() - 5000
     );
     assertThat(r.isAlive(TimeSource.monotonicMillis(), 5000, 0L)).isFalse();
   }
 
   @Test
   void shouldHandleHeartbeatForSingleWorker() {
-    view.onHeartbeat(hb("w1", 1, true));
+    view.onHeartbeat(hb("w1", 1));
     assertThat(view.getAliveWorkerIds()).containsExactly("w1");
     assertThat(view.getAllWorkerIds()).containsExactly("w1");
   }
@@ -431,19 +433,17 @@ class ClusterHealthViewTest {
   // ── Integration ──
 
   @Test
-  void shouldChainHeartbeatReadinessAndHealthCheck() {
-    view.onHeartbeat(hb("w1", 1, true));
-    view.onHeartbeat(hb("w2", 1, true));
-    view.onHeartbeat(hb("w3", 1, true));
+  void shouldChainHeartbeatLivenessAndHealthCheck() {
+    view.onHeartbeat(hb("w1", 1));
+    view.onHeartbeat(hb("w2", 1));
+    view.onHeartbeat(hb("w3", 1));
     assertThat(view.isClusterHealthy()).isTrue();
-    view.onHeartbeat(hb("w1", 1, false));
-    assertThat(view.isClusterHealthy()).isTrue();
-    view.onHeartbeat(hb("w2", 1, false));
-    // 1 of 3 alive = one third (floor 1) → still healthy
-    assertThat(view.isClusterHealthy()).isTrue();
-    view.onHeartbeat(hb("w3", 1, false));
+
+    expire();
     assertThat(view.isClusterHealthy()).isFalse();
-    view.onHeartbeat(hb("w1", 1, true));
+
+    // 1 of 3 alive = one third (floor 1) → healthy again.
+    view.onHeartbeat(hb("w1", 1));
     assertThat(view.getAliveWorkerIds()).contains("w1");
     assertThat(view.isClusterHealthy()).isTrue();
   }

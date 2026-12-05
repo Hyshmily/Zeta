@@ -27,10 +27,9 @@ import org.jspecify.annotations.Nullable;
 import org.springframework.util.ClassUtils;
 
 /**
- * The default {@link WarmRegistry}. It derives the physical prefix from the namespace's resolved
+ * The default {@link WarmRegistry}. It derives the physical prefix from the namespace's configured
  * format and adapts a typed loader to the physical-key SPI by decoding with the same
- * {@link KeyEncoding.Decoder} the background planes use. A namespace that has an annotation
- * declaration cannot change its format or key type here: {@link NamespaceKeys} owns those facts.
+ * {@link KeyEncoding.Decoder} the background planes use.
  */
 @Internal
 public final class DefaultWarmRegistry implements WarmRegistry {
@@ -104,25 +103,17 @@ public final class DefaultWarmRegistry implements WarmRegistry {
   private final class Registration<K> implements NamespaceRegistration<K> {
 
     private final String name;
-    private final Class<K> keyType;
     private final boolean raw;
+    private final Class<K> keyType;
 
-    /** {@code null} inherits the annotation's format, else the global default. */
-    private @Nullable KeyFormat format;
-    private @Nullable CacheLoader<K, Object> loader;
     private @Nullable HeatTrigger prewarm;
     private @Nullable HeatTrigger keepWarm;
+    private @Nullable CacheLoader<K, Object> loader;
 
     private Registration(String name, Class<K> keyType, boolean raw) {
       this.name = name;
       this.keyType = keyType;
       this.raw = raw;
-    }
-
-    @Override
-    public NamespaceRegistration<K> format(KeyFormat format) {
-      this.format = Objects.requireNonNull(format, "format");
-      return this;
     }
 
     @Override
@@ -154,12 +145,10 @@ public final class DefaultWarmRegistry implements WarmRegistry {
     }
 
     /**
-     * Publish this declaration. A builder must declare a loader or a trigger; the format goes
-     * through the plan-time registry, so a namespace an annotation already declared keeps the
-     * annotation's facts and a conflicting request fails here rather than at freeze.
+     * Publish this declaration. A builder must declare a loader or a trigger; the physical prefix
+     * comes from the namespace's configured format.
      *
-     * @throws IllegalStateException when the builder declares neither a loader nor a trigger, or
-     *                               contradicts an annotation-declared format
+     * @throws IllegalStateException when the builder declares neither a loader nor a trigger
      */
     @Override
     @SuppressWarnings("unchecked")
@@ -172,13 +161,13 @@ public final class DefaultWarmRegistry implements WarmRegistry {
         // unsupported key type here names the declaration instead of failing on the first warm key.
         KeyEncoding.ScalarType.require(keyType);
       }
-      KeyEncoding encoding = keys.registerProgrammatic(name, format);
+      KeyEncoding encoding = keys.encodingOf(name);
       CacheLoader<String, Object> adapted =
         loader == null
           ? null
           : raw
             ? (CacheLoader<String, Object>) loader
-            : adaptTyped(encoding.singleDecoder(keyType), keyType, loader);
+            : adaptTyped(keyType, encoding.singleDecoder(keyType), loader);
       policies.registerProgrammaticNamespace(encoding.physicalPrefix(), prewarm, keepWarm, adapted);
       pending.remove(this);
     }
@@ -188,14 +177,14 @@ public final class DefaultWarmRegistry implements WarmRegistry {
      * a physical key and nothing else — no invocation, no caller — so the decoder is the inverse
      * of the namespace's encoder and a key of another shape is not this method's key.
      *
-     * @param decoder  the namespace's single-argument decoder
      * @param keyType  the declared logical key type
+     * @param decoder  the namespace's single-argument decoder
      * @param delegate the typed loader
      * @return the physical-key loader
      */
     private static <K> CacheLoader<String, Object> adaptTyped(
-      KeyEncoding.Decoder decoder,
       Class<K> keyType,
+      KeyEncoding.Decoder decoder,
       CacheLoader<K, Object> delegate
     ) {
       Class<?> boxedKeyType = ClassUtils.resolvePrimitiveIfNecessary(keyType);

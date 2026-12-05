@@ -42,9 +42,9 @@ import org.jspecify.annotations.Nullable;
 public final class TimeSource {
 
   private static final long NANOS_PER_MILLI = 1_000_000L;
-  private static final long TICK_MS = 5L;
-  private static final long RESTART_BACKOFF_MS = 1_000L;
   private static final long STOP_JOIN_TIMEOUT_MS = 200L;
+  private static final long RESTART_BACKOFF_MS = 1_000L;
+  private static final long TICK_MS = 5L;
 
   /**
    * Largest forward wall-clock jump (beyond elapsed monotonic time) adopted verbatim; larger leaps
@@ -124,10 +124,9 @@ public final class TimeSource {
    * Advances the stopped-state floor for one read and publishes it.
    *
    * <p>The budget is measured from the shared anchor and applied through
-   * {@link #advanceRawFloor}, which caps a jump at twice the elapsed time. Without both, every
-   * concurrent caller compared the wall clock against the same stale floor and each published its
-   * own 2x step, so sixteen threads produced a 32x ramp — and a floor written by one caller could
-   * sit below the one another caller had just published, moving the clock backwards.
+   * {@link #advanceRawFloor}, capping any jump at twice the elapsed time and publishing only via
+   * CAS so concurrent callers share one slew ramp without moving the clock backwards (design
+   * decisions: review hardening).
    *
    * @param cached the stopped encoding read before this call, {@code ~rawFloor}
    * @return a positive wall-clock reading, never below the previous floor
@@ -143,15 +142,15 @@ public final class TimeSource {
       if (nextFloor <= rawFloor) {
         return Math.max(1L, rawFloor + wallOffsetMs);
       }
-      if (CURRENT_MILLIS.compareAndSet(cached, ~nextFloor)) {
+      long witness = (long) CURRENT_MILLIS.compareAndExchange(cached, ~nextFloor);
+      if (witness == cached) {
         lastFallbackNanos.compareAndSet(prevNanos, nowNanos);
         return Math.max(1L, nextFloor + wallOffsetMs);
       }
-      long latest = currentMillis;
-      if (latest > 0L) {
-        return latest;
+      if (witness > 0L) {
+        return witness;
       }
-      cached = latest;
+      cached = witness;
     }
   }
 
@@ -430,7 +429,13 @@ public final class TimeSource {
     return cached > 0L ? cached - wallOffsetMs : ~cached;
   }
 
-  /** Publishes the positive running state under the class monitor. */
+  /**
+   * Publishes the positive running state under the class monitor.
+   *
+   * <p>Publication uses a compare-and-set loop that only raises the cached floor, so it never
+   * overwrites a higher floor published concurrently by a fallback read (design decisions: version
+   * stamps).
+   */
   @GuardedBy("TimeSource.class")
   @SuppressWarnings("all")
   private static void publishRunning() {
@@ -438,16 +443,49 @@ public final class TimeSource {
     long prevNanos = lastFallbackNanos.getAndSet(nowNanos);
     long elapsedMs = Math.max(0L, (nowNanos - prevNanos) / NANOS_PER_MILLI);
     long nextFloor = advanceRawFloor(rawFloor(currentMillis), System.currentTimeMillis(), elapsedMs);
-    currentMillis = Math.max(1L, nextFloor + wallOffsetMs);
+    publishFloorAtLeast(nextFloor);
   }
 
-  /** Publishes the bitwise-complemented stopped state while preserving the raw monotonic floor. */
+  /**
+   * Publishes the bitwise-complemented stopped state while preserving the raw monotonic floor.
+   *
+   * <p>Only the value actually observed is transformed, so a fallback read that published a larger
+   * floor in between is retried instead of overwritten. Lowering a stopped floor would let the next
+   * read hand out a timestamp below one already returned.
+   */
   @GuardedBy("TimeSource.class")
   @SuppressWarnings("all")
   private static void publishStopped() {
     // Re-anchor before the first fallback read: the stopped interval is not elapsed wall time the
     // slewed floor should be granted.
     lastFallbackNanos.set(System.nanoTime());
-    currentMillis = ~rawFloor(currentMillis);
+    for (;;) {
+      long cached = currentMillis;
+      if (cached < 0L) {
+        return;
+      }
+      if (CURRENT_MILLIS.compareAndSet(cached, ~Math.max(1L, cached - wallOffsetMs))) {
+        return;
+      }
+    }
+  }
+
+  /**
+   * Raises the cached clock to at least {@code floor}, never lowering it.
+   *
+   * @param floor the raw monotonic floor to publish
+   */
+  @SuppressWarnings("all")
+  private static void publishFloorAtLeast(long floor) {
+    for (;;) {
+      long cached = currentMillis;
+      long target = Math.max(1L, Math.max(rawFloor(cached), floor) + wallOffsetMs);
+      if (cached == target) {
+        return;
+      }
+      if (CURRENT_MILLIS.compareAndSet(cached, target)) {
+        return;
+      }
+    }
   }
 }

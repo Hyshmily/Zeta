@@ -29,22 +29,22 @@ import org.junit.jupiter.api.Test;
  */
 class HealthViewAdaptiveTimeoutTest {
 
-  private static WorkerHealthRecord recordAt(long now, boolean ready) {
-    return new WorkerHealthRecord("w1", 1L, now, ready);
+  private static WorkerHealthRecord recordAt(long now) {
+    return new WorkerHealthRecord("w1", 1L, now);
   }
 
   @Test
   @DisplayName("estimator: steady 1s heartbeats collapse to the floor clamp, jitter widens, the ceiling holds")
   void estimator_convergesAndClamps() {
     long now = 1_000_000L;
-    WorkerHealthRecord record = recordAt(now, true);
+    WorkerHealthRecord record = recordAt(now);
     assertThat(record.effectiveTimeoutMs(10_000, 1))
       .as("no estimate before warm-up: the static window stands")
       .isEqualTo(10_000);
 
     for (int i = 0; i < WorkerHealthRecord.WARMUP_SAMPLES; i++) {
       now += 1_000L;
-      record.onHeartbeatSample(now, true, 10_000L);
+      record.onHeartbeatSample(now, 10_000L);
     }
     assertThat(record.effectiveTimeoutMs(10_000, 1)).as("warm-up publishes the estimate").isBetween(1_000L, 3_000L);
     // SRTT ≈ 1000, RTTVAR decays onto its 200 ms floor → 1800 → clamped to floor.
@@ -54,7 +54,7 @@ class HealthViewAdaptiveTimeoutTest {
     // must widen with observed variance instead of pinning the floor.
     for (int i = 0; i < 8; i++) {
       now += 6_000L;
-      record.onHeartbeatSample(now, true, 10_000L);
+      record.onHeartbeatSample(now, 10_000L);
     }
     assertThat(record.effectiveTimeoutMs(10_000, 3_000)).isGreaterThan(3_000);
 
@@ -62,7 +62,7 @@ class HealthViewAdaptiveTimeoutTest {
     // ignored, so recovery does not pin the adaptive window at the ceiling.
     for (int i = 0; i < 50; i++) {
       now += 60_000L;
-      record.onHeartbeatSample(now, true, 10_000L);
+      record.onHeartbeatSample(now, 10_000L);
     }
     assertThat(record.effectiveTimeoutMs(10_000, 3_000)).isBetween(3_000L, 10_000L);
   }
@@ -71,9 +71,9 @@ class HealthViewAdaptiveTimeoutTest {
   @DisplayName("estimator: non-positive deltas (out-of-order arrival) are ignored")
   void estimator_ignoresNonPositiveDeltas() {
     long now = 1_000_000L;
-    WorkerHealthRecord record = recordAt(now, true);
-    record.onHeartbeatSample(now, true, 10_000L);
-    record.onHeartbeatSample(now, true, 10_000L);
+    WorkerHealthRecord record = recordAt(now);
+    record.onHeartbeatSample(now, 10_000L);
+    record.onHeartbeatSample(now, 10_000L);
     // Only one real sample: still below warm-up, so the static window is returned.
     assertThat(record.effectiveTimeoutMs(10_000, 1)).isEqualTo(10_000);
     // Fill the warm-up with the same delta: the rejected samples must not have skewed it,
@@ -81,7 +81,7 @@ class HealthViewAdaptiveTimeoutTest {
     // deviation) instead of drifting toward the bogus deltas.
     for (int i = 0; i < WorkerHealthRecord.WARMUP_SAMPLES; i++) {
       now += 1_000L;
-      record.onHeartbeatSample(now, true, 10_000L);
+      record.onHeartbeatSample(now, 10_000L);
     }
     assertThat(record.effectiveTimeoutMs(Long.MAX_VALUE, 1)).isBetween(1_000L, 3_000L);
   }
@@ -90,10 +90,10 @@ class HealthViewAdaptiveTimeoutTest {
   @DisplayName("record: static window until warm-up, adaptive after, static again when disabled")
   void record_effectiveTimeoutFollowsWarmupAndSwitch() {
     long now = 1_000_000L;
-    WorkerHealthRecord record = recordAt(now, true);
+    WorkerHealthRecord record = recordAt(now);
     for (int i = 0; i < 3; i++) {
       now += 1_000L;
-      record.onHeartbeatSample(now, true, 10_000L);
+      record.onHeartbeatSample(now, 10_000L);
     }
     assertThat(record.effectiveTimeoutMs(10_000, 3_000))
       .as("below warm-up the static window applies")
@@ -101,7 +101,7 @@ class HealthViewAdaptiveTimeoutTest {
 
     for (int i = 0; i < 6; i++) {
       now += 1_000L;
-      record.onHeartbeatSample(now, true, 10_000L);
+      record.onHeartbeatSample(now, 10_000L);
     }
     assertThat(record.effectiveTimeoutMs(10_000, 3_000))
       .as("warmed up: clamped estimate, not the flat window")
@@ -117,17 +117,17 @@ class HealthViewAdaptiveTimeoutTest {
   )
   void record_isAliveUsesAdaptiveWindow() {
     long now = 2_000_000L;
-    WorkerHealthRecord record = recordAt(now, true);
+    WorkerHealthRecord record = recordAt(now);
     for (int i = 0; i < 9; i++) {
       now += 1_000L;
-      record.onHeartbeatSample(now, true, 10_000L);
+      record.onHeartbeatSample(now, 10_000L);
     }
 
-    record.onHeartbeatSample(now - 3_500L, true, 10_000L);
+    record.onHeartbeatSample(now - 3_500L, 10_000L);
     assertThat(record.isAlive(now, 10_000, 3_000)).as("evidence older than the adaptive floor is dead").isFalse();
     assertThat(record.isAlive(now, 10_000, 0)).as("the same evidence is well inside the static window").isTrue();
 
-    record.onHeartbeatSample(now - 2_000L, true, 10_000L);
+    record.onHeartbeatSample(now - 2_000L, 10_000L);
     assertThat(record.isAlive(now, 10_000, 3_000)).isTrue();
   }
 }

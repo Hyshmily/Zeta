@@ -41,7 +41,7 @@ public record ResolvedNamespacePolicy(
     YAML_OVERRIDE,
     /** A {@link ZetaWarmConfigurer} registration. */
     PROGRAMMATIC,
-    /** A {@code @ZetaConfig}/{@code @ZetaCached} declaration. */
+    /** A {@code @ZetaCached} declaration. */
     ANNOTATION,
     /** The global {@code zeta.local.warm.*} default. */
     GLOBAL,

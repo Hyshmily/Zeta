@@ -22,11 +22,9 @@ import java.util.function.Function;
  * The startup-only namespace registry handed to {@link ZetaWarmConfigurer}.
  *
  * <p>One namespace has one identity: its cache name. The physical prefix is derived from the
- * resolved {@link KeyFormat}, so a caller never writes {@code '\u0000'} or {@code ':'}. A
- * namespace that is also declared by an annotation keeps the annotation's format and key type;
- * this registry cannot change either. Omitting {@link NamespaceRegistration#format(KeyFormat)}
- * therefore inherits the annotation's format, and the global default only applies to a namespace
- * no annotation declared.
+ * configured {@link KeyFormat}, so a caller never writes {@code '\u0000'} or {@code ':'}. The
+ * format is not declared here: it is fixed by {@code zeta.local.key-formats} before any bean is
+ * proxied, so this registry and the annotations cannot disagree about it.
  */
 public interface WarmRegistry {
   /**
@@ -57,15 +55,6 @@ public interface WarmRegistry {
 
   /** One namespace declaration. */
   interface NamespaceRegistration<K> {
-    /**
-     * Set the physical key format. It is rejected when the namespace is annotation-owned and
-     * already resolved to another format.
-     *
-     * @param format the format
-     * @return this builder
-     */
-    NamespaceRegistration<K> format(KeyFormat format);
-
     /**
      * Bind a stateless loader. The same loader serves prewarm, keep-warm and a peer REFRESH.
      *

@@ -22,7 +22,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
@@ -50,9 +49,9 @@ public class EntryLifecycle {
 
   private final Cache<String, CacheEntry> caffeineCache;
   private final ZetaProperties.CacheConfig cacheConfig;
-  private final TtlPolicy ttlPolicy;
   private final Object watermarkLock = new Object();
   private final Cache<String, Long> invalidatedAt;
+  private final TtlPolicy ttlPolicy;
   private volatile ClearWatermarks watermarks = ClearWatermarks.EMPTY;
 
   /**
@@ -134,16 +133,8 @@ public class EntryLifecycle {
     if (version <= 0L) {
       return invalidatedAt.getIfPresent(key) != null;
     }
-    ClearWatermarks snapshot = watermarks;
-    if (version <= snapshot.clearStamp()) {
+    if (watermarks.coversPrefix(key, version)) {
       return true;
-    }
-    if (version <= snapshot.maxPrefixStamp()) {
-      for (Map.Entry<String, Long> mark : snapshot.prefixes().entrySet()) {
-        if (version <= mark.getValue() && key.startsWith(mark.getKey())) {
-          return true;
-        }
-      }
     }
     Long tombstone = invalidatedAt.getIfPresent(key);
     return tombstone != null && version <= tombstone;
@@ -172,6 +163,41 @@ public class EntryLifecycle {
   }
 
   /**
+   * Returns the table-wide clear watermark this node has applied, whichever path recorded it — a
+   * local {@code clear()} or a peer {@code INVALIDATE_ALL}.
+   *
+   * <p>Readers that need to decide whether an incoming clear is already covered must ask here
+   * rather than keep a second copy of the stamp: a locally applied clear that never reached the
+   * sync receiver would leave a private counter behind, and a delayed peer clear at or below the
+   * local watermark would then sweep and kill flights a second time.
+   *
+   * @return the applied full-clear stamp, or {@code 0} when no full clear has been applied
+   */
+  public long clearStamp() {
+    return watermarks.clearStamp();
+  }
+
+  /**
+   * Whether a prefix clear at {@code version} is already covered by a recorded watermark — the same
+   * namespace, or a wider prefix that contains it.
+   *
+   * <p>A covering prefix is not an edge case: {@code app:} cleared at v10 already refused every
+   * write a delayed {@code app:users:} clear at v9 would refuse. Answering from the exact prefix
+   * alone admitted the late event, which then swept the table and killed SingleFlight loads that
+   * started after the covering clear — a duplicate removal paid for with a full scan.
+   *
+   * @param prefix  the non-null namespace-complete prefix of the incoming clear
+   * @param version its effective local stamp
+   * @return {@code true} when a recorded watermark already covers the clear
+   */
+  public boolean isPrefixClearCovered(String prefix, long version) {
+    if (prefix.isEmpty() || version <= 0L) {
+      return false;
+    }
+    return watermarks.coversPrefix(prefix, version);
+  }
+
+  /**
    * Records a table-wide clear: every write stamped at or below {@code clearStamp} is refused from
    * now on, whichever key it targets.
    *
@@ -191,13 +217,13 @@ public class EntryLifecycle {
       if (clearStamp <= snapshot.clearStamp()) {
         return;
       }
-      Map<String, Long> current = snapshot.prefixes();
+      Map<String, PrefixMark> current = snapshot.prefixes();
       if (current.isEmpty() || clearStamp >= snapshot.maxPrefixStamp()) {
         watermarks = ClearWatermarks.tableOnly(clearStamp);
         return;
       }
-      Map<String, Long> pruned = new HashMap<>(current);
-      if (!pruned.values().removeIf(stamp -> stamp <= clearStamp)) {
+      Map<String, PrefixMark> pruned = new HashMap<>(current);
+      if (!pruned.values().removeIf(mark -> mark.stamp() <= clearStamp)) {
         watermarks = new ClearWatermarks(clearStamp, current, snapshot.maxPrefixStamp());
         return;
       }
@@ -214,16 +240,16 @@ public class EntryLifecycle {
    * cap the live set folds into the table-wide watermark at the highest stamp involved, a safe
    * over-approximation.
    *
-   * @param prefix     the namespace-complete prefix
+   * @param prefix     the non-null namespace-complete prefix
    * @param clearStamp the clear stamp ({@code <= 0} records nothing)
    */
   public void recordPrefixClear(String prefix, long clearStamp) {
     ClearWatermarks snapshot = watermarks;
-    if (prefix == null || prefix.isEmpty() || clearStamp <= snapshot.clearStamp()) {
+    if (prefix.isEmpty() || clearStamp <= snapshot.clearStamp()) {
       return;
     }
-    Long prev = snapshot.prefixes().get(prefix);
-    if (prev != null && prev >= clearStamp) {
+    PrefixMark prev = snapshot.prefixes().get(prefix);
+    if (prev != null && prev.stamp() >= clearStamp) {
       return;
     }
     recordPrefixClears(Map.of(prefix, clearStamp));
@@ -243,19 +269,19 @@ public class EntryLifecycle {
     synchronized (watermarkLock) {
       ClearWatermarks snapshot = watermarks;
       long tableWatermark = snapshot.clearStamp();
-      Map<String, Long> previous = snapshot.prefixes();
-      Map<String, Long> updated = new HashMap<>(previous);
-      boolean changed = updated.values().removeIf(stamp -> stamp <= tableWatermark);
+      Map<String, PrefixMark> previous = snapshot.prefixes();
+      Map<String, PrefixMark> updated = new HashMap<>(previous);
+      boolean changed = updated.values().removeIf(mark -> mark.stamp() <= tableWatermark);
       changed |= mergePrefixClears(updated, clears, tableWatermark);
       if (!changed) {
         return;
       }
 
       if (updated.size() > MAX_PREFIX_WATERMARKS) {
-        pruneExpiredPrefixes(updated, previous, clears, tableWatermark);
+        pruneExpiredPrefixes(updated);
         if (updated.size() > MAX_PREFIX_WATERMARKS) {
-          long foldStamp = maxStamp(updated.values(), tableWatermark);
-          watermarks = ClearWatermarks.tableOnly(Math.max(tableWatermark, foldStamp));
+          long foldStamp = highestStamp(updated.values(), tableWatermark);
+          watermarks = ClearWatermarks.tableOnly(foldStamp);
           log.debug(
             "Prefix clear watermarks saturated at {} with {} still live; folding into the table-wide watermark at stamp {}",
             MAX_PREFIX_WATERMARKS,
@@ -313,69 +339,66 @@ public class EntryLifecycle {
    * already covered by {@code tableWatermark}, and non-advancing stamps.
    *
    * @param target         the mutable prefix map being updated
-   * @param clears         the incoming batch of prefix clears
+   * @param clears         the incoming batch of prefix clears (non-null keys and values)
    * @param tableWatermark the current table-wide clear watermark
    * @return {@code true} if at least one entry in {@code target} was inserted or advanced
    */
-  private static boolean mergePrefixClears(Map<String, Long> target, Map<String, Long> clears, long tableWatermark) {
+  private static boolean mergePrefixClears(
+    Map<String, PrefixMark> target,
+    Map<String, Long> clears,
+    long tableWatermark
+  ) {
     boolean changed = false;
+    long recordedAtMonoMs = TimeSource.monotonicMillis();
     for (Map.Entry<String, Long> clear : clears.entrySet()) {
       String prefix = clear.getKey();
-      Long clearStamp = clear.getValue();
-      if (prefix == null || prefix.isEmpty() || clearStamp == null || clearStamp <= tableWatermark) {
+      long clearStamp = clear.getValue();
+      if (prefix.isEmpty() || clearStamp <= tableWatermark) {
         continue;
       }
-      Long existing = target.get(prefix);
-      if (existing != null && existing >= clearStamp) {
+      PrefixMark existing = target.get(prefix);
+      if (existing != null && existing.stamp() >= clearStamp) {
         continue;
       }
-      target.put(prefix, clearStamp);
+      // The arrival time, not the stamp's own wall-clock timestamp, is what ages a watermark out: a
+      // peer whose clock lags by more than the tombstone window would otherwise arrive already
+      // "expired" and lose a clear that in-flight reads still have to honour.
+      target.put(prefix, new PrefixMark(clearStamp, recordedAtMonoMs));
       changed = true;
     }
     return changed;
   }
 
   /**
-   * Removes prefix watermarks older than the tombstone TTL window, preserving any entries that were
-   * freshly inserted or advanced by the current {@code clears} batch.
+   * Removes prefix watermarks whose tombstone window has passed, measured from the moment this node
+   * recorded them.
    *
-   * @param updated        the candidate prefix map exceeding {@link #MAX_PREFIX_WATERMARKS}
-   * @param previous       the prefix map prior to this batch
-   * @param clears         the current batch of prefix clears
-   * @param tableWatermark the current table-wide clear watermark
+   * <p>The age is the local monotonic time since arrival, never a comparison between the local wall
+   * clock and the stamp's own timestamp: stamps come from whichever node issued the clear, so a peer
+   * running behind by the tombstone window looked permanently expired, and a local NTP step forward
+   * expired every live watermark at once. Either way an in-flight read from before the clear would
+   * land afterwards with nothing left to refuse it, and the deleted key came back for a full TTL.
+   *
+   * @param updated the candidate prefix map exceeding {@link #MAX_PREFIX_WATERMARKS}
    */
-  private void pruneExpiredPrefixes(
-    Map<String, Long> updated,
-    Map<String, Long> previous,
-    Map<String, Long> clears,
-    long tableWatermark
-  ) {
-    long expireAtMs = TimeSource.currentTimeMillis() - TimeUnit.SECONDS.toMillis(cacheConfig.getTombstoneTtlSeconds());
-    updated
-      .entrySet()
-      .removeIf(mark -> {
-        Long recorded = clears.get(mark.getKey());
-        boolean recordedHere =
-          recorded != null && recorded > tableWatermark && recorded > previous.getOrDefault(mark.getKey(), 0L);
-        return !recordedHere && StampClock.timestampOf(mark.getValue()) <= expireAtMs;
-      });
+  private void pruneExpiredPrefixes(Map<String, PrefixMark> updated) {
+    long nowMonoMs = TimeSource.monotonicMillis();
+    long ttlMs = TimeUnit.SECONDS.toMillis(cacheConfig.getTombstoneTtlSeconds());
+    updated.entrySet().removeIf(entry -> nowMonoMs - entry.getValue().recordedAtMonoMs() >= ttlMs);
   }
 
   /**
-   * Returns the maximum stamp in {@code stamps}, or {@code defaultValue} if the collection is empty.
+   * Returns the maximum watermark stamp in {@code marks}, or {@code defaultValue} if none exist.
    *
-   * @param stamps       the stamps to inspect
-   * @param defaultValue the fallback value when {@code stamps} is empty
+   * @param marks        the watermarks to inspect
+   * @param defaultValue the fallback value when {@code marks} is empty
    * @return the maximum stamp value
    */
-  private static long maxStamp(Collection<Long> stamps, long defaultValue) {
-    if (stamps.isEmpty()) {
-      return defaultValue;
-    }
-    long max = Long.MIN_VALUE;
-    for (Long stamp : stamps) {
-      if (stamp > max) {
-        max = stamp;
+  private static long highestStamp(Collection<PrefixMark> marks, long defaultValue) {
+    long max = defaultValue;
+    for (PrefixMark mark : marks) {
+      if (mark.stamp() > max) {
+        max = mark.stamp();
       }
     }
     return max;
@@ -388,7 +411,7 @@ public class EntryLifecycle {
    * @param prefixes       immutable map of live prefix watermarks strictly greater than {@code clearStamp}
    * @param maxPrefixStamp highest stamp present in {@code prefixes}, or {@code 0} when empty
    */
-  private record ClearWatermarks(long clearStamp, Map<String, Long> prefixes, long maxPrefixStamp) {
+  private record ClearWatermarks(long clearStamp, Map<String, PrefixMark> prefixes, long maxPrefixStamp) {
     static final ClearWatermarks EMPTY = new ClearWatermarks(0L, Map.of(), 0L);
 
     /**
@@ -408,11 +431,43 @@ public class EntryLifecycle {
      * @param prefixes   the live prefix watermarks
      * @return the immutable {@link ClearWatermarks} snapshot
      */
-    private static ClearWatermarks of(long clearStamp, Map<String, Long> prefixes) {
+    private static ClearWatermarks of(long clearStamp, Map<String, PrefixMark> prefixes) {
       if (prefixes.isEmpty()) {
         return tableOnly(clearStamp);
       }
-      return new ClearWatermarks(clearStamp, Map.copyOf(prefixes), maxStamp(prefixes.values(), 0L));
+      return new ClearWatermarks(clearStamp, Map.copyOf(prefixes), highestStamp(prefixes.values(), 0L));
+    }
+
+    /**
+     * Returns whether {@code version} is covered by the table-wide clear stamp or any matching
+     * prefix watermark in this snapshot.
+     *
+     * @param keyOrPrefix the key or prefix to match against stored prefix watermarks
+     * @param version     the positive stamp to test
+     * @return {@code true} when this snapshot covers {@code version} for {@code keyOrPrefix}
+     */
+    private boolean coversPrefix(String keyOrPrefix, long version) {
+      if (version <= clearStamp) {
+        return true;
+      }
+      if (version > maxPrefixStamp) {
+        return false;
+      }
+      for (Map.Entry<String, PrefixMark> mark : prefixes.entrySet()) {
+        if (version <= mark.getValue().stamp() && keyOrPrefix.startsWith(mark.getKey())) {
+          return true;
+        }
+      }
+      return false;
     }
   }
+
+  /**
+   * One live prefix watermark: the stamp that refuses older writes, and the local monotonic instant
+   * this node recorded it (which is what its tombstone window is aged against).
+   *
+   * @param stamp            the clear stamp writes must outrank
+   * @param recordedAtMonoMs local monotonic arrival time
+   */
+  private record PrefixMark(long stamp, long recordedAtMonoMs) {}
 }

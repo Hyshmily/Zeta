@@ -134,11 +134,73 @@ class HeavyKeeperTest {
   }
 
   /**
+   * Eviction must exchange on the count the admission scan read, not on a fresh read of the victim.
+   * A member raised lock-free between the scan and the eviction is hotter than the newcomer, so the
+   * admission has to give up instead of expelling the set's hottest key.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  void eviction_shouldFailWhenTheVictimNoLongerHoldsTheScannedCount() throws Exception {
+    keeper = new HeavyKeeper(2, WIDTH, DEPTH, DECAY, MIN_COUNT, 10_000, 3, false);
+    keeper.addDirect("weak", 50);
+    keeper.addDirect("strong", 500);
+
+    Field membersField = HeavyKeeper.class.getDeclaredField("members");
+    membersField.setAccessible(true);
+    Map<String, Object> members = (Map<String, Object>) membersField.get(keeper);
+    Object victim = members.get("weak");
+
+    Method evict = HeavyKeeper.class.getDeclaredMethod(
+      "tryEvictMinAndPut",
+      String.class,
+      long.class,
+      long.class,
+      victim.getClass(),
+      long.class
+    );
+    evict.setAccessible(true);
+
+    // The scan saw 10 for the victim, but the node was raised to 50 before the eviction ran.
+    assertThat(evict.invoke(keeper, "newcomer", 100L, 1L, victim, 10L))
+      .as("a victim that moved past the scanned count must not be evicted")
+      .isNull();
+    assertThat(keeper.contains("weak")).isTrue();
+    assertThat(keeper.contains("newcomer")).isFalse();
+
+    // The count the scan did read is the one the exchange accepts.
+    assertThat(evict.invoke(keeper, "newcomer", 100L, 1L, victim, 50L)).isEqualTo("weak");
+    assertThat(keeper.contains("weak")).isFalse();
+    assertThat(keeper.contains("newcomer")).isTrue();
+  }
+
+  /**
+   * The raise deadband may not skip the write that lifts a member back over the eviction floor:
+   * a stored count below {@code expelBelowCount} is exactly what the next decay sweep drops, so a
+   * raise that crosses the floor has to land even when it is smaller than the deadband.
+   */
+  @Test
+  void raise_shouldWriteWhenTheDeadbandWouldLeaveTheMemberBelowTheEvictionFloor() throws Exception {
+    keeper = new HeavyKeeper(2, WIDTH, DEPTH, DECAY, 100, 10_000, 3, false);
+    Class<?> nodeType = Class.forName(HeavyKeeper.class.getName() + "$Node");
+    var constructor = nodeType.getDeclaredConstructor(String.class, long.class, long.class);
+    constructor.setAccessible(true);
+    Object node = constructor.newInstance("half-decayed", 60L, 1L);
+
+    Field countField = nodeType.getDeclaredField("count");
+    countField.setAccessible(true);
+    Method raise = HeavyKeeper.class.getDeclaredMethod("raiseCount", nodeType, int.class);
+    raise.setAccessible(true);
+
+    // 60 -> 70 is below the 16-unit deadband, and 60 is far above minMemberCount.
+    assertThat(raise.invoke(keeper, node, 70)).isEqualTo(true);
+    assertThat((int) countField.get(node)).as("the raise must cross the floor, not be skipped").isEqualTo(70);
+  }
+
+  /**
    * Verifies that keys added with a add below the minimum threshold are not promoted to hot.
    */
   @Test
-  void add_Direct_keysBelowMinCountShouldNotBeHot() {
-    keeper = new HeavyKeeper(TOP_K, WIDTH, DEPTH, DECAY, 100, 10_000, 3, false);
+  void add_Direct_keysBelowMinCountShouldNotBeHot() {    keeper = new HeavyKeeper(TOP_K, WIDTH, DEPTH, DECAY, 100, 10_000, 3, false);
     AddResult result = keeper.addDirect("lowFreqKey", 1);
     assertThat(result.isHotKey()).isFalse();
     assertThat(result.expelledKey()).isNull();

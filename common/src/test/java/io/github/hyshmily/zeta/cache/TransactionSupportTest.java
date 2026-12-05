@@ -19,6 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.cache.cachesupport.TransactionSupport;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -266,6 +268,97 @@ class TransactionSupportTest {
       assertThat(executed).isTrue();
     } finally {
       TransactionSynchronizationManager.clear();
+    }
+  }
+
+  /**
+   * A {@code REQUIRES_NEW} that runs with {@code SYNCHRONIZATION_NEVER} from inside an
+   * {@code afterCommit} callback has no synchronization list — the same observable state as a
+   * committed transaction during {@code afterCompletion}. Treating the missing list as "still the
+   * committed transaction's work" let the nested transaction inherit that answer: its uncommitted
+   * rows looked committed, so a load could be shared with a follower and stored in L1.
+   */
+  @Test
+  void aSynchronizationFreeTransactionInsideAfterCommitIsStillReadWrite() {
+    TransactionSynchronizationManager.initSynchronization();
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      AtomicBoolean readWrite = new AtomicBoolean();
+      AtomicBoolean deferred = new AtomicBoolean(true);
+      TransactionSupport.run(false, () -> {
+        // What REQUIRES_NEW + SYNCHRONIZATION_NEVER does to the thread: this transaction's list is
+        // suspended, and the new transaction installs none.
+        TransactionSynchronizationManager.clearSynchronization();
+        readWrite.set(TransactionSupport.isReadWriteTransactionActive());
+        deferred.set(TransactionSupport.isDeferred(false));
+      });
+
+      TransactionSynchronizationManager.getSynchronizations().forEach(TransactionSynchronization::afterCommit);
+
+      assertThat(readWrite).as("the nested transaction's writes are uncommitted").isTrue();
+      assertThat(deferred).as("no list exists to register a callback on").isFalse();
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
+
+  /**
+   * spring-tx is optional while this class sits on the L1 write path of every deployment: a gateway
+   * or a Redis-only HTTP service that joins no transaction never has it, and must still be able to
+   * put, invalidate and refresh. Loading the class in a loader that hides
+   * {@code org.springframework.transaction} reproduces that class path exactly.
+   */
+  @Test
+  void theWritePathWorksWithoutSpringTxOnTheClassPath() throws Exception {
+    URL location = TransactionSupport.class.getProtectionDomain().getCodeSource().getLocation();
+    try (
+      URLClassLoader isolated = new HiddenTransactionLoader(
+        new URL[] { location },
+        TransactionSupport.class.getClassLoader()
+      )
+    ) {
+      Class<?> support = Class.forName(TransactionSupport.class.getName(), true, isolated);
+      assertThat(support).as("the isolated loader must define its own copy").isNotSameAs(TransactionSupport.class);
+
+      AtomicBoolean executed = new AtomicBoolean();
+      support.getMethod("run", boolean.class, Runnable.class).invoke(null, false, (Runnable) () -> executed.set(true));
+      assertThat(executed).isTrue();
+      assertThat(support.getMethod("isDeferred", boolean.class).invoke(null, false)).isEqualTo(false);
+      assertThat(support.getMethod("isReadWriteTransactionActive").invoke(null)).isEqualTo(false);
+    }
+  }
+
+  /** A loader that reproduces a deployment without the optional {@code spring-tx} artifact. */
+  private static final class HiddenTransactionLoader extends URLClassLoader {
+
+    HiddenTransactionLoader(URL[] urls, ClassLoader parent) {
+      super(urls, parent);
+    }
+
+    @Override
+    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+      if (name.startsWith("org.springframework.transaction.")) {
+        throw new ClassNotFoundException(name);
+      }
+      if (isOwned(name)) {
+        synchronized (getClassLoadingLock(name)) {
+          Class<?> loaded = findLoadedClass(name);
+          if (loaded == null) {
+            loaded = findClass(name);
+          }
+          if (resolve) {
+            resolveClass(loaded);
+          }
+          return loaded;
+        }
+      }
+      return super.loadClass(name, resolve);
+    }
+
+    /** The facade and its nested bridges must all come from this loader, or the nesting mixes. */
+    private static boolean isOwned(String name) {
+      String support = TransactionSupport.class.getName();
+      return name.equals(support) || name.startsWith(support + "$");
     }
   }
 }

@@ -189,10 +189,9 @@ public interface HotKeyContext {
    * keep-warm trigger accepts the key. Arming spends no load and records no access: it only
    * schedules the renewal that will later reload the value before its deadline.
    *
-   * <p>This is the explicit form of what a HOT used to do behind {@code prewarmIfAbsent()}: call it
-   * on a resident key to start the renewal cycle, and skip it for a key this instance does not
-   * serve. A key that is already armed stays armed; the call returns {@code true} without
-   * resetting the renewal deadline.
+   * <p>Call this on a resident key to start the renewal cycle, and skip it for a key this instance
+   * does not serve (design decisions: api surface). A key that is already armed stays armed; the
+   * call returns {@code true} without resetting the renewal deadline.
    *
    * @return {@code true} when a renewal task is armed for the key after the call; {@code false} when
    *         the key is not resident, the namespace declares no loader, its keep-warm trigger is

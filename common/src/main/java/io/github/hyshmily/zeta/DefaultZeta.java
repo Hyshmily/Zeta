@@ -75,6 +75,7 @@ public class DefaultZeta implements Zeta {
   private final @Nullable TopK appTopK;
 
   /** Shared administrative views; all are stateless projections. */
+  private final Zeta.WarmPolicies warmPoliciesView = new WarmPoliciesView();
   private final Zeta.DetectorAdmin detectorAdmin = new DetectorView();
   private final Zeta.UnsafeAdmin unsafeAdmin = new UnsafeView();
 
@@ -85,10 +86,10 @@ public class DefaultZeta implements Zeta {
    * the common pool. The pool is shared and never shut down here.
    */
   private final @Nullable Executor refreshExecutor;
+
   private final @Nullable NamespacePolicyRegistry policies;
   private final @Nullable NamespaceKeys namespaceKeys;
   private final @Nullable HeatView heatView;
-  private final Zeta.WarmPolicies warmPoliciesView = new WarmPoliciesView();
 
   /**
    * Creates the facade with the plan-time namespace format registry.
@@ -371,8 +372,8 @@ public class DefaultZeta implements Zeta {
     // the first failure after the fan-out settles. The injected refresh pool keeps this off the
     // JVM-global common pool; its admission policy owns back-pressure.
     Executor executor = refreshExecutor != null ? refreshExecutor : ForkJoinPool.commonPool();
-    Queue<Throwable> failures = new ConcurrentLinkedQueue<>();
     List<CompletableFuture<Void>> futures = new ArrayList<>(validated.size());
+    Queue<Throwable> failures = new ConcurrentLinkedQueue<>();
     try {
       for (Map.Entry<String, Supplier<?>> entry : validated) {
         try {
@@ -421,18 +422,19 @@ public class DefaultZeta implements Zeta {
     // All tasks have settled, so the queue is quiescent: poll the first and build
     // the identity set only when a second failure actually needs it.
     Throwable first = failures.poll();
-    if (first != null) {
-      if (!failures.isEmpty()) {
-        Set<Throwable> attached = Collections.newSetFromMap(new IdentityHashMap<>());
-        attached.add(first);
-        for (Throwable next : failures) {
-          if (attached.add(next)) {
-            attachSuppressed(first, next);
-          }
+    if (first == null) {
+      return;
+    }
+    if (!failures.isEmpty()) {
+      Set<Throwable> attached = Collections.newSetFromMap(new IdentityHashMap<>());
+      attached.add(first);
+      for (Throwable next : failures) {
+        if (attached.add(next)) {
+          attachSuppressed(first, next);
         }
       }
-      rethrow(first);
     }
+    rethrow(first);
   }
 
   /**

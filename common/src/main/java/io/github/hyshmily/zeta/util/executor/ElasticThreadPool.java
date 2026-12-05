@@ -317,7 +317,7 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
    * The send pool uses this on context shutdown: its queued tasks are already-committed peer
    * broadcasts, and an immediate {@link #shutdownNow()} would discard them after the business
    * transaction committed — widening the other nodes' stale window for no reason. The budget is
-   * short enough not to delay shutdown on a wedged broker.
+   * short enough not to delay shutdown on a wedged stream.
    *
    * <p>An interrupt during the await forces the stop and restores the caller's interrupt flag.
    */
