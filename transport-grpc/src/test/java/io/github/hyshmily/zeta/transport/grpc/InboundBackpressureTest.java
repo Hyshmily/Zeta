@@ -25,6 +25,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientCalls;
+import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -61,7 +62,11 @@ class InboundBackpressureTest {
       });
       server.start();
 
-      ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.port()).usePlaintext().build();
+      ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.port())
+        .usePlaintext()
+        // The uplink is gated on the tenant it names, so this channel names the one the server serves.
+        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "instance-1")))
+        .build();
       try {
         ClientCallStreamObserver<WireFrame> uplink = uplink(channel);
         uplink.onNext(frame(1));

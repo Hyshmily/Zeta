@@ -45,6 +45,14 @@ class FixedWorkerDiscoveryTest {
       .hasMessageContaining("host:port");
   }
 
+  /** The port range is the endpoint's contract, and a configured address still reaches it. */
+  @Test
+  void rejectsAnAddressWhosePortIsOutOfRange() {
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of(worker("127.0.0.1:70000"))))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("port out of range");
+  }
+
   private static TransportProperties.Worker worker(String address) {
     TransportProperties.Worker worker = new TransportProperties.Worker();
     worker.setNodeId("worker-1");

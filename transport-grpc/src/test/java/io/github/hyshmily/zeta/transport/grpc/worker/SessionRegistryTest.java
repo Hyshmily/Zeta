@@ -24,12 +24,14 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import org.junit.jupiter.api.Test;
 
 /**
  * Tests for the per-session outbound bounds and the single-writer drain: a slow or stalled reader
  * must lose frames rather than grow the Worker's heap, both the frame count and the payload bytes
- * must be enforced, and an offering thread must never write on behalf of a session with a backlog.
+ * must be enforced, an offering thread must never write on behalf of a session with a backlog, and
+ * the greeting a session opens with must precede everything broadcast to it.
  */
 class SessionRegistryTest {
 
@@ -39,7 +41,7 @@ class SessionRegistryTest {
   void aStalledStreamQueuesUpToTheFrameBoundThenDrops() {
     SessionRegistry registry = new SessionRegistry();
     FakeObserver observer = new FakeObserver(false);
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 3, 1024 * 1024, DIRECT);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 3, 1024 * 1024, DIRECT);
 
     for (int i = 0; i < 3; i++) {
       assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isTrue();
@@ -54,7 +56,7 @@ class SessionRegistryTest {
     SessionRegistry registry = new SessionRegistry();
     FakeObserver observer = new FakeObserver(false);
     // 2 KiB of room: one 1 KiB frame fits twice, the third would exceed the bound.
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 256, 2 * 1024, DIRECT);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 256, 2 * 1024, DIRECT);
 
     assertThat(session.offer(frame(WireFrame.TAG_SYNC, 1024))).isTrue();
     assertThat(session.offer(frame(WireFrame.TAG_SYNC, 1024))).isTrue();
@@ -66,7 +68,7 @@ class SessionRegistryTest {
   void drainingReleasesTheByteBudgetItWrote() {
     FakeObserver observer = new FakeObserver(false);
     SessionRegistry registry = new SessionRegistry();
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 256, 2 * 1024, DIRECT);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 256, 2 * 1024, DIRECT);
     session.offer(frame(WireFrame.TAG_SYNC, 1024));
     session.offer(frame(WireFrame.TAG_SYNC, 1024));
 
@@ -82,7 +84,7 @@ class SessionRegistryTest {
   @Test
   void aReadyStreamIsWrittenWithoutQueueing() {
     FakeObserver observer = new FakeObserver(true);
-    SessionRegistry.Session session = new SessionRegistry().open(hello("app-1"), observer, 1, 1024, DIRECT);
+    SessionRegistry.Session session = new SessionRegistry().open(hello("app-1"), observer, null, 1, 1024, DIRECT);
 
     assertThat(session.offer(frame(WireFrame.TAG_DECISION, 16))).isTrue();
     assertThat(observer.sent).hasSize(1);
@@ -98,7 +100,7 @@ class SessionRegistryTest {
     ManualExecutor executor = new ManualExecutor();
     FakeObserver observer = new FakeObserver(false);
     SessionRegistry registry = new SessionRegistry();
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 64, 1 << 20, executor);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 64, 1 << 20, executor);
 
     assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isTrue();
     observer.ready = true;
@@ -119,7 +121,7 @@ class SessionRegistryTest {
     ManualExecutor executor = new ManualExecutor();
     FakeObserver observer = new FakeObserver(false);
     SessionRegistry registry = new SessionRegistry();
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 256, 1 << 20, executor);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 256, 1 << 20, executor);
     for (int i = 0; i < 40; i++) {
       session.offer(frame(WireFrame.TAG_DECISION, 8));
     }
@@ -146,7 +148,7 @@ class SessionRegistryTest {
   void aCloseDuringAWriteCompletesOnlyAfterTheDrainReleasesTheWriter() {
     FakeObserver observer = new FakeObserver(true);
     SessionRegistry registry = new SessionRegistry();
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 8, 1024, DIRECT);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 8, 1024, DIRECT);
     observer.onWrite = session::close;
 
     assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isTrue();
@@ -156,13 +158,93 @@ class SessionRegistryTest {
     assertThat(registry.size()).isZero();
   }
 
+  /**
+   * The greeting a session opens with is queued before the session is published, so a decision
+   * broadcast in the same instant lands behind it instead of overtaking a heartbeat the App has not
+   * recorded yet.
+   */
+  @Test
+  void theGreetingIsWrittenBeforeAnyFrameBroadcastToTheSession() {
+    FakeObserver observer = new FakeObserver(false);
+    SessionRegistry registry = new SessionRegistry();
+    WireFrame greeting = frame(WireFrame.TAG_HEARTBEAT, 4);
+    registry.open(hello("app-1"), observer, greeting, 8, 1024, DIRECT);
+
+    assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isEqualTo(1);
+
+    observer.ready = true;
+    observer.fireReady();
+
+    assertThat(observer.sent)
+      .extracting(WireFrame::tag)
+      .containsExactly(WireFrame.TAG_HEARTBEAT, WireFrame.TAG_DECISION);
+  }
+
+  /** A full control queue counts the broadcast as dropped; the greeting it was queued behind survives. */
+  @Test
+  void aFullQueueDropsTheBroadcastButNeverTheGreeting() {
+    FakeObserver observer = new FakeObserver(false);
+    SessionRegistry registry = new SessionRegistry();
+    WireFrame greeting = frame(WireFrame.TAG_HEARTBEAT, 4);
+    registry.open(hello("app-1"), observer, greeting, 1, 1024, DIRECT);
+
+    assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isZero();
+    assertThat(registry.dropped()).isEqualTo(1);
+
+    observer.ready = true;
+    observer.fireReady();
+
+    assertThat(observer.sent).extracting(WireFrame::tag).containsExactly(WireFrame.TAG_HEARTBEAT);
+  }
+
+  /** A drain pool that refuses the task must fail the offer: the frame is gone, not sent. */
+  @Test
+  void anOfferWhoseDrainIsRefusedReportsTheFrameLost() {
+    Executor refusing = command -> {
+      throw new RejectedExecutionException("pool shut down");
+    };
+    FakeObserver observer = new FakeObserver(false);
+    SessionRegistry registry = new SessionRegistry();
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 8, 1024, refusing);
+
+    assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isTrue();
+
+    observer.ready = true;
+    assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isFalse();
+    assertThat(observer.sent).isEmpty();
+    assertThat(registry.size()).isZero();
+  }
+
+  /** The readiness callback hands the backlog to the drain pool; it never writes on its own thread. */
+  @Test
+  void onReadyDrainsThroughThePoolNotTheCallbackThread() {
+    ManualExecutor executor = new ManualExecutor();
+    FakeObserver observer = new FakeObserver(false);
+    SessionRegistry registry = new SessionRegistry();
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 8, 1024, executor);
+    session.offer(frame(WireFrame.TAG_DECISION, 8));
+    executor.runAll();
+    assertThat(executor.size()).isZero();
+
+    observer.ready = true;
+    observer.fireReady();
+
+    assertThat(observer.sent).isEmpty();
+    assertThat(executor.size()).isEqualTo(1);
+
+    executor.runAll();
+
+    assertThat(observer.sent).hasSize(1);
+    assertThat(session.pending()).isZero();
+  }
+
   @Test
   void broadcastDropsOnlyForTheStalledSessionAndCountsIt() {
     SessionRegistry registry = new SessionRegistry();
     FakeObserver stalled = new FakeObserver(false);
     FakeObserver healthy = new FakeObserver(true);
-    registry.open(hello("app-1"), stalled, 1, 1024, DIRECT);
-    registry.open(hello("app-1", "app-2"), healthy, 1, 1024, DIRECT);
+    registry.open(hello("app-1"), stalled, null, 1, 1024, DIRECT);
+    registry.open(hello("app-1", "app-2"), healthy, null, 1, 1024, DIRECT);
 
     assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isEqualTo(2);
     assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isEqualTo(1);
@@ -175,7 +257,7 @@ class SessionRegistryTest {
   void closingASessionReleasesItsQueueAndUnregistersIt() {
     SessionRegistry registry = new SessionRegistry();
     FakeObserver observer = new FakeObserver(false);
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 8, 1024, DIRECT);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 8, 1024, DIRECT);
     session.offer(frame(WireFrame.TAG_DECISION, 8));
 
     session.close();
@@ -192,6 +274,7 @@ class SessionRegistryTest {
     SessionRegistry.Session first = registry.open(
       hello("app-1", "instance-1"),
       new FakeObserver(true),
+      null,
       8,
       1024,
       DIRECT
@@ -199,6 +282,7 @@ class SessionRegistryTest {
     SessionRegistry.Session replacement = registry.open(
       hello("app-1", "instance-1"),
       new FakeObserver(true),
+      null,
       8,
       1024,
       DIRECT
@@ -217,7 +301,7 @@ class SessionRegistryTest {
   void aSyncFloodCannotDisplaceControlFramesAndControlDrainsFirst() {
     SessionRegistry registry = new SessionRegistry();
     FakeObserver observer = new FakeObserver(false);
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 2, 2048, DIRECT);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 2, 2048, DIRECT);
 
     // Fill the sync queue's frame bound, then show that the control plane still accepts a
     // decision and a heartbeat and is written before the queued sync frames.
@@ -241,11 +325,23 @@ class SessionRegistryTest {
     SessionRegistry registry = new SessionRegistry();
     FakeObserver observer = new FakeObserver(true);
     observer.failWrites = true;
-    registry.open(hello("app-1"), observer, 8, 1024, DIRECT);
+    registry.open(hello("app-1"), observer, null, 8, 1024, DIRECT);
 
     assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isZero();
     assertThat(registry.dropped()).isEqualTo(1);
     assertThat(registry.size()).isZero();
+  }
+
+  /** A cancelled call accepts nothing; a write to it must be reported as lost, not counted as sent. */
+  @Test
+  void aCancelledCallRefusesTheWriteItWouldSwallow() {
+    FakeObserver observer = new FakeObserver(true);
+    observer.cancelled = true;
+    SessionRegistry registry = new SessionRegistry();
+    registry.open(hello("app-1"), observer, null, 8, 1024, DIRECT);
+
+    assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isZero();
+    assertThat(observer.sent).isEmpty();
   }
 
   @Test
@@ -254,7 +350,7 @@ class SessionRegistryTest {
     FakeObserver observer = new FakeObserver(true);
     observer.cancelOnHandlerSet = true;
 
-    registry.open(hello("app-1"), observer, 8, 1024, DIRECT);
+    registry.open(hello("app-1"), observer, null, 8, 1024, DIRECT);
 
     assertThat(registry.size()).isZero();
     assertThat(registry.opened()).isZero();
@@ -266,7 +362,7 @@ class SessionRegistryTest {
     SessionRegistry registry = new SessionRegistry();
     registry.closeAll();
 
-    SessionRegistry.Session session = registry.open(hello("app-1"), new FakeObserver(true), 8, 1024, DIRECT);
+    SessionRegistry.Session session = registry.open(hello("app-1"), new FakeObserver(true), null, 8, 1024, DIRECT);
 
     assertThat(session.isClosed()).isTrue();
     assertThat(registry.size()).isZero();
@@ -279,8 +375,8 @@ class SessionRegistryTest {
     SessionRegistry registry = new SessionRegistry();
     FakeObserver first = new FakeObserver(true);
     FakeObserver second = new FakeObserver(true);
-    registry.open(hello("app-1", "instance-1"), first, 8, 1024, DIRECT);
-    registry.open(hello("app-2", "instance-2"), second, 8, 1024, DIRECT);
+    registry.open(hello("app-1", "instance-1"), first, null, 8, 1024, DIRECT);
+    registry.open(hello("app-2", "instance-2"), second, null, 8, 1024, DIRECT);
 
     registry.closeAll();
 
@@ -294,9 +390,8 @@ class SessionRegistryTest {
   /**
    * A close that lands while the drain writes its last budgeted frame is delegated to the drain
    * (the drain owns the writer token, and {@code onCompleted} may not race an in-flight
-   * {@code onNext}). The budget-exhausted exit therefore has to claim the completion itself:
-   * leaving through that branch with only the token cleared left the session registered forever,
-   * and every shutdown then waited out the server's whole termination grace period.
+   * {@code onNext}), so the budget-exhausted exit has to claim the completion itself: leaving
+   * through that branch with only the token cleared leaves the session registered forever.
    */
   @Test
   void aCloseDuringTheLastBudgetedFrameStillCompletesTheStream() {
@@ -305,7 +400,7 @@ class SessionRegistryTest {
     // A backlog that exactly fills one scheduled pass, so the write that closes the session is the
     // one that exhausts the budget.
     int budget = 64;
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, budget, 1 << 20, DIRECT);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, budget, 1 << 20, DIRECT);
     for (int i = 0; i < budget; i++) {
       assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isTrue();
     }
@@ -334,7 +429,7 @@ class SessionRegistryTest {
     ManualExecutor executor = new ManualExecutor();
     FakeObserver observer = new FakeObserver(false);
     SessionRegistry registry = new SessionRegistry();
-    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 64, 1 << 20, executor);
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, null, 64, 1 << 20, executor);
 
     for (int i = 0; i < 8; i++) {
       assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isTrue();
@@ -392,6 +487,7 @@ class SessionRegistryTest {
 
     private final List<WireFrame> sent = new ArrayList<>();
     private boolean ready;
+    private boolean cancelled;
     private boolean failWrites;
     private boolean cancelOnHandlerSet;
     private boolean completed;
@@ -431,7 +527,7 @@ class SessionRegistryTest {
 
     @Override
     public boolean isCancelled() {
-      return false;
+      return cancelled;
     }
 
     @Override

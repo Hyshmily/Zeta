@@ -23,6 +23,8 @@ import java.util.HashMap;
 import java.util.Hashtable;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 import javax.naming.Context;
 import javax.naming.NamingException;
 import javax.naming.directory.Attribute;
@@ -45,11 +47,31 @@ import org.jspecify.annotations.Nullable;
  * extra dependency, only the cluster's DNS.
  *
  * <p>A resolution failure returns an empty list rather than throwing: the caller keeps the live
- * streams, so a DNS blip cannot close half the topology. The same applies to an empty answer.
+ * streams, so a DNS blip cannot close half the topology. The same applies to an empty answer, which
+ * is what a cold start or a scaled-to-zero Service looks like.
  */
 @Internal
 @Slf4j
 public final class DnsWorkerDiscovery implements WorkerDiscovery {
+
+  /** SRV rdata is whitespace-separated; the pattern is compiled once, not per record. */
+  private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+
+  /** The bounded JNDI environment: a broken resolver must not hold a refresh thread for its default. */
+  private static final Map<String, String> JNDI_ENV = Map.of(
+    Context.INITIAL_CONTEXT_FACTORY,
+    "com.sun.jndi.dns.DnsContextFactory",
+    Context.PROVIDER_URL,
+    "dns:",
+    "com.sun.jndi.dns.timeout.initial",
+    "2000",
+    "com.sun.jndi.dns.timeout.retries",
+    "2"
+  );
+
+  private static final String[] SRV = { "SRV" };
+
+  private final AtomicBoolean failureLogged = new AtomicBoolean();
 
   private final String portName;
   private final String service;
@@ -91,13 +113,21 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     try {
       records = lookup.lookup("_" + portName + "._tcp." + service);
     } catch (RuntimeException e) {
-      log.warn("Worker SRV lookup for {} failed; keeping the live streams", service, e);
+      // One WARN per outage: the cold-start retry runs every second, and a resolver that stays down
+      // would otherwise write the same stack trace on every attempt.
+      if (failureLogged.compareAndSet(false, true)) {
+        log.warn("Worker SRV lookup for {} failed; keeping the live streams", service, e);
+      } else {
+        log.debug("Worker SRV lookup for {} still failing", service, e);
+      }
       return List.of();
     }
     if (records.isEmpty()) {
+      log.debug("No SRV records for {} yet", service);
       return List.of();
     }
 
+    failureLogged.set(false);
     // One endpoint per node id: a repeated SRV target is the same pod announced twice, not two pods.
     Map<String, WorkerEndpoint> byNodeId = new HashMap<>(CollectionSizing.capacity(records.size()));
     for (String record : records) {
@@ -118,7 +148,7 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
    * @return the endpoint, or {@code null} when the record is malformed (skipped, not fatal)
    */
   private static @Nullable WorkerEndpoint parse(String record) {
-    String[] parts = record.trim().split("\\s+");
+    String[] parts = WHITESPACE.split(record.trim());
     if (parts.length != 4) {
       log.debug("Skipping malformed SRV record: {}", record);
       return null;
@@ -159,23 +189,11 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
   }
 
   private static List<String> jndiLookup(String name) {
-    // Bound the lookup: a broken resolver must not hold the App's startup or a scheduled refresh
-    // thread for JNDI's multi-attempt default timeout.
-    Map<String, String> env = Map.of(
-      Context.INITIAL_CONTEXT_FACTORY,
-      "com.sun.jndi.dns.DnsContextFactory",
-      Context.PROVIDER_URL,
-      "dns:",
-      "com.sun.jndi.dns.timeout.initial",
-      "2000",
-      "com.sun.jndi.dns.timeout.retries",
-      "2"
-    );
     DirContext context = null;
     try {
-      context = new InitialDirContext(new Hashtable<>(env));
-      Attributes attributes = context.getAttributes(name, new String[] { "SRV" });
-      Attribute srv = attributes.get("SRV");
+      context = new InitialDirContext(new Hashtable<>(JNDI_ENV));
+      Attributes attributes = context.getAttributes(name, SRV);
+      Attribute srv = attributes.get(SRV[0]);
       if (srv == null) {
         return List.of();
       }

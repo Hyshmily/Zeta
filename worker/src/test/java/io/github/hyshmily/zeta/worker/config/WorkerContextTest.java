@@ -144,14 +144,14 @@ class WorkerContextTest {
       assertThat(dispatcher.getPhase()).isLessThan(cooling.getPhase());
       assertThat(cooling.getPhase()).isLessThan(endpoint.getPhase());
 
-      server.sessions().open(hello("instance-1"), first, 8, 1024, Runnable::run);
+      server.sessions().open(hello("instance-1"), first, null, 8, 1024, Runnable::run);
 
       endpoint.stop();
 
       // The registry is untouched by the endpoint's own stop: a session it already holds stays
       // writable, which is what the drain behind this step still needs.
       assertThat(first.completed).as("stop() completed a downlink the drain still writes to").isFalse();
-      server.sessions().open(hello("instance-2"), second, 8, 1024, Runnable::run);
+      server.sessions().open(hello("instance-2"), second, null, 8, 1024, Runnable::run);
       assertThat(second.completed).isFalse();
       assertThat(server.sessions().size()).isEqualTo(2);
     });

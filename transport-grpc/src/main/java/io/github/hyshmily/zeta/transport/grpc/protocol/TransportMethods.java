@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.transport.wire.ByteWriter;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.Drainable;
 import io.grpc.KnownLength;
+import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -27,30 +28,53 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 
 /**
  * The two RPCs of the transport, hand-declared so the module needs no protobuf compiler: a
  * client-streaming {@link #UPLINK} that carries reports and cache-sync frames up, and a
  * server-streaming {@link #DOWNLINK} that carries decisions and heartbeats down.
  *
- * <p>Splitting the directions into two HTTP/2 streams is what keeps a report batch from delaying a
- * HOT decision: the downlink stream has its own flow-control window and its own frame queue.
- *
  * <p>The message type is the plane-neutral {@link WireFrame}: gRPC moves one already-encoded frame
  * and never inspects it, so all layout knowledge stays in
  * {@link io.github.hyshmily.zeta.transport.wire.WireCodec}.
  *
- * <p>{@code Hello} is the downlink handshake. It names the tenant and the instance, so a session
- * exists before the first decision is routed to it.
+ * <p>Both directions name the tenant. The downlink carries it in the {@code Hello} message it sends;
+ * the uplink carries it in the call metadata {@link #handshakeHeaders}, which the Worker reads in
+ * {@code startCall} — before the first message is granted, so an App that names the wrong tenant is
+ * refused without a frame ever being deframed for it.
+ *
+ * <p>The metadata values travel as {@code -bin} headers so any legal {@code zeta.app-name} — UTF-8,
+ * spaces, punctuation — survives the wire unchanged.
  */
 public final class TransportMethods {
 
   /**
-   * Fully-qualified gRPC service name. The {@code v5} segment makes a mixed-version peer fail with
+   * Fully-qualified gRPC service name. The {@code v6} segment makes a mixed-version peer fail with
    * {@code UNIMPLEMENTED} instead of connecting and then feeding its frames to a decoder that reads
-   * a different layout; both ends of a deployment must carry the same service name.
+   * a different layout, or to an endpoint that expects the uplink handshake; both ends of a
+   * deployment must carry the same service name.
    */
-  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v5.Transport";
+  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v6.Transport";
+
+  /** UTF-8 transport for the handshake metadata: a binary header carries the string as raw bytes. */
+  private static final Metadata.BinaryMarshaller<String> UTF8 = new Metadata.BinaryMarshaller<>() {
+    @Override
+    public byte[] toBytes(String value) {
+      return value.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public String parseBytes(byte[] serialized) {
+      return new String(serialized, StandardCharsets.UTF_8);
+    }
+  };
+
+  /** The sender's {@code zeta.app-name}, as call metadata. */
+  public static final Metadata.Key<String> APP_NAME = Metadata.Key.of("x-zeta-app-name-bin", UTF8);
+
+  /** The sender's instance id, as call metadata. */
+  public static final Metadata.Key<String> INSTANCE_ID = Metadata.Key.of("x-zeta-instance-id-bin", UTF8);
 
   /** Handshake ceiling: two short strings, so a larger message is a malformed peer. */
   private static final int HELLO_MAX_BYTES = 4 * 1024;
@@ -61,7 +85,10 @@ public final class TransportMethods {
   /** Chunk size for a stream that cannot report its length up front. */
   private static final int READ_CHUNK_BYTES = 8 * 1024;
 
-  /** Reports and cache-sync frames travel App to Worker on this stream. */
+  /**
+   * Reports and cache-sync frames travel App to Worker on this stream, with the tenant named in the
+   * call metadata.
+   */
   public static final MethodDescriptor<WireFrame, Ack> UPLINK = MethodDescriptor.<WireFrame, Ack>newBuilder()
     .setType(MethodDescriptor.MethodType.CLIENT_STREAMING)
     .setFullMethodName(MethodDescriptor.generateFullMethodName(SERVICE, "Uplink"))
@@ -78,6 +105,23 @@ public final class TransportMethods {
     .build();
 
   private TransportMethods() {}
+
+  /**
+   * Builds the metadata every call this App opens carries: the tenant and the instance id.
+   *
+   * <p>The Worker reads it in {@code startCall} for the uplink; the downlink repeats the same two
+   * values in its {@code Hello} message, which is the one message that names the session.
+   *
+   * @param appName    the tenant key this App serves
+   * @param instanceId this App instance's stable id
+   * @return fresh headers, safe to merge into one call's metadata
+   */
+  public static Metadata handshakeHeaders(String appName, String instanceId) {
+    Metadata headers = new Metadata();
+    headers.put(APP_NAME, appName);
+    headers.put(INSTANCE_ID, instanceId);
+    return headers;
+  }
 
   /**
    * The downlink handshake: which tenant, and which App instance within it.
@@ -159,8 +203,8 @@ public final class TransportMethods {
    * Reads one whole gRPC message into a single array, bounded by the protocol's own ceiling.
    *
    * <p>A length-reporting stream allocates exactly its declared length, which is why the ceiling is
-   * checked before the allocation. A stream that cannot report its length is read in fixed chunks
-   * and stopped at the ceiling instead of buffering an unbounded message.
+   * checked before the allocation. A stream that cannot report its length is read in chunks no wider
+   * than the remaining ceiling, and stopped at the ceiling instead of buffering an unbounded message.
    *
    * @param stream   the message stream
    * @param maxBytes the protocol's ceiling for this message type
@@ -188,7 +232,8 @@ public final class TransportMethods {
       }
 
       ByteArrayOutputStream out = new ByteArrayOutputStream();
-      byte[] chunk = new byte[READ_CHUNK_BYTES];
+      byte[] chunk = new byte[Math.min(READ_CHUNK_BYTES, maxBytes)];
+
       int total = 0;
       for (;;) {
         int read = stream.read(chunk);

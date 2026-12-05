@@ -35,6 +35,7 @@ import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -78,6 +79,7 @@ public class GrpcAppTransportConfiguration {
    * @return the dispatcher, unresolved until the last singleton is ready
    */
   @Bean
+  @SuppressWarnings("all")
   DownlinkDispatcher grpcDownlinkDispatcher(
     ObjectProvider<WorkerListener> listeners,
     ObjectProvider<CacheSyncListener> syncListeners,
@@ -192,16 +194,27 @@ public class GrpcAppTransportConfiguration {
   /**
    * Builds the endpoint source the deployment selected.
    *
-   * <p>The static list is validated at startup: a malformed address is a configuration error and
-   * must fail the context. The DNS source is validated the same way for its required service name,
-   * while the records themselves are read on a cadence because they can change while the App runs.
+   * <p>A static list is validated at startup, and an empty one is a configuration error: the
+   * deployment named static discovery, so it is the list — not a resolver — that decides the
+   * topology, and an empty list would open no stream and log nothing while the cluster plane looked
+   * wired. The DNS source is validated the same way for its required service name, while the records
+   * themselves are read on a cadence because they can change while the App runs.
    *
    * @param transport the bound transport settings
    * @return the discovery the links follow
    */
   private static WorkerDiscovery discovery(TransportProperties transport) {
     return switch (transport.getDiscovery()) {
-      case STATIC -> new FixedWorkerDiscovery(transport.getWorkers());
+      case STATIC -> {
+        if (transport.getWorkers().isEmpty()) {
+          throw new IllegalStateException(
+            "zeta.transport.discovery is static but zeta.transport.workers[] is empty. " +
+              "List the Workers as node-id plus host:port, or set zeta.transport.discovery=dns " +
+              "and name the headless Service under zeta.transport.dns.service."
+          );
+        }
+        yield new FixedWorkerDiscovery(transport.getWorkers());
+      }
       case DNS -> {
         String service = transport.getDns().getService();
         if (service == null || service.isBlank()) {
@@ -344,14 +357,17 @@ public class GrpcAppTransportConfiguration {
      *
      * <p>The Worker stamps its own {@code zeta.app-name}; a Worker dedicated to another tenant
      * broadcasts on the same streams, and recording it here would make this App's ring count a
-     * Worker that serves none of its keys. An unstamped heartbeat is accepted: a sender that
-     * declares no tenant made no claim to contradict.
+     * Worker that serves none of its keys. A sender that declares no tenant is foreign for the same
+     * reason {@link io.github.hyshmily.zeta.transport.AppIsolationFilter} treats one as foreign: an
+     * unlabelled frame cannot be proven to belong to this tenant, and accepting it would let a peer
+     * that omits the header bypass isolation. An App that declares no tenant of its own keeps
+     * isolation off and records every heartbeat.
      *
      * @param sender the heartbeat's application name, or {@code null}
      * @return {@code true} when the heartbeat may be recorded in this App's health view
      */
     private boolean servesThisApp(@Nullable String sender) {
-      return sender == null || appName == null || appName.equals(sender);
+      return appName == null || appName.equals(sender);
     }
   }
 }

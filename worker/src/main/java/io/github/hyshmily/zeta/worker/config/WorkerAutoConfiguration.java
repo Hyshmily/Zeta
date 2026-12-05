@@ -45,6 +45,14 @@ import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.HotKeyEndpoint;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -59,15 +67,6 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-
-import java.io.IOException;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Auto-configuration for the standalone hot-key Worker.
@@ -798,17 +797,18 @@ public class WorkerAutoConfiguration {
               log.debug("Dropped sync frame for tenant '{}'; this Worker serves '{}'", tenant, appName);
               return;
             }
-            server.broadcast(appName, frame, route.originInstance());
+            server.broadcast(frame, route.originInstance());
           });
           // A session that just opened knows nothing: a decision broadcast before it connected is
           // gone for good, and the Worker stays on the already-hot fast path for the whole lease. The
-          // heartbeat goes first — a snapshot grant from an incarnation the receiver has not recorded
-          // is dropped as dead — and the snapshot is then produced on the decision drain, so no HOT
-          // can be sent between two chunks of the snapshot that describes it.
-          server.onSessionOpened(session -> {
-            session.send(heartbeat.heartbeatFrame());
-            dispatcher.submitSnapshot(() -> snapshots.publish(session));
-          });
+          // heartbeat is the greeting — queued before the session is reachable, so no live decision
+          // can precede it, and a snapshot grant from an incarnation the receiver has not recorded is
+          // dropped as dead — and the snapshot is then produced on the decision drain, so no HOT can
+          // be sent between two chunks of the snapshot that describes it.
+          server.onSessionOpened(heartbeat::heartbeatFrame, session ->
+            dispatcher.submitSnapshot(() -> snapshots.publish(session))
+          );
+
           try {
             server.start();
           } catch (IOException e) {
@@ -844,19 +844,17 @@ public class WorkerAutoConfiguration {
     }
 
     /**
-     * The outbound frame channel both Worker senders share: one encoded frame in, every session of
-     * the tenant out. A session whose outbound queue is full drops the frame rather than delaying
-     * the other sessions, and the return value tells the producer whether any session accepted it.
+     * The outbound frame channel both Worker senders share: one encoded frame in, every session out.
+     * A session whose outbound queue is full drops the frame rather than delaying the other sessions,
+     * and the return value tells the producer whether any session accepted it.
      *
-     * @param server        the endpoint holding the sessions
-     * @param appProperties the tenant whose sessions receive the frames
+     * @param server the endpoint holding the sessions
      * @return the fan-out channel
      */
     @Bean
     @ConditionalOnMissingBean
-    public FrameSender frameSender(GrpcWorkerServer server, ZetaAppProperties appProperties) {
-      String appName = appProperties.getAppName();
-      return frame -> server.broadcast(appName, frame);
+    public FrameSender frameSender(GrpcWorkerServer server) {
+      return server::broadcast;
     }
   }
 }

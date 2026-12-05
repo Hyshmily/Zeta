@@ -31,12 +31,15 @@ import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientCalls;
+import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -80,7 +83,7 @@ class TransportRoundTripTest {
     WireFrame decision = decision("user:42", DecisionKind.HOT, 7L);
     await("session registered", () -> server.sessions().size() == 1);
 
-    assertThat(server.broadcast("order", decision)).isEqualTo(1);
+    assertThat(server.broadcast(decision)).isEqualTo(1);
     WireFrame delivered = poll(received);
     assertThat(delivered.tag()).isEqualTo(WireFrame.TAG_DECISION);
     assertThat(delivered.bytes()).isEqualTo(decision.bytes());
@@ -123,7 +126,7 @@ class TransportRoundTripTest {
     );
     try {
       await("predecessor displaced", () -> server.sessions().closed() >= 1 && server.sessions().size() == 1);
-      assertThat(server.broadcast("order", decision("k", DecisionKind.COOL, 8L))).isEqualTo(1);
+      assertThat(server.broadcast(decision("k", DecisionKind.COOL, 8L))).isEqualTo(1);
       assertThat(poll(second).tag()).isEqualTo(WireFrame.TAG_DECISION);
     } finally {
       secondTransport.close();
@@ -207,6 +210,89 @@ class TransportRoundTripTest {
     assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(2_000L);
   }
 
+  /**
+   * A peer that never closes its half must not hold the shutdown: the downlink completing is not
+   * something an App behind a partition observes, so the endpoint ends the uplinks itself.
+   */
+  @Test
+  void closingTheServerEndsAnUplinkItsPeerNeverCloses() throws Exception {
+    CountDownLatch delivered = new CountDownLatch(1);
+    server.on(WireFrame.TAG_REPORT, frame -> delivered.countDown());
+    startServer();
+    ManagedChannel channel = uplinkChannel("order", "app-1");
+    try {
+      ClientCallStreamObserver<WireFrame> uplink = openUplink(
+        channel,
+        new StreamObserver<>() {
+          @Override
+          public void onNext(TransportMethods.Ack ack) {}
+
+          @Override
+          public void onError(Throwable t) {}
+
+          @Override
+          public void onCompleted() {}
+        }
+      );
+      uplink.onNext(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 1 }));
+      assertThat(delivered.await(AWAIT_MS, TimeUnit.MILLISECONDS)).isTrue();
+
+      long started = System.nanoTime();
+      server.close();
+
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(2_000L);
+    } finally {
+      channel.shutdownNow();
+    }
+  }
+
+  /**
+   * The uplink is gated on its call metadata, before the flow-control grant that would deframe the
+   * frames a mismatched App sent.
+   */
+  @Test
+  void anUplinkForAnotherTenantIsRejectedBeforeItsFirstFrameReachesAPlane() throws Exception {
+    AtomicInteger delivered = new AtomicInteger();
+    server.on(WireFrame.TAG_REPORT, frame -> delivered.incrementAndGet());
+    startServer();
+    ManagedChannel channel = uplinkChannel("another-app", "app-1");
+    try {
+      CountDownLatch terminated = new CountDownLatch(1);
+      AtomicReference<Throwable> failure = new AtomicReference<>();
+      ClientCallStreamObserver<WireFrame> uplink = openUplink(
+        channel,
+        new StreamObserver<>() {
+          @Override
+          public void onNext(TransportMethods.Ack ack) {}
+
+          @Override
+          public void onError(Throwable t) {
+            failure.set(t);
+            terminated.countDown();
+          }
+
+          @Override
+          public void onCompleted() {
+            terminated.countDown();
+          }
+        }
+      );
+
+      try {
+        uplink.onNext(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 1 }));
+      } catch (RuntimeException e) {
+        // The rejection can land before the frame is even handed to the transport.
+      }
+
+      assertThat(terminated.await(AWAIT_MS, TimeUnit.MILLISECONDS)).isTrue();
+      assertThat(failure.get()).isNotNull();
+      assertThat(Status.fromThrowable(failure.get()).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(delivered.get()).isZero();
+    } finally {
+      channel.shutdownNow();
+    }
+  }
+
   @Test
   void anOversizedFrameIsRefusedWithoutKillingTheStreams() {
     TransportTuning tuning = TransportTuning.defaults().withFrameLimits(1024, 64);
@@ -252,6 +338,24 @@ class TransportRoundTripTest {
       server.port(),
       new TransportMethods.Hello(appName, instanceId),
       sink
+    );
+  }
+
+  /** A bare channel carrying the handshake metadata, for driving one RPC by hand. */
+  private ManagedChannel uplinkChannel(String appName, String instanceId) {
+    return NettyChannelBuilder.forAddress("127.0.0.1", server.port())
+      .usePlaintext()
+      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(appName, instanceId)))
+      .build();
+  }
+
+  private static ClientCallStreamObserver<WireFrame> openUplink(
+    ManagedChannel channel,
+    StreamObserver<TransportMethods.Ack> responses
+  ) {
+    return (ClientCallStreamObserver<WireFrame>) ClientCalls.asyncClientStreamingCall(
+      channel.newCall(TransportMethods.UPLINK, CallOptions.DEFAULT),
+      responses
     );
   }
 

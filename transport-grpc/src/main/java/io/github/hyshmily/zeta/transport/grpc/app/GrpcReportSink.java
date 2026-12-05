@@ -45,6 +45,9 @@ public final class GrpcReportSink implements ReportSink {
   /**
    * Sends one batch to the Worker that owns the key's ring position.
    *
+   * <p>Encoding is the expensive half of a publish — a batch is tens of KiB of keys, counts and
+   * strings — so a stream that cannot take a frame right now refuses before the frame exists.
+   *
    * @param workerNodeId the target Worker's node id
    * @param message      the batch
    * @throws IllegalStateException when this App has no connection to that Worker, or the stream
@@ -56,9 +59,7 @@ public final class GrpcReportSink implements ReportSink {
     if (transport == null) {
       throw new IllegalStateException("no stream to Worker '" + workerNodeId + "'");
     }
-    // Encoding is the expensive half of a publish — a batch is tens of KiB of keys, counts and
-    // strings — so a stream that is already down refuses before the frame exists.
-    if (!transport.isConnected() || !transport.send(WireCodec.encodeReport(message))) {
+    if (!transport.isReady() || !transport.send(WireCodec.encodeReport(message))) {
       throw new IllegalStateException("stream to Worker '" + workerNodeId + "' refused the report");
     }
   }

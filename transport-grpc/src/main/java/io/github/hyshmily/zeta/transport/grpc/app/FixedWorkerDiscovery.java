@@ -37,8 +37,8 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
    *
    * @param workers the configured Workers, each {@code node-id} plus {@code host:port}
    * @throws IllegalArgumentException when an address is not {@code host:port}, an IPv6 literal is
-   *                                  not bracketed, a port is outside {@code 1..65535}, a node id is
-   *                                  blank, or one node id is declared twice
+   *                                  not bracketed, a node id is blank, or one node id is declared
+   *                                  twice
    */
   public FixedWorkerDiscovery(List<TransportProperties.Worker> workers) {
     List<WorkerEndpoint> parsed = new ArrayList<>(workers.size());
@@ -64,17 +64,18 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
   }
 
   /**
-   * Splits and validates one {@code host:port} address in a single pass.
+   * Splits one {@code host:port} address in a single pass.
    *
    * <p>A bare IPv6 literal has more than one colon, so {@code lastIndexOf(':')} would silently take
    * its final group as the port and hand the rest to the resolver as a hostname. Only the bracketed
    * form is accepted for IPv6; the brackets are address syntax, not part of the host the channel
-   * resolver expects.
+   * resolver expects. The port range belongs to {@link WorkerEndpoint}, which is the type that
+   * carries it.
    *
    * @param nodeId  the Worker's routing id
    * @param address the configured address
    * @return the parsed endpoint
-   * @throws IllegalArgumentException when the address is empty, malformed or out of range
+   * @throws IllegalArgumentException when the address is empty or not {@code host:port}
    */
   private static WorkerEndpoint parse(String nodeId, String address) {
     if (address == null || address.isBlank()) {
@@ -98,9 +99,6 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
       port = Integer.parseInt(address.substring(colon + 1));
     } catch (NumberFormatException e) {
       throw new IllegalArgumentException("Worker port is not a number, got: " + address, e);
-    }
-    if (port < 1 || port > 65_535) {
-      throw new IllegalArgumentException("Worker port must be 1..65535, got: " + address);
     }
     return new WorkerEndpoint(nodeId, host, port);
   }

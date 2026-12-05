@@ -23,19 +23,8 @@ import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
+import java.util.*;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -68,11 +57,15 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class GrpcAppLinks implements AutoCloseable {
 
+  /** First retry delay while the topology is still empty; doubles up to the configured cadence. */
+  private static final long COLD_START_MS = 1_000L;
+
   private static final long RETIRE_GRACE_SECONDS = GrpcTransport.SHUTDOWN_GRACE_SECONDS;
 
   private final ConcurrentMap<String, GrpcTransport> byNodeId = new ConcurrentHashMap<>();
   private final ReentrantLock refreshLock = new ReentrantLock();
   private final AtomicBoolean started = new AtomicBoolean();
+  private final AtomicBoolean closed = new AtomicBoolean();
   private final ScheduledExecutorService scheduler;
   private final TransportMethods.Hello hello;
   private final Consumer<WireFrame> downlink;
@@ -84,23 +77,23 @@ public final class GrpcAppLinks implements AutoCloseable {
   /**
    * Transports already detached from {@link #byNodeId} but not yet forced down, so
    * {@link #close()} can reclaim them: a retired channel that no refresh ever revisits must still
-   * be shut down with the links.
+   * be shut down with the links. A retired transport is never re-registered, so this set and
+   * {@link #byNodeId} stay disjoint.
    */
   @GuardedBy("refreshLock")
-  private final Set<GrpcTransport> retiring = ConcurrentHashMap.newKeySet();
+  private final Set<GrpcTransport> retiring = new HashSet<>();
 
   @GuardedBy("refreshLock")
   private final Map<String, WorkerEndpoint> endpoints = new HashMap<>();
 
   /** The connections as of the last refresh that changed them; replaced, never mutated. */
   private volatile GrpcTransport[] snapshot = new GrpcTransport[0];
-  private volatile boolean closed;
 
   /**
    * Opens the links and starts them immediately; {@link #start()} is idempotent.
    *
-   * @param appName   the tenant key sent in the handshake
-   * @param identity  this instance's identity, sent in the handshake
+   * @param appName   the tenant key sent in every handshake
+   * @param identity  this instance's identity, sent in every handshake
    * @param discovery where the Worker endpoints come from
    * @param downlink  receives every frame the Workers push
    * @param tuning    the resolved stream tuning, shared by every link
@@ -119,8 +112,8 @@ public final class GrpcAppLinks implements AutoCloseable {
   /**
    * Opens the links and starts the discovery loop on the given cadence.
    *
-   * @param appName        the tenant key sent in the handshake
-   * @param identity       this instance's identity, sent in the handshake
+   * @param appName        the tenant key sent in every handshake
+   * @param identity       this instance's identity, sent in every handshake
    * @param discovery      where the Worker endpoints come from
    * @param downlink       receives every frame the Workers push
    * @param tuning         the resolved stream tuning, shared by every link
@@ -144,8 +137,8 @@ public final class GrpcAppLinks implements AutoCloseable {
   /**
    * Builds a link container without opening a single channel.
    *
-   * @param appName        the tenant key sent in the handshake
-   * @param identity       this instance's identity, sent in the handshake
+   * @param appName        the tenant key sent in every handshake
+   * @param identity       this instance's identity, sent in every handshake
    * @param discovery      where the Worker endpoints come from
    * @param downlink       receives every frame the Workers push
    * @param tuning         the resolved stream tuning, shared by every link
@@ -164,6 +157,7 @@ public final class GrpcAppLinks implements AutoCloseable {
     return new GrpcAppLinks(appName, identity, discovery, downlink, tuning, refreshMillis);
   }
 
+  /** Every argument is non-null by construction: the only caller resolves them from typed beans. */
   private GrpcAppLinks(
     String appName,
     NodeIdentity identity,
@@ -172,15 +166,11 @@ public final class GrpcAppLinks implements AutoCloseable {
     TransportTuning tuning,
     long refreshMillis
   ) {
-    Objects.requireNonNull(identity, "identity must not be null");
-    this.discovery = Objects.requireNonNull(discovery, "discovery must not be null");
-    this.downlink = Objects.requireNonNull(downlink, "downlink must not be null");
-    this.tuning = Objects.requireNonNull(tuning, "tuning must not be null");
+    this.discovery = discovery;
+    this.downlink = downlink;
+    this.tuning = tuning;
     this.refreshMillis = refreshMillis;
-    this.hello = new TransportMethods.Hello(
-      Objects.requireNonNull(appName, "appName must not be null"),
-      identity.instanceId()
-    );
+    this.hello = new TransportMethods.Hello(appName, identity.instanceId());
     // Two threads when DNS discovery is enabled: a JNDI lookup can block for seconds, and a single
     // thread would freeze every Worker's reconnect timer for that long. A static list needs one.
     this.scheduler = Executors.newScheduledThreadPool(
@@ -201,7 +191,7 @@ public final class GrpcAppLinks implements AutoCloseable {
    * behind. A later call, and a call after {@link #close()}, is ignored.
    */
   public void start() {
-    if (closed || !started.compareAndSet(false, true)) {
+    if (closed.get() || !started.compareAndSet(false, true)) {
       return;
     }
     try {
@@ -211,11 +201,9 @@ public final class GrpcAppLinks implements AutoCloseable {
       throw e;
     }
     if (refreshMillis > 0L) {
-      try {
-        scheduler.scheduleWithFixedDelay(this::refreshQuietly, refreshMillis, refreshMillis, TimeUnit.MILLISECONDS);
-      } catch (RejectedExecutionException e) {
-        // A concurrent close won the race; the maps and the executor are already gone.
-      }
+      // A Worker-less topology is a cold start, not a steady state: the first retry comes at the
+      // cold-start cadence instead of a full refresh interval.
+      scheduleRefresh(byNodeId.isEmpty() ? Math.min(refreshMillis, COLD_START_MS) : refreshMillis);
     }
   }
 
@@ -248,13 +236,13 @@ public final class GrpcAppLinks implements AutoCloseable {
    * <p>The lookup runs before the lock: a resolver timeout must not delay {@link #close()}, which
    * takes the same lock to detach the live transports.
    *
-   * <p>A retired transport is detached under the lock but closed outside it: even a graceful
-   * shutdown of one channel must not hold the lock that the next discovery refresh and every send
-   * consult. {@code beginClose()} is non-blocking; a delayed task forces the channel down if its
-   * streams do not finish within the grace period.
+   * <p>A retired transport is detached and registered for reclamation under the lock, and closed
+   * outside it: even a graceful shutdown of one channel must not hold the lock that the next
+   * discovery refresh and every send consult. {@code beginClose()} is non-blocking; a delayed task
+   * forces the channel down if its streams do not finish within the grace period.
    */
   public void refresh() {
-    if (closed) {
+    if (closed.get()) {
       return;
     }
     // Resolve before taking the lock: a JNDI SRV lookup blocks in the resolver for its initial
@@ -263,7 +251,7 @@ public final class GrpcAppLinks implements AutoCloseable {
     List<WorkerEndpoint> resolved = discovery.resolve();
     if (resolved.isEmpty()) {
       // An empty answer is a transient outage, not a scale-down to zero: keep every live stream.
-      log.warn("Worker discovery returned no endpoints; keeping {} live stream(s)", byNodeId.size());
+      log.debug("Worker discovery returned no endpoints; keeping {} live stream(s)", byNodeId.size());
       return;
     }
     Map<String, WorkerEndpoint> wanted = new HashMap<>(CollectionSizing.capacity(resolved.size()));
@@ -275,7 +263,7 @@ public final class GrpcAppLinks implements AutoCloseable {
     boolean added = false;
     refreshLock.lock();
     try {
-      if (closed) {
+      if (closed.get()) {
         return;
       }
       endpoints
@@ -308,24 +296,48 @@ public final class GrpcAppLinks implements AutoCloseable {
         added = true;
         log.info("Opened stream to Worker {} at {}:{}", endpoint.nodeId(), endpoint.host(), endpoint.port());
       }
-    } finally {
+      if (!retired.isEmpty()) {
+        // Registered before the lock is released, so close() — which takes the same lock to detach
+        // the live transports — either reclaims these or observes them here.
+        retiring.addAll(retired);
+      }
       // Publish a new array only when this pass changed the map: a rotation must never observe a
       // half-applied diff, and a no-op refresh must not allocate.
       if (added || !retired.isEmpty()) {
         snapshot = byNodeId.values().toArray(GrpcTransport[]::new);
       }
+    } finally {
       refreshLock.unlock();
-      // Even a failed connect in this pass must not leak a detached predecessor: closing belongs to
-      // the finally, not to the success path.
-      retire(retired);
     }
+    // Even a failed connect in this pass must not leak a detached predecessor: closing belongs to
+    // this call, not to the success path.
+    retire(retired);
   }
 
-  private void refreshQuietly() {
+  /**
+   * Runs one discovery refresh and schedules the next.
+   *
+   * <p>While the topology is empty the delay doubles from {@link #COLD_START_MS} up to the configured
+   * cadence: an App that starts before its first Worker pod exists reaches the cluster in seconds
+   * instead of spending a whole refresh interval with no connection at all, and a resolver that
+   * keeps returning nothing is asked more and more gently rather than every second.
+   *
+   * @param delayMs the delay this run was scheduled with
+   */
+  private void refreshLoop(long delayMs) {
     try {
       refresh();
     } catch (RuntimeException e) {
-      log.warn("Worker discovery refresh failed; retrying on the next cadence", e);
+      log.warn("Worker discovery refresh failed; retrying", e);
+    }
+    scheduleRefresh(byNodeId.isEmpty() ? Math.min(refreshMillis, delayMs * 2) : refreshMillis);
+  }
+
+  private void scheduleRefresh(long delayMs) {
+    try {
+      scheduler.schedule(() -> refreshLoop(delayMs), delayMs, TimeUnit.MILLISECONDS);
+    } catch (RejectedExecutionException e) {
+      // A concurrent close shut the scheduler down; the maps and the executor are already gone.
     }
   }
 
@@ -342,25 +354,17 @@ public final class GrpcAppLinks implements AutoCloseable {
   }
 
   /**
-   * Detaches and closes a retired transport without blocking the caller.
+   * Detaches and closes transports already removed from the live map, without blocking the caller.
    *
-   * @param retired transports already removed from the live map
+   * @param retired transports already removed from the live map and registered for reclamation
    */
   private void retire(List<GrpcTransport> retired) {
     if (retired.isEmpty()) {
       return;
     }
-
-    refreshLock.lock();
-    try {
-      retiring.addAll(retired);
-    } finally {
-      refreshLock.unlock();
-    }
     for (GrpcTransport transport : retired) {
       transport.beginClose();
     }
-
     try {
       scheduler.schedule(() -> forceCloseRetired(retired), RETIRE_GRACE_SECONDS, TimeUnit.SECONDS);
     } catch (RejectedExecutionException e) {
@@ -388,24 +392,20 @@ public final class GrpcAppLinks implements AutoCloseable {
     return false;
   }
 
-  /** Stops the scheduler and closes every connection under one shared grace period. */
+  /** Stops the scheduler and closes every connection under one shared grace period; idempotent. */
   @Override
   public void close() {
-    closed = true;
+    if (!closed.compareAndSet(false, true)) {
+      return;
+    }
     scheduler.shutdownNow();
     List<GrpcTransport> toClose;
     refreshLock.lock();
-
     try {
       toClose = new ArrayList<>(byNodeId.values());
       // A transport retired by an earlier refresh is no longer in the live map; it is still this
       // container's channel and must be shut down here rather than left to its delayed task.
-      for (GrpcTransport transport : retiring) {
-        if (!byNodeId.containsValue(transport)) {
-          toClose.add(transport);
-        }
-      }
-
+      toClose.addAll(retiring);
       byNodeId.clear();
       retiring.clear();
       endpoints.clear();

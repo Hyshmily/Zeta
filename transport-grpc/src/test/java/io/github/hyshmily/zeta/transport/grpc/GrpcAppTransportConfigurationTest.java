@@ -129,10 +129,7 @@ class GrpcAppTransportConfigurationTest {
         .run(context -> {
           assertThat(context).hasNotFailed();
           await("the downlink session", () -> server.sessions().size() == 1);
-          server.broadcast(
-            "order",
-            WireCodec.encodeSync("order", "peer-1", 1L, SyncType.INVALIDATE, 1L, 7L, "cache-key")
-          );
+          server.broadcast(WireCodec.encodeSync("order", "peer-1", 1L, SyncType.INVALIDATE, 1L, 7L, "cache-key"));
           await("the sync frame", () -> received.get() != null);
           assertThat(
             WireCodec.decodeSync(received.get(), app -> true, "app-1")
