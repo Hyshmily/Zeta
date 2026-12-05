@@ -92,11 +92,16 @@ converged through TTL. What the broker actually provided was a rendezvous, and a
 peer that owns the key provides the same thing with nothing to deploy. Owner: `GrpcTransport`,
 `GrpcWorkerServer`.
 
-**Two HTTP/2 streams per connection, not one.** The uplink carries reports and cache-sync bodies —
-a PUT payload is up to 32 KiB — while the downlink carries HOT/COOL and heartbeats. One shared
-stream would put every decision behind the largest payload in flight, so a burst of writes would
-delay the promotion that the writes just caused. Each direction has its own flow-control window and
-its own frame buffer. Owner: `TransportMethods`.
+**Two HTTP/2 streams per connection, not one.** The uplink carries reports and cache-sync frames;
+the downlink carries decisions, heartbeats and snapshots. The split is not about head-of-line
+blocking — one HTTP/2 stream gives each direction its own window too — it is about the two
+directions having different flow-control policies in kind. The uplink *pulls* a bounded number of
+messages and refuses at the window: its bound is a memory bound, because gRPC deframes each granted
+message before the handler runs. The downlink *queues* under a per-session frame and byte budget and
+drops on overflow: its bound is a loss policy, because a peer that stops reading must not stall the
+fan-out. One call would force one policy on both, and would give a session's lifetime and the
+stateless ingest a single close event. Owner: `TransportMethods`, `SessionRegistry`,
+`GrpcWorkerServer`.
 
 **An App connects to every Worker (N×M).** A decision is emitted by the Worker that owns the key,
 and an App instance keeps its own L1, so any instance may need any Worker's decision. Relaying
@@ -169,9 +174,12 @@ broadcast cheap: the Worker encodes a decision once and `SessionRegistry` offers
 to every session of the tenant, with no per-session copy, re-encode or head-plus-payload merge. The
 downlink handshake is the one message the transport reads instead of forwarding: `Hello` carries the
 tenant and the instance id — together the session key — and nothing else, because a handshake field
-neither side reads is a second contract nobody checks. The gRPC service name carries a `v5` segment,
-so a mixed-version peer fails with `UNIMPLEMENTED` instead of feeding its frames to a decoder that
-reads a different layout. Owner: `WireFrame`, `WireCodec`, `TransportMethods`, `SessionRegistry`.
+neither side reads is a second contract nobody checks. The uplink names the same two values in its
+call metadata rather than in a message, because it has no session to name and its gate has to run
+before the first frame is granted (see *The uplink is gated before its first frame is deframed*). The
+gRPC service name carries a `v6` segment, so a mixed-version peer fails with `UNIMPLEMENTED` instead
+of feeding its frames to a decoder that reads a different layout, or to an endpoint that expects the
+uplink handshake. Owner: `WireFrame`, `WireCodec`, `TransportMethods`, `SessionRegistry`.
 
 **A slow session drops, never blocks, and control outranks sync.** Each session owns two outbound
 queues: control (decisions and heartbeats) bounded by frame count, and sync bounded by frame count
@@ -181,70 +189,119 @@ sync traffic. The byte bound still stops one frame from multiplying by every ses
 frame bound catches a long run of tiny decisions. A peer that stops reading must not stall the funnel
 that serves every other peer. Owner: `SessionRegistry`, `TransportTuning`.
 
-**A stream that is not ready gets no drain task.** The offer queues the frame and returns; the
-`onReady` callback is the only wake-up. Scheduling a drain anyway bought nothing — the task would test
-`isReady`, fail, and exit — while putting one task per broadcast frame onto the executor this session
-shares with every healthy peer's uplink callback. That is how a single App that stopped reading
-degraded the whole Worker: its backlog turned the shared pool into a queue of no-op tasks, and the
-report path of every other App queued behind them. Owner: `SessionRegistry.Session.offer`.
+**A stream that is not ready gets no drain task, and its readiness writes on the drain pool.** The
+offer queues the frame and returns; the `onReady` callback is the only wake-up. Scheduling a drain
+anyway bought nothing — the task would test `isReady`, fail, and exit — while putting one task per
+broadcast frame onto the executor this session shares with every healthy peer's uplink callback.
+That is how a single App that stopped reading degraded the whole Worker: its backlog turned the
+shared pool into a queue of no-op tasks, and the report path of every other App queued behind them.
+The callback that reports readiness claims the single-writer token and hands the backlog to the
+drain pool instead of writing it: many stalled peers recover at once, and draining there would run
+every one of their backlogs on the pool that dispatches inbound frames. Owner:
+`SessionRegistry.Session.resume`.
 
-**A session with a backlog is never written by the broadcaster.** `broadcast` runs on
-`DecisionDispatcher`'s single drain thread, so a write performed there — or a session monitor held
-across a write — prices every peer's delivery at the slowest peer's write speed. `Session.offer`
-therefore only appends the frame under the monitor and claims the single-writer token (`draining`);
-the thread that claims it performs the writes outside the monitor, in batches bounded by a frame
-budget (exactly the frame it was handed inline, 64 on the drain executor), and re-queues itself when
-the budget runs out. An idle session is still drained inline, so the common case costs one `onNext`
-and no thread hand-off — the executor is only involved once a backlog exists. The inline budget is
-one rather than eight because the offering thread is not always the broadcaster: the Worker's
-control-plane thread offers a heartbeat through the same path, and a budget above one let that
-heartbeat write the sync frames queued behind it — up to seven frames of cache invalidation on the
-thread that must keep the membership cadence. The failure this closes is head-of-line
-blocking on the decision funnel: a peer that stalled for a second accumulated a backlog, and the old
-drain held its monitor for the whole backlog while `broadcast` waited behind that monitor, so one
-recovering App delayed decisions for every instance of the tenant. Because writes now happen outside
-the monitor, `close()` cannot call `onCompleted` itself while a write is in flight; it marks the
-session closed and the writer finishes the stream when it observes that flag, which keeps `onNext`
-and `onCompleted` from overlapping on one call. That delegation is a promise the writer has to honour
-on **every** exit that releases the token, including the one taken when the frame budget runs out —
-which is exactly where a close that raced the last budgeted write lands. A budget exit that only
-cleared the token left the closed session in the index and its stream never completed: `onCompleted`
-never ran, deregistration never ran, the tenant kept a dead session, and the server's graceful
-termination waited out its whole five-second deadline on every shutdown. Owner:
+**An idle session is written by its offerer; a session with a backlog is never written by the
+broadcaster.** `broadcast` runs on `DecisionDispatcher`'s single drain thread, so a write performed
+there — or a session monitor held across a write — prices every peer's delivery at the slowest
+peer's write speed. `Session.offer` therefore hands the write to whoever holds the single-writer
+token (`draining`) and never writes a *backlog*: an idle, ready session is written on the offering
+thread with no queue entry at all (two short critical sections, one `isReady`), while anything
+offered to a session that already has frames queued is appended and drained by the pool, in batches
+bounded by a frame budget, re-queued when the budget runs out. The pool budget is 64 and the inline
+one is exactly the frame the caller was handed, because the offering thread is not always the
+broadcaster: the Worker's control-plane thread offers a heartbeat through the same path, and a
+larger inline budget let that heartbeat write the sync frames queued behind it — up to seven frames
+of cache invalidation on the thread that must keep the membership cadence. The failure this closes
+is head-of-line blocking on the decision funnel: a peer that stalled for a second accumulated a
+backlog, and a drain that held its monitor for the whole backlog made `broadcast` wait behind that
+monitor, so one recovering App delayed decisions for every instance of the tenant. Because writes
+happen outside the monitor, `close()` cannot call `onCompleted` itself while a write is in flight;
+it marks the session closed and the writer finishes the stream when it observes that flag, which
+keeps `onNext` and `onCompleted` from overlapping on one call. That delegation is a promise the
+writer honours on **every** exit that releases the token — the refill, the budget exhaustion, and
+the inline write — and a drain pool that refuses the next batch cannot be told apart from a
+delivered one: reporting the offer as queued counted a HOT as `Delivery.SENT` in the broadcaster's
+ledger and kept its seat, so the frame was lost *and* the live HOT it belonged to was suppressed for
+the lease. A refused task now closes the session and fails the offer. Owner:
 `SessionRegistry.Session`.
 
-**A displaced session's close is identity-checked.** The index is one flat `instance -> session` map:
-the endpoint refuses a handshake for any tenant but its own, so a second level would group sessions
-no broadcast can distinguish. A reconnecting instance replaces its predecessor in one bin operation, and deregistration removes only
-the exact session object it belongs to. Keying the index by instance and removing by instance value
-made a late close from the old stream delete the new one: the stream stayed alive at HTTP/2 and the
-Worker never broadcast to it again, so the App kept a healthy connection that received no decision.
-Closing a displaced session also runs outside every map bin lock: its gRPC cancel callback re-enters
-the registry, and a callback under the bin lock could deadlock against a concurrent broadcast's
-session write. Owner: `SessionRegistry`.
+**A displaced session's close is identity-checked.** The index is one flat `instance -> session`
+map: the endpoint refuses a handshake for any tenant but its own, so a second level would group
+sessions no broadcast can distinguish. A reconnecting instance replaces its predecessor in one map
+operation, and deregistration removes only the exact session object it belongs to. Keying the index
+by instance and removing by instance value made a late close from the old stream delete the new one:
+the stream stayed alive at HTTP/2 and the Worker never broadcast to it again, so the App kept a
+healthy connection that received no decision. Closing a displaced session also runs outside
+`registryLock`: its gRPC cancel callback re-enters the registry, and a callback under the index lock
+is a lock-order inversion against the open that holds it while publishing. Owner: `SessionRegistry`.
 
-**A shutdown closes sessions through the bin lock that opens them.** `GrpcWorkerServer.close()` stops
-accepting new streams before it completes the live downlinks, and `SessionRegistry.closeAll()` refuses
-later sessions while the instance bin lock `open()` holds publishes them. The previous
-order completed the sessions first and only then stopped the server, so a downlink accepted in
-between registered a session that nobody completed: `awaitTermination` ran its full five seconds on
-every shutdown and then killed the server. Registration also counts inside the session's own monitor,
-which `Session.close()` takes, so a cancel that lands before the put is counted as neither opened nor
-closed. The old hook incremented `closed` unconditionally while that path skipped `opened`, which
-skewed the two counters for the life of the process, and a cancel inside the check-then-put window
-could leave a session in the index with no live stream behind it. The sweep still starts from a
-key-set copy, and CHM traversal skips a bin whose head is a compute reservation — an instance whose
-first session is being published at that instant. `open` completes that session itself: the
-reservation proves the publish had not landed when the key set was copied, so the flag, written
-before the copy, is already visible to the check that runs after the publish. Owner:
-`GrpcWorkerServer`, `SessionRegistry`.
+**The fan-out walks a published array.** `broadcast` is the Worker's hottest path, and it iterates
+`Session[]`, republished under `registryLock` only when a session opens or closes: no view object,
+no iterator, no empty bin and no allocation per frame, and `size()` reads the same array length
+instead of a second counter that could drift from the index. A `ConcurrentHashMap` view cost an
+iterator per frame and could not be swept safely at shutdown — a bin whose head was still a
+`compute` reservation was skipped, which is why `open` had to complete such a session itself. The
+array removes both: the index is only ever read as a snapshot, and the close path swaps in a shorter
+one. Owner: `SessionRegistry`.
+
+**The fan-out takes no tenant argument.** Both directions refuse a foreign tenant at the handshake —
+the uplink in its metadata, the downlink in `Hello` — and the endpoint serves exactly one, so a
+per-frame tenant comparison could only ever answer "yes"; it compared the tenant on every broadcast
+and returned zero for a mismatch that no session could have caused. `broadcast(frame)` and
+`broadcast(frame, excludeInstanceId)` fan out directly, and the tenant check lives at the two
+handshakes, which is the one place that can actually fail. Owner: `GrpcWorkerServer.broadcast`.
+
+**A shutdown refuses sessions under the index lock, then completes them — and ends the uplinks
+too.** `GrpcWorkerServer.close()` stops accepting new streams before it completes the live
+downlinks, and `SessionRegistry.closeAll()` sets the refusal flag and empties the index under
+`registryLock`, so a downlink accepted in between finds the flag set and completes itself. The order
+that completed the sessions first and only then stopped the server left a session registered in
+between that nobody completed: `awaitTermination` ran its full five seconds on every shutdown and
+then killed the server. Registration also counts inside the session's own monitor, which
+`Session.close()` takes, so a cancel that lands before the publish is counted as neither opened nor
+closed, and cannot leave a closed session in the index with no live stream behind it. Completing the
+downlinks is not enough on its own: a peer closes its uplink when it observes the downlink ending,
+and an App behind a partition or frozen mid-callback never observes anything, so the endpoint closes
+every live uplink it tracks as well. Without that, one half-open App held the whole server to its
+termination deadline on every shutdown — a deploy that waits five seconds to exit for a peer that is
+already gone. Owner: `GrpcWorkerServer`, `SessionRegistry`.
+
+**start() is idempotent, and a failed bind leaves nothing behind.** A second `start()` on the same
+endpoint overwrote `server` and leaked the first server with both of its pools; a bind that threw
+left `accepting` true and the executor fields pointing at pools it had already shut down, so the
+next callback ran against a half-built endpoint. A started endpoint now returns, and a failed bind
+resets the flag and both fields before the exception leaves. Owner: `GrpcWorkerServer.start`.
 
 **A refused handshake is a WARN, not a silent reconnect loop.** The Worker answers a tenant mismatch
-with `PERMISSION_DENIED` and a wire-version mismatch with `UNIMPLEMENTED`; neither is transient. The
-App logged every downlink error at DEBUG, so a production log showed nothing while the transport
-rebuilt the stream every ten seconds and no decision ever arrived — an App that looked connected and
-served stale values. Both codes now log at WARN with the status description, which names the tenant or
-the service the peer refused. Owner: `GrpcTransport`.
+with `PERMISSION_DENIED`, a wire-version mismatch with `UNIMPLEMENTED`, and a frame over its inbound
+limit with `RESOURCE_EXHAUSTED`; none is transient. The App logged every stream error at DEBUG, so a
+production log showed nothing while the transport rebuilt the stream every ten seconds and no
+decision ever arrived — an App that looked connected and served stale values, or two ends whose
+`max-inbound-message-bytes` disagreed and reset the pair in silence. All three codes now log at WARN
+with the status description on both planes, which names the tenant, the service or the limit the
+peer refused. Owner: `GrpcTransport`.
+
+**The uplink is gated before its first frame is deframed.** The uplink names nothing — it is the
+ingest direction — so its tenant travels in the call metadata (`x-zeta-app-name-bin`, a UTF-8 `-bin`
+header so any legal app name survives the wire) and a `ServerInterceptor` checks it in `startCall`,
+before the handler disables automatic flow control and grants the prefetch. The ordering is the
+point: one grant deframes up to four frames of `max-inbound-message-bytes` each, so an App pointed
+at the wrong Worker used to make it allocate its whole prefetch window — 32 MiB at the shipped
+limits — and then drop every frame in the relay's tenant check, while the App saw a live stream and
+never received a status code. A blank identity is refused with `INVALID_ARGUMENT` for the same
+reason: nothing downstream could address or exclude it. Owner: `GrpcWorkerServer.TenantGate`,
+`TransportMethods`.
+
+**A session's greeting is queued before the session is reachable.** The heartbeat that teaches a new
+session its Worker incarnation is enqueued in the session's control queue *before* the session is
+published to the fan-out index, and its drain starts afterwards. Publishing first left a window in
+which a live HOT decision overtook the heartbeat, and the App — which had not recorded that epoch
+yet — dropped it as a dead incarnation; worse, when live decisions filled the control queue in that
+window the heartbeat itself was dropped, and every snapshot chunk behind it was refused as dead too,
+so a reconnecting instance ran with an empty lease table for the rest of the lease. Queuing first
+makes the greeting the first frame the peer can possibly receive, and the queue cannot be full at
+that instant because no broadcast can see the session yet. Owner: `SessionRegistry.open`,
+`GrpcWorkerServer.downlink`.
 
 **A failed connect releases the transport before it throws.** `GrpcTransport.connect` builds the
 channel and then opens its streams; a `RuntimeException` from that first `open()` only shut the
@@ -262,6 +319,24 @@ destroy phase that holds the whole context open behind one UDP socket. Resolving
 re-checking `closed` inside the lock costs one volatile read; the scheduled refresh is
 single-threaded, so only one diff is applied at a time either way. Owner: `GrpcAppLinks`,
 `DnsWorkerDiscovery`.
+
+**A retired transport is registered under the lock that detaches it.** `refresh()` removes a
+transport from `byNodeId` and adds it to `retiring` inside one `refreshLock` section, and only then
+closes it outside the lock. Registering after the unlock left a window in which the transport was in
+neither collection, so a `close()` that landed there closed the executor and returned while the
+retired channel was still running callbacks — one leaked channel per scale-in, with no thread left
+to force it down. The set is a plain `HashSet` guarded by that lock, and `close()` takes it whole: a
+retired transport is never re-registered, so the previous membership scan for entries missing from
+`byNodeId` is gone, and `close()` is idempotent through one `AtomicBoolean`. Owner: `GrpcAppLinks`.
+
+**An empty topology is retried on its own cadence.** Discovery waited a full `refresh-interval`
+between attempts, so an App that started before its first Worker pod existed spent the first thirty
+seconds with no cluster connection at all. While `byNodeId` is empty the next refresh is scheduled
+at one second and doubles up to the configured interval, and the fixed cadence resumes the moment
+one Worker is known: the cold-start blind window shrinks to seconds without asking CoreDNS every
+second from then on. The delay travels as an argument of the loop rather than a counter field, so a
+manual `refresh()` from another thread shares no state with the scheduler. Owner:
+`GrpcAppLinks.refreshLoop`.
 
 **The endpoint map is the alignment marker, so it moves with the transport.** `endpoints` records
 which address a node's stream was opened to, and `current.equals(endpoint)` is what tells a refresh
@@ -282,6 +357,20 @@ transport now compares the frame against the limit before the write, refuses it 
 drop contract, and warns once with the size and the property that raises the limit. Owner:
 `GrpcTransport`, `GrpcReportSink`.
 
+**A frame is encoded only after the window is open.** `GrpcTransport.isReady()` reads the channel
+state and the uplink's flow-control window with no lock, and both the report sink and `send()`
+consult it. Under backpressure a batch of up to 128 KiB of keys, counts and UTF-8 strings used to be
+encoded in full and only then dropped, and the producer took the write lock to be refused; a report
+producer now pays one volatile read and one channel-state read instead, and the encode happens only
+for a frame that can go out. Owner: `GrpcTransport`, `GrpcReportSink`.
+
+**A close that cannot be graceful is cancelled, not waited out.** Half-closing the uplink is what
+flushes the final sync frames, and it is worth a round trip only when the channel is established.
+Closing a transport whose channel never connected used to half-close anyway and then wait out the
+whole grace period for a stream that had nowhere to go; the calls are cancelled outright unless the
+channel is `READY`, so shutting down a Worker that is already down costs what the cancel costs.
+Owner: `GrpcTransport.beginClose`.
+
 **Backoff advances on a failure and resets on a delivered frame.** `open()` returns as soon as the
 two calls are started; the connection verdict arrives later on a Netty callback. Resetting the
 attempt counter at the end of `open()` therefore made every asynchronous failure look like the first
@@ -291,6 +380,15 @@ downlink actually delivers a frame. Each attempt also owns a generation: a delay
 `onCompleted` from a superseded attempt is ignored, and a failure of either half cancels the sibling
 stream, so a half-open pair cannot leak and its late callback cannot displace the healthy pair that
 replaced it. Owner: `GrpcTransport`.
+
+**A connect attempt has a ceiling shorter than the reconnect cadence.** Netty's default connect
+timeout is thirty seconds — three times this transport's backoff ceiling and three times the
+heartbeat window. A Worker pod rescheduled onto a new IP leaves the old address black-holing SYNs,
+the channel sits in `CONNECTING` instead of failing, and the resolver is never asked for the new
+pod, so the App is away from the cluster thirty times longer than its own reconnect policy assumes.
+The attempt is capped at five seconds, which puts a dead address into `TRANSIENT_FAILURE` — where
+the retry calls `resetConnectBackoff()` and re-resolves — within one backoff period. Owner:
+`GrpcTransport`.
 
 **The tenant gate runs before a count can size an allocation.** Every frame carries the sender's
 application name, nullable so an unlabelled sender stays decodable, and the decoder applies the
@@ -4930,17 +5028,18 @@ origin instance are still processed. Owner: `CacheSyncListener.onFrame`.
 
 **Foreign-app isolation: session for the transport, field for the plane.** A decision and a
 heartbeat are broadcast only to the sessions of this Worker's single tenant — the endpoint refuses a
-`Hello` that names another one, so the flat `instance -> session` index only ever holds sessions that
-served the same `app-name` — and a sync frame is forwarded by
-the receiving Worker to its own same-tenant sessions, excluding the sender's instance, so the stream
-never delivers another tenant's traffic. A downlink whose `Hello` names a different tenant is refused
-outright. Under the shared broker the isolation was a routing key for decisions (`send.<appName>` on
-a direct exchange) and a header check for sync on the global `zeta.sync.exchange` fanout; the routing
-key went with the exchange. The plane keeps its own check even though the session already names the
-tenant: a Worker configured with the wrong `zeta.app-name` must not promote keys in another
-application's cache. Every frame carries the sender's application name, and a message is dropped only
-when the sender declared one that differs from the local `zeta.app-name`; a sender that declares none
-and a blank local name are always processed. Drops are counted and surfaced as
+`Hello` that names another one for the downlink and a foreign `app-name` header for the uplink, so
+the flat `instance -> session` index only ever holds sessions that served the same `app-name` — and
+a sync frame is forwarded by the receiving Worker to its own same-tenant sessions, excluding the
+sender's instance, so the stream never delivers another tenant's traffic. Under the shared broker
+the isolation was a routing key for decisions (`send.<appName>` on a direct exchange) and a header
+check for sync on the global `zeta.sync.exchange` fanout; the routing key went with the exchange.
+The plane keeps its own check even though the session already names the tenant: a Worker configured
+with the wrong `zeta.app-name` must not promote keys in another application's cache. Every frame
+carries the sender's application name, and the gate drops every frame whose name is not the local
+`zeta.app-name` — including a blank or absent one, which it reports as `<unlabelled>`, because a
+peer that omits the header would otherwise bypass isolation entirely. Only an instance that declares
+no `zeta.app-name` of its own disables the gate. Drops are counted and surfaced as
 `foreignAppDrops`/`lastForeignApp`; the drop is logged at DEBUG because a misconfigured app name
 silently discards all traffic while the process looks healthy. Owner: `AppIsolationFilter`,
 `SessionRegistry`, `CacheSyncListener`, `WorkerListener`.
@@ -7996,6 +8095,17 @@ Owner: `circuitbreaker`, `EntryLifecycle`, `HealthView`, `ConsistentHashRing`,
 Each entry was implemented, measured or reasoned about, then removed. Do not re-propose one
 without new evidence.
 
+**Merging both directions into one bidirectional stream.** One BIDI call would halve the per-pair
+objects — one HTTP/2 stream, one call object, one serializing executor — and let the tenant ride on
+a single metadata handshake. The case for it rested on a claim this document used to make and that
+is false: that one shared stream would put a decision behind the largest report payload in flight.
+HTTP/2 gives each direction of a stream its own flow-control window, so a report delays no response
+either way. What the split actually buys is that the two directions differ in kind: the uplink pulls
+a bounded number of messages, a memory bound, while the downlink queues under a per-session frame
+and byte budget and drops, a loss policy. Merging would also let one status code answer for two
+planes, where an uplink refusal on the metadata gate and a downlink refusal on `Hello` are currently
+distinguishable in the log. Owner: `TransportMethods`, `SessionRegistry`.
+
 **Dropping an INVALIDATE at send-pool saturation.** The send executor's refusal was counted in
 `invalidatesDropped` and the message was gone, on the reasoning that a peer converges through its
 hard TTL. It does not converge to anything a reader wants: a deleted or rewritten key keeps being
@@ -9020,10 +9130,14 @@ Worker detection off, one malformed 30-byte frame could inflate the size metric 
 entry is read. Owner: `WireCodec.decodeHotSnapshot`, `WireCodec.decodeReport`.
 
 **A heartbeat from another tenant is not evidence about this one.** The App compares a heartbeat's
-stamped application name with its own and drops a foreign one, accepting only an unstamped sender
-(which claims nothing). The failure this closes: a Worker dedicated to another tenant broadcasts on
-the same streams, and this App's health view — and therefore its ring — counted a Worker that serves
-none of its keys, so a cluster of one usable Worker looked healthy while keys routed to the other.
+stamped application name with its own and records only a match; an unstamped heartbeat is dropped
+for the same reason `AppIsolationFilter` calls an unlabelled frame foreign — it cannot be proven to
+belong to this tenant, and accepting it let a peer that omits the header put itself in the health
+view. The failure this closes: a Worker dedicated to another tenant broadcasts on the same streams,
+and this App's health view — and therefore its ring — counted a Worker that serves none of its keys,
+so a cluster of one usable Worker looked healthy while keys routed to the other. The two gates
+disagreed before: the frame gate rejected an unlabelled sender while the heartbeat arm accepted it,
+so one unlabelled Worker entered the ring and had every decision and sync frame it sent discarded.
 Owner: `GrpcAppTransportConfiguration.DownlinkDispatcher`.
 
 **A proxy's view outranks the receiver's table.** `ZetaCacheInterceptor` resolves the proxy's plan

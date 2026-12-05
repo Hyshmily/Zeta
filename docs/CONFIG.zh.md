@@ -302,22 +302,22 @@ zeta:
         address: zeta-worker-0.zeta-worker:9090
 ```
 
-| 配置项                                     | 默认值    | 校验与说明                                                                                                                                                             |
-| ------------------------------------------ | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.transport.port`                      | `9090`    | `0..65535`。Worker 流端点监听端口；`0` 表示绑定系统临时端口。                                                                                                          |
-| `zeta.transport.max-inbound-message-bytes` | `8388608` | `1024..67108864`。两端接受的最大单帧字节数（默认 8 MiB），需覆盖单批上报或同步帧。超出时 App 侧主动拒发，避免 Worker 重置整条共享流；64 MiB 是帧编解码器自身的硬上限。 |
-| `zeta.transport.outbound-queue`            | `256`     | `>= 1`。Worker 单会话控制队列与同步队列各自的最大排队帧数，满即丢弃。                                                                                                  |
-| `zeta.transport.outbound-queue-bytes`      | `1048576` | `>= 1024`。Worker 单会话同步队列最大载荷字节数（默认 1 MiB），防止同步大帧按实例数放大。                                                                               |
-| `zeta.transport.sync-targets`              | `1`       | `>= 1`。单条同步帧在判定失败前尝试投递的 Worker 连接数。全连通拓扑下 `1` 即可；仅在部分连通拓扑下按需调高。                                                            |
-| `zeta.transport.flow-control-window`       | `262144`  | `>= 1024`。单条流双向 HTTP/2 流控窗口大小（默认 256 KiB）。                                                                                                            |
-| `zeta.transport.keep-alive-time`           | `30s`     | `>= 1ms`。空闲连接 ping 周期。**两端必须设成相同值**：Worker 拒绝快于自身周期 3/4 的客户端 ping，否则触发 `GOAWAY too_many_pings`。                                    |
-| `zeta.transport.keep-alive-timeout`        | `10s`     | `>= 1ms`。ping 未应答多久后断开并重建连接。                                                                                                                            |
-| `zeta.transport.keep-alive-without-calls`  | `true`    | 无活跃调用时是否继续发送 ping，用于及时识别网络分区后的半开连接。                                                                                                      |
-| `zeta.transport.discovery`                 | `dns`     | App 端点发现方式：`dns`（Headless Service SRV 记录）或 `static`（读取 `workers[]`）。                                                                                  |
-| `zeta.transport.workers[]`                 | `[]`      | 仅 App 侧 `static` 模式生效。每项包含 `node-id`（必须等于 Worker 的 `zeta.worker.node-id`）与 `address`（`host:port`，IPv6 需加方括号如 `[::1]:9090`）。               |
-| `zeta.transport.dns.service`               | `""`      | `discovery: dns` 下必填的 Headless Service 全限定名（如 `zeta-worker.<ns>.svc.cluster.local`），缺失时启动失败。                                                       |
-| `zeta.transport.dns.port-name`             | `stream`  | SRV 记录对应的 Service 端口名称，需与 K8s Service 定义一致。                                                                                                           |
-| `zeta.transport.dns.refresh-interval`      | `30s`     | `>= 1ms`。SRV 记录轮询周期。解析失败或返回空列表时保持现有活跃连接不变。                                                                                               |
+| 配置项                                     | 默认值    | 校验与说明                                                                                                                                                                                                                           |
+| ------------------------------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `zeta.transport.port`                      | `9090`    | `0..65535`。Worker 流端点监听端口；`0` 表示绑定系统临时端口。                                                                                                                                                                        |
+| `zeta.transport.max-inbound-message-bytes` | `8388608` | `1024..67108864`。两端接受的最大单帧字节数（默认 8 MiB），需覆盖单批上报或同步帧。超出时 App 侧主动拒发，避免 Worker 重置整条共享流；64 MiB 是帧编解码器自身的硬上限。                                                               |
+| `zeta.transport.outbound-queue`            | `256`     | `>= 1`。Worker 单会话控制队列与同步队列各自的最大排队帧数，满即丢弃。                                                                                                                                                                |
+| `zeta.transport.outbound-queue-bytes`      | `1048576` | `>= 1024`。Worker 单会话同步队列最大载荷字节数（默认 1 MiB），防止同步大帧按实例数放大。                                                                                                                                             |
+| `zeta.transport.sync-targets`              | `1`       | `>= 1`。单条同步帧在判定失败前尝试投递的 Worker 连接数。全连通拓扑下 `1` 即可；仅在部分连通拓扑下按需调高。                                                                                                                          |
+| `zeta.transport.flow-control-window`       | `262144`  | `>= 1024`。单条流双向 HTTP/2 流控窗口大小（默认 256 KiB）。                                                                                                                                                                          |
+| `zeta.transport.keep-alive-time`           | `30s`     | `>= 1ms`。空闲连接 ping 周期。**两端必须设成相同值**：Worker 拒绝快于自身周期 3/4 的客户端 ping，否则触发 `GOAWAY too_many_pings`。                                                                                                  |
+| `zeta.transport.keep-alive-timeout`        | `10s`     | `>= 1ms`。ping 未应答多久后断开并重建连接。                                                                                                                                                                                          |
+| `zeta.transport.keep-alive-without-calls`  | `true`    | 无活跃调用时是否继续发送 ping，用于及时识别网络分区后的半开连接。                                                                                                                                                                    |
+| `zeta.transport.discovery`                 | `dns`     | App 端点发现方式：`dns`（Headless Service SRV 记录）或 `static`（读取 `workers[]`）。                                                                                                                                                |
+| `zeta.transport.workers[]`                 | `[]`      | 仅 App 侧 `static` 模式生效。每项包含 `node-id`（必须等于 Worker 的 `zeta.worker.node-id`）与 `address`（`host:port`，IPv6 需加方括号如 `[::1]:9090`）。`discovery: static` 下列表为空会使启动失败：该模式下的拓扑只由这份列表声明。 |
+| `zeta.transport.dns.service`               | `""`      | `discovery: dns` 下必填的 Headless Service 全限定名（如 `zeta-worker.<ns>.svc.cluster.local`），缺失时启动失败。                                                                                                                     |
+| `zeta.transport.dns.port-name`             | `stream`  | SRV 记录对应的 Service 端口名称，需与 K8s Service 定义一致。                                                                                                                                                                         |
+| `zeta.transport.dns.refresh-interval`      | `30s`     | `>= 1ms`。SRV 记录轮询周期。解析失败或返回空列表时保持现有活跃连接不变。尚未发现任何 Worker 时，重试从 1s 开始翻倍，直到该值，使冷启动在秒级内连上集群。                                                                             |
 
 ---
 
