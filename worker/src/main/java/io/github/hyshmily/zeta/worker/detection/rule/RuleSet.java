@@ -29,15 +29,13 @@ import java.util.Set;
  * and fingerprint.
  *
  * <p>
- * The snapshot is what the resolver publishes; replacing it publishes a new
- * instance, so a
- * reader never sees half of an edit. The precedence order, the promotion floor
- * and the fingerprint
- * are derived in the constructor, so they cannot disagree with the rules.
+ * The snapshot is built once from the Worker's startup configuration, so every derived fact —
+ * precedence order, floor and fingerprint — is computed in the constructor and cannot disagree with
+ * the rules.
  *
  * <p>
  * {@link #hash()} is a fingerprint of the effective rule text, computed once
- * per publication and
+ * per rule set and
  * exposed by the Worker's detection endpoint: every Worker loading the same
  * YAML computes the same
  * value, so comparing two Workers' endpoints is the observable signal that they
@@ -46,9 +44,9 @@ import java.util.Set;
  */
 public final class RuleSet {
 
-  private final List<HotKeyRule> rules;
-  private final HotKeyRule defaultRule;
   private final List<HotKeyRule> allRules;
+  private final HotKeyRule defaultRule;
+  private final List<HotKeyRule> rules;
   private final long minHotCount;
   private final String hash;
 
@@ -78,7 +76,7 @@ public final class RuleSet {
    * <p>
    * This is the only factory. It keeps the derived facts — order, floor and
    * fingerprint —
-   * consistent by construction, so a caller cannot publish a snapshot whose floor
+   * consistent by construction, so a caller cannot build a snapshot whose floor
    * disagrees with
    * its rules or whose hash describes a temporary object.
    *
@@ -89,15 +87,11 @@ public final class RuleSet {
    * one counter set.
    *
    * @param rules       the configured rules, in any order
-   * @param defaultRule the rule unmatched keys resolve to; always present
+   * @param defaultRule the rule unmatched keys resolve to; never {@code null}
    * @return the immutable snapshot
-   * @throws IllegalArgumentException when the default is missing or two rules
-   *                                  share an id
+   * @throws IllegalArgumentException when two rules share an id
    */
   public static RuleSet of(List<HotKeyRule> rules, HotKeyRule defaultRule) {
-    if (defaultRule == null) {
-      throw new IllegalArgumentException("a rule set needs a default rule");
-    }
     List<HotKeyRule> ordered = new ArrayList<>(rules);
     ordered.sort(null);
     Set<String> ids = new HashSet<>(ordered.size() + 1);
@@ -226,22 +220,6 @@ public final class RuleSet {
       sb.append(rule.definition()).append('\n');
     }
     return sb.toString();
-  }
-
-  @Override
-  public boolean equals(Object other) {
-    if (this == other) {
-      return true;
-    }
-    if (!(other instanceof RuleSet that)) {
-      return false;
-    }
-    return rules.equals(that.rules) && defaultRule.equals(that.defaultRule);
-  }
-
-  @Override
-  public int hashCode() {
-    return 31 * rules.hashCode() + defaultRule.hashCode();
   }
 
   @Override

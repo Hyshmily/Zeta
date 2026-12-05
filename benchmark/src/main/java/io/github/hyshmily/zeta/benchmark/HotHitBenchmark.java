@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
@@ -107,7 +108,7 @@ public class HotHitBenchmark {
   static final class PassThroughFlight extends SingleFlight {
 
     PassThroughFlight() {
-      super(1, 1, 1, Runnable::run, outOfProcessBreakers());
+      super(1, 1, 1, Runnable::run, Runnable::run, outOfProcessBreakers());
     }
 
     private static CircuitBreakerRegistry outOfProcessBreakers() {
@@ -204,10 +205,9 @@ public class HotHitBenchmark {
     EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, zetaProps);
     BackgroundRefresher refresher = new DefaultBackgroundRefresher(
       caffeine,
-      Runnable::run,
+      new BackgroundReloader(Runnable::run, Runnable::run, zetaProps.getRefreshTimeoutMs(), null),
       entryLifecycle,
-      10,
-      zetaProps.getRefreshTimeoutMs()
+      10
     );
     BroadcastBuffer broadcast = new BroadcastBuffer(scheduler, null, 500, null);
     ConsistentHashRing ring = new ConsistentHashRing(150);

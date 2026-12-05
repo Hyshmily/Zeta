@@ -57,10 +57,9 @@ public record WindowGeometry(int alignedSlices, long sliceMs, long windowMs, lon
       "slices must be <= " + MAX_ALIGNED_SLICES + ", got " + requestedSlices
     );
 
-    int aligned = requestedSlices;
-    if ((aligned & (aligned - 1)) != 0) {
-      aligned = Integer.highestOneBit(aligned - 1) << 1;
-    }
+    int aligned = (requestedSlices & (requestedSlices - 1)) == 0
+      ? requestedSlices
+      : Integer.highestOneBit(requestedSlices - 1) << 1;
     // Rounding up can push configuredMs / aligned to 0 (15ms over 10 slices becomes 16, so 0),
     // which would divide by zero on every add and window read.
     Assert.isTrue(

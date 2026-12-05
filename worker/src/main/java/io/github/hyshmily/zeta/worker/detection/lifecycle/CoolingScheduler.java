@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -37,8 +38,8 @@ import org.springframework.context.SmartLifecycle;
  * (design decisions: worker cooling).
  *
  * <p>The owners start in {@link #start()} and stop exactly once in {@link #shutdown()}, so the
- * container controls when a wheel begins to advance and a restart after a pause creates fresh
- * owners.
+ * container controls when a wheel begins to advance. The scheduler starts once per context: a
+ * second start after a shutdown is not a supported lifecycle.
  */
 @Slf4j
 public class CoolingScheduler implements SmartLifecycle {
@@ -47,11 +48,13 @@ public class CoolingScheduler implements SmartLifecycle {
   private final HotKeyRegistry registry;
   private final CoolingWheels wheels;
 
+  @GuardedBy("this")
   private final List<Thread> threads = new ArrayList<>();
 
   private volatile boolean running;
 
   /** Whether {@link #shutdown()} already ran; guards the single stop against {@code stop()} + {@code @PreDestroy}. */
+  @GuardedBy("this")
   private boolean stopped;
 
   /**
@@ -71,11 +74,14 @@ public class CoolingScheduler implements SmartLifecycle {
   /**
    * Advances one wheel and drains the entries it detached, evaluating each under the registry's
    * stripe lock and submitting any COOL decision. The inner loop checks {@code running} so a large
-   * detached batch does not outlive shutdown; one poisoned check is caught at the entry boundary, so
-   * it cannot skip the rest of the batch or kill the wheel owner. A failure before the verdict
-   * commits leaves the entry unscheduled for the repair pass; a failure after a cool or re-arm has
-   * committed loses only that COOL or sample, which the App's hard TTL or the next check bounds. A
-   * failed submission loses only that COOL.
+   * detached batch does not outlive shutdown.
+   *
+   * <p>This is the wheel owner's only exception boundary. A poisoned check is logged and the batch
+   * continues on the next round; the entry is already unscheduled with its overdue deadline, so the
+   * next repair sweep re-links it. A failure after a cool or re-arm has committed loses only that
+   * COOL or sample, which the App's hard TTL or the next check bounds. A {@link VirtualMachineError}
+   * is rethrown instead: a dead owner cannot be replaced, and the repair pass bounds the keys it
+   * held by the App's hard TTL.
    *
    * @param wheel the wheel owned by this thread
    */
@@ -97,8 +103,11 @@ public class CoolingScheduler implements SmartLifecycle {
           return;
         }
         log.warn("Cooling thread {} was interrupted while running; continuing", Thread.currentThread().getName());
-      } catch (Exception e) {
-        log.warn("Cooling wheel advance/wait failed", e);
+      } catch (Throwable t) {
+        if (t instanceof VirtualMachineError vme) {
+          throw vme;
+        }
+        log.warn("Cooling wheel round failed", t);
       }
     }
   }
@@ -107,72 +116,39 @@ public class CoolingScheduler implements SmartLifecycle {
    * Evaluates one due check and submits its COOL. The two steps fail independently: an evaluation
    * that fails before its verdict commits leaves the entry for the repair pass, while a failure
    * after a cool or re-arm has committed loses only that COOL or sample. A failed submission loses
-   * only this COOL. Both catch {@link Throwable} at this boundary because a dead wheel owner leaves
-   * every key on its wheel unscheduled until the App's hard TTL, and the repair pass cannot replace
-   * the owner.
+   * only this COOL.
    *
    * @param wheel the wheel this owner advances and that handed the entry over
    * @param entry the due entry
    */
-  @SuppressWarnings("java:S1181")
   private void evaluate(TimerWheel wheel, HE entry) {
     // The entry came off this owner's wheel, so the registry evaluates it on that same wheel
     // instead of re-selecting one from the key's hash; the stripe lock is still the key's own.
-    ZetaDecision decision;
-    try {
-      decision = registry.evaluate(entry, wheel);
-    } catch (VirtualMachineError e) {
-      // OutOfMemoryError or a broken class file: logging and continuing turns a dead JVM into one
-      // that keeps evaluating every wheel entry and failing the same way.
-      throw e;
-    } catch (Throwable t) {
-      log.warn("Cooling evaluation failed for key={}", entry.key(), t);
-      return;
-    }
-    if (decision == null) {
-      return;
-    }
-    try {
+    ZetaDecision decision = registry.evaluate(entry, wheel);
+    if (decision != null) {
       dispatcher.submit(decision);
-    } catch (VirtualMachineError e) {
-      throw e;
-    } catch (Throwable t) {
-      log.warn("Cooling decision submission failed for key={}", decision.cacheKey(), t);
     }
   }
 
   /**
-   * Starts one advancing thread per wheel after the context has published every bean. A restart
-   * after {@link #stop()} creates fresh threads; a previous owner that did not finish its bounded
-   * join is reported instead of being silently overwritten, because a wheel must never run two
-   * advancing threads at once.
+   * Starts one advancing thread per wheel after the context has published every bean. Called once;
+   * a second call after {@link #shutdown()} is rejected instead of leaving wheels without an owner.
    */
   @Override
   public synchronized void start() {
     if (running) {
       return;
     }
-    for (Thread thread : threads) {
-      if (thread.isAlive()) {
-        throw new IllegalStateException("Previous cooling thread " + thread.getName() + " is still alive");
-      }
+    if (stopped) {
+      throw new IllegalStateException("CoolingScheduler has already been shut down");
     }
-    threads.clear();
     running = true;
-    stopped = false;
     ZetaThreadFactory factory = new ZetaThreadFactory("zeta-worker-cool");
-    try {
-      for (int i = 0; i < wheels.size(); i++) {
-        TimerWheel wheel = wheels.wheel(i);
-        Thread thread = factory.newThread(() -> loop(wheel));
-        threads.add(thread);
-        thread.start();
-      }
-    } catch (RuntimeException | Error e) {
-      // A failed start must not leave the earlier owners running: stop() may still be called, but
-      // this bean reports the failure now.
-      shutdown();
-      throw e;
+    for (int i = 0; i < wheels.size(); i++) {
+      TimerWheel wheel = wheels.wheel(i);
+      Thread thread = factory.newThread(() -> loop(wheel));
+      threads.add(thread);
+      thread.start();
     }
   }
 

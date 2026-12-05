@@ -19,32 +19,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
-import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerHeartbeatProducer;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.transport.RecordingMembershipSink;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
 
-/** Heartbeat payload: epoch and readiness. */
-@ExtendWith(MockitoExtension.class)
+/**
+ * Heartbeat payload: the Worker incarnation and its tenant. A heartbeat is liveness evidence on its
+ * own, so nothing about readiness is computed here.
+ */
 class WorkerHeartbeatProducerTest {
 
-  @Mock
-  private HotKeyRegistry registry;
-
   @Test
-  void sendsEpochAndReadiness() {
+  void sendsTheIncarnationAndTheTenant() {
     RecordingMembershipSink sink = new RecordingMembershipSink();
     WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
       sink,
       new WorkerIdentity("worker-1", 7L),
-      registry,
-      0L,
       "tenant-a"
     );
 
@@ -52,7 +44,6 @@ class WorkerHeartbeatProducerTest {
 
     WorkerHeartbeatMessage message = sink.only();
     assertThat(message.epoch()).isEqualTo(7L);
-    assertThat(message.readyToServe()).isTrue();
     assertThat(message.appName()).isEqualTo("tenant-a");
     assertThat(message.workerId()).isEqualTo("worker-1");
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(message)))
@@ -61,50 +52,67 @@ class WorkerHeartbeatProducerTest {
   }
 
   /**
-   * A transport outage at startup must not consume the ready grace: the anchor moves only after a
-   * heartbeat actually reaches the sink.
+   * The frame a session-open hook unicasts is the same frame the periodic broadcast sends. Its trace
+   * id differs by design — one is stamped per send — so the comparison is on the incarnation and the
+   * tenant, which is what the receiver records.
    */
   @Test
-  void anchorsTheGraceAtTheFirstSuccessfulSend() {
+  void theUnicastFrameCarriesTheSameIncarnation() {
+    RecordingMembershipSink sink = new RecordingMembershipSink();
+    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
+      sink,
+      new WorkerIdentity("worker-1", 7L),
+      "tenant-a"
+    );
+
+    WorkerHeartbeatMessage unicast = WireCodec.decodeHeartbeat(producer.heartbeatFrame());
+    producer.sendHeartbeat();
+    WorkerHeartbeatMessage broadcast = sink.only();
+
+    assertThat(unicast).isNotNull();
+    assertThat(unicast.workerId()).isEqualTo(broadcast.workerId());
+    assertThat(unicast.epoch()).isEqualTo(broadcast.epoch());
+    assertThat(unicast.appName()).isEqualTo(broadcast.appName());
+  }
+
+  /** A transport failure is fire-and-forget: it must not escape the scheduled task. */
+  @Test
+  void aFailedSendIsLoggedAndSwallowed() {
     AtomicInteger attempts = new AtomicInteger();
     RecordingMembershipSink sink = new RecordingMembershipSink().onSend(message -> {
       if (attempts.incrementAndGet() == 1) {
-        throw new RuntimeException("broker down");
+        throw new RuntimeException("transport down");
       }
     });
     WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
       sink,
       new WorkerIdentity("worker-1", 7L),
-      registry,
-      10L,
-      null
-    );
-
-    try {
-      producer.sendHeartbeat();
-      TimeSource.setTimeOffsetForTest(0, 100L);
-      producer.sendHeartbeat();
-
-      assertThat(sink.sent()).hasSize(2);
-      assertThat(sink.sent().get(1).readyToServe()).as("the failed first send did not anchor the grace").isFalse();
-    } finally {
-      TimeSource.setTimeOffsetForTest(0, 0);
-    }
-  }
-
-  @Test
-  void reportsNotReadyUntilTheGracePeriodElapsesOrAKeyIsHot() {
-    RecordingMembershipSink sink = new RecordingMembershipSink();
-    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      sink,
-      new WorkerIdentity("worker-1", 7L),
-      registry,
-      60_000L,
-      null
+      "tenant-a"
     );
 
     producer.sendHeartbeat();
+    producer.sendHeartbeat();
 
-    assertThat(sink.only().readyToServe()).isFalse();
+    assertThat(sink.sent()).hasSize(2);
+  }
+
+  /**
+   * One call is one heartbeat, whether or not an App is connected: the App's health gate reads the
+   * arrival cadence, and a sender that suppressed its own beats would make a healthy Worker look
+   * silent.
+   */
+  @Test
+  void sendsOneHeartbeatPerCall() {
+    RecordingMembershipSink sink = new RecordingMembershipSink().receivers(0);
+    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
+      sink,
+      new WorkerIdentity("worker-1", 7L),
+      "tenant-a"
+    );
+
+    producer.sendHeartbeat();
+    producer.sendHeartbeat();
+
+    assertThat(sink.sent()).hasSize(2);
   }
 }

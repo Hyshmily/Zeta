@@ -46,9 +46,6 @@ public final class HE {
   /** Sentinel for "removed from the registry"; no monotonic clock reaches it. */
   static final long RETIRED = Long.MIN_VALUE;
 
-  /** The decision version carried by this promotion. */
-  private final long version;
-
   /**
    * The binding captured at promotion: the rule that judged the key and the counters of its id.
    * Keeping it in the entry makes a cool-down or an abort two field reads instead of a second
@@ -58,6 +55,9 @@ public final class HE {
 
   /** Promotion instant on the monotonic axis. {@code COOL_FOR_EXPIRE} counts from here. */
   private final long promotedAt;
+
+  /** The decision version carried by this promotion. */
+  private final long version;
 
   /** The cache key this entry was promoted for; the wheel and the map identity guard both use it. */
   private final String key;

@@ -25,8 +25,8 @@ import static org.mockito.Mockito.when;
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
-import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
+import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.transport.RecordingDecisionSink;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.lang.reflect.Constructor;
@@ -130,6 +130,32 @@ class DecisionDispatcherTest {
     assertThat((long) nanosToNextEvent.invoke(lane, pending, Long.MIN_VALUE)).isPositive();
   }
 
+  /**
+   * The connect-time snapshot is state a session cannot interpret a decision without, so it spends no
+   * send token: at one send per second, a snapshot that needed one would wait for the next refill.
+   */
+  @Test
+  void aSnapshotIsPublishedWithoutSpendingASendToken() throws Exception {
+    dispatcher = dispatcher(1, 1, 1, 1, 30_000L);
+    CountDownLatch published = new CountDownLatch(1);
+
+    dispatcher.submitSnapshot(published::countDown);
+
+    assertThat(published.await(1, TimeUnit.SECONDS)).isTrue();
+  }
+
+  /** A snapshot submitted while the drain is stopping has no session left to inform. */
+  @Test
+  void aSnapshotSubmittedAfterShutdownDoesNotRun() {
+    dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000);
+    dispatcher.shutdown();
+
+    AtomicBoolean ran = new AtomicBoolean();
+    dispatcher.submitSnapshot(() -> ran.set(true));
+
+    assertThat(ran).isFalse();
+  }
+
   @Test
   void routesBothDecisionTypesToTheFunnel() {
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000);
@@ -217,22 +243,6 @@ class DecisionDispatcherTest {
 
     dispatcher.submit(promoted);
 
-    assertThat(aborted).containsExactly("p@1");
-  }
-
-  /** An unexpected submission failure returns the promotion's seat as the refused path does. */
-  @Test
-  void submitPromotedEntryReturnsTheSeatWhenTheSubmissionFails() {
-    List<String> aborted = new CopyOnWriteArrayList<>();
-    dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000, (key, version) -> aborted.add(key + "@" + version));
-    HE promoted = mock(HE.class);
-    when(promoted.decision()).thenThrow(new IllegalStateException("submission failed"));
-    when(promoted.key()).thenReturn("p");
-    when(promoted.version()).thenReturn(1L);
-
-    assertThatThrownBy(() -> dispatcher.submit(promoted))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessage("submission failed");
     assertThat(aborted).containsExactly("p@1");
   }
 
@@ -339,19 +349,34 @@ class DecisionDispatcherTest {
    * refill before being dropped and rolling back their HOT seat.
    */
   @Test
-  void dropsExpiredDecisionsWithoutWaitingForAToken() {
-    dispatcher = dispatcher(1, 1, 1, 1, 10);
-    // Spend the lane's cold-start token first, so the age bound — not a missing token — is what
-    // decides the backlog.
+  void dropsExpiredDecisionsWithoutWaitingForAToken() throws InterruptedException {
+    // Hold the first send inside the transport: its burst token is already committed, so the backlog
+    // behind it ages past the bound without the submit-to-first-poll race a millisecond bound would
+    // depend on.
+    CountDownLatch firstSendStarted = new CountDownLatch(1);
+    CountDownLatch releaseFirstSend = new CountDownLatch(1);
+    decisionSink.onSend(record -> {
+      firstSendStarted.countDown();
+      releaseFirstSend.await(3, TimeUnit.SECONDS);
+    });
+    dispatcher = dispatcher(1, 1, 1, 1, 50);
     assertThat(dispatcher.submit(ZetaDecision.hot("sent", 1L))).isTrue();
-    await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT) == 1.0d, 2_000);
+    assertThat(firstSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
 
     for (int i = 0; i < 10; i++) {
-      dispatcher.submit(ZetaDecision.hot("k" + i, i + 100L));
+      assertThat(dispatcher.submit(ZetaDecision.hot("k" + i, i + 100L))).isTrue();
     }
+    // The blocked send keeps the drain off the backlog, so every queued decision outlives the bound.
+    Thread.sleep(150L);
+    releaseFirstSend.countDown();
 
-    await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED, "hot") == 10.0d, 700);
-    assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED, "hot")).isEqualTo(10.0d);
+    await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED, "hot") == 10.0d, 2_000);
+    assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED, "hot"))
+      .as("only the age bound decides the backlog, and it drops every queued decision")
+      .isEqualTo(10.0d);
+    assertThat(untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT))
+      .as("only the first decision took the wire")
+      .isEqualTo(1.0d);
   }
 
   /**
@@ -485,6 +510,28 @@ class DecisionDispatcherTest {
     assertThat(aborted)
       .as("the sent decision keeps its seat; only the expired one is undone")
       .containsExactly("late@2");
+  }
+
+  /**
+   * A HOT the transport accepted for no session returns its seat: the cluster was not told, so the
+   * next report re-promotes and re-sends. Unlike a failed send it does not stop the round, so the
+   * rest of the queue keeps draining.
+   */
+  @Test
+  void anUndeliveredHotRollsBackItsPromotion() {
+    List<String> aborted = new CopyOnWriteArrayList<>();
+    decisionSink.receivers(0);
+    dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000, (key, version) -> aborted.add(key + "@" + version));
+
+    assertThat(dispatcher.submit(ZetaDecision.hot("p", 1L))).isTrue();
+    assertThat(dispatcher.submit(ZetaDecision.hot("q", 3L))).isTrue();
+
+    await(() -> aborted.contains("p@1") && aborted.contains("q@3"), 3_000);
+    assertThat(aborted).as("both HOTs returned their seats").containsExactlyInAnyOrder("p@1", "q@3");
+    assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_UNDELIVERED, "hot")).isEqualTo(2.0d);
+    assertThat(meterRegistry.get(WorkerDetectionMetrics.METRIC_DECISIONS_HOT).counter().count())
+      .as("no HOT reached a session")
+      .isZero();
   }
 
   @Test

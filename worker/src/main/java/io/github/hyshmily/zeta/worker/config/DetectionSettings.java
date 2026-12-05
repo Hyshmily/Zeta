@@ -344,7 +344,7 @@ public record DetectionSettings(
         HotKeyRule resolved = resolveRule(
           id,
           Objects.requireNonNull(match.getType(), "validated rule " + i + " carries a match type"),
-          Objects.requireNonNull(match.getKey(), "validated rule " + i + " carries a match key"),
+          match.getKey(),
           rule.getPriority(),
           i,
           rule.getHotQps(),
@@ -369,7 +369,7 @@ public record DetectionSettings(
     private HotKeyRule resolveRule(
       String id,
       MatchType type,
-      String pattern,
+      @Nullable String pattern,
       int priority,
       int order,
       int hotQps,
@@ -614,20 +614,19 @@ public record DetectionSettings(
     long checksPerSecond = 0L;
     long refreshPerLanePerSecond = 0L;
     for (HotKeyRule rule : ruleSet.allRules()) {
+      long ruleRate = (maxActiveHotKeys * 1_000L) / rule.checkIntervalMs();
       if (rule.isExpire()) {
         // max-active-hot-keys is shared by every rule, so the worst-case refresh rate is the
         // fastest EXPIRE rule's per-key rate, not the sum across rules. Each refresh emits one HOT
         // and one COOL, which spend separate lane budgets.
-        long ruleRefreshPerLane = (maxActiveHotKeys * 1_000L) / rule.checkIntervalMs();
-        refreshPerLanePerSecond = Math.max(refreshPerLanePerSecond, ruleRefreshPerLane);
+        refreshPerLanePerSecond = Math.max(refreshPerLanePerSecond, ruleRate);
       } else {
-        long ruleChecks = (maxActiveHotKeys * 1_000L) / rule.checkIntervalMs();
-        checksPerSecond = Math.max(checksPerSecond, ruleChecks);
-        long coolQps = window.toEffectiveQps(rule.coolCount());
-        long hotQps = window.toEffectiveQps(rule.hotCount());
+        checksPerSecond = Math.max(checksPerSecond, ruleRate);
         // Compare the window counts in double: coolQps * 10 overflows long for a saturated
         // conversion, and going back through toEffectiveQps would add a second rounding step.
         if ((double) rule.coolCount() > (double) rule.hotCount() * 0.9d) {
+          long coolQps = window.toEffectiveQps(rule.coolCount());
+          long hotQps = window.toEffectiveQps(rule.hotCount());
           log.warn(
             "rule '{}': cool-qps (~{} qps) is within 10% of hot-qps (~{} qps); the hysteresis band is very narrow",
             rule.id(),

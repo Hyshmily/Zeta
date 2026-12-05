@@ -17,8 +17,8 @@ package io.github.hyshmily.zeta.worker.dispatch;
 
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
-import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
@@ -26,7 +26,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -40,7 +39,9 @@ import org.jspecify.annotations.Nullable;
  * declares.
  *
  * <p><b>The accepted record is wire truth, not a guess about the cluster.</b> It stores the last
- * decision that reached the wire, plus the version watermark advanced by an elided decision. Only an
+ * decision that at least one session accepted, plus the version watermark advanced by an elided
+ * decision. A frame the transport accepted for no session did not change the cluster's state and
+ * does not become wire truth. Only an
  * equal/lower version and the 100 ms same-type debounce suppress a decision; a COOL is never
  * suppressed because the last wire state is COOL, since an App may have promoted locally after it. A
  * send failure keeps the last confirmed version and wire type but clears the confirmation and
@@ -61,16 +62,21 @@ import org.jspecify.annotations.Nullable;
 public class WorkerBroadcaster {
 
   /**
-   * What happened to one decision at the funnel. The dispatcher consumes a token only for
-   * {@link #SENT}; an in-memory suppression costs no network budget, and {@link #FAILED} has already
-   * been counted as a dropped decision here.
+   * What happened to one decision at the funnel. The dispatcher consumes a token only for a send at
+   * least one session accepted; an in-memory suppression costs no network budget, {@link #FAILED}
+   * has already been counted as a dropped decision here, and {@link #UNDELIVERED} reached no peer.
    */
   enum Delivery {
     /**
-     * Handed to the transport without an exception. The stream transport has no publisher confirm,
-     * so this is not a peer acknowledgement.
+     * Handed to the transport and accepted by at least one session. The stream transport has no
+     * publisher confirm, so this is not a peer acknowledgement.
      */
     SENT,
+    /**
+     * Handed to the transport, but no session accepted it: no App is connected, or every session
+     * queue was full. The cluster's state did not change; the dispatcher returns a HOT's seat.
+     */
+    UNDELIVERED,
     /**
      * Suppressed in memory without changing the wire state: the exact version was already the
      * watermark, or the same type was sent inside the debounce window. The caller must not return a
@@ -214,10 +220,10 @@ public class WorkerBroadcaster {
    */
   private static final class AcceptedStore {
 
-    private final LinkedHashMap<String, AcceptedDecision> hot = new LinkedHashMap<>();
     private final LinkedHashMap<String, AcceptedDecision> cool = new LinkedHashMap<>();
-    private final long maxEntries;
+    private final LinkedHashMap<String, AcceptedDecision> hot = new LinkedHashMap<>();
     private final long retentionMs;
+    private final long maxEntries;
 
     /**
      * Lower bound on the oldest entry's {@code updatedAtMs} in {@link #cool}, meaningful only while
@@ -347,29 +353,33 @@ public class WorkerBroadcaster {
    */
   private final WorkerDetectionMetrics metrics;
 
-  /** The encoded-frame fan-out channel owned by the transport. */
-  private final Consumer<WireFrame> sender;
+  /**
+   * The frame channel owned by the transport; its return value is how many sessions accepted the
+   * frame.
+   */
+  private final FrameSender sender;
 
   /** This process's node id and epoch, stamped on every decision. */
   private final WorkerIdentity identity;
 
   /** This application's tenant key, stamped so another App on the transport can drop the frame. */
-  private final @Nullable String appName;
+  private final String appName;
 
   /**
    * Constructs a broadcaster that sends each decision once.
    *
-   * @param sender            hands one encoded frame to every connected instance of the tenant
+   * @param sender            hands one encoded frame to the transport and returns the number of
+   *                          sessions that accepted it
    * @param identity          this process's node id and epoch
-   * @param appName           the tenant the frame is addressed to, or {@code null} for no stamp
+   * @param appName           the tenant the frame is addressed to; never blank
    * @param metrics           the emission counters (a meter-less instance is a no-op)
    * @param maxDecisionAgeMs  the queue-residency bound whose double sizes the COOL retention
    * @param maxAcceptedEntries the hard cap on retained per-key records
    */
   public WorkerBroadcaster(
-    Consumer<WireFrame> sender,
+    FrameSender sender,
     WorkerIdentity identity,
-    @Nullable String appName,
+    String appName,
     WorkerDetectionMetrics metrics,
     long maxDecisionAgeMs,
     long maxAcceptedEntries
@@ -406,8 +416,8 @@ public class WorkerBroadcaster {
    * is sent. The age bound is applied by {@link #decide} only after the state machine proves a send
    * is required, so a decision that cannot change the cluster's state is never reported expired.
    *
-   * <p>The caller guarantees a positive causal version:
-   * {@link DecisionDispatcher#submit} is the single boundary that rejects an unversioned one.
+   * <p>The caller guarantees a positive causal version allocated at the upstream transition
+   * (design decisions: decision delivery).
    *
    * @param decision    the decision to publish
    * @param expiresAtMs the first monotonic instant at which queue residency has expired, or a value
@@ -423,24 +433,27 @@ public class WorkerBroadcaster {
   }
 
   /**
-   * Sends one decision and records its outcome: on success the accepted record becomes the new wire
-   * state; on a publish failure the last confirmed version and wire type stay as the ordering
-   * watermark, the confirmation and debounce anchor are cleared, and the drop is counted. Once the
-   * publish returns, the record update and the sent meter are in-memory bookkeeping and are not
-   * guarded: they cannot fail for a valid key/value, and a guard could only turn a diagnostics error
-   * into a delivery failure.
+   * Sends one decision and records its outcome. A send at least one session accepted makes the
+   * accepted record the new wire state. A send no session accepted — or a publish that throws —
+   * keeps the last confirmed version and wire type as the ordering watermark, clears the
+   * confirmation and debounce anchor, and is counted as undelivered or dropped.
+   *
+   * <p>Once the publish returns, the record update and the outcome meter are in-memory bookkeeping
+   * and are not guarded: they cannot fail for a valid key/value, and a guard could only turn a
+   * diagnostics error into a delivery failure.
    *
    * @param decision the decision to publish
    * @param key      the decision's cache key
    * @param sentAtMs the monotonic send instant
    * @param prev     the accepted record {@link #send} classified against, or {@code null}
-   * @return {@link Delivery#SENT} or {@link Delivery#FAILED}
+   * @return {@link Delivery#SENT}, {@link Delivery#UNDELIVERED} or {@link Delivery#FAILED}
    */
   private Delivery emit(ZetaDecision decision, String key, long sentAtMs, @Nullable AcceptedDecision prev) {
+    int receivers;
     DecisionKind kind = decision.kind();
     long version = decision.decisionVersion();
     try {
-      sender.accept(
+      receivers = sender.send(
         WireCodec.encodeDecision(
           key,
           kind,
@@ -460,6 +473,16 @@ public class WorkerBroadcaster {
         log.debug("Failed to broadcast {} decision for key={}: {}", kind, key, e.toString());
       }
       return Delivery.FAILED;
+    }
+
+    if (receivers == 0) {
+      // The frame left the Worker but no App accepted it, so the cluster's wire state did not change.
+      // The record keeps only the ordering watermark, exactly as a failed send does.
+      if (prev != null) {
+        accepted.put(key, prev.unconfirmed(sentAtMs), sentAtMs);
+      }
+      metrics.countUndeliveredDecision(kind);
+      return Delivery.UNDELIVERED;
     }
 
     accepted.put(key, AcceptedDecision.confirmed(version, kind == DecisionKind.HOT, sentAtMs), sentAtMs);
@@ -528,8 +551,8 @@ public class WorkerBroadcaster {
         metrics.countElidedDecision(decision.kind());
       }
       case SUPERSEDED -> metrics.countSupersededDecision(decision.kind());
-      // SENT and FAILED are settled by the send path, never classified as terminal in memory.
-      case SENT, FAILED -> {
+      // SENT, UNDELIVERED and FAILED are settled by the send path, never classified in memory.
+      case SENT, UNDELIVERED, FAILED -> {
       }
     }
     return outcome;
@@ -555,13 +578,13 @@ public class WorkerBroadcaster {
     }
 
     long prevVersion = prev.version();
-    long dv = decision.decisionVersion();
-    if (prevVersion >= dv) {
+    long version = decision.decisionVersion();
+    if (prevVersion >= version) {
       // The exact version is already the state this Worker holds, whatever its type. A replay is
       // not an undelivered transition: its caller must not return the seat. A strictly newer
       // decision was accepted while this one waited; the transition that produced it owns the
       // key's seat, so the caller's rollback is a no-op.
-      return prevVersion == dv ? Delivery.ELIDED : Delivery.SUPERSEDED;
+      return prevVersion == version ? Delivery.ELIDED : Delivery.SUPERSEDED;
     }
 
     boolean hot = decision.kind() == DecisionKind.HOT;

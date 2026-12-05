@@ -200,7 +200,7 @@ public record HotKeyRule(
    * Adds a non-negative duration to a monotonic instant, saturating at {@link Long#MAX_VALUE}
    * instead of wrapping into the past.
    */
-  static long saturatedAdd(long instant, long positiveMs) {
+  private static long saturatedAdd(long instant, long positiveMs) {
     long sum = instant + positiveMs;
     return sum < instant ? Long.MAX_VALUE : sum;
   }

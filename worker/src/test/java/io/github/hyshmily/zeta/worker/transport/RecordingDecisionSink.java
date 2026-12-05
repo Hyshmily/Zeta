@@ -16,11 +16,11 @@
 package io.github.hyshmily.zeta.worker.transport;
 
 import io.github.hyshmily.zeta.model.DecisionKind;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.ByteReader;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.Consumer;
 
 /**
  * Test transport for the decision plane: reads the tuple back out of the encoded frame, so a test
@@ -34,7 +34,7 @@ import java.util.function.Consumer;
  * publisher counted invocations. The hook lets a test block inside a send or simulate a transport
  * failure.
  */
-public final class RecordingDecisionSink implements Consumer<WireFrame> {
+public final class RecordingDecisionSink implements FrameSender {
 
   /** One recorded send. */
   public record Sent(String cacheKey, DecisionKind kind, long decisionVersion) {}
@@ -55,6 +55,21 @@ public final class RecordingDecisionSink implements Consumer<WireFrame> {
 
   private volatile SendHook hook;
 
+  /** Sessions the transport reports as accepting each send; {@code 1} unless a test says otherwise. */
+  private volatile int receivers = 1;
+
+  /**
+   * Sets how many sessions accept each subsequent send; {@code 0} simulates a Worker with no
+   * connected App.
+   *
+   * @param count the receiver count to report
+   * @return this sink
+   */
+  public RecordingDecisionSink receivers(int count) {
+    this.receivers = count;
+    return this;
+  }
+
   /**
    * Installs the send hook.
    *
@@ -67,7 +82,7 @@ public final class RecordingDecisionSink implements Consumer<WireFrame> {
   }
 
   @Override
-  public void accept(WireFrame frame) {
+  public int send(WireFrame frame) {
     byte[] bytes = frame.bytes();
     ByteReader reader = new ByteReader(bytes, 1);
     reader.readNullableString();
@@ -80,7 +95,7 @@ public final class RecordingDecisionSink implements Consumer<WireFrame> {
     sent.add(record);
     SendHook current = hook;
     if (current == null) {
-      return;
+      return receivers;
     }
     try {
       current.onSend(record);
@@ -88,6 +103,7 @@ public final class RecordingDecisionSink implements Consumer<WireFrame> {
       Thread.currentThread().interrupt();
       throw new IllegalStateException("interrupted while sending", e);
     }
+    return receivers;
   }
 
   /** Returns every attempt handed to the sink, in send order. */

@@ -17,8 +17,9 @@ package io.github.hyshmily.zeta.worker.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
+import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
@@ -27,16 +28,17 @@ import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
 import io.github.hyshmily.zeta.worker.dispatch.WorkerBroadcaster;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
+import io.grpc.stub.ServerCallStreamObserver;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -105,7 +107,7 @@ class WorkerContextTest {
       assertThat(context).hasSingleBean(CoolingScheduler.class);
       assertThat(context).hasSingleBean(DetectionPipeline.class);
 
-      assertThat(context).hasSingleBean(Consumer.class);
+      assertThat(context).hasSingleBean(FrameSender.class);
       assertThat(context.getBean(GrpcWorkerServer.class).port()).isPositive();
 
       assertThat(context).doesNotHaveBean(KeyReporter.class);
@@ -117,8 +119,95 @@ class WorkerContextTest {
     runner(false).run(context -> {
       assertThat(context).hasNotFailed();
       assertThat(context).hasSingleBean(WorkerBroadcaster.class);
-      assertThat(context).hasSingleBean(Consumer.class);
+      assertThat(context).hasSingleBean(FrameSender.class);
     });
+  }
+
+  /**
+   * The endpoint is the last thing to start and, on the way down, the first to stop taking work and
+   * the last to let go of it. Closing the server inside its own {@code stop()} completed every
+   * downlink before the cool-down wheels stopped and before the dispatcher's final drain, so the last
+   * decisions of the process were broadcast into an empty session index and counted as sent.
+   */
+  @Test
+  void theEndpointStopsAcceptingBeforeThePlanesDrainAndClosesAfterThem() {
+    RecordingObserver first = new RecordingObserver();
+    RecordingObserver second = new RecordingObserver();
+
+    runner(true).run(context -> {
+      assertThat(context).hasNotFailed();
+      GrpcWorkerServer server = context.getBean(GrpcWorkerServer.class);
+      DecisionDispatcher dispatcher = context.getBean(DecisionDispatcher.class);
+      CoolingScheduler cooling = context.getBean(CoolingScheduler.class);
+      SmartLifecycle endpoint = (SmartLifecycle) context.getBean("grpcServerLifecycle");
+
+      assertThat(dispatcher.getPhase()).isLessThan(cooling.getPhase());
+      assertThat(cooling.getPhase()).isLessThan(endpoint.getPhase());
+
+      server.sessions().open(hello("instance-1"), first, 8, 1024, Runnable::run);
+
+      endpoint.stop();
+
+      // The registry is untouched by the endpoint's own stop: a session it already holds stays
+      // writable, which is what the drain behind this step still needs.
+      assertThat(first.completed).as("stop() completed a downlink the drain still writes to").isFalse();
+      server.sessions().open(hello("instance-2"), second, 8, 1024, Runnable::run);
+      assertThat(second.completed).isFalse();
+      assertThat(server.sessions().size()).isEqualTo(2);
+    });
+
+    // Destroying the bean — after every lifecycle has stopped — is what completes the sessions.
+    assertThat(first.completed).isTrue();
+    assertThat(second.completed).isTrue();
+  }
+
+  private static TransportMethods.Hello hello(String instanceId) {
+    return new TransportMethods.Hello("order", instanceId);
+  }
+
+  /** Records whether the stream was completed; the session index only ever calls these two. */
+  private static final class RecordingObserver extends ServerCallStreamObserver<WireFrame> {
+
+    private boolean completed;
+
+    @Override
+    public void onNext(WireFrame value) {}
+
+    @Override
+    public void onError(Throwable t) {}
+
+    @Override
+    public void onCompleted() {
+      completed = true;
+    }
+
+    @Override
+    public boolean isCancelled() {
+      return false;
+    }
+
+    @Override
+    public void setOnCancelHandler(Runnable onCancelHandler) {}
+
+    @Override
+    public void setCompression(String compression) {}
+
+    @Override
+    public boolean isReady() {
+      return true;
+    }
+
+    @Override
+    public void setOnReadyHandler(Runnable onReadyHandler) {}
+
+    @Override
+    public void request(int count) {}
+
+    @Override
+    public void setMessageCompression(boolean enable) {}
+
+    @Override
+    public void disableAutoInboundFlowControl() {}
   }
 
   /**
@@ -132,7 +221,7 @@ class WorkerContextTest {
     properties.setEpochFile(tempDir.resolve("epoch-worker-a").toString());
     WorkerAutoConfiguration config = new WorkerAutoConfiguration(properties);
 
-    WorkerIdentity identity = config.workerIdentity(new ZetaProperties());
+    WorkerIdentity identity = config.workerIdentity();
 
     assertThat(identity.nodeId()).isEqualTo("worker-a");
   }

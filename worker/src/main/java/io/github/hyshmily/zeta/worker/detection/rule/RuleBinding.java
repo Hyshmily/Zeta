@@ -17,60 +17,38 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
-import io.micrometer.core.instrument.Counter;
 import java.util.concurrent.atomic.LongAdder;
-import org.jspecify.annotations.Nullable;
 
 /**
  * A published rule paired with the counters that belong to its id.
  *
- * <p>
- * The binding pairs the immutable rule with the counters of its id, so the
- * report path and the
- * cooling check read one object instead of chasing a second lookup through the
- * published rule set
- * and the metrics maps. The binding is never refreshed after publication: an
- * entry keeps the
- * binding that judged it, so a later publication cannot change the bar an
- * already-hot key is
- * measured against.
+ * <p>A promotion captures the binding, so the report path and the cooling check read thresholds and
+ * advance that rule's counters directly instead of chasing a second lookup through the published
+ * rule set and the metrics maps. The resolver builds and publishes the rule set once, so an entry
+ * keeps the binding that judged it.
  *
- * <p>
- * A promotion captures the binding, not the id: the entry keeps the rule that
- * judged it and can
- * advance that rule's counters with field reads, instead of a second lookup
- * through the published
- * rule set and the metrics maps. The counters are shared by every binding of an
- * id, so a
- * publication that replaces a rule with the same id keeps its cumulative
- * statistics.
- *
- * <p>
- * A binding whose id has been removed is retired: a hot entry that cools
- * afterwards finishes
- * against its captured rule, but its late update lands on counters whose meters
- * the publication
- * already removed, so no meter series is recreated.
+ * <p>Every total is a {@link LongAdder} read by the endpoint. The three Micrometer meters are
+ * {@link io.micrometer.core.instrument.FunctionCounter}s bound to those adders, so one rule event
+ * is one add: a per-step {@code Counter} would report a delta instead of a total on a step registry
+ * (OTLP, Datadog, StatsD, ...) and zero forever on a meter-less one.
  */
 @Internal
 public final class RuleBinding {
 
+  private final LongAdder promotions = new LongAdder();
+  private final LongAdder matches = new LongAdder();
+  private final LongAdder aborts = new LongAdder();
+  private final LongAdder cools = new LongAdder();
   private final HotKeyRule rule;
-  private final RuleCounters counters;
 
   /**
-   * Creates a binding over one published rule. The rule is immutable, so every
-   * threshold read is
-   * a direct final-field access; the counters are supplied by the resolver and
-   * may be shared with
-   * an older binding of the same rule id.
+   * Creates a binding over one published rule. The rule is immutable, so every threshold read is a
+   * direct final-field access.
    *
-   * @param rule     the published rule; never {@code null}
-   * @param counters the counters of the rule's id; never {@code null}
+   * @param rule the published rule; never {@code null}
    */
-  RuleBinding(HotKeyRule rule, RuleCounters counters) {
+  RuleBinding(HotKeyRule rule) {
     this.rule = rule;
-    this.counters = counters;
   }
 
   /** @return the rule this binding was published with */
@@ -78,158 +56,56 @@ public final class RuleBinding {
     return rule;
   }
 
-  /** @return the counters shared by every binding of this rule id */
-  RuleCounters counters() {
-    return counters;
+  /**
+   * Registers this rule's meters under its id. Called once while the resolver builds the published
+   * rule set.
+   *
+   * @param metrics the detection meters
+   */
+  void bind(WorkerDetectionMetrics metrics) {
+    String ruleId = rule.id();
+    metrics.ruleMatches(ruleId, matches);
+    metrics.rulePromotions(ruleId, promotions);
+    metrics.ruleCools(ruleId, cools);
   }
 
   /** @return eligible-report count */
   public long matches() {
-    return counters.matches();
+    return matches.sum();
   }
 
   /** @return promotion count */
   public long promotions() {
-    return counters.promotions();
+    return promotions.sum();
   }
 
   /** @return aborted-promotion count */
   public long aborts() {
-    return counters.aborts();
+    return aborts.sum();
   }
 
   /** @return cool-out count */
   public long cools() {
-    return counters.cools();
+    return cools.sum();
   }
 
   /** Records one resolved key against the rule. */
   public void recordMatch() {
-    counters.match();
+    matches.increment();
   }
 
   /** Records one promotion against the rule. */
   public void recordPromotion() {
-    counters.promotion();
+    promotions.increment();
   }
 
   /** Records one promotion whose HOT decision never reached the wire. */
   public void recordAbort() {
-    counters.abort();
+    aborts.increment();
   }
 
   /** Records one cool-down against the rule. */
   public void recordCool() {
-    counters.cool();
-  }
-
-  /** Marks this id's counters retired and removes its meters. */
-  void retire(WorkerDetectionMetrics metrics) {
-    counters.retire(metrics);
-  }
-}
-
-/**
- * The counters of one rule id.
- *
- * <p>
- * Every total is a {@link LongAdder} and is the value the endpoint and the
- * startup warning read: Micrometer's {@code Counter.count()} is not a cumulative
- * total on a step registry (OTLP, Datadog, StatsD, ...), and a meter-less
- * registry returns zero forever. The same increments also feed the three
- * Micrometer meters so a scrape still sees the series; the meters are a
- * reporting side channel, never the source of truth.
- */
-final class RuleCounters {
-
-  private final LongAdder matches = new LongAdder();
-  private final LongAdder promotions = new LongAdder();
-  private final LongAdder aborts = new LongAdder();
-  private final LongAdder cools = new LongAdder();
-
-  private @Nullable Counter matchMeter;
-  private @Nullable Counter promotionMeter;
-  private @Nullable Counter coolMeter;
-
-  /**
-   * Registers the three counters for this rule id. Called once, before the
-   * binding is published.
-   *
-   * @param metrics the detection meters
-   * @param ruleId  the rule id that tags the series
-   */
-  void bind(WorkerDetectionMetrics metrics, String ruleId) {
-    this.matchMeter = metrics.ruleMatches(ruleId);
-    this.promotionMeter = metrics.rulePromotions(ruleId);
-    this.coolMeter = metrics.ruleCools(ruleId);
-  }
-
-  /** @return the cumulative eligible-report count */
-  long matches() {
-    return matches.sum();
-  }
-
-  /** @return the cumulative promotion count */
-  long promotions() {
-    return promotions.sum();
-  }
-
-  /** @return the cumulative aborted-promotion count */
-  long aborts() {
-    return aborts.sum();
-  }
-
-  /** @return the cumulative cool-out count */
-  long cools() {
-    return cools.sum();
-  }
-
-  /** Records one eligible report. */
-  void match() {
-    matches.increment();
-    if (matchMeter != null) {
-      matchMeter.increment();
-    }
-  }
-
-  /** Records one promotion. */
-  void promotion() {
-    promotions.increment();
-    if (promotionMeter != null) {
-      promotionMeter.increment();
-    }
-  }
-
-  /** Records one aborted promotion. */
-  void abort() {
-    aborts.increment();
-  }
-
-  /** Records one cool-out. */
-  void cool() {
     cools.increment();
-    if (coolMeter != null) {
-      coolMeter.increment();
-    }
-  }
-
-  /**
-   * Removes this id's three meters. A late update still lands on the adder and
-   * the meter handle, but the removed meter is never scraped again; removal is
-   * idempotent, and a partially bound counter skips the handles it never
-   * received.
-   *
-   * @param metrics the detection meters that own the three registrations
-   */
-  void retire(WorkerDetectionMetrics metrics) {
-    if (matchMeter != null) {
-      metrics.remove(matchMeter);
-    }
-    if (promotionMeter != null) {
-      metrics.remove(promotionMeter);
-    }
-    if (coolMeter != null) {
-      metrics.remove(coolMeter);
-    }
   }
 }

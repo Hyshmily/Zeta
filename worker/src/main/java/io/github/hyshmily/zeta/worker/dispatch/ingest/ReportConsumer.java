@@ -30,8 +30,7 @@ import org.jspecify.annotations.Nullable;
  * Consumes batched per-key access counts reported by application instances.
  *
  * <p>The consumer owns transport concerns only: single-tenant app isolation, the incarnation fence,
- * the optional staleness filter, malformed-entry rejection, per-batch timing, and one error line per
- * failed entry. Every
+ * the optional staleness filter, malformed-entry rejection and per-batch timing. Every
  * well-formed {@code (key, count)} pair is handed to {@link DetectionPipeline}, which owns the
  * window, the rules and the HOT set.
  *
@@ -40,6 +39,13 @@ import org.jspecify.annotations.Nullable;
  * threshold downstream. Every report is fenced by incarnation: a durable queue or a bound App
  * dispatcher can outlive a Worker restart, and replaying pre-restart windows as current traffic
  * would resurrect dead hot keys.
+ *
+ * <p>Every gate reads a fixed-width field of the frame header, so the decoder applies all of them
+ * before it sizes the batch's arrays (see {@link #acceptHeader}).
+ *
+ * <p>An unreadable frame or a failing entry propagates to the stream transport, which logs it and
+ * discards the frame so a poison frame cannot close the stream that also carries every other key's
+ * traffic (design decisions: worker pipeline).
  */
 @Slf4j
 public class ReportConsumer {
@@ -63,8 +69,8 @@ public class ReportConsumer {
    */
   private final long workerEpoch;
 
-  /** The single tenant this Worker serves, or {@code null} to accept every report. */
-  private final @Nullable String appName;
+  /** The single tenant this Worker serves. */
+  private final String appName;
 
   /**
    * Constructs a single-tenant consumer.
@@ -73,14 +79,14 @@ public class ReportConsumer {
    * @param workerEpoch          this Worker incarnation's epoch
    * @param stalenessThresholdMs the optional report staleness threshold ({@code 0} disables it)
    * @param metrics              the detection-plane meters (a meter-less instance is a no-op)
-   * @param appName              the tenant this Worker serves, or {@code null} to accept every report
+   * @param appName              the tenant this Worker serves; never blank
    */
   public ReportConsumer(
     DetectionPipeline pipeline,
     long workerEpoch,
     long stalenessThresholdMs,
     WorkerDetectionMetrics metrics,
-    @Nullable String appName
+    String appName
   ) {
     this.metrics = metrics;
     this.pipeline = pipeline;
@@ -92,62 +98,75 @@ public class ReportConsumer {
   /**
    * Main entry point for one inbound report frame.
    *
-   * <p>Decoding owns the tenant gate: the sender's application name is read first and a foreign
-   * sender's batch is dropped before its key and count arrays are allocated. An unreadable frame is
-   * discarded here rather than thrown, because the stream it arrived on also carries every other
-   * batch.
+   * <p>The decoder applies this consumer's header gate — tenant, detection switch, incarnation fence,
+   * optional staleness — before it sizes the key and count arrays, so a refused batch is dropped
+   * without decoding a single key (design decisions: worker pipeline).
    *
    * @param frame the received frame, never {@code null}
    */
   public void onFrame(WireFrame frame) {
-    try {
-      ReportMessage message = WireCodec.decodeReport(frame, this::acceptApp);
-      if (message != null) {
-        consume(message);
-      }
-    } catch (Exception e) {
-      log.error("Unreadable report frame discarded to keep the stream alive", e);
+    ReportMessage message = WireCodec.decodeReport(frame, this::acceptHeader);
+    if (message != null) {
+      consume(message);
     }
   }
 
   /**
-   * Applies the transport gates in cost order — detection enabled, incarnation fence, optional
-   * staleness — then evaluates the batch with one monotonic sample and one window slice. Malformed
-   * entries are counted and skipped; a per-entry failure is logged and does not abort the batch.
+   * The decoder's header gate, in cost order: tenant, detection enabled, incarnation fence, optional
+   * staleness, then the empty batch.
+   *
+   * <p>The tenant comparison stays on the report frame, not on the handshake: the uplink is a
+   * separate call and carries no {@code Hello}, so this check is the only boundary that keeps another
+   * application's counts out of this Worker's single-tenant detection window.
+   *
+   * @param senderApp   the reporting application's name, or {@code null} when the frame declares none
+   * @param timestamp   the batch's wall-clock send time
+   * @param targetEpoch the incarnation the batch was addressed to
+   * @param size        the declared entry count, not yet validated
+   * @return {@code true} when the batch is worth decoding
+   */
+  private boolean acceptHeader(@Nullable String senderApp, long timestamp, long targetEpoch, int size) {
+    if (!appName.equals(senderApp)) {
+      log.debug("Dropped report for foreign application: expected={}, actual={}", appName, senderApp);
+      return false;
+    }
+
+    if (!pipeline.enabled()) {
+      metrics.countDisabledReport(Math.max(0, size));
+      return false;
+    }
+
+    if (targetEpoch != workerEpoch) {
+      metrics.countEpochDroppedReport();
+      log.debug(
+        "Dropped report for a previous Worker incarnation: appName={}, targetEpoch={}, currentEpoch={}",
+        senderApp,
+        targetEpoch,
+        workerEpoch
+      );
+      return false;
+    }
+
+    if (stalenessThresholdMs > 0) {
+      long age = ageMillis(currentTimeMillis(), timestamp);
+      if (age > stalenessThresholdMs) {
+        metrics.countStaleDroppedReport();
+        log.debug("Stale report dropped: appName={}, age={}ms", senderApp, age);
+        return false;
+      }
+    }
+
+    return size > 0;
+  }
+
+  /**
+   * Evaluates a decoded batch with one monotonic sample and one window slice. Malformed entries are
+   * counted and skipped.
    *
    * @param message the decoded report batch
    */
   private void consume(ReportMessage message) {
     int size = message.size();
-    if (!pipeline.enabled()) {
-      metrics.countDisabledReport(size);
-      return;
-    }
-
-    if (message.targetEpoch() != workerEpoch) {
-      metrics.countEpochDroppedReport();
-      log.debug(
-        "Dropped report for a previous Worker incarnation: appName={}, targetEpoch={}, currentEpoch={}",
-        message.appName(),
-        message.targetEpoch(),
-        workerEpoch
-      );
-      return;
-    }
-
-    if (stalenessThresholdMs > 0) {
-      long age = ageMillis(currentTimeMillis(), message.timestamp());
-      if (age > stalenessThresholdMs) {
-        metrics.countStaleDroppedReport();
-        log.debug("Stale report dropped: appName={}, age={}ms", message.appName(), age);
-        return;
-      }
-    }
-
-    if (size == 0) {
-      return;
-    }
-
     long evalStartNanos = metrics.startReportEval();
     long nowSlice = pipeline.sliceIndex(TimeSource.monotonicMillis());
 
@@ -157,16 +176,11 @@ public class ReportConsumer {
     for (int i = 0; i < size; i++) {
       String key = keys[i];
       long count = counts[i];
-      try {
-        if (key.isBlank() || count <= 0L) {
-          malformed++;
-          continue;
-        }
-
-        pipeline.onReport(key, count, nowSlice);
-      } catch (Exception e) {
-        log.error("Error processing report entry: appName={}, key={}, count={}", message.appName(), key, count, e);
+      if (key.isBlank() || count <= 0L) {
+        malformed++;
+        continue;
       }
+      pipeline.onReport(key, count, nowSlice);
     }
 
     if (malformed > 0 && log.isDebugEnabled()) {
@@ -176,24 +190,6 @@ public class ReportConsumer {
     if (malformed < size) {
       metrics.recordReportEval(evalStartNanos);
     }
-  }
-
-  /**
-   * The tenant gate passed to the decoder.
-   *
-   * <p>It stays on the report frame, not on the handshake: the uplink is a separate call and carries
-   * no {@code Hello}, so this comparison is the only boundary that keeps another application's
-   * counts out of this Worker's single-tenant detection window.
-   *
-   * @param senderApp the reporting application's name
-   * @return {@code true} when this Worker serves the sender
-   */
-  private boolean acceptApp(@Nullable String senderApp) {
-    if (appName != null && !appName.equals(senderApp)) {
-      log.debug("Dropped report for foreign application: expected={}, actual={}", appName, senderApp);
-      return false;
-    }
-    return true;
   }
 
   /**

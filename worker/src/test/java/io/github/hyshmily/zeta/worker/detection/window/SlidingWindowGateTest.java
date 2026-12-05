@@ -1,0 +1,89 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.worker.detection.window;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+
+/**
+ * The single-hit gate: a brand-new key's first one-access report costs one bit, and the window it
+ * eventually gets carries both accesses.
+ */
+class SlidingWindowGateTest {
+
+  private static SlidingWindowDetector gated() {
+    return new SlidingWindowDetector(WindowGeometry.of(4, 4), 0, true);
+  }
+
+  @Test
+  void theFirstSingleAccessIsAbsorbedAndTheSecondCarriesBoth() {
+    SlidingWindowDetector detector = gated();
+
+    assertThat(detector.addCountAtSlice("scan", 1, 100)).as("the first hit is still traffic").isEqualTo(1);
+    assertThat(detector.activeWindows()).as("a one-hit key costs one bit, not a window").isZero();
+
+    assertThat(detector.addCountAtSlice("scan", 1, 101)).as("the absorbed hit comes back with the second").isEqualTo(2);
+    assertThat(detector.activeWindows()).isOne();
+  }
+
+  /** A batched report carries its own access count; folding it would lose all but one of them. */
+  @Test
+  void aBatchOfMoreThanOneAccessIsNeverAbsorbed() {
+    SlidingWindowDetector detector = gated();
+
+    assertThat(detector.addCountAtSlice("batch", 500, 100)).isEqualTo(500);
+    assertThat(detector.activeWindows()).isOne();
+  }
+
+  /** The gate is armed per deployment: without it the first hit creates the window immediately. */
+  @Test
+  void anUngatedDetectorCreatesTheWindowOnTheFirstHit() {
+    SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
+
+    assertThat(detector.addCountAtSlice("scan", 1, 100)).isEqualTo(1);
+    assertThat(detector.activeWindows()).isOne();
+  }
+
+  /** A returning key keeps accumulating in its window; the gate only ever sees brand-new keys. */
+  @Test
+  void aResidentKeyIsNeverConsultedAgain() {
+    SlidingWindowDetector detector = gated();
+    detector.addCountAtSlice("scan", 1, 100);
+    detector.addCountAtSlice("scan", 1, 101);
+
+    assertThat(detector.addCountAtSlice("scan", 1, 102)).isEqualTo(3);
+    assertThat(detector.activeWindows()).isOne();
+  }
+
+  /**
+   * A batch sampled before a window boundary must not clear the block the newer window took over.
+   * Clearing it erases the bit the newer window just recorded and rolls the rotation marker back, so
+   * the key's next report is absorbed a second time and its window starts one access short.
+   */
+  @Test
+  void aBatchSampledBeforeTheBoundaryDoesNotClearTheNewerWindowsBlock() {
+    SlidingWindowDetector detector = gated();
+
+    assertThat(detector.addCountAtSlice("late", 1, 4)).as("the first hit costs one bit").isEqualTo(1);
+    assertThat(detector.addCountAtSlice("stale", 1, 1))
+      .as("a batch from the window that just rotated out")
+      .isEqualTo(1);
+    assertThat(detector.addCountAtSlice("late", 1, 5))
+      .as("the newer window's bit survived the stale batch")
+      .isEqualTo(2);
+  }
+}

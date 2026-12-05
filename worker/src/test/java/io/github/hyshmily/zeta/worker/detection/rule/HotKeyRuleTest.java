@@ -36,7 +36,9 @@ class HotKeyRuleTest {
     HotKeyRule defaultSecond = new HotKeyRule("default", MatchType.PREFIX, "d", 0, 1, 5L, 1L, 500L, 100L, null);
 
     assertThat(first).isEqualTo(second).hasSameHashCodeAs(second);
-    assertThat(RuleSet.of(List.of(first), defaultFirst)).isEqualTo(RuleSet.of(List.of(second), defaultSecond));
+    assertThat(RuleSet.of(List.of(first), defaultFirst).hash())
+      .as("identical effective text yields one fingerprint")
+      .isEqualTo(RuleSet.of(List.of(second), defaultSecond).hash());
   }
 
   /**

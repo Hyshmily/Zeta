@@ -18,9 +18,7 @@ package io.github.hyshmily.zeta.worker.ingest;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -58,7 +56,7 @@ class ReportConsumerTest {
   }
 
   private ReportConsumer consumer(long stalenessMs) {
-    return new ReportConsumer(pipeline, EPOCH, stalenessMs, new WorkerDetectionMetrics(null), null);
+    return new ReportConsumer(pipeline, EPOCH, stalenessMs, new WorkerDetectionMetrics(null), "app");
   }
 
   @Test
@@ -125,7 +123,7 @@ class ReportConsumerTest {
   void anAllMalformedBatchDoesNotRecordAnEvaluationSample() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
-      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, 0L, new WorkerDetectionMetrics(registry), null);
+      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, 0L, new WorkerDetectionMetrics(registry), "app");
       Map<String, Long> counts = new HashMap<>();
       counts.put("zero", 0L);
       counts.put("negative", -1L);
@@ -167,28 +165,41 @@ class ReportConsumerTest {
   }
 
   /**
-   * A frame whose structure contradicts itself is dropped here: the stream also carries every other
-   * batch, so a decode failure must not escape.
+   * A frame whose structure contradicts itself throws to the transport's handler boundary, which
+   * logs it and drops the frame: the stream also carries every other batch, so the discard belongs
+   * to the one place that owns the stream.
    */
   @Test
-  void discardsAnUnreadableFrameInsteadOfThrowing() {
+  void anUnreadableFrameThrowsToTheTransportBoundary() {
     byte[] truncated = WireCodec.encodeReport(
       new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), EPOCH, new String[] { "k" }, new long[] { 1L }, 1)
     ).bytes();
     WireFrame frame = new WireFrame(java.util.Arrays.copyOf(truncated, truncated.length - 1));
 
-    consumer(0).onFrame(frame);
-
+    assertThatThrownBy(() -> consumer(0).onFrame(frame)).isInstanceOf(RuntimeException.class);
+    // The header gate asked whether detection was enabled; no key was ever evaluated.
+    verify(pipeline, org.mockito.Mockito.atLeastOnce()).enabled();
+    verify(pipeline, org.mockito.Mockito.never()).onReport(
+      org.mockito.ArgumentMatchers.anyString(),
+      anyLong(),
+      anyLong()
+    );
     verifyNoMoreInteractions(pipeline);
   }
 
+  /**
+   * A failing entry aborts the batch and propagates: a pipeline failure is a defect, not a data
+   * condition, and the transport boundary discards the frame.
+   */
   @Test
-  void swallowsAPipelineFailureAndKeepsConsumingTheBatch() {
+  void aPipelineFailurePropagatesAndAbortsTheBatch() {
     lenient().doThrow(new IllegalStateException("boom")).when(pipeline).onReport(eq("bad"), eq(1L), anyLong());
-    consumer(0).onFrame(frame(EPOCH, Map.of("bad", 1L, "good", 2L)));
+    Map<String, Long> counts = new java.util.LinkedHashMap<>();
+    counts.put("bad", 1L);
+    counts.put("good", 2L);
 
-    verify(pipeline).onReport(eq("good"), eq(2L), anyLong());
-    verify(pipeline, atLeastOnce()).onReport(anyString(), anyLong(), anyLong());
+    assertThatThrownBy(() -> consumer(0).onFrame(frame(EPOCH, counts))).isInstanceOf(IllegalStateException.class);
+    verify(pipeline, never()).onReport(eq("good"), eq(2L), anyLong());
   }
 
   private static WireFrame frame(long epoch, Map<String, Long> counts) {

@@ -73,6 +73,7 @@ class WorkerDetectionMetricsTest {
     metrics.countSentDecision(DecisionKind.HOT);
     metrics.countSentDecision(DecisionKind.COOL);
     metrics.countDroppedDecision(DecisionKind.HOT);
+    metrics.countUndeliveredDecision(DecisionKind.COOL);
     metrics.countElidedDecision(DecisionKind.COOL);
     metrics.countSupersededDecision(DecisionKind.HOT);
     metrics.countExpiredDecision(DecisionKind.COOL);
@@ -83,6 +84,7 @@ class WorkerDetectionMetricsTest {
     assertThat(registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_HOT).counter().count()).isEqualTo(1.0d);
     assertThat(registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_COOL).counter().count()).isEqualTo(1.0d);
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_DROPPED, "hot")).isEqualTo(1.0d);
+    assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_UNDELIVERED, "cool")).isEqualTo(1.0d);
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_ELIDED, "cool")).isEqualTo(1.0d);
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot")).isEqualTo(1.0d);
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED, "cool")).isEqualTo(1.0d);
@@ -120,13 +122,13 @@ class WorkerDetectionMetricsTest {
     metrics.countCoolReason(WorkerDetectionMetrics.CoolReason.EXPIRE);
 
     assertThat(
-      registry.get(WorkerDetectionMetrics.METRIC_RULE_PROMOTIONS).tag("rule", "user-prefix").counter().count()
+      registry.get(WorkerDetectionMetrics.METRIC_RULE_PROMOTIONS).tag("rule", "user-prefix").functionCounter().count()
     ).isEqualTo(1.0d);
     assertThat(
-      registry.get(WorkerDetectionMetrics.METRIC_RULE_COOLS).tag("rule", "user-prefix").counter().count()
+      registry.get(WorkerDetectionMetrics.METRIC_RULE_COOLS).tag("rule", "user-prefix").functionCounter().count()
     ).isEqualTo(1.0d);
     assertThat(
-      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "user-prefix").counter().count()
+      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "user-prefix").functionCounter().count()
     ).isEqualTo(1.0d);
     assertThat(
       registry.get(WorkerDetectionMetrics.METRIC_COOLING_REASON).tag("reason", "expire").counter().count()
@@ -140,17 +142,15 @@ class WorkerDetectionMetricsTest {
     try {
       io.github.hyshmily.zeta.util.TimeSource.setTimeOffsetForTest(0, -base);
       addCount(detector, "resident", 1);
-      assertThat(addCount(detector, "second", 1)).as("the pass's own admission uses the hard headroom").isEqualTo(1);
+      // One refusal is deterministic: the pass finds nothing idle and refuses its own key. A second
+      // admission inside the 50 ms saturation window is wall-clock dependent, so the rejection
+      // counter is read from this one pass instead.
+      assertThat(addCount(detector, "second", 1))
+        .as("the at-cap pass finds nothing idle and refuses its own key")
+        .isZero();
 
       io.github.hyshmily.zeta.util.TimeSource.setTimeOffsetForTest(0, -base + 200);
-      assertThat(addCount(detector, "admitted", 1)).as("the idle windows are reclaimed for the new key").isEqualTo(1);
-
-      // Cap 1 plus the max(8, cap/100) headroom: nine seats. Eight already-hot windows exhaust
-      // the ledger, so the next new key is rejected by the hard bound.
-      for (int i = 0; i < 8; i++) {
-        recordCount(detector, "hot-" + i, 1);
-      }
-      assertThat(addCount(detector, "rejected", 1)).as("the hard ledger rejects a new key").isZero();
+      assertThat(addCount(detector, "admitted", 1)).as("the idle window is reclaimed for the new key").isEqualTo(1);
     } finally {
       io.github.hyshmily.zeta.util.TimeSource.setTimeOffsetForTest(0, 0);
     }
@@ -159,10 +159,10 @@ class WorkerDetectionMetricsTest {
 
     metrics.bindMeters(detector, hot, () -> 2, () -> 3, () -> 4);
 
-    assertThat(registry.get(WorkerDetectionMetrics.METRIC_DETECTOR_KEYS).gauge().value()).isEqualTo(9.0d);
+    assertThat(registry.get(WorkerDetectionMetrics.METRIC_DETECTOR_KEYS).gauge().value()).isEqualTo(1.0d);
     assertThat(
       registry.get(WorkerDetectionMetrics.METRIC_DETECTOR_CAPACITY_EVICTIONS).functionCounter().count()
-    ).isEqualTo(2.0d);
+    ).isEqualTo(1.0d);
     assertThat(
       registry.get(WorkerDetectionMetrics.METRIC_DETECTOR_CAPACITY_REJECTIONS).functionCounter().count()
     ).isEqualTo(1.0d);

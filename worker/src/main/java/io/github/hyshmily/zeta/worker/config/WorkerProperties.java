@@ -53,17 +53,16 @@ public class WorkerProperties {
   /**
    * Soft admission cap on the number of <b>distinct keys</b> the window table tracks at once. A
    * key already tracked keeps counting; a brand-new key at the cap first reclaims an idle window
-   * and is rejected only when a bounded sample finds none. A hard headroom above the cap bounds
-   * the overshoot from contended admissions. {@code 0} disables the cap.
+   * and is refused while the table stays full. {@code 0} disables the cap.
    */
   @Min(0)
   private long maxTrackedKeys = 1_000_000L;
 
   /**
    * Explicit Worker node id: the identity stamped on decisions and heartbeats, matched by the App's
-   * {@code workers[].node-id}, and the default epoch file name. When blank, {@code INSTANCE_ID} then
-   * {@code zeta.local.instance-id} are tried; when all are blank an id is generated per start, so
-   * epoch persistence resets. Set this (or one of the fallbacks) in every deployment that restarts.
+   * {@code workers[].node-id}, and the default epoch file name. When blank, {@code INSTANCE_ID} is
+   * tried; when both are blank an id is generated per start, so epoch persistence resets. Set this
+   * (or {@code INSTANCE_ID}) in every deployment that restarts.
    */
   private String nodeId = "";
 
@@ -144,13 +143,6 @@ public class WorkerProperties {
 
     @Min(100)
     private int pingIntervalMs = 1_000;
-
-    /**
-     * Grace period before the Worker reports ready with an empty HOT registry. Only gates the
-     * ring-admission signal.
-     */
-    @Min(0)
-    private long readyGraceMs = 3_000;
   }
 
   /** The detection plane. */
@@ -192,8 +184,12 @@ public class WorkerProperties {
     @Min(1)
     private int slices = 16;
 
-    /** Idle-window reclamation threshold. Memory only: an idle window sums to zero anyway. */
-    private Duration retention = Duration.ofMinutes(2);
+    /**
+     * Idle-window reclamation threshold. Memory only: an idle window sums to zero anyway. Keep it
+     * close to the sweep interval — a window that has summed to zero for a whole window length is
+     * already dead weight, and a minute of retention costs an idle tracked key its full ring.
+     */
+    private Duration retention = Duration.ofSeconds(15);
   }
 
   /** The mandatory fallback rule. */
@@ -266,7 +262,7 @@ public class WorkerProperties {
     private Duration lowQpsCheckInterval = Duration.ofSeconds(1);
 
     /** Period of the timer-repair scan; a lost check is late by at most this interval plus the repair grace. */
-    private Duration sweepInterval = Duration.ofSeconds(30);
+    private Duration sweepInterval = Duration.ofSeconds(15);
 
     /**
      * Number of striped cool-down wheels, one advancing thread each. The wheel's links and clock

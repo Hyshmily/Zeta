@@ -19,8 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
+import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.transport.RecordingDecisionSink;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;

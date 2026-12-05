@@ -20,9 +20,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
+import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.transport.RecordingDecisionSink;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
@@ -111,6 +112,36 @@ class WorkerBroadcasterTest {
     assertThat(broadcaster.send(ZetaDecision.hot("key", 14L), Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.FAILED
     );
+  }
+
+  /**
+   * A frame no session accepted is not wire truth: it is counted as undelivered rather than sent,
+   * and the key keeps no confirmed record, so the same decision is offered again instead of being
+   * elided as a duplicate.
+   */
+  @Test
+  void aSendNoSessionAcceptedIsUndeliveredAndNotWireTruth() {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    try {
+      WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(registry);
+      broadcaster = new WorkerBroadcaster(sink.receivers(0), IDENTITY, "order", metrics, 30_000L, 65_536L);
+
+      assertThat(broadcaster.send(ZetaDecision.hot("k", 7L), Long.MAX_VALUE)).isEqualTo(
+        WorkerBroadcaster.Delivery.UNDELIVERED
+      );
+      assertThat(broadcaster.send(ZetaDecision.hot("k", 7L), Long.MAX_VALUE))
+        .as("no confirmed record, so the replay is offered again")
+        .isEqualTo(WorkerBroadcaster.Delivery.UNDELIVERED);
+
+      assertThat(
+        registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_UNDELIVERED).tag("type", "hot").counter().count()
+      ).isEqualTo(2.0d);
+      assertThat(registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_HOT).counter().count())
+        .as("nothing reached a session")
+        .isZero();
+    } finally {
+      registry.close();
+    }
   }
 
   /**
@@ -404,7 +435,14 @@ class WorkerBroadcasterTest {
     int hotKeys = 100;
     int coolKeys = 50_000;
     // The ledger is what this test measures; the sink keeps the decisions and asserts nothing.
-    broadcaster = new WorkerBroadcaster(new RecordingDecisionSink(), IDENTITY, "order", new WorkerDetectionMetrics(null), 30_000L, 1_000L);
+    broadcaster = new WorkerBroadcaster(
+      new RecordingDecisionSink(),
+      IDENTITY,
+      "order",
+      new WorkerDetectionMetrics(null),
+      30_000L,
+      1_000L
+    );
 
     for (int i = 0; i < hotKeys; i++) {
       assertThat(broadcaster.send(ZetaDecision.hot("hot-" + i, 1L), Long.MAX_VALUE)).isEqualTo(

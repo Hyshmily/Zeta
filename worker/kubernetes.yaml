@@ -62,8 +62,8 @@ data:
           rules:
             - id: users-namespace
               match:
-                # 裸缓存名，匹配 `users:...`；不要写完整的 key。
-                # The bare cache name, matching `users:...`; never the full key.
+                # 裸缓存名，匹配 `users:...` 与 `users\u0000...`；不要写完整的 key。
+                # The bare cache name, matching `users:...` and `users\u0000...`; never the full key.
                 type: namespace
                 key: users
               priority: 10

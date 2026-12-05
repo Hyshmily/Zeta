@@ -110,7 +110,12 @@ public class DetectionPipeline {
       return;
     }
 
-    long sum = detector.addCountAtSlice(key, count, nowSlice);
+    // The window sum never exceeds the batch that just entered it, so the maximum only repairs the
+    // two paths that drop the add: a refused admission at the tracked-key cap and a write that
+    // arrived after its slice had slid out of the window. A batch that clears the threshold on its
+    // own is traffic the Worker has already observed; losing it because a cold-key flood filled the
+    // table would blind the one key the table exists to find.
+    long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice), count);
     // The floor and the exact index are read from one published snapshot: a special
     // key with a low EXACT threshold
     // cannot pull every warm key into the match cache, and a concurrent rule

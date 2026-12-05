@@ -523,9 +523,9 @@ class SlidingWindowDetectorTest {
   }
 
   /**
-   * A cap-sized sample reclaims every idle window it visits, not just the oldest: the other
-   * report threads cannot take the sample's {@code tryLock}, so the seats released by one walk are
-   * what let their admissions succeed instead of being rejected.
+   * A cap-sized sample reclaims every idle window it visits, not just the oldest: the other report
+   * threads cannot take the sample's {@code tryLock}, so one walk makes room for the admissions
+   * queued behind it.
    */
   @Test
   void capacityReclaimReleasesEveryIdleWindowInOneSample() {
@@ -546,62 +546,9 @@ class SlidingWindowDetectorTest {
   }
 
   /**
-   * A tombstone sampled by a report is a new admission, not a reservation: its seat was returned
-   * when it was set, so the replacement must run the same cap sample as a first touch. Directly
-   * reserving would bypass the sample and leave reclaimable idle windows tracked.
-   */
-  @Test
-  void aTombstoneReplacementRunsTheCapacitySample() throws Exception {
-    long base = TimeSource.monotonicMillis();
-    try {
-      TimeSource.setTimeOffsetForTest(0, -base);
-      SlidingWindowDetector detector = detector(64, 4, 1);
-
-      Field windowsField = SlidingWindowDetector.class.getDeclaredField("windows");
-      windowsField.setAccessible(true);
-      @SuppressWarnings({ "unchecked", "rawtypes" })
-      ConcurrentHashMap<String, Object> realWindows = (ConcurrentHashMap<String, Object>) windowsField.get(detector);
-
-      recordCount(detector, "dead", 1);
-      Object deadWindow = realWindows.get("dead");
-
-      // Give the table four live seats at t=200, then tombstone only the t=0 window. The table is
-      // above the soft cap (1) but below the hard ledger (9), which is where a direct reservation
-      // bypasses the sampling gate.
-      TimeSource.setTimeOffsetForTest(0, -base + 200);
-      for (int i = 0; i < 4; i++) {
-        recordCount(detector, "hot-" + i, 1);
-      }
-      detector.evictStale(0);
-      assertThat(detector.activeWindows()).isEqualTo(4);
-
-      TimeSource.setTimeOffsetForTest(0, -base + 400);
-      @SuppressWarnings({ "unchecked", "rawtypes" })
-      ConcurrentHashMap<String, Object> tombstoneLookup = new TombstoneLookupMap("ghost", deadWindow);
-      tombstoneLookup.putAll(realWindows);
-
-      Field reclaimerField = SlidingWindowDetector.class.getDeclaredField("reclaimer");
-      reclaimerField.setAccessible(true);
-      Object reclaimer = reclaimerField.get(detector);
-      Field reclaimerMap = reclaimer.getClass().getDeclaredField("map");
-      reclaimerMap.setAccessible(true);
-      reclaimerMap.set(reclaimer, tombstoneLookup);
-      windowsField.set(detector, tombstoneLookup);
-
-      assertThat(addCount(detector, "ghost", 1)).isEqualTo(1);
-      assertThat(detector.capacityEvictions())
-        .as("the four stale windows were reclaimed by the admission's sample")
-        .isEqualTo(4);
-      assertThat(detector.activeWindows()).as("only the replacement window remains").isOne();
-    } finally {
-      TimeSource.setTimeOffsetForTest(0, 0);
-    }
-  }
-
-  /**
    * A weak iterator can still show an entry another path already evicted. That ghost must not be
-   * counted as a capacity eviction: this pass did not release its seat. The ghost is injected by a
-   * map whose iterator yields the detached, tombstoned window ahead of the two real stale entries.
+   * counted as a capacity eviction: this pass did not reclaim it. The ghost is injected by a map
+   * whose iterator yields the detached, tombstoned window ahead of the two real stale entries.
    */
   @Test
   void aConcurrentlyRemovedGhostIsNotCountedAsACapacityEviction() throws Exception {
@@ -658,7 +605,34 @@ class SlidingWindowDetectorTest {
 
     SlidingWindowDetector.KeyWindow window = windowOf(detector, "one-slice");
     assertThat(window.slices).as("no ring for a key seen in a single slice").isNull();
-    assertThat(window.singleCount).isEqualTo(5);
+    assertThat(SlidingWindowDetector.count(window.singleSlot)).isEqualTo(5);
+  }
+
+  /** Two writes in the same slice stay in the one-word slot: the ring is the price of spanning. */
+  @Test
+  void aRepeatedWriteInTheSameSliceStaysInTheSlot() throws Exception {
+    SlidingWindowDetector detector = detector(4, 4, 0);
+    assertThat(detector.addCountAtSlice("same", 3, 100)).isEqualTo(3);
+    assertThat(detector.addCountAtSlice("same", 4, 100)).isEqualTo(7);
+
+    assertThat(windowOf(detector, "same").slices).as("one slice, one word").isNull();
+  }
+
+  /**
+   * A key touched once per window keeps its single slot forever: the resident slice has already slid
+   * out, so the next write replaces it instead of allocating a ring for two writes that never shared
+   * a window.
+   */
+  @Test
+  void aWriteAfterTheResidentSliceSlidOutReusesTheSlot() throws Exception {
+    SlidingWindowDetector detector = detector(4, 4, 0);
+    assertThat(detector.addCountAtSlice("cold", 2, 100)).isEqualTo(2);
+    // Five slices later the first write contributes to no sum any more.
+    assertThat(detector.addCountAtSlice("cold", 3, 105)).isEqualTo(3);
+
+    SlidingWindowDetector.KeyWindow window = windowOf(detector, "cold");
+    assertThat(window.slices).as("no ring for two writes that never shared a window").isNull();
+    assertThat(SlidingWindowDetector.count(window.singleSlot)).isEqualTo(3);
   }
 
   /**
@@ -730,26 +704,11 @@ class SlidingWindowDetectorTest {
     Field windowsField = SlidingWindowDetector.class.getDeclaredField("windows");
     windowsField.setAccessible(true);
     @SuppressWarnings("unchecked")
-    ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow> windows =
-      (ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow>) windowsField.get(detector);
+    ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow> windows = (ConcurrentHashMap<
+      String,
+      SlidingWindowDetector.KeyWindow
+    >) windowsField.get(detector);
     return windows.get(key);
-  }
-
-  /** A map whose lookup returns a detached tombstone without making it a map entry. */
-  private static final class TombstoneLookupMap<K, V> extends ConcurrentHashMap<K, V> {
-
-    private final K tombstoneKey;
-    private final V tombstoneValue;
-
-    TombstoneLookupMap(K tombstoneKey, V tombstoneValue) {
-      this.tombstoneKey = tombstoneKey;
-      this.tombstoneValue = tombstoneValue;
-    }
-
-    @Override
-    public V get(Object key) {
-      return tombstoneKey.equals(key) ? tombstoneValue : super.get(key);
-    }
   }
 
   /** A map whose iterator prepends one detached entry the concurrent removal already tombstoned. */
@@ -798,34 +757,30 @@ class SlidingWindowDetectorTest {
   }
 
   /**
-   * A rejected admission at the hard ledger must arm the periodic scan's relief signal: the
-   * sweep then runs with the window-length threshold instead of the retention, bounding the
-   * lockout to one scan interval.
+   * A rejected admission must arm the periodic scan's relief signal: the sweep then runs with the
+   * window-length threshold instead of the retention, bounding the lockout to one scan interval.
+   * The empty pass that opened the window arms it too, because its walk also found nothing.
    */
   @Test
-  void rejectedAdmissionAtTheHardLedgerArmsReliefOnce() {
+  void rejectedAdmissionAtTheCapArmsReliefOnce() {
     SlidingWindowDetector detector = detector(60_000, 16, 1);
     addCount(detector, "resident", 1);
     assertThat(detector.consumeReliefRequest()).as("an ordinary admission does not arm relief").isFalse();
 
-    // Cap 1 plus the max(8, cap/100) headroom: nine seats. Nine already-hot windows exhaust the
-    // ledger without going through the soft-cap sample.
-    for (int i = 0; i < 9; i++) {
-      recordCount(detector, "hot-" + i, 1);
-    }
-    assertThat(addCount(detector, "rejected", 1)).isZero();
-
-    assertThat(detector.consumeReliefRequest()).isTrue();
+    // The at-cap pass finds nothing idle, opens the saturation window and refuses its own key.
+    assertThat(addCount(detector, "hot-0", 1)).isZero();
+    assertThat(detector.rejectedNewKeys()).as("the refusal is counted").isEqualTo(1);
+    assertThat(detector.consumeReliefRequest()).as("the empty pass arms relief").isTrue();
     assertThat(detector.consumeReliefRequest()).as("the signal is consumed exactly once").isFalse();
-    assertThat(detector.rejectedNewKeys()).isEqualTo(1);
+    assertThat(detector.activeWindows()).as("the refused arrival created no window").isOne();
   }
 
   /**
-   * The hard ledger still gets one uncontended pass: when every resident window is idle enough for
-   * a sample to reclaim, the admission frees a seat instead of waiting for the periodic sweep.
+   * A table at the cap still gets one uncontended pass: when every resident window is idle enough
+   * for a sample to reclaim, the admission frees room instead of waiting for the periodic sweep.
    */
   @Test
-  void hardHeadroomReclaimsIdleWindowsBeforeRejecting() {
+  void atTheCapReclaimsIdleWindowsBeforeWaitingForTheSweep() {
     long base = TimeSource.monotonicMillis();
     try {
       TimeSource.setTimeOffsetForTest(0, -base);
@@ -833,11 +788,14 @@ class SlidingWindowDetectorTest {
       for (int i = 0; i < 18; i++) {
         recordCount(detector, "hot-" + i, 1);
       }
+      // The first ten keys fill the cap; every later arrival is refused, because the pass a full
+      // table runs walks only live windows and finds nothing to reclaim.
+      assertThat(detector.activeWindows()).isEqualTo(10);
 
       TimeSource.setTimeOffsetForTest(0, -base + 200);
       assertThat(addCount(detector, "new", 1)).as("the at-cap pass reclaimed the idle windows").isEqualTo(1);
-      assertThat(detector.activeWindows()).as("the new window replaced the idle table").isEqualTo(1);
-      assertThat(detector.capacityEvictions()).isEqualTo(18);
+      assertThat(detector.activeWindows()).as("the new window replaced the idle table").isOne();
+      assertThat(detector.capacityEvictions()).isEqualTo(10);
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
     }
@@ -872,51 +830,14 @@ class SlidingWindowDetectorTest {
   }
 
   /**
-   * A key that already holds a registry seat is not a "new key": when its window was reclaimed and
-   * the table is at the tracked-key cap, its count is still admitted so a live hot key does not
-   * look quiet to a LOW_QPS cool-down.
+   * The admission bound is the map's own size, so a table drained by the periodic sweep admits again
+   * on its next first touch. Continuous churn at the cap therefore never wedges the table.
    */
   @Test
-  void recordCountAdmitsAHotKeysWindowAtTheTrackedKeyCap() {
-    SlidingWindowDetector detector = detector(10_000, 10, 1);
-    addCount(detector, "resident", 1);
-
-    recordCount(detector, "hot", 5);
-
-    assertThat(detector.activeWindows()).isEqualTo(2);
-    assertThat(detector.windowSum("hot")).isEqualTo(5);
-    assertThat(detector.rejectedNewKeys()).isEqualTo(0);
-  }
-
-  /**
-   * A hot key's window is admitted even when the seat ledger is exhausted: the bound counts new
-   * tracked keys, and losing a live hot key's count would make it look quiet to a LOW_QPS cool-down.
-   * The admission is not charged to the new-key rejection counter either.
-   */
-  @Test
-  void recordCountAdmitsAHotKeysWindowAboveTheHardLedger() {
-    SlidingWindowDetector detector = detector(10_000, 10, 1);
-    for (int i = 0; i < 9; i++) {
-      recordCount(detector, "hot-" + i, 1);
-    }
-
-    recordCount(detector, "still-hot", 5);
-
-    assertThat(detector.windowSum("still-hot")).isEqualTo(5);
-    assertThat(detector.rejectedNewKeys()).isZero();
-  }
-
-  /**
-   * Every eviction returns exactly one seat, so continuous churn at the tracked-key cap never
-   * exhausts the hard ledger. A one-seat leak per round would fill the ten-seat ledger long before
-   * the final probe.
-   */
-  @Test
-  void evictionsReturnTheirSeatsSoChurnNeverExhaustsTheHardLedger() {
+  void churnAtTheCapNeverWedgesTheTable() {
     long base = TimeSource.monotonicMillis();
     try {
       TimeSource.setTimeOffsetForTest(0, -base);
-      // cap 2 plus the max(8, 1%) headroom: ten seats.
       WindowGeometry geometry = WindowGeometry.of(64, 4);
       SlidingWindowDetector detector = new SlidingWindowDetector(geometry, 2);
       long sliceMs = geometry.sliceMs();
@@ -926,26 +847,25 @@ class SlidingWindowDetectorTest {
         assertThat(addCount(detector, "a", 1)).as("round %d admits a", round).isEqualTo(1);
         assertThat(addCount(detector, "b", 1)).as("round %d admits b", round).isEqualTo(1);
 
-        // Cross two slices so evictStale(0), clamped to one slice, reclaims both windows and seats.
+        // Cross two slices so evictStale(0), clamped to one slice, reclaims both windows.
         TimeSource.setTimeOffsetForTest(0, -base + (round + 2) * sliceMs);
         detector.evictStale(0);
         assertThat(detector.activeWindows()).as("round %d reclaimed", round).isZero();
       }
 
-      assertThat(addCount(detector, "probe", 1)).as("the ledger still has room").isEqualTo(1);
+      assertThat(addCount(detector, "probe", 1)).as("the table still admits").isEqualTo(1);
+      assertThat(detector.rejectedNewKeys()).as("the sweep never left a phantom entry behind").isZero();
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
     }
   }
 
   /**
-   * A first touch raced by many report threads installs exactly one window and refunds every surplus
-   * seat reservation: a thread that finds the mapping already published returns its seat and adds to
-   * the live window instead of replacing it, so a burst on a cold key neither loses counts nor
-   * drains the ledger.
+   * A first touch raced by many report threads installs exactly one window and loses no count: a
+   * thread that finds the mapping already published adds to the live window instead of replacing it.
    */
   @Test
-  void aRacedFirstTouchInstallsOneWindowAndRefundsTheLosingSeats() throws Exception {
+  void aRacedFirstTouchInstallsOneWindowAndLosesNoCount() throws Exception {
     WindowGeometry geometry = WindowGeometry.of(60_000, 64);
     SlidingWindowDetector detector = new SlidingWindowDetector(geometry, 1_000);
     int threads = 8;

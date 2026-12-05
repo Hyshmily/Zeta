@@ -94,10 +94,45 @@ class SlidingWindowDetectorTaggedSlotTest {
     long newer = stale + 2L * WINDOW;
     int index = (int) (newer & MASK);
     SlidingWindowDetector.KeyWindow window = new SlidingWindowDetector.KeyWindow(newer, 7);
-    long[] slots = detector.inflate(window);
+    long[] slots = detector.inflate(window, newer);
 
     detector.addToSlot(window, slots, index, 100, stale);
 
     assertThat(slots[index]).isEqualTo(SlidingWindowDetector.pack(newer, 7));
+  }
+
+  /**
+   * The migration resolves the frozen tag against the caller's anchor, so the count keeps the slice
+   * it was written at rather than moving to the slice that triggered the expansion.
+   */
+  @Test
+  void inflateMigratesTheFrozenCountAtItsOwnSlice() {
+    SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
+    long firstSlice = 1L;
+    SlidingWindowDetector.KeyWindow window = new SlidingWindowDetector.KeyWindow(firstSlice, 100);
+    // A concurrent writer advanced the 64-bit last write; the frozen word still belongs to the slice
+    // the count was recorded at.
+    window.lastSlice = firstSlice + 2L * WINDOW;
+
+    long[] slots = detector.inflate(window, firstSlice);
+
+    assertThat(SlidingWindowDetector.sumRange(slots, firstSlice, WINDOW, MASK))
+      .as("a reader anchored on the older slice still sees the migrated count")
+      .isEqualTo(100L);
+  }
+
+  /**
+   * A frozen count a whole ring behind the caller's anchor belongs to traffic no sum can reach;
+   * re-attributing it to a live slice would invent traffic that never happened.
+   */
+  @Test
+  void inflateDropsAFrozenCountNoSumCanReach() {
+    SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
+    SlidingWindowDetector.KeyWindow window = new SlidingWindowDetector.KeyWindow(1L, 100);
+    long anchor = 1L + 3L * WINDOW;
+
+    long[] slots = detector.inflate(window, anchor);
+
+    assertThat(SlidingWindowDetector.sumRange(slots, anchor, WINDOW, MASK)).isZero();
   }
 }

@@ -38,8 +38,9 @@ class WorkerSchedulingTest {
   @Test
   void aRejectedTaskFailsStartupAndLeavesTheLifecycleStopped() {
     ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-    when(scheduler.scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class)))
-      .thenThrow(new RejectedExecutionException("executor closed"));
+    when(scheduler.scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class))).thenThrow(
+      new RejectedExecutionException("executor closed")
+    );
     WorkerAutoConfiguration.WorkerScheduling scheduling = new WorkerAutoConfiguration.WorkerScheduling(
       List.of(new WorkerAutoConfiguration.WorkerScheduling.Task(scheduler, () -> {}, 1_000L, 1_000L, false))
     );

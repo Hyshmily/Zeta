@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
@@ -61,9 +62,9 @@ public class HotKeyRegistry {
   private static final int MIN_STRIPES = 256;
   private static final int MAX_STRIPES = 4_096;
 
-  private final WindowProbe windowProbe;
   private final WorkerDetectionMetrics metrics;
   private final AtomicLong decisionVersion;
+  private final WindowProbe windowProbe;
   private final CoolingWheels wheels;
 
   private final ConcurrentHashMap<String, HE> hotKeys = new ConcurrentHashMap<>();
@@ -111,13 +112,10 @@ public class HotKeyRegistry {
     this.windowProbe = windowProbe;
     this.decisionVersion = decisionVersion;
     this.permits = new Semaphore(capacity, false);
-    // Size the stripe array to the seat count instead of leaving a 10k-seat
-    // registry on 256 stripes (~39 keys per
-    // stripe): the lock is held across the LOW_QPS window read and the wheel
-    // re-arm, so a collision serializes
-    // unrelated keys. The bounds keep a tiny deployment from allocating 4k locks
-    // and a huge one from allocating a lock
-    // array larger than it can use.
+    // Size the stripe array to the seat count instead of leaving a 10k-seat registry on 256 stripes
+    // (~39 keys per stripe): the lock is held across the LOW_QPS window read and the wheel re-arm,
+    // so a collision serializes unrelated keys. The bounds keep a tiny deployment from allocating 4k
+    // locks and a huge one from allocating a lock array larger than it can use.
     int wanted = Math.min(MAX_STRIPES, Math.max(MIN_STRIPES, capacity));
     int stripeCount = Integer.highestOneBit(wanted - 1) << 1;
     this.stripeMask = stripeCount - 1;
@@ -165,14 +163,11 @@ public class HotKeyRegistry {
    * the promotion submitted and builds the HOT decision without a second map lookup.
    *
    * <p>The promotion instant is sampled under the stripe lock, so the entry's lifetime and its first
-   * cool-down deadline start when the transition commits. A timestamp carried from the report batch
-   * would predate the promotion by the batch walk and any scheduling pause, shortening a
-   * {@code COOL_FOR_EXPIRE} lifetime or even putting the first check already due.
+   * cool-down deadline start when the transition commits (design decisions: worker detection).
    *
-   * <p>The exhausted-seat test runs before the stripe lock. A full seat table is the one state in
-   * which promotion is pointless work: without the pre-check every report thread of a heat wave
-   * queued on the same stripes the cooling thread needs to release those seats, so the recovery was
-   * delayed by exactly the traffic it was recovering from.
+   * <p>The exhausted-seat check runs before the stripe lock so a full seat table rejects without
+   * contending on the stripes that cooling threads need to release seats (design decisions: worker
+   * cooling).
    *
    * @param key     the cache key
    * @param binding the eligible rule binding the key was resolved under
@@ -193,29 +188,26 @@ public class HotKeyRegistry {
     ReentrantLock lock = stripe(hash);
     lock.lock();
     try {
-      return promoteLocked(key, binding, hash);
+      return promoteLocked(hash, key, binding);
     } finally {
       lock.unlock();
     }
   }
 
   /**
-   * Promotes under the key's stripe lock: takes the seat, schedules the
-   * entry's first check and then publishes the entry. A failure after the seat is
-   * taken returns the seat and retires the entry before propagating.
+   * Promotes under the key's stripe lock: takes the seat, schedules the entry's first check and
+   * then publishes the entry.
    *
-   * <p>
-   * The schedule precedes the map publication, so an entry visible to the
-   * lock-free repair scan already has a wheel owner.
+   * <p>The schedule precedes the map publication, so an entry visible to the lock-free repair scan
+   * already has a wheel owner.
    *
+   * @param hash    the key's spread hash, reused for the wheel selection
    * @param key     the cache key
    * @param binding the eligible rule binding
-   * @param hash    the key's spread hash, reused for the wheel selection
-   * @return the committed entry, or {@code null} when the key is already hot or
-   *         no seat is available
+   * @return the committed entry, or {@code null} when the key is already hot or no seat is available
    */
   @Nullable
-  private HE promoteLocked(String key, RuleBinding binding, int hash) {
+  private HE promoteLocked(int hash, String key, RuleBinding binding) {
     if (hotKeys.containsKey(key)) {
       return null;
     }
@@ -224,27 +216,13 @@ public class HotKeyRegistry {
       return null;
     }
 
-    HE entry = null;
+    long version = decisionVersion.incrementAndGet();
+    HE entry = new HE(key, binding, TimeSource.monotonicMillis(), version);
     TimerWheel wheel = wheels.select(hash);
-    try {
-      long version = decisionVersion.incrementAndGet();
-      entry = new HE(key, binding, TimeSource.monotonicMillis(), version);
-      wheel.schedule(entry);
-      hotKeys.put(key, entry);
-      binding.recordPromotion();
-      return entry;
-    } catch (RuntimeException | Error e) {
-      if (entry != null) {
-        hotKeys.remove(key, entry);
-        entry.retire();
-      }
-
-      permits.release();
-      if (entry != null) {
-        wheel.deschedule(entry);
-      }
-      throw e;
-    }
+    wheel.schedule(entry);
+    hotKeys.put(key, entry);
+    binding.recordPromotion();
+    return entry;
   }
 
   /**
@@ -259,11 +237,11 @@ public class HotKeyRegistry {
    * undone by a stale failure; the promotion is recorded as aborted, keeping
    * {@code promotions == cools + aborted + active} checkable.
    *
-   * <p>The lock-free pre-check is exact, not a heuristic: decision versions are monotonic, an entry's
-   * version is final, and a version's insert is visible to the delivery path before any abort of that
-   * version can be observed, so a version that is not current can never become current again — the
-   * same argument {@code TimerWheel.deschedule} relies on. Most delivery-path aborts are no-ops for a
-   * superseded or already-cooled key, and those no longer take the stripe lock.
+   * <p>The lock-free pre-check is exact: decision versions are monotonic, an entry's version is
+   * final, and a version's insert is visible to the delivery path before any abort of that version
+   * can be observed, so a version that is not current can never become current again. Most
+   * delivery-path aborts are no-ops for a superseded or already-cooled key, and those return
+   * without taking the stripe lock (design decisions: worker detection).
    *
    * @param key     the cache key
    * @param version the decision version of the promotion to undo
@@ -360,7 +338,7 @@ public class HotKeyRegistry {
       // A recovered window re-arms from now and clears the dwell; a window still below the cool band
       // keeps (or starts) the dwell and either re-arms it or cools on the deadline it just reached.
       if (windowProbe.windowSumAt(fired.key(), now) >= rule.coolCount()) {
-        rearmNextProbe(wheel, fired, rule.firstDue(now), HE.NOT_BELOW);
+        rearmNextProbe(fired, rule.firstDue(now), HE.NOT_BELOW, wheel);
         metrics.countRecheck();
         return null;
       }
@@ -368,7 +346,7 @@ public class HotKeyRegistry {
       if (now - belowSince >= rule.lowQpsForMs()) {
         return markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.LOW_QPS);
       }
-      rearmNextProbe(wheel, fired, rule.nextDue(now, belowSince), belowSince);
+      rearmNextProbe(fired, rule.nextDue(now, belowSince), belowSince, wheel);
       return null;
     } finally {
       lock.unlock();
@@ -435,6 +413,29 @@ public class HotKeyRegistry {
     return hotKeys.size();
   }
 
+  /**
+   * The highest decision version this Worker has allocated.
+   *
+   * <p>Read before a connect-time snapshot walks the set: a promotion allocates its version before
+   * it publishes the entry, so every entry the walk misses is above this value. The App's
+   * difference-revoke only touches leases at or below the fence, which is what keeps it from ending
+   * a grant the snapshot simply had not seen yet.
+   *
+   * @return the newest allocated version, {@code 0} before the first decision
+   */
+  public long lastDecisionVersion() {
+    return decisionVersion.get();
+  }
+
+  /**
+   * A weakly consistent copy of the live HOT set, for the connect-time snapshot.
+   *
+   * @return the entries that held a seat when the walk passed their bin
+   */
+  public List<HE> hotEntries() {
+    return List.copyOf(hotKeys.values());
+  }
+
   /** @return the seat capacity */
   public int capacity() {
     return capacity;
@@ -469,37 +470,21 @@ public class HotKeyRegistry {
   /**
    * Registers the next check for an entry that stays hot.
    *
-   * <p>
-   * Called under the key lock. The deadline and dwell start commit only when the wheel links the
-   * node; a failed move restores both fields, so the entry stays unscheduled and overdue for the
-   * repair pass instead of hiding behind a future deadline.
+   * <p>Called under the key lock. Sets the next deadline, writes {@code belowSince} only when it
+   * changes (a key that stayed above its cool band already holds {@link HE#NOT_BELOW}, so
+   * rewriting it would issue a needless volatile store and fence), and links the node in the wheel.
    *
-   * <p>The dwell start is written only when it changes: a key that stayed above its cool band
-   * already holds {@link HE#NOT_BELOW}, and rewriting it would publish a volatile store (and its
-   * fence) on every recovered check for no change in meaning.
-   *
-   * @param wheel      the entry's wheel
    * @param entry      the entry
    * @param due        the next deadline, monotonic milliseconds
    * @param belowSince the dwell start to publish, or {@link HE#NOT_BELOW}
+   * @param wheel      the entry's wheel
    */
-  private void rearmNextProbe(TimerWheel wheel, HE entry, long due, long belowSince) {
-    long previousDue = entry.nextCheckAt;
-    long previousBelowSince = entry.belowSince;
-    boolean dwellChanged = previousBelowSince != belowSince;
+  private void rearmNextProbe(HE entry, long due, long belowSince, TimerWheel wheel) {
     entry.nextCheckAt = due;
-    if (dwellChanged) {
+    if (entry.belowSince != belowSince) {
       entry.belowSince = belowSince;
     }
-    try {
-      wheel.reschedule(entry);
-    } catch (RuntimeException | Error e) {
-      entry.nextCheckAt = previousDue;
-      if (dwellChanged) {
-        entry.belowSince = previousBelowSince;
-      }
-      throw e;
-    }
+    wheel.reschedule(entry);
   }
 
   /**

@@ -23,6 +23,7 @@ import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -208,10 +209,9 @@ public class HitPathAuditBenchmark {
     EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, props);
     BackgroundRefresher refresher = new DefaultBackgroundRefresher(
       caffeine,
-      refreshPool,
+      new BackgroundReloader(refreshPool, refreshPool, props.getRefreshTimeoutMs(), null),
       entryLifecycle,
-      props.effectiveRefreshMaxPools(),
-      props.getRefreshTimeoutMs()
+      props.effectiveRefreshMaxPools()
     );
     BroadcastBuffer broadcast = new BroadcastBuffer(scheduler, null, 500, null);
     accessCounter = new AccessCounter(detector, null, scheduler, 50L, 500L);

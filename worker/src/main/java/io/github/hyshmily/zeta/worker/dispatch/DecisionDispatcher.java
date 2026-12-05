@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.worker.dispatch;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.util.Internal;
@@ -25,9 +26,10 @@ import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import jakarta.annotation.PreDestroy;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.Objects;
+import java.util.Queue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
@@ -55,11 +57,18 @@ import org.springframework.context.SmartLifecycle;
  * would otherwise be sent.
  *
  * <p>
- * Delivery is fire-and-forget: a decision is sent once and never retried. A HOT whose send call never
- * succeeds returns its seat through {@link Rollback}, identity-guarded by the decision version so a
- * later promotion of the same key is never undone. A refused submission returns {@code false} so the
+ * Delivery is fire-and-forget: a decision is sent once and never retried. A HOT that reached no
+ * session, or whose send call failed, returns its seat through {@link Rollback}, identity-guarded by
+ * the decision version so a later promotion of the same key is never undone. A refused submission
+ * returns {@code false} so the
  * caller aborts its own promotion; a submission dropped because a newer decision is already pending
  * aborts internally and returns {@code true}.
+ *
+ * <p>
+ * <b>A connect-time snapshot runs here too.</b> It is not a decision and spends no token, but it must
+ * be <em>produced</em> by the same thread: it reads the version fence and then walks the HOT set, and
+ * only the drain's single thread can guarantee that no HOT it missed was sent between two chunks of
+ * the snapshot that describes it (see {@link HotSnapshotPublisher}).
  *
  * <p>
  * design decisions: decision delivery
@@ -119,6 +128,15 @@ public class DecisionDispatcher implements SmartLifecycle {
    * have become terminal in place without either lane becoming non-empty.
    */
   private static final int WAKE_SUPERSEDE = 1 << 2;
+
+  /** A connect-time snapshot was queued, which the parked drain saw as an empty snapshot queue. */
+  private static final int WAKE_SNAPSHOT = 1 << 3;
+
+  /**
+   * Snapshot publications one round may run. Each walks the whole HOT set, so a burst of reconnects
+   * must not hold the decision lanes behind a long series of walks.
+   */
+  private static final int SNAPSHOT_BUDGET = 2;
 
   private static final VarHandle WAKE_MASK;
 
@@ -437,10 +455,10 @@ public class DecisionDispatcher implements SmartLifecycle {
     private static final RoundResult NONE = new RoundResult(0, 0);
   }
 
-  private final Rollback rollback;
-  private final Probe probe;
   private final WorkerDetectionMetrics metrics;
   private final WorkerBroadcaster broadcaster;
+  private final Rollback rollback;
+  private final Probe probe;
 
   /**
    * Newest queued or in-flight decision per key; the value is the queue item itself, so a newer
@@ -450,6 +468,12 @@ public class DecisionDispatcher implements SmartLifecycle {
    * per-key step (see {@link #submit}).
    */
   private final ConcurrentHashMap<String, Pending> queued = new ConcurrentHashMap<>();
+
+  /**
+   * Connect-time snapshot publications waiting for the drain thread. Unbounded in theory, but only
+   * one entry per session open, and each entry is a reference to a per-session sink.
+   */
+  private final Queue<Runnable> snapshots = new ConcurrentLinkedQueue<>();
 
   /**
    * Parks the drain while it has nothing it can do, and is released only by a submission whose fact
@@ -469,6 +493,7 @@ public class DecisionDispatcher implements SmartLifecycle {
    * The drain owner, created by {@link #start()}. A restart reuses this field only after the
    * previous owner has exited, so a lane never has two consumers.
    */
+  @GuardedBy("this")
   private @Nullable Thread drainThread;
 
   private final long maxAgeMs;
@@ -482,6 +507,7 @@ public class DecisionDispatcher implements SmartLifecycle {
   private volatile boolean running;
 
   /** Whether {@link #shutdown()} already ran; guards the single stop against {@code stop()} + {@code @PreDestroy}. */
+  @GuardedBy("this")
   private boolean stopped;
 
   /** Refill clock, touched only by the drain thread. */
@@ -529,20 +555,14 @@ public class DecisionDispatcher implements SmartLifecycle {
   }
 
   /**
-   * Submits one HOT promotion produced by the registry. A refused enqueue and an unexpected
-   * failure both return the seat before this call completes; the caller owns no rollback.
+   * Submits one HOT promotion produced by the registry. A refused enqueue returns the seat before
+   * this call completes; the caller owns no rollback.
    *
-   * @param promoted the promotion to deliver
+   * @param promoted the promotion to deliver; carries the positive decision version the registry
+   *                 allocated under the key's stripe lock
    */
   public void submit(HE promoted) {
-    boolean submitted;
-    try {
-      submitted = submit(promoted.decision());
-    } catch (RuntimeException | Error e) {
-      abort(promoted.key(), promoted.version());
-      throw e;
-    }
-    if (!submitted) {
+    if (!submit(promoted.decision())) {
       abort(promoted.key(), promoted.version());
     }
   }
@@ -550,30 +570,20 @@ public class DecisionDispatcher implements SmartLifecycle {
   /**
    * Submits one decision for delivery.
    *
-   * @param decision the HOT or COOL decision; {@code null} is ignored
+   * @param decision the HOT or COOL decision; its caller guarantees the positive causal version the
+   *                 registry allocated under the key's lock
    * @return {@code true} when the caller must not undo the promotion: the decision was queued, or
    *         this call dropped an older decision because a newer pending decision superseded it;
    *         {@code false} when the decision was dropped and the caller owns the promotion rollback
-   * @throws IllegalArgumentException when a HOT or COOL decision carries no causal version
    */
-  public boolean submit(@Nullable ZetaDecision decision) {
-    if (decision == null) {
-      return true;
-    }
-    if (decision.decisionVersion() <= 0) {
-      throw new IllegalArgumentException(
-        "Worker decisions must carry the causal version allocated under the registry's per-key lock: key=" +
-          decision.cacheKey()
-      );
-    }
-
+  public boolean submit(ZetaDecision decision) {
     DecisionKind kind = decision.kind();
-    Lane lane = kind == DecisionKind.COOL ? coolLane : hotLane;
-    ArrayBlockingQueue<Pending> queue = lane.queue;
     if (!running) {
       drop(kind);
       return false;
     }
+
+    ArrayBlockingQueue<Pending> queue = (kind == DecisionKind.COOL ? coolLane : hotLane).queue;
 
     Pending current = new Pending(decision, expiresAt(TimeSource.monotonicMillis()));
     // The offer and the publication are one per-key step: the bin lock makes the newest decision visible
@@ -608,6 +618,23 @@ public class DecisionDispatcher implements SmartLifecycle {
     }
     signalIfNeeded(need);
     return true;
+  }
+
+  /**
+   * Queues one connect-time snapshot to be sampled and sent on the drain thread.
+   *
+   * <p>A snapshot is not rate-limited: a session cannot interpret a single decision without the
+   * state it connects to, so it does not spend a token. It is still serialized with the decision
+   * lanes, which is what makes its fence exact.
+   *
+   * @param publish the publication to run on the drain thread; it captures the target session
+   */
+  public void submitSnapshot(Runnable publish) {
+    if (!running) {
+      return;
+    }
+    snapshots.add(publish);
+    signalIfNeeded(WAKE_SNAPSHOT);
   }
 
   /**
@@ -751,7 +778,8 @@ public class DecisionDispatcher implements SmartLifecycle {
   }
 
   /**
-   * One send round: refill both buckets and drain COOL before HOT.
+   * One send round: publish the queued snapshots, then refill both buckets and drain COOL before
+   * HOT.
    *
    * <p>A send failure is global: do not pull a HOT only to lose it in the same outage. The round
    * still returns the COOL count so the caller can account for the tokens it spent.
@@ -761,9 +789,31 @@ public class DecisionDispatcher implements SmartLifecycle {
   private RoundResult drainRound() {
     refill();
     sendFailed = false;
+    int published = publishSnapshots();
     RoundResult cool = drain(coolLane);
     RoundResult hot = sendFailed ? RoundResult.NONE : drain(hotLane);
-    return new RoundResult(cool.sent() + hot.sent(), cool.processed() + hot.processed());
+    return new RoundResult(cool.sent() + hot.sent(), cool.processed() + hot.processed() + published);
+  }
+
+  /**
+   * Publishes up to {@link #SNAPSHOT_BUDGET} queued snapshots. A failing publication is logged and
+   * dropped: the session still receives every decision from here on, it just starts from an empty
+   * lease table, which is the state it would have had without the snapshot.
+   *
+   * @return the publications this round ran
+   */
+  private int publishSnapshots() {
+    int published = 0;
+    Runnable task;
+    while (published < SNAPSHOT_BUDGET && (task = snapshots.poll()) != null) {
+      try {
+        task.run();
+      } catch (RuntimeException e) {
+        log.warn("Connect-time hot snapshot failed; the session keeps the decisions that follow", e);
+      }
+      published++;
+    }
+    return published;
   }
 
   /**
@@ -797,15 +847,24 @@ public class DecisionDispatcher implements SmartLifecycle {
       return false;
     }
     // Only a non-null hot head can become terminal in place: a newer submission marks it, or the
-    // registry releases it. Pair publishing this mask with the post-publish supersededHot check so
-    // either change racing the publication is caught instead of lost.
-    wakeMask = (hotHead == null ? WAKE_HOT : WAKE_SUPERSEDE) | (coolHead == null ? WAKE_COOL : 0);
+    // registry releases it. The snapshot bit covers a publication queued while this drain sleeps;
+    // pair publishing this mask with the post-publish re-checks so either change racing the
+    // publication is caught instead of lost.
+    wakeMask =
+      (hotHead == null ? WAKE_HOT : WAKE_SUPERSEDE) |
+      (coolHead == null ? WAKE_COOL : 0) |
+      (snapshots.isEmpty() ? WAKE_SNAPSHOT : 0);
     // A head the peek already holds cannot be replaced by a submission; only an empty lane can gain
     // one, and that submission satisfies the wake bit published above.
     Pending hotAfter = hotHead != null ? hotHead : hotLane.peek();
     Pending coolAfter = coolHead != null ? coolHead : coolLane.peek();
     try {
-      if (hotAfter != hotHead || coolAfter != coolHead || (hotHead != null && supersededHot(hotHead))) {
+      if (
+        hotAfter != hotHead ||
+        coolAfter != coolHead ||
+        !snapshots.isEmpty() ||
+        (hotHead != null && supersededHot(hotHead))
+      ) {
         return true;
       }
       if (hotAfter == null && coolAfter == null) {
@@ -819,9 +878,9 @@ public class DecisionDispatcher implements SmartLifecycle {
     }
   }
 
-  /** @return whether both lanes have no queued decision */
+  /** @return whether no lane and no snapshot queue holds pending work */
   private boolean queuesEmpty() {
-    return coolLane.isEmpty() && hotLane.isEmpty();
+    return coolLane.isEmpty() && hotLane.isEmpty() && snapshots.isEmpty();
   }
 
   /**
@@ -835,6 +894,9 @@ public class DecisionDispatcher implements SmartLifecycle {
    * @return {@code true} when the next round can make progress without a new submission
    */
   private boolean readyToWork(@Nullable Pending hotHead, @Nullable Pending coolHead) {
+    if (!snapshots.isEmpty()) {
+      return true;
+    }
     if (hotHead != null && (hotLane.tokens >= 1.0d || isTerminalHead(hotHead))) {
       return true;
     }
@@ -973,14 +1035,16 @@ public class DecisionDispatcher implements SmartLifecycle {
 
   /**
    * Applies one delivery outcome: the {@code EXPIRED} meter, the delivery-loss line, the HOT
-   * rollback and the global send-failure flag that stops the round. SENT and ELIDED leave the seat
-   * in place. No outcome touches the broadcaster's accepted record: the record is wire truth, and a
-   * HOT that never reached the wire cannot change the cluster's state.
+   * rollback and the global send-failure flag that stops the round. SENT, ELIDED and UNDELIVERED
+   * leave the seat alone; UNDELIVERED reached no peer, so its HOT seat is returned with no backoff.
+   * No outcome touches the broadcaster's accepted record: the record is wire truth, and a HOT that
+   * never reached a session cannot change the cluster's state.
    */
   private void applyOutcome(Pending pending, WorkerBroadcaster.Delivery outcome) {
     switch (outcome) {
       case SENT, ELIDED -> {
       }
+      case UNDELIVERED, SUPERSEDED -> abort(pending);
       case FAILED -> {
         logDeliveryLoss();
         abort(pending);
@@ -991,7 +1055,6 @@ public class DecisionDispatcher implements SmartLifecycle {
         metrics.countExpiredDecision(pending.kind());
         logDeliveryLoss();
       }
-      case SUPERSEDED -> abort(pending);
     }
   }
 
@@ -1008,8 +1071,11 @@ public class DecisionDispatcher implements SmartLifecycle {
    * @return {@code true} when the head must wait for the HOT lane
    */
   private boolean hasNewerHotPending(Pending head) {
+    if (hotLane.tokens < 1.0d) {
+      return false;
+    }
     Pending latest = queued.get(head.key());
-    return latest != null && latest.hot() && latest.version() > head.version() && hotLane.tokens >= 1.0d;
+    return latest != null && latest.hot() && latest.version() > head.version();
   }
 
   /**
@@ -1037,12 +1103,9 @@ public class DecisionDispatcher implements SmartLifecycle {
     // the entry this HOT created, so the identity-guarded abort is a no-op. A COOL never coalesces
     // this way; only the funnel's state machine may drop a demotion before the send.
     boolean superseded = supersededHot(head);
-    WorkerBroadcaster.Verdict verdict = null;
-    if (!superseded) {
-      verdict = broadcaster.classify(head.decision, head.expiresAtMs);
-      if (verdict == null) {
-        return false;
-      }
+    WorkerBroadcaster.Verdict verdict = superseded ? null : broadcaster.classify(head.decision, head.expiresAtMs);
+    if (!superseded && verdict == null) {
+      return false;
     }
 
     lane.consumePeeked();
@@ -1051,18 +1114,14 @@ public class DecisionDispatcher implements SmartLifecycle {
       return true;
     }
     try {
-      if (superseded) {
-        applyOutcome(head, WorkerBroadcaster.Delivery.SUPERSEDED);
+      WorkerBroadcaster.Delivery delivery;
+      if (verdict == null) {
         metrics.countSupersededDecision(head.kind());
+        delivery = WorkerBroadcaster.Delivery.SUPERSEDED;
       } else {
-        applyOutcome(
-          head,
-          broadcaster.commit(
-            Objects.requireNonNull(verdict, "a non-superseded head carries a classified verdict"),
-            head.decision
-          )
-        );
+        delivery = broadcaster.commit(verdict, head.decision);
       }
+      applyOutcome(head, delivery);
     } finally {
       forget(head);
     }
@@ -1130,11 +1189,7 @@ public class DecisionDispatcher implements SmartLifecycle {
   }
 
   private void abort(String key, long version) {
-    try {
-      rollback.abort(key, version);
-    } catch (RuntimeException e) {
-      log.error("Failed to roll back an undelivered HOT promotion: key={}, version={}", key, version, e);
-    }
+    rollback.abort(key, version);
   }
 
   /**
@@ -1170,9 +1225,11 @@ public class DecisionDispatcher implements SmartLifecycle {
 
   /**
    * Counts and rolls back everything still queued after the drain thread has exited. COOL first, then
-   * HOT, matching the live drain's order and the seat ledger.
+   * HOT, matching the live drain's order and the seat ledger. A snapshot still queued here belongs to
+   * a session the shutdown is about to complete, so it is dropped rather than published.
    */
   private void drainRemaining() {
+    snapshots.clear();
     drainLaneRemaining(coolLane);
     drainLaneRemaining(hotLane);
   }
@@ -1234,30 +1291,21 @@ public class DecisionDispatcher implements SmartLifecycle {
   }
 
   /**
-   * Starts the drain after the context has published every bean. A restart after {@link #stop()}
-   * creates a fresh drain; a previous owner that ignored its bounded join is reported instead of
-   * sharing the lanes with a second consumer.
+   * Starts the drain after the context has published every bean. Called once per context; a second
+   * call after {@link #shutdown()} is rejected instead of leaving the queues without a consumer.
    */
   @Override
   public synchronized void start() {
     if (running) {
       return;
     }
-    if (drainThread != null && drainThread.isAlive()) {
-      throw new IllegalStateException("Previous decision drain thread is still alive");
+    if (stopped) {
+      throw new IllegalStateException("DecisionDispatcher has already been shut down");
     }
-    pendingSignal.drainPermits();
     running = true;
-    stopped = false;
     Thread thread = new ZetaThreadFactory("zeta-worker-broadcast").newThread(this::drainLoop);
-    try {
-      thread.start();
-    } catch (RuntimeException | Error e) {
-      running = false;
-      stopped = true;
-      throw e;
-    }
     drainThread = thread;
+    thread.start();
   }
 
   @Override
@@ -1271,8 +1319,9 @@ public class DecisionDispatcher implements SmartLifecycle {
   }
 
   /**
-   * Stops after the cooling scheduler ({@code MAX_VALUE - 10}) and after the report listener
-   * ({@code MAX_VALUE - 5}), so no HOT or COOL is submitted once the final drain has begun.
+   * Stops after the cooling scheduler ({@code MAX_VALUE - 10}) and before the Worker's stream
+   * endpoint completes its sessions, so no HOT or COOL is submitted once the final drain has begun
+   * and every decision that drain sends still reaches a connected App.
    */
   @Override
   public int getPhase() {

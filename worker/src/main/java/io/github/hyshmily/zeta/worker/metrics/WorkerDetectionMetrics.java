@@ -22,27 +22,30 @@ import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
-import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.IntSupplier;
 
 /**
  * The detection plane's meters: what the window table holds, what the HOT set holds, what the
  * decision queues are doing, and where keys leave the hot regime.
  *
- * <p>The fixed counters are created in the constructor and the per-rule counters are registered by
- * their rule's publication. Gauges and the cumulative function counters are bound afterwards
- * through {@link #bindMeters}, because they read components that themselves need these meters to
- * count a rejection or a promotion. A meter-less instance is a no-op: a null registry is replaced by
- * an empty {@link CompositeMeterRegistry}, so no call site branches on metrics being wired.
+ * <p>The fixed counters are created in the constructor and the per-rule counters are registered
+ * while the resolver builds the rule set. Gauges and the cumulative function counters are bound
+ * afterwards through {@link #bindMeters}, because they read components that themselves need these
+ * meters to count a rejection or a promotion. A meter-less instance is a no-op: a null registry is
+ * replaced by an empty {@link CompositeMeterRegistry}, so no call site branches on metrics being
+ * wired.
  *
  * <p>Each decision type has its own delivery ledger. A HOT decision ends in exactly one of
- * {@code decisions.hot}, {@code dropped{type=hot}}, {@code elided{type=hot}},
- * {@code superseded{type=hot}} or {@code expired{type=hot}}; a COOL decision has the same ledger
- * under {@code decisions.cool} and {@code type=cool}. The seat ledger is separate:
+ * {@code decisions.hot}, {@code undelivered{type=hot}}, {@code dropped{type=hot}},
+ * {@code elided{type=hot}}, {@code superseded{type=hot}} or {@code expired{type=hot}}; a COOL
+ * decision has the same ledger under {@code decisions.cool} and {@code type=cool}.
+ * {@code decisions.hot}/{@code decisions.cool} count only a send at least one session accepted.
+ * The seat ledger is separate:
  * {@code promotions == cools + hot.aborted + active} at a quiescent scrape (a promotion is counted
  * when the seat is taken; an undelivered HOT returns it and increments {@code hot.aborted}).
  */
@@ -81,10 +84,12 @@ public class WorkerDetectionMetrics {
   public static final String METRIC_HOT_REJECTED = "zeta.worker.hot.rejected";
   /** Counter: promotions whose HOT decision never reached delivery; the seat was returned. */
   public static final String METRIC_HOT_ABORTED = "zeta.worker.hot.aborted";
-  /** Counter: HOT decisions handed to the transport without an exception. */
+  /** Counter: decisions handed to the transport without an exception. */
   public static final String METRIC_DECISIONS_HOT = "zeta.worker.decisions.hot";
   /** Counter: COOL decisions handed to the transport without an exception. */
   public static final String METRIC_DECISIONS_COOL = "zeta.worker.decisions.cool";
+  /** Counter tagged {@code type}: decisions the transport accepted for no session. */
+  public static final String METRIC_DECISIONS_UNDELIVERED = "zeta.worker.decisions.undelivered";
   /** Counter: decisions that entered delivery and never reached the send call. */
   public static final String METRIC_DECISIONS_DROPPED = "zeta.worker.decisions.dropped";
   /** Counter: decisions elided in memory because the cluster's state would not change. */
@@ -132,6 +137,7 @@ public class WorkerDetectionMetrics {
     }
   }
 
+  private final DecisionCounters undeliveredDecisions;
   private final DecisionCounters supersededDecisions;
   private final DecisionCounters droppedDecisions;
   private final DecisionCounters expiredDecisions;
@@ -167,6 +173,11 @@ public class WorkerDetectionMetrics {
       reg,
       METRIC_DECISIONS_DROPPED,
       "Decisions that entered delivery and never reached the send call (send failure, queue saturation, shutdown)"
+    );
+    this.undeliveredDecisions = decisionCounters(
+      reg,
+      METRIC_DECISIONS_UNDELIVERED,
+      "Decisions the transport accepted for no session (no connected App, or every session queue full)"
     );
     this.elidedDecisions = decisionCounters(
       reg,
@@ -306,6 +317,16 @@ public class WorkerDetectionMetrics {
   }
 
   /**
+   * Counts one decision the transport accepted for no session. The frame left the Worker but no App
+   * received it, so the decision did not change the cluster's state.
+   *
+   * @param kind the decision kind
+   */
+  public void countUndeliveredDecision(DecisionKind kind) {
+    undeliveredDecisions.increment(kind);
+  }
+
+  /**
    * Counts one decision elided in memory because the cluster's state would not change: a replay of
    * the exact accepted version or a same-type decision inside the debounce window.
    *
@@ -382,43 +403,35 @@ public class WorkerDetectionMetrics {
   }
 
   /**
-   * Registers the match counter for one rule id. The registry holds the meter strongly, so the
-   * scrape reads the live count without a state object to keep reachable.
+   * Binds the match counter of one rule id to the rule's own adder. The adder is the total the
+   * endpoint reports; the meter is a reporting side channel over the same value, so a scrape and the
+   * endpoint cannot disagree.
    *
    * @param ruleId the rule id
-   * @return the match meter, retained so a retired rule can remove it
+   * @param total  the rule's cumulative match count
    */
-  public Counter ruleMatches(String ruleId) {
-    return ruleCounter(METRIC_RULE_MATCHES, ruleId, "Reports that cleared the rule's promotion threshold");
+  public void ruleMatches(String ruleId, LongAdder total) {
+    ruleCounter(METRIC_RULE_MATCHES, ruleId, total, "Reports that cleared the rule's promotion threshold");
   }
 
   /**
-   * Registers the promotion counter for one rule id.
+   * Binds the promotion counter of one rule id to the rule's own adder.
    *
    * @param ruleId the rule id
-   * @return the promotion meter, retained so a retired rule can remove it
+   * @param total  the rule's cumulative promotion count
    */
-  public Counter rulePromotions(String ruleId) {
-    return ruleCounter(METRIC_RULE_PROMOTIONS, ruleId, "Promotions per rule");
+  public void rulePromotions(String ruleId, LongAdder total) {
+    ruleCounter(METRIC_RULE_PROMOTIONS, ruleId, total, "Promotions per rule");
   }
 
   /**
-   * Registers the cool-down counter for one rule id.
+   * Binds the cool-down counter of one rule id to the rule's own adder.
    *
    * @param ruleId the rule id
-   * @return the cool-down meter, retained so a retired rule can remove it
+   * @param total  the rule's cumulative cool-down count
    */
-  public Counter ruleCools(String ruleId) {
-    return ruleCounter(METRIC_RULE_COOLS, ruleId, "Cool-downs per rule");
-  }
-
-  /**
-   * Removes a meter from the registry when its rule is retired.
-   *
-   * @param meter the retired meter
-   */
-  public void remove(Meter meter) {
-    registry.remove(meter);
+  public void ruleCools(String ruleId, LongAdder total) {
+    ruleCounter(METRIC_RULE_COOLS, ruleId, total, "Cool-downs per rule");
   }
 
   /**
@@ -449,15 +462,22 @@ public class WorkerDetectionMetrics {
   }
 
   /**
-   * Registers one rule-tagged counter.
+   * Binds one rule-tagged function counter to its adder.
+   *
+   * <p>The counter reads the adder on every scrape, so no value is copied and no registry backend
+   * can turn the total into a per-step delta. The counter holds the adder directly, and the adder
+   * lives in the published rule set (an application-lifetime object).
    *
    * @param name        the meter name
    * @param ruleId      the rule tag value
+   * @param total       the adder behind the total
    * @param description the meter description
-   * @return the registered meter
    */
-  private Counter ruleCounter(String name, String ruleId, String description) {
-    return Counter.builder(name).tag("rule", ruleId).description(description).register(registry);
+  private void ruleCounter(String name, String ruleId, LongAdder total, String description) {
+    FunctionCounter.builder(name, total, LongAdder::sum)
+      .tag("rule", ruleId)
+      .description(description)
+      .register(registry);
   }
 
   private static Counter counter(MeterRegistry registry, String name, String description) {

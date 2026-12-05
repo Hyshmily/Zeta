@@ -20,7 +20,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -57,9 +56,9 @@ class RuleResolverTest {
     assertThat(resolver.resolveIfEligible("k1", 5)).isSameAs(resolver.binding("r"));
 
     assertThat(resolver.binding("r").matches()).isEqualTo(2);
-    assertThat(registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "r").counter().count()).isEqualTo(
-      2.0d
-    );
+    assertThat(
+      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "r").functionCounter().count()
+    ).isEqualTo(2.0d);
   }
 
   @Test
@@ -69,144 +68,8 @@ class RuleResolverTest {
 
     assertThat(resolver.binding("defaults").matches()).isEqualTo(2);
     assertThat(
-      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "defaults").counter().count()
+      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "defaults").functionCounter().count()
     ).isEqualTo(2.0d);
-  }
-
-  /**
-   * A publication retires the removed rule's counters and meters. A key promoted under the old
-   * rule can still cool afterwards; that late update must not recreate the retired series.
-   */
-  @Test
-  void publishingARuleSetRetiresTheRemovedRulesCounters() {
-    assertThat(resolver.resolveIfEligible("k1", 5)).isSameAs(resolver.binding("r"));
-    assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "r").counter()).isNotNull();
-    RuleBinding retired = resolver.binding("r");
-
-    HotKeyRule replacement = new HotKeyRule("replacement", MatchType.PREFIX, "k", 0, 0, 5, 0L, 0L, 60_000L, null);
-    resolver.publish(RuleSet.of(List.of(replacement), defaults));
-
-    assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "r").counter())
-      .as("the retired rule's meter is removed from the registry")
-      .isNull();
-
-    retired.recordCool();
-    retired.recordPromotion();
-    assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_COOLS).tag("rule", "r").counter())
-      .as("a late cool-down does not resurrect the retired meter")
-      .isNull();
-    assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_PROMOTIONS).tag("rule", "r").counter()).isNull();
-  }
-
-  /**
-   * A publication that keeps an id replaces the rule object but not the id's cumulative counters.
-   * The entry that captured the old binding and the next promotion share one counter set.
-   */
-  @Test
-  void aPublicationThatKeepsAnIdKeepsItsCumulativeCounters() {
-    RuleBinding before = resolver.binding("r");
-    before.recordPromotion();
-
-    HotKeyRule replacement = new HotKeyRule("r", MatchType.PREFIX, "k", 0, 0, 5, 0L, 0L, 120_000L, null);
-    resolver.publish(RuleSet.of(List.of(replacement), defaults));
-
-    RuleBinding after = resolver.binding("r");
-    assertThat(after).isNotSameAs(before);
-    assertThat(after.promotions()).isEqualTo(1);
-
-    after.recordPromotion();
-    assertThat(before.promotions()).as("the old entry and the new binding share the counters").isEqualTo(2);
-    assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_PROMOTIONS).tag("rule", "r").counter())
-      .as("a retained rule keeps its meter")
-      .isNotNull();
-  }
-
-  /**
-   * A meter-registration failure while building a publication leaves the previous snapshot, its
-   * bindings and its meters in place; the new id is not published and its partially bound series is
-   * removed.
-   */
-  @Test
-  void aMeterRegistrationFailureLeavesThePreviousSnapshotPublished() {
-    WorkerDetectionMetrics failing = new WorkerDetectionMetrics(registry) {
-      @Override
-      public Counter ruleMatches(String ruleId) {
-        if ("added".equals(ruleId)) {
-          throw new IllegalStateException("bind failed");
-        }
-        return super.ruleMatches(ruleId);
-      }
-    };
-    RuleResolver failingResolver = new RuleResolver(RuleSet.of(List.of(rule), defaults), 4, failing);
-    RuleBinding before = failingResolver.binding("r");
-    HotKeyRule added = new HotKeyRule("added", MatchType.PREFIX, "x", 0, 0, 5, 0L, 0L, 60_000L, null);
-
-    assertThatThrownBy(() -> failingResolver.publish(RuleSet.of(List.of(rule, added), defaults)))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessage("bind failed");
-
-    assertThat(failingResolver.binding("r")).isSameAs(before);
-    assertThat(failingResolver.binding("added")).isNull();
-    assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "added").counter())
-      .as("the failed publication removes its partially bound series")
-      .isNull();
-  }
-
-  /**
-   * An identical fingerprint is a no-op: the snapshot, its bindings and its match cache stay in
-   * place, so a configuration refresh that changes nothing does not churn the cache.
-   */
-  @Test
-  void republishingAnIdenticalRuleSetKeepsTheSnapshotAndBindings() {
-    RuleBinding before = resolver.binding("r");
-    RuleResolver.Snapshot snapshot = resolver.snapshot();
-
-    resolver.publish(RuleSet.of(List.of(rule), defaults));
-
-    assertThat(resolver.snapshot()).isSameAs(snapshot);
-    assertThat(resolver.binding("r")).isSameAs(before);
-  }
-
-  /**
-   * A publication rebuilds every binding, even for an unchanged rule, so the binding always holds
-   * the rule instance in the published snapshot; the id's cumulative counters survive.
-   */
-  @Test
-  void anUnchangedRuleKeepsItsCountersAcrossAPublication() {
-    RuleBinding before = resolver.binding("r");
-    before.recordPromotion();
-    HotKeyRule added = new HotKeyRule("added", MatchType.PREFIX, "x", 0, 0, 5, 0L, 0L, 60_000L, null);
-
-    resolver.publish(RuleSet.of(List.of(rule, added), defaults));
-
-    RuleBinding after = resolver.binding("r");
-    assertThat(after).isNotSameAs(before);
-    assertThat(after.rule()).isSameAs(rule);
-    assertThat(after.promotions()).isEqualTo(1);
-    assertThat(resolver.binding("added")).isNotNull();
-  }
-
-  /**
-   * A recompiled regex is a new rule instance with the same behaviour. The publication binds it
-   * fresh, so the binding carries the new {@link java.util.regex.Pattern}; the counters survive.
-   */
-  @Test
-  void anUnchangedRegexRuleKeepsItsCountersAcrossAPublication() {
-    defaults = new HotKeyRule("rx-defaults", MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, 100, 0L, 0L, 60_000L, null);
-    HotKeyRule regex = new HotKeyRule("rx", MatchType.REGEX, "user:.*", 0, 0, 5, 0L, 0L, 60_000L, null);
-    RuleResolver regexResolver = new RuleResolver(RuleSet.of(List.of(regex), defaults), 4, metrics);
-    RuleBinding before = regexResolver.binding("rx");
-    before.recordPromotion();
-
-    HotKeyRule recompiled = new HotKeyRule("rx", MatchType.REGEX, "user:.*", 0, 0, 5, 0L, 0L, 60_000L, null);
-    HotKeyRule added = new HotKeyRule("added", MatchType.PREFIX, "x", 0, 0, 5, 0L, 0L, 60_000L, null);
-    regexResolver.publish(RuleSet.of(List.of(recompiled, added), defaults));
-
-    RuleBinding after = regexResolver.binding("rx");
-    assertThat(after).isNotSameAs(before);
-    assertThat(after.rule()).isSameAs(recompiled);
-    assertThat(after.promotions()).isEqualTo(1);
-    assertThat(regexResolver.binding("added")).isNotNull();
   }
 
   @Test
@@ -236,32 +99,6 @@ class RuleResolverTest {
       .as("the shadowed exact rule does not lift its key over the floor")
       .isNull();
     assertThat(exactAware.resolveIfEligible("user:42", 50).rule()).isSameAs(shadowingPrefix);
-  }
-
-  /**
-   * A publication rebuilds the exact rule's binding over the new rule instance and keeps its
-   * counters. The exact index is rebuilt from the published set's own rules, so an unchanged exact
-   * rule stays indexed after another rule changes.
-   */
-  @Test
-  void anUnchangedExactRuleStaysIndexedAcrossAPublication() {
-    HotKeyRule exact = new HotKeyRule("solo", MatchType.EXACT, "solo", 0, 0, 5, 0L, 0L, 60_000L, null);
-    RuleResolver exactAware = new RuleResolver(RuleSet.of(List.of(exact), defaults), 4, metrics);
-    RuleBinding before = exactAware.binding("solo");
-    assertThat(exactAware.resolveIfEligible("solo", 5)).isSameAs(before);
-    assertThat(before.matches()).isEqualTo(1);
-
-    HotKeyRule added = new HotKeyRule("added", MatchType.PREFIX, "x", 0, 0, 5, 0L, 0L, 60_000L, null);
-    HotKeyRule republished = new HotKeyRule("solo", MatchType.EXACT, "solo", 0, 0, 5, 0L, 0L, 60_000L, null);
-    exactAware.publish(RuleSet.of(List.of(republished, added), defaults));
-
-    RuleBinding after = exactAware.binding("solo");
-    assertThat(after).as("the publication rebuilds the binding").isNotSameAs(before);
-    assertThat(after.rule()).as("the binding holds the published rule").isSameAs(republished);
-    assertThat(after.matches()).as("the exact rule keeps its counters").isEqualTo(1);
-    assertThat(exactAware.resolveIfEligible("solo", 5))
-      .as("the published exact rule is still served from the index at its own threshold")
-      .isSameAs(after);
   }
 
   /**

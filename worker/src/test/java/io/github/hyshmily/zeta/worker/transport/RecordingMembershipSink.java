@@ -16,11 +16,11 @@
 package io.github.hyshmily.zeta.worker.transport;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.Consumer;
 
 /**
  * Test transport for the membership plane: decodes the heartbeat back out of the frame, so a test
@@ -30,7 +30,7 @@ import java.util.function.Consumer;
  * <p>Every attempt is recorded, including one whose {@link SendHook} throws, exactly as a mocked
  * publisher counted invocations.
  */
-public final class RecordingMembershipSink implements Consumer<WireFrame> {
+public final class RecordingMembershipSink implements FrameSender {
 
   /** Called after an attempt is recorded; may throw to simulate a failing transport. */
   @FunctionalInterface
@@ -48,6 +48,21 @@ public final class RecordingMembershipSink implements Consumer<WireFrame> {
 
   private volatile SendHook hook;
 
+  /** Sessions the transport reports as accepting each send; {@code 1} unless a test says otherwise. */
+  private volatile int receivers = 1;
+
+  /**
+   * Sets how many sessions accept each subsequent send; {@code 0} simulates a Worker with no
+   * connected App.
+   *
+   * @param count the receiver count to report
+   * @return this sink
+   */
+  public RecordingMembershipSink receivers(int count) {
+    this.receivers = count;
+    return this;
+  }
+
   /**
    * Installs the send hook.
    *
@@ -60,7 +75,7 @@ public final class RecordingMembershipSink implements Consumer<WireFrame> {
   }
 
   @Override
-  public void accept(WireFrame frame) {
+  public int send(WireFrame frame) {
     WorkerHeartbeatMessage message = WireCodec.decodeHeartbeat(frame);
     if (message == null) {
       throw new IllegalStateException("heartbeat frame carries no worker identity");
@@ -68,7 +83,7 @@ public final class RecordingMembershipSink implements Consumer<WireFrame> {
     sent.add(message);
     SendHook current = hook;
     if (current == null) {
-      return;
+      return receivers;
     }
     try {
       current.onSend(message);
@@ -76,6 +91,7 @@ public final class RecordingMembershipSink implements Consumer<WireFrame> {
       Thread.currentThread().interrupt();
       throw new IllegalStateException("interrupted while sending", e);
     }
+    return receivers;
   }
 
   /** Returns every heartbeat handed to the sink, in send order. */

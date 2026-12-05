@@ -26,7 +26,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
@@ -78,10 +77,10 @@ public final class WorkerEpochStore {
    * {@code [A-Za-z0-9._-]} replaced by {@code _} so a deployment-supplied instance id is always a
    * valid file name.
    *
-   * @param workerId unique identity of this Worker node
+   * @param workerId unique identity of this Worker node, or {@code null}
    * @return the default epoch file path
    */
-  public static Path defaultEpochFile(String workerId) {
+  public static Path defaultEpochFile(@Nullable String workerId) {
     // INSTANCE_ID is deployment-supplied and may contain ':', '/' or other characters that are
     // invalid or path-significant on some filesystems. The whitelist keeps the name a name.
     String trimmed = workerId == null ? "" : workerId.trim();
@@ -139,7 +138,7 @@ public final class WorkerEpochStore {
           // A failed write falls back from this floor. It must include the value just read, or a
           // restart whose clock stepped backwards could mint an epoch at or below its predecessor.
           floor = next;
-          writeEpoch(path, next);
+          writeEpoch(path, parent, next);
           return next;
         } finally {
           releaseQuietly(fileLock);
@@ -173,13 +172,13 @@ public final class WorkerEpochStore {
    * write leaves the target untouched instead of producing an eight-byte file with mixed old and
    * new bytes.
    *
-   * @param path  the epoch file
-   * @param epoch the value to store
+   * @param path   the epoch file
+   * @param parent the normalized parent directory of {@code path}
+   * @param epoch  the value to store
    * @throws IOException when the temporary file or the rename fails
    */
-  private static void writeEpoch(Path path, long epoch) throws IOException {
+  private static void writeEpoch(Path path, Path parent, long epoch) throws IOException {
     boolean replaced = false;
-    Path parent = Objects.requireNonNull(path.toAbsolutePath().getParent(), "the epoch file has a parent");
     Path temp = Files.createTempFile(parent, "zeta-epoch-", ".tmp");
     try {
       try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {

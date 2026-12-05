@@ -9,13 +9,13 @@
     {
       "name": "zeta.worker.max-tracked-keys",
       "type": "java.lang.Long",
-      "description": "Upper bound on distinct keys holding a sliding-window entry; a brand-new key at the cap first reclaims an idle window. A key already holding a HOT seat may exceed the cap when its window is re-created. 0 disables the cap.",
+      "description": "Upper bound on distinct keys holding a sliding-window entry; a brand-new key at the cap first reclaims an idle window and is refused while the table stays full. 0 disables the cap.",
       "defaultValue": 1000000
     },
     {
       "name": "zeta.worker.node-id",
       "type": "java.lang.String",
-      "description": "Explicit Worker node id stamped on decisions and heartbeats and used in the default epoch file name. When blank, INSTANCE_ID then zeta.local.instance-id are tried; an auto-generated id is used only when all are blank and a WARN is logged because epoch persistence then changes on every restart.",
+      "description": "Explicit Worker node id stamped on decisions and heartbeats and used in the default epoch file name. When blank, INSTANCE_ID is tried; an auto-generated id is used when it is blank too and a WARN is logged because epoch persistence then changes on every restart.",
       "defaultValue": ""
     },
     {
@@ -35,12 +35,6 @@
       "type": "java.lang.Integer",
       "description": "Interval between Worker heartbeats.",
       "defaultValue": 1000
-    },
-    {
-      "name": "zeta.worker.heartbeat.ready-grace-ms",
-      "type": "java.lang.Long",
-      "description": "Grace period before the Worker reports ready with an empty HOT set.",
-      "defaultValue": 3000
     },
     {
       "name": "zeta.worker.broadcast.hot-queue-capacity",
@@ -93,8 +87,8 @@
     {
       "name": "zeta.worker.detection.window.retention",
       "type": "java.time.Duration",
-      "description": "Idle-window reclamation threshold. Memory only: an idle window sums to zero anyway.",
-      "defaultValue": "2m"
+      "description": "Idle-window reclamation threshold. Memory only: an idle window sums to zero anyway. Keep it near the sweep interval.",
+      "defaultValue": "15s"
     },
     {
       "name": "zeta.worker.detection.defaults.hot-qps",
@@ -114,7 +108,7 @@
     {
       "name": "zeta.worker.detection.defaults.cool.low-qps-for",
       "type": "java.time.Duration",
-      "description": "How long the key must stay below cool-qps before it cools; must be at least the window duration."
+      "description": "How long the key must stay below cool-qps before it cools; must be at least the effective window (alignedSlices * sliceMs)."
     },
     {
       "name": "zeta.worker.detection.defaults.cool.cool-after",
@@ -136,7 +130,7 @@
       "name": "zeta.worker.detection.cooling.sweep-interval",
       "type": "java.time.Duration",
       "description": "Period of the window-reclamation and timer-repair sweep.",
-      "defaultValue": "30s"
+      "defaultValue": "15s"
     },
     {
       "name": "zeta.worker.detection.cooling.threads",

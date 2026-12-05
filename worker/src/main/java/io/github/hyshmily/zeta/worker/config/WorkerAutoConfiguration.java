@@ -15,9 +15,10 @@
  */
 package io.github.hyshmily.zeta.worker.config;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.endpoint.KeyRedactor;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
@@ -35,6 +36,7 @@ import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
+import io.github.hyshmily.zeta.worker.dispatch.HotSnapshotPublisher;
 import io.github.hyshmily.zeta.worker.dispatch.WorkerBroadcaster;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerEpochStore;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerHeartbeatProducer;
@@ -43,16 +45,6 @@ import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.HotKeyEndpoint;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
-import java.io.IOException;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Objects;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Consumer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -68,6 +60,15 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
 /**
  * Auto-configuration for the standalone hot-key Worker.
  *
@@ -78,9 +79,7 @@ import org.springframework.context.annotation.Configuration;
  */
 @AutoConfiguration
 @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "true")
-@EnableConfigurationProperties(
-  { WorkerProperties.class, ZetaAppProperties.class, ZetaProperties.class, TransportProperties.class }
-)
+@EnableConfigurationProperties({ WorkerProperties.class, ZetaAppProperties.class, TransportProperties.class })
 @RequiredArgsConstructor
 @Slf4j
 public class WorkerAutoConfiguration {
@@ -100,6 +99,21 @@ public class WorkerAutoConfiguration {
   @ConditionalOnMissingBean(name = "workerControlScheduler")
   public ScheduledExecutorService workerControlScheduler() {
     return new PeriodicScheduler(1, new ZetaThreadFactory("zeta-worker-control"));
+  }
+
+  /**
+   * Dedicated single-thread scheduler for the Worker's data-plane housekeeping: the repair sweep.
+   *
+   * <p>One thread for one periodic task. The application's shared {@code hotKeyScheduler} is an
+   * eight-thread pool that a Worker has nothing else to run on, and it belongs to a process that owns
+   * an L1 table and an access counter.
+   *
+   * @return the data-plane scheduler
+   */
+  @Bean(name = "workerSweepScheduler", destroyMethod = "shutdownNow")
+  @ConditionalOnMissingBean(name = "workerSweepScheduler")
+  public ScheduledExecutorService workerSweepScheduler() {
+    return new PeriodicScheduler(1, new ZetaThreadFactory("zeta-worker-sweep"));
   }
 
   /**
@@ -144,13 +158,18 @@ public class WorkerAutoConfiguration {
   /**
    * Creates the sliding-window detector.
    *
+   * <p>The single-hit gate is armed only when no rule can promote a key from one access: a
+   * structure that folds a first hit into one bit is sound only while the smallest configured
+   * threshold is above the two accesses a returning key carries into its window.
+   *
    * @param settings the resolved detection settings
    * @return the shared window table
    */
   @Bean
   @ConditionalOnMissingBean
   public SlidingWindowDetector slidingWindowDetector(DetectionSettings settings) {
-    return new SlidingWindowDetector(settings.window(), properties.getMaxTrackedKeys());
+    boolean absorbSingleHits = properties.getMaxTrackedKeys() > 0L && settings.ruleSet().minHotCount() > 2L;
+    return new SlidingWindowDetector(settings.window(), properties.getMaxTrackedKeys(), absorbSingleHits);
   }
 
   /**
@@ -406,7 +425,7 @@ public class WorkerAutoConfiguration {
   @Bean
   @ConditionalOnMissingBean
   public WorkerBroadcaster workerBroadcaster(
-    Consumer<WireFrame> frameSender,
+    FrameSender frameSender,
     WorkerIdentity identity,
     ZetaAppProperties appProperties,
     WorkerDetectionMetrics metrics,
@@ -451,7 +470,7 @@ public class WorkerAutoConfiguration {
     WorkerHeartbeatProducer heartbeatProducer,
     DetectionSettings settings,
     @Qualifier("workerControlScheduler") ScheduledExecutorService controlScheduler,
-    @Qualifier("hotKeyScheduler") ScheduledExecutorService dataPlaneScheduler
+    @Qualifier("workerSweepScheduler") ScheduledExecutorService dataPlaneScheduler
   ) {
     long sweepInterval = settings.sweepIntervalMs();
     long heartbeatInterval = properties.getHeartbeat().getPingIntervalMs();
@@ -459,8 +478,10 @@ public class WorkerAutoConfiguration {
       List.of(
         // first sweep one full interval after startup, never during it
         new WorkerScheduling.Task(dataPlaneScheduler, sweepTask::sweep, sweepInterval, sweepInterval, false),
-        // First heartbeat immediately: it anchors the ready grace and joins the ring without a
-        // one-interval delay. Fixed rate keeps the transport send out of the heartbeat period.
+        // First heartbeat immediately: the periodic grid is anchored at startup and a session already
+        // connected hears this incarnation at once. A session that connects later learns it from the
+        // heartbeat onSessionOpened sends, not from this tick. Fixed rate keeps a slow send from
+        // stretching the period.
         new WorkerScheduling.Task(controlScheduler, heartbeatProducer::sendHeartbeat, 0L, heartbeatInterval, true)
       )
     );
@@ -480,8 +501,8 @@ public class WorkerAutoConfiguration {
      *
      * @param scheduler      the pool the task runs on
      * @param body           the work
-     * @param initialDelayMs delay before the first run; {@code periodMs == 0} makes it one-shot
-     * @param periodMs       period between runs, {@code 0} for a one-shot task
+     * @param initialDelayMs delay before the first run; {@code periodMs <= 0} makes it one-shot
+     * @param periodMs       period between runs, {@code <= 0} for a one-shot task
      * @param fixedRate      {@code true} schedules from the previous start (no drift from the run
      *                       time); {@code false} waits the period after the previous completion
      */
@@ -493,7 +514,9 @@ public class WorkerAutoConfiguration {
       boolean fixedRate
     ) {}
 
+    @GuardedBy("this")
     private final List<ScheduledFuture<?>> futures = new ArrayList<>();
+
     private final List<Task> tasks;
 
     private volatile boolean running;
@@ -529,7 +552,7 @@ public class WorkerAutoConfiguration {
       }
     }
 
-    /** Schedules one task with its cadence; {@code periodMs == 0} means one-shot. */
+    /** Schedules one task with its cadence; {@code periodMs <= 0} means one-shot. */
     private static ScheduledFuture<?> schedule(Task task) {
       ScheduledExecutorService scheduler = task.scheduler();
       return task.periodMs() <= 0
@@ -573,28 +596,27 @@ public class WorkerAutoConfiguration {
    * every start and persisted in {@code zeta.worker.epoch-file}.
    *
    * <p>The node id is resolved once, in order: {@code zeta.worker.node-id}, {@code INSTANCE_ID}
-   * (the deployment-supplied identity: Kubernetes downward API, Nomad meta, ...), then
-   * {@code zeta.local.instance-id}. Only when all three are blank does
-   * {@link NodeIdentity#resolve(String, Integer)} generate a random id; that path is logged at WARN
-   * because the default epoch file name and the report queue name would change on every restart.
+   * (the deployment-supplied identity: Kubernetes downward API, Nomad meta, ...). Only when both are
+   * blank does {@link NodeIdentity#resolve(String, Integer)} generate a random id; that path is
+   * logged at WARN because the default epoch file name and the report queue name would change on
+   * every restart.
    *
-   * @param zetaProperties the shared local properties carrying {@code zeta.local.instance-id}
+   * <p>A Worker reads no {@code zeta.local.*} identity: it serves applications, not an instance
+   * (design decisions: scheduling).
+   *
    * @return the identity every sender stamps
    */
   @Bean
   @ConditionalOnMissingBean
-  public WorkerIdentity workerIdentity(ZetaProperties zetaProperties) {
+  public WorkerIdentity workerIdentity() {
     String configured = properties.getNodeId();
     if (configured == null || configured.isBlank()) {
       configured = System.getenv("INSTANCE_ID");
     }
     if (configured == null || configured.isBlank()) {
-      configured = zetaProperties.getInstanceId();
-    }
-    if (configured == null || configured.isBlank()) {
       log.warn(
-        "Neither zeta.worker.node-id, INSTANCE_ID nor zeta.local.instance-id is set: the Worker id is generated " +
-          "per start. Epoch persistence is lost and a new report queue is created on every restart; " +
+        "Neither zeta.worker.node-id nor INSTANCE_ID is set: the Worker id is generated per start. " +
+          "Epoch persistence is lost and a new report queue is created on every restart; " +
           "set zeta.worker.node-id (or INSTANCE_ID) to a stable value."
       );
     }
@@ -649,33 +671,43 @@ public class WorkerAutoConfiguration {
   }
 
   /**
-   * Structured heartbeat producer: epoch and readiness.
+   * Structured heartbeat producer: the Worker incarnation.
    *
    * <p>Reads the same immutable {@link WorkerIdentity} epoch that the broadcaster stamps, so the
    * values in the heartbeat and decision headers are identical, and hands the frame to the transport
    * so a data-plane stall cannot delay it.
    *
-   * @param frameSender     hands one encoded heartbeat to the tenant's sessions
-   * @param registry        the HOT set for the ready-to-serve check
-   * @param identity        this process's immutable node id and epoch
-   * @param appProperties   shared {@code zeta.app-name} stamped on the heartbeat
+   * @param frameSender   hands one encoded heartbeat to the tenant's sessions
+   * @param identity      this process's immutable node id and epoch
+   * @param appProperties shared {@code zeta.app-name} stamped on the heartbeat
    * @return a new {@link WorkerHeartbeatProducer}
    */
   @Bean
   @ConditionalOnMissingBean
   public WorkerHeartbeatProducer workerHeartbeatProducer(
-    Consumer<WireFrame> frameSender,
+    FrameSender frameSender,
+    WorkerIdentity identity,
+    ZetaAppProperties appProperties
+  ) {
+    return new WorkerHeartbeatProducer(frameSender, identity, appProperties.getAppName());
+  }
+
+  /**
+   * Builds the connect-time HOT snapshot a session receives when its downlink opens.
+   *
+   * @param registry      the authoritative HOT set
+   * @param identity      this process's node id and epoch, stamped on every chunk
+   * @param appProperties the tenant the snapshot is addressed to
+   * @return a new {@link HotSnapshotPublisher}
+   */
+  @Bean
+  @ConditionalOnMissingBean
+  public HotSnapshotPublisher hotSnapshotPublisher(
     HotKeyRegistry registry,
     WorkerIdentity identity,
     ZetaAppProperties appProperties
   ) {
-    return new WorkerHeartbeatProducer(
-      frameSender,
-      identity,
-      registry,
-      properties.getHeartbeat().getReadyGraceMs(),
-      appProperties.getAppName()
-    );
+    return new HotSnapshotPublisher(registry, identity, appProperties.getAppName());
   }
 
   /**
@@ -691,11 +723,16 @@ public class WorkerAutoConfiguration {
   static class GrpcWorkerTransportConfiguration {
 
     /**
-     * Create and start the single-tenant stream endpoint.
+     * Create the single-tenant stream endpoint.
+     *
+     * <p>The port is bound by {@link #grpcServerLifecycle} as the last lifecycle step, and this
+     * bean's destroy method is what completes the sessions: the container destroys beans after
+     * every {@code SmartLifecycle} has stopped, so the downlinks stay writable for the whole
+     * shutdown right up to the final decision drain.
      *
      * @param transport     the transport settings
      * @param appProperties the tenant this Worker serves and stamps on broadcasts
-     * @return a started server
+     * @return an unstarted server
      */
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean
@@ -713,12 +750,21 @@ public class WorkerAutoConfiguration {
      *
      * <p>A {@link SmartLifecycle} rather than an initialization callback: the endpoint's phase is
      * above {@link DecisionDispatcher} (-20) and {@link CoolingScheduler} (-10), so the producer and
-     * the cooling wheels are running before a frame can be dispatched, and Spring stops this bean
-     * before them — the reverse order a drain needs. The server bean's own {@code destroyMethod}
-     * stays as an idempotent fallback for a context that fails before this lifecycle starts.
+     * the cooling wheels are running before a frame can be dispatched.
+     *
+     * <p><b>Shutdown is split in two, because one phase cannot order both ends.</b> Stopping runs
+     * highest phase first, so this bean — deliberately the last to start — would be the first to
+     * stop, and closing it there completed every downlink before the wheels and the decision drain
+     * had run. {@link #stop()} therefore only closes the port to new streams: the sessions stay
+     * writable while {@link CoolingScheduler} stops and {@link DecisionDispatcher} sends what it
+     * still holds. The sessions are completed by the server bean's {@code destroyMethod}, which the
+     * container runs after every {@code SmartLifecycle} has stopped.
      *
      * @param server        the unstarted endpoint
      * @param consumer      the report consumer
+     * @param heartbeat     the heartbeat producer, whose frame teaches a new session the incarnation
+     * @param dispatcher    the decision drain, which produces the snapshot in send order
+     * @param snapshots     the connect-time HOT set
      * @param appProperties the tenant key stamped on relays
      * @return the lifecycle that binds the stream port
      */
@@ -726,6 +772,9 @@ public class WorkerAutoConfiguration {
     public SmartLifecycle grpcServerLifecycle(
       GrpcWorkerServer server,
       ReportConsumer consumer,
+      WorkerHeartbeatProducer heartbeat,
+      DecisionDispatcher dispatcher,
+      HotSnapshotPublisher snapshots,
       ZetaAppProperties appProperties
     ) {
       return new SmartLifecycle() {
@@ -749,12 +798,16 @@ public class WorkerAutoConfiguration {
               log.debug("Dropped sync frame for tenant '{}'; this Worker serves '{}'", tenant, appName);
               return;
             }
-            // equals(null) is false, so reaching this line proves the frame named this tenant.
-            server.broadcast(
-              Objects.requireNonNull(tenant, "a matching sync frame names its tenant"),
-              frame,
-              route.originInstance()
-            );
+            server.broadcast(appName, frame, route.originInstance());
+          });
+          // A session that just opened knows nothing: a decision broadcast before it connected is
+          // gone for good, and the Worker stays on the already-hot fast path for the whole lease. The
+          // heartbeat goes first — a snapshot grant from an incarnation the receiver has not recorded
+          // is dropped as dead — and the snapshot is then produced on the decision drain, so no HOT
+          // can be sent between two chunks of the snapshot that describes it.
+          server.onSessionOpened(session -> {
+            session.send(heartbeat.heartbeatFrame());
+            dispatcher.submitSnapshot(() -> snapshots.publish(session));
           });
           try {
             server.start();
@@ -767,7 +820,9 @@ public class WorkerAutoConfiguration {
         @Override
         public void stop() {
           running = false;
-          server.close();
+          // Close the port only: the live downlinks must stay writable until the dispatcher's final
+          // drain has run. The server bean's destroy method completes them.
+          server.stopAccepting();
         }
 
         @Override
@@ -776,9 +831,8 @@ public class WorkerAutoConfiguration {
         }
 
         /**
-         * After every producer and consumer plane: decisions may still be broadcast and reports
-         * dispatched while the endpoint is up, so it is the last thing to start and the first to
-         * stop.
+         * After every producer and consumer plane, so the last thing to start is the first to stop
+         * accepting new work — while the sessions it already owns stay open for the drain behind it.
          *
          * @return the lifecycle phase
          */
@@ -792,7 +846,7 @@ public class WorkerAutoConfiguration {
     /**
      * The outbound frame channel both Worker senders share: one encoded frame in, every session of
      * the tenant out. A session whose outbound queue is full drops the frame rather than delaying
-     * the other sessions.
+     * the other sessions, and the return value tells the producer whether any session accepted it.
      *
      * @param server        the endpoint holding the sessions
      * @param appProperties the tenant whose sessions receive the frames
@@ -800,7 +854,7 @@ public class WorkerAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean
-    public Consumer<WireFrame> frameSender(GrpcWorkerServer server, ZetaAppProperties appProperties) {
+    public FrameSender frameSender(GrpcWorkerServer server, ZetaAppProperties appProperties) {
       String appName = appProperties.getAppName();
       return frame -> server.broadcast(appName, frame);
     }

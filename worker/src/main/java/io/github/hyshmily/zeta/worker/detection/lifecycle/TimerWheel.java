@@ -81,24 +81,10 @@ final class TimerWheel {
     }
   }
 
-  /**
-   * Non-empty bucket bits per level, one bit per slot. Every bucket count is at most 64, so one
-   * word per level replaces the linear sentinel walk in {@link #nextDelay()}. A bit is set on every
-   * link; it is cleared exactly when a cascade drains a bucket and lazily when {@code nextDelay}
-   * finds a bucket an unlink emptied. A stale set bit costs one sentinel check, while a missing bit
-   * would hide a deadline — so clearing is conservative.
-   */
-  @GuardedBy("lock")
-  private final long[] occupied = new long[BUCKETS.length];
-
   private final ReentrantLock lock = new ReentrantLock();
 
   /** Wakes the owner when an entry is scheduled earlier than its current sleep. */
   private final Semaphore wakeup = new Semaphore(0);
-
-  /** Bucket sentinels per level; each bucket is a circular doubly-linked list of entries. */
-  @GuardedBy("lock")
-  private final HE[][] wheel;
 
   /**
    * The batch the owner drains; {@link #advance} appends {@link #pending} to its tail. After that
@@ -110,8 +96,22 @@ final class TimerWheel {
   private final HE draining = HE.sentinel();
 
   /**
+   * Non-empty bucket bits per level, one bit per slot. Every bucket count is at most 64, so one
+   * word per level replaces the linear sentinel walk in {@link #nextDelay()}. A bit is set on every
+   * link; it is cleared exactly when a cascade drains a bucket and lazily when {@code nextDelay}
+   * finds a bucket an unlink emptied. A stale set bit costs one sentinel check, while a missing bit
+   * would hide a deadline — so clearing is conservative.
+   */
+  @GuardedBy("lock")
+  private final long[] occupied = new long[BUCKETS.length];
+
+  /** Bucket sentinels per level; each bucket is a circular doubly-linked list of entries. */
+  @GuardedBy("lock")
+  private final HE[][] wheel;
+
+  /**
    * Due entries waiting to be handed to the owner. A schedule or cascade that finds an entry due
-   * appends here under {@link #lock}; the owner never traverses this list directly.
+   * appends here; the owner never traverses this list directly.
    */
   @GuardedBy("lock")
   private final HE pending = HE.sentinel();
@@ -294,7 +294,7 @@ final class TimerWheel {
           // A zero word means every bucket on the level is an empty sentinel: the cascade could only
           // clear bits that are already clear, while still walking up to buckets.length slots.
           if (occupied[level] != 0L) {
-            cascade(level, previous >>> SHIFT[level], delta);
+            cascade(level, delta, previous >>> SHIFT[level]);
           }
         }
       }
@@ -330,10 +330,10 @@ final class TimerWheel {
    * entries move to {@link #pending} for the owner.
    *
    * @param level         the wheel level
-   * @param previousTicks the tick index the previous advance stopped in
    * @param delta         the number of ticks crossed
+   * @param previousTicks the tick index the previous advance stopped in
    */
-  private void cascade(int level, long previousTicks, long delta) {
+  private void cascade(int level, long delta, long previousTicks) {
     HE[] buckets = wheel[level];
     int mask = buckets.length - 1;
     int steps = (int) Math.min(delta, buckets.length);
@@ -466,7 +466,7 @@ final class TimerWheel {
       int mask = buckets.length - 1;
       int start = (int) (ticks & mask);
       while (bits != 0L) {
-        int ahead = nextOccupied(bits, buckets.length, start);
+        int ahead = nextOccupied(bits, start, buckets.length);
         int slot = (start + ahead) & mask;
 
         if (buckets[slot].wheelNext != buckets[slot]) {
@@ -496,11 +496,11 @@ final class TimerWheel {
    * always in {@code [0, length)}.
    *
    * @param bits   the level's occupied bits; never {@code 0}
-   * @param length the level's bucket count
    * @param start  the current slot, where the search begins
+   * @param length the level's bucket count
    * @return a slot distance in {@code [0, length)}
    */
-  private static int nextOccupied(long bits, int length, int start) {
+  private static int nextOccupied(long bits, int start, int length) {
     long fromStart = bits >>> start;
     return fromStart != 0L ? Long.numberOfTrailingZeros(fromStart) : Long.numberOfTrailingZeros(bits) + length - start;
   }

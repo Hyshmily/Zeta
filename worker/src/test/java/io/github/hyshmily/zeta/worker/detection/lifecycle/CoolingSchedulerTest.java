@@ -109,9 +109,9 @@ class CoolingSchedulerTest {
   }
 
   /**
-   * A per-check Error is isolated at the entry boundary: the rest of the due batch still runs and
-   * the wheel owner survives. A dead owner leaves every key on its wheel unscheduled, and the
-   * repair pass cannot replace it.
+   * A per-check Error is isolated at the wheel owner's boundary: the owner survives, and the rest of
+   * the due batch is drained on its next round. A dead owner leaves every key on its wheel
+   * unscheduled, and the repair pass cannot replace it.
    */
   @Test
   void aFailingCheckDoesNotKillTheWheel() {
