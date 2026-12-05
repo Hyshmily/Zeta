@@ -23,23 +23,25 @@ import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.policy.KeyFormat;
 import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import java.lang.reflect.Method;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** Pins the plan-time namespace checks: a declared PLAIN type must match the inferred key. */
+/** Pins the plan-time namespace checks: the configured format decides the key shape. */
 class PlanResolverNamespaceTest {
 
   private PlanResolver resolver;
-  private NamespaceKeys keys;
 
   @BeforeEach
   void setUp() {
     NamespacePolicyRegistry contracts = new NamespacePolicyRegistry(new ZetaProperties(), null);
-    keys = new NamespaceKeys(KeyFormat.TYPED);
+    NamespaceKeys keys = new NamespaceKeys(
+      KeyFormat.TYPED,
+      Map.of("plainUsers", KeyFormat.PLAIN, "dup", KeyFormat.PLAIN, "mixed", KeyFormat.PLAIN)
+    );
     resolver = new PlanResolver(null, () -> contracts, () -> keys);
   }
 
-  @ZetaConfig(cache = "plainUsers", keyFormat = KeyFormat.Option.PLAIN)
   static final class PlainNamespace {
 
     @ZetaCached(cache = "plainUsers", key = "#id")
@@ -61,7 +63,6 @@ class PlanResolverNamespaceTest {
 
     assertThat(resolver.matches(load, PlainNamespace.class)).isTrue();
     assertThat(resolver.matches(clear, ClearingService.class)).isTrue();
-    assertThat(keys.formats()).containsEntry("plainUsers", KeyFormat.PLAIN);
   }
 
   @Test
@@ -71,7 +72,23 @@ class PlanResolverNamespaceTest {
 
     assertThat(resolver.matches(clear, ClearingService.class)).isTrue();
     assertThat(resolver.matches(load, PlainNamespace.class)).isTrue();
-    assertThat(keys.formats()).containsEntry("plainUsers", KeyFormat.PLAIN);
+  }
+
+  static final class DefaultKey {
+
+    @ZetaCached(cache = "plainUsers")
+    public String load(Long id) {
+      return String.valueOf(id);
+    }
+  }
+
+  @Test
+  void aPlainNamespaceRejectsTheDefaultKey() throws Exception {
+    Method load = DefaultKey.class.getDeclaredMethod("load", Long.class);
+
+    assertThatThrownBy(() -> resolver.matches(load, DefaultKey.class))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("cannot use a default key");
   }
 
   static final class BadKey {
@@ -83,13 +100,13 @@ class PlanResolverNamespaceTest {
   }
 
   @Test
-  void aScanThatFailsAfterRegisteringANamespacePublishesNoKeyFormat() throws Exception {
+  void aScanThatFailsPublishesNoWarmSpec() throws Exception {
     Method load = BadKey.class.getDeclaredMethod("load", String.class);
 
     assertThatThrownBy(() -> resolver.matches(load, BadKey.class))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("cannot be parsed");
-    assertThat(keys.formats()).doesNotContainKey("fresh");
+    assertThat(resolver.warmSpecs()).isEmpty();
   }
 
   @Test
@@ -131,72 +148,29 @@ class PlanResolverNamespaceTest {
       .hasMessageContaining(ChildLoader.class.getName());
   }
 
-  @ZetaConfig(cache = "users", keyFormat = KeyFormat.Option.PLAIN)
-  static final class Mismatched {
+  static final class MixedPlainReads {
 
-    @ZetaCached(cache = "users", key = "#name")
-    public String byName(String name) {
-      return name;
-    }
-  }
-
-  @ZetaConfig(keyFormat = KeyFormat.Option.PLAIN)
-  static final class SharedFormatService {
-
-    @ZetaCached(cache = "sharedUsers", key = "#id")
-    public String users(Long id) {
-      return String.valueOf(id);
+    @ZetaCached(cache = "mixed", key = "#id", selfWarmLoader = true)
+    public String byId(String id) {
+      return id;
     }
 
-    @ZetaCached(cache = "sharedOrders", key = "#id")
-    public String orders(Long id) {
-      return String.valueOf(id);
+    @ZetaCached(cache = "mixed", key = "#email")
+    public String byEmail(String email) {
+      return email;
     }
   }
 
   @Test
-  void aClassLevelFormatWithoutACacheAppliesToEveryNamespaceTheTypeDeclares() throws Exception {
-    Method users = SharedFormatService.class.getDeclaredMethod("users", Long.class);
-    Method orders = SharedFormatService.class.getDeclaredMethod("orders", Long.class);
+  void aPlainNamespaceRejectsASelfWarmLoaderNextToAnotherReadMethod() throws Exception {
+    Method byId = MixedPlainReads.class.getDeclaredMethod("byId", String.class);
 
-    assertThat(resolver.matches(users, SharedFormatService.class)).isTrue();
-    assertThat(resolver.matches(orders, SharedFormatService.class)).isTrue();
-
-    assertThat(keys.formats())
-      .as("a type-level format with no namespace of its own is not silently dropped")
-      .containsEntry("sharedUsers", KeyFormat.PLAIN)
-      .containsEntry("sharedOrders", KeyFormat.PLAIN);
+    assertThatThrownBy(() -> resolver.matches(byId, MixedPlainReads.class))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("cannot bind a selfWarmLoader")
+      .hasMessageContaining("byEmail");
   }
 
-  @ZetaConfig(cache = "scopedUsers", keyFormat = KeyFormat.Option.PLAIN)
-  static final class ScopedFormatService {
-
-    @ZetaCached(cache = "scopedUsers", key = "#id")
-    public String users(Long id) {
-      return String.valueOf(id);
-    }
-
-    @ZetaCached(cache = "scopedOrders", key = "#id")
-    public String orders(Long id) {
-      return String.valueOf(id);
-    }
-  }
-
-  @Test
-  void aClassLevelCacheKeepsItsFormatToItsOwnNamespace() throws Exception {
-    Method users = ScopedFormatService.class.getDeclaredMethod("users", Long.class);
-    Method orders = ScopedFormatService.class.getDeclaredMethod("orders", Long.class);
-
-    assertThat(resolver.matches(users, ScopedFormatService.class)).isTrue();
-    assertThat(resolver.matches(orders, ScopedFormatService.class)).isTrue();
-
-    assertThat(keys.formats())
-      .as("the class format stays with the namespace it names")
-      .containsEntry("scopedUsers", KeyFormat.PLAIN)
-      .containsEntry("scopedOrders", KeyFormat.TYPED);
-  }
-
-  @ZetaConfig(cache = "dup")
   static final class FirstLoader {
 
     @ZetaCached(cache = "dup", key = "#id", selfWarmLoader = true)
@@ -205,7 +179,6 @@ class PlanResolverNamespaceTest {
     }
   }
 
-  @ZetaConfig(cache = "dup")
   static final class SecondLoader {
 
     @ZetaCached(cache = "dup", key = "#id", selfWarmLoader = true)
@@ -214,7 +187,6 @@ class PlanResolverNamespaceTest {
     }
   }
 
-  @ZetaConfig(cache = "shared")
   static class ParentLoader {
 
     @ZetaCached(cache = "shared", key = "#id", selfWarmLoader = true)

@@ -78,9 +78,10 @@ public final class DefaultKey {
   }
 
   /**
-   * Encodes one invocation's arguments without a key prefix.
+   * Encodes one invocation's arguments without a key prefix. Callers guarantee {@code args} is
+   * non-null.
    *
-   * @param args the invocation arguments; must not be {@code null}
+   * @param args the invocation arguments
    * @return the canonical key string, or {@code null} when a top-level element is {@code null}
    * @throws IllegalStateException if container depth exceeds {@value #MAX_DEPTH} or total elements
    *                               exceed {@value #MAX_ELEMENTS}
@@ -90,18 +91,16 @@ public final class DefaultKey {
   }
 
   /**
-   * Encodes one invocation's arguments under an already resolved key prefix.
+   * Encodes one invocation's arguments under an already resolved key prefix. Callers guarantee
+   * {@code prefix} and {@code args} are non-null.
    *
-   * @param prefix the physical namespace prefix ({@code cache + delimiter}); must not be {@code null}
-   * @param args   the invocation arguments; must not be {@code null}
+   * @param prefix the physical namespace prefix ({@code cache + delimiter})
+   * @param args   the invocation arguments
    * @return the physical key string, or {@code null} when a top-level element is {@code null}
    * @throws IllegalStateException if container depth exceeds {@value #MAX_DEPTH} or total elements
    *                               exceed {@value #MAX_ELEMENTS}
    */
   public static @Nullable String encode(String prefix, Object[] args) {
-    Objects.requireNonNull(prefix, "prefix must not be null");
-    Objects.requireNonNull(args, "args must not be null");
-
     int length = args.length;
     if (length == 0) {
       return prefix + "[]";
@@ -132,17 +131,16 @@ public final class DefaultKey {
   }
 
   /**
-   * Encodes one explicitly selected value under an already resolved key prefix.
+   * Encodes one explicitly selected value under an already resolved key prefix. Callers guarantee
+   * {@code prefix} is non-null.
    *
-   * @param prefix the physical namespace prefix ({@code cache + delimiter}); must not be {@code null}
+   * @param prefix the physical namespace prefix ({@code cache + delimiter})
    * @param value  the value to encode; {@code null} encodes as the null part
    * @return the physical key string
    * @throws IllegalStateException if container depth exceeds {@value #MAX_DEPTH} or total elements
    *                               exceed {@value #MAX_ELEMENTS}
    */
   public static String encodeSingle(String prefix, @Nullable Object value) {
-    Objects.requireNonNull(prefix, "prefix must not be null");
-
     if (value == null) {
       return prefix + "[n]";
     }
@@ -185,7 +183,7 @@ public final class DefaultKey {
   private static boolean appendFastScalar(StringBuilder target, Object value) {
     Class<?> clazz = value.getClass();
     if (clazz == String.class) {
-      appendText(target, 's', (String) value);
+      appendText(target, (String) value, 's');
       return true;
     }
     if (clazz == Long.class) {
@@ -211,10 +209,10 @@ public final class DefaultKey {
    * Appends a length-prefixed text token ({@code <tag><length>:<text>}) to the target buffer.
    *
    * @param target the destination buffer
-   * @param tag    the single-character type tag
    * @param text   the character sequence to encode
+   * @param tag    the single-character type tag
    */
-  private static void appendText(StringBuilder target, char tag, CharSequence text) {
+  private static void appendText(StringBuilder target, CharSequence text, char tag) {
     target.append(tag).append(text.length()).append(':').append(text);
   }
 
@@ -284,9 +282,9 @@ public final class DefaultKey {
       } else if (clazz == Character.class) {
         target.append("c1:").append(((Character) value).charValue());
       } else if (value instanceof CharSequence sequence) {
-        appendText(target, 'q', sequence);
+        appendText(target, sequence, 'q');
       } else {
-        appendText(target, 'o', String.valueOf(value));
+        appendText(target, String.valueOf(value), 'o');
       }
     }
 
@@ -333,7 +331,7 @@ public final class DefaultKey {
         encoded.add(buffer.toString());
       }
       encoded.sort(null);
-      appendSortedParts(target, 't', encoded);
+      appendSortedParts(target, encoded, 't');
     }
 
     /**
@@ -371,17 +369,17 @@ public final class DefaultKey {
         encoded.add(buffer.toString());
       }
       encoded.sort(null);
-      appendSortedParts(target, 'm', encoded);
+      appendSortedParts(target, encoded, 'm');
     }
 
     /**
      * Appends a sorted container body as {@code <tag>[part,part,...]}.
      *
      * @param target  the destination buffer
-     * @param tag     the container tag ({@code 't'} for a set, {@code 'm'} for a map)
      * @param encoded the sorted element texts
+     * @param tag     the container tag ({@code 't'} for a set, {@code 'm'} for a map)
      */
-    private static void appendSortedParts(StringBuilder target, char tag, List<String> encoded) {
+    private static void appendSortedParts(StringBuilder target, List<String> encoded, char tag) {
       target.append(tag).append('[');
       for (int i = 0, size = encoded.size(); i < size; i++) {
         if (i > 0) {

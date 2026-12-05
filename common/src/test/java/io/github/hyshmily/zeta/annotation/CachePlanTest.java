@@ -42,43 +42,36 @@ class CachePlanTest {
   private static final SpelExpressionParser PARSER = new SpelExpressionParser();
 
   @Test
-  @DisplayName("a constructor reference is rejected at resolution, not evaluated")
-  void constructorReferenceIsRejected() {
+  @DisplayName("a constructor reference is standard SpEL and evaluates at runtime")
+  void constructorReferenceEvaluates() {
     Method method = method("noArgs");
 
-    assertThatThrownBy(() -> ttl("hardTtl", "new java.math.BigInteger('1')", method, false))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("Forbidden SpEL AST node: ConstructorReference");
+    assertThat(ttl("hardTtl", "new java.math.BigInteger('60000')", method, false).evaluate(null)).isEqualTo(60_000L);
   }
 
   @Test
-  @DisplayName("a constructor reference in a soft TTL is rejected before any sentinel is decided")
-  void constructorReferenceCannotReachTheDisableSentinel() {
+  @DisplayName("a constructor reference in a soft TTL follows the disable sentinel")
+  void constructorReferenceFollowsTheDisableSentinel() {
     Method method = method("noArgs");
 
-    assertThatThrownBy(() -> ttl("softTtl", "new java.math.BigDecimal('-1')", method, true))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("Forbidden SpEL AST node: ConstructorReference");
+    assertThat(ttl("softTtl", "new java.math.BigDecimal('-1')", method, true).evaluate(null)).isEqualTo(-1L);
   }
 
   @Test
-  @DisplayName("a type reference is rejected at resolution, not evaluated lazily")
-  void typeReferenceIsRejected() {
+  @DisplayName("a type reference is standard SpEL and folds when context-free")
+  void typeReferenceFolds() {
     Method method = method("noArgs");
 
-    assertThatThrownBy(() -> ttl("hardTtl", "T(java.lang.Math).abs(-60000)", method, false))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("Forbidden SpEL AST node: TypeReference");
+    assertThat(ttl("hardTtl", "T(java.lang.Math).abs(-60000)", method, false).evaluate(null)).isEqualTo(60_000L);
   }
 
   @Test
-  @DisplayName("a type reference in a key is rejected before the key is resolved")
-  void typeReferenceKeyIsRejected() {
+  @DisplayName("a type reference in a key resolves to its value")
+  void typeReferenceKeyResolves() {
     Method method = method("noArgs");
+    CachePlan.Key key = CachePlan.Key.of(encoding(method), method, compiled("T(java.lang.Math).max(1, 2)", method), bindings(method));
 
-    assertThatThrownBy(() -> compiled("T(java.lang.Math).max(1, 2)", method))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("Forbidden SpEL AST node: TypeReference");
+    assertThat(key.resolve(new Object[0], null)).isEqualTo("users\u0000[I:2]");
   }
 
   @Test
@@ -87,7 +80,7 @@ class CachePlanTest {
     Method method = method("noArgs");
     CachePlan.Key key = CachePlan.Key.of(encoding(method), method, compiled("1 + 1", method), bindings(method));
 
-    assertThat(key).isInstanceOf(CachePlan.Key.Constant.class);
+    assertThat(key.kind()).isEqualTo(CachePlan.Key.Kind.CONSTANT);
     assertThat(key.needsContext()).isFalse();
     assertThat(key.resolve(new Object[0], null)).isEqualTo("users\u0000[I:2]");
   }
@@ -131,8 +124,8 @@ class CachePlanTest {
     KeyEncoding encoding = encoding(method, KeyFormat.PLAIN);
     CachePlan.Key key = CachePlan.Key.of(encoding, method, compiled("'global'", method), bindings(method));
 
-    assertThat(key).isInstanceOf(CachePlan.Key.Constant.class);
-    assertThat(((CachePlan.Key.Constant) key).physicalKey()).isEqualTo("users:global");
+    assertThat(key.kind()).isEqualTo(CachePlan.Key.Kind.CONSTANT);
+    assertThat(key.physicalKey()).isEqualTo("users:global");
     assertThat(key.resolve(new Object[0], null)).isEqualTo("users:global");
   }
 
@@ -184,7 +177,7 @@ class CachePlanTest {
     KeyEncoding encoding = encoding(method, KeyFormat.TYPED);
     CachePlan.Key key = CachePlan.Key.of(encoding, method, compiled("'global'", method), bindings(method));
 
-    assertThat(key).isInstanceOf(CachePlan.Key.Constant.class);
+    assertThat(key.kind()).isEqualTo(CachePlan.Key.Kind.CONSTANT);
     assertThat(key.resolve(new Object[] { "a", "b" }, null)).isEqualTo("users\u0000[s6:global]");
   }
 
@@ -204,7 +197,7 @@ class CachePlanTest {
     Method method = method("twoArgs", String.class, String.class);
     CachePlan.Key key = CachePlan.Key.of(encoding(method), method, CompiledExpression.ABSENT, bindings(method));
 
-    assertThat(key).isInstanceOf(CachePlan.Key.DefaultArguments.class);
+    assertThat(key.kind()).isEqualTo(CachePlan.Key.Kind.ARGUMENTS);
     assertThat(key.resolveOrNull(new Object[] { "a", null }, null)).isNull();
     assertThatThrownBy(() -> key.resolve(new Object[] { "a", null }, null))
       .isInstanceOf(IllegalStateException.class)
@@ -265,11 +258,7 @@ class CachePlanTest {
   }
 
   private static KeyEncoding encoding(Method method, KeyFormat format) {
-    NamespaceKeys keys = new NamespaceKeys(format);
-    NamespaceKeys.Staging staging = keys.staging();
-    KeyEncoding encoding = staging.stage("users", KeyFormat.Option.INHERIT, method, true);
-    staging.commit();
-    return encoding;
+    return new NamespaceKeys(format).encodingOf("users");
   }
 
   private static ParameterBindings bindings(Method method) {

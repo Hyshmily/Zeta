@@ -22,7 +22,6 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 
@@ -45,8 +44,6 @@ import org.jspecify.annotations.Nullable;
  */
 @Internal
 public final class KeyEncoding {
-
-  private static final Object[] EMPTY_ARGS = new Object[0];
 
   private final String namespace;
   private final KeyFormat format;
@@ -92,13 +89,13 @@ public final class KeyEncoding {
   }
 
   /**
-   * Encodes one explicitly selected key value under this namespace's physical prefix.
+   * Encodes one explicitly selected key value under this namespace's physical prefix. Callers
+   * guarantee {@code value} is non-null.
    *
    * @param value the non-null key value
    * @return the physical cache key
    */
   public String encodeSingle(Object value) {
-    Objects.requireNonNull(value, "key value must not be null");
     if (format == KeyFormat.TYPED) {
       return DefaultKey.encodeSingle(physicalPrefix, value);
     }
@@ -140,7 +137,7 @@ public final class KeyEncoding {
    * @return a decoder that yields an empty argument array on an exact match
    */
   public Decoder constantDecoder(String physicalKey) {
-    return key -> physicalKey.equals(key) ? EMPTY_ARGS : null;
+    return key -> physicalKey.equals(key) ? ParameterBindings.EMPTY_ARGS : null;
   }
 
   /**
@@ -482,8 +479,8 @@ public final class KeyEncoding {
         return null;
       }
 
-      int cursor = openingPrefix.length();
       int length = physicalKey.length();
+      int cursor = openingPrefix.length();
       Object[] values = new Object[types.length];
 
       for (int i = 0; i < types.length; i++) {

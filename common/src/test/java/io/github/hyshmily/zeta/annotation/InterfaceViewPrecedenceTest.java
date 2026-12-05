@@ -84,4 +84,46 @@ class InterfaceViewPrecedenceTest {
     @ZetaCached(cache = "users", key = "#root.methodName + ':' + #p0")
     String load(String id);
   }
+
+  /** A repository-style parent view: the base implementation implements this one only. */
+  interface ParentRepo {
+    @ZetaCached(cache = "parent", key = "#id")
+    String find(Object id);
+  }
+
+  /** The annotated child view: only the proxy exposes it, and it overrides the verb. */
+  interface ChildRepo extends ParentRepo {
+    @Override
+    @ZetaCached(cache = "child", key = "#id")
+    String find(Object id);
+  }
+
+  static class ParentImpl implements ParentRepo {
+
+    @Override
+    public String find(Object id) {
+      return "impl-" + id;
+    }
+  }
+
+  @Test
+  @DisplayName("a proxy's child view owns the plan even when the caller holds the parent view")
+  void childViewOwnsThePlanBehindAParentTypedCall() {
+    ProxyFactory factory = new ProxyFactory();
+    factory.setTarget(new ParentImpl());
+    factory.addInterface(ChildRepo.class);
+    ZetaCacheAdvisor advisor = new ZetaCacheAdvisor(resolver);
+    advisor.setAdvice(interceptor());
+    factory.addAdvisor(advisor);
+    factory.addAdvisor(
+      new DefaultPointcutAdvisor((MethodInterceptor) invocation -> "v-" + invocation.getArguments()[0])
+    );
+
+    ParentRepo repo = (ParentRepo) factory.getProxy();
+
+    assertThat(repo.find("42")).isEqualTo("v-42");
+    assertThat(lastKey.get())
+      .as("the child view's namespace owns the key, not the parent's")
+      .startsWith("child");
+  }
 }

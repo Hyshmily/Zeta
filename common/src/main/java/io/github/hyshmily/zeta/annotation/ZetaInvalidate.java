@@ -103,11 +103,9 @@ import java.lang.annotation.Target;
 @Repeatable(ZetaInvalidates.class)
 public @interface ZetaInvalidate {
   /**
-   * The cache namespace, or empty to inherit {@link ZetaConfig#cache()} from the bean's user class
-   * (or the business interfaces of a JDK proxy), falling back to the method's declaring class
-   * (same encoding as {@link ZetaCached#cache()}).
+   * The cache namespace (same encoding as {@link ZetaCached#cache()}).
    *
-   * @return the namespace, or empty to inherit the class configuration
+   * @return the namespace
    */
   String cache() default "";
 

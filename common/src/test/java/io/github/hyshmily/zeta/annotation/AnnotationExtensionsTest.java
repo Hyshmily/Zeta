@@ -588,18 +588,17 @@ class AnnotationExtensionsTest {
   }
 
   // ---------------------------------------------------------------------
-  // composed annotation / @ZetaConfig
+  // composed annotation
   // ---------------------------------------------------------------------
 
   @Target(ElementType.METHOD)
   @Retention(RetentionPolicy.RUNTIME)
-  @ZetaCached(key = "'fixed'")
+  @ZetaCached(cache = "users", hardTtl = "60000", key = "'fixed'")
   @interface UserCache {
     @AliasFor(annotation = ZetaCached.class, attribute = "key")
     String key() default "#p0";
   }
 
-  @ZetaConfig(cache = "users", hardTtl = "60000")
   static class ComposedConfigService {
 
     @UserCache
@@ -609,8 +608,8 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a composed annotation is discovered and @ZetaConfig supplies cache and TTL defaults")
-  void composedAnnotationInheritsClassConfig() {
+  @DisplayName("a composed annotation is discovered and carries the cache and TTL")
+  void composedAnnotationCarriesCacheAndTtl() {
     ArgumentCaptor<GetPolicy> options = ArgumentCaptor.forClass(GetPolicy.class);
     proxy(new ComposedConfigService()).load("42");
 
@@ -618,37 +617,6 @@ class AnnotationExtensionsTest {
     assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(60_000L);
   }
 
-  @Target(ElementType.TYPE)
-  @Retention(RetentionPolicy.RUNTIME)
-  @ZetaConfig(cache = "first")
-  @interface FirstConfig {}
-
-  @Target(ElementType.TYPE)
-  @Retention(RetentionPolicy.RUNTIME)
-  @ZetaConfig(cache = "second")
-  @interface SecondConfig {}
-
-  @FirstConfig
-  @SecondConfig
-  static class ConflictingComposedConfig {
-
-    @ZetaCached(key = "#p0")
-    public String load(String id) {
-      return id;
-    }
-  }
-
-  @Test
-  @DisplayName("two composed @ZetaConfig declarations at the same distance must agree")
-  void conflictingComposedConfigsFail() {
-    Throwable thrown = catchThrowable(() -> proxy(new ConflictingComposedConfig()));
-
-    assertThat(rootCause(thrown))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("conflicting @ZetaConfig.cache");
-  }
-
-  @ZetaConfig(cache = "class-cache", hardTtl = "60000")
   static class MethodOverrideService {
 
     @ZetaCached(cache = "method-cache", hardTtl = "0")
@@ -658,8 +626,8 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a method cache/TTL wins over @ZetaConfig, and \"0\" stays an explicit default")
-  void methodAttributesWinOverClassConfig() {
+  @DisplayName("a \"0\" TTL stays an explicit default")
+  void explicitZeroTtlStaysExplicit() {
     ArgumentCaptor<GetPolicy> options = ArgumentCaptor.forClass(GetPolicy.class);
     proxy(new MethodOverrideService()).load("42");
 
@@ -667,41 +635,20 @@ class AnnotationExtensionsTest {
     assertThat(options.getValue().hardTtlMs().getAsLong()).isZero();
   }
 
-  static class ConfigBaseService {
-
-    @ZetaCached(key = "#p0")
-    public String load(String id) {
-      return "v-" + id;
-    }
-  }
-
-  @ZetaConfig(cache = "inherited")
-  static class ConfigChildService extends ConfigBaseService {}
-
-  @Test
-  @DisplayName("a @ZetaConfig on the bean class supplies an inherited method's namespace")
-  void beanClassConfigSuppliesInheritedMethod() {
-    ConfigChildService service = proxy(new ConfigChildService());
-
-    assertThat(service.load("42")).isEqualTo("v-42");
-    verify(zeta).get(eq(key("inherited", "42")), any(CacheLoader.class), any(GetPolicy.class));
-  }
-
   interface ConfigParentView {
-    @ZetaCached(key = "#p0")
+    @ZetaCached(cache = "view-cache", key = "#p0")
     default String load(String id) {
       return "v-" + id;
     }
   }
 
-  @ZetaConfig(cache = "view-cache")
   interface ConfigChildView extends ConfigParentView {}
 
   static class ConfigViewService implements ConfigChildView {}
 
   @Test
-  @DisplayName("a @ZetaConfig on a child interface supplies an inherited default method's namespace")
-  void childInterfaceConfigSuppliesInheritedDefaultMethod() {
+  @DisplayName("a child interface's own plan table resolves an inherited default method")
+  void childInterfaceTableResolvesInheritedDefaultMethod() {
     ConfigChildView service = (ConfigChildView) proxy(new ConfigViewService());
 
     assertThat(service.load("42")).isEqualTo("v-42");
@@ -709,8 +656,8 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a child interface's own plan table resolves an inherited method against its @ZetaConfig")
-  void childInterfaceTableUsesItsOwnConfig() throws NoSuchMethodException {
+  @DisplayName("a child interface's own plan table resolves an inherited method")
+  void childInterfaceTableUsesItsOwnView() throws NoSuchMethodException {
     Method method = ConfigParentView.class.getMethod("load", String.class);
 
     assertThat(resolver.matches(method, ConfigChildView.class)).isTrue();
@@ -725,8 +672,8 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a cache name that is still blank after @ZetaConfig fails startup")
-  void blankCacheAfterFallbackFailsStartup() {
+  @DisplayName("a blank cache name fails startup")
+  void blankCacheFailsStartup() {
     Throwable thrown = catchThrowable(() -> proxy(new NoCacheService()));
 
     assertThat(thrown).isNotNull();

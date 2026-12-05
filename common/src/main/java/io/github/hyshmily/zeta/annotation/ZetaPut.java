@@ -80,10 +80,9 @@ import java.lang.annotation.Target;
 @Documented
 public @interface ZetaPut {
   /**
-   * The cache namespace, or empty to inherit {@link ZetaConfig#cache()} (same
-   * encoding as {@link ZetaCached#cache()}).
+   * The cache namespace (same encoding as {@link ZetaCached#cache()}).
    *
-   * @return the namespace, or empty to inherit the class configuration
+   * @return the namespace
    */
   String cache() default "";
 

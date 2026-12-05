@@ -47,7 +47,11 @@ import org.springframework.beans.factory.support.StaticListableBeanFactory;
 class SelfWarmLoaderTest {
 
   private static PlanResolver resolver() {
-    return new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
+    return new PlanResolver(
+      null,
+      () -> null,
+      () -> new NamespaceKeys(KeyFormat.TYPED, Map.of("plainUsers", KeyFormat.PLAIN))
+    );
   }
 
   private static Method read(Class<?> type, String name, Class<?>... parameters) throws Exception {
@@ -131,12 +135,11 @@ class SelfWarmLoaderTest {
     assertThat(spec.beanClass()).isEqualTo(InheritedService.class);
   }
 
-  @ZetaConfig(cache = "plainUsers", keyFormat = KeyFormat.Option.PLAIN)
   static class PlainService {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(key = "#p0", selfWarmLoader = true)
+    @ZetaCached(cache = "plainUsers", key = "#p0", selfWarmLoader = true)
     public String load(Long id) {
       calls.incrementAndGet();
       return "v-" + id;
@@ -435,19 +438,17 @@ class SelfWarmLoaderTest {
     assertThat(target.calls).hasValue(2);
   }
 
-  @ZetaConfig(cache = "parentWarm")
   static class ParentWarmService {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(key = "#p0", selfWarmLoader = true)
+    @ZetaCached(cache = "parentWarm", key = "#p0", selfWarmLoader = true)
     public String load(Long id) {
       calls.incrementAndGet();
       return "parent-" + id;
     }
   }
 
-  @ZetaConfig(cache = "childWarm")
   static class ChildWarmService extends ParentWarmService {
 
     @Override
@@ -455,30 +456,6 @@ class SelfWarmLoaderTest {
       calls.incrementAndGet();
       return "child-" + id;
     }
-  }
-
-  @Test
-  @DisplayName("coexisting parent and child beans each bind the warm loader of their own namespace")
-  void coexistingParentAndChildBeansBindByExactTargetClass() throws Exception {
-    ParentWarmService parent = new ParentWarmService();
-    ChildWarmService child = new ChildWarmService();
-    PlanResolver resolver = resolver();
-    Method load = read(ParentWarmService.class, "load", Long.class);
-    assertThat(resolver.matches(load, ParentWarmService.class)).isTrue();
-    assertThat(resolver.matches(load, ChildWarmService.class)).isTrue();
-
-    NamespacePolicyRegistry policies = new NamespacePolicyRegistry(new ZetaProperties(), null);
-    StaticListableBeanFactory beanFactory = new StaticListableBeanFactory(
-      Map.of("parentWarmService", parent, "childWarmService", child)
-    );
-    new AnnotatedWarmLoaderBinder(beanFactory, resolver, policies).bindAll();
-
-    String parentKey = "parentWarm\u0000[J:42]";
-    String childKey = "childWarm\u0000[J:42]";
-    assertThat(policies.resolve(parentKey).loader().load(parentKey)).isEqualTo("parent-42");
-    assertThat(policies.resolve(childKey).loader().load(childKey)).isEqualTo("child-42");
-    assertThat(parent.calls).hasValue(1);
-    assertThat(child.calls).hasValue(1);
   }
 
   @Test

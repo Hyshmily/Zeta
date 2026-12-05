@@ -53,7 +53,7 @@ import org.springframework.core.ResolvableType;
  *
  * <p>The expected bean type is the class the plan table was scanned for rather than the method's
  * declaring class, allowing subclasses to inherit one annotated base method and distinguish
- * themselves through their own {@code @ZetaConfig}.
+ * themselves through their own annotated methods.
  */
 @Internal
 @Slf4j
@@ -73,8 +73,8 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
     "org.springframework.data.repository.core.support.QueryExecutorMethodInterceptor"
   );
 
-  private final ListableBeanFactory beanFactory;
   private final PlanResolver resolver;
+  private final ListableBeanFactory beanFactory;
   private final NamespacePolicyRegistry policies;
 
   /**
@@ -89,8 +89,8 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
     PlanResolver resolver,
     NamespacePolicyRegistry policies
   ) {
-    this.beanFactory = beanFactory;
     this.resolver = resolver;
+    this.beanFactory = beanFactory;
     this.policies = policies;
   }
 
@@ -115,11 +115,11 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
    */
   private void bind(WarmSpec spec, AdvisedBeans advised) {
     Object bean = findBean(spec, advised);
-    PlanResolver.ProxyChain chain = PlanResolver.proxyChain(bean, spec.specific());
+    ProxySupport.Chain chain = ProxySupport.chain(bean, spec.specific());
     Object target = Objects.requireNonNull(chain.target(), () -> "Unable to unwrap target bean for " + spec.specific());
 
-    Class<?> targetClass = PlanResolver.resolveTargetClass(target, spec.specific().getDeclaringClass());
-    warnUnhonouredAdvice(spec, chain, target, targetClass);
+    Class<?> targetClass = ProxySupport.targetClass(target, spec.specific().getDeclaringClass());
+    warnUnhonouredAdvice(spec, target, targetClass, chain);
     PlanResolver.InvocableMethod invocable = resolver.targetMethod(spec.specific(), target);
     policies.registerProgrammaticNamespace(
       spec.encoding().physicalPrefix(),
@@ -141,22 +141,22 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
    * from the plumbing listed in {@link #PLUMBING}.
    *
    * @param spec        the warm specification being bound
-   * @param chain       the bean's target and the advice layers above it
    * @param target      the invocation target the load will use
    * @param targetClass the business class the load reports, against which the advisors' class
    *                    filters are evaluated
+   * @param chain       the bean's target and the advice layers above it
    */
   private static void warnUnhonouredAdvice(
     WarmSpec spec,
-    PlanResolver.ProxyChain chain,
     Object target,
-    Class<?> targetClass
+    Class<?> targetClass,
+    ProxySupport.Chain chain
   ) {
     List<String> bypassed = new ArrayList<>(2);
     for (Advised layer : chain.layers()) {
       for (Advisor advisor : layer.getAdvisors()) {
         String advice = adviceName(advisor);
-        if (advice != null && matches(advisor, spec.specific(), targetClass) && !bypassed.contains(advice)) {
+        if (advice != null && matches(spec.specific(), advisor, targetClass) && !bypassed.contains(advice)) {
           bypassed.add(advice);
         }
       }
@@ -170,7 +170,7 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
         "they do for a caller: {}. The foreground call keeps them; register the loader with a ZetaWarmConfigurer if " +
         "the body depends on one.",
       spec.specific(),
-      PlanResolver.isProxy(target) ? "re-enters the proxy with no caller state" : "runs on the unwrapped target",
+      ProxySupport.isProxy(target) ? "re-enters the proxy with no caller state" : "runs on the unwrapped target",
       bypassed
     );
   }
@@ -201,12 +201,12 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
    * because the arguments are unavailable here, and a pointcut that cannot be evaluated is treated
    * as matching so the warning never hides an advisor.
    *
-   * @param advisor     the advisor on the proxy chain
    * @param method      the warmed method
+   * @param advisor     the advisor on the proxy chain
    * @param targetClass the authoritative user class of the proxy
    * @return {@code true} if the advisor intercepts the warmed method
    */
-  private static boolean matches(Advisor advisor, Method method, Class<?> targetClass) {
+  private static boolean matches(Method method, Advisor advisor, Class<?> targetClass) {
     if (!(advisor instanceof PointcutAdvisor pointcutAdvisor)) {
       return !(advisor instanceof IntroductionAdvisor);
     }
@@ -242,6 +242,9 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
           instantiated.add(name);
         }
       }
+      if (instantiated.isEmpty()) {
+        instantiated = singletonsOfType(expected);
+      }
       if (instantiated.size() == 1) {
         return beanFactory.getBean(instantiated.get(0));
       }
@@ -268,6 +271,31 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
       }
     }
     return matches.resolve(spec);
+  }
+
+  /**
+   * Bean names whose already-created singleton is assignable to {@code expected}.
+   *
+   * <p>{@link org.springframework.beans.factory.ListableBeanFactory#getBeanNamesForType} answers
+   * from bean definitions, so a factory method declared to return a parent interface hides an
+   * instance that implements the child view the plan was scanned for — and the child is exactly
+   * what a {@code selfWarmLoader} interface plan asks for. The singleton registry is the only place
+   * that knows an instance's real type, and binding runs after every non-lazy singleton exists.
+   *
+   * @param expected the scanned interface the loader must be bound to
+   * @return the matching singleton bean names, in registry order
+   */
+  private List<String> singletonsOfType(Class<?> expected) {
+    if (!(beanFactory instanceof ConfigurableBeanFactory configurable)) {
+      return List.of();
+    }
+    List<String> names = new ArrayList<>(2);
+    for (String name : configurable.getSingletonNames()) {
+      if (!isUninstantiatedLazy(name) && expected.isInstance(beanFactory.getBean(name))) {
+        names.add(name);
+      }
+    }
+    return names;
   }
 
   /**
@@ -376,7 +404,8 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
   }
 
   /**
-   * Immutable bridge between one validated self-warming read plan and its background loader.
+   * Immutable bridge between one validated self-warming read plan and its background loader. Callers
+   * guarantee non-null components through {@link #of}.
    *
    * @param beanClass the class the plan table was scanned for, used to locate the unique bean
    * @param encoding  the namespace key encoder and physical prefix
@@ -385,26 +414,16 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
    */
   record WarmSpec(Class<?> beanClass, KeyEncoding encoding, KeyEncoding.Decoder decoder, CachePlan.Read plan) {
     /**
-     * Validates non-null components of a warm specification.
-     */
-    WarmSpec {
-      Objects.requireNonNull(beanClass, "beanClass must not be null");
-      Objects.requireNonNull(encoding, "encoding must not be null");
-      Objects.requireNonNull(decoder, "decoder must not be null");
-      Objects.requireNonNull(plan, "plan must not be null");
-    }
-
-    /**
      * Validates a read plan for background self-warming and constructs its {@link WarmSpec}.
      *
      * @param beanClass the class the plan table was scanned for
-     * @param encoding  the namespace key encoding
      * @param plan      the resolved read plan
+     * @param encoding  the namespace key encoding
      * @return the validated warm specification
      * @throws IllegalStateException if the plan uses {@code condition}, references invocation
      *                               context in {@code unless}, or has a non-invertible key
      */
-    static WarmSpec of(Class<?> beanClass, KeyEncoding encoding, CachePlan.Read plan) {
+    static WarmSpec of(Class<?> beanClass, CachePlan.Read plan, KeyEncoding encoding) {
       Method specific = plan.specific();
       if (!plan.condition().absent()) {
         throw new IllegalStateException(SELF_WARM_ANNOTATION + " on " + specific + " cannot combine with condition");
@@ -413,7 +432,7 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
         throw new IllegalStateException(SELF_WARM_ANNOTATION + " on " + specific + " only allows #result in unless");
       }
 
-      KeyEncoding.Decoder decoder = buildDecoder(beanClass, encoding, specific, plan.key());
+      KeyEncoding.Decoder decoder = buildDecoder(specific, plan.key(), beanClass, encoding);
       return new WarmSpec(beanClass, encoding, decoder, plan);
     }
 
@@ -431,68 +450,70 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
      * physical key uniquely restores its argument list: a constant key on a zero-argument method,
      * the single parameter of a one-argument method, or a reversible default argument list.
      *
-     * @param beanClass the scanned bean class used to resolve generic parameter types
-     * @param encoding  the namespace key encoding
      * @param method    the specific annotated method
      * @param key       the plan's key strategy
+     * @param beanClass the scanned bean class used to resolve generic parameter types
+     * @param encoding  the namespace key encoding
      * @return the corresponding key decoder
      * @throws IllegalStateException if the key shape cannot be inverted into method arguments
      */
     private static KeyEncoding.Decoder buildDecoder(
-      Class<?> beanClass,
-      KeyEncoding encoding,
       Method method,
-      CachePlan.Key key
+      CachePlan.Key key,
+      Class<?> beanClass,
+      KeyEncoding encoding
     ) {
       int parameterCount = method.getParameterCount();
-      if (key instanceof CachePlan.Key.Constant constant) {
-        if (parameterCount != 0) {
-          throw new IllegalStateException(
-            SELF_WARM_ANNOTATION + " with a constant key on " + method + " requires a zero-argument method"
-          );
+      switch (key.kind()) {
+        case CONSTANT -> {
+          if (parameterCount != 0) {
+            throw new IllegalStateException(
+              SELF_WARM_ANNOTATION + " with a constant key on " + method + " requires a zero-argument method"
+            );
+          }
+          return encoding.constantDecoder(key.physicalKey());
         }
-        return encoding.constantDecoder(constant.physicalKey());
-      }
-      if (key instanceof CachePlan.Key.SingleArgument single) {
-        if (parameterCount != 1 || single.argumentIndex() != 0) {
-          throw new IllegalStateException(
-            SELF_WARM_ANNOTATION +
-              " on " +
-              method +
-              " requires the key to cover all method parameters; use a ZetaWarmConfigurer loader instead"
-          );
+        case ARGUMENT -> {
+          if (parameterCount != 1 || key.argumentIndex() != 0) {
+            throw new IllegalStateException(
+              SELF_WARM_ANNOTATION +
+                " on " +
+                method +
+                " requires the key to cover all method parameters; use a ZetaWarmConfigurer loader instead"
+            );
+          }
+          Class<?> resolved = resolveParameterType(0, method, beanClass, method.getParameterTypes()[0]);
+          return encoding.singleDecoder(resolved);
         }
-        Class<?> resolved = resolveParameterType(method, 0, beanClass, method.getParameterTypes()[0]);
-        return encoding.singleDecoder(resolved);
-      }
-      if (key instanceof CachePlan.Key.DefaultArguments) {
-        Class<?>[] declared = method.getParameterTypes();
-        Class<?>[] resolved = new Class<?>[declared.length];
-        for (int i = 0; i < declared.length; i++) {
-          resolved[i] = resolveParameterType(method, i, beanClass, declared[i]);
+        case ARGUMENTS -> {
+          Class<?>[] declared = method.getParameterTypes();
+          Class<?>[] resolved = new Class<?>[declared.length];
+          for (int i = 0; i < declared.length; i++) {
+            resolved[i] = resolveParameterType(i, method, beanClass, declared[i]);
+          }
+          return encoding.argumentsDecoder(resolved);
         }
-        return encoding.argumentsDecoder(resolved);
+        default -> throw new IllegalStateException(
+          SELF_WARM_ANNOTATION +
+            " on " +
+            method +
+            " does not support non-invertible SpEL keys; use a single parameter key, the default key, or a " +
+            "ZetaWarmConfigurer loader"
+        );
       }
-      throw new IllegalStateException(
-        SELF_WARM_ANNOTATION +
-          " on " +
-          method +
-          " does not support non-invertible SpEL keys; use a single parameter key, the default key, or a " +
-          "ZetaWarmConfigurer loader"
-      );
     }
 
     /**
      * Resolves a potentially generic parameter type in the context of {@code beanClass}, falling
      * back to the erased declared type when resolution is indeterminate.
      *
-     * @param method       the annotated method
      * @param index        the zero-based parameter index
+     * @param method       the annotated method
      * @param beanClass    the concrete bean class providing type variable bindings
      * @param declaredType the erased declared parameter type
      * @return the resolved parameter class
      */
-    private static Class<?> resolveParameterType(Method method, int index, Class<?> beanClass, Class<?> declaredType) {
+    private static Class<?> resolveParameterType(int index, Method method, Class<?> beanClass, Class<?> declaredType) {
       return ResolvableType.forMethodParameter(method, index, beanClass).resolve(declaredType);
     }
   }
@@ -535,7 +556,7 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
 
       CachePlan.Read plan = spec.plan();
       try {
-        Object value = ZetaCacheInterceptor.invokeBypassingCache(target, invocable, plan, args);
+        Object value = ZetaCacheInterceptor.invokeBypassingCache(args, target, plan, invocable);
         return plan.unwrapResult(value);
       } catch (Error | RuntimeException failure) {
         throw failure;
@@ -556,8 +577,7 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
       if (value == null) {
         return false;
       }
-      CachePlan.Read plan = spec.plan();
-      CompiledExpression unless = plan.unless();
+      CompiledExpression unless = spec.plan().unless();
       if (unless.absent()) {
         return true;
       }

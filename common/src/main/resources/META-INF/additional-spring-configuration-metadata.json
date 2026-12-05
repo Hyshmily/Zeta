@@ -153,7 +153,7 @@
     {
       "name": "zeta.scheduling.enabled",
       "type": "java.lang.Boolean",
-      "description": "Enable the framework's shared scheduler and its periodic maintenance. Disabling it leaves every cadence to the deployment's own wiring.",
+      "description": "Enable ZetaSchedulingConfiguration's three periodic maintenance tasks (HeavyKeeper decay, expelled-queue drain, L1 cleanUp). Disabling it turns off those maintenance tasks; the shared hotKeyScheduler bean itself is still created unless overridden.",
       "defaultValue": true
     },
     {
@@ -183,8 +183,13 @@
     {
       "name": "zeta.local.key-format",
       "type": "io.github.hyshmily.zeta.policy.KeyFormat",
-      "description": "Physical key format for annotation namespaces that do not declare one: TYPED (type-tagged, collision-safe) or PLAIN (namespace:value, one scalar key type per namespace).",
+      "description": "Physical key format for namespaces without a per-namespace override: TYPED (type-tagged, collision-safe) or PLAIN (namespace:value).",
       "defaultValue": "TYPED"
+    },
+    {
+      "name": "zeta.local.key-formats",
+      "type": "java.util.Map<java.lang.String,io.github.hyshmily.zeta.policy.KeyFormat>",
+      "description": "Per-namespace physical key format overrides, keyed by logical cache name. This is the only place a namespace's format is declared."
     },
     {
       "name": "zeta.local.warm.enabled",
@@ -211,12 +216,6 @@
       "defaultValue": "OFF"
     },
     {
-      "name": "zeta.local.warm.prewarm.jitter-ms",
-      "type": "java.lang.Long",
-      "description": "Random delay that staggers nodes receiving the same HOT broadcast.",
-      "defaultValue": 50
-    },
-    {
       "name": "zeta.local.warm.keep-warm.trigger",
       "type": "io.github.hyshmily.zeta.policy.HeatTrigger",
       "description": "Renewal trigger. Independent of the soft TTL; a namespace must opt in.",
@@ -241,14 +240,9 @@
       "defaultValue": 30000
     },
     {
-      "name": "zeta.local.warm.overrides.caches",
-      "type": "java.util.Map<java.lang.String, io.github.hyshmily.zeta.autoconfigure.ZetaProperties$Warm$Overrides$TriggerOverride>",
-      "description": "Operator trigger overrides keyed by annotation cache name. An entry is registered under both physical delimiters; only the trigger can be overridden, never a TTL or a loader."
-    },
-    {
-      "name": "zeta.local.warm.overrides.prefixes",
-      "type": "java.util.Map<java.lang.String, io.github.hyshmily.zeta.autoconfigure.ZetaProperties$Warm$Overrides$TriggerOverride>",
-      "description": "Operator trigger overrides keyed by a bare programmatic key prefix (extended with ':' the way a physical key is split). An override naming no registered namespace fails startup."
+      "name": "zeta.local.warm.overrides",
+      "type": "java.util.Map<java.lang.String, io.github.hyshmily.zeta.autoconfigure.ZetaProperties$Warm$TriggerOverride>",
+      "description": "Operator trigger overrides keyed by bare namespace (an annotation cache name or a programmatic key prefix). Only a trigger can be overridden, never a TTL or a loader. Naming a namespace that is not registered fails startup."
     },
     {
       "name": "zeta.local.refresh-max-pools",
@@ -259,13 +253,13 @@
     {
       "name": "zeta.local.refresh-timeout-ms",
       "type": "java.lang.Long",
-      "description": "Execution budget of one background soft refresh or hard renewal. The refresh permit and the key's dedup slot stay reserved for the whole budget, so keep it below the shortest hard TTL the application declares.",
+      "description": "Execution budget of one background reload: a soft refresh, a hard renewal or a peer REFRESH. The load is interrupted at that budget and degrades to a local invalidation. The refresh permit and the key's dedup slot stay reserved for the whole budget, so keep it below the shortest hard TTL the application declares.",
       "defaultValue": 30000
     },
     {
       "name": "zeta.app-name",
       "type": "java.lang.String",
-      "description": "Application name used for report routing, queue naming, and the appName isolation header. One key shared by the App side and the Worker side — both ends always agree by construction.",
+      "description": "Application name used for report routing, session naming, and the appName isolation header. One key shared by the App side and the Worker side — both ends always agree by construction.",
       "defaultValue": "default"
     },
     {
@@ -337,7 +331,7 @@
     {
       "name": "zeta.local.instance-id",
       "type": "java.lang.String",
-      "description": "Per-instance identifier for queue naming. Overrides auto-detected instance-id.",
+      "description": "Per-instance identifier used for stream session naming and default node-id derivation. Overrides the auto-generated instance-id.",
       "defaultValue": ""
     },
     {
@@ -426,7 +420,7 @@
     {
       "name": "zeta.local.circuit-breaker.max-prefixes",
       "type": "java.lang.Integer",
-      "description": "Maximum live per-prefix circuit-breaker shards. An annotated key shards on the cache namespace before the U+0000 namespace delimiter; a programmatic key on the segment before the first ':'; a key with neither shares one bucket. Bounds memory when the key space is unbounded (LRU eviction past the cap); one sick datasource trips only its own shard.",
+      "description": "Maximum live per-prefix circuit-breaker shards. An annotated key shards on the cache namespace before the U+0000 namespace delimiter; a programmatic key on the segment before the first ':'; a key with neither shares one bucket. Bounds memory when the key space is unbounded (Window TinyLFU size eviction plus 30-minute access expiry); one sick datasource trips only its own shard.",
       "defaultValue": 64
     },
     {
@@ -450,7 +444,7 @@
     {
       "name": "zeta.sync.enabled",
       "type": "java.lang.Boolean",
-      "description": "Enable cross-instance cache synchronization (INVALIDATE/REFRESH/PUT) over the transport.",
+      "description": "Enable cross-instance cache synchronization (INVALIDATE/REFRESH) over the transport.",
       "defaultValue": false
     },
     {

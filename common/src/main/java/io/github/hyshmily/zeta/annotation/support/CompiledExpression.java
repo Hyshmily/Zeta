@@ -38,7 +38,9 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
  * <p>Evaluation is a pure function of the invocation. Assignment, increment/decrement and function
  * references are rejected while parsing — the contexts this layer evaluates with are read-only and
  * register no functions — so a state-mutating typo fails bean creation instead of the first call.
- * Runtime failures propagate to the caller instead of being swallowed into default answers.
+ * Type, constructor and bean references are ordinary SpEL and are evaluated at runtime against the
+ * context's type locator and bean resolver. Runtime failures propagate to the caller instead of
+ * being swallowed into default answers.
  *
  * <p>A guard whose whole AST compares one parameter ({@code #id != null}, {@code #id == null},
  * {@code #flag}, {@code !#flag}, or an {@code &&} chain of those) compiles to a {@link
@@ -57,32 +59,25 @@ public final class CompiledExpression {
   /** The shared absent expression marker. */
   public static final CompiledExpression ABSENT = new CompiledExpression(
     null,
+    false,
+    false,
+    false,
+    false,
     null,
     null,
-    false,
-    false,
-    false,
-    false,
     false,
     null,
     null
   );
 
   private final @Nullable String raw;
-  private final @Nullable Expression expression;
 
-  /** The read-only context of the owning resolver, used when a phase passes none. */
-  private final @Nullable EvaluationContext emptyContext;
-
-  private final boolean referencesResult;
-  private final boolean referencesInvocationContext;
-
-  /** Whether the AST reaches {@code #root}/{@code #this} explicitly or through an implicit member access. */
-  private final boolean referencesRoot;
-
-  /** Whether the AST is free of every node that can only be evaluated at runtime.
+  /**
+   * Whether the AST is free of every node that can only be evaluated at runtime.
+   *
    * -- GETTER --
-   *  Returns whether this expression is present and evaluates from literals and operators alone.
+   * Returns whether this expression is present and evaluates from literals and operators alone.
+   *
    * <p>A pure constant reads no variable, bean, type, constructor, function, property, method or
    * collection element of the invocation, so resolution can evaluate it once and store the result.
    *
@@ -92,7 +87,17 @@ public final class CompiledExpression {
   private final boolean pureConstant;
 
   private final boolean wholeRootArgs;
+
+  /** Whether the AST reaches {@code #root}/{@code #this} explicitly or through an implicit member access. */
+  private final boolean referencesRoot;
+
+  private final boolean referencesResult;
+  private final @Nullable Expression expression;
   private final @Nullable String singleVariable;
+  private final boolean referencesInvocationContext;
+
+  /** The read-only context of the owning resolver, used when a phase passes none. */
+  private final @Nullable EvaluationContext emptyContext;
 
   /**
    * The argument-only form of this guard when the whole AST is a parameter comparison, or {@code
@@ -100,44 +105,28 @@ public final class CompiledExpression {
    */
   private final @Nullable DirectPredicate directPredicate;
 
-  /**
-   * Creates a compiled expression instance with precomputed static analysis facts.
-   *
-   * @param raw                         the stripped expression text, or {@code null} when absent
-   * @param expression                  the parsed SpEL expression, or {@code null} when absent
-   * @param emptyContext                the owning resolver's context-free context, or {@code null}
-   *                                    for {@link #ABSENT}
-   * @param referencesResult            whether {@code #result} is referenced
-   * @param referencesInvocationContext whether non-result invocation state or beans are referenced
-   * @param referencesRoot              whether {@code #root}/{@code #this} is referenced, explicitly
-   *                                    or through an implicit root member access
-   * @param pureConstant                whether the AST holds only literals and operators
-   * @param wholeRootArgs               whether the entire AST is exactly {@code #root.args}
-   * @param singleVariable              the variable name if the entire AST is a single variable
-   *                                    reference, or {@code null} otherwise
-   * @param directPredicate             the argument-only guard form, or {@code null}
-   */
+  /** Creates a compiled expression instance with precomputed static analysis facts. */
   private CompiledExpression(
     @Nullable String raw,
-    @Nullable Expression expression,
-    @Nullable EvaluationContext emptyContext,
-    boolean referencesResult,
-    boolean referencesInvocationContext,
-    boolean referencesRoot,
     boolean pureConstant,
     boolean wholeRootArgs,
+    boolean referencesRoot,
+    boolean referencesResult,
+    @Nullable Expression expression,
     @Nullable String singleVariable,
+    boolean referencesInvocationContext,
+    @Nullable EvaluationContext emptyContext,
     @Nullable DirectPredicate directPredicate
   ) {
     this.raw = raw;
-    this.expression = expression;
-    this.emptyContext = emptyContext;
-    this.referencesResult = referencesResult;
-    this.referencesInvocationContext = referencesInvocationContext;
-    this.referencesRoot = referencesRoot;
     this.pureConstant = pureConstant;
     this.wholeRootArgs = wholeRootArgs;
+    this.referencesRoot = referencesRoot;
+    this.referencesResult = referencesResult;
+    this.expression = expression;
     this.singleVariable = singleVariable;
+    this.referencesInvocationContext = referencesInvocationContext;
+    this.emptyContext = emptyContext;
     this.directPredicate = directPredicate;
   }
 
@@ -168,42 +157,33 @@ public final class CompiledExpression {
       return ABSENT;
     }
 
-    Expression expression = parse(text, parser, role, method);
+    Expression expression = parse(text, role, method, parser);
     if (expression instanceof SpelExpression spel) {
       SpelNode root = spel.getAST();
-      inspect(root);
-      AstInspector inspector = new AstInspector(text, role, method, bindings, resultAllowed);
+      AstInspector inspector = new AstInspector(text, role, method, resultAllowed, bindings);
       inspector.inspect(root, false, false);
+      inspector.validate();
       String singleVariable = root instanceof VariableReference ref ? variableName(ref) : null;
       boolean pure =
         !inspector.referencesResult && !inspector.referencesInvocationContext && !inspector.referencesRuntimeCall;
       DirectPredicate predicate =
-        inspector.referencesResult || inspector.referencesRoot ? null : extractPredicate(root, method, bindings, true);
+        inspector.referencesResult || inspector.referencesRoot ? null : extractPredicate(root, method, true, bindings);
       return new CompiledExpression(
         text,
-        expression,
-        emptyContext,
-        inspector.referencesResult,
-        inspector.referencesInvocationContext,
-        inspector.referencesRoot,
         pure,
         isWholeRootArgs(root),
+        inspector.referencesRoot,
+        inspector.referencesResult,
+        expression,
         singleVariable,
+        inspector.referencesInvocationContext,
+        emptyContext,
         predicate
       );
     }
 
     // Non-SpelExpression fallback: conservatively assume invocation context is required.
-    return new CompiledExpression(text, expression, emptyContext, false, true, true, false, false, null, null);
-  }
-
-  /**
-   * Returns whether this expression is present (i.e., configured with non-blank text).
-   *
-   * @return {@code true} if an expression is present
-   */
-  public boolean present() {
-    return expression != null;
+    return new CompiledExpression(text, false, false, true, false, expression, null, true, emptyContext, null);
   }
 
   /**
@@ -290,8 +270,8 @@ public final class CompiledExpression {
   }
 
   /**
-   * Resolves the zero-based parameter slot selected directly as a single value by this key
-   * expression, or {@code -1} if the expression does not map to a single parameter slot.
+   * Resolves the zero-based parameter slot that may be read directly without SpEL evaluation,
+   * excluding a varargs tail parameter which must go through SpEL so the expanded array is preserved.
    *
    * <p>When the expression is absent, {@code eachKey} is {@code false}, and the method has a single
    * non-varargs parameter, slot {@code 0} is selected implicitly.
@@ -301,25 +281,11 @@ public final class CompiledExpression {
    * @param eachKey  whether the key is expanded to one key per element
    * @return the zero-based parameter slot, or {@code -1}
    */
-  public int singleArgumentSlot(Method method, ParameterBindings bindings, boolean eachKey) {
+  public int directArgumentSlot(Method method, ParameterBindings bindings, boolean eachKey) {
     int slot = singleVariable == null ? -1 : bindings.slotOf(singleVariable);
     if (slot < 0 && !eachKey && absent() && method.getParameterCount() == 1 && !method.isVarArgs()) {
       return 0;
     }
-    return slot;
-  }
-
-  /**
-   * Resolves the zero-based parameter slot that may be read directly without SpEL evaluation,
-   * excluding a varargs tail parameter which must go through SpEL so the expanded array is preserved.
-   *
-   * @param method   the annotated method
-   * @param bindings the method's parameter slot table
-   * @param eachKey  whether the key is expanded to one key per element
-   * @return the zero-based parameter slot, or {@code -1}
-   */
-  public int directArgumentSlot(Method method, ParameterBindings bindings, boolean eachKey) {
-    int slot = singleArgumentSlot(method, bindings, eachKey);
     return slot >= 0 && method.isVarArgs() && slot == method.getParameterCount() - 1 ? -1 : slot;
   }
 
@@ -376,11 +342,7 @@ public final class CompiledExpression {
    */
   public boolean evalAdmission(Object[] args, @Nullable EvaluationContext context) {
     DirectPredicate predicate = this.directPredicate;
-    if (predicate != null) {
-      return predicate.test(args);
-    }
-    Expression expr = this.expression;
-    return expr == null || evaluatesTrue(expr, context);
+    return predicate != null ? predicate.test(args) : evalAdmission(context);
   }
 
   /**
@@ -405,20 +367,11 @@ public final class CompiledExpression {
    */
   public boolean evalVeto(Object[] args, @Nullable EvaluationContext context) {
     DirectPredicate predicate = this.directPredicate;
-    if (predicate != null) {
-      return predicate.test(args);
-    }
-    Expression expr = this.expression;
-    return expr != null && evaluatesTrue(expr, context);
+    return predicate != null ? predicate.test(args) : evalVeto(context);
   }
 
   /**
    * Evaluates a non-null expression as a boolean condition.
-   *
-   * @param expression the parsed expression to evaluate
-   * @param context    the evaluation context, or {@code null} when the expression reads no
-   *                   invocation state
-   * @return {@code true} only if the expression evaluates to {@link Boolean#TRUE}
    */
   private boolean evaluatesTrue(Expression expression, @Nullable EvaluationContext context) {
     EvaluationContext ctx = resolveContext(context);
@@ -434,12 +387,6 @@ public final class CompiledExpression {
     );
   }
 
-  /**
-   * Returns the provided context or falls back to the owning resolver's context-free context.
-   *
-   * @param context the nullable evaluation context
-   * @return a non-null evaluation context
-   */
   private EvaluationContext resolveContext(@Nullable EvaluationContext context) {
     if (context != null) {
       return context;
@@ -453,15 +400,8 @@ public final class CompiledExpression {
 
   /**
    * Parses raw SpEL text and wraps parser failures in a descriptive {@link IllegalStateException}.
-   *
-   * @param text   the stripped SpEL text
-   * @param parser the SpEL parser
-   * @param role   the attribute name for diagnostics
-   * @param method the annotated method
-   * @return the parsed {@link Expression}
-   * @throws IllegalStateException if parsing fails
    */
-  private static Expression parse(String text, SpelExpressionParser parser, String role, Method method) {
+  private static Expression parse(String text, String role, Method method, SpelExpressionParser parser) {
     try {
       return parser.parseExpression(text);
     } catch (RuntimeException e) {
@@ -469,35 +409,6 @@ public final class CompiledExpression {
     }
   }
 
-  /**
-   * Rejects every node that names a type, builds an object, or reads a bean from the context.
-   *
-   * <p>These three node kinds are the only ways an expression can reach code no annotation author
-   * wrote. The type locator, constructor resolver list and bean resolver are already disabled, so
-   * such a node could only fail at the first evaluation; rejecting the tree at resolution keeps the
-   * failure at bean creation and names the construct instead of surfacing as an EL error per call.
-   *
-   * @param node the AST root, or {@code null}
-   * @throws IllegalStateException when the tree contains a forbidden node
-   */
-  static void inspect(@Nullable SpelNode node) {
-    if (node == null) {
-      return;
-    }
-    if (node instanceof TypeReference || node instanceof ConstructorReference || node instanceof BeanReference) {
-      throw new IllegalStateException("Forbidden SpEL AST node: " + node.getClass().getSimpleName());
-    }
-    for (int i = 0; i < node.getChildCount(); i++) {
-      inspect(node.getChild(i));
-    }
-  }
-
-  /**
-   * Checks whether the root AST node represents the exact expression {@code #root.args}.
-   *
-   * @param root the AST root node
-   * @return {@code true} if the AST is strictly {@code #root.args}
-   */
   private static boolean isWholeRootArgs(SpelNode root) {
     return (
       root instanceof CompoundExpression compound &&
@@ -511,9 +422,6 @@ public final class CompiledExpression {
 
   /**
    * Extracts the unprefixed variable name from a {@link VariableReference} AST node.
-   *
-   * @param reference the variable reference node
-   * @return the variable name without the leading {@code '#'}
    */
   private static String variableName(VariableReference reference) {
     String ast = reference.toStringAST();
@@ -548,29 +456,23 @@ public final class CompiledExpression {
    * parameter that is the whole guard, the negation of a {@code boolean} parameter, and {@code &&}
    * combinations of those. Everything else answers {@code null} and keeps the SpEL path, so a
    * recognized predicate can never change the guard's meaning.
-   *
-   * @param node     the guard's root AST node
-   * @param method   the annotated method
-   * @param bindings the method's parameter slot table
-   * @param topLevel whether {@code node} is the whole guard rather than an operand of {@code &&}
-   * @return the predicate, or {@code null} when the guard is not a parameter comparison
    */
   private static @Nullable DirectPredicate extractPredicate(
     SpelNode node,
     Method method,
-    ParameterBindings bindings,
-    boolean topLevel
+    boolean topLevel,
+    ParameterBindings bindings
   ) {
     if (node instanceof OpNE && node.getChildCount() == 2) {
-      int slot = nullComparedSlot(node.getChild(0), node.getChild(1), method, bindings);
+      int slot = nullComparedSlot(method, node.getChild(0), node.getChild(1), bindings);
       return slot >= 0 ? args -> slot < args.length && args[slot] != null : null;
     }
     if (node instanceof OpEQ && node.getChildCount() == 2) {
-      int slot = nullComparedSlot(node.getChild(0), node.getChild(1), method, bindings);
+      int slot = nullComparedSlot(method, node.getChild(0), node.getChild(1), bindings);
       return slot >= 0 ? args -> slot >= args.length || args[slot] == null : null;
     }
     if (node instanceof VariableReference reference) {
-      int slot = booleanSlot(reference, method, bindings, topLevel);
+      int slot = booleanSlot(method, topLevel, bindings, reference);
       return slot >= 0 ? args -> slot < args.length && Boolean.TRUE.equals(args[slot]) : null;
     }
     if (
@@ -578,32 +480,23 @@ public final class CompiledExpression {
       node.getChildCount() == 1 &&
       node.getChild(0) instanceof VariableReference reference
     ) {
-      int slot = booleanSlot(reference, method, bindings, false);
+      int slot = booleanSlot(method, false, bindings, reference);
       return slot >= 0 ? args -> slot < args.length && Boolean.FALSE.equals(args[slot]) : null;
     }
     if (node instanceof OpAnd && node.getChildCount() == 2) {
       // An operand is never the whole guard: SpEL's && fails on a null operand, so only a
       // primitive boolean may answer a direct test here.
-      DirectPredicate left = extractPredicate(node.getChild(0), method, bindings, false);
+      DirectPredicate left = extractPredicate(node.getChild(0), method, false, bindings);
       if (left == null) {
         return null;
       }
-      DirectPredicate right = extractPredicate(node.getChild(1), method, bindings, false);
+      DirectPredicate right = extractPredicate(node.getChild(1), method, false, bindings);
       return right != null ? args -> left.test(args) && right.test(args) : null;
     }
     return null;
   }
 
-  /**
-   * Returns the parameter slot one side of a {@code #x != null} comparison addresses.
-   *
-   * @param first    the left operand
-   * @param second   the right operand
-   * @param method   the annotated method
-   * @param bindings the method's parameter slot table
-   * @return the slot, or {@code -1} when the comparison is not a parameter null check
-   */
-  private static int nullComparedSlot(SpelNode first, SpelNode second, Method method, ParameterBindings bindings) {
+  private static int nullComparedSlot(Method method, SpelNode first, SpelNode second, ParameterBindings bindings) {
     VariableReference reference =
       first instanceof VariableReference ref && second instanceof NullLiteral
         ? ref
@@ -613,43 +506,32 @@ public final class CompiledExpression {
     if (reference == null) {
       return -1;
     }
-    return directSlot(reference, method, bindings);
+    return directSlot(method, bindings, reference);
   }
 
   /**
    * Returns the parameter slot a variable reference addresses when the proxy reports that argument
-   * as one position.
-   *
-   * @param reference the variable reference
-   * @param method    the annotated method
-   * @param bindings  the method's parameter slot table
-   * @return the slot, or {@code -1} when the variable is unbound or is the varargs tail (whose
-   *         arguments the proxy reports as one array, not as the value SpEL sees)
+   * as one position. Varargs tail parameters return {@code -1} so the expanded array flows through
+   * SpEL instead of being read directly.
    */
-  private static int directSlot(VariableReference reference, Method method, ParameterBindings bindings) {
+  private static int directSlot(Method method, ParameterBindings bindings, VariableReference reference) {
     int slot = bindings.slotOf(variableName(reference));
     return slot >= 0 && (!method.isVarArgs() || slot != method.getParameterCount() - 1) ? slot : -1;
   }
 
   /**
    * Returns the parameter slot a variable reference addresses when that parameter is a boolean.
-   *
-   * @param reference the variable reference
-   * @param method    the annotated method
-   * @param bindings  the method's parameter slot table
-   * @param boxed     whether a {@code Boolean} parameter is accepted as well as a {@code boolean}
-   *                  one, which only the whole guard may do: a top-level {@code null} answers
-   *                  {@code false} like any other non-true guard, while a {@code null} operand of
-   *                  {@code &&} must keep failing in SpEL
-   * @return the slot, or {@code -1} when the variable is not a boolean parameter
+   * When {@code boxed} is {@code true}, {@link Boolean} parameters are accepted in addition to
+   * primitive {@code boolean}, because only a top-level guard coerces {@code null} to {@code false}
+   * while an operand of {@code &&} must fail in SpEL.
    */
   private static int booleanSlot(
-    VariableReference reference,
     Method method,
+    boolean boxed,
     ParameterBindings bindings,
-    boolean boxed
+    VariableReference reference
   ) {
-    int slot = directSlot(reference, method, bindings);
+    int slot = directSlot(method, bindings, reference);
     if (slot < 0) {
       return -1;
     }
@@ -670,46 +552,52 @@ public final class CompiledExpression {
   }
 
   /**
-   * Traverses a SpEL AST to validate variable references and record context dependency facts.
+   * One depth-first pass over a SpEL AST that validates it and records the context dependency
+   * facts. Errors are recorded and thrown by {@link #validate()} afterwards, so a forbidden
+   * construct anywhere in the tree outranks a variable diagnostic, exactly as a separate security
+   * walk would report it.
    */
   private static final class AstInspector {
 
     private final String text;
     private final String role;
     private final Method method;
-    private final ParameterBindings bindings;
     private final boolean resultAllowed;
+    private final ParameterBindings bindings;
 
-    private boolean referencesResult;
-    private boolean referencesInvocationContext;
     private boolean referencesRoot;
+    private boolean referencesResult;
     private boolean referencesRuntimeCall;
+    private boolean referencesInvocationContext;
 
-    /**
-     * Creates an inspector bound to one method attribute.
-     *
-     * @param text          the stripped expression text
-     * @param role          the attribute name used in diagnostics
-     * @param method        the annotated method
-     * @param bindings      the method's parameter slot table
-     * @param resultAllowed whether {@code #result} is permitted in this phase
-     */
-    private AstInspector(String text, String role, Method method, ParameterBindings bindings, boolean resultAllowed) {
+    private @Nullable String unresolvedVariable;
+    private @Nullable IllegalStateException malformed;
+
+    private AstInspector(String text, String role, Method method, boolean resultAllowed, ParameterBindings bindings) {
       this.text = text;
       this.role = role;
       this.method = method;
-      this.bindings = bindings;
       this.resultAllowed = resultAllowed;
+      this.bindings = bindings;
     }
 
     /**
-     * Recursively inspects a SpEL AST node and its children.
-     *
-     * @param node       the current AST node
-     * @param inElement  whether traversal is currently inside a collection selection or projection,
-     *                   where {@code #this} and unqualified accesses target the current element
-     * @param onReceiver whether this node is a chained member (property, method, indexer, etc.)
-     *                   invoked on a preceding receiver within a {@link CompoundExpression}
+     * Throws the first recorded failure, in the order the layer reports them: a malformed construct,
+     * then an unknown variable.
+     */
+    private void validate() {
+      if (malformed != null) {
+        throw malformed;
+      }
+      if (unresolvedVariable != null) {
+        throw unknownVariable(unresolvedVariable);
+      }
+    }
+
+    /**
+     * Recursively inspects one AST node and its children. {@code inElement} tracks selection or
+     * projection scopes where {@code #this} and unqualified accesses target the current element;
+     * {@code onReceiver} marks non-first children within a {@link CompoundExpression}.
      */
     private void inspect(SpelNode node, boolean inElement, boolean onReceiver) {
       if (node instanceof InlineMap) {
@@ -725,31 +613,31 @@ public final class CompiledExpression {
         return;
       }
       if (node instanceof FunctionReference) {
-        throw new IllegalStateException(
-          role + " '" + text + "' on " + method + " cannot call a SpEL function: no functions are registered"
-        );
-      }
-      if (node instanceof Assign || node instanceof OpInc || node instanceof OpDec) {
-        // Every context this layer evaluates with reports isAssignmentEnabled() == false, so these
-        // nodes could only fail at the first evaluation.
-        throw new IllegalStateException(
-          role + " '" + text + "' on " + method + " cannot mutate state: cache expressions are read-only"
-        );
-      }
-      if (node instanceof VariableReference reference) {
+        if (malformed == null) {
+          malformed = new IllegalStateException(
+            role + " '" + text + "' on " + method + " cannot call a SpEL function: no functions are registered"
+          );
+        }
+      } else if (node instanceof Assign || node instanceof OpInc || node instanceof OpDec) {
+        // Every context this layer evaluates with reports isAssignmentEnabled() == false.
+        if (malformed == null) {
+          malformed = new IllegalStateException(
+            role + " '" + text + "' on " + method + " cannot mutate state: cache expressions are read-only"
+          );
+        }
+      } else if (node instanceof VariableReference reference) {
         inspectVariable(reference, inElement);
       } else if (node instanceof BeanReference) {
         referencesInvocationContext = true;
-      } else if (isRuntimeCall(node)) {
-        referencesRuntimeCall = true;
+      } else {
+        if (isRuntimeCall(node)) {
+          referencesRuntimeCall = true;
+        }
         if (!inElement && !onReceiver && appliesToRoot(node)) {
+          // An unqualified property/method/indexer/selection/projection targets #root.
           referencesInvocationContext = true;
           referencesRoot = true;
         }
-      } else if (!inElement && !onReceiver && appliesToRoot(node)) {
-        // An unqualified property/method/indexer/selection/projection targets #root.
-        referencesInvocationContext = true;
-        referencesRoot = true;
       }
 
       boolean compound = node instanceof CompoundExpression;
@@ -761,18 +649,17 @@ public final class CompiledExpression {
 
     /**
      * Validates a variable reference and updates dependency flags.
-     *
-     * @param reference the variable reference AST node
-     * @param inElement whether the reference occurs inside a selection or projection
      */
-    @SuppressWarnings("all")
     private void inspectVariable(VariableReference reference, boolean inElement) {
       String variable = variableName(reference);
       if ("result".equals(variable)) {
         if (!resultAllowed) {
-          throw new IllegalStateException(
-            role + " '" + text + "' on " + method + " cannot use #result: this phase does not bind a method result"
-          );
+          if (malformed == null) {
+            malformed = new IllegalStateException(
+              role + " '" + text + "' on " + method + " cannot use #result: this phase does not bind a method result"
+            );
+          }
+          return;
         }
         referencesResult = true;
       } else if ("this".equals(variable) && inElement) {
@@ -782,17 +669,14 @@ public final class CompiledExpression {
         referencesRoot = true;
       } else {
         referencesInvocationContext = true;
-        if (bindings.slotOf(variable) < 0) {
-          throw unknownVariable(variable);
+        if (bindings.slotOf(variable) < 0 && unresolvedVariable == null) {
+          unresolvedVariable = variable;
         }
       }
     }
 
     /**
      * Builds a diagnostic exception explaining why an unknown variable cannot be resolved.
-     *
-     * @param variable the unresolved variable name
-     * @return an {@link IllegalStateException} with actionable guidance
      */
     private IllegalStateException unknownVariable(String variable) {
       int index = argumentIndex(variable);
@@ -830,9 +714,6 @@ public final class CompiledExpression {
      * Returns whether the given AST node can only be evaluated at runtime, even when its children
      * are literals: it reads a type, a constructor, a member, a function, or a collection element of
      * a receiver rather than this expression's own operands.
-     *
-     * @param node the AST node to test
-     * @return {@code true} if the node disqualifies the expression from constant folding
      */
     private static boolean isRuntimeCall(SpelNode node) {
       return (
@@ -848,9 +729,6 @@ public final class CompiledExpression {
     /**
      * Returns whether the given AST node implicitly evaluates against {@code #root} when not
      * attached to an explicit receiver or element scope.
-     *
-     * @param node the AST node to test
-     * @return {@code true} if the node accesses members or elements of the current target
      */
     private static boolean appliesToRoot(SpelNode node) {
       return (

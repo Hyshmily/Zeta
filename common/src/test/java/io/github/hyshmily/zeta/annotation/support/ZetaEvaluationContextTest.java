@@ -221,6 +221,44 @@ class ZetaEvaluationContextTest {
     assertThat(root(context).getArgs()).isSameAs(noArgs);
   }
 
+  /** A bean whose static {@code getName()} must never answer a property read. */
+  static class Named {
+
+    @SuppressWarnings("checkstyle:StaticVariableName")
+    public static String label = "static-field";
+
+    public String load(String id) {
+      return id;
+    }
+
+    public static String getName() {
+      return "static-name";
+    }
+  }
+
+  private ZetaEvaluationContext namedContext() throws NoSuchMethodException {
+    Method load = Named.class.getDeclaredMethod("load", String.class);
+    Named named = new Named();
+    return ZetaEvaluationContext.create(
+      named,
+      Named.class,
+      load,
+      new Object[] { "x" },
+      ParameterBindings.of(Named.class, load, new String[] { "id" }),
+      support,
+      true
+    );
+  }
+
+  @Test
+  @DisplayName("a Class target answers its own name, never a static getName() of the target class")
+  void classTargetIsNotHijackedByAStaticGetter() throws NoSuchMethodException {
+    ZetaEvaluationContext context = namedContext();
+
+    assertThat(parser.parseExpression("#root.targetClass.name").getValue(context)).isEqualTo(Named.class.getName());
+    assertThat(parser.parseExpression("#root.targetClass.simpleName").getValue(context)).isEqualTo("Named");
+  }
+
   @Test
   @DisplayName("a vararg parameter binds the remaining arguments as one array")
   void varargsBindAsOneArray() throws NoSuchMethodException {

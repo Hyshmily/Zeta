@@ -31,18 +31,19 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.*;
 import java.util.function.LongSupplier;
+import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.expression.EvaluationContext;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 
 /**
- * What one annotated method does, resolved once per (method, user class). A sealed hierarchy
- * rather than one record with unused fields: an attribute that cannot apply to a verb is not
- * representable.
+ * What one annotated method does, resolved once per (method, user class).
  *
- * <p>The plan is the annotation layer's immutable data model. It owns the key shape, the TTL
- * classification and evaluation, and the write policy assembled from the resolved TTLs; the
- * interceptor owns the per-invocation orchestration and the evaluation context.
+ * <p>The three verbs are records because {@code Read}, {@code Write} and {@code Invalidate} are
+ * genuinely orthogonal plans. Their hot-path carriers — {@link Key}, {@link Ttl} and
+ * {@link Invalidate.Operation} — are single final classes with one exclusive kind each: an L1 hit
+ * calls {@code key.resolve}, a dynamic TTL calls {@code evaluate}, and a guard calls
+ * {@code evalAdmission}, so one implementation per carrier keeps those call sites monomorphic.
  */
 sealed interface CachePlan {
   /** The group's most-specific method: the reflective refresh target and {@code #root.methodName}. */
@@ -51,21 +52,10 @@ sealed interface CachePlan {
   /** The plan's parameter slot table, built once at resolution. */
   ParameterBindings bindings();
 
-  /**
-   * Whether any expression evaluated before the body needs an evaluation context. The interceptor
-   * builds a pre-body context only when this is {@code true}, so a plan whose condition and key are
-   * plain constants never pays for SpEL setup on the read path.
-   *
-   * @return {@code true} when a pre-body context must be created
-   */
+  /** Whether any expression evaluated before the body needs an evaluation context. */
   boolean needsPreContext();
 
-  /**
-   * Whether any expression evaluated for this plan reads {@code #root}. When {@code false}, the
-   * per-invocation context can skip the root object and its {@link org.springframework.expression.TypedValue}.
-   *
-   * @return {@code true} when a root object must be built
-   */
+  /** Whether any expression evaluated for this plan reads {@code #root}. */
   boolean needsRoot();
 
   /** Whether the annotated method returns {@link Optional}, so its result must be unwrapped. */
@@ -74,9 +64,6 @@ sealed interface CachePlan {
   /**
    * Unwraps a method result when the method returns {@link Optional}. One definition for the read,
    * write, invalidate and background-load paths, so they cannot disagree about an empty value.
-   *
-   * @param value the returned value, or {@code null}
-   * @return the contained value, or {@code null} when absent or empty
    */
   default @Nullable Object unwrapResult(@Nullable Object value) {
     return optional() && value instanceof Optional<?> optional ? optional.orElse(null) : value;
@@ -109,17 +96,6 @@ sealed interface CachePlan {
      * foreground miss and be skipped entirely on a hit. On a miss it still precedes the body: only
      * then can a post-body {@code unless} or dynamic hard TTL read the pre-body array after the body
      * mutated it in place.
-     *
-     * @param specific        the group's most-specific method
-     * @param bindings        the parameter slot table
-     * @param key             the resolved key shape
-     * @param condition       the admission guard
-     * @param unless          the veto guard
-     * @param hardTtl         the hard TTL
-     * @param softTtl         the soft TTL
-     * @param prebuiltPolicy  the constant read policy, or {@code null}
-     * @param optional        whether the method returns {@link Optional}
-     * @return the read plan
      */
     static Read of(
       Method specific,
@@ -132,14 +108,9 @@ sealed interface CachePlan {
       @Nullable GetPolicy prebuiltPolicy,
       boolean optional
     ) {
-      boolean needsRoot =
-        condition.referencesRoot() ||
-        key.referencesRoot() ||
-        unless.referencesRoot() ||
-        hardTtl.referencesRoot() ||
-        softTtl.referencesRoot();
-      boolean mayArray = bindings.mayContainArray();
+      boolean needsRoot = anyReferencesRoot(key, condition, unless, hardTtl, softTtl);
       boolean softDisabled = softTtl.isDisabled();
+      boolean mayArray = bindings.mayContainArray();
       boolean snapshotBeforeGet = mayArray && !softDisabled;
       boolean snapshotOnMiss =
         mayArray && softDisabled && (unless.referencesInvocationContext() || hardTtl.needsContext());
@@ -206,12 +177,7 @@ sealed interface CachePlan {
       boolean preContext = condition.needsGuardContext() || (!key.resultDependent() && key.needsContext());
       boolean postContext =
         unless.needsGuardContext() || key.resultDependent() || hardTtl.needsContext() || softTtl.needsContext();
-      boolean needsRoot =
-        condition.referencesRoot() ||
-        key.referencesRoot() ||
-        unless.referencesRoot() ||
-        hardTtl.referencesRoot() ||
-        softTtl.referencesRoot();
+      boolean needsRoot = anyReferencesRoot(key, condition, unless, hardTtl, softTtl);
       boolean snapshotBeforeBody =
         bindings.mayContainArray() &&
         (unless.referencesInvocationContext() ||
@@ -237,12 +203,7 @@ sealed interface CachePlan {
       );
     }
 
-    /**
-     * The write policy: the prebuilt one, else the TTLs evaluated against the post-body context.
-     *
-     * @param context the post-body context, or {@code null} when no expression needs one
-     * @return the write policy
-     */
+    /** The write policy: the prebuilt one, else the TTLs evaluated against the post-body context. */
     PutPolicy policy(@Nullable ZetaEvaluationContext context) {
       if (prebuiltPolicy != null) {
         return prebuiltPolicy;
@@ -256,7 +217,6 @@ sealed interface CachePlan {
    * condition and policy, so one declaration's skipped condition or empty expansion can neither
    * suppress nor re-resolve another's removal.
    */
-  @lombok.extern.slf4j.Slf4j
   record Invalidate(
     Method specific,
     ParameterBindings bindings,
@@ -274,11 +234,11 @@ sealed interface CachePlan {
     }
 
     static Invalidate of(Method specific, ParameterBindings bindings, List<Operation> operations, boolean optional) {
+      boolean prePhase = false;
       boolean needsRoot = false;
+      boolean postPhase = false;
       boolean preContext = false;
       boolean postContext = false;
-      boolean prePhase = false;
-      boolean postPhase = false;
       boolean postReadsArguments = false;
       for (Operation operation : operations) {
         needsRoot |= operation.referencesRoot();
@@ -313,12 +273,55 @@ sealed interface CachePlan {
     }
 
     /**
-     * One declared removal. The target is a sealed hierarchy rather than a set of mutually exclusive
-     * nullable fields, so an operation always names exactly one removal shape.
+     * One declared removal. Its kind is exclusive, so an operation always names exactly one removal
+     * shape: the table-wide clear, one exact key, or an expanded key batch.
      */
-    record Operation(String cache, InvalidatePolicy policy, CompiledExpression condition, Phase phase, Target target) {
+    @Slf4j
+    static final class Operation {
+
+      /** The removal shape this operation declares. */
+      enum Kind {
+        ALL,
+        SINGLE,
+        EACH,
+      }
+
+      private static final int MAX_EACH_KEYS = 1024;
+
+      private final int slot;
+      private final Kind kind;
+      private final Phase phase;
+      private final String cache;
+      private final @Nullable Key key;
+      private final InvalidatePolicy policy;
+      private final CompiledExpression condition;
+      private final @Nullable KeyEncoding encoding;
+      private final @Nullable CompiledExpression expression;
+
+      private Operation(
+        int slot,
+        Kind kind,
+        Phase phase,
+        String cache,
+        @Nullable Key key,
+        InvalidatePolicy policy,
+        CompiledExpression condition,
+        @Nullable KeyEncoding encoding,
+        @Nullable CompiledExpression expression
+      ) {
+        this.slot = slot;
+        this.kind = kind;
+        this.phase = phase;
+        this.cache = cache;
+        this.key = key;
+        this.policy = policy;
+        this.condition = condition;
+        this.encoding = encoding;
+        this.expression = expression;
+      }
+
       static Operation single(String cache, Key key, InvalidatePolicy policy, CompiledExpression condition) {
-        return create(cache, policy, condition, new Target.Single(key));
+        return create(-1, Kind.SINGLE, cache, key, key.resultDependent(), policy, condition, null, null);
       }
 
       static Operation eachKey(
@@ -329,11 +332,12 @@ sealed interface CachePlan {
         InvalidatePolicy policy,
         CompiledExpression condition
       ) {
-        return create(cache, policy, condition, new Target.Each(encoding, expression, slot));
+        boolean resultDependent = slot < 0 && expression.referencesResult();
+        return create(slot, Kind.EACH, cache, null, resultDependent, policy, condition, encoding, expression);
       }
 
       static Operation all(String cache, InvalidatePolicy policy, CompiledExpression condition) {
-        return create(cache, policy, condition, Target.All.INSTANCE);
+        return create(-1, Kind.ALL, cache, null, false, policy, condition, null, null);
       }
 
       /**
@@ -341,73 +345,119 @@ sealed interface CachePlan {
        * before the body. A deferred invalidation runs after the body when its condition or target
        * reads invocation state; otherwise resolution happens before the body and only the apply is
        * deferred. Fixing the phase here keeps the interceptor free of per-call branching.
-       *
-       * @param cache     the logical cache namespace
-       * @param policy    the invalidation policy
-       * @param condition the guard expression
-       * @param target    the removal shape
-       * @return the operation with its phase settled
        */
       private static Operation create(
+        int slot,
+        Kind kind,
         String cache,
+        @Nullable Key key,
+        boolean resultDependent,
         InvalidatePolicy policy,
         CompiledExpression condition,
-        Target target
+        @Nullable KeyEncoding encoding,
+        @Nullable CompiledExpression expression
       ) {
         Phase phase = policy.immediate()
           ? Phase.BEFORE_BODY
-          : condition.absent() && !target.resultDependent()
+          : condition.absent() && !resultDependent
             ? Phase.PRE_RESOLVE_POST_APPLY
             : Phase.AFTER_BODY;
-        return new Operation(cache, policy, condition, phase, target);
+        return new Operation(slot, kind, phase, cache, key, policy, condition, encoding, expression);
+      }
+
+      Phase phase() {
+        return phase;
+      }
+
+      CompiledExpression condition() {
+        return condition;
       }
 
       boolean referencesRoot() {
-        return condition.referencesRoot() || target.referencesRoot();
+        return condition.referencesRoot() || kindReferencesRoot();
+      }
+
+      private boolean kindReferencesRoot() {
+        return switch (kind) {
+          case ALL -> false;
+          case SINGLE -> key().referencesRoot();
+          case EACH -> slot < 0 && expression().referencesRoot();
+        };
       }
 
       boolean needsPreContext() {
         return switch (phase) {
-          case BEFORE_BODY -> condition.needsGuardContext() || target.needsContext();
-          case PRE_RESOLVE_POST_APPLY -> target.needsContext();
+          case BEFORE_BODY -> condition.needsGuardContext() || kindNeedsContext();
+          case PRE_RESOLVE_POST_APPLY -> kindNeedsContext();
           case AFTER_BODY -> false;
         };
       }
 
       boolean needsPostContext() {
-        return phase == Phase.AFTER_BODY && (condition.needsGuardContext() || target.needsContext());
+        return phase == Phase.AFTER_BODY && (condition.needsGuardContext() || kindNeedsContext());
       }
 
-      /**
-       * Whether the after-body work reads the invocation arguments, so the arguments must be copied
-       * before the body can rewrite them in place.
-       *
-       * @return {@code true} when this operation reads an argument after the body returns
-       */
+      private boolean kindNeedsContext() {
+        return switch (kind) {
+          case ALL -> false;
+          case SINGLE -> key().needsContext();
+          case EACH -> slot < 0 && expression().needsContext();
+        };
+      }
+
+      /** Whether the after-body work reads the invocation arguments. */
       boolean readsArgumentsAfterBody() {
-        return condition.referencesInvocationContext() || target.readsArguments();
+        return condition.referencesInvocationContext() || kindReadsArguments();
+      }
+
+      private boolean kindReadsArguments() {
+        return switch (kind) {
+          case ALL -> false;
+          case SINGLE -> key().readsArguments();
+          case EACH -> slot >= 0 || expression().referencesInvocationContext();
+        };
       }
 
       /**
        * Resolves one phase.
        *
-       * @return the target's resolved form, or {@code null} when nothing is to be removed
+       * @return the resolved target, or {@code null} when nothing is to be removed
        */
       @Nullable
       Object resolve(Method specific, Object[] args, @Nullable ZetaEvaluationContext context, boolean afterBody) {
-        return target.resolve(specific, args, context, afterBody);
+        return switch (kind) {
+          case ALL -> this;
+          case SINGLE -> afterBody ? key().resolveOrNull(args, context) : key().resolve(args, context);
+          case EACH -> resolveEach(args, specific, afterBody, context);
+        };
       }
 
-      /**
-       * Apply one resolved removal. A {@code null} target is no work.
-       *
-       * @param zeta     the cache facade
-       * @param resolved the resolved target, or {@code null} when the condition rejected it or the
-       *                 target expanded to nothing
-       */
+      private @Nullable Object resolveEach(
+        Object[] args,
+        Method specific,
+        boolean afterBody,
+        @Nullable ZetaEvaluationContext context
+      ) {
+        Object value = slot >= 0 ? (slot < args.length ? args[slot] : null) : expression().getValue(context);
+        if (value == null) {
+          if (!afterBody) {
+            throw new IllegalStateException("cache key '" + expression().raw() + "' resolved to null for " + specific);
+          }
+          return null;
+        }
+        List<String> keys = expand(value, specific, encoding());
+        return keys.isEmpty() ? null : keys;
+      }
+
+      /** Apply one resolved removal. A {@code null} target is no work. */
       void apply(Zeta zeta, @Nullable Object resolved) {
-        if (resolved != null) {
-          target.apply(zeta, cache, policy, resolved);
+        if (resolved == null) {
+          return;
+        }
+        switch (kind) {
+          case ALL -> zeta.clearNamespace(cache, policy);
+          case SINGLE -> zeta.invalidate((String) resolved, policy);
+          case EACH -> zeta.invalidate(castKeys(resolved), policy);
         }
       }
 
@@ -415,9 +465,6 @@ sealed interface CachePlan {
        * Apply one resolved removal after the body. A {@code null} target is no work. A caller or
        * configuration rejection propagates like {@code @ZetaPut}'s; a transient engine failure is
        * logged and the committed business result stands.
-       *
-       * @param zeta     the cache facade
-       * @param resolved the resolved target, or {@code null} when nothing is to be removed
        */
       void applyAfterBody(Zeta zeta, @Nullable Object resolved) {
         try {
@@ -429,252 +476,101 @@ sealed interface CachePlan {
         }
       }
 
-      /** The mutually exclusive removal shapes one declaration can name. */
-      sealed interface Target permits Target.All, Target.Single, Target.Each {
-        /** Whether the target reads {@code #result}, so its phase cannot precede the body. */
-        default boolean resultDependent() {
-          return false;
+      @SuppressWarnings("unchecked")
+      private static List<String> castKeys(Object resolved) {
+        return (List<String>) resolved;
+      }
+
+      private Key key() {
+        return Objects.requireNonNull(key, "a single-key operation carries a key");
+      }
+
+      private KeyEncoding encoding() {
+        return Objects.requireNonNull(encoding, "an eachKey operation carries an encoding");
+      }
+
+      private CompiledExpression expression() {
+        return Objects.requireNonNull(expression, "an eachKey operation carries an expression");
+      }
+
+      /**
+       * Expands an array or iterable target into distinct encoded keys, stopping at
+       * {@link #MAX_EACH_KEYS}. Null elements are skipped and insertion order is preserved so the
+       * resulting batch is stable. The cap turns an unbounded SpEL result into a fail-fast
+       * declaration error instead of a large invalidation burst.
+       */
+      private static List<String> expand(Object value, Method specific, KeyEncoding encoding) {
+        if (value instanceof Iterable<?> iterable) {
+          return expandIterable(specific, encoding, iterable);
         }
-
-        /** Whether resolving the target reads invocation state. */
-        default boolean needsContext() {
-          return false;
+        if (!value.getClass().isArray()) {
+          throw new IllegalStateException("eachKey requires an array or Iterable, got " + value.getClass().getName());
         }
+        return expandArray(specific, encoding, value);
+      }
 
-        /** Whether resolving the target reads {@code #root}. */
-        default boolean referencesRoot() {
-          return false;
+      private static List<String> expandIterable(Method specific, KeyEncoding encoding, Iterable<?> iterable) {
+        Iterator<?> elements = iterable.iterator();
+        if (!elements.hasNext()) {
+          return List.of();
         }
-
-        /**
-         * Whether resolving the target reads the invocation arguments.
-         *
-         * @return {@code true} when the target reads at least one argument
-         */
-        default boolean readsArguments() {
-          return false;
+        Object first = elements.next();
+        if (!elements.hasNext()) {
+          return first == null ? List.of() : List.of(encoding.encodeSingle(first));
         }
-
-        /**
-         * Resolves the removal at one phase.
-         *
-         * @return the resolved form this target applies, or {@code null} when nothing is to be removed
-         */
-        @Nullable
-        Object resolve(Method specific, Object[] args, @Nullable ZetaEvaluationContext context, boolean afterBody);
-
-        /**
-         * Applies one non-null resolved form.
-         *
-         * @param zeta     the cache facade
-         * @param cache    the logical cache namespace
-         * @param policy   the invalidation policy
-         * @param resolved the form this target's {@code resolve} produced
-         */
-        void apply(Zeta zeta, String cache, InvalidatePolicy policy, Object resolved);
-
-        /** The table-wide clear: every entry of the namespace. */
-        enum All implements Target {
-          INSTANCE;
-
-          @Override
-          public Object resolve(
-            Method specific,
-            Object[] args,
-            @Nullable ZetaEvaluationContext context,
-            boolean afterBody
-          ) {
-            return this;
-          }
-
-          @Override
-          public void apply(Zeta zeta, String cache, InvalidatePolicy policy, Object resolved) {
-            zeta.clearNamespace(cache, policy);
-          }
+        Set<String> keys = new LinkedHashSet<>(
+          iterable instanceof Collection<?> collection
+            ? CollectionSizing.capacity(Math.min(collection.size(), MAX_EACH_KEYS))
+            : 16
+        );
+        addKey(specific, keys, encoding, first);
+        while (elements.hasNext()) {
+          addKey(specific, keys, encoding, elements.next());
         }
+        return List.copyOf(keys);
+      }
 
-        /** One exact key resolved from the invocation. */
-        record Single(Key key) implements Target {
-          @Override
-          public boolean resultDependent() {
-            return key.resultDependent();
-          }
-
-          @Override
-          public boolean needsContext() {
-            return key.needsContext();
-          }
-
-          @Override
-          public boolean referencesRoot() {
-            return key.referencesRoot();
-          }
-
-          @Override
-          public boolean readsArguments() {
-            return key.readsArguments();
-          }
-
-          @Override
-          public @Nullable Object resolve(
-            Method specific,
-            Object[] args,
-            @Nullable ZetaEvaluationContext context,
-            boolean afterBody
-          ) {
-            return afterBody ? key.resolveOrNull(args, context) : key.resolve(args, context);
-          }
-
-          @Override
-          public void apply(Zeta zeta, String cache, InvalidatePolicy policy, Object resolved) {
-            zeta.invalidate((String) resolved, policy);
-          }
+      private static List<String> expandArray(Method specific, KeyEncoding encoding, Object array) {
+        int length = Array.getLength(array);
+        if (length == 0) {
+          return List.of();
         }
+        Object first = Array.get(array, 0);
+        if (length == 1) {
+          return first == null ? List.of() : List.of(encoding.encodeSingle(first));
+        }
+        Set<String> keys = new LinkedHashSet<>(CollectionSizing.capacity(Math.min(length, MAX_EACH_KEYS)));
+        addKey(specific, keys, encoding, first);
+        for (int i = 1; i < length; i++) {
+          addKey(specific, keys, encoding, Array.get(array, i));
+        }
+        return List.copyOf(keys);
+      }
 
-        /** An argument or expression expanded into the keys it names. */
-        record Each(KeyEncoding encoding, CompiledExpression expression, int slot) implements Target {
-          private static final int MAX_EACH_KEYS = 1024;
-
-          @Override
-          public boolean resultDependent() {
-            return slot < 0 && expression.referencesResult();
-          }
-
-          @Override
-          public boolean needsContext() {
-            return slot < 0 && expression.needsContext();
-          }
-
-          @Override
-          public boolean referencesRoot() {
-            return slot < 0 && expression.referencesRoot();
-          }
-
-          @Override
-          public boolean readsArguments() {
-            return slot >= 0 || expression.referencesInvocationContext();
-          }
-
-          @Override
-          public @Nullable Object resolve(
-            Method specific,
-            Object[] args,
-            @Nullable ZetaEvaluationContext context,
-            boolean afterBody
-          ) {
-            Object value = slot >= 0 ? (slot < args.length ? args[slot] : null) : expression.getValue(context);
-            if (value == null) {
-              if (!afterBody) {
-                throw new IllegalStateException(
-                  "cache key '" + expression.raw() + "' resolved to null for " + specific
-                );
-              }
-              return null;
-            }
-            List<String> keys = expand(encoding, value, specific);
-            return keys.isEmpty() ? null : keys;
-          }
-
-          @Override
-          @SuppressWarnings("unchecked")
-          public void apply(Zeta zeta, String cache, InvalidatePolicy policy, Object resolved) {
-            zeta.invalidate((List<String>) resolved, policy);
-          }
-
-          /**
-           * Expands an array or iterable target into distinct encoded keys, stopping at
-           * {@link #MAX_EACH_KEYS}. Null elements are skipped and insertion order is preserved so the
-           * resulting batch is stable. The cap turns an unbounded SpEL result into a fail-fast
-           * declaration error instead of a large invalidation burst.
-           *
-           * <p>An array is read reflectively, one element per removal: this runs once per declared
-           * batch invalidation, never on a read path, so the boxing {@link Array#get} charges per
-           * element buys one loop over every array shape.
-           *
-           * @param encoding the namespace encoder
-           * @param value    the array or iterable of raw keys
-           * @param specific the method named in errors
-           * @return the encoded, deduplicated keys
-           * @throws IllegalStateException when the value is neither array nor iterable, or exceeds the cap
-           */
-          private static List<String> expand(KeyEncoding encoding, Object value, Method specific) {
-            if (value instanceof Iterable<?> iterable) {
-              return expandIterable(encoding, iterable, specific);
-            }
-            if (!value.getClass().isArray()) {
-              throw new IllegalStateException(
-                "eachKey requires an array or Iterable, got " + value.getClass().getName()
-              );
-            }
-            return expandArray(encoding, value, specific);
-          }
-
-          private static List<String> expandIterable(KeyEncoding encoding, Iterable<?> iterable, Method specific) {
-            Iterator<?> elements = iterable.iterator();
-            if (!elements.hasNext()) {
-              return List.of();
-            }
-            Object first = elements.next();
-            if (!elements.hasNext()) {
-              return first == null ? List.of() : List.of(encoding.encodeSingle(first));
-            }
-            Set<String> keys = new LinkedHashSet<>(
-              iterable instanceof Collection<?> collection
-                ? CollectionSizing.capacity(Math.min(collection.size(), MAX_EACH_KEYS))
-                : 16
-            );
-            addKey(keys, encoding, first, specific);
-            while (elements.hasNext()) {
-              addKey(keys, encoding, elements.next(), specific);
-            }
-            return List.copyOf(keys);
-          }
-
-          private static List<String> expandArray(KeyEncoding encoding, Object array, Method specific) {
-            int length = Array.getLength(array);
-            if (length == 0) {
-              return List.of();
-            }
-            Object first = Array.get(array, 0);
-            if (length == 1) {
-              return first == null ? List.of() : List.of(encoding.encodeSingle(first));
-            }
-            Set<String> keys = new LinkedHashSet<>(CollectionSizing.capacity(Math.min(length, MAX_EACH_KEYS)));
-            addKey(keys, encoding, first, specific);
-            for (int i = 1; i < length; i++) {
-              addKey(keys, encoding, Array.get(array, i), specific);
-            }
-            return List.copyOf(keys);
-          }
-
-          /**
-           * Adds one expanded key, skipping a null element and failing once the batch exceeds the cap.
-           *
-           * @param keys     the accumulating distinct keys
-           * @param encoding the namespace encoder
-           * @param element  the raw element, or {@code null}
-           * @param specific the method named in the error
-           * @throws IllegalStateException when the batch exceeds {@link #MAX_EACH_KEYS}
-           */
-          private static void addKey(
-            Set<String> keys,
-            KeyEncoding encoding,
-            @Nullable Object element,
-            Method specific
-          ) {
-            if (element != null && keys.add(encoding.encodeSingle(element)) && keys.size() > MAX_EACH_KEYS) {
-              throw tooManyKeys(specific);
-            }
-          }
-
-          private static IllegalStateException tooManyKeys(Method specific) {
-            return new IllegalStateException(
-              "eachKey on " + specific + " expands more than " + MAX_EACH_KEYS + " keys; split the batch"
-            );
-          }
+      private static void addKey(Method specific, Set<String> keys, KeyEncoding encoding, @Nullable Object element) {
+        if (element != null && keys.add(encoding.encodeSingle(element)) && keys.size() > MAX_EACH_KEYS) {
+          throw new IllegalStateException(
+            "eachKey on " + specific + " expands more than " + MAX_EACH_KEYS + " keys; split the batch"
+          );
         }
       }
     }
+  }
+
+  private static boolean anyReferencesRoot(
+    Key key,
+    CompiledExpression condition,
+    CompiledExpression unless,
+    Ttl hardTtl,
+    Ttl softTtl
+  ) {
+    return (
+      condition.referencesRoot() ||
+      key.referencesRoot() ||
+      unless.referencesRoot() ||
+      hardTtl.referencesRoot() ||
+      softTtl.referencesRoot()
+    );
   }
 
   /**
@@ -686,11 +582,6 @@ sealed interface CachePlan {
    * served, but no load is scheduled. {@link StalePolicy#SOFT_REFRESH} would hand this method's
    * loader to the refresh thread, and the method body may depend on the caller's transaction,
    * security context or {@code ThreadLocal} — the exact state a background thread does not have.
-   *
-   * @param hardTtlMs    the lazy hard TTL override
-   * @param softTtlMs    the lazy soft TTL override
-   * @param softDisabled whether the declaration disabled the soft window outright
-   * @return the read policy
    */
   static GetPolicy readPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean softDisabled) {
     return new GetPolicy(
@@ -703,38 +594,79 @@ sealed interface CachePlan {
   }
 
   /**
-   * The resolved shape of a method's key. Four mutually exclusive forms: a fixed physical key, one
-   * argument value, the canonical argument-list key, or a SpEL expression. The shape is chosen once
+   * The resolved shape of a method's key, in exactly one of four kinds: a fixed physical key, one
+   * argument value, the canonical argument-list key, or a SpEL expression. The kind is chosen once
    * at resolution, so a plain hit never reclassifies it.
    */
-  sealed interface Key permits Key.Constant, Key.SingleArgument, Key.DefaultArguments, Key.Expression {
-    /**
-     * Whether the key reads the post-body {@code #result}. A result-dependent key cannot be resolved
-     * before the body, so a deferred removal that uses one runs after the body and against the one
-     * post-body context instead of a pre-body snapshot.
-     */
-    default boolean resultDependent() {
-      return false;
+  final class Key {
+
+    /** The exclusive key shape. */
+    enum Kind {
+      CONSTANT,
+      ARGUMENT,
+      ARGUMENTS,
+      EXPRESSION,
+    }
+
+    private final Kind kind;
+    private final Method method;
+    private final int argumentIndex;
+    private final KeyEncoding encoding;
+    private final @Nullable String physicalKey;
+    private final CompiledExpression expression;
+
+    private Key(
+      Kind kind,
+      Method method,
+      int argumentIndex,
+      KeyEncoding encoding,
+      @Nullable String physicalKey,
+      CompiledExpression expression
+    ) {
+      this.kind = kind;
+      this.method = method;
+      this.argumentIndex = argumentIndex;
+      this.encoding = encoding;
+      this.physicalKey = physicalKey;
+      this.expression = expression;
+    }
+
+    Kind kind() {
+      return kind;
+    }
+
+    /** The physical key of a {@link Kind#CONSTANT} key. */
+    String physicalKey() {
+      return Objects.requireNonNull(physicalKey, "a constant key carries its physical form");
+    }
+
+    /** The zero-based argument slot of an {@link Kind#ARGUMENT} key. */
+    int argumentIndex() {
+      return argumentIndex;
+    }
+
+    /** Whether the key reads the post-body {@code #result}, so it cannot resolve before the body. */
+    boolean resultDependent() {
+      return kind == Kind.EXPRESSION && expression.referencesResult();
     }
 
     /** Whether resolution needs a SpEL context. */
-    default boolean needsContext() {
-      return false;
+    boolean needsContext() {
+      return kind == Kind.EXPRESSION && expression.needsContext();
     }
 
     /** Whether resolving this key reads {@code #root}. */
-    default boolean referencesRoot() {
-      return false;
+    boolean referencesRoot() {
+      return kind == Kind.EXPRESSION && expression.referencesRoot();
     }
 
-    /**
-     * Whether resolving this key reads the invocation arguments, so a deferred resolution must see
-     * the caller's values rather than an array the method body may have rewritten in place.
-     *
-     * @return {@code true} when the key reads at least one argument
-     */
-    default boolean readsArguments() {
-      return false;
+    /** Whether resolving this key reads the invocation arguments. */
+    boolean readsArguments() {
+      return switch (kind) {
+        case CONSTANT -> false;
+        case ARGUMENT, ARGUMENTS -> true;
+        case EXPRESSION -> expression.referencesInvocationContext();
+      };
     }
 
     /**
@@ -745,14 +677,50 @@ sealed interface CachePlan {
      * removal).
      */
     @Nullable
-    String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context);
+    String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
+      return switch (kind) {
+        case CONSTANT -> physicalKey;
+        case ARGUMENT -> resolveArgument(args);
+        case ARGUMENTS -> encoding.encodeArgs(args);
+        case EXPRESSION -> resolveExpression(context);
+      };
+    }
 
     /**
      * The physical key.
      *
      * @throws IllegalStateException when the key resolves to {@code null}
      */
-    String resolve(Object[] args, @Nullable ZetaEvaluationContext context);
+    String resolve(Object[] args, @Nullable ZetaEvaluationContext context) {
+      String resolved = resolveOrNull(args, context);
+      if (resolved != null) {
+        return resolved;
+      }
+      if (kind == Kind.ARGUMENT && expression.absent()) {
+        throw new IllegalStateException(nullArgumentMessage(argumentIndex, method, null));
+      }
+      if (kind == Kind.ARGUMENTS) {
+        for (int i = 0; i < args.length; i++) {
+          if (args[i] == null) {
+            throw new IllegalStateException(nullArgumentMessage(i, method, expression.raw()));
+          }
+        }
+      }
+      throw new IllegalStateException("cache key '" + expression.raw() + "' resolved to null for " + method);
+    }
+
+    private @Nullable String resolveArgument(Object[] args) {
+      if (argumentIndex >= args.length) {
+        return null;
+      }
+      Object argument = args[argumentIndex];
+      return argument == null ? null : encoding.encodeSingle(argument);
+    }
+
+    private @Nullable String resolveExpression(@Nullable ZetaEvaluationContext context) {
+      Object value = expression.getValue(context);
+      return value == null ? null : encoding.encodeSingle(value);
+    }
 
     static Key of(KeyEncoding encoding, Method method, CompiledExpression compiled, ParameterBindings bindings) {
       if (encoding.format() == KeyFormat.PLAIN && (compiled.absent() || compiled.wholeRootArgs())) {
@@ -764,18 +732,18 @@ sealed interface CachePlan {
             "; declare one explicit key or use TYPED"
         );
       }
-      String constantKey = constantKeyOf(encoding, method, compiled);
+      String constantKey = constantKeyOf(method, encoding, compiled);
       if (constantKey != null) {
-        return new Constant(constantKey);
+        return new Key(Kind.CONSTANT, method, -1, encoding, constantKey, CompiledExpression.ABSENT);
       }
       int index = compiled.directArgumentSlot(method, bindings, false);
       if (index >= 0) {
-        return new SingleArgument(encoding, method, index, compiled);
+        return new Key(Kind.ARGUMENT, method, index, encoding, null, compiled);
       }
       if (compiled.absent() || compiled.wholeRootArgs()) {
-        return new DefaultArguments(encoding, method, compiled);
+        return new Key(Kind.ARGUMENTS, method, -1, encoding, null, compiled);
       }
-      return new Expression(encoding, method, compiled);
+      return new Key(Kind.EXPRESSION, method, -1, encoding, null, compiled);
     }
 
     /**
@@ -783,10 +751,8 @@ sealed interface CachePlan {
      * absent expression on a no-arg method folds to the namespace default; a pure expression is
      * evaluated once here so a non-encoding or null result fails at startup instead of on the
      * first invocation.
-     *
-     * @return the folded key, or {@code null} when the key must be resolved per invocation
      */
-    private static @Nullable String constantKeyOf(KeyEncoding encoding, Method method, CompiledExpression compiled) {
+    private static @Nullable String constantKeyOf(Method method, KeyEncoding encoding, CompiledExpression compiled) {
       if ((compiled.absent() || compiled.wholeRootArgs()) && method.getParameterCount() == 0) {
         return encoding.encodeArgs(new Object[0]);
       }
@@ -808,7 +774,7 @@ sealed interface CachePlan {
       return encoding.encodeSingle(value);
     }
 
-    private static String nullArgumentMessage(int index, @Nullable String raw, Method method) {
+    private static String nullArgumentMessage(int index, Method method, @Nullable String raw) {
       String prefix = "null argument " + index + " for " + method + ": ";
       return raw == null
         ? prefix + "pass a non-null argument or declare an explicit key"
@@ -817,125 +783,11 @@ sealed interface CachePlan {
           raw +
           "\" requires every argument to be non-null; pass a non-null argument or declare an expression that tolerates null";
     }
-
-    /** A physical key folded once at resolution. */
-    record Constant(String physicalKey) implements Key {
-      @Override
-      public @Nullable String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
-        return physicalKey;
-      }
-
-      @Override
-      public String resolve(Object[] args, @Nullable ZetaEvaluationContext context) {
-        return physicalKey;
-      }
-    }
-
-    /** One selected argument, encoded as the namespace's single-value key. */
-    record SingleArgument(
-      KeyEncoding encoding,
-      Method method,
-      int argumentIndex,
-      CompiledExpression expression
-    ) implements Key {
-      @Override
-      public boolean readsArguments() {
-        return true;
-      }
-
-      @Override
-      public @Nullable String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
-        if (argumentIndex >= args.length) {
-          return null;
-        }
-        Object argument = args[argumentIndex];
-        return argument == null ? null : encoding.encodeSingle(argument);
-      }
-
-      @Override
-      public String resolve(Object[] args, @Nullable ZetaEvaluationContext context) {
-        String resolved = resolveOrNull(args, context);
-        if (resolved != null) {
-          return resolved;
-        }
-        if (expression.absent()) {
-          throw new IllegalStateException(Key.nullArgumentMessage(argumentIndex, null, method));
-        }
-        throw new IllegalStateException("cache key '" + expression.raw() + "' resolved to null for " + method);
-      }
-    }
-
-    /** The canonical argument-list key: every parameter contributes, in order. */
-    record DefaultArguments(KeyEncoding encoding, Method method, CompiledExpression expression) implements Key {
-      @Override
-      public boolean readsArguments() {
-        return true;
-      }
-
-      @Override
-      public @Nullable String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
-        // One pass encodes the arguments and reports a null top-level element; only the failure
-        // path re-scans to name the offending position.
-        return encoding.encodeArgs(args);
-      }
-
-      @Override
-      public String resolve(Object[] args, @Nullable ZetaEvaluationContext context) {
-        String resolved = resolveOrNull(args, context);
-        if (resolved != null) {
-          return resolved;
-        }
-        for (int i = 0; i < args.length; i++) {
-          if (args[i] == null) {
-            throw new IllegalStateException(Key.nullArgumentMessage(i, expression.raw(), method));
-          }
-        }
-        throw new IllegalStateException("cache key '" + expression.raw() + "' resolved to null for " + method);
-      }
-    }
-
-    /** A SpEL expression resolved against the invocation's context. */
-    record Expression(KeyEncoding encoding, Method method, CompiledExpression expression) implements Key {
-      @Override
-      public boolean resultDependent() {
-        return expression.referencesResult();
-      }
-
-      @Override
-      public boolean needsContext() {
-        return expression.needsContext();
-      }
-
-      @Override
-      public boolean referencesRoot() {
-        return expression.referencesRoot();
-      }
-
-      @Override
-      public boolean readsArguments() {
-        return expression.referencesInvocationContext();
-      }
-
-      @Override
-      public @Nullable String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
-        Object value = expression.getValue(context);
-        return value == null ? null : encoding.encodeSingle(value);
-      }
-
-      @Override
-      public String resolve(Object[] args, @Nullable ZetaEvaluationContext context) {
-        String resolved = resolveOrNull(args, context);
-        if (resolved != null) {
-          return resolved;
-        }
-        throw new IllegalStateException("cache key '" + expression.raw() + "' resolved to null for " + method);
-      }
-    }
   }
 
   /**
-   * One TTL attribute. A constant is a folded millisecond value with no expression; a dynamic
-   * attribute is the compiled expression evaluated lazily.
+   * One TTL attribute: a folded millisecond value, or the compiled expression evaluated lazily
+   * against the current phase's context.
    *
    * <p>The declaration vocabulary: {@code 0} inherits the configured default, {@code -1} disables
    * a soft window (and inherits a hard one, which has no "off" state), every positive value is used
@@ -943,61 +795,94 @@ sealed interface CachePlan {
    * resolution; a negative dynamic result fails evaluation. Both rules exist because a silent
    * fallback would turn a mistyped TTL into the configured default.
    */
-  sealed interface Ttl permits Ttl.Constant, Ttl.Dynamic {
-    /** The disable sentinel: a soft window is skipped where allowed, otherwise the default is used. */
-    long DISABLE = -1L;
+  final class Ttl implements LongSupplier {
 
-    default boolean isConstant() {
-      return false;
+    /** The disable sentinel: a soft window is skipped where allowed, otherwise the default is used. */
+    static final long DISABLE = -1L;
+
+    private final long millis;
+    private final String role;
+    private final Method method;
+    private final boolean disableAllowed;
+    private final @Nullable CompiledExpression expression;
+
+    private Ttl(
+      long millis,
+      String role,
+      Method method,
+      boolean disableAllowed,
+      @Nullable CompiledExpression expression
+    ) {
+      this.millis = millis;
+      this.role = role;
+      this.method = method;
+      this.disableAllowed = disableAllowed;
+      this.expression = expression;
+    }
+
+    private static Ttl constant(long millis, String role, Method method, boolean disableAllowed) {
+      return new Ttl(millis, role, method, disableAllowed, null);
+    }
+
+    private static Ttl dynamic(String role, Method method, boolean disableAllowed, CompiledExpression expression) {
+      return new Ttl(0L, role, method, disableAllowed, expression);
+    }
+
+    boolean isConstant() {
+      return expression == null;
     }
 
     /** Whether evaluating this TTL reads invocation state, so a phase context is required. */
-    default boolean needsContext() {
-      return false;
+    boolean needsContext() {
+      return expression != null && expression.needsContext();
     }
 
     /** Whether evaluating this TTL reads {@code #root}. */
-    default boolean referencesRoot() {
-      return false;
+    boolean referencesRoot() {
+      return expression != null && expression.referencesRoot();
     }
 
     /**
      * Whether this TTL is the constant {@link #DISABLE} sentinel. A dynamic expression may still
      * evaluate to it, so only a folded constant answers {@code true}.
-     *
-     * @return {@code true} for a constant {@code -1}
      */
-    default boolean isDisabled() {
-      return false;
+    boolean isDisabled() {
+      return expression == null && millis == DISABLE;
     }
 
     /** Whether this TTL reads {@code #result}. */
-    default boolean resultDependent() {
-      return false;
+    boolean resultDependent() {
+      return expression != null && expression.referencesResult();
     }
 
     /**
      * This TTL as a supplier evaluated without a per-invocation context, or {@code null} when the
-     * expression reads invocation state. A constant always answers itself, so a plan whose TTLs are
-     * context-free can prebuild its policy instead of allocating a context-bound supplier.
-     *
-     * @return the context-free supplier, or {@code null}
+     * expression reads invocation state.
      */
     @Nullable
-    LongSupplier staticSupplier();
+    LongSupplier staticSupplier() {
+      return needsContext() ? null : this;
+    }
+
+    @Override
+    public long getAsLong() {
+      return evaluate(null);
+    }
 
     /**
      * Evaluate this TTL against the context of the current phase. A constant returns its folded
      * value without a context; an absent dynamic result clamps to {@code 0} (use the configured
      * default). A negative, floating-point or out-of-range result is a configuration error and is
      * thrown, not silently degraded.
-     *
-     * <p>An integral result must be exactly representable as a {@code long}: a {@code BigInteger} or
-     * {@code BigDecimal} outside the range fails instead of wrapping, because a wrapped negative
-     * value would either disable a window or throw "must be &gt;= -1" for a value the caller never
-     * wrote.
      */
-    long evaluate(@Nullable ZetaEvaluationContext context);
+    long evaluate(@Nullable ZetaEvaluationContext context) {
+      CompiledExpression expr = expression;
+      if (expr == null) {
+        return millis;
+      }
+      Number value = expr.getNumber(context);
+      return value == null ? 0L : toMillis(value);
+    }
 
     static Ttl of(
       String role,
@@ -1009,11 +894,11 @@ sealed interface CachePlan {
       boolean resultAllowed,
       boolean disableAllowed
     ) {
-      String literal = raw == null ? null : raw.strip();
-      if (literal == null || literal.isEmpty()) {
-        return new Constant(0L);
+      String literal = raw == null ? "" : raw.strip();
+      if (literal.isEmpty()) {
+        return constant(0L, role, method, disableAllowed);
       }
-      Ttl parsedLiteral = tryParseLiteral(role, literal, method, disableAllowed);
+      Ttl parsedLiteral = tryParseLiteral(role, method, literal, disableAllowed);
       if (parsedLiteral != null) {
         return parsedLiteral;
       }
@@ -1027,9 +912,9 @@ sealed interface CachePlan {
         resultAllowed
       );
       if (!compiled.isPureConstant()) {
-        return new Dynamic(compiled, role, method, disableAllowed);
+        return dynamic(role, method, disableAllowed, compiled);
       }
-      return new Constant(fold(role, literal, method, compiled, disableAllowed));
+      return constant(fold(role, method, literal, disableAllowed, compiled), role, method, disableAllowed);
     }
 
     /**
@@ -1039,20 +924,13 @@ sealed interface CachePlan {
      * literal (with an optional {@code L} suffix) is accepted, and anything else fails startup with
      * the role and method. Compiling it instead would let a configuration value such as
      * {@code "1/0"} or {@code "T(java.lang.Runtime)"} run as code the annotation author never wrote.
-     *
-     * @param role           the attribute role for diagnostics
-     * @param raw            the resolved text, or {@code null}
-     * @param method         the annotated method
-     * @param disableAllowed whether {@code -1} keeps its disable meaning
-     * @return the constant TTL; {@code 0} when the text is absent
-     * @throws IllegalStateException when the text is not an integer millisecond literal
      */
     static Ttl ofLiteral(String role, @Nullable String raw, Method method, boolean disableAllowed) {
-      String literal = raw == null ? null : raw.strip();
-      if (literal == null || literal.isEmpty()) {
-        return new Constant(0L);
+      String literal = raw == null ? "" : raw.strip();
+      if (literal.isEmpty()) {
+        return constant(0L, role, method, disableAllowed);
       }
-      Ttl parsed = tryParseLiteral(role, literal, method, disableAllowed);
+      Ttl parsed = tryParseLiteral(role, method, literal, disableAllowed);
       if (parsed != null) {
         return parsed;
       }
@@ -1066,20 +944,15 @@ sealed interface CachePlan {
       );
     }
 
-    /**
-     * Parses an optionally signed integer literal with an optional {@code L} suffix.
-     *
-     * @return the constant TTL, or {@code null} when the text is not a numeric literal
-     * @throws IllegalStateException when the literal is numeric but outside the {@code long} range
-     */
-    private static @Nullable Ttl tryParseLiteral(String role, String literal, Method method, boolean disableAllowed) {
+    /** Parses an optionally signed integer literal with an optional {@code L} suffix. */
+    private static @Nullable Ttl tryParseLiteral(String role, Method method, String literal, boolean disableAllowed) {
       String numeric =
         literal.endsWith("L") || literal.endsWith("l") ? literal.substring(0, literal.length() - 1) : literal;
       if (!isDigits(numeric)) {
         return null;
       }
       try {
-        return constant(role, Long.parseLong(numeric), literal, method, disableAllowed);
+        return constantOf(Long.parseLong(numeric), role, method, literal, disableAllowed);
       } catch (NumberFormatException overflow) {
         throw new IllegalStateException(
           role + " literal '" + literal + "' on " + method + " exceeds the long range",
@@ -1088,26 +961,16 @@ sealed interface CachePlan {
       }
     }
 
-    /**
-     * Evaluates a context-free expression once at resolution so the stored attribute is a constant.
-     *
-     * @param role           the attribute role for diagnostics
-     * @param literal        the stripped attribute text
-     * @param method         the annotated method
-     * @param compiled       the context-free expression
-     * @param disableAllowed whether {@code -1} keeps its disable meaning
-     * @return the folded millisecond value
-     * @throws IllegalStateException if the expression fails or produces an invalid TTL
-     */
+    /** Evaluates a context-free expression once at resolution so the stored attribute is a constant. */
     private static long fold(
       String role,
-      String literal,
       Method method,
-      CompiledExpression compiled,
-      boolean disableAllowed
+      String literal,
+      boolean disableAllowed,
+      CompiledExpression compiled
     ) {
       try {
-        return new Dynamic(compiled, role, method, disableAllowed).foldValue();
+        return dynamic(role, method, disableAllowed, compiled).foldValue();
       } catch (IllegalStateException invalid) {
         throw invalid;
       } catch (RuntimeException failure) {
@@ -1141,21 +1004,8 @@ sealed interface CachePlan {
       return true;
     }
 
-    /**
-     * Validates and folds a numeric TTL literal. {@code -1} becomes the inherited value unless the
-     * attribute allows a disable sentinel; other negative values are rejected at declaration time.
-     * A positive value must fit the packed entry fields, so an unencodable literal is reported
-     * where it was written.
-     *
-     * @param role           the attribute name for errors
-     * @param millis         the parsed literal
-     * @param literal        the original text for errors
-     * @param method         the declaring method for errors
-     * @param disableAllowed whether {@code -1} is a valid disable value here
-     * @return the constant TTL
-     * @throws IllegalStateException for a negative literal below {@code -1} or an out-of-range value
-     */
-    private static Ttl constant(String role, long millis, String literal, Method method, boolean disableAllowed) {
+    /** Validates and folds a numeric TTL literal. */
+    private static Ttl constantOf(long millis, String role, Method method, String literal, boolean disableAllowed) {
       if (millis < DISABLE) {
         throw new IllegalStateException(
           role +
@@ -1167,130 +1017,67 @@ sealed interface CachePlan {
         );
       }
       if (millis == DISABLE) {
-        return new Constant(disableAllowed ? DISABLE : 0L);
+        return constant(disableAllowed ? DISABLE : 0L, role, method, disableAllowed);
       }
       try {
         CacheEntry.requireEncodableTtl(millis, role);
       } catch (IllegalArgumentException e) {
         throw new IllegalStateException(role + " '" + literal + "' on " + method + " is out of range: " + millis, e);
       }
-      return new Constant(millis);
+      return constant(millis, role, method, disableAllowed);
     }
 
-    /** A folded millisecond value, resolved once at bean creation. */
-    record Constant(long millis) implements Ttl, LongSupplier {
-      @Override
-      public boolean isConstant() {
-        return true;
+    /**
+     * Folds a context-free expression at resolution; a {@code null} result is a declaration error
+     * because only a dynamic expression may inherit the default TTL at evaluation time.
+     */
+    private long foldValue() {
+      Number value = Objects.requireNonNull(expression, "only a dynamic TTL folds").getNumber(null);
+      if (value == null) {
+        throw invalidValue("null", "must be an integral number of milliseconds");
       }
-
-      @Override
-      public boolean isDisabled() {
-        return millis == DISABLE;
-      }
-
-      @Override
-      public @Nullable LongSupplier staticSupplier() {
-        return this;
-      }
-
-      @Override
-      public long getAsLong() {
-        return millis;
-      }
-
-      @Override
-      public long evaluate(@Nullable ZetaEvaluationContext context) {
-        return millis;
-      }
+      return toMillis(value);
     }
 
-    /** A compiled expression evaluated lazily against the current phase's context. */
-    record Dynamic(
-      CompiledExpression expression,
-      String role,
-      Method method,
-      boolean disableAllowed
-    ) implements Ttl, LongSupplier {
-      @Override
-      public boolean needsContext() {
-        return expression.needsContext();
-      }
-
-      @Override
-      public boolean referencesRoot() {
-        return expression.referencesRoot();
-      }
-
-      @Override
-      public boolean resultDependent() {
-        return expression.referencesResult();
-      }
-
-      @Override
-      public @Nullable LongSupplier staticSupplier() {
-        return expression.needsContext() ? null : this;
-      }
-
-      @Override
-      public long getAsLong() {
-        return evaluate(null);
-      }
-
-      @Override
-      public long evaluate(@Nullable ZetaEvaluationContext context) {
-        Number value = expression.getNumber(context);
-        return value == null ? 0L : toMillis(value);
-      }
-
-      /**
-       * Folds a context-free expression at resolution; a {@code null} result is a declaration
-       * error because only a dynamic expression may inherit the default TTL at evaluation time.
-       *
-       * @return the folded millisecond value
-       */
-      long foldValue() {
-        Number value = expression.getNumber(null);
-        if (value == null) {
-          throw invalidValue("null", "must be an integral number of milliseconds");
+    /**
+     * An integral result must be exactly representable as a {@code long}: a {@code BigInteger} or
+     * {@code BigDecimal} outside the range fails instead of wrapping, because a wrapped negative
+     * value would either disable a window or throw "must be &gt;= -1" for a value the caller never
+     * wrote.
+     */
+    private long toMillis(Number value) {
+      long evaluated;
+      if (value instanceof Double || value instanceof Float) {
+        throw invalidValue(value, "must be an integral number of milliseconds");
+      } else if (value instanceof BigInteger integer) {
+        try {
+          evaluated = integer.longValueExact();
+        } catch (ArithmeticException overflow) {
+          throw invalidValue(value, "exceeds the long range");
         }
-        return toMillis(value);
+      } else if (value instanceof BigDecimal decimal) {
+        try {
+          evaluated = decimal.longValueExact();
+        } catch (ArithmeticException invalid) {
+          throw invalidValue(value, "must be an integral number of milliseconds within the long range");
+        }
+      } else {
+        evaluated = value.longValue();
       }
+      if (evaluated == DISABLE) {
+        return disableAllowed ? DISABLE : 0L;
+      }
+      if (evaluated < 0L) {
+        throw invalidValue(value, "must be >= -1");
+      }
+      CacheEntry.requireEncodableTtl(evaluated, role);
+      return evaluated;
+    }
 
-      private long toMillis(Number value) {
-        long evaluated;
-        if (value instanceof Double || value instanceof Float) {
-          throw invalidValue(value, "must be an integral number of milliseconds");
-        } else if (value instanceof BigInteger integer) {
-          try {
-            evaluated = integer.longValueExact();
-          } catch (ArithmeticException overflow) {
-            throw invalidValue(value, "exceeds the long range");
-          }
-        } else if (value instanceof BigDecimal decimal) {
-          try {
-            evaluated = decimal.longValueExact();
-          } catch (ArithmeticException invalid) {
-            throw invalidValue(value, "must be an integral number of milliseconds within the long range");
-          }
-        } else {
-          evaluated = value.longValue();
-        }
-        if (evaluated == DISABLE) {
-          return disableAllowed ? DISABLE : 0L;
-        }
-        if (evaluated < 0L) {
-          throw invalidValue(value, "must be >= -1");
-        }
-        CacheEntry.requireEncodableTtl(evaluated, role);
-        return evaluated;
-      }
-
-      private IllegalStateException invalidValue(Object value, String requirement) {
-        return new IllegalStateException(
-          role + " evaluated to " + value + " for " + method + "; the value " + requirement
-        );
-      }
+    private IllegalStateException invalidValue(Object value, String requirement) {
+      return new IllegalStateException(
+        role + " evaluated to " + value + " for " + method + "; the value " + requirement
+      );
     }
   }
 }

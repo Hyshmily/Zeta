@@ -408,17 +408,12 @@ class CompiledExpressionTest {
   }
 
   @Test
-  @DisplayName("type, constructor and bean references are rejected at resolution")
-  void forbiddenAstNodesAreRejected() {
-    assertThatThrownBy(() -> compiled("@cacheConfig"))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("Forbidden SpEL AST node: BeanReference");
-    assertThatThrownBy(() -> compiled("T(java.lang.Math).abs(-1)"))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("Forbidden SpEL AST node: TypeReference");
-    assertThatThrownBy(() -> compiled("new java.math.BigDecimal('1')"))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("Forbidden SpEL AST node: ConstructorReference");
+  @DisplayName("type, constructor and bean references are standard SpEL, never folded as constants")
+  void runtimeReferencesAreAccepted() {
+    assertThat(compiled("@cacheConfig").referencesInvocationContext()).isTrue();
+    assertThat(compiled("@cacheConfig").isPureConstant()).isFalse();
+    assertThat(compiled("T(java.lang.Math).abs(-1)").isPureConstant()).isFalse();
+    assertThat(compiled("new java.math.BigDecimal('1')").isPureConstant()).isFalse();
   }
 
   @Test

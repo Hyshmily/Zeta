@@ -16,23 +16,16 @@
 package io.github.hyshmily.zeta.annotation.support;
 
 import io.github.hyshmily.zeta.util.Internal;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.io.Reader;
-import java.io.Writer;
-import java.lang.reflect.AccessibleObject;
-import java.lang.reflect.Field;
-import java.lang.reflect.Member;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
-import java.lang.reflect.Proxy;
-import java.nio.channels.Channel;
 import java.util.List;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
+import org.springframework.beans.factory.BeanFactory;
+import org.springframework.context.expression.BeanFactoryResolver;
 import org.springframework.core.convert.TypeDescriptor;
 import org.springframework.expression.*;
 import org.springframework.expression.spel.support.*;
+import org.springframework.util.ClassUtils;
 
 /**
  * The SpEL {@link EvaluationContext} used to evaluate all cache annotation expressions: keys,
@@ -66,10 +59,10 @@ public final class ZetaEvaluationContext implements EvaluationContext {
   private static final TypeDescriptor ROOT_TYPE = TypeDescriptor.valueOf(Root.class);
   private static final Object NO_RESULT = new Object();
 
-  private final TypedValue rootValue;
   private final Object[] args;
-  private final @Nullable ParameterBindings bindings;
+  private final TypedValue rootValue;
   private final ExpressionSupport support;
+  private final @Nullable ParameterBindings bindings;
 
   /** The bound {@code #result} value, or {@link #NO_RESULT} during a pre-body phase. */
   private @Nullable Object result;
@@ -77,24 +70,24 @@ public final class ZetaEvaluationContext implements EvaluationContext {
   /**
    * Creates an evaluation context for one invocation phase.
    *
-   * @param rootValue    the pre-wrapped {@code #root}, or {@link TypedValue#NULL} when unused
-   * @param args         the invocation arguments
-   * @param bindings     the plan's parameter slot table, or {@code null} for a result-only context
-   * @param support      the reflection machinery shared by the interceptor
-   * @param result       the bound {@code #result}, or {@link #NO_RESULT} when unbound
+   * @param args      the invocation arguments
+   * @param rootValue the pre-wrapped {@code #root}, or {@link TypedValue#NULL} when unused
+   * @param result    the bound {@code #result}, or {@link #NO_RESULT} when unbound
+   * @param support   the reflection machinery shared by the interceptor
+   * @param bindings  the plan's parameter slot table, or {@code null} for a result-only context
    */
   private ZetaEvaluationContext(
-    TypedValue rootValue,
     Object[] args,
-    @Nullable ParameterBindings bindings,
+    TypedValue rootValue,
+    @Nullable Object result,
     ExpressionSupport support,
-    @Nullable Object result
+    @Nullable ParameterBindings bindings
   ) {
-    this.rootValue = rootValue;
     this.args = args;
-    this.bindings = bindings;
-    this.support = support;
+    this.rootValue = rootValue;
     this.result = result;
+    this.support = support;
+    this.bindings = bindings;
   }
 
   /**
@@ -121,7 +114,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
     TypedValue rootValue = needsRoot
       ? new TypedValue(new Root(target, targetClass, method, args), ROOT_TYPE)
       : TypedValue.NULL;
-    return new ZetaEvaluationContext(rootValue, args, bindings, support, NO_RESULT);
+    return new ZetaEvaluationContext(args, rootValue, NO_RESULT, support, bindings);
   }
 
   /**
@@ -133,7 +126,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
    * @return a result-only evaluation context
    */
   public static ZetaEvaluationContext forResult(@Nullable Object result, ExpressionSupport support) {
-    return new ZetaEvaluationContext(TypedValue.NULL, ParameterBindings.EMPTY_ARGS, null, support, result);
+    return new ZetaEvaluationContext(ParameterBindings.EMPTY_ARGS, TypedValue.NULL, result, support, null);
   }
 
   /**
@@ -190,17 +183,19 @@ public final class ZetaEvaluationContext implements EvaluationContext {
   }
 
   /**
-   * Returns no bean resolver: {@code @beanName} lookups are not a cache expression input.
+   * Returns the bean resolver backing {@code @beanName} references, or {@code null} when the
+   * expression layer has no bean factory.
    *
-   * @return {@code null} always
+   * @return the bean resolver, or {@code null}
    */
   @Override
   public @Nullable BeanResolver getBeanResolver() {
-    return null;
+    return support.beanResolver;
   }
 
   /**
-   * Returns the shared type locator, which rejects every type name.
+   * Returns the shared type locator, which resolves {@code T(...)} names against the application
+   * class loader.
    *
    * @return the type locator
    */
@@ -287,29 +282,34 @@ public final class ZetaEvaluationContext implements EvaluationContext {
    */
   public static final class ExpressionSupport {
 
-    private final List<PropertyAccessor> propertyAccessors;
-    private final List<MethodResolver> methodResolvers;
-    private final List<ConstructorResolver> constructorResolvers;
     private final TypeLocator typeLocator;
     private final TypeConverter typeConverter;
-    private final TypeComparator typeComparator;
-    private final OperatorOverloader operatorOverloader;
     private final EvaluationContext emptyContext;
+    private final TypeComparator typeComparator;
+    private final @Nullable BeanResolver beanResolver;
+    private final List<MethodResolver> methodResolvers;
+    private final OperatorOverloader operatorOverloader;
+    private final List<PropertyAccessor> propertyAccessors;
+    private final List<ConstructorResolver> constructorResolvers;
 
     /**
-     * Builds a shared, sandboxed expression support set.
+     * Builds the shared expression support set with standard Spring SpEL semantics.
      *
-     * <p>Type references, constructors and static methods are unavailable: the type locator rejects
-     * every name, the constructor resolver list is empty, and the method resolver drops static
-     * methods. Member access on reflection, class-loading, process, thread, stream or container
-     * internals is refused outright, so an expression can read the invocation and its arguments but
-     * cannot reach the JVM or the Spring context through a getter.
+     * <p>{@code T(...)}, {@code new ...}, {@code @beanName} and method calls are available exactly
+     * as they are in any other Spring expression: a cache attribute is a compile-time constant
+     * written by the same developer who writes the method body, so restricting the expression
+     * language protects nothing. The external-input boundary is the annotation attribute itself —
+     * {@code ${...}} resolves only to an integer TTL literal and never reaches SpEL.
+     *
+     * @param beanFactory the bean factory backing {@code @beanName} references, or {@code null}
+     * @param classLoader the class loader used by {@code T(...)} references
      */
-    public ExpressionSupport() {
-      this.propertyAccessors = List.of(new SafePropertyAccessor());
-      this.methodResolvers = List.of(new SafeMethodResolver());
-      this.constructorResolvers = List.of();
-      this.typeLocator = DISABLED_TYPE_LOCATOR;
+    public ExpressionSupport(@Nullable BeanFactory beanFactory, ClassLoader classLoader) {
+      this.propertyAccessors = List.of(new ClassNameAccessor(), new ReflectivePropertyAccessor(false));
+      this.methodResolvers = List.of(new ReflectiveMethodResolver());
+      this.constructorResolvers = List.of(new ReflectiveConstructorResolver());
+      this.beanResolver = beanFactory == null ? null : new BeanFactoryResolver(beanFactory);
+      this.typeLocator = new StandardTypeLocator(classLoader);
       this.typeConverter = new StandardTypeConverter();
       this.typeComparator = new StandardTypeComparator();
       this.operatorOverloader = new StandardOperatorOverloader();
@@ -317,11 +317,11 @@ public final class ZetaEvaluationContext implements EvaluationContext {
       // every lookup answers null and every mutation is rejected. It is created once here and
       // published through a final field, so the shared instance is safely published.
       this.emptyContext = new ZetaEvaluationContext(
-        TypedValue.NULL,
         ParameterBindings.EMPTY_ARGS,
-        null,
+        TypedValue.NULL,
+        NO_RESULT,
         this,
-        NO_RESULT
+        null
       );
     }
 
@@ -335,33 +335,27 @@ public final class ZetaEvaluationContext implements EvaluationContext {
     }
 
     /**
-     * Builds a shared expression support set.
+     * Builds a standalone expression support set with no bean factory.
      *
      * @return a default {@link ExpressionSupport} instance
      */
     public static ExpressionSupport defaults() {
-      return new ExpressionSupport();
+      return new ExpressionSupport(null, ClassUtils.getDefaultClassLoader());
     }
   }
 
-  /** Rejects every {@code T(...)} reference: no type is nameable from a cache expression. */
-  private static final TypeLocator DISABLED_TYPE_LOCATOR = typeName -> {
-    throw new EvaluationException("Type references are disabled in cache expressions: " + typeName);
-  };
-
   /**
-   * A property accessor that refuses member access on reflection, class-loading, process, thread,
-   * stream and container-internal types, and exposes only {@code name}/{@code simpleName} on a
-   * {@link Class}.
+   * Answers {@code name} and {@code simpleName} on a {@link Class} target before the reflective
+   * accessor sees it.
    *
-   * <p>Data-binding semantics already exclude the {@code class} property; this accessor closes the
-   * other direction — a getter whose return type is a {@link ClassLoader}, a {@link ProcessBuilder},
-   * a Spring context or another escape hatch must not become a readable property.
+   * <p>Spring's reflective accessor treats a {@code Class} target as the type to introspect, so
+   * {@code #root.targetClass.name} would resolve the represented class's own static {@code getName()}
+   * instead of {@link Class#getName()}. This accessor keeps those two properties on the
+   * {@link Class} object itself; every other target delegates unchanged.
    */
-  private static final class SafePropertyAccessor extends ReflectivePropertyAccessor {
+  private static final class ClassNameAccessor extends ReflectivePropertyAccessor {
 
-    private SafePropertyAccessor() {
-      // Read-only: every write path on this layer is already rejected by the context.
+    private ClassNameAccessor() {
       super(false);
     }
 
@@ -370,9 +364,6 @@ public final class ZetaEvaluationContext implements EvaluationContext {
       throws AccessException {
       if (target instanceof Class<?>) {
         return "name".equals(name) || "simpleName".equals(name);
-      }
-      if (target != null && isRestrictedType(target.getClass())) {
-        return false;
       }
       return super.canRead(context, target, name);
     }
@@ -389,123 +380,17 @@ public final class ZetaEvaluationContext implements EvaluationContext {
         }
         throw new AccessException("Access to property '" + name + "' is not allowed on Class");
       }
-      if (target != null && isRestrictedType(target.getClass())) {
-        throw new AccessException(
-          "Access to property '" + name + "' is not allowed on restricted type: " + target.getClass().getName()
-        );
-      }
       return super.read(context, target, name);
     }
 
     @Override
-    protected boolean isCandidateForProperty(@NonNull Method method, @NonNull Class<?> targetClass) {
-      // getClass() is the one data-binding exclusion this layer adds to the restricted-type rule:
-      // the accessor would otherwise hand every expression the target's Class object.
-      return (
-        !isRestrictedType(targetClass) &&
-        !"getClass".equals(method.getName()) &&
-        super.isCandidateForProperty(method, targetClass)
-      );
-    }
-
-    @Override
-    protected @Nullable Field findField(@NonNull String name, @NonNull Class<?> clazz, boolean mustBeStatic) {
-      if (mustBeStatic || isRestrictedType(clazz)) {
-        return null;
-      }
-      return super.findField(name, clazz, false);
-    }
-  }
-
-  /**
-   * A method resolver that refuses static methods and every method on a restricted type, and answers
-   * only the two name accessors when the receiver is a {@link Class}.
-   */
-  private static final class SafeMethodResolver extends ReflectiveMethodResolver {
-
-    @Override
-    public @Nullable MethodExecutor resolve(
+    public PropertyAccessor createOptimalAccessor(
       @NonNull EvaluationContext context,
-      @NonNull Object targetObject,
-      @NonNull String name,
-      @NonNull List<TypeDescriptor> argumentTypes
-    ) throws AccessException {
-      if (targetObject instanceof Class<?> clazz) {
-        if ("getName".equals(name) && argumentTypes.isEmpty()) {
-          return (ctx, target, args) -> new TypedValue(clazz.getName());
-        }
-        if ("getSimpleName".equals(name) && argumentTypes.isEmpty()) {
-          return (ctx, target, args) -> new TypedValue(clazz.getSimpleName());
-        }
-        return null;
-      }
-      return super.resolve(context, targetObject, name, argumentTypes);
-    }
-
-    @Override
-    protected boolean isCandidateForInvocation(@NonNull Method method, @NonNull Class<?> targetClass) {
-      if (Modifier.isStatic(method.getModifiers())) {
-        return false;
-      }
-      Class<?> declaring = method.getDeclaringClass();
-      if (declaring == Object.class) {
-        String name = method.getName();
-        return "equals".equals(name) || "hashCode".equals(name) || "toString".equals(name);
-      }
-      return !isRestrictedType(declaring) && !isRestrictedType(targetClass);
-    }
-  }
-
-  /**
-   * Whether a type is an escape hatch no cache expression may touch: reflection, class loading,
-   * process/thread control, byte streams, dynamic proxies' handlers, the system class and module
-   * layers, or any Spring container/expression internal.
-   *
-   * <p>A JDK proxy class is exempt from the name-prefix rule: its generated name may sit in a
-   * package that would otherwise look internal, while its methods are the business interface's.
-   */
-  private static boolean isRestrictedType(Class<?> type) {
-    if (
-      type == Class.class ||
-      ClassLoader.class.isAssignableFrom(type) ||
-      Member.class.isAssignableFrom(type) ||
-      AccessibleObject.class.isAssignableFrom(type) ||
-      Runtime.class.isAssignableFrom(type) ||
-      ProcessBuilder.class.isAssignableFrom(type) ||
-      Process.class.isAssignableFrom(type) ||
-      Thread.class.isAssignableFrom(type) ||
-      ThreadGroup.class.isAssignableFrom(type) ||
-      InputStream.class.isAssignableFrom(type) ||
-      OutputStream.class.isAssignableFrom(type) ||
-      Reader.class.isAssignableFrom(type) ||
-      Writer.class.isAssignableFrom(type) ||
-      Channel.class.isAssignableFrom(type) ||
-      java.lang.reflect.InvocationHandler.class.isAssignableFrom(type) ||
-      type == System.class ||
-      type == Module.class ||
-      type == ModuleLayer.class
+      @Nullable Object target,
+      @NonNull String name
     ) {
-      return true;
+      return target instanceof Class<?> ? this : super.createOptimalAccessor(context, target, name);
     }
-    if (Proxy.isProxyClass(type)) {
-      return false;
-    }
-    String name = type.getName();
-    return (
-      name.startsWith("java.lang.reflect.") ||
-      name.startsWith("java.lang.invoke.") ||
-      name.startsWith("javax.script.") ||
-      name.startsWith("javax.naming.") ||
-      name.startsWith("javax.management.") ||
-      name.startsWith("org.springframework.beans.") ||
-      name.startsWith("org.springframework.context.") ||
-      name.startsWith("org.springframework.core.env.") ||
-      name.startsWith("org.springframework.expression.") ||
-      name.startsWith("org.springframework.cglib.") ||
-      name.startsWith("sun.") ||
-      name.startsWith("com.sun.") ||
-      name.startsWith("jdk.internal.")
-    );
   }
 
   /**
@@ -513,8 +398,8 @@ public final class ZetaEvaluationContext implements EvaluationContext {
    *
    * <p>Every property is served by a public JavaBean getter matching its name ({@code target},
    * {@code targetClass}, {@code methodName}, {@code args}) for reflective SpEL access. The
-   * {@link Method} itself is deliberately not exposed: it is an {@link AccessibleObject}, and a
-   * metadata object inside an expression is only useful for reaching reflection.
+   * {@link Method} itself is deliberately not exposed: a metadata object inside an expression is
+   * only useful for reaching reflection.
    */
   public static final class Root {
 

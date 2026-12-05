@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.annotation;
 
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.annotation.support.CompiledExpression;
 import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
@@ -107,11 +108,12 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * corresponding read, write, or invalidation lifecycle.
    *
    * <p>Plan lookup is tiered by cost: a plain bean resolves in two map reads via its published
-   * table without proxy traversal or an intermediate record. A proxy whose published table names a
-   * business interface — one layer, or two when Spring Data's repository proxy is itself the target
-   * of a Boot-created proxy — answers from that table when its receiver does not implement the
-   * interface, again without unwrapping, and only an unfamiliar receiver shape falls back to
-   * {@link #resolveProxyPlan}.
+   * table without proxy traversal or an intermediate record. A JDK proxy whose receiver already
+   * implements the invoked view delegates to that receiver's table, so an ordinary interface-based
+   * bean never scans the generated proxy class and never re-resolves the interface outside its
+   * implementation. Only a receiver that does not implement the invoked view — a Spring Data
+   * repository's base implementation — is answered by the proxy's own table, because the proxy is
+   * then the only object that exposes the annotated view.
    *
    * @param invocation the intercepted method invocation
    * @return the cached or freshly computed method result
@@ -127,40 +129,55 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
     Object target = invocation.getThis();
     if (target != null) {
-      PlanResolver.PlanTable table = resolver.cachedTable(target.getClass());
-      // The published table already knows whether its receiver class is a body or a proxy, so a
-      // steady-state hit answers from one boolean instead of classifying the receiver again.
-      if (table == null || table.plain()) {
-        // A known-empty table is a negative cache for class-declared methods only: it is not proof
-        // that an interface view has no plan, so a miss falls through to the proxy tier instead of
-        // proceeding.
-        CachePlan plan = table != null ? table.plans().get(method) : null;
-        if (plan != null) {
-          return dispatch(invocation, plan, target, table.userClass(), arguments(invocation));
-        }
-
-        // The receiver is the body, but only the proxy exposes the annotated view: a repository
-        // proxy's target implements the parent interface, not the child that carries the verb.
-        if (invocation instanceof ProxyMethodInvocation proxyInvocation) {
-          Object proxy = proxyInvocation.getProxy();
-          PlanResolver.PlanTable proxyTable = resolver.cachedTable(proxy.getClass());
-          if (proxyTable != null && proxyTable.userClass().isInterface()) {
-            CachePlan proxyPlan = proxyTable.plans().get(method);
-            if (proxyPlan != null && !proxyTable.userClass().isInstance(target)) {
-              return dispatch(invocation, proxyPlan, proxy, proxyTable.userClass(), arguments(invocation));
-            }
+      Class<?> declaring = method.getDeclaringClass();
+      if (declaring.isInterface() && invocation instanceof ProxyMethodInvocation pm) {
+        Object proxy = pm.getProxy();
+        Class<?> proxyClass = proxy.getClass();
+        // A repository proxy's target implements the parent interface, not the child that carries
+        // the verb, so only the proxy exposes the annotated view. Every other JDK proxy delegates
+        // to a body that already implements the view: scanning the generated class there would
+        // resolve the interface without the implementation and fail at runtime.
+        if (Proxy.isProxyClass(proxyClass) && !declaring.isInstance(target)) {
+          CachePlan plan = resolver.lookupPlanForMethod(method, proxyClass);
+          if (plan != null) {
+            return dispatch(
+              invocation,
+              plan,
+              proxy,
+              ProxySupport.viewClass(proxyClass, declaring),
+              arguments(invocation)
+            );
           }
         }
-      } else if (
-        table.userClass().isInterface() && target instanceof Advised && Proxy.isProxyClass(target.getClass())
-      ) {
-        // Two layers: this invocation's receiver is the inner interface proxy, whose own target is
-        // the plain body. Dispatch on the inner proxy so a refresh keeps the query chain it applies.
-        CachePlan proxyPlan = table.plans().get(method);
-        if (proxyPlan != null) {
-          Object inner = AopProxyUtils.getSingletonTarget(target);
-          if (inner != null && PlanResolver.isPlain(inner.getClass()) && !table.userClass().isInstance(inner)) {
-            return dispatch(invocation, proxyPlan, target, table.userClass(), arguments(invocation));
+      }
+
+      // A receiver that cannot even be the method's declaring view is a repository-style target, so
+      // its own table describes a parent view at best; the proxy path above resolves it.
+      if (declaring.isInstance(target)) {
+        PlanResolver.PlanTable table = resolver.cachedTable(target.getClass());
+        // The published table already knows whether its receiver class is a body or a proxy, so a
+        // steady-state hit answers from one boolean instead of classifying the receiver again.
+        if (table != null) {
+          if (table.plain()) {
+            // A known-empty table is a negative cache for class-declared methods only: it is not proof
+            // that an interface view has no plan, so a miss falls through to the proxy tier instead of
+            // proceeding.
+            CachePlan plan = table.plans().get(method);
+            if (plan != null) {
+              return dispatch(invocation, plan, target, table.userClass(), arguments(invocation));
+            }
+          } else if (
+            table.userClass().isInterface() && target instanceof Advised && Proxy.isProxyClass(target.getClass())
+          ) {
+            // Two layers: this invocation's receiver is the inner interface proxy, whose own target is
+            // the plain body. Dispatch on the inner proxy so a refresh keeps the query chain it applies.
+            CachePlan proxyPlan = table.plans().get(method);
+            if (proxyPlan != null) {
+              Object inner = AopProxyUtils.getSingletonTarget(target);
+              if (inner != null && ProxySupport.isPlain(inner.getClass()) && !table.userClass().isInstance(inner)) {
+                return dispatch(invocation, proxyPlan, target, table.userClass(), arguments(invocation));
+              }
+            }
           }
         }
       }
@@ -176,9 +193,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   /**
    * Returns the invocation arguments, substituting the shared empty array when the invocation
    * reports none.
-   *
-   * @param invocation the intercepted invocation
-   * @return the argument array, never {@code null}
    */
   @SuppressWarnings("all")
   private static Object[] arguments(MethodInvocation invocation) {
@@ -203,22 +217,17 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * so from the next call on {@link #invoke} answers it from two map reads instead of unwrapping
    * again. A single business interface reuses that interface's table, so the plan instance is the
    * one the interface lookup returns and the refresh bypass keeps its identity check.
-   *
-   * @param invocation the intercepted invocation
-   * @param method     the invoked method
-   * @param target     the receiver reported by {@link MethodInvocation#getThis()}, or {@code null}
-   * @return the resolved invocation metadata
    */
   private ResolvedInvocation resolveProxyPlan(MethodInvocation invocation, Method method, @Nullable Object target) {
     Object proxy = invocation instanceof ProxyMethodInvocation pm ? pm.getProxy() : null;
 
-    Object unwrapped = PlanResolver.unwrapTarget(target, method);
+    Object unwrapped = ProxySupport.unwrap(target, method);
     if (!method.getDeclaringClass().isInstance(unwrapped) && method.getDeclaringClass().isInstance(proxy)) {
       // Only the proxy exposes the declaring view; keep it as the reflective refresh target.
       unwrapped = proxy;
     }
 
-    Class<?> targetClass = PlanResolver.resolveTargetClass(unwrapped, method.getDeclaringClass());
+    Class<?> targetClass = ProxySupport.targetClass(unwrapped, method.getDeclaringClass());
     CachePlan plan = resolver.lookupPlanForMethod(
       method,
       unwrapped != null && targetClass.isInterface() && Proxy.isProxyClass(unwrapped.getClass())
@@ -228,7 +237,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     if (plan == null && proxy != null) {
       plan = resolver.lookupPlanForMethod(method, proxy.getClass());
       if (plan != null && proxy instanceof Advised advised) {
-        Class<?> view = PlanResolver.mostSpecificInterface(advised.getProxiedInterfaces(), method.getDeclaringClass());
+        Class<?> view = ProxySupport.mostSpecificInterface(advised.getProxiedInterfaces(), method.getDeclaringClass());
         if (view != null) {
           targetClass = view;
           // The plan came from the proxy's table, so the view it describes is the receiver the
@@ -246,14 +255,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
   /**
    * Dispatches execution to the handler matching {@code plan}'s concrete verb type.
-   *
-   * @param invocation  the intercepted invocation
-   * @param plan        the non-null resolved cache plan
-   * @param target      the unwrapped invocation target, or {@code null}
-   * @param targetClass the authoritative target class
-   * @param args        the invocation arguments
-   * @return the method return value
-   * @throws Throwable any exception thrown during execution
    */
   private @Nullable Object dispatch(
     MethodInvocation invocation,
@@ -263,7 +264,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     Object[] args
   ) throws Throwable {
     if (plan instanceof CachePlan.Read read) {
-      if (consumeBypass(invocation, plan)) {
+      if (consumeBypass(plan, invocation)) {
         // One-shot: a recursive call to the same cached method from the body is a real business
         // read and must not inherit the refresh bypass.
         return invocation.proceed();
@@ -294,14 +295,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * copies on a foreground miss instead. In both cases the condition and the key keep reading the
    * invocation's own arguments — one view for both — while the loader binds the snapshot, so a
    * post-body {@code unless} or a lazy TTL cannot evaluate the array the body rewrites in place.
-   *
-   * @param invocation  the intercepted invocation
-   * @param plan        the read plan
-   * @param target      the unwrapped target, or {@code null}
-   * @param targetClass the authoritative target class
-   * @param args        the invocation arguments
-   * @return the cached or loaded value (re-wrapped in {@link Optional} if the method returns one)
-   * @throws Throwable any exception thrown by the method body or expression evaluation
    */
   private @Nullable Object read(
     MethodInvocation invocation,
@@ -322,10 +315,10 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     String key = plan.key().resolve(args, pre);
     Object hit = cache.getIfFresh(key);
     if (hit != null) {
-      return plan.optional() ? Optional.ofNullable(hit) : hit;
+      return plan.optional() ? Optional.of(hit) : hit;
     }
     Object[] view = plan.snapshotBeforeGet() ? ParameterBindings.snapshot(args) : args;
-    ReadLoader loader = new ReadLoader(invocation, plan, target, targetClass, view, view == args ? pre : null);
+    ReadLoader loader = new ReadLoader(view, plan, targetClass, target, invocation, view == args ? pre : null);
     try {
       Object value = zeta.get(key, loader, loader.readPolicy());
       return plan.optional() ? Optional.ofNullable(value) : value;
@@ -344,15 +337,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * <p>A rejection the caller or the declaration owns — an unresolvable key, an invalid TTL, a
    * deployment mode without a cache — propagates; only a transient engine failure after the method
    * body committed is logged, so the business result is preserved.
-   *
-   * @param invocation  the intercepted invocation
-   * @param plan        the write plan
-   * @param target      the unwrapped target, or {@code null}
-   * @param targetClass the authoritative target class
-   * @param args        the invocation arguments
-   * @return the value returned by the target method
-   * @throws Throwable any exception thrown by the method body, a pre-body expression, or the TTLs
-   *                   evaluated for the write
    */
   private @Nullable Object write(
     MethodInvocation invocation,
@@ -413,14 +397,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * body so an invalid later declaration cannot leave an earlier pre-body removal applied without
    * the body running. Post-body operations run all remaining entries even if one fails, suppressing
    * secondary failures onto the first thrown exception.
-   *
-   * @param invocation  the intercepted invocation
-   * @param plan        the invalidation plan
-   * @param target      the unwrapped target, or {@code null}
-   * @param targetClass the authoritative target class
-   * @param args        the invocation arguments
-   * @return the value returned by the target method
-   * @throws Throwable any exception thrown by the method body or invalidation resolution
    */
   private @Nullable Object invalidate(
     MethodInvocation invocation,
@@ -430,14 +406,11 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     Object[] args
   ) throws Throwable {
     List<CachePlan.Invalidate.Operation> operations = plan.operations();
-    if (operations.size() == 1) {
-      return invalidateSingle(invocation, plan, operations.get(0), target, targetClass, args);
-    }
     int size = operations.size();
     Method specific = plan.specific();
     ZetaEvaluationContext pre = preContext(plan, target, targetClass, args);
     @Nullable
-    Object[] beforeBody = plan.hasPrePhase() ? resolveBeforeBody(operations, specific, args, pre) : null;
+    Object[] beforeBody = plan.hasPrePhase() ? resolveBeforeBody(args, specific, pre, operations) : null;
 
     if (beforeBody != null) {
       for (int i = 0; i < size; i++) {
@@ -495,79 +468,16 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   }
 
   /**
-   * Executes the one removal a single-operation invalidate plan declares, without allocating the
-   * phase-aligned result array a multi-declaration method needs.
-   *
-   * <p>A {@link CachePlan.Invalidate.Phase#BEFORE_BODY} removal runs before the body; {@link
-   * CachePlan.Invalidate.Phase#PRE_RESOLVE_POST_APPLY} resolves its key first and removes it after
-   * the body; {@link CachePlan.Invalidate.Phase#AFTER_BODY} resolves everything after the body
-   * against {@code #result}.
-   *
-   * @param invocation  the intercepted invocation
-   * @param plan        the invalidation plan
-   * @param operation   the single declared removal
-   * @param target      the unwrapped target, or {@code null}
-   * @param targetClass the authoritative target class
-   * @param args        the invocation arguments
-   * @return the value returned by the target method
-   * @throws Throwable any exception thrown by the method body or invalidation resolution
-   */
-  private @Nullable Object invalidateSingle(
-    MethodInvocation invocation,
-    CachePlan.Invalidate plan,
-    CachePlan.Invalidate.Operation operation,
-    @Nullable Object target,
-    Class<?> targetClass,
-    Object[] args
-  ) throws Throwable {
-    Method specific = plan.specific();
-    return switch (operation.phase()) {
-      case BEFORE_BODY -> {
-        ZetaEvaluationContext pre = preContext(plan, target, targetClass, args);
-        if (operation.condition().evalAdmission(args, pre)) {
-          operation.apply(zeta, operation.resolve(specific, args, pre, false));
-        }
-        yield invocation.proceed();
-      }
-      case PRE_RESOLVE_POST_APPLY -> {
-        ZetaEvaluationContext pre = preContext(plan, target, targetClass, args);
-        Object resolved = operation.resolve(specific, args, pre, false);
-        Object returned = invocation.proceed();
-        operation.applyAfterBody(zeta, resolved);
-        yield returned;
-      }
-      case AFTER_BODY -> {
-        Object[] postArgs = plan.snapshotBeforeBody() ? ParameterBindings.snapshot(args) : args;
-        Object returned = invocation.proceed();
-        Object result = plan.unwrapResult(returned);
-        ZetaEvaluationContext post = plan.needsPostContext()
-          ? postContext(plan, null, target, targetClass, postArgs, result)
-          : null;
-        if (operation.condition().evalAdmission(postArgs, post)) {
-          operation.applyAfterBody(zeta, operation.resolve(specific, postArgs, post, true));
-        }
-        yield returned;
-      }
-    };
-  }
-
-  /**
    * Resolves all invalidation targets that can be evaluated prior to executing the method body.
    *
    * <p>A {@code null} entry indicates no pre-resolved work (either because the operation runs after
    * the body, its pre-body condition evaluated to {@code false}, or its key set was empty).
-   *
-   * @param operations the plan's invalidation operations
-   * @param specific   the group's most-specific method
-   * @param args       the invocation arguments
-   * @param pre        the pre-body evaluation context, or {@code null}
-   * @return an array aligned with {@code operations} holding each pre-resolved target or {@code null}
    */
   private Object@Nullable [] resolveBeforeBody(
-    List<CachePlan.Invalidate.Operation> operations,
-    Method specific,
     Object[] args,
-    @Nullable ZetaEvaluationContext pre
+    Method specific,
+    @Nullable ZetaEvaluationContext pre,
+    List<CachePlan.Invalidate.Operation> operations
   ) {
     int size = operations.size();
     @Nullable
@@ -587,15 +497,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     return resolved;
   }
 
-  /**
-   * Creates a pre-body evaluation context if any pre-body expression in {@code plan} requires one.
-   *
-   * @param plan        the cache plan
-   * @param target      the unwrapped target, or {@code null}
-   * @param targetClass the authoritative target class
-   * @param args        the invocation arguments
-   * @return a fresh pre-body context, or {@code null} when unnecessary
-   */
   private @Nullable ZetaEvaluationContext preContext(
     CachePlan plan,
     @Nullable Object target,
@@ -608,14 +509,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   /**
    * Returns a post-body evaluation context with {@code #result} bound, reusing {@code pre} when
    * available or creating a fresh context otherwise.
-   *
-   * @param plan        the cache plan
-   * @param pre         the existing pre-body context, or {@code null}
-   * @param target      the unwrapped target, or {@code null}
-   * @param targetClass the authoritative target class
-   * @param args        the invocation arguments
-   * @param result      the unwrapped method return value, or {@code null}
-   * @return a post-body evaluation context bound to {@code result}
    */
   private ZetaEvaluationContext postContext(
     CachePlan plan,
@@ -638,27 +531,27 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * flight. The previous marker is restored rather than cleared, so a nested refresh of another
    * method keeps the outer bypass alive.
    *
-   * @param target    the target object (plain bean or proxy)
-   * @param invocable the accessible reflective method and its packed signature
-   * @param plan      the read plan being bypassed
    * @param args      the invocation arguments
+   * @param target    the target object (plain bean or proxy)
+   * @param plan      the read plan being bypassed
+   * @param invocable the accessible reflective method and its packed signature
    * @return the method invocation result
    * @throws Throwable any exception thrown by the underlying method body
    */
   static @Nullable Object invokeBypassingCache(
+    Object[] args,
     Object target,
-    PlanResolver.InvocableMethod invocable,
     CachePlan plan,
-    Object[] args
+    PlanResolver.InvocableMethod invocable
   ) throws Throwable {
-    if (!PlanResolver.isProxy(target)) {
-      return invokeReflective(invocable, target, args);
+    if (!ProxySupport.isProxy(target)) {
+      return invokeReflective(args, target, invocable);
     }
     Thread current = Thread.currentThread();
     RefreshBypass previous = BYPASSES.put(current, new RefreshBypass(target, plan));
     ACTIVE_BYPASSES.incrementAndGet();
     try {
-      return invokeReflective(invocable, target, args);
+      return invokeReflective(args, target, invocable);
     } finally {
       if (previous == null) {
         BYPASSES.remove(current);
@@ -671,15 +564,12 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
   /**
    * Invokes {@code invocable} with packed arguments and unwraps {@link InvocationTargetException}.
-   *
-   * @param invocable the accessible method and its packed signature
-   * @param target    the invocation receiver
-   * @param args      the raw invocation arguments
-   * @return the invocation result
-   * @throws Throwable the underlying target exception or reflective failure
    */
-  private static @Nullable Object invokeReflective(PlanResolver.InvocableMethod invocable, Object target, Object[] args)
-    throws Throwable {
+  private static @Nullable Object invokeReflective(
+    Object[] args,
+    Object target,
+    PlanResolver.InvocableMethod invocable
+  ) throws Throwable {
     try {
       return invocable.method().invoke(target, invocable.packArgs(args));
     } catch (InvocationTargetException e) {
@@ -693,12 +583,8 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    *
    * <p>The counter answers the common case — no reflective refresh anywhere — without touching the
    * map, so a steady-state read stays on the cache path.
-   *
-   * @param invocation the intercepted invocation
-   * @param plan       the resolved read plan
-   * @return {@code true} if cache read advice should be bypassed for this call
    */
-  private static boolean consumeBypass(MethodInvocation invocation, CachePlan plan) {
+  private static boolean consumeBypass(CachePlan plan, MethodInvocation invocation) {
     if (ACTIVE_BYPASSES.get() == 0) {
       return false;
     }
@@ -761,19 +647,12 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
     /**
      * Wraps a checked exception without capturing a redundant stack trace.
-     *
-     * @param original the checked exception thrown by the target method
      */
     private CheckedBodyFailure(Throwable original) {
       super(null, original, false, false);
       this.original = original;
     }
 
-    /**
-     * Returns the original checked exception thrown by the target method.
-     *
-     * @return the wrapped checked exception
-     */
     private Throwable original() {
       return original;
     }
@@ -789,40 +668,29 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   private final class ReadLoader implements CacheLoader<String, Object> {
 
     private final CachePlan.Read plan;
-    private final @Nullable Object target;
     private final Class<?> targetClass;
+    private final @Nullable Object target;
     private Object[] args;
-    private @Nullable Thread invocationThread;
     private @Nullable MethodInvocation chain;
+    private @Nullable Thread invocationThread;
     private @Nullable ZetaEvaluationContext foregroundContext;
     private volatile PlanResolver.@Nullable InvocableMethod invocable;
 
-    /**
-     * Creates a loader bound to one foreground read invocation and its snapshotted arguments.
-     *
-     * @param chain       the one-shot invocation chain
-     * @param plan        the resolved read plan
-     * @param target      the unwrapped target, or {@code null}
-     * @param targetClass       the authoritative target class
-     * @param args              the invocation arguments, already snapshotted when the plan needs it
-     *                          before {@code zeta.get}
-     * @param foregroundContext the pre-body context to share with the owner thread, or {@code null}
-     *                          when the arguments were copied or no expression needs one
-     */
+    /** Creates a loader bound to one foreground read invocation and its snapshotted arguments. */
     private ReadLoader(
-      @Nullable MethodInvocation chain,
-      CachePlan.Read plan,
-      @Nullable Object target,
-      Class<?> targetClass,
       Object[] args,
+      CachePlan.Read plan,
+      Class<?> targetClass,
+      @Nullable Object target,
+      @Nullable MethodInvocation chain,
       @Nullable ZetaEvaluationContext foregroundContext
     ) {
-      this.plan = plan;
-      this.target = target;
-      this.targetClass = targetClass;
       this.args = args;
-      this.invocationThread = Thread.currentThread();
+      this.plan = plan;
+      this.targetClass = targetClass;
+      this.target = target;
       this.chain = chain;
+      this.invocationThread = Thread.currentThread();
       this.foregroundContext = foregroundContext;
     }
 
@@ -907,11 +775,12 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       if (value == null) {
         return false;
       }
-      if (!plan.hasUnless()) {
+      CompiledExpression unless = plan.unless();
+      if (unless.absent()) {
         return true;
       }
-      ZetaEvaluationContext context = plan.unless().needsGuardContext() ? evaluationContext().bindResult(value) : null;
-      return !plan.unless().evalVeto(args, context);
+      ZetaEvaluationContext context = unless.needsGuardContext() ? evaluationContext().bindResult(value) : null;
+      return !unless.evalVeto(args, context);
     }
 
     /**
@@ -947,8 +816,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
     /**
      * Claims and clears the one-shot {@link MethodInvocation} if called on the foreground thread.
-     *
-     * @return the invocation chain if available on the foreground thread, otherwise {@code null}
      */
     private @Nullable MethodInvocation claimChain() {
       if (Thread.currentThread() != invocationThread) {
@@ -962,9 +829,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     /**
      * Returns a {@link LongSupplier} evaluating {@code ttl} on demand. A TTL that reads no
      * invocation state is its own supplier, so no per-refresh context or lambda is allocated.
-     *
-     * @param ttl the TTL specification
-     * @return the TTL's own supplier when context-free, otherwise a context-bound evaluation
      */
     private LongSupplier ttlSupplier(CachePlan.Ttl ttl) {
       LongSupplier supplier = ttl.staticSupplier();
@@ -976,9 +840,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
     /**
      * Invokes the underlying target method reflectively while bypassing cache read advice.
-     *
-     * @return the raw method return value
-     * @throws Throwable any exception thrown by the target method
      */
     private @Nullable Object invokeTarget() throws Throwable {
       if (target == null) {
@@ -993,7 +854,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
         method = resolver.targetMethod(plan.specific(), target);
         this.invocable = method;
       }
-      return invokeBypassingCache(target, method, plan, callArgs);
+      return invokeBypassingCache(callArgs, target, plan, method);
     }
   }
 }

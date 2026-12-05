@@ -45,6 +45,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -745,16 +746,17 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("@beanName expressions are rejected at resolution")
-  void beanReferenceInKeyIsRejected() {
+  @DisplayName("@beanName expressions resolve through the bean factory")
+  void beanReferenceInKeyResolves() {
     StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
     beanFactory.addBean("keys", new KeyHelper());
     resolver = new PlanResolver(beanFactory);
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
+    missRunsBody();
 
-    assertThatThrownBy(() -> proxy(new BeanReferenceKey()))
-      .hasRootCauseInstanceOf(IllegalStateException.class)
-      .hasRootCauseMessage("Forbidden SpEL AST node: BeanReference");
+    proxy(new BeanReferenceKey()).load("42");
+
+    assertThat(lastKey).isEqualTo(key("users", "k-42"));
   }
 
   static class UnlessService {
@@ -3324,11 +3326,11 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a constructor TTL is rejected when the bean is proxied")
-  void constructorTtlIsRejectedAtResolution() {
-    assertThatThrownBy(() -> proxy(new ConstructorTtlReader()))
-      .hasRootCauseInstanceOf(IllegalStateException.class)
-      .hasRootCauseMessage("Forbidden SpEL AST node: ConstructorReference");
+  @DisplayName("a constructor TTL evaluates as a runtime expression")
+  void constructorTtlEvaluates() {
+    proxy(new ConstructorTtlReader()).load("42");
+
+    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(100L);
   }
 
   static class ConstantTtlFailureReader {
@@ -3645,7 +3647,7 @@ class ZetaCacheInterceptorTest {
     @ZetaPut(
       cache = "users",
       key = "#p0",
-      hardTtl = "T(io.github.hyshmily.zeta.annotation.TtlSourceFixture).next()",
+      hardTtl = "T(java.util.concurrent.TimeUnit).MINUTES.toMillis(5)",
       sync = false
     )
     public String save(String id) {
@@ -3654,11 +3656,14 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a type-reference TTL is rejected when the bean is proxied")
-  void typeReferenceWriteTtlIsRejected() {
-    assertThatThrownBy(() -> proxy(new TypeReferenceTtlWriter()))
-      .hasRootCauseInstanceOf(IllegalStateException.class)
-      .hasRootCauseMessage("Forbidden SpEL AST node: TypeReference");
+  @DisplayName("a type-reference TTL evaluates as a runtime expression")
+  void typeReferenceWriteTtlEvaluates() {
+    ArgumentCaptor<PutPolicy> options = ArgumentCaptor.forClass(PutPolicy.class);
+
+    proxy(new TypeReferenceTtlWriter()).save("42");
+
+    verify(zeta).put(eq(key("users", "42")), eq("v"), options.capture());
+    assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(300_000L);
   }
 
   static class DynamicTtlWriter {
@@ -4247,6 +4252,32 @@ class ZetaCacheInterceptorTest {
     }
   }
 
+  /**
+   * The key formats this class's PLAIN fixtures declare. The format is configuration now, so the
+   * fixture namespace names are configured once here instead of on each annotation.
+   */
+  private static NamespaceKeys plainKeys() {
+    return new NamespaceKeys(
+      KeyFormat.TYPED,
+      Map.of(
+        "plainUsers",
+        KeyFormat.PLAIN,
+        "plainInferred",
+        KeyFormat.PLAIN,
+        "plainDefault",
+        KeyFormat.PLAIN,
+        "plainRepeated",
+        KeyFormat.PLAIN,
+        "plainBatch",
+        KeyFormat.PLAIN,
+        "plainMulti",
+        KeyFormat.PLAIN,
+        "plainUnknown",
+        KeyFormat.PLAIN
+      )
+    );
+  }
+
   @Test
   @DisplayName("a throwing invalidation body leaves the cache untouched")
   void throwingInvalidationBodyLeavesCacheUntouched() {
@@ -4260,12 +4291,11 @@ class ZetaCacheInterceptorTest {
   // PLAIN keys
   // ---------------------------------------------------------------------
 
-  @ZetaConfig(cache = "plainUsers", keyFormat = KeyFormat.Option.PLAIN)
   static class PlainReader {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(key = "#p0")
+    @ZetaCached(cache = "plainUsers", key = "#p0")
     public String load(Long id) {
       calls.incrementAndGet();
       return "real-" + id;
@@ -4275,7 +4305,7 @@ class ZetaCacheInterceptorTest {
   @Test
   @DisplayName("a PLAIN namespace encodes namespace:value")
   void plainKeyEncoding() {
-    resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
+    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     PlainReader target = new PlainReader();
     missRunsBody();
@@ -4285,10 +4315,9 @@ class ZetaCacheInterceptorTest {
     assertThat(lastKey).isEqualTo("plainUsers:42");
   }
 
-  @ZetaConfig(cache = "plainInferred", keyFormat = KeyFormat.Option.PLAIN)
   static class PlainInferredReader {
 
-    @ZetaCached(key = "#p0")
+    @ZetaCached(cache = "plainInferred", key = "#p0")
     public String load(Long id) {
       return "v-" + id;
     }
@@ -4297,7 +4326,7 @@ class ZetaCacheInterceptorTest {
   @Test
   @DisplayName("PLAIN infers the key type from a single-argument key")
   void plainInfersType() {
-    resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
+    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     missRunsBody();
 
@@ -4306,10 +4335,9 @@ class ZetaCacheInterceptorTest {
     assertThat(lastKey).isEqualTo("plainInferred:42");
   }
 
-  @ZetaConfig(cache = "plainDefault", keyFormat = KeyFormat.Option.PLAIN)
   static class PlainDefaultReader {
 
-    @ZetaCached
+    @ZetaCached(cache = "plainDefault")
     public String load(Long id) {
       return "v-" + id;
     }
@@ -4318,13 +4346,12 @@ class ZetaCacheInterceptorTest {
   @Test
   @DisplayName("PLAIN rejects a single-argument default key at startup instead of printing an identity hash")
   void plainDefaultKeyIsRejectedAtStartup() {
-    resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
+    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
 
     assertRejectedAtStartup(() -> proxy(new PlainDefaultReader()), "cannot use a default key");
   }
 
-  @ZetaConfig(cache = "plainRepeated", keyFormat = KeyFormat.Option.PLAIN)
   static class PlainRepeatedReader {
 
     @ZetaCached(cache = "plainRepeated", key = "#p0")
@@ -4334,9 +4361,9 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a method that repeats the class cache name inherits its format and key type")
-  void repeatedCacheNameInheritsTheClassFormat() {
-    resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
+  @DisplayName("a PLAIN namespace keeps its format when the method repeats the name")
+  void repeatedCacheNameKeepsTheFormat() {
+    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     missRunsBody();
 
@@ -4345,17 +4372,16 @@ class ZetaCacheInterceptorTest {
     assertThat(lastKey).isEqualTo("plainRepeated:42");
   }
 
-  @ZetaConfig(cache = "plainBatch", keyFormat = KeyFormat.Option.PLAIN)
   static class PlainBatchInvalidator {
 
-    @ZetaInvalidate(key = "#ids", eachKey = true)
+    @ZetaInvalidate(cache = "plainBatch", key = "#ids", eachKey = true)
     public void delete(List<Long> ids) {}
   }
 
   @Test
   @DisplayName("eachKey in a PLAIN namespace infers the Iterable element type")
   void plainEachKeyUsesTheElementType() {
-    resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
+    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
 
     proxy(new PlainBatchInvalidator()).delete(List.of(1L, 2L));
@@ -4363,10 +4389,9 @@ class ZetaCacheInterceptorTest {
     verify(zeta).invalidate(eq(List.of("plainBatch:1", "plainBatch:2")), any(InvalidatePolicy.class));
   }
 
-  @ZetaConfig(cache = "plainMulti", keyFormat = KeyFormat.Option.PLAIN)
   static class PlainMultiReader {
 
-    @ZetaCached
+    @ZetaCached(cache = "plainMulti")
     public String load(Long first, Long second) {
       return first + ":" + second;
     }
@@ -4375,16 +4400,15 @@ class ZetaCacheInterceptorTest {
   @Test
   @DisplayName("PLAIN refuses a multi-argument default key at startup")
   void plainMultiArgFailsStartup() {
-    resolver = new PlanResolver(null, () -> null, () -> new NamespaceKeys(KeyFormat.TYPED));
+    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
 
     assertRejectedAtStartup(() -> proxy(new PlainMultiReader()), "cannot use a default key");
   }
 
-  @ZetaConfig(cache = "plainUnknown", keyFormat = KeyFormat.Option.PLAIN)
   static class PlainUnknownReader {
 
-    @ZetaCached(key = "#p0.id")
+    @ZetaCached(cache = "plainUnknown", key = "#p0.id")
     public String load(Saved saved) {
       return saved.id;
     }
@@ -4393,7 +4417,7 @@ class ZetaCacheInterceptorTest {
   @Test
   @DisplayName("a PLAIN namespace with an untyped expression key is accepted")
   void plainUnknownTypeIsAccepted() {
-    NamespaceKeys keys = new NamespaceKeys(KeyFormat.TYPED);
+    NamespaceKeys keys = plainKeys();
     resolver = new PlanResolver(null, () -> null, () -> keys);
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     proxy(new PlainUnknownReader());

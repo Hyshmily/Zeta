@@ -56,7 +56,7 @@ import java.lang.annotation.Target;
  * failure reaches the engine's failure path (WARN plus a closed retry window),
  * so a failing source is not re-run on every stale read.</li>
  * <li>Configuration is validated when the bean is proxied: a cache name that
- * is still blank after the {@link ZetaConfig} fallback, a conflicting verb, two
+ * is blank, a conflicting verb, two
  * views declaring the same read/write verb with different attributes, a
  * {@code void}/{@code Void} return, an unparsable expression, an unknown SpEL
  * variable (when the method's parameter names are discoverable), an
@@ -104,13 +104,12 @@ import java.lang.annotation.Target;
 @Documented
 public @interface ZetaCached {
   /**
-   * The cache namespace, or empty to inherit {@link ZetaConfig#cache()} from the bean's user class
-   * (or the business interfaces of a JDK proxy), falling back to the method's declaring class.
-   * Every physical L1 key of this method is {@code cache + '\u0000' + key}, so two namespaces
-   * cannot collide on the same logical key. Must not contain {@code U+0000}. Supports
-   * {@code ${...}} placeholders, resolved once when the method's plan is created.
+   * The cache namespace. Every physical L1 key of this method is
+   * {@code cache + delimiter + key}, where the delimiter comes from the configured
+   * {@link io.github.hyshmily.zeta.policy.KeyFormat}. Must not contain {@code U+0000} or {@code ':'}.
+   * Supports {@code ${...}} placeholders, resolved once when the method's plan is created.
    *
-   * @return the namespace, or empty to inherit the class configuration
+   * @return the namespace
    */
   String cache() default "";
 
@@ -229,8 +228,8 @@ public @interface ZetaCached {
 
   /**
    * Which heat signal may prewarm a missing entry for this method's namespace.
-   * {@link HeatTrigger.Option#INHERIT} takes the enclosing {@code @ZetaConfig} value and then the
-   * global {@code zeta.local.warm.prewarm.trigger}.
+   * {@link HeatTrigger.Option#INHERIT} takes the global
+   * {@code zeta.local.warm.prewarm.trigger}.
    *
    * @return the prewarm trigger declaration
    */
@@ -238,8 +237,8 @@ public @interface ZetaCached {
 
   /**
    * Which heat signal may renew a resident entry before its deadline.
-   * {@link HeatTrigger.Option#INHERIT} takes the enclosing {@code @ZetaConfig} value and then the
-   * global {@code zeta.local.warm.keep-warm.trigger}. The trigger is independent of the soft TTL:
+   * {@link HeatTrigger.Option#INHERIT} takes the global
+   * {@code zeta.local.warm.keep-warm.trigger}. The trigger is independent of the soft TTL:
    * a hard-only namespace can renew, and a namespace with a soft window still needs this
    * declaration (or the global default) to opt in.
    *

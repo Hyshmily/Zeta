@@ -27,10 +27,10 @@ import org.springframework.core.ResolvableType;
  * Immutable parameter slot table that a plan's SpEL lookups resolve against, mapping every legal
  * variable name to its zero-based argument index.
  *
- * <p>The table is built once per plan. A lookup is one probe into a power-of-two open-addressed
- * array — no {@code Map} indirection and no {@code Integer} boxing — and a varargs tail is read
- * back as the array type declared by the method so a key written against {@code #ids} sees every
- * element rather than only the first one.
+ * <p>The table is built once per plan and published through {@link Map#copyOf}, so a lookup is one
+ * probe with no scanning and no {@code Integer} allocation. A varargs tail is read back as the
+ * array type declared by the method, so a key written against {@code #ids} sees every element
+ * rather than only the first one.
  *
  * <p>The positional aliases {@code #pN}/{@code #aN} always address parameter {@code N}: a
  * discovered name that spells one is reserved and never entered in the table, so it can neither
@@ -45,57 +45,31 @@ public final class ParameterBindings {
 
   /** The shared zero-argument array used where an invocation has no arguments. */
   public static final Object[] EMPTY_ARGS = new Object[0];
-  private static final String[] EMPTY_NAMES = new String[0];
-  private static final int[] EMPTY_INDICES = new int[0];
-  private static final ParameterBindings EMPTY = new ParameterBindings(
-    EMPTY_NAMES,
-    EMPTY_INDICES,
-    0,
-    0,
-    false,
-    null,
-    false
-  );
 
-  private final String[] slotNames;
-  private final int[] slotIndices;
-  private final int slotMask;
+  private static final ParameterBindings EMPTY = new ParameterBindings(0, false, false, Map.of(), null);
+
   private final int parameterCount;
+
+  /** Whether a declared parameter type can receive an array argument. */
+  private final boolean mayContainArray;
   private final boolean hasParameterNames;
+  private final Map<String, Integer> slots;
 
   /** The declared array type of a varargs tail parameter, or {@code null} when not varargs. */
   private final @Nullable Class<?> varargsTailType;
 
-  /** Whether a declared parameter type can receive an array argument. */
-  private final boolean mayContainArray;
-
-  /**
-   * Creates an immutable parameter binding table.
-   *
-   * @param slotNames         the open-addressed name array, a {@code null} element marking a free slot
-   * @param slotIndices       the slot index parallel to {@code slotNames}
-   * @param slotMask          {@code slotNames.length - 1}, or {@code 0} for the empty table
-   * @param parameterCount    the number of declared method parameters
-   * @param hasParameterNames whether discovered parameter names were available
-   * @param varargsTailType   the declared array type of the varargs tail, or {@code null}
-   * @param mayContainArray   whether a declared parameter type can receive an array argument
-   */
   private ParameterBindings(
-    String[] slotNames,
-    int[] slotIndices,
-    int slotMask,
     int parameterCount,
+    boolean mayContainArray,
     boolean hasParameterNames,
-    @Nullable Class<?> varargsTailType,
-    boolean mayContainArray
+    Map<String, Integer> slots,
+    @Nullable Class<?> varargsTailType
   ) {
-    this.slotNames = slotNames;
-    this.slotIndices = slotIndices;
-    this.slotMask = slotMask;
     this.parameterCount = parameterCount;
-    this.hasParameterNames = hasParameterNames;
-    this.varargsTailType = varargsTailType;
     this.mayContainArray = mayContainArray;
+    this.hasParameterNames = hasParameterNames;
+    this.slots = slots;
+    this.varargsTailType = varargsTailType;
   }
 
   /**
@@ -109,11 +83,6 @@ public final class ParameterBindings {
    * parameter erased to one of the three array-compatible types is therefore resolved against
    * {@code beanClass}, and only an array (or an unresolved type variable) marks the signature as
    * possibly carrying an array.
-   *
-   * @param beanClass      the class whose type arguments resolve the method's generic parameters
-   * @param method         the group's most-specific method
-   * @param parameterNames the discovered parameter names, or {@code null} when unavailable
-   * @return the immutable slot table
    */
   public static ParameterBindings of(Class<?> beanClass, Method method, String@Nullable [] parameterNames) {
     int count = method.getParameterCount();
@@ -121,17 +90,7 @@ public final class ParameterBindings {
       return EMPTY;
     }
 
-    // Writes are at most the discovered name plus #pN and #aN for each parameter. The table stays
-    // at most half full, so a probe for an absent name always meets a free slot.
-    int maxEntries = count * (parameterNames != null ? 3 : 2);
-    int capacity = 1;
-    while (capacity < maxEntries * 2) {
-      capacity <<= 1;
-    }
-    String[] names = new String[capacity];
-    int[] indices = new int[capacity];
-    int mask = capacity - 1;
-
+    Map<String, Integer> slots = new HashMap<>(count * 3);
     if (parameterNames != null) {
       int limit = Math.min(count, parameterNames.length);
       for (int i = 0; i < limit; i++) {
@@ -142,12 +101,12 @@ public final class ParameterBindings {
         if (name == null || isContextVariable(name) || CompiledExpression.argumentIndex(name) >= 0) {
           continue;
         }
-        putSlot(names, indices, mask, name, i);
+        slots.put(name, i);
       }
     }
     for (int i = 0; i < count; i++) {
-      putSlot(names, indices, mask, "p" + i, i);
-      putSlot(names, indices, mask, "a" + i, i);
+      slots.put("p" + i, i);
+      slots.put("a" + i, i);
     }
 
     Class<?>[] parameterTypes = method.getParameterTypes();
@@ -172,53 +131,26 @@ public final class ParameterBindings {
       }
     }
     Class<?> tailType = method.isVarArgs() ? parameterTypes[count - 1] : null;
-    return new ParameterBindings(names, indices, mask, count, parameterNames != null, tailType, mayContainArray);
+    return new ParameterBindings(count, mayContainArray, parameterNames != null, Map.copyOf(slots), tailType);
   }
 
-  /**
-   * Enters one name in the open-addressed table, probing until the name or a free slot is found.
-   *
-   * @param names   the name array
-   * @param indices the parallel slot-index array
-   * @param mask    {@code names.length - 1}
-   * @param name    the variable name
-   * @param slot    the zero-based parameter index it addresses
-   */
-  private static void putSlot(String[] names, int[] indices, int mask, String name, int slot) {
-    int hash = name.hashCode();
-    int index = (hash ^ (hash >>> 16)) & mask;
-    while (names[index] != null && !names[index].equals(name)) {
-      index = (index + 1) & mask;
-    }
-    names[index] = name;
-    indices[index] = slot;
-  }
-
-  /**
-   * Returns the method's declared parameter count.
-   *
-   * @return the number of declared parameters
-   */
+  /** The method's declared parameter count. */
   public int parameterCount() {
     return parameterCount;
   }
 
   /**
-   * Returns whether this slot table includes discovered parameter names in addition to
+   * Whether this slot table includes discovered parameter names in addition to
    * {@code #pN}/{@code #aN}.
-   *
-   * @return {@code true} if parameter names were available at resolution time
    */
   public boolean hasParameterNames() {
     return hasParameterNames;
   }
 
   /**
-   * Returns whether any declared parameter type can receive an array argument. When {@code false},
-   * the invocation's argument array holds no array and needs no defensive snapshot for a retained
+   * Whether any declared parameter type can receive an array argument. When {@code false}, the
+   * invocation's argument array holds no array and needs no defensive snapshot for a retained
    * loader.
-   *
-   * @return {@code true} if an argument may be an array
    */
   public boolean mayContainArray() {
     return mayContainArray;
@@ -231,21 +163,8 @@ public final class ParameterBindings {
    * @return the zero-based slot index, or {@code -1} if unbound
    */
   public int slotOf(String variable) {
-    if (slotNames.length == 0) {
-      return -1;
-    }
-    int hash = variable.hashCode();
-    int index = (hash ^ (hash >>> 16)) & slotMask;
-    while (true) {
-      String candidate = slotNames[index];
-      if (candidate == null) {
-        return -1;
-      }
-      if (candidate == variable || candidate.equals(variable)) {
-        return slotIndices[index];
-      }
-      index = (index + 1) & slotMask;
-    }
+    Integer slot = slots.get(variable);
+    return slot != null ? slot : -1;
   }
 
   /**
@@ -299,21 +218,21 @@ public final class ParameterBindings {
 
     if (!varArgs) {
       if (args.length == count) {
-        return adaptFixed(args, types, count);
+        return adaptFixed(count, args, types);
       }
       Object[] packed = Arrays.copyOf(args, count);
-      adaptInPlace(packed, types, Math.min(count, args.length));
+      adaptInPlace(Math.min(count, args.length), packed, types);
       return packed;
     }
 
     int last = count - 1;
     Class<?> arrayType = types[last];
     if (args.length == count && (args[last] == null || arrayType.isInstance(args[last]))) {
-      return adaptFixed(args, types, last);
+      return adaptFixed(last, args, types);
     }
 
     Object[] packed = Arrays.copyOf(args, count);
-    adaptInPlace(packed, types, Math.min(last, args.length));
+    adaptInPlace(Math.min(last, args.length), packed, types);
     packed[last] = varargsTail(arrayType, count, args, last);
     return packed;
   }
@@ -366,7 +285,7 @@ public final class ParameterBindings {
     boolean arrayPresent = false;
     boolean nested = false;
     for (Object argument : args) {
-      if (argument == null || !argument.getClass().isArray() || Array.getLength(argument) == 0) {
+      if (argument == null || !isNonEmptyArray(argument)) {
         // An empty array cannot change: its length is fixed and it has no elements to mutate.
         continue;
       }
@@ -379,36 +298,29 @@ public final class ParameterBindings {
       return args;
     }
 
+    // Flat arrays need neither the identity map nor a recursive walk.
+    IdentityHashMap<Object, Object> seen = nested ? new IdentityHashMap<>() : null;
     Object[] copy = args.clone();
-    if (!nested) {
-      // Flat arrays need neither the identity map nor a recursive walk.
-      for (int i = 0; i < args.length; i++) {
-        Object argument = args[i];
-        if (argument == null || !argument.getClass().isArray() || Array.getLength(argument) == 0) {
-          continue;
-        }
-        copy[i] = argument instanceof Object[] values ? values.clone() : clonePrimitiveArray(argument);
-      }
-      return copy;
-    }
-
-    IdentityHashMap<Object, Object> seen = new IdentityHashMap<>();
     for (int i = 0; i < args.length; i++) {
       Object argument = args[i];
-      if (argument == null || !argument.getClass().isArray() || Array.getLength(argument) == 0) {
+      if (argument == null || !isNonEmptyArray(argument)) {
         continue;
       }
-      copy[i] = cloneArray(argument, seen);
+      copy[i] =
+        seen != null
+          ? cloneArray(argument, seen)
+          : argument instanceof Object[] values ? values.clone() : clonePrimitiveArray(argument);
     }
     return copy;
+  }
+
+  private static boolean isNonEmptyArray(Object argument) {
+    return argument.getClass().isArray() && Array.getLength(argument) != 0;
   }
 
   /**
    * Returns whether a non-empty reference array holds at least one array element; a primitive array
    * never does.
-   *
-   * @param array the array to inspect
-   * @return {@code true} when a nested array element is present
    */
   private static boolean hasArrayElement(Object array) {
     if (!(array instanceof Object[] values)) {
@@ -476,18 +388,14 @@ public final class ParameterBindings {
    * Returns whether an erased tail array is already packed in the declared nested component type:
    * every element is assignable to it, or is an {@code Object[]} row that can be adapted to it. An
    * {@code Object[]} element cannot be an instance of a primitive-array component type, so it can
-   * only be a row of the packed tail; treating it as a single element instead copied the whole tail
-   * into one component array and failed in {@code Array.set}. An empty array is a valid empty tail
+   * only be a row of the packed tail; treating it as a single element would copy the whole tail
+   * into one component array and fail in {@code Array.set}. An empty array is a valid empty tail
    * for any reference component type.
-   *
-   * @param packed        the erased tail array
-   * @param componentType the declared array component type (itself an array)
-   * @return {@code true} when the array is a packed tail rather than a single element
    */
   private static boolean isPackedNestedArray(Object[] packed, Class<?> componentType) {
     for (Object element : packed) {
-      // A null row is a legal element of the packed tail; treating it as a single element made
-      // adaptArgument copy the whole tail into one component array and raise ArrayStoreException.
+      // A null row is a legal element of the packed tail; treating it as a single element would
+      // make adaptArgument copy the whole tail into one component array and raise ArrayStoreException.
       if (element == null || componentType.isInstance(element) || element instanceof Object[]) {
         continue;
       }
@@ -498,13 +406,8 @@ public final class ParameterBindings {
 
   /**
    * Lazily copies {@code args} only if at least one fixed parameter requires array adaptation.
-   *
-   * @param args  the source argument array
-   * @param types the declared parameter types
-   * @param count the number of leading parameters to inspect
-   * @return {@code args} if unchanged, otherwise a cloned array containing the adapted values
    */
-  private static Object[] adaptFixed(Object[] args, Class<?>[] types, int count) {
+  private static Object[] adaptFixed(int count, Object[] args, Class<?>[] types) {
     Object[] packed = null;
     for (int i = 0; i < count; i++) {
       Object adapted = adaptArgument(types[i], args[i]);
@@ -520,12 +423,8 @@ public final class ParameterBindings {
 
   /**
    * Adapts the leading {@code count} entries of a freshly allocated argument array in place.
-   *
-   * @param target the mutable target array
-   * @param types  the declared parameter types
-   * @param count  the number of leading entries to adapt
    */
-  private static void adaptInPlace(Object[] target, Class<?>[] types, int count) {
+  private static void adaptInPlace(int count, Object[] target, Class<?>[] types) {
     for (int i = 0; i < count; i++) {
       target[i] = adaptArgument(types[i], target[i]);
     }
@@ -534,10 +433,6 @@ public final class ParameterBindings {
   /**
    * Copies an erased {@code Object[]} into a newly allocated array of the specified reference array
    * type.
-   *
-   * @param erased       the source {@code Object[]}
-   * @param expectedType the target non-primitive array class
-   * @return a new array instance of {@code expectedType}
    */
   private static Object[] copyReferenceArray(Object[] erased, Class<?> expectedType) {
     return Arrays.copyOf(erased, erased.length, (Class<? extends Object[]>) expectedType);
@@ -546,10 +441,6 @@ public final class ParameterBindings {
   /**
    * Deep-clones an array argument, recursing into nested reference arrays while preserving cycles
    * and shared references via {@code seen}.
-   *
-   * @param array the array object to clone
-   * @param seen  identity map tracking already cloned arrays
-   * @return the cloned array, or the original instance if empty
    */
   private static Object cloneArray(Object array, IdentityHashMap<Object, Object> seen) {
     Object existing = seen.get(array);
@@ -579,9 +470,6 @@ public final class ParameterBindings {
 
   /**
    * Clones a primitive array without reflection, returning zero-length arrays unchanged.
-   *
-   * @param array the primitive array instance
-   * @return a shallow copy of the array, or {@code array} itself when empty
    */
   private static Object clonePrimitiveArray(Object array) {
     if (array instanceof int[] values) {

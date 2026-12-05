@@ -26,18 +26,17 @@ import java.lang.reflect.Method;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-@DisplayName("class-level warming defaults")
+@DisplayName("method-level warming declarations")
 class TriggerScopeTest {
 
-  @ZetaConfig(cache = "users", prewarm = HeatTrigger.Option.CLUSTER, keepWarm = HeatTrigger.Option.ANY)
   static class MixedService {
 
-    @ZetaCached(key = "#p0", prewarm = HeatTrigger.Option.OFF)
+    @ZetaCached(cache = "users", key = "#p0", prewarm = HeatTrigger.Option.OFF, keepWarm = HeatTrigger.Option.ANY)
     public String read(Long id) {
       return "v";
     }
 
-    @ZetaPut(key = "#p0")
+    @ZetaPut(cache = "users", key = "#p0", hardTtl = "60000")
     public String write(Long id) {
       return "v";
     }
@@ -49,20 +48,21 @@ class TriggerScopeTest {
   }
 
   @Test
-  @DisplayName("a write and a method opt-out do not contradict the class default")
-  void writeDeclaresNoTriggerAndAMethodDefaultIsScoped() throws Exception {
+  @DisplayName("a write neither declares nor contradicts the read namespace's triggers")
+  void writeDoesNotContributeTriggers() throws Exception {
     NamespacePolicyRegistry policies = new NamespacePolicyRegistry(new ZetaProperties(), null);
     policies.registerProgrammaticNamespace("users\u0000", null, null, key -> "v");
     PlanResolver resolver = new PlanResolver(null, () -> policies, () -> new NamespaceKeys(KeyFormat.TYPED));
 
     Method read = MixedService.class.getDeclaredMethod("read", Long.class);
+    Method write = MixedService.class.getDeclaredMethod("write", Long.class);
     assertThat(resolver.matches(read, MixedService.class)).isTrue();
+    assertThat(resolver.matches(write, MixedService.class)).isTrue();
     policies.validateAndFreeze();
 
-    // The read method opted out; the @ZetaPut beside it declares no trigger of its own.
     assertThat(policies.resolve("users\u0000x").prewarm()).isEqualTo(HeatTrigger.OFF);
     assertThat(policies.resolve("users\u0000x").keepWarm()).isEqualTo(HeatTrigger.ANY);
-    // A method that names another namespace lends it neither the format nor the class trigger.
+    // A method that names another namespace inherits only the global default.
     assertThat(policies.resolve("orders\u0000x").prewarm()).isEqualTo(HeatTrigger.OFF);
     assertThat(policies.resolve("orders\u0000x").keepWarm()).isEqualTo(HeatTrigger.OFF);
   }
