@@ -51,9 +51,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class HotSnapshotPublisher {
 
   /**
-   * Encoded-entry budget per chunk. A key contributes {@code key.length() + 9} bytes (the length
-   * prefix, the key and the eight-byte version), so a chunk stays well inside one transport frame
-   * while still amortizing the header over hundreds of keys.
+   * Encoded-entry budget per chunk. A key contributes at most {@code 3 * key.length() + 9} bytes
+   * (a UTF-8 code unit is at most three bytes for one UTF-16 char, plus the length prefix and the
+   * eight-byte version), so a chunk stays well inside one transport frame while still amortizing
+   * the header over hundreds of ASCII keys.
    */
   private static final int CHUNK_BYTES = 48 * 1024;
 
@@ -92,10 +93,10 @@ public final class HotSnapshotPublisher {
     int chunkIndex = 0;
     for (HE entry : registry.hotEntries()) {
       String key = entry.key();
-      int cost = 0;
-      if (key != null) {
-        cost = key.length() + 9;
-      }
+      // The wire writes UTF-8 bytes, so a non-ASCII char can cost three bytes on the wire. The
+      // estimate must follow the encoded size, not the UTF-16 length, or a chunk of CJK keys can
+      // exceed the transport's frame budget by almost 3x.
+      int cost = key.length() * 3 + 9;
       if (!chunk.isEmpty() && chunkBytes + cost > CHUNK_BYTES) {
         if (!send(target, frame(snapshotId, fenceVersion, chunkIndex++, false, chunk))) {
           return;

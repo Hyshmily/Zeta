@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -36,6 +37,9 @@ import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -115,9 +119,14 @@ class DecisionDispatcherTest {
     Object lane = laneConstructor.newInstance(1, 1, 1);
 
     Class<?> pendingType = Class.forName("io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher$Pending");
-    Constructor<?> pendingConstructor = pendingType.getDeclaredConstructor(ZetaDecision.class, long.class);
+    Constructor<?> pendingConstructor = pendingType.getDeclaredConstructor(
+      String.class,
+      long.class,
+      long.class,
+      boolean.class
+    );
     pendingConstructor.setAccessible(true);
-    Object pending = pendingConstructor.newInstance(ZetaDecision.hot("k", 1L), Long.MAX_VALUE);
+    Object pending = pendingConstructor.newInstance("k", 1L, Long.MAX_VALUE, true);
     Field queueField = laneType.getDeclaredField("queue");
     queueField.setAccessible(true);
     @SuppressWarnings("unchecked")
@@ -160,8 +169,8 @@ class DecisionDispatcherTest {
   void routesBothDecisionTypesToTheFunnel() {
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("h", 1L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("c", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("h", 1L));
+    dispatcher.submit(ZetaDecision.cool("c", 2L));
 
     await(
       () ->
@@ -176,7 +185,7 @@ class DecisionDispatcherTest {
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000);
     dispatcher.shutdown();
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("h", 1L))).isFalse();
+    dispatcher.submit(ZetaDecision.hot("h", 1L));
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_DROPPED, "hot")).isEqualTo(1.0d);
   }
 
@@ -188,10 +197,10 @@ class DecisionDispatcherTest {
   @Test
   void aHeadTakenIntoTheLookAheadSlotStillCountsTowardsTheDepth() {
     dispatcher = dispatcher(1, 1, 1, 1, 30_000);
-    assertThat(dispatcher.submit(ZetaDecision.hot("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("filler", 1L));
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT) == 1.0d, 2_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("starved", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("starved", 2L));
 
     await(() -> dispatcher.hotDepth() == 1, 2_000);
     assertThat(dispatcher.hotDepth()).isEqualTo(1);
@@ -206,9 +215,9 @@ class DecisionDispatcherTest {
   void shutdownSettlesTheItemTheDrainHeldInItsLookAheadSlot() {
     List<String> aborted = new CopyOnWriteArrayList<>();
     dispatcher = dispatcher(1, 1, 1, 1, 30_000, (key, version) -> aborted.add(key + "@" + version));
-    assertThat(dispatcher.submit(ZetaDecision.hot("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("filler", 1L));
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT) == 1.0d, 2_000);
-    assertThat(dispatcher.submit(ZetaDecision.hot("starved", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("starved", 2L));
     await(() -> dispatcher.hotDepth() == 1, 2_000);
 
     dispatcher.shutdown();
@@ -223,7 +232,8 @@ class DecisionDispatcherTest {
   void submitPromotedEntryDelivers() {
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000);
     HE promoted = mock(HE.class);
-    when(promoted.decision()).thenReturn(ZetaDecision.hot("p", 1L));
+    when(promoted.key()).thenReturn("p");
+    when(promoted.version()).thenReturn(1L);
 
     dispatcher.submit(promoted);
 
@@ -253,7 +263,7 @@ class DecisionDispatcherTest {
     CountDownLatch firstSendStarted = new CountDownLatch(1);
     CountDownLatch releaseFirstSend = new CountDownLatch(1);
     AtomicInteger broadcasts = new AtomicInteger();
-    when(funnel.send(any(), anyLong())).thenAnswer(invocation -> {
+    when(funnel.send(anyString(), any(), anyLong(), anyLong())).thenAnswer(invocation -> {
       if (broadcasts.incrementAndGet() == 1) {
         firstSendStarted.countDown();
         releaseFirstSend.await(3, TimeUnit.SECONDS);
@@ -280,9 +290,9 @@ class DecisionDispatcherTest {
     when(promoted.key()).thenReturn("refused");
     when(promoted.version()).thenReturn(3L);
     try {
-      assertThat(dispatcher.submit(ZetaDecision.hot("blocker", 1L))).isTrue();
+      dispatcher.submit(ZetaDecision.hot("blocker", 1L));
       assertThat(firstSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-      assertThat(dispatcher.submit(ZetaDecision.hot("queued", 2L))).isTrue();
+      dispatcher.submit(ZetaDecision.hot("queued", 2L));
 
       dispatcher.submit(promoted);
 
@@ -332,10 +342,10 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000_000, 1_000_000, 8, 8, 30_000, (key, version) -> aborted.add(key + "@" + version));
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(fillerStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("flip", 2L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("flip", 3L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("flip", 2L));
+    dispatcher.submit(ZetaDecision.hot("flip", 3L));
     releaseFiller.countDown();
 
     await(() -> aborted.contains("flip@3") && sent.contains("flip:COOL"), 2_000);
@@ -360,11 +370,11 @@ class DecisionDispatcherTest {
       releaseFirstSend.await(3, TimeUnit.SECONDS);
     });
     dispatcher = dispatcher(1, 1, 1, 1, 50);
-    assertThat(dispatcher.submit(ZetaDecision.hot("sent", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("sent", 1L));
     assertThat(firstSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
 
     for (int i = 0; i < 10; i++) {
-      assertThat(dispatcher.submit(ZetaDecision.hot("k" + i, i + 100L))).isTrue();
+      dispatcher.submit(ZetaDecision.hot("k" + i, i + 100L));
     }
     // The blocked send keeps the drain off the backlog, so every queued decision outlives the bound.
     Thread.sleep(150L);
@@ -401,11 +411,11 @@ class DecisionDispatcherTest {
       DecisionDispatcher.Probe.ALWAYS
     );
     dispatcher.start();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 1L));
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_COOL) == 1.0d, 2_000);
 
     for (int version = 2; version <= 1_502; version++) {
-      assertThat(dispatcher.submit(ZetaDecision.cool("k", version))).isTrue();
+      dispatcher.submit(ZetaDecision.cool("k", version));
     }
 
     await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_ELIDED, "cool") == 1_501.0d, 900);
@@ -421,7 +431,7 @@ class DecisionDispatcherTest {
   void shutdownDoesNotWaitForTokenRefill() {
     dispatcher = dispatcher(1, 1, 1, 1, 30_000);
     for (int i = 0; i < 10; i++) {
-      assertThat(dispatcher.submit(ZetaDecision.hot("k" + i, i + 1L))).isTrue();
+      dispatcher.submit(ZetaDecision.hot("k" + i, i + 1L));
     }
 
     long start = System.nanoTime();
@@ -454,9 +464,9 @@ class DecisionDispatcherTest {
     // exactly one refill, so the guard's effect is observable.
     dispatcher = dispatcher(1, 1, 1, 1, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("first", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("first", 1L));
     assertThat(firstSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("queued", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("queued", 2L));
 
     Thread releaser = new Thread(() -> {
       try {
@@ -502,9 +512,9 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000_000, 1_000_000, 8, 8, 100, (key, version) -> aborted.add(key + "@" + version));
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("first", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("first", 1L));
     assertThat(sendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("late", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("late", 2L));
 
     await(() -> aborted.contains("late@2"), 3_000);
     assertThat(aborted)
@@ -523,8 +533,8 @@ class DecisionDispatcherTest {
     decisionSink.receivers(0);
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000, (key, version) -> aborted.add(key + "@" + version));
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("p", 1L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("q", 3L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("p", 1L));
+    dispatcher.submit(ZetaDecision.hot("q", 3L));
 
     await(() -> aborted.contains("p@1") && aborted.contains("q@3"), 3_000);
     assertThat(aborted).as("both HOTs returned their seats").containsExactlyInAnyOrder("p@1", "q@3");
@@ -542,7 +552,7 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000, (key, version) -> aborted.add(key));
     for (int i = 0; i < 20; i++) {
-      assertThat(dispatcher.submit(ZetaDecision.hot("h" + i, i + 1L))).isTrue();
+      dispatcher.submit(ZetaDecision.hot("h" + i, i + 1L));
     }
     await(() -> !aborted.isEmpty(), 1_000);
 
@@ -572,10 +582,10 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1, 1_000_000, 1, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(firstSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 2L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 3L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 2L));
+    dispatcher.submit(ZetaDecision.cool("k", 3L));
     releaseFirstSend.countDown();
 
     await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot") == 1.0d, 2_000);
@@ -600,7 +610,7 @@ class DecisionDispatcherTest {
     CountDownLatch releaseFillerSend = new CountDownLatch(1);
     dispatcher = dispatcher(1, 1_000_000, 1, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 1L));
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_COOL) == 1.0d, 2_000);
     Thread.sleep(150L);
 
@@ -611,10 +621,10 @@ class DecisionDispatcherTest {
 
     // Hold the drain inside a COOL send so the HOT and the next COOL are both queued before the
     // round reaches them.
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 2L));
     assertThat(fillerSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 3L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 4L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 3L));
+    dispatcher.submit(ZetaDecision.cool("k", 4L));
     releaseFillerSend.countDown();
 
     await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot") == 1.0d, 2_000);
@@ -636,22 +646,22 @@ class DecisionDispatcherTest {
     List<String> aborted = new CopyOnWriteArrayList<>();
     dispatcher = dispatcher(1_000_000, 1_000_000, 8, 32, 30_000, (key, version) -> aborted.add(key + "@" + version));
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("dup", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("dup", 1L));
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT) == 1.0d, 2_000);
-    assertThat(dispatcher.submit(ZetaDecision.hot("dup", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("dup", 1L));
 
     await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_ELIDED, "hot") == 1.0d, 2_000);
     assertThat(aborted).as("the duplicate's seat is the one already accepted").isEmpty();
   }
 
   /**
-   * A HOT the funnel rejects as superseded never changes the cluster's state, so its seat must be
-   * returned even though the pending check at the pop found nothing newer.
+   * A HOT the funnel rejects as superseded never changes the cluster's state, and the transition that
+   * outranked it already removed the promotion, so no seat is returned for it.
    */
   @Test
-  void aFunnelSupersededHotReturnsItsSeat() {
+  void aFunnelSupersededHotNeedsNoSeatRollback() {
     WorkerBroadcaster funnel = mock(WorkerBroadcaster.class);
-    when(funnel.send(any(), anyLong())).thenReturn(WorkerBroadcaster.Delivery.SUPERSEDED);
+    when(funnel.send(anyString(), any(), anyLong(), anyLong())).thenReturn(WorkerBroadcaster.Delivery.SUPERSEDED);
     List<String> aborted = new CopyOnWriteArrayList<>();
     dispatcher = new DecisionDispatcher(
       1_000,
@@ -668,10 +678,10 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("h", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("h", 1L));
 
-    await(() -> !aborted.isEmpty(), 2_000);
-    assertThat(aborted).containsExactly("h@1");
+    await(() -> dispatcher.hotDepth() == 0, 2_000);
+    assertThat(aborted).as("the newer transition owns the seat").isEmpty();
   }
 
   /**
@@ -683,7 +693,7 @@ class DecisionDispatcherTest {
     WorkerBroadcaster funnel = mock(WorkerBroadcaster.class);
     AtomicInteger broadcasts = new AtomicInteger();
     List<String> aborted = new CopyOnWriteArrayList<>();
-    when(funnel.send(any(), anyLong())).thenAnswer(invocation -> {
+    when(funnel.send(anyString(), any(), anyLong(), anyLong())).thenAnswer(invocation -> {
       if (broadcasts.incrementAndGet() == 1) {
         throw new IllegalStateException("boom");
       }
@@ -704,8 +714,8 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("k1", 1L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k2", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k1", 1L));
+    dispatcher.submit(ZetaDecision.hot("k2", 2L));
 
     await(() -> broadcasts.get() >= 2, 2_000);
     assertThat(broadcasts).as("the drain thread survived the first failure").hasValue(2);
@@ -750,23 +760,23 @@ class DecisionDispatcherTest {
 
     // The first decision is a COOL so the broadcaster's same-type debounce cannot elide the HOT
     // under test; the dispatcher's supersede rule is what the test pins.
-    assertThat(dispatcher.submit(ZetaDecision.cool("head", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("head", 1L));
     assertThat(firstSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("head", 2L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("head", 3L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("head", 4L))).as("the queue is full").isFalse();
+    dispatcher.submit(ZetaDecision.hot("head", 2L));
+    dispatcher.submit(ZetaDecision.hot("head", 3L));
+    dispatcher.submit(ZetaDecision.hot("head", 4L));
     releaseFirstSend.countDown();
 
     await(() -> sent.contains("head:3"), 2_000);
     assertThat(sent).as("the queued version survived the refused newer offer").contains("head:1", "head:3");
     assertThat(sent).as("the refused offer never entered the queue").doesNotContain("head:4");
-    assertThat(aborted).as("the refused item is the caller's rollback, not the dispatcher's").doesNotContain("head@4");
+    assertThat(aborted).as("the dispatcher rolls back a refused HOT itself").contains("head@4");
   }
 
   /**
    * An older HOT behind a newer pending decision is terminal in memory: it must not take a bounded
-   * queue slot only for the drain to drop it later, and its seat is returned through the
-   * identity-guarded abort.
+   * queue slot only for the drain to drop it later. The newer transition already removed its registry
+   * entry, so no seat is returned here.
    */
   @Test
   void anOlderHotBehindANewerPendingDecisionDoesNotTakeAQueueSlot() throws InterruptedException {
@@ -774,7 +784,7 @@ class DecisionDispatcherTest {
     CountDownLatch firstSendStarted = new CountDownLatch(1);
     CountDownLatch releaseFirstSend = new CountDownLatch(1);
     AtomicInteger broadcasts = new AtomicInteger();
-    when(funnel.send(any(), anyLong())).thenAnswer(invocation -> {
+    when(funnel.send(anyString(), any(), anyLong(), anyLong())).thenAnswer(invocation -> {
       if (broadcasts.incrementAndGet() == 1) {
         firstSendStarted.countDown();
         releaseFirstSend.await(3, TimeUnit.SECONDS);
@@ -797,14 +807,14 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(firstSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 5L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 4L))).as("dropped, not refused").isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 5L));
+    dispatcher.submit(ZetaDecision.hot("k", 4L));
 
     assertThat(dispatcher.hotDepth()).as("only the newer HOT is queued").isEqualTo(1);
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot")).isEqualTo(1.0d);
-    assertThat(aborted).containsExactly("k@4");
+    assertThat(aborted).as("the newer promotion owns the seat").isEmpty();
     releaseFirstSend.countDown();
   }
 
@@ -831,10 +841,10 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000, 1_000_000, 8, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(fillerSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 5L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 4L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 5L));
+    dispatcher.submit(ZetaDecision.cool("k", 4L));
     assertThat(dispatcher.coolDepth()).as("the older COOL is retained behind the newer").isEqualTo(2);
     releaseFiller.countDown();
 
@@ -850,10 +860,10 @@ class DecisionDispatcherTest {
   @Test
   void aTokenStarvedHeadIsElidedByTheFunnelsStateMachine() {
     dispatcher = dispatcher(1, 1, 1, 1, 30_000);
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 1L));
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_COOL) == 1.0d, 2_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 2L));
 
     await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_ELIDED, "cool") == 1.0d, 2_000);
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "cool")).isZero();
@@ -868,7 +878,7 @@ class DecisionDispatcherTest {
   @Test
   void anElidedDecisionIsNotReportedExpired() {
     WorkerBroadcaster funnel = mock(WorkerBroadcaster.class);
-    when(funnel.send(any(), anyLong())).thenReturn(WorkerBroadcaster.Delivery.ELIDED);
+    when(funnel.send(anyString(), any(), anyLong(), anyLong())).thenReturn(WorkerBroadcaster.Delivery.ELIDED);
     dispatcher = new DecisionDispatcher(
       1_000,
       1_000,
@@ -884,7 +894,7 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 1L));
 
     await(() -> dispatcher.coolDepth() == 0, 2_000);
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED, "cool"))
@@ -916,11 +926,10 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("cooled", 7L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("cooled", 7L));
 
-    await(() -> !aborted.isEmpty(), 2_000);
-    assertThat(aborted).containsExactly("cooled@7");
-    assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot")).isEqualTo(1.0d);
+    await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot") == 1.0d, 2_000);
+    assertThat(aborted).as("the cooling transition already released the seat").isEmpty();
     assertThat(untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT)).isZero();
     assertThat(decisionSink.sent()).isEmpty();
   }
@@ -946,10 +955,10 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 1L));
 
     await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot") == 1.0d, 2_000);
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 2L));
 
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_COOL) == 1.0d, 2_000);
     assertThat(untagged(WorkerDetectionMetrics.METRIC_DECISIONS_COOL))
@@ -989,14 +998,14 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(fillerStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 2L));
     current.set(false);
     releaseFiller.countDown();
 
-    await(() -> !aborted.isEmpty(), 2_000);
-    assertThat(aborted).containsExactly("k@2");
+    await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot") == 1.0d, 2_000);
+    assertThat(aborted).as("the release already removed the promotion").isEmpty();
     assertThat(untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT)).isZero();
   }
 
@@ -1020,10 +1029,10 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(fillerStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 6L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 5L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 6L));
+    dispatcher.submit(ZetaDecision.hot("k", 5L));
     releaseFiller.countDown();
 
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_COOL) == 2.0d, 2_000);
@@ -1040,7 +1049,7 @@ class DecisionDispatcherTest {
   void aCoolWithoutAnAcceptedRecordIsSent() {
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 2L));
 
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_COOL) == 1.0d, 2_000);
     assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_ELIDED, "cool")).isZero();
@@ -1060,8 +1069,8 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 11L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 10L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 11L));
+    dispatcher.submit(ZetaDecision.cool("k", 10L));
 
     await(() -> sendAttempts.get() == 2, 2_000);
     assertThat(sendAttempts).as("the HOT failed, so the COOL is the corrective send").hasValue(2);
@@ -1089,10 +1098,10 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000_000, 1_000_000, 8, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(fillerSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 11L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 10L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 11L));
+    dispatcher.submit(ZetaDecision.cool("k", 10L));
     releaseFillerSend.countDown();
 
     await(() -> sent.size() == 2 && counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "cool") == 1.0d, 2_000);
@@ -1103,9 +1112,9 @@ class DecisionDispatcherTest {
   }
 
   /**
-   * An equal-version duplicate replaces the pending map value without marking the copy it
-   * displaced. The cool head still finds the newer HOT through the map and yields, instead of
-   * sending a demotion the HOT would immediately undo.
+   * An equal-version duplicate is elided at submission without taking a queue slot or displacing the
+   * pending item. The single COOL head still sees the newer HOT through its exact supersede bit and
+   * yields, instead of sending a demotion the HOT would immediately undo.
    */
   @Test
   void anEqualVersionDuplicateStillYieldsTheCoolHeadToTheNewerHot() throws InterruptedException {
@@ -1123,20 +1132,21 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000_000, 1_000_000, 8, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(fillerSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 2L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 2L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 3L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 2L));
+    dispatcher.submit(ZetaDecision.cool("k", 2L));
+    dispatcher.submit(ZetaDecision.hot("k", 3L));
     releaseFillerSend.countDown();
 
     await(
-      () -> sent.contains("k:HOT") && counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "cool") == 2.0d,
+      () -> sent.contains("k:HOT") && counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "cool") == 1.0d,
       2_000
     );
-    assertThat(sent)
-      .as("the duplicate COOL never demotes before the newer HOT")
-      .containsExactly("filler:COOL", "k:HOT");
+    assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_ELIDED, "cool"))
+      .as("the duplicate never reached a queue")
+      .isEqualTo(1.0d);
+    assertThat(sent).as("no COOL for k demotes before the newer HOT").containsExactly("filler:COOL", "k:HOT");
     assertThat(untagged(WorkerDetectionMetrics.METRIC_DECISIONS_COOL)).isEqualTo(1.0d);
   }
 
@@ -1161,13 +1171,13 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000_000, 1_000_000, 1, 2, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(fillerSendStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 2L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("u", 3L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("h1", 4L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("h2", 5L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 6L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 2L));
+    dispatcher.submit(ZetaDecision.cool("u", 3L));
+    dispatcher.submit(ZetaDecision.hot("h1", 4L));
+    dispatcher.submit(ZetaDecision.hot("h2", 5L));
+    dispatcher.submit(ZetaDecision.hot("k", 6L));
     releaseFillerSend.countDown();
 
     await(() -> sent.contains("k:HOT") && sent.contains("u:COOL"), 2_000);
@@ -1208,13 +1218,13 @@ class DecisionDispatcherTest {
     dispatcher.start();
 
     // v1 has no accepted record and is superseded; it never touches the wire or the record.
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 1L));
     await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot") == 1.0d, 2_000);
 
     // v3 is a new lifecycle whose publish fails. Its COOL must still travel.
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 3L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 3L));
     await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_DROPPED, "hot") == 1.0d, 2_000);
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 4L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 4L));
 
     await(() -> sent.contains("k:COOL"), 2_000);
     assertThat(sent).contains("k:COOL");
@@ -1242,10 +1252,10 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000_000, 1_000_000, 8, 32, 30_000);
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("filler", 1L));
     assertThat(fillerStarted.await(3, TimeUnit.SECONDS)).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 13L))).isTrue();
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 10L))).as("dropped, not refused").isTrue();
+    dispatcher.submit(ZetaDecision.cool("k", 13L));
+    dispatcher.submit(ZetaDecision.hot("k", 10L));
     releaseFiller.countDown();
 
     await(() -> sent.contains("k"), 2_000);
@@ -1278,14 +1288,14 @@ class DecisionDispatcherTest {
     dispatcher.start();
 
     // Spend the lane's cold-start token so the target HOT starts starved.
-    assertThat(dispatcher.submit(ZetaDecision.hot("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("filler", 1L));
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT) == 1.0d, 2_000);
     probes.set(0);
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("stale", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("stale", 2L));
 
-    await(() -> aborted.contains("stale@2"), 2_000);
-    assertThat(aborted).containsExactly("stale@2");
+    await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot") == 1.0d, 2_000);
+    assertThat(aborted).as("the release already removed the promotion").isEmpty();
     assertThat(dispatcher.hotDepth()).isZero();
   }
 
@@ -1300,32 +1310,29 @@ class DecisionDispatcherTest {
     });
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000L);
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("k", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("k", 1L));
     await(() -> !dispatcher.isRunning(), 5_000L);
     assertThat(dispatcher.isRunning()).as("the drain thread died").isFalse();
-    assertThat(dispatcher.submit(ZetaDecision.cool("k", 2L)))
-      .as("a submission after the drain died is refused, not queued")
-      .isFalse();
+    dispatcher.submit(ZetaDecision.cool("k", 2L));
   }
 
   /**
-   * Only a submission that satisfies a wait condition wakes the parked drain. A HOT queued behind a
-   * token-starved head changes nothing the next round would find — the head is already there and
-   * still unsendable — so it costs neither a signal nor another head probe, while a COOL for a lane
-   * the drain saw as empty does satisfy one and is delivered immediately.
+   * Only a submission that satisfies a wait condition wakes the parked drain. A HOT for another key
+   * queued behind a token-starved head changes nothing the next round would find, so it costs neither
+   * a signal nor another head classification, while a COOL for a lane the drain saw as empty does
+   * satisfy one and is delivered immediately.
    */
   @Test
   void onlyTheFactsTheParkedDrainWaitsForWakeIt() throws InterruptedException {
     WorkerBroadcaster funnel = mock(WorkerBroadcaster.class);
     AtomicInteger probes = new AtomicInteger();
     List<String> sent = new CopyOnWriteArrayList<>();
-    when(funnel.classify(any(), anyLong())).thenAnswer(invocation -> {
+    when(funnel.settleIfTerminal(anyString(), any(), anyLong(), anyLong(), any())).thenAnswer(invocation -> {
       probes.incrementAndGet();
       return null;
     });
-    when(funnel.send(any(), anyLong())).thenAnswer(invocation -> {
-      ZetaDecision decision = invocation.getArgument(0);
-      sent.add(decision.cacheKey());
+    when(funnel.send(anyString(), any(), anyLong(), anyLong())).thenAnswer(invocation -> {
+      sent.add(invocation.getArgument(0, String.class));
       return WorkerBroadcaster.Delivery.SENT;
     });
     // One HOT per second: after the first round the hot lane is starved for a whole second, so the
@@ -1345,32 +1352,32 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("blocker", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("blocker", 1L));
     // The cold-start token sends the blocker; both lanes are then empty and the drain parks.
     await(() -> sent.contains("blocker"), 2_000);
     Thread.sleep(100L);
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("a", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("a", 2L));
     // The lane was empty when the drain parked, so this submission satisfies WAKE_HOT and the drain
-    // probes the head once before parking on the starved head itself.
+    // classifies the head once before parking on the starved head itself.
     Thread.sleep(100L);
     int parked = probes.get();
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("b", 3L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("b", 3L));
     Thread.sleep(150L);
 
-    assertThat(probes).as("a HOT behind a starved head wakes nobody").hasValue(parked);
+    assertThat(probes).as("a HOT for another key behind a starved head wakes nobody").hasValue(parked);
     assertThat(sent).as("no HOT behind the head had a send budget").containsExactly("blocker");
 
-    assertThat(dispatcher.submit(ZetaDecision.cool("cool", 9L))).isTrue();
+    dispatcher.submit(ZetaDecision.cool("cool", 9L));
     await(() -> sent.contains("cool"), 2_000);
     assertThat(sent).as("the COOL satisfied the cool lane's wait condition").contains("cool");
   }
 
   /**
-   * A hot head whose promotion is released after the readiness test but before the mask publication
-   * must leave without waiting for a token. The probe blocks that readiness call, then reports the
-   * promotion gone; only the post-mask check can observe it.
+   * A hot head whose promotion is released after the drain parked must leave without waiting for a
+   * token. The probe blocks the post-mask recheck, then reports the promotion gone; the drain's
+   * supersede bit / probe read pairs with the submitter's mask read as a Dekker pair.
    */
   @Test
   void aHotReleasedDuringTheParkRecheckLeavesWithoutWaitingForAToken() throws InterruptedException {
@@ -1407,17 +1414,199 @@ class DecisionDispatcherTest {
 
     // Spend the lane's only token first, so the target HOT is already starved when the drain starts
     // judging it; the probe then blocks the readiness call that still believes it is current.
-    assertThat(dispatcher.submit(ZetaDecision.hot("filler", 1L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("filler", 1L));
     await(() -> untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT) == 1.0d, 2_000);
     probes.set(0);
 
-    assertThat(dispatcher.submit(ZetaDecision.hot("stale", 2L))).isTrue();
+    dispatcher.submit(ZetaDecision.hot("stale", 2L));
     assertThat(readiness.await(2, TimeUnit.SECONDS)).isTrue();
     stale.set(true);
     release.countDown();
 
-    await(() -> aborted.contains("stale@2"), 750L);
-    assertThat(aborted).containsExactly("stale@2");
+    await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_SUPERSEDED, "hot") == 1.0d, 2_000);
+    assertThat(dispatcher.hotDepth()).isZero();
+    assertThat(aborted).as("the release already removed the promotion").isEmpty();
+  }
+
+  /**
+   * An undelivered attempt spent a token and a burst slot even though no session accepted the frame.
+   * A disconnected or fully buffered cluster must not turn the drain into an unbounded encode and
+   * session fan-out loop that starves the threads clearing the backlog.
+   */
+  @Test
+  void anUndeliveredDecisionIsRateLimitedLikeASentOne() throws InterruptedException {
+    decisionSink.receivers(0);
+    dispatcher = dispatcher(1, 1, 1, 1, 30_000L);
+    for (int i = 0; i < 10; i++) {
+      dispatcher.submit(ZetaDecision.hot("k" + i, i + 1L));
+    }
+
+    await(() -> counter(WorkerDetectionMetrics.METRIC_DECISIONS_UNDELIVERED, "hot") >= 1.0d, 2_000);
+    Thread.sleep(100L);
+    assertThat(counter(WorkerDetectionMetrics.METRIC_DECISIONS_UNDELIVERED, "hot"))
+      .as("one cold-start token, then the 1/s refill")
+      .isEqualTo(1.0d);
+    assertThat(untagged(WorkerDetectionMetrics.METRIC_DECISIONS_HOT)).as("no session accepted a frame").isZero();
+  }
+
+  /**
+   * A snapshot queued before shutdown belongs to a session that is about to close. The final drain
+   * drops it rather than walking the whole HOT set into a vanishing peer and holding the join.
+   */
+  @Test
+  void shutdownDoesNotPublishASnapshotQueuedBeforeIt() throws InterruptedException {
+    CountDownLatch sendStarted = new CountDownLatch(1);
+    CountDownLatch releaseSend = new CountDownLatch(1);
+    decisionSink.onSend(record -> {
+      sendStarted.countDown();
+      releaseSend.await(3, TimeUnit.SECONDS);
+    });
+    dispatcher = dispatcher(1_000, 1_000, 8, 8, 30_000L);
+    dispatcher.submit(ZetaDecision.hot("blocker", 1L));
+    assertThat(sendStarted.await(3, TimeUnit.SECONDS)).isTrue();
+
+    AtomicBoolean published = new AtomicBoolean();
+    dispatcher.submitSnapshot(() -> published.set(true));
+    dispatcher.shutdown();
+    releaseSend.countDown();
+
+    assertThat(published).isFalse();
+  }
+
+  /** A shutdown that beats start leaves the dispatcher permanently stopped. */
+  @Test
+  void aShutdownBeforeStartRefusesALaterStart() {
+    dispatcher = new DecisionDispatcher(
+      1_000,
+      1_000,
+      8,
+      8,
+      8,
+      8,
+      30_000L,
+      broadcaster,
+      metrics,
+      DecisionDispatcher.Rollback.NOOP,
+      DecisionDispatcher.Probe.ALWAYS
+    );
+
+    dispatcher.shutdown();
+
+    assertThatThrownBy(dispatcher::start).isInstanceOf(IllegalStateException.class);
+  }
+
+  /**
+   * Superseding a decision behind the head changes nothing the parked drain will find at the head, so
+   * it sets no wake bit. Only the head itself can become terminal without a lane becoming non-empty.
+   */
+  @Test
+  void aNonHeadSupersedeDoesNotWakeTheParkedDrain() throws InterruptedException {
+    WorkerBroadcaster funnel = mock(WorkerBroadcaster.class);
+    AtomicInteger classifications = new AtomicInteger();
+    when(funnel.settleIfTerminal(anyString(), any(), anyLong(), anyLong(), any())).thenAnswer(invocation -> {
+      classifications.incrementAndGet();
+      return null;
+    });
+    when(funnel.send(anyString(), any(), anyLong(), anyLong())).thenReturn(WorkerBroadcaster.Delivery.SENT);
+    dispatcher = new DecisionDispatcher(
+      1_000,
+      1_000,
+      1,
+      1_000_000,
+      1,
+      32,
+      30_000,
+      funnel,
+      metrics,
+      DecisionDispatcher.Rollback.NOOP,
+      DecisionDispatcher.Probe.ALWAYS
+    );
+    dispatcher.start();
+
+    dispatcher.submit(ZetaDecision.hot("head", 1L));
+    await(() -> dispatcher.hotDepth() == 0, 2_000);
+    Thread.sleep(100L);
+
+    // The new head wakes the drain, is token-starved and classified once, then parks again.
+    dispatcher.submit(ZetaDecision.hot("a", 2L));
+    Thread.sleep(100L);
+    int parked = classifications.get();
+
+    dispatcher.submit(ZetaDecision.hot("u", 3L));
+    dispatcher.submit(ZetaDecision.hot("u", 4L));
+    Thread.sleep(150L);
+
+    assertThat(classifications).as("superseding a queued non-head wakes nobody").hasValue(parked);
+  }
+
+  /**
+   * A head offered after the readiness test but before the mask is published must be seen by the
+   * post-mask re-check. Producers only offer to the queue, so reading the drain-only look-ahead slot
+   * again made the new head invisible and parked the drain until an unrelated decision arrived.
+   */
+  @Test
+  @SuppressWarnings({ "rawtypes", "unchecked" })
+  void aHeadOfferedWhileTheMaskIsPublishedWakesTheDrain() throws Exception {
+    dispatcher = new DecisionDispatcher(
+      1,
+      1,
+      1_000_000,
+      1_000_000,
+      8,
+      8,
+      30_000,
+      mock(WorkerBroadcaster.class),
+      metrics,
+      DecisionDispatcher.Rollback.NOOP,
+      DecisionDispatcher.Probe.ALWAYS
+    );
+    Object hotLane = field(DecisionDispatcher.class, dispatcher, "hotLane");
+    Class<?> laneType = Class.forName("io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher$Lane");
+    Field queueField = laneType.getDeclaredField("queue");
+    queueField.setAccessible(true);
+    Class<?> pendingType = Class.forName("io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher$Pending");
+    Constructor<?> pendingConstructor = pendingType.getDeclaredConstructor(
+      String.class,
+      long.class,
+      long.class,
+      boolean.class
+    );
+    pendingConstructor.setAccessible(true);
+    Object pending = pendingConstructor.newInstance("k", 1L, Long.MAX_VALUE, true);
+    ArrayBlockingQueue racing = new ArrayBlockingQueue(1) {
+      private boolean first = true;
+
+      @Override
+      public Object poll() {
+        if (first) {
+          first = false;
+          // The first poll observes emptiness; the head arrives before the mask is published.
+          super.offer(pending);
+          return null;
+        }
+        return super.poll();
+      }
+    };
+    queueField.set(hotLane, racing);
+    Field running = DecisionDispatcher.class.getDeclaredField("running");
+    running.setAccessible(true);
+    running.setBoolean(dispatcher, true);
+    Method awaitWork = DecisionDispatcher.class.getDeclaredMethod("awaitWork");
+    awaitWork.setAccessible(true);
+
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try {
+      Future<Object> awaiting = pool.submit(() -> awaitWork.invoke(dispatcher));
+      assertThat(awaiting.get(1, TimeUnit.SECONDS)).isEqualTo(true);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static Object field(Class<?> owner, Object target, String name) throws Exception {
+    Field field = owner.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(target);
   }
 
   private double counter(String name, String type) {

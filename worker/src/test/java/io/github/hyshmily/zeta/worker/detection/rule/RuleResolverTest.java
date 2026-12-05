@@ -159,11 +159,15 @@ class RuleResolverTest {
   void anExactRuleBelowTheGlobalFloorStillPromotesAtItsOwnThreshold() {
     HotKeyRule exact = new HotKeyRule("vip", MatchType.EXACT, "vip:1", 0, 0, 3, 0L, 0L, 60_000L, null);
     defaults = new HotKeyRule("defaults", MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, 100, 0L, 0L, 60_000L, null);
-    RuleResolver exactAware = new RuleResolver(RuleSet.of(List.of(exact), defaults), 4, metrics);
+    RuleSet exactAwareRules = RuleSet.of(List.of(exact), defaults);
+    RuleResolver exactAware = new RuleResolver(exactAwareRules, 4, metrics);
 
     assertThat(exactAware.snapshot().minHotCount())
       .as("the floor only covers the rules the scan resolves")
       .isEqualTo(100L);
+    assertThat(exactAwareRules.minPromotableCount())
+      .as("a gate for single hits must be calibrated on the exact rule's own threshold")
+      .isEqualTo(3L);
 
     assertThat(exactAware.resolveIfEligible("vip:1", 2)).as("below even the exact threshold").isNull();
     assertThat(exactAware.resolveIfEligible("vip:1", 3).rule()).isSameAs(exact);

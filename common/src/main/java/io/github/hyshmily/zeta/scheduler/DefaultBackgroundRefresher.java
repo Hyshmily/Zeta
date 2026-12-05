@@ -28,6 +28,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.concurrent.*;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -59,11 +60,15 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   private static final int FLAG_HARD = 1;
   private static final int FLAG_SETTLING = 1 << 1;
   private static final int FLAG_FROM_SOFT = 1 << 2;
+  /**
+   * A write replaced the key while this ticket's load was in flight: the snapshot it reserved no
+   * longer describes the entry, so settlement must never rebuild one from it.
+   */
+  private static final int FLAG_SUPERSEDED = 1 << 3;
 
   private static final int STATE_HARD = FLAG_HARD;
   private static final int STATE_SOFT = FLAG_FROM_SOFT;
   private static final int STATE_UPGRADED_HARD = FLAG_FROM_SOFT | FLAG_HARD;
-  private static final int STATE_SETTLING_SOFT = FLAG_FROM_SOFT | FLAG_SETTLING;
 
   private static final CompletableFuture<RenewOutcome> LIMITER_SKIPPED = CompletableFuture.completedFuture(
     RenewOutcome.Skipped.LIMITER
@@ -134,11 +139,16 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * @param softTtlMs the resolved soft TTL in milliseconds for the refreshed entry
    */
   @Override
-  public void triggerBackgroundRefresh(String cacheKey, Supplier<VersionedValue> reader, long softTtlMs) {
+  public void triggerBackgroundRefresh(
+    String cacheKey,
+    Supplier<VersionedValue> reader,
+    Predicate<Object> admission,
+    long softTtlMs
+  ) {
     if (refreshes.containsKey(cacheKey)) {
       return;
     }
-    submitSoft(cacheKey, softTtlMs, reader);
+    submitSoft(cacheKey, softTtlMs, reader, admission);
   }
 
   /**
@@ -147,14 +157,33 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * <p>Upgrades an existing in-flight soft ticket in place when present; otherwise reserves and
    * submits a new hard-renewal ticket.
    *
-   * @param cacheKey the physical cache key to renew
-   * @param reader   the value loader producing a stamped {@link VersionedValue}
+   * @param cacheKey  the physical cache key to renew
+   * @param reader    the value loader producing a stamped {@link VersionedValue}
+   * @param admission the caller's {@code isCacheable} rule
    * @return a future completing with the {@link RenewOutcome} once settlement finishes
    */
   @Override
-  public CompletableFuture<RenewOutcome> renewHard(String cacheKey, Supplier<VersionedValue> reader) {
+  public CompletableFuture<RenewOutcome> renewHard(
+    String cacheKey,
+    Supplier<VersionedValue> reader,
+    Predicate<Object> admission
+  ) {
     RefreshTicket existing = refreshes.get(cacheKey);
-    return existing != null ? existing.upgradeToHard() : submitHard(cacheKey, reader);
+    return existing != null ? existing.upgradeToHard() : submitHard(cacheKey, reader, admission);
+  }
+
+  /**
+   * Marks the key's in-flight ticket as superseded by a newer write, so a renewal that outlives the
+   * new entry cannot restore the pre-write value from its own snapshot.
+   *
+   * @param cacheKey the written key
+   */
+  @Override
+  public void markSuperseded(String cacheKey) {
+    RefreshTicket ticket = refreshes.get(cacheKey);
+    if (ticket != null) {
+      ticket.markSuperseded();
+    }
   }
 
   /**
@@ -163,13 +192,19 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * @param cacheKey  the physical cache key
    * @param softTtlMs the soft TTL to apply upon settlement
    * @param reader    the stamped value loader
+   * @param admission the caller's {@code isCacheable} rule
    */
-  private void submitSoft(String cacheKey, long softTtlMs, Supplier<VersionedValue> reader) {
+  private void submitSoft(
+    String cacheKey,
+    long softTtlMs,
+    Supplier<VersionedValue> reader,
+    Predicate<Object> admission
+  ) {
     CacheEntry snapshot = liveSnapshot(cacheKey);
     if (snapshot == null || !limiter.tryAcquire()) {
       return;
     }
-    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_SOFT, snapshot, softTtlMs, null);
+    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_SOFT, snapshot, softTtlMs, admission, null);
     if (refreshes.putIfAbsent(cacheKey, ticket) != null) {
       limiter.release();
       return;
@@ -181,11 +216,16 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * Reserves and submits a hard-renewal ticket, upgrading a racing ticket if another thread
    * installed one concurrently.
    *
-   * @param cacheKey the physical cache key
-   * @param reader   the stamped value loader
+   * @param cacheKey  the physical cache key
+   * @param reader    the stamped value loader
+   * @param admission the caller's {@code isCacheable} rule
    * @return a future completing with the renewal outcome
    */
-  private CompletableFuture<RenewOutcome> submitHard(String cacheKey, Supplier<VersionedValue> reader) {
+  private CompletableFuture<RenewOutcome> submitHard(
+    String cacheKey,
+    Supplier<VersionedValue> reader,
+    Predicate<Object> admission
+  ) {
     CacheEntry snapshot = liveSnapshot(cacheKey);
     if (snapshot == null) {
       return ABSENT_SKIPPED;
@@ -195,7 +235,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       return raced != null ? raced.upgradeToHard() : LIMITER_SKIPPED;
     }
     CompletableFuture<RenewOutcome> hardFuture = new CompletableFuture<>();
-    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_HARD, snapshot, 0L, hardFuture);
+    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_HARD, snapshot, 0L, admission, hardFuture);
     RefreshTicket raced = refreshes.putIfAbsent(cacheKey, ticket);
     if (raced != null) {
       limiter.release();
@@ -277,6 +317,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     private final String key;
     private final CacheEntry snapshot;
     private final long refreshSoftTtlMs;
+    /** The caller's {@code isCacheable} rule, applied to the loaded value before any write. */
+    private final Predicate<Object> admission;
 
     @SuppressWarnings("all")
     private int state;
@@ -292,6 +334,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      * @param initialState     {@link #STATE_SOFT} or {@link #STATE_HARD}
      * @param snapshot         the resident this ticket reserved, compared by identity on settlement
      * @param refreshSoftTtlMs the soft TTL to apply on soft settlement
+     * @param admission        the caller's {@code isCacheable} rule
      * @param hardFuture       pre-allocated future for hard renewals, or {@code null} for soft
      */
     private RefreshTicket(
@@ -299,11 +342,13 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       int initialState,
       CacheEntry snapshot,
       long refreshSoftTtlMs,
+      Predicate<Object> admission,
       @Nullable CompletableFuture<RenewOutcome> hardFuture
     ) {
       this.key = key;
       this.snapshot = snapshot;
       this.refreshSoftTtlMs = refreshSoftTtlMs;
+      this.admission = admission;
       this.state = initialState;
       this.completion = hardFuture;
     }
@@ -361,8 +406,15 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           settleFailure(root);
           outcome = failureOutcome(root);
         } else if (loaded != null && loaded.value() != null) {
-          boolean hard = !TICKET_STATE.compareAndSet(this, STATE_SOFT, STATE_SETTLING_SOFT);
-          outcome = settleLoaded(loaded, hard);
+          if (!admits(loaded.value())) {
+            // A local refusal is not a source failure and must not be charged to the breaker; it
+            // also has nothing to write, so the retry window closes exactly as for an empty answer.
+            settleFailure(null);
+            outcome = RenewOutcome.Skipped.DECLINED;
+          } else {
+            boolean hard = settleAsHard();
+            outcome = settleLoaded(loaded, hard);
+          }
         } else {
           settleFailure(null);
           outcome = RenewOutcome.Failed.EMPTY;
@@ -375,6 +427,52 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
         retire();
       }
       complete(outcome);
+    }
+
+    /**
+     * Applies the caller's admission rule. A predicate that throws declines the value, exactly like
+     * a loader whose {@code isCacheable} throws in the foreground path; the failure is logged here
+     * because the settlement converts it into a skip rather than into an exception.
+     */
+    private boolean admits(Object value) {
+      try {
+        return admission.test(value);
+      } catch (RuntimeException e) {
+        log.warn("CacheLoader.isCacheable failed during background refresh: key={}", key, e);
+        return false;
+      }
+    }
+
+    /**
+     * Claims the settlement mode. A ticket that is still a pure soft refresh settles softly; every
+     * other state — a hard renewal, an upgraded soft ticket, or one already claiming its soft
+     * settlement — settles both windows. The superseded bit is masked out of the comparison so a
+     * write that lands mid-load cannot turn a soft settlement into a hard one.
+     *
+     * @return {@code true} when this settlement must re-arm the hard window as well
+     */
+    private boolean settleAsHard() {
+      for (;;) {
+        int current = (int) TICKET_STATE.getVolatile(this);
+        if ((current & ~FLAG_SUPERSEDED) != STATE_SOFT) {
+          return true;
+        }
+        if (TICKET_STATE.compareAndSet(this, current, current | FLAG_SETTLING)) {
+          return false;
+        }
+      }
+    }
+
+    /** Marks this ticket as outlived by a write; the settlement keeps it out of the rebuild path. */
+    private void markSuperseded() {
+      TICKET_STATE.getAndBitwiseOr(this, FLAG_SUPERSEDED);
+    }
+
+    /**
+     * Whether a write already replaced the key this ticket reserved.
+     */
+    private boolean superseded() {
+      return ((int) TICKET_STATE.getVolatile(this) & FLAG_SUPERSEDED) != 0;
     }
 
     /** Removes this ticket from {@link #refreshes} and releases its permit once. */
@@ -431,12 +529,19 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      * invalidation the tombstone already refused), and then nothing is restored, exactly as for a
      * soft refresh — a settlement never revives a value that was dropped for capacity.
      *
+     * <p><b>A write obsoletes the snapshot.</b> A short-TTL write that lands after this ticket
+     * reserved its entry, and whose own copy then expires before this load returns, leaves the same
+     * {@code entry == null} + expired-snapshot image as a natural crossing. Rebuilding there would
+     * resurrect the pre-write value under the old TTL, so {@link #markSuperseded()} refuses it: the
+     * snapshot describes a key that no longer exists.
+     *
      * @param loaded the loaded value and its pre-load version stamp
      * @param hard   {@code true} to perform hard renewal, {@code false} for soft refresh
      * @return the settlement {@link RenewOutcome}
      */
     private RenewOutcome settleLoaded(VersionedValue loaded, boolean hard) {
       RenewOutcome[] outcome = { RenewOutcome.Skipped.SOFT_REFRESH };
+      boolean writeSuperseded = superseded();
       cache
         .asMap()
         .compute(key, (k, entry) -> {
@@ -444,9 +549,15 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
             outcome[0] = RenewOutcome.Skipped.INVALIDATED;
             return entry;
           }
-          if (entry == null && (!hard || !ttlPolicy.isLogicallyExpired(snapshot))) {
-            outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
-            return null;
+          if (entry == null) {
+            if (writeSuperseded) {
+              outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
+              return null;
+            }
+            if (!hard || !ttlPolicy.isLogicallyExpired(snapshot)) {
+              outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
+              return null;
+            }
           }
           if (entry != null) {
             if (entry.getDataVersion() > snapshot.getDataVersion()) {

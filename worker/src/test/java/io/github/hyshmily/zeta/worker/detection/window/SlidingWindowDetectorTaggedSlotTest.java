@@ -36,7 +36,7 @@ class SlidingWindowDetectorTaggedSlotTest {
     slots[1 & MASK] = SlidingWindowDetector.pack(1L, 100);
     slots[6 & MASK] = SlidingWindowDetector.pack(6L, 1);
 
-    long sum = SlidingWindowDetector.sumRange(slots, 9L, WINDOW + 1, MASK);
+    long sum = SlidingWindowDetector.sumRange(slots, 9L, WINDOW + 1);
 
     assertThat(sum).as("the stale slice-1 count is not attributed to slice 9").isEqualTo(1L);
   }
@@ -50,7 +50,7 @@ class SlidingWindowDetectorTaggedSlotTest {
       slots[(int) (slice & MASK)] = SlidingWindowDetector.pack(slice, (int) (slice - 4L));
     }
 
-    assertThat(SlidingWindowDetector.sumRange(slots, endSlice, WINDOW + 1, MASK))
+    assertThat(SlidingWindowDetector.sumRange(slots, endSlice, WINDOW + 1))
       .as("counts 1..5 from slices 5..9")
       .isEqualTo(15L);
   }
@@ -94,16 +94,16 @@ class SlidingWindowDetectorTaggedSlotTest {
     long newer = stale + 2L * WINDOW;
     int index = (int) (newer & MASK);
     SlidingWindowDetector.KeyWindow window = new SlidingWindowDetector.KeyWindow(newer, 7);
-    long[] slots = detector.inflate(window, newer);
+    long[] slots = detector.inflate(window);
 
-    detector.addToSlot(window, slots, index, 100, stale);
+    detector.addToSlot(window, slots, 100, stale);
 
     assertThat(slots[index]).isEqualTo(SlidingWindowDetector.pack(newer, 7));
   }
 
   /**
-   * The migration resolves the frozen tag against the caller's anchor, so the count keeps the slice
-   * it was written at rather than moving to the slice that triggered the expansion.
+   * The migration writes the frozen word through at its own tag, so the count keeps the slice it was
+   * written at rather than moving to the slice that triggered the expansion.
    */
   @Test
   void inflateMigratesTheFrozenCountAtItsOwnSlice() {
@@ -114,25 +114,93 @@ class SlidingWindowDetectorTaggedSlotTest {
     // the count was recorded at.
     window.lastSlice = firstSlice + 2L * WINDOW;
 
-    long[] slots = detector.inflate(window, firstSlice);
+    long[] slots = detector.inflate(window);
 
-    assertThat(SlidingWindowDetector.sumRange(slots, firstSlice, WINDOW, MASK))
+    assertThat(SlidingWindowDetector.sumRange(slots, firstSlice, WINDOW))
       .as("a reader anchored on the older slice still sees the migrated count")
       .isEqualTo(100L);
   }
 
   /**
-   * A frozen count a whole ring behind the caller's anchor belongs to traffic no sum can reach;
-   * re-attributing it to a live slice would invent traffic that never happened.
+   * The migration is unconditional: the frozen word is already the packed slot, so it is written
+   * through at its own tag and the ring's tag check is what keeps it out of every sum. A frozen
+   * count a whole ring behind every readable range therefore stays where it was written.
    */
   @Test
-  void inflateDropsAFrozenCountNoSumCanReach() {
+  void aFrozenCountOutsideEveryRangeStaysAtItsOwnTag() {
     SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
     SlidingWindowDetector.KeyWindow window = new SlidingWindowDetector.KeyWindow(1L, 100);
     long anchor = 1L + 3L * WINDOW;
 
-    long[] slots = detector.inflate(window, anchor);
+    long[] slots = detector.inflate(window);
 
-    assertThat(SlidingWindowDetector.sumRange(slots, anchor, WINDOW, MASK)).isZero();
+    assertThat(slots[(int) (1L & MASK)])
+      .as("migrated at the slice it was written at")
+      .isEqualTo(SlidingWindowDetector.pack(1L, 100));
+    assertThat(SlidingWindowDetector.sumRange(slots, anchor, WINDOW)).as("no sum reaches a slice that old").isZero();
+  }
+
+  /**
+   * The expander decides to inflate at its own slice, then stalls; a concurrent writer re-tags the
+   * single slot at a much later slice carrying the newest traffic. Freezing the slot and dropping the
+   * word because the caller's anchor is stale loses that traffic for good — the ring is where every
+   * later read looks, and the newest count is the one it must see.
+   */
+  @Test
+  void inflateKeepsACountAConcurrentWriterReTaggedAhead() {
+    SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
+    SlidingWindowDetector.KeyWindow window = new SlidingWindowDetector.KeyWindow(107L, 999);
+
+    long[] slots = detector.inflate(window);
+
+    assertThat(SlidingWindowDetector.sumRange(slots, 107L, WINDOW + 1))
+      .as("the newest count is not dropped because the expander's anchor is older")
+      .isEqualTo(999L);
+  }
+
+  /**
+   * A tag exactly {@code 2^31} slices away wraps to {@link Integer#MIN_VALUE} as a difference, so
+   * negating it to test the "slid out of the window" branch is a no-op. Comparing against
+   * {@code -windowSize} instead keeps the branch true and re-tags the slot, which is what a write
+   * that far from the resident slice is.
+   */
+  @Test
+  void aTagHalfTheCycleBehindStillReTagsTheSlot() throws Exception {
+    SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
+    long firstSlice = 1L;
+    assertThat(detector.addCountAtSlice("k", 1, firstSlice)).isEqualTo(1);
+
+    assertThat(detector.addCountAtSlice("k", 1, firstSlice + (1L << 31)))
+      .as("the write is kept, at its own slice")
+      .isEqualTo(1);
+    assertThat(windowOf(detector, "k").slices).as("a slot that slid out is re-tagged, not expanded").isNull();
+  }
+
+  /**
+   * A report whose slice is older than the window the newer write opened cannot be summed by anyone:
+   * expanding for it allocates a ring and takes the monitor only for the add to be dropped by its
+   * tag.
+   */
+  @Test
+  void aWriteAlreadyOutsideTheWindowDoesNotExpandTheSlot() throws Exception {
+    SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
+    assertThat(detector.addCountAtSlice("k", 10, 100)).isEqualTo(10);
+    assertThat(detector.addCountAtSlice("k", 5, 105)).isEqualTo(5);
+
+    assertThat(detector.addCountAtSlice("k", 7, 95))
+      .as("the stale write adds nothing and the window still reports its own count")
+      .isEqualTo(5);
+    assertThat(windowOf(detector, "k").slices)
+      .as("an unreachable write is dropped instead of expanding the window")
+      .isNull();
+  }
+
+  private static SlidingWindowDetector.KeyWindow windowOf(SlidingWindowDetector detector, String key) throws Exception {
+    java.lang.reflect.Field windowsField = SlidingWindowDetector.class.getDeclaredField("windows");
+    windowsField.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    java.util.concurrent.ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow> windows =
+      (java.util.concurrent.ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow>) windowsField.get(detector);
+    return windows.get(key);
   }
 }

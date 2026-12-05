@@ -16,13 +16,15 @@
 package io.github.hyshmily.zeta.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import io.github.hyshmily.zeta.sync.local.Batch;
-import io.github.hyshmily.zeta.sync.local.DefaultSyncContext;
+import io.github.hyshmily.zeta.sync.local.SyncContext;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.sync.local.SyncHook;
 import io.github.hyshmily.zeta.sync.local.SyncPolicy;
@@ -32,13 +34,13 @@ import java.util.List;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Test facade over {@link DefaultSyncContext} that keeps the per-message call shape the
+ * Test facade over {@link SyncContext} that keeps the per-message call shape the
  * semantic tests read best with. Every method wraps its event in the matching one-element
  * batch and calls the framework's default {@link SyncPolicy}.
  */
 final class TestSync {
 
-  private final DefaultSyncContext context;
+  private final SyncContext context;
 
   private final SyncPolicy policy = new SyncPolicy() {};
 
@@ -79,19 +81,21 @@ final class TestSync {
     @Nullable SingleFlight singleFlight,
     @Nullable StampClock stampClock
   ) {
-    this.context = new DefaultSyncContext(
+    NamespacePolicyRegistry policies = new NamespacePolicyRegistry(new ZetaProperties(), null);
+    policies.setFallbackLoader(loader);
+    this.context = new SyncContext(
       cache,
-      loader,
       lifecycle,
       hooks,
       singleFlight,
       Runnable::run,
       Runnable::run,
       new BackgroundReloader(Runnable::run, Runnable::run, 30_000L, null),
+      null,
       stampClock,
       null,
       null,
-      null
+      policies
     );
   }
 

@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Semaphore;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
@@ -37,6 +38,10 @@ import org.jspecify.annotations.Nullable;
  * <p>A hard renewal that arrives while a soft refresh is in flight upgrades that ticket instead
  * of issuing a second load. A failed soft refresh closes the retry window at the existing hard
  * deadline; a failed pure renewal leaves every deadline untouched.
+ *
+ * <p><b>Admission belongs to the settlement.</b> A loaded value is checked against the caller's
+ * {@code isCacheable} predicate after the load returns and outside the circuit-breaker accounting,
+ * the same rule the single-flight commit follows: a local refusal is not a source failure.
  */
 @Internal
 public interface BackgroundRefresher {
@@ -49,9 +54,15 @@ public interface BackgroundRefresher {
    *
    * @param cacheKey  the key to refresh
    * @param reader    the loader; it must return a {@code VersionedValue} with a non-null value
+   * @param admission the caller's {@code isCacheable} rule, applied to the loaded value
    * @param softTtlMs the soft TTL to apply
    */
-  void triggerBackgroundRefresh(String cacheKey, Supplier<VersionedValue> reader, long softTtlMs);
+  void triggerBackgroundRefresh(
+    String cacheKey,
+    Supplier<VersionedValue> reader,
+    Predicate<Object> admission,
+    long softTtlMs
+  );
 
   /**
    * Triggers a hard renewal: a fresh value starts a new full lifetime from the entry's own stored
@@ -65,13 +76,33 @@ public interface BackgroundRefresher {
    * cases, so the caller can safely reschedule from it. A missing resident is never rebuilt from
    * the snapshot: a renewal may replace a resident, not resurrect an evicted or invalidated one.
    * A resident that crosses its hard deadline while the load runs is still the resident this
-   * renewal was reserved for, and the fresh value re-arms both windows on it.
+   * renewal was reserved for, and the fresh value re-arms both windows on it — unless a write
+   * superseded the ticket, which is the one case where the snapshot's durations no longer describe
+   * the key.
    *
-   * @param cacheKey the key to renew
-   * @param reader   the stamped loader
+   * @param cacheKey  the key to renew
+   * @param reader    the stamped loader
+   * @param admission the caller's {@code isCacheable} rule, applied to the loaded value
    * @return a future that always completes with the outcome
    */
-  CompletableFuture<RenewOutcome> renewHard(String cacheKey, Supplier<VersionedValue> reader);
+  CompletableFuture<RenewOutcome> renewHard(
+    String cacheKey,
+    Supplier<VersionedValue> reader,
+    Predicate<Object> admission
+  );
+
+  /**
+   * Marks the key's in-flight ticket as superseded by a newer write, so its settlement never
+   * rebuilds an entry from the durations it sampled.
+   *
+   * <p>Without it, a slow renewal started before a short-TTL write can outlive that write's own
+   * entry: the resident expires, the renewal lands with {@code entry == null}, and the hard-renewal
+   * rule — "a resident that crossed its hard deadline is restored from the snapshot" — resurrects
+   * the old value under the old TTL. A write is the one fact that makes the snapshot obsolete.
+   *
+   * @param cacheKey the written key
+   */
+  void markSuperseded(String cacheKey);
 
   /** @return the refresh limiter semaphore for monitoring */
   Semaphore getRefreshLimiter();
@@ -106,6 +137,8 @@ public interface BackgroundRefresher {
       ABSENT_OR_EXPIRED,
       /** The resident is newer than the value this ticket loaded. */
       NEWER_VALUE,
+      /** The loader's {@code isCacheable} declined the loaded value. */
+      DECLINED,
     }
 
     /**

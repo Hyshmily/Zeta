@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.worker.dispatch;
 
 import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -26,6 +25,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -33,10 +33,9 @@ import org.jspecify.annotations.Nullable;
  * Publishes HOT and COOL decisions to all application instances as encoded frames.
  *
  * <p>Each message carries a monotonically increasing <b>decision version</b> allocated upstream under
- * the per-key lock that performed the transition (see {@link #send(ZetaDecision, long)}), so version
- * order is causal, not the order threads reached the wire. The frame is stamped with this process's
- * node id and epoch and addressed to one application; the receiver still checks the tenant the frame
- * declares.
+ * the per-key lock that performed the transition (see {@link #send}), so version order is causal, not
+ * the order threads reached the wire. The frame is stamped with this process's node id and epoch and
+ * addressed to one application; the receiver still checks the tenant the frame declares.
  *
  * <p><b>The accepted record is wire truth, not a guess about the cluster.</b> It stores the last
  * decision that at least one session accepted, plus the version watermark advanced by an elided
@@ -52,9 +51,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Only the dispatcher's drain thread calls the package-private classification and send methods,
  * so every accepted-record mutation is single-threaded; {@link AcceptedDecision} values are
- * immutable and the ledger is two insertion-ordered tiers, not a concurrent cache. Delivery is
- * fire-and-forget: a lost decision converges through the App's hard TTL and the local TopK's TTL
- * authority, not through a retry here.
+ * immutable and the ledger is two insertion-ordered tiers, not a concurrent cache. A decision lost
+ * while an App was offline is recovered by the connect-time HOT snapshot; a COOL the App missed is
+ * corrected by that snapshot's difference check, because a HeatLease has no finite TTL.
  *
  * <p>design decisions: decision delivery
  */
@@ -62,9 +61,11 @@ import org.jspecify.annotations.Nullable;
 public class WorkerBroadcaster {
 
   /**
-   * What happened to one decision at the funnel. The dispatcher consumes a token only for a send at
-   * least one session accepted; an in-memory suppression costs no network budget, {@link #FAILED}
-   * has already been counted as a dropped decision here, and {@link #UNDELIVERED} reached no peer.
+   * What happened to one decision at the funnel. The dispatcher spends a token for every attempt it
+   * handed to the transport — {@link #SENT} and {@link #UNDELIVERED} alike, because both encoded the
+   * frame and walked the session fan-out; an in-memory suppression costs no network budget,
+   * {@link #FAILED} has already been counted as a dropped decision here, and every outcome is counted
+   * in this funnel, {@link #EXPIRED} included.
    */
   enum Delivery {
     /**
@@ -330,14 +331,6 @@ public class WorkerBroadcaster {
   }
 
   /**
-   * A terminal in-memory classification together with the accepted record it was decided against and
-   * the instant it was classified. Carrying both from {@link #classify} to {@link #commit} keeps one
-   * ledger read and one clock sample for the whole head-drain step: a second read could observe an
-   * expiry the first did not and regress the accepted version to an older decision.
-   */
-  record Verdict(Delivery outcome, @Nullable AcceptedDecision prev, long nowMs) {}
-
-  /**
    * Per-key wire state in two insertion-ordered tiers. A record whose last wire state is HOT lives in
    * the {@code hot} tier and never expires on time — the Worker can hold that seat indefinitely under
    * {@code COOL_FOR_LOW_QPS} — while a COOL-state, unconfirmed or retention-limited record lives in
@@ -419,17 +412,20 @@ public class WorkerBroadcaster {
    * <p>The caller guarantees a positive causal version allocated at the upstream transition
    * (design decisions: decision delivery).
    *
-   * @param decision    the decision to publish
+   * @param key         the decision's cache key
+   * @param kind        the decision kind
+   * @param version     the causal version allocated at the upstream transition
    * @param expiresAtMs the first monotonic instant at which queue residency has expired, or a value
    *                    no sample reaches for an unbounded caller
    * @return the outcome of the funnel
    */
-  Delivery send(ZetaDecision decision, long expiresAtMs) {
-    String key = decision.cacheKey();
+  Delivery send(String key, DecisionKind kind, long version, long expiresAtMs) {
     long sentAtMs = TimeSource.monotonicMillis();
     AcceptedDecision prev = accepted.get(key, sentAtMs);
-    Delivery terminal = decide(sentAtMs, decision, expiresAtMs, prev);
-    return terminal != null ? settle(terminal, prev, decision, sentAtMs) : emit(decision, key, sentAtMs, prev);
+    Delivery terminal = decide(sentAtMs, kind, version, expiresAtMs, prev);
+    return terminal != null
+      ? settle(terminal, prev, key, kind, version, sentAtMs)
+      : emit(key, kind, version, sentAtMs, prev);
   }
 
   /**
@@ -442,16 +438,15 @@ public class WorkerBroadcaster {
    * and are not guarded: they cannot fail for a valid key/value, and a guard could only turn a
    * diagnostics error into a delivery failure.
    *
-   * @param decision the decision to publish
    * @param key      the decision's cache key
+   * @param kind     the decision kind
+   * @param version  the causal decision version
    * @param sentAtMs the monotonic send instant
    * @param prev     the accepted record {@link #send} classified against, or {@code null}
    * @return {@link Delivery#SENT}, {@link Delivery#UNDELIVERED} or {@link Delivery#FAILED}
    */
-  private Delivery emit(ZetaDecision decision, String key, long sentAtMs, @Nullable AcceptedDecision prev) {
+  private Delivery emit(String key, DecisionKind kind, long version, long sentAtMs, @Nullable AcceptedDecision prev) {
     int receivers;
-    DecisionKind kind = decision.kind();
-    long version = decision.decisionVersion();
     try {
       receivers = sender.send(
         WireCodec.encodeDecision(
@@ -491,66 +486,63 @@ public class WorkerBroadcaster {
   }
 
   /**
-   * Classifies a token-starved queue head without sending and <b>without</b> mutating the accepted
-   * record or the meters. The dispatcher calls this before it owns the item, then calls
-   * {@link #commit} only after the queue removal and ownership take succeeded, so a shutdown
-   * withdrawal cannot leave the funnel claiming a decision the submitter dropped.
+   * Settles a terminal in-memory outcome for a token-starved head after the dispatcher claims it.
+   * One ledger read and one clock sample decide, claim and settle, so a shutdown withdrawal cannot
+   * leave the funnel claiming a decision the submitter already discarded.
    *
-   * @param decision    the decision to classify
-   * @param expiresAtMs the first monotonic instant at which queue residency has expired, or a value
-   *                    no sample reaches for an unbounded caller
-   * @return the terminal classification, or {@code null} when the decision must be sent
+   * @param key         the decision's cache key
+   * @param kind        the decision kind
+   * @param version     the causal decision version
+   * @param expiresAtMs the first monotonic instant at which queue residency has expired
+   * @param claim       takes ownership of the head; a losing claim returns no outcome
+   * @return the outcome, or {@code null} when the head is sendable or its claim lost a shutdown race
    */
   @Nullable
-  Verdict classify(ZetaDecision decision, long expiresAtMs) {
+  Delivery settleIfTerminal(String key, DecisionKind kind, long version, long expiresAtMs, BooleanSupplier claim) {
     long nowMs = TimeSource.monotonicMillis();
-    AcceptedDecision prev = accepted.get(decision.cacheKey(), nowMs);
-    Delivery outcome = decide(nowMs, decision, expiresAtMs, prev);
-    return outcome != null ? new Verdict(outcome, prev, nowMs) : null;
+    AcceptedDecision prev = accepted.get(key, nowMs);
+    Delivery outcome = decide(nowMs, kind, version, expiresAtMs, prev);
+    if (outcome == null || !claim.getAsBoolean()) {
+      return null;
+    }
+    settle(outcome, prev, key, kind, version, nowMs);
+    return outcome;
   }
 
   /**
-   * Applies a terminal classification after the dispatcher owns the item: advances the version
-   * watermark for an elision, charges the outcome's meter, and refreshes the record's write expiry.
-   * An elision never changes the wire state, only the version a later decision is ordered against.
-   *
-   * @param verdict  the classification and the record it was decided against
-   * @param decision the classified decision
-   * @return the classification's outcome
-   */
-  Delivery commit(Verdict verdict, ZetaDecision decision) {
-    return settle(verdict.outcome(), verdict.prev(), decision, verdict.nowMs());
-  }
-
-  /**
-   * Settles one terminal in-memory outcome: advances the version watermark for an elision, keeps the
+   * Applies one terminal in-memory outcome: advances the version watermark for an elision, keeps the
    * wire state unchanged, and charges the outcome's meter. The send path and the token-starved head
    * share this tail, so both treat the same classification identically.
-   *
-   * @param outcome  the terminal outcome
-   * @param prev     the accepted record it was decided against, or {@code null}
-   * @param decision the classified decision
-   * @param nowMs    the monotonic sample the outcome was classified at
-   * @return the outcome, for the caller to return
    */
-  private Delivery settle(Delivery outcome, @Nullable AcceptedDecision prev, ZetaDecision decision, long nowMs) {
+  private Delivery settle(
+    Delivery outcome,
+    @Nullable AcceptedDecision prev,
+    String key,
+    DecisionKind kind,
+    long version,
+    long nowMs
+  ) {
     switch (outcome) {
       case EXPIRED -> {
         // A COOL that expired before it could be sent is the last evidence the Worker held the
         // key hot. Drop the long retention so a one-off key cannot pin its record forever;
         // the wire state and watermark stay untouched because the cluster may still be hot.
-        if (prev != null && prev.hotRetained() && decision.kind() == DecisionKind.COOL) {
-          accepted.put(decision.cacheKey(), prev.retentionLimited(nowMs), nowMs);
+        if (prev != null && prev.hotRetained() && kind == DecisionKind.COOL) {
+          accepted.put(key, prev.retentionLimited(nowMs), nowMs);
+        }
+        metrics.countExpiredDecision(kind);
+        if (log.isDebugEnabled()) {
+          log.debug("Expired {} decision for key={} before it reached the wire", kind, key);
         }
       }
       // An elision is only ever classified against a live record, so the predecessor is present.
       case ELIDED -> {
         AcceptedDecision live = Objects.requireNonNull(prev, "ELIDED is only classified against a live record");
-        boolean retainHot = decision.kind() == DecisionKind.HOT && decision.decisionVersion() > live.version();
-        accepted.put(decision.cacheKey(), live.advance(decision.decisionVersion(), retainHot, nowMs), nowMs);
-        metrics.countElidedDecision(decision.kind());
+        boolean retainHot = kind == DecisionKind.HOT && version > live.version();
+        accepted.put(key, live.advance(version, retainHot, nowMs), nowMs);
+        metrics.countElidedDecision(kind);
       }
-      case SUPERSEDED -> metrics.countSupersededDecision(decision.kind());
+      case SUPERSEDED -> metrics.countSupersededDecision(kind);
       // SENT, UNDELIVERED and FAILED are settled by the send path, never classified in memory.
       case SENT, UNDELIVERED, FAILED -> {
       }
@@ -559,36 +551,25 @@ public class WorkerBroadcaster {
   }
 
   /**
-   * The single in-memory state machine shared by the send path and the token-starved head.
-   *
-   * <p>The state machine decides before the age bound: a decision whose age cannot change the
-   * cluster's state is elided or dropped as superseded, never misreported as expired, and only a
-   * decision that would otherwise be sent can be expired.
-   *
-   * @param nowMs       the monotonic sample
-   * @param decision    the decision being classified
-   * @param expiresAtMs the first monotonic instant at which queue residency has expired
-   * @param prev        its accepted record, or {@code null}
-   * @return the terminal outcome, or {@code null} when the decision must be sent
+   * The single in-memory state machine shared by the send path and the token-starved head. It decides
+   * before the age bound: a decision whose age cannot change the cluster's state is elided or dropped
+   * as superseded, never misreported as expired.
    */
   @Nullable
-  private static Delivery decide(long nowMs, ZetaDecision decision, long expiresAtMs, @Nullable AcceptedDecision prev) {
+  private static Delivery decide(long nowMs, DecisionKind kind, long version, long expiresAtMs, @Nullable AcceptedDecision prev) {
     if (prev == null) {
       return nowMs >= expiresAtMs ? Delivery.EXPIRED : null;
     }
 
     long prevVersion = prev.version();
-    long version = decision.decisionVersion();
     if (prevVersion >= version) {
       // The exact version is already the state this Worker holds, whatever its type. A replay is
-      // not an undelivered transition: its caller must not return the seat. A strictly newer
-      // decision was accepted while this one waited; the transition that produced it owns the
-      // key's seat, so the caller's rollback is a no-op.
+      // not an undelivered transition; a strictly newer decision was accepted while this one waited,
+      // and the transition that produced it owns the key's seat.
       return prevVersion == version ? Delivery.ELIDED : Delivery.SUPERSEDED;
     }
 
-    boolean hot = decision.kind() == DecisionKind.HOT;
-    if (prev.debounced(hot, nowMs)) {
+    if (prev.debounced(kind == DecisionKind.HOT, nowMs)) {
       return Delivery.ELIDED;
     }
     return nowMs >= expiresAtMs ? Delivery.EXPIRED : null;

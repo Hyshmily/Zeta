@@ -40,7 +40,7 @@ import org.jspecify.annotations.Nullable;
  * <p>Messages are filtered for app isolation and self-origin rules while being decoded, merged into
  * the node-local {@link StampClock}, and dispatched to a per-key FIFO {@link KeyDispatcher} (with a
  * dedicated shared channel for clear sweeps). Accepted mutations run asynchronously through
- * {@link DefaultSyncContext} and {@link SyncPolicy}; refused submissions fall back inline to
+ * {@link SyncContext} and {@link SyncPolicy}; refused submissions fall back inline to
  * non-blocking local invalidation before the delivery is acknowledged.
  *
  * @see CacheSyncPublisher
@@ -68,7 +68,7 @@ public class CacheSyncListener {
 
   private final SyncPolicy policy;
   private final NodeIdentity identity;
-  private final DefaultSyncContext context;
+  private final SyncContext context;
   private final AppIsolationFilter isolation;
   private final @Nullable StampClock stampClock;
   private final KeyDispatcher<SyncEvent> dispatcher;
@@ -100,7 +100,7 @@ public class CacheSyncListener {
     CacheSyncProperties properties,
     ScheduledExecutorService scheduler,
     SyncPolicy policy,
-    DefaultSyncContext context,
+    SyncContext context,
     @Nullable String appName,
     @Nullable StampClock stampClock,
     NodeIdentity identity

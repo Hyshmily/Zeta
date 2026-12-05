@@ -29,7 +29,7 @@ public enum WarmSignal {
   LOCAL_ADMISSION(true),
   /** A put/local write/peer value write; not evidence of local demand. */
   WRITE(false),
-  /** A cluster grant or prewarm; not evidence of local demand. */
+  /** A cluster grant arming a local renewal; not evidence of local demand. */
   HEAT(false),
   /** A previous renewal completed; the next cycle needs fresh read evidence. */
   RENEW(false);

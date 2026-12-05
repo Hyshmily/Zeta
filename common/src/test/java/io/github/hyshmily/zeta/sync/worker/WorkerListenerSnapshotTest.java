@@ -16,8 +16,6 @@
 package io.github.hyshmily.zeta.sync.worker;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.heat.HeatDirectory;
 import io.github.hyshmily.zeta.heat.HotKeyContext;
@@ -29,6 +27,7 @@ import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -75,12 +74,8 @@ class WorkerListenerSnapshotTest {
         events.add("cool:" + context.decision().cacheKey());
       }
     };
-    contexts = (decision, newlyHot) -> {
-      HotKeyContext context = mock(HotKeyContext.class);
-      when(context.decision()).thenReturn(decision);
-      when(context.isNewlyHot()).thenReturn(newlyHot);
-      return context;
-    };
+    contexts = (decision, newlyHot, lease, endedLease, endReason, fromSnapshot) ->
+      context(decision, newlyHot, fromSnapshot);
     listener = newListener(new WorkerListenerProperties());
   }
 
@@ -101,9 +96,10 @@ class WorkerListenerSnapshotTest {
     listener.onSnapshot(frame(1L, 0, true, new HotSnapshot.Entry("fresh", 3L)));
 
     await(() -> heat.isClusterHot("fresh"));
-    await(() -> events.contains("cool:missed-cool"));
+    await(() -> events.contains("hot:fresh") && events.contains("cool:missed-cool"));
     assertThat(heat.isClusterHot("missed-cool")).isFalse();
-    assertThat(events).containsExactly("hot:fresh", "cool:missed-cool");
+    // The two keys dispatch independently, so only their presence is ordered by this test.
+    assertThat(events).containsExactlyInAnyOrder("hot:fresh", "cool:missed-cool");
   }
 
   @Test
@@ -126,7 +122,7 @@ class WorkerListenerSnapshotTest {
     // The chunk between them was lost: its keys would be revoked as absent.
     listener.onSnapshot(frame(1L, 2, true, new HotSnapshot.Entry("later", 4L)));
 
-    await(() -> events.contains("hot:later"));
+    await(() -> events.contains("hot:fresh") && events.contains("hot:later"));
     assertThat(heat.isClusterHot("missed-cool")).isTrue();
     assertThat(events)
       .as("nothing was reconciled, so the only transitions are the two grants")
@@ -153,6 +149,7 @@ class WorkerListenerSnapshotTest {
       .as("the parked grant applies first, and the snapshot ends it afterwards")
       .containsSubsequence("hot:queued", "cool:queued");
     assertThat(heat.isClusterHot("queued")).isFalse();
+    await(() -> heat.isClusterHot("fresh"));
     assertThat(heat.isClusterHot("fresh")).isTrue();
   }
 
@@ -217,6 +214,55 @@ class WorkerListenerSnapshotTest {
     return WireCodec.encodeHotSnapshot(
       new HotSnapshot(snapshotId, NODE, EPOCH, 9L, chunkIndex, last, List.of(entries), APP)
     );
+  }
+
+  /** A context stub for the facts this test's handler reads, without a mocking framework. */
+  private static HotKeyContext context(WorkerDecision decision, boolean newlyHot, boolean fromSnapshot) {
+    return (HotKeyContext) Proxy.newProxyInstance(
+      HotKeyContext.class.getClassLoader(),
+      new Class<?>[] { HotKeyContext.class },
+      (proxy, method, args) ->
+        switch (method.getName()) {
+          case "decision" -> decision;
+          case "newlyHot" -> newlyHot;
+          case "fromSnapshot" -> fromSnapshot;
+          case "toString" -> "HotKeyContext[" + decision.cacheKey() + "]";
+          case "hashCode" -> System.identityHashCode(proxy);
+          case "equals" -> proxy == args[0];
+          default -> defaultValue(method.getReturnType());
+        }
+    );
+  }
+
+  private static Object defaultValue(Class<?> type) {
+    if (!type.isPrimitive()) {
+      return null;
+    }
+    if (type == boolean.class) {
+      return false;
+    }
+    if (type == char.class) {
+      return '\0';
+    }
+    if (type == long.class) {
+      return 0L;
+    }
+    if (type == int.class) {
+      return 0;
+    }
+    if (type == short.class) {
+      return (short) 0;
+    }
+    if (type == byte.class) {
+      return (byte) 0;
+    }
+    if (type == float.class) {
+      return 0f;
+    }
+    if (type == double.class) {
+      return 0d;
+    }
+    return null;
   }
 
   private static void await(java.util.function.BooleanSupplier condition) {

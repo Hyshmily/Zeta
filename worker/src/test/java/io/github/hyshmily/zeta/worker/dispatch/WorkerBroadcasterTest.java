@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.worker.dispatch;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
@@ -54,7 +53,7 @@ class WorkerBroadcasterTest {
    */
   @Test
   void shouldSendHotWithTheDecidedKeyAndKind() {
-    broadcaster.send(ZetaDecision.hot("myKey", 1L), Long.MAX_VALUE);
+    broadcaster.send("myKey", DecisionKind.HOT, 1L, Long.MAX_VALUE);
     RecordingDecisionSink.Sent sent = sink.only();
     assertThat(sent.cacheKey()).isEqualTo("myKey");
     assertThat(sent.kind()).isEqualTo(DecisionKind.HOT);
@@ -67,7 +66,7 @@ class WorkerBroadcasterTest {
    */
   @Test
   void shouldSendCoolWithTheDecidedKeyAndKind() {
-    broadcaster.send(ZetaDecision.cool("myKey", 2L), Long.MAX_VALUE);
+    broadcaster.send("myKey", DecisionKind.COOL, 2L, Long.MAX_VALUE);
     RecordingDecisionSink.Sent sent = sink.only();
     assertThat(sent.cacheKey()).isEqualTo("myKey");
     assertThat(sent.kind()).isEqualTo(DecisionKind.COOL);
@@ -77,10 +76,10 @@ class WorkerBroadcasterTest {
   /** The funnel carries the version allocated by the transition; it never mints one. */
   @Test
   void carriesTheUpstreamDecisionVersion() {
-    broadcaster.send(ZetaDecision.cool("k0", 3L), Long.MAX_VALUE);
-    broadcaster.send(ZetaDecision.hot("k1", 4L), Long.MAX_VALUE);
-    broadcaster.send(ZetaDecision.hot("k2", 5L), Long.MAX_VALUE);
-    broadcaster.send(ZetaDecision.hot("k3", 6L), Long.MAX_VALUE);
+    broadcaster.send("k0", DecisionKind.COOL, 3L, Long.MAX_VALUE);
+    broadcaster.send("k1", DecisionKind.HOT, 4L, Long.MAX_VALUE);
+    broadcaster.send("k2", DecisionKind.HOT, 5L, Long.MAX_VALUE);
+    broadcaster.send("k3", DecisionKind.HOT, 6L, Long.MAX_VALUE);
 
     List<RecordingDecisionSink.Sent> sent = sink.sent();
     assertThat(sent).hasSize(4);
@@ -94,7 +93,7 @@ class WorkerBroadcasterTest {
    */
   @Test
   void shouldHandleEmptyKey() {
-    broadcaster.send(ZetaDecision.hot("", 7L), Long.MAX_VALUE);
+    broadcaster.send("", DecisionKind.HOT, 7L, Long.MAX_VALUE);
     assertThat(sink.only().cacheKey()).isEmpty();
   }
 
@@ -109,7 +108,7 @@ class WorkerBroadcasterTest {
     });
 
     // Should not throw — design decisions: sync messages fire-and-forget
-    assertThat(broadcaster.send(ZetaDecision.hot("key", 14L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("key", DecisionKind.HOT, 14L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.FAILED
     );
   }
@@ -126,10 +125,10 @@ class WorkerBroadcasterTest {
       WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(registry);
       broadcaster = new WorkerBroadcaster(sink.receivers(0), IDENTITY, "order", metrics, 30_000L, 65_536L);
 
-      assertThat(broadcaster.send(ZetaDecision.hot("k", 7L), Long.MAX_VALUE)).isEqualTo(
+      assertThat(broadcaster.send("k", DecisionKind.HOT, 7L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.UNDELIVERED
       );
-      assertThat(broadcaster.send(ZetaDecision.hot("k", 7L), Long.MAX_VALUE))
+      assertThat(broadcaster.send("k", DecisionKind.HOT, 7L, Long.MAX_VALUE))
         .as("no confirmed record, so the replay is offered again")
         .isEqualTo(WorkerBroadcaster.Delivery.UNDELIVERED);
 
@@ -153,7 +152,7 @@ class WorkerBroadcasterTest {
       throw new RuntimeException("connection lost");
     });
 
-    broadcaster.send(ZetaDecision.cool("key", 15L), Long.MAX_VALUE);
+    broadcaster.send("key", DecisionKind.COOL, 15L, Long.MAX_VALUE);
   }
 
   /**
@@ -162,7 +161,7 @@ class WorkerBroadcasterTest {
    */
   @Test
   void broadcastCool_shouldSendExactlyOnce() {
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 16L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 16L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
     assertThat(sink.sent()).hasSize(1);
@@ -175,9 +174,9 @@ class WorkerBroadcasterTest {
    */
   @Test
   void broadcast_olderVersionThanAlreadySent_shouldBeDropped() {
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 5L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 5L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 3L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 3L, Long.MAX_VALUE))
       .as("superseded decision reports success so no rollback is applied")
       .isEqualTo(WorkerBroadcaster.Delivery.SUPERSEDED);
 
@@ -194,13 +193,13 @@ class WorkerBroadcasterTest {
    */
   @Test
   void broadcast_versionAlreadyAccepted_shouldBeDroppedRegardlessOfType() {
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 7L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 7L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 7L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 7L, Long.MAX_VALUE))
       .as("the same version is already the state this Worker holds")
       .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
 
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 8L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 8L, Long.MAX_VALUE))
       .as("the elided COOL did not turn the recorded wire state COOL")
       .isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
@@ -215,17 +214,17 @@ class WorkerBroadcasterTest {
    */
   @Test
   void broadcast_coolInsideTheDebounceWindowIsElided() {
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 20L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 20L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
 
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 21L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 21L, Long.MAX_VALUE))
       .as("the same type was sent inside the 100 ms window")
       .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
 
     assertThat(broadcaster.acceptedVersion("k")).as("the elided COOL advances only the version").isEqualTo(21L);
 
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 22L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 22L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(sink.sent()).hasSize(2);
     assertThat(sink.sent().get(0).kind()).isEqualTo(DecisionKind.COOL);
     assertThat(sink.sent().get(1).kind()).isEqualTo(DecisionKind.HOT);
@@ -238,11 +237,11 @@ class WorkerBroadcasterTest {
    */
   @Test
   void aDebouncedDecisionPastItsAgeBoundIsElidedNotExpired() {
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 40L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 40L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
 
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 41L), 0L))
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 41L, 0L))
       .as("the same-type debounce wins over the already-passed age bound")
       .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
   }
@@ -250,11 +249,11 @@ class WorkerBroadcasterTest {
   /** A COOL after a COOL outside the debounce window is a new lifecycle and must travel. */
   @Test
   void aCoolAfterACoolOutsideTheDebounceWindowIsSent() throws InterruptedException {
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 30L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 30L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
     Thread.sleep(150L);
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 31L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 31L, Long.MAX_VALUE))
       .as("the App may have promoted locally after the previous COOL")
       .isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
@@ -275,22 +274,22 @@ class WorkerBroadcasterTest {
       }
     });
 
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     Thread.sleep(150L);
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 2L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 2L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.FAILED
     );
     assertThat(broadcaster.acceptedVersion("k")).as("the last confirmed version survives the failure").isEqualTo(1L);
 
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE))
       .as("a replay at the confirmed watermark is still elided")
       .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
 
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 3L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 3L, Long.MAX_VALUE))
       .as("the failed send must not anchor the same-type debounce")
       .isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 4L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(sink.sent()).hasSize(4);
   }
 
@@ -307,13 +306,13 @@ class WorkerBroadcasterTest {
       }
     });
 
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 10L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 11L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 10L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 11L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.FAILED
     );
 
     assertThat(broadcaster.acceptedVersion("k")).as("the failed COOL does not erase version 10").isEqualTo(10L);
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 9L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 9L, Long.MAX_VALUE))
       .as("the older COOL is below the surviving watermark")
       .isEqualTo(WorkerBroadcaster.Delivery.SUPERSEDED);
 
@@ -325,9 +324,9 @@ class WorkerBroadcasterTest {
   void aHotAcceptedRecordOutlivesTheQueueAgeBound() throws InterruptedException {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 1L, 65_536L);
 
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     Thread.sleep(20L);
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 2L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 2L, Long.MAX_VALUE))
       .as("the cluster still holds the HOT, so the demotion must travel")
       .isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
@@ -344,15 +343,15 @@ class WorkerBroadcasterTest {
     long base = TimeSource.monotonicMillis();
     TimeSource.setTimeOffsetForTest(0L, -base);
     try {
-      assertThat(broadcaster.send(ZetaDecision.cool("oldest", 1L), Long.MAX_VALUE)).isEqualTo(
+      assertThat(broadcaster.send("oldest", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.SENT
       );
-      assertThat(broadcaster.send(ZetaDecision.cool("second", 2L), Long.MAX_VALUE)).isEqualTo(
+      assertThat(broadcaster.send("second", DecisionKind.COOL, 2L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.SENT
       );
 
       TimeSource.setTimeOffsetForTest(0L, -base + 250L);
-      assertThat(broadcaster.send(ZetaDecision.cool("oldest", 3L), Long.MAX_VALUE)).isEqualTo(
+      assertThat(broadcaster.send("oldest", DecisionKind.COOL, 3L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.SENT
       );
 
@@ -374,8 +373,8 @@ class WorkerBroadcasterTest {
   @Test
   void anExpiredCoolGivesUpTheHotRecordsLongRetention() throws InterruptedException {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 20L, 65_536L);
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 2L), 0L)).isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 2L, 0L)).isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
 
     Thread.sleep(120L);
 
@@ -391,7 +390,7 @@ class WorkerBroadcasterTest {
   @Test
   void aHotRecordOutlivesTheCoolRetention() throws InterruptedException {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 20L, 65_536L);
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
     Thread.sleep(120L);
 
@@ -409,17 +408,17 @@ class WorkerBroadcasterTest {
   void theCapEvictsTheOldestCoolRecordBeforeAnyHotRecord() {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 30_000L, 2L);
 
-    assertThat(broadcaster.send(ZetaDecision.hot("keep", 1L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("keep", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
-    assertThat(broadcaster.send(ZetaDecision.cool("a", 1L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
-    assertThat(broadcaster.send(ZetaDecision.cool("b", 1L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("a", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("b", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
     assertThat(broadcaster.acceptedVersion("keep")).as("the HOT record is not the cap's victim").isEqualTo(1L);
-    assertThat(broadcaster.send(ZetaDecision.cool("a", 1L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("a", DecisionKind.COOL, 1L, Long.MAX_VALUE))
       .as("the oldest COOL record was evicted, so its replay is a new send")
       .isEqualTo(WorkerBroadcaster.Delivery.SENT);
-    assertThat(broadcaster.send(ZetaDecision.hot("keep", 1L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("keep", DecisionKind.HOT, 1L, Long.MAX_VALUE))
       .as("the surviving HOT record still suppresses its own replay")
       .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
   }
@@ -445,12 +444,12 @@ class WorkerBroadcasterTest {
     );
 
     for (int i = 0; i < hotKeys; i++) {
-      assertThat(broadcaster.send(ZetaDecision.hot("hot-" + i, 1L), Long.MAX_VALUE)).isEqualTo(
+      assertThat(broadcaster.send("hot-" + i, DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.SENT
       );
     }
     for (int i = 0; i < coolKeys; i++) {
-      broadcaster.send(ZetaDecision.cool("cool-" + i, 1L), Long.MAX_VALUE);
+      broadcaster.send("cool-" + i, DecisionKind.COOL, 1L, Long.MAX_VALUE);
     }
 
     for (int i = 0; i < hotKeys; i++) {
@@ -464,7 +463,7 @@ class WorkerBroadcasterTest {
   void acceptedVersionTracksTheFunnelWatermark() {
     assertThat(broadcaster.acceptedVersion("k")).isZero();
 
-    broadcaster.send(ZetaDecision.hot("k", 5L), Long.MAX_VALUE);
+    broadcaster.send("k", DecisionKind.HOT, 5L, Long.MAX_VALUE);
 
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(5L);
     assertThat(broadcaster.acceptedVersion("other")).isZero();
@@ -479,18 +478,18 @@ class WorkerBroadcasterTest {
    */
   @Test
   void broadcast_elidedDuplicate_shouldStillAdvanceTheVersionWatermark() {
-    assertThat(broadcaster.send(ZetaDecision.hot("flip", 10L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("flip", DecisionKind.HOT, 10L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
 
     // Same type inside the debounce window: nothing is sent, but version 12 is the
     // decision this Worker now holds for the key.
-    assertThat(broadcaster.send(ZetaDecision.hot("flip", 12L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("flip", DecisionKind.HOT, 12L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.ELIDED
     );
 
     // The older COOL is obsolete and must not reach the cluster.
-    assertThat(broadcaster.send(ZetaDecision.cool("flip", 11L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("flip", DecisionKind.COOL, 11L, Long.MAX_VALUE))
       .as("a COOL older than an accepted decision reports success without sending")
       .isEqualTo(WorkerBroadcaster.Delivery.SUPERSEDED);
 
@@ -504,39 +503,75 @@ class WorkerBroadcasterTest {
    */
   @Test
   void aCoolWithoutAnAcceptedRecordIsSentAndEstablishesTheVersionWatermark() {
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 4L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(4L);
 
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE))
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE))
       .as("the stale HOT is below the COOL state the COOL established")
       .isEqualTo(WorkerBroadcaster.Delivery.SUPERSEDED);
 
     assertThat(sink.sent()).hasSize(1);
   }
 
-  /** The token-starved head's committed elision advances the same version watermark as the send path. */
+  /** The token-starved head's settled elision advances the same version watermark as the send path. */
   @Test
-  void committedElidedCoolAdvancesTheWatermark() {
-    // The 100 ms debounce starts inside send(), so everything between it and classify() must be
-    // warm: the first AssertJ assertion can take long enough to expire the window on a cold test JVM.
+  void settledElidedCoolAdvancesTheWatermark() {
+    // The 100 ms debounce starts inside send(), so everything before the settlement must be warm:
+    // the first AssertJ assertion can take long enough to expire the window on a cold test JVM.
     assertThat(0).isZero();
-    broadcaster.send(ZetaDecision.cool("warmup", 1L), Long.MAX_VALUE);
+    broadcaster.send("warmup", DecisionKind.COOL, 1L, Long.MAX_VALUE);
     sink.sent().clear();
 
-    assertThat(broadcaster.send(ZetaDecision.cool("k", 4L), Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(4L);
 
-    ZetaDecision cool = ZetaDecision.cool("k", 5L);
-    WorkerBroadcaster.Verdict verdict = broadcaster.classify(cool, Long.MAX_VALUE);
-    assertThat(verdict).isNotNull();
-    assertThat(verdict.outcome()).isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
-    assertThat(broadcaster.commit(verdict, cool)).isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
+    assertThat(
+      broadcaster.settleIfTerminal("k", DecisionKind.COOL, 5L, Long.MAX_VALUE, () -> true)
+    ).isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
 
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(5L);
-    assertThat(broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE)).isEqualTo(
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SUPERSEDED
     );
 
     assertThat(sink.sent()).hasSize(1);
+  }
+
+  /**
+   * A lost claim during settlement reports no outcome and touches neither the accepted record nor the
+   * meters: a submission that withdrew the head owns its terminal outcome.
+   */
+  @Test
+  void aLostClaimSettlesNothing() {
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+
+    assertThat(
+      broadcaster.settleIfTerminal("k", DecisionKind.COOL, 5L, Long.MAX_VALUE, () -> false)
+    ).isNull();
+    assertThat(broadcaster.acceptedVersion("k")).isEqualTo(4L);
+    assertThat(sink.sent()).hasSize(1);
+  }
+
+  /** Every funnel outcome, expiry included, is metered in this one place. */
+  @Test
+  void anExpiredDecisionIsMeteredByTheFunnel() {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    try {
+      WorkerDetectionMetrics counted = new WorkerDetectionMetrics(registry);
+      broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", counted, 30_000L, 65_536L);
+
+      assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, 0L)).isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
+      assertThat(broadcaster.settleIfTerminal("j", DecisionKind.COOL, 1L, 0L, () -> true))
+        .isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
+
+      assertThat(
+        registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED).tag("type", "hot").counter().count()
+      ).isEqualTo(1.0d);
+      assertThat(
+        registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED).tag("type", "cool").counter().count()
+      ).isEqualTo(1.0d);
+    } finally {
+      registry.close();
+    }
   }
 }

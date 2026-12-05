@@ -24,9 +24,11 @@ package io.github.hyshmily.zeta.worker.detection.lifecycle;
  * the links, locks and wakeups; there is no shared queue (design decisions: worker cooling).
  *
  * <p>The wheel count is a power of two, so the selection is a mask and — because the registry's
- * stripe array is a larger power of two — a wheel's keys all fall on one stripe. Two cooling threads
- * therefore never contend for the same stripe lock, and a key's slot in the hash space decides both
- * its wheel and its stripe consistently.
+ * stripe array is a larger power of two — the wheel is selected by a subset of the stripe's low hash
+ * bits. Each wheel therefore owns {@code stripeCount / wheelCount} disjoint stripes, all keys of one
+ * wheel fall on those stripes, and a stripe belongs to exactly one wheel. Two cooling threads never
+ * contend for the same stripe lock, and a key's slot in the hash space decides both its wheel and its
+ * stripe consistently.
  */
 public final class CoolingWheels {
 

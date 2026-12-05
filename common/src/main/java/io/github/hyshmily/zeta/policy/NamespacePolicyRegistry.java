@@ -335,6 +335,7 @@ public final class NamespacePolicyRegistry {
 
     Map<String, ResolvedNamespacePolicy> snapshot = new HashMap<>(CollectionSizing.capacity(known.size()));
     boolean anyKeepWarm = false;
+    boolean anyLocalPrewarm = false;
     for (String namespace : known) {
       ResolvedNamespacePolicy policy = computePolicy(namespace);
       boolean active = policy.prewarm() != HeatTrigger.OFF || policy.keepWarm() != HeatTrigger.OFF;
@@ -363,17 +364,44 @@ public final class NamespacePolicyRegistry {
         );
       }
       anyKeepWarm |= isKeepWarmActive(policy);
+      anyLocalPrewarm |= isLocalPrewarmActive(policy);
       snapshot.put(namespace, policy);
     }
     // A key with no namespace resolves against this default, so its own keep-warm policy is part
     // of the aggregate the scheduler short-circuits on.
     ResolvedNamespacePolicy defaultPolicy = computePolicy(null);
-    anyKeepWarm |= isKeepWarmActive(defaultPolicy);
-    this.frozen = new FrozenSnapshot(Map.copyOf(snapshot), defaultPolicy, anyKeepWarm);
+    boolean defaultKeepWarmActive = isKeepWarmActive(defaultPolicy);
+    anyKeepWarm |= defaultKeepWarmActive;
+    anyLocalPrewarm |= isLocalPrewarmActive(defaultPolicy);
+
+    Map<String, ResolvedNamespacePolicy> keepWarm = new LinkedHashMap<>();
+    for (Map.Entry<String, ResolvedNamespacePolicy> entry : snapshot.entrySet()) {
+      if (isKeepWarmActive(entry.getValue())) {
+        keepWarm.put(entry.getKey(), entry.getValue());
+      }
+    }
+    this.frozen = new FrozenSnapshot(
+      Map.copyOf(snapshot),
+      defaultPolicy,
+      anyKeepWarm,
+      anyLocalPrewarm,
+      defaultKeepWarmActive,
+      keepWarm.keySet().toArray(new String[0]),
+      keepWarm.values().toArray(new ResolvedNamespacePolicy[0])
+    );
   }
 
   private static boolean isKeepWarmActive(ResolvedNamespacePolicy policy) {
     return policy.keepWarm() != HeatTrigger.OFF && policy.loader() != null;
+  }
+
+  /**
+   * Whether a namespace can spend a <em>local admission</em> on a cold key: its prewarm trigger
+   * accepts local heat, it has a loader, and its TTL is static enough to store a prewarmed value.
+   * This is the aggregate the scheduler short-circuits on before resolving a read key's namespace.
+   */
+  private static boolean isLocalPrewarmActive(ResolvedNamespacePolicy policy) {
+    return policy.prewarm().allowsLocal() && policy.loader() != null && policy.ttl().prewarmable();
   }
 
   /**
@@ -387,6 +415,16 @@ public final class NamespacePolicyRegistry {
   public boolean hasActiveKeepWarm() {
     FrozenSnapshot snapshot = frozen;
     return snapshot == null || snapshot.activeKeepWarm();
+  }
+
+  /**
+   * Whether any namespace in this application can ever spend a local admission on a cold key.
+   *
+   * @return {@code true} when at least one namespace prewarms from local heat with a static TTL
+   */
+  public boolean hasActiveLocalPrewarm() {
+    FrozenSnapshot snapshot = frozen;
+    return snapshot == null || snapshot.activeLocalPrewarm();
   }
 
   /**
@@ -406,6 +444,46 @@ public final class NamespacePolicyRegistry {
     }
     ResolvedNamespacePolicy policy = prefix == null ? null : snapshot.policies().get(prefix);
     return policy != null ? policy : snapshot.defaultPolicy();
+  }
+
+  /**
+   * Resolves a physical key's policy when the caller only cares about keeping it warm, or
+   * {@code null} when no namespace covering the key can.
+   *
+   * <p><b>Zero allocation on the common miss.</b> A deployment with a few keep-warm namespaces and
+   * a default that keeps nothing warm answers with at most eight {@link String#startsWith} calls
+   * against pre-split prefixes: no {@code substring} for the key's own prefix, no map lookup, no
+   * policy object. That matters on the read tide, where every read key of every namespace that
+   * never opted in used to pay that split and lookup just to be told "no".
+   *
+   * @param cacheKey the physical key
+   * @return the resolved policy when the key can be kept warm, or {@code null}
+   */
+  public @Nullable ResolvedNamespacePolicy resolveForKeepWarm(String cacheKey) {
+    FrozenSnapshot snapshot = frozen;
+    if (snapshot == null) {
+      ResolvedNamespacePolicy policy = resolve(cacheKey);
+      return isKeepWarmActive(policy) ? policy : null;
+    }
+    if (snapshot.fastKeepWarmLookup()) {
+      String[] prefixes = snapshot.keepWarmPrefixes();
+      ResolvedNamespacePolicy[] candidates = snapshot.keepWarmPolicies();
+      ResolvedNamespacePolicy matched = null;
+      int matchedLength = -1;
+      for (int i = 0; i < prefixes.length; i++) {
+        if (prefixes[i].length() > matchedLength && cacheKey.startsWith(prefixes[i])) {
+          matched = candidates[i];
+          matchedLength = prefixes[i].length();
+        }
+      }
+      return matched;
+    }
+    String prefix = CacheKeysPolicy.physicalPrefixOf(cacheKey);
+    ResolvedNamespacePolicy policy = prefix == null ? null : snapshot.policies().get(prefix);
+    if (policy == null) {
+      policy = snapshot.defaultPolicy();
+    }
+    return isKeepWarmActive(policy) ? policy : null;
   }
 
   /**
@@ -598,8 +676,21 @@ public final class NamespacePolicyRegistry {
   private record FrozenSnapshot(
     Map<String, ResolvedNamespacePolicy> policies,
     ResolvedNamespacePolicy defaultPolicy,
-    boolean activeKeepWarm
-  ) {}
+    boolean activeKeepWarm,
+    boolean activeLocalPrewarm,
+    boolean defaultKeepWarmActive,
+    String[] keepWarmPrefixes,
+    ResolvedNamespacePolicy[] keepWarmPolicies
+  ) {
+    /**
+     * Whether a keep-warm lookup can answer from the pre-split arrays: only when no default policy
+     * can make an unlisted key warm and the array is small enough that a linear scan beats hashing
+     * the key's prefix.
+     */
+    private boolean fastKeepWarmLookup() {
+      return !defaultKeepWarmActive && keepWarmPrefixes.length > 0 && keepWarmPrefixes.length <= 8;
+    }
+  }
 
   /** One resolved trigger and the layer that decided it. */
   private record TriggerChoice(HeatTrigger trigger, ResolvedNamespacePolicy.Source source) {}

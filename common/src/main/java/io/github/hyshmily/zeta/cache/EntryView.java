@@ -100,4 +100,37 @@ public record EntryView(
   public static boolean isLive(@Nullable EntryView view) {
     return view != null && !view.logicallyExpired();
   }
+
+  /**
+   * The instance form of {@link #isLive(EntryView)}: whether this snapshot is servable. A caller
+   * that holds a non-null snapshot reads the flag it already carries instead of repeating the
+   * null check the snapshot's own creation proved.
+   *
+   * @return whether the entry is servable
+   */
+  public boolean isLive() {
+    return !logicallyExpired;
+  }
+
+  /**
+   * The remaining hard lifetime as of this call, clamped at zero. The deadline is a node-local
+   * monotonic instant, so it is measured against {@link TimeSource#monotonicMillis()} on the
+   * caller's behalf: an external caller never has to touch that clock itself.
+   *
+   * @return the remaining hard lifetime in milliseconds, or {@link Long#MAX_VALUE} when the hard
+   *         window never closes
+   */
+  public long remainingHardMs() {
+    return hardExpireAtMs == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, hardExpireAtMs - TimeSource.monotonicMillis());
+  }
+
+  /**
+   * The remaining soft lifetime as of this call, clamped at zero.
+   *
+   * @return the remaining soft lifetime in milliseconds, or {@link Long#MAX_VALUE} when the soft
+   *         window never closes
+   */
+  public long remainingSoftMs() {
+    return softExpireAtMs == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, softExpireAtMs - TimeSource.monotonicMillis());
+  }
 }

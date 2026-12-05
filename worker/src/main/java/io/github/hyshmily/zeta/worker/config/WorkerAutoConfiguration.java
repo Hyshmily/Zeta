@@ -158,8 +158,9 @@ public class WorkerAutoConfiguration {
    * Creates the sliding-window detector.
    *
    * <p>The single-hit gate is armed only when no rule can promote a key from one access: a
-   * structure that folds a first hit into one bit is sound only while the smallest configured
-   * threshold is above the two accesses a returning key carries into its window.
+   * structure that folds a first hit into one bit is sound only while the smallest threshold any
+   * rule declares — exact rules included, since they are matched before the floor — is above the
+   * two accesses a returning key carries into its window.
    *
    * @param settings the resolved detection settings
    * @return the shared window table
@@ -167,7 +168,7 @@ public class WorkerAutoConfiguration {
   @Bean
   @ConditionalOnMissingBean
   public SlidingWindowDetector slidingWindowDetector(DetectionSettings settings) {
-    boolean absorbSingleHits = properties.getMaxTrackedKeys() > 0L && settings.ruleSet().minHotCount() > 2L;
+    boolean absorbSingleHits = properties.getMaxTrackedKeys() > 0L && settings.ruleSet().minPromotableCount() > 2L;
     return new SlidingWindowDetector(settings.window(), properties.getMaxTrackedKeys(), absorbSingleHits);
   }
 

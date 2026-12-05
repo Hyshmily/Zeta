@@ -20,7 +20,6 @@ import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.constants.ZetaConstants;
@@ -33,6 +32,7 @@ import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
 import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop;
+import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
@@ -40,7 +40,7 @@ import io.github.hyshmily.zeta.sync.ConsumerProperties;
 import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
 import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
-import io.github.hyshmily.zeta.sync.local.DefaultSyncContext;
+import io.github.hyshmily.zeta.sync.local.SyncContext;
 import io.github.hyshmily.zeta.sync.local.SyncHook;
 import io.github.hyshmily.zeta.sync.local.SyncPolicy;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
@@ -224,52 +224,56 @@ public class ZetaClusterAutoConfiguration {
     }
 
     /**
-     * Framework-owned {@link DefaultSyncContext}: loader-backed REFRESH, version-guarded
-     * INVALIDATE and whole-table clear (design decisions: invalidation, design decisions: cache
-     * table). The context is not a user extension point: the policy decides, the context owns every
-     * guard and hook. Every optional collaborator degrades to its no-op form
-     * rather than failing startup: no cluster loader skips loader-backed reloads, and no
-     * SingleFlight leaves the dedup entry in place on removal (design decisions: dedup lifecycle).
+     * Framework-owned {@link SyncContext}: loader-backed REFRESH, version-guarded INVALIDATE and
+     * whole-table clear (design decisions: invalidation, design decisions: cache table). The context
+     * is not a user extension point: the policy decides, the context owns every guard and hook.
+     * Every optional collaborator degrades to its no-op form rather than failing startup: no
+     * SingleFlight leaves the dedup entry in place on removal (design decisions: dedup lifecycle),
+     * and no refresher simply means a peer write has no in-flight ticket to supersede.
      *
-     * @param hotLocalCache              the L1 table
-     * @param hotKeyClusterLoaderProvider the namespace-scoped reloader, when present
-     * @param entryLifecycle             the entry lifecycle
-     * @param singleFlightProvider       the single-flight guard, when present
-     * @param syncHookProvider           the user sync hooks
-     * @param syncScheduler              the ordered dispatcher scheduler
-     * @param refreshExecutor            the peer-refresh task executor
-     * @param reloader                   the guarded background-load path a REFRESH runs through
-     * @param stampClockProvider         the version clock, when present
-     * @param heatViewProvider           the heat query, when present
-     * @param warmProvider               the local renewal scheduler, when present
-     * @param policies                   the namespace policy registry
+     * <p>The registry is a required collaborator: every key resolves against it, so a peer REFRESH
+     * either finds its namespace contract or the global default — there is no second,
+     * deployment-wide loader to fall back to.
+     *
+     * @param hotLocalCache        the L1 table
+     * @param entryLifecycle       the entry lifecycle
+     * @param singleFlightProvider the single-flight guard, when present
+     * @param syncHookProvider     the user sync hooks
+     * @param syncScheduler        the ordered dispatcher scheduler
+     * @param refreshExecutor      the peer-refresh task executor
+     * @param reloader             the guarded background-load path a REFRESH runs through
+     * @param refresherProvider    the background refresher, when present
+     * @param stampClockProvider   the version clock, when present
+     * @param heatViewProvider     the heat query, when present
+     * @param warmProvider         the local renewal scheduler, when present
+     * @param policies             the namespace policy registry
      * @return a new sync context
      */
     @Bean
     @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
-    public DefaultSyncContext syncContext(
+    public SyncContext syncContext(
       Cache<String, CacheEntry> hotLocalCache,
-      ObjectProvider<CacheLoader<String, Object>> hotKeyClusterLoaderProvider,
       EntryLifecycle entryLifecycle,
       ObjectProvider<SingleFlight> singleFlightProvider,
       ObjectProvider<SyncHook> syncHookProvider,
       @Qualifier("hotKeySyncScheduler") ScheduledExecutorService syncScheduler,
       @Qualifier("peerRefreshExecutor") Executor refreshExecutor,
       BackgroundReloader reloader,
+      ObjectProvider<BackgroundRefresher> refresherProvider,
       ObjectProvider<StampClock> stampClockProvider,
       ObjectProvider<HeatView> heatViewProvider,
       ObjectProvider<KeepWarm> warmProvider,
       NamespacePolicyRegistry policies
     ) {
-      return new DefaultSyncContext(
+      return new SyncContext(
         hotLocalCache,
-        hotKeyClusterLoaderProvider.getIfAvailable(),
         entryLifecycle,
         syncHookProvider.stream().toList(),
         singleFlightProvider.getIfAvailable(),
         syncScheduler,
         refreshExecutor,
         reloader,
+        refresherProvider.getIfAvailable(),
         stampClockProvider.getIfAvailable(),
         heatViewProvider.getIfAvailable(),
         warmProvider.getIfAvailable(),
@@ -279,7 +283,7 @@ public class ZetaClusterAutoConfiguration {
 
     /**
      * Default {@link SyncPolicy}: the interface's default methods run the framework's standard sync
-     * pipeline through the {@link DefaultSyncContext}.
+     * pipeline through the {@link SyncContext}.
      *
      * @return the default policy
      */
@@ -307,7 +311,7 @@ public class ZetaClusterAutoConfiguration {
       CacheSyncProperties properties,
       @Qualifier("hotKeySyncScheduler") ScheduledExecutorService syncScheduler,
       SyncPolicy policy,
-      DefaultSyncContext context,
+      SyncContext context,
       ZetaAppProperties appProperties,
       ObjectProvider<StampClock> stampClockProvider,
       NodeIdentity identity

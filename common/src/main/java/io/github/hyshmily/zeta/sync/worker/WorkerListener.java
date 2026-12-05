@@ -166,7 +166,7 @@ public class WorkerListener {
       return;
     }
     DecisionKind kind = decision.kind();
-    DispatchTask task = new LiveDecision(decision);
+    DispatchTask task = new LiveDecision(decision, false);
     boolean accepted = kind.isControl()
       ? dispatcher.submitControl(decision.cacheKey(), task)
       : dispatcher.submit(decision.cacheKey(), task, 1, kind.needsJitter());
@@ -261,14 +261,14 @@ public class WorkerListener {
       applyTask(batch.get(0));
       return;
     }
-    List<WorkerDecision> run = new ArrayList<>(batch.size());
+    List<LiveDecision> run = new ArrayList<>(batch.size());
     for (DispatchTask task : batch) {
       if (task instanceof SnapshotRevoke revoke) {
         applyDecisions(run);
         run.clear();
         applyTask(revoke);
       } else {
-        run.add(((LiveDecision) task).decision());
+        run.add((LiveDecision) task);
       }
     }
     applyDecisions(run);
@@ -284,54 +284,54 @@ public class WorkerListener {
    *
    * @param batch live decisions for one key in arrival order; may be empty
    */
-  private void applyDecisions(List<WorkerDecision> batch) {
+  private void applyDecisions(List<LiveDecision> batch) {
     if (batch.isEmpty()) {
       return;
     }
     if (batch.size() == 1) {
-      applyDecision(batch.get(0));
+      applyTask(batch.get(0));
       return;
     }
     if (!isSameIncarnationBatch(batch)) {
-      for (WorkerDecision decision : batch) {
-        applyDecision(decision);
+      for (LiveDecision decision : batch) {
+        applyTask(decision);
       }
       return;
     }
 
     // Fold against the same liveness rule grant() applies so a dead incarnation's stamp cannot
     // suppress decisions from the replacement incarnation.
-    WorkerDecision hot = null;
-    WorkerDecision cool = null;
-    DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).cacheKey());
-    for (WorkerDecision candidate : batch) {
-      if (VersionGuard.shouldSkipForWorker(effective, candidate.stamp())) {
-        notifySkipped(candidate, DecisionSkipReason.VERSION_STALE);
+    LiveDecision hot = null;
+    LiveDecision cool = null;
+    DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).decision().cacheKey());
+    for (LiveDecision candidate : batch) {
+      if (VersionGuard.shouldSkipForWorker(effective, candidate.decision().stamp())) {
+        notifySkipped(candidate.decision(), DecisionSkipReason.VERSION_STALE);
         continue;
       }
-      if (candidate.isHot()) {
+      if (candidate.decision().isHot()) {
         if (hot != null) {
-          notifySkipped(hot, DecisionSkipReason.COVERED_BY_NEWER_DECISION);
+          notifySkipped(hot.decision(), DecisionSkipReason.COVERED_BY_NEWER_DECISION);
         }
         hot = candidate;
       } else {
         // A newer COOL supersedes both any preceding HOT and any earlier COOL in this batch.
         if (hot != null) {
-          notifySkipped(hot, DecisionSkipReason.COVERED_BY_NEWER_DECISION);
+          notifySkipped(hot.decision(), DecisionSkipReason.COVERED_BY_NEWER_DECISION);
           hot = null;
         }
         if (cool != null) {
-          notifySkipped(cool, DecisionSkipReason.COVERED_BY_NEWER_DECISION);
+          notifySkipped(cool.decision(), DecisionSkipReason.COVERED_BY_NEWER_DECISION);
         }
         cool = candidate;
       }
-      effective = candidate.stamp();
+      effective = candidate.decision().stamp();
     }
     if (cool != null) {
-      applyDecision(cool);
+      applyTask(cool);
     }
     if (hot != null) {
-      applyDecision(hot);
+      applyTask(hot);
     }
   }
 
@@ -342,7 +342,7 @@ public class WorkerListener {
    */
   private void applyTask(DispatchTask task) {
     if (task instanceof LiveDecision live) {
-      applyDecision(live.decision());
+      applyDecision(live.decision(), live.fromSnapshot());
     } else {
       applySnapshotRevoke((SnapshotRevoke) task);
     }
@@ -355,7 +355,7 @@ public class WorkerListener {
    *
    * @param decision the decision to apply
    */
-  private void applyDecision(WorkerDecision decision) {
+  private void applyDecision(WorkerDecision decision, boolean fromSnapshot) {
     try {
       HeatDirectory.LeaseOutcome result = decision.isHot()
         ? heatDirectory.grant(decision)
@@ -373,12 +373,12 @@ public class WorkerListener {
           notifyCool(endedLease, endReason);
         }
 
-        invokeHandler(decision, result.newlyHot());
+        invokeHandler(decision, result.newlyHot(), result.grantedLease(), endedLease, endReason, fromSnapshot);
         if (!listeners.isEmpty()) {
           fireListeners("onHot", decision.cacheKey(), listener -> listener.onHot(decision, result.newlyHot()));
         }
       } else {
-        invokeHandler(decision, false);
+        invokeHandler(decision, false, null, endedLease, endReason, fromSnapshot);
         if (endedLease != null && endReason != null) {
           notifyCool(endedLease, endReason);
         }
@@ -414,7 +414,7 @@ public class WorkerListener {
         lease.key(),
         new DecisionStamp(lease.stamp().decisionVersion(), revoke.workerId(), revoke.epoch(), DecisionKind.COOL)
       );
-      invokeHandler(cool, false);
+      invokeHandler(cool, false, null, lease, HeatLease.EndReason.COOL, false);
       notifyCool(lease, HeatLease.EndReason.COOL);
     } catch (Exception e) {
       log.warn("Error reconciling a snapshot-absent lease: {}", revoke, e);
@@ -452,15 +452,15 @@ public class WorkerListener {
    * batch mixing both incarnations of one node carries two incomparable version spaces. Such a batch
    * runs verbatim, leaving each decision to the lease table's incarnation and version guards.
    */
-  private static boolean isSameIncarnationBatch(List<WorkerDecision> batch) {
-    DecisionStamp first = batch.get(0).stamp();
+  private static boolean isSameIncarnationBatch(List<LiveDecision> batch) {
+    DecisionStamp first = batch.get(0).decision().stamp();
     String nodeId = first.decisionNodeId();
     if (nodeId == null || nodeId.isBlank()) {
       return false;
     }
     long epoch = first.decisionEpoch();
     for (int i = 1; i < batch.size(); i++) {
-      DecisionStamp stamp = batch.get(i).stamp();
+      DecisionStamp stamp = batch.get(i).decision().stamp();
       if (!nodeId.equals(stamp.decisionNodeId()) || stamp.decisionEpoch() != epoch) {
         return false;
       }
@@ -474,9 +474,16 @@ public class WorkerListener {
    * observes the HOT or COOL state that the decision just established; a throwing handler is
    * logged and swallowed rather than aborting notification of the other listeners.
    */
-  private void invokeHandler(WorkerDecision decision, boolean newlyHot) {
+  private void invokeHandler(
+    WorkerDecision decision,
+    boolean newlyHot,
+    @Nullable HeatLease grantedLease,
+    @Nullable HeatLease endedLease,
+    HeatLease.@Nullable EndReason endReason,
+    boolean fromSnapshot
+  ) {
     try {
-      HotKeyContext context = contexts.create(decision, newlyHot);
+      HotKeyContext context = contexts.create(decision, newlyHot, grantedLease, endedLease, endReason, fromSnapshot);
       if (decision.isHot()) {
         handler.onHot(context);
       } else {
@@ -530,7 +537,7 @@ public class WorkerListener {
         entry.key(),
         new DecisionStamp(entry.version(), chunk.workerId(), chunk.epoch(), DecisionKind.HOT)
       );
-      if (!dispatcher.submitControl(entry.key(), new LiveDecision(decision))) {
+      if (!dispatcher.submitControl(entry.key(), new LiveDecision(decision, true), true)) {
         log.debug(
           "Snapshot grant refused by the dispatcher, leaving key cold until the next decision: key={}, worker={}",
           entry.key(),
@@ -620,7 +627,7 @@ public class WorkerListener {
    *
    * @param decision the decoded decision
    */
-  private record LiveDecision(WorkerDecision decision) implements DispatchTask {}
+  private record LiveDecision(WorkerDecision decision, boolean fromSnapshot) implements DispatchTask {}
 
   /**
    * A key a complete snapshot did not list, to be ended if it is still the lease that snapshot

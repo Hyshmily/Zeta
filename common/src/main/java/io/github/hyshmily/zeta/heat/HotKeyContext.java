@@ -16,9 +16,10 @@
 package io.github.hyshmily.zeta.heat;
 
 import io.github.hyshmily.zeta.cache.EntryView;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
+import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
-import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import org.jspecify.annotations.Nullable;
 
@@ -34,12 +35,16 @@ import org.jspecify.annotations.Nullable;
  * <p><b>What it cannot do.</b> The context has no write handle: it cannot put, evict or rewrite a
  * TTL, and no operation records an access, so a background load or a renewal never manufactures
  * heat on the node that spent it. Every action re-checks the namespace policy itself; a caller
- * cannot bypass a {@code keepWarm = OFF} declaration through this interface.
+ * cannot bypass a {@code keepWarm = OFF} declaration through this interface. It also exposes no raw
+ * {@link CacheLoader} for the same reason it exposes no write: a handler that called
+ * {@code loader.reload} directly would block the ordered dispatcher for every other key behind it
+ * and bypass SingleFlight, the limiter, the breaker and the version guard.
  *
  * <p><b>Where the policy lives.</b> Eligibility is answered by the action, not by a companion
- * predicate: {@link #armKeepWarm()} returns whether a task was armed and {@link #prewarmIfAbsent()}
- * completes with whether a value was stored, so a caller branches on the outcome instead of
- * re-deriving the framework's gates and drifting from them.
+ * predicate: every load-returning method completes with a {@link WarmOutcome} that names exactly why
+ * it did or did not store a value, and {@link #armKeepWarm()} returns whether a task was armed, so a
+ * caller branches on the outcome instead of re-deriving the framework's gates and drifting from
+ * them.
  *
  * <p><b>Threading.</b> Every method runs on the decision dispatcher thread (or on the thread that
  * performs the cancellation, for {@link #cancelKeepWarmIfCold()}). The loads are asynchronous and
@@ -48,11 +53,20 @@ import org.jspecify.annotations.Nullable;
 public interface HotKeyContext {
   /**
    * The physical key this decision is about: namespace, delimiter, logical key. Use
-   * {@link #namespace()} for a name comparison instead of parsing this string.
+   * {@link #namespace()} and {@link #rawKey()} instead of parsing this string.
    *
    * @return the physical key
    */
   String key();
+
+  /**
+   * The key body with the namespace and its delimiter stripped: {@code sku-1} for
+   * {@code flash:sku-1}, {@code [J:42]} for {@code users\u0000[J:42]}, and the key itself when it
+   * carries no namespace.
+   *
+   * @return the key body, never {@code null}
+   */
+  String rawKey();
 
   /**
    * The decision that produced this context, as applied: its kind, decision version, epoch and
@@ -71,29 +85,44 @@ public interface HotKeyContext {
    *
    * @return whether this grant is the key's first
    */
-  boolean isNewlyHot();
+  boolean newlyHot();
 
   /**
-   * A snapshot of the resident entry, or {@code null} when none is resident. A resident past its
-   * hard deadline is still returned, with {@code logicallyExpired} set, so a handler can tell
-   * "absent" from "present but unusable"; {@link #hasLiveEntry()} is the servable-only form.
+   * Whether this decision arrived in a connect-time {@code HotSnapshot} rather than as a live
+   * broadcast. A snapshot is the whole hot set at once, so a handler that prewarms should usually
+   * skip it or stagger the work: treating the snapshot as a live burst is what turns a cold start
+   * into a source stampede.
    *
-   * <p>The snapshot is advisory: the entry may change before an action applies. {@code value()} is
-   * the entry's own reference, not a copy — treat it as read-only.
+   * @return whether the decision came from a snapshot
+   */
+  boolean fromSnapshot();
+
+  /**
+   * The live lease this HOT installed, or {@code null} for a COOL and for a HOT the lease table
+   * refused. It carries the owner, epoch and version the grant settled at, and the instant this node
+   * observed it.
    *
-   * @return the entry snapshot, or {@code null}
+   * @return the granted lease, or {@code null}
    */
   @Nullable
-  EntryView currentEntry();
+  HeatLease lease();
 
   /**
-   * Whether a servable entry is resident: present and not past its hard deadline. This is the
-   * precondition for {@link #armKeepWarm()}; a logically expired entry is not live, even though
-   * {@link #currentEntry()} still returns it.
+   * The lease this decision actually ended: the previous owner's lease when a HOT took over a dead
+   * incarnation, or the revoked lease on a COOL. {@code null} when a COOL only wrote its tombstone,
+   * so a handler can tell "a live lease just ended on this node" from "the cluster says cold".
    *
-   * @return whether the key has a live resident
+   * @return the ended lease, or {@code null}
    */
-  boolean hasLiveEntry();
+  @Nullable
+  HeatLease endedLease();
+
+  /**
+   * Why {@link #endedLease()} stopped being hot.
+   *
+   * @return the end reason, or {@code null} when no lease ended
+   */
+  HeatLease.@Nullable EndReason endReason();
 
   /**
    * The logical name of the key's namespace with its encoding delimiter removed, so a TYPED key
@@ -107,21 +136,37 @@ public interface HotKeyContext {
 
   /**
    * Whether this key belongs to {@code namespace}, as {@link #namespace()} reports it. The
-   * null-safe form of {@code namespace().equals(...)}: a key without a namespace answers
-   * {@code false} instead of throwing.
+   * null-safe form of {@code namespace.equals(...)}: a key without a namespace answers
+   * {@code false} instead of throwing, and a blank name can never match a real namespace.
    *
    * @param namespace the logical namespace name, exactly as {@link #namespace()} returns it
-   *                  (non-null, non-blank)
    * @return whether the key's namespace equals {@code namespace}
-   * @throws IllegalArgumentException when {@code namespace} is blank
    */
   default boolean inNamespace(String namespace) {
-    Objects.requireNonNull(namespace, "namespace must not be null");
-    if (namespace.isBlank()) {
-      throw new IllegalArgumentException("namespace must not be blank");
-    }
     return namespace.equals(namespace());
   }
+
+  /**
+   * A snapshot of the resident entry, or {@code null} when none is resident. A resident past its
+   * hard deadline is still returned, with {@code logicallyExpired} set, so a handler can tell
+   * "absent" from "present but unusable"; {@link #hasLiveEntry()} is the servable-only form.
+   *
+   * <p>The snapshot is advisory: the entry may change before an action applies. {@code value()} is
+   * the entry's own reference, not a copy — treat it as read-only.
+   *
+   * @return the entry snapshot, or {@code null}
+   */
+  @Nullable
+  EntryView entry();
+
+  /**
+   * Whether a servable entry is resident: present and not past its hard deadline. This is the
+   * precondition for {@link #armKeepWarm()}; a logically expired entry is not live, even though
+   * {@link #entry()} still returns it.
+   *
+   * @return whether the key has a live resident
+   */
+  boolean hasLiveEntry();
 
   /**
    * Whether this instance's local TopK currently holds the key. Cheap: it reads the local sketch
@@ -152,37 +197,93 @@ public interface HotKeyContext {
   }
 
   /**
-   * Load a missing entry through the namespace's declared loader and static TTL, and store it. The
-   * framework allocates the pre-read stamp, applies the invalidation and version guards, and never
-   * records an access for the load.
+   * Whether a local renewal task is currently armed for this key. A state query, not a policy
+   * judgment: it never arms, re-arms or probes anything.
    *
-   * <p>The call is refused (the future completes with {@code false}) when the key already has a
-   * live resident, the namespace declares no loader, its TTL is dynamic (no static baseline for a
-   * guessed lifetime) or its prewarm trigger does not accept the key. It never arms keep-warm: a
-   * resident key that should be renewed is {@link #armKeepWarm()}'s job.
-   *
-   * @return a future completing with whether a value was stored
+   * @return whether a renewal cycle is waiting for this key
    */
-  CompletableFuture<Boolean> prewarmIfAbsent();
+  boolean isKeepWarmArmed();
 
   /**
-   * Load a missing entry through a caller-supplied warmable loader and store it under the
-   * namespace's static TTL. The namespace's prewarm trigger is deliberately not consulted: a
-   * handler that reaches this method has already decided to spend the load.
+   * The key's effective namespace policy as a read-only projection: the TTL contract, both
+   * triggers, whether a loader exists and whether the global switch is on. One resolution, no
+   * internal type, and no handle to the loader itself.
+   *
+   * @return the effective policy projection
+   */
+  Policy policy();
+
+  /**
+   * Load a missing entry through the namespace's declared loader and static TTL, and store it. The
+   * framework allocates the pre-read stamp, applies the invalidation and version guards, spends the
+   * shared background budget, and never records an access for the load.
+   *
+   * <p>A refusal names its gate in the returned outcome: {@link WarmOutcome#ALREADY_RESIDENT} for a
+   * live resident, {@link WarmOutcome#NO_LOADER} when the namespace declares none,
+   * {@link WarmOutcome#DYNAMIC_TTL} when there is no static lifetime to store under,
+   * {@link WarmOutcome#TRIGGER_REJECTED} when the prewarm trigger does not accept the key, and
+   * {@link WarmOutcome#DISABLED} when the global warm switch is off. It never arms keep-warm: a
+   * resident key that should be renewed is {@link #armKeepWarm()}'s job.
+   *
+   * @return a future completing with the terminal outcome
+   */
+  CompletableFuture<WarmOutcome> prewarm();
+
+  /**
+   * Load a missing entry through a caller-supplied loader and store it under the namespace's static
+   * TTL. The namespace's prewarm trigger is deliberately not consulted: a handler that reaches this
+   * method has already decided to spend the load.
    *
    * <p>The loader must be safe to call without the original invocation (no request-scoped state)
    * and must not block the dispatcher thread. It receives the <b>physical</b> key — namespace,
    * delimiter and logical key ({@code users\u0000u-1}) — not the decoded argument of the original
-   * call, so a loader that needs the logical id must decode it or capture it from the invocation.
-   * The call is refused when the key already has a live resident or the namespace's TTL is dynamic.
+   * call; {@link #rawKey()} is the decoded form when the loader needs it.
    *
-   * <p>A refusal, a loader failure and a circuit-breaker rejection all complete the future with
-   * {@code false}; the future is not the error channel, so a handler needs no exception handling.
+   * <p>Like {@link #prewarm()}, it never arms keep-warm: the store is a prewarm, not a renewal.
    *
    * @param loader the warmable loader; it is invoked with the physical key
-   * @return a future completing with whether a value was stored
+   * @return a future completing with the terminal outcome
    */
-  CompletableFuture<Boolean> prewarmWith(CacheLoader<String, ?> loader);
+  CompletableFuture<WarmOutcome> prewarm(CacheLoader<String, ?> loader);
+
+  /**
+   * Load a missing entry through a caller-supplied loader and store it under explicit TTLs. This is
+   * the form a dynamic-TTL namespace needs: its namespace contract has no static lifetime, so the
+   * caller supplies the one it knows from the invocation that produced the value.
+   *
+   * <p>The durations use the resolved vocabulary, not the declaration one: the hard TTL must be
+   * positive (or {@link Long#MAX_VALUE} for permanent) and the soft TTL is {@code 0} (disabled) or
+   * positive. Both are validated before the load is submitted, so an invalid argument fails without
+   * querying the source.
+   *
+   * <p>Like {@link #prewarm()}, it never arms keep-warm: the store is a prewarm, not a renewal.
+   *
+   * @param loader    the warmable loader; it is invoked with the physical key
+   * @param hardTtlMs the hard lifetime to store the prewarmed value with (positive)
+   * @param softTtlMs the soft lifetime to store it with ({@code 0} disables the soft window)
+   * @return a future completing with the terminal outcome
+   * @throws IllegalArgumentException when {@code hardTtlMs} is not a resolved hard duration or
+   *                                  {@code softTtlMs} is negative or unencodable
+   */
+  CompletableFuture<WarmOutcome> prewarm(CacheLoader<String, ?> loader, long hardTtlMs, long softTtlMs);
+
+  /**
+   * Reload the resident entry through the namespace's loader and re-arm both of its declared
+   * lifetimes, immediately instead of waiting for the renewal scheduler.
+   *
+   * @return a future completing with the terminal outcome ({@link WarmOutcome#ABSENT_OR_EXPIRED}
+   *         when nothing is resident)
+   */
+  CompletableFuture<WarmOutcome> renew();
+
+  /**
+   * Reload the resident entry through {@code loader} and re-arm both of its declared lifetimes. The
+   * loader receives the physical key, exactly as {@link #prewarm(CacheLoader)} documents.
+   *
+   * @param loader the loader to reload through
+   * @return a future completing with the terminal outcome
+   */
+  CompletableFuture<WarmOutcome> renew(CacheLoader<String, ?> loader);
 
   /**
    * Arm this key's local renewal when it is resident, the namespace has a loader, and its
@@ -211,4 +312,15 @@ public interface HotKeyContext {
    * disable renewal for a key; that is {@code keepWarm = OFF} or the runtime warm switch.
    */
   void cancelKeepWarmIfCold();
+
+  /**
+   * A key's effective warming policy, projected for a handler.
+   *
+   * @param ttl         the resolved TTL contract (static values, possibly marked dynamic)
+   * @param prewarm     the effective prewarm trigger
+   * @param keepWarm    the effective keep-warm trigger
+   * @param hasLoader   whether the namespace declares a background loader
+   * @param warmEnabled whether the global warm switch is on
+   */
+  record Policy(TtlContract ttl, HeatTrigger prewarm, HeatTrigger keepWarm, boolean hasLoader, boolean warmEnabled) {}
 }

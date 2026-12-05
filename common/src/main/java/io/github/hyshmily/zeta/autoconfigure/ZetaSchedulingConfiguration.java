@@ -18,8 +18,10 @@ package io.github.hyshmily.zeta.autoconfigure;
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
+import io.github.hyshmily.zeta.heat.HeatDirectory;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
+import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.util.Internal;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -82,6 +84,8 @@ public class ZetaSchedulingConfiguration {
   private static final int SAMPLE_LIMIT = 20;
 
   private final @Nullable Cache<String, CacheEntry> l1Cache;
+  private final @Nullable HeatDirectory heatDirectory;
+  private final @Nullable KeepWarm keepWarm;
   private final ScheduledExecutorService scheduler;
   private final List<TopK> topKInstances;
 
@@ -91,11 +95,15 @@ public class ZetaSchedulingConfiguration {
   public ZetaSchedulingConfiguration(
     List<TopK> topKInstances,
     @Qualifier("hotKeyScheduler") ScheduledExecutorService scheduler,
-    ObjectProvider<Cache<String, CacheEntry>> l1CacheProvider
+    ObjectProvider<Cache<String, CacheEntry>> l1CacheProvider,
+    ObjectProvider<HeatDirectory> heatDirectoryProvider,
+    ObjectProvider<KeepWarm> keepWarmProvider
   ) {
     this.scheduler = scheduler;
     this.topKInstances = topKInstances;
     this.l1Cache = l1CacheProvider.getIfAvailable();
+    this.heatDirectory = heatDirectoryProvider.getIfAvailable();
+    this.keepWarm = keepWarmProvider.getIfAvailable();
   }
 
   @PostConstruct
@@ -104,9 +112,12 @@ public class ZetaSchedulingConfiguration {
       scheduleGuarded("cleanHotKeys", this::cleanHotKeys, HOT_KEY_DECAY_INTERVAL_SECONDS);
       scheduleGuarded("drainExpelled", this::drainExpelled, EXPEL_DRAIN_INTERVAL_SECONDS);
     }
-    if (l1Cache != null) {
-      Cache<String, CacheEntry> cache = l1Cache;
-      scheduleGuarded("cleanUpExpiredEntries", () -> cleanUpExpiredEntries(cache), L1_CLEANUP_INTERVAL_SECONDS);
+    if (l1Cache != null || heatDirectory != null || keepWarm != null) {
+      // One 5 s maintenance tick owns every bounded structure that cannot reclaim itself: L1's
+      // expired entries, the lease table's dead-incarnation leases and expired COOL tombstones, and
+      // the renewal scheduler's exhausted placeholders. Splitting them into separate ticks would
+      // wake the same pooled thread several times per interval for a handful of reads each.
+      scheduleGuarded("cleanUpMaintenance", this::maintain, L1_CLEANUP_INTERVAL_SECONDS);
     }
   }
 
@@ -200,6 +211,31 @@ public class ZetaSchedulingConfiguration {
         String.join(",", sampleKeys),
         totalDrained > sampleKeys.size() ? "..." : ""
       );
+    }
+  }
+
+  /**
+   * Runs the periodic maintenance of every self-bounding structure this configuration owns.
+   *
+   * <p>A HOT cluster lease never expires on its own, so without this pass the leases of a dead or
+   * restarted Worker outlive the Worker: they keep occupying {@code maxClusterLeases} until some key
+   * happens to be queried again, and the table finally evicts a healthy Worker's live lease to make
+   * room — leaking that key's {@code onCool} and its renewal. The renewal scheduler's exhausted
+   * placeholders need the same periodic look: they are only reachable by a newer version or by this
+   * pass, and a key that stops being read otherwise pins one.
+   */
+  void maintain() {
+    Cache<String, CacheEntry> cache = l1Cache;
+    if (cache != null) {
+      cleanUpExpiredEntries(cache);
+    }
+    HeatDirectory leases = heatDirectory;
+    if (leases != null) {
+      leases.cleanUp();
+    }
+    KeepWarm scheduler = keepWarm;
+    if (scheduler != null) {
+      scheduler.cleanUp();
     }
   }
 

@@ -23,6 +23,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.exception.ZetaModeException;
+import io.github.hyshmily.zeta.heat.HeatLease;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.model.ZetaCacheStats;
 import io.github.hyshmily.zeta.policy.ResolvedNamespacePolicy;
@@ -867,6 +868,22 @@ public interface Zeta {
      * @throws ZetaModeException when no cache is available (Worker-only mode)
      */
     boolean isHotKey(String cacheKey);
+
+    /**
+     * The live cluster lease governing {@code key}: its owner, epoch, decision version and the
+     * instant this node observed the grant — or {@code null} when the key is cold here, holds only a
+     * COOL tombstone, or this deployment has no Worker plane.
+     *
+     * <p>A read-only projection for operators and audits. It records no access, prunes nothing and
+     * never grants heat, so it is safe to call from an actuator endpoint or a dashboard on a request
+     * path.
+     *
+     * @param cacheKey the key to inspect
+     * @return the live HOT lease, or {@code null}
+     * @throws ZetaModeException when no cache is available (Worker-only mode)
+     */
+    @Nullable
+    HeatLease clusterLease(String cacheKey);
 
     /**
      * Read-only snapshot of the top {@code limit} local hot keys, ordered by

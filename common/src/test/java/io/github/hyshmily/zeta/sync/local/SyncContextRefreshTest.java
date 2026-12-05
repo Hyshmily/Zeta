@@ -53,7 +53,7 @@ import org.junit.jupiter.api.Test;
 
 /** Pins the peer-REFRESH isolation, cold-key gate, reload choice, dynamic-TTL refusal and
  * the admission actions that must not leave a stale entry behind. */
-class DefaultSyncContextRefreshTest {
+class SyncContextRefreshTest {
 
   private static final String NAMESPACE = "users\u0000";
   private static final String KEY = NAMESPACE + "u-1";
@@ -82,7 +82,7 @@ class DefaultSyncContextRefreshTest {
   void aColdRefreshOutsideThePrewarmTrigger_shouldNotTouchTheLoader() {
     CacheLoader<String, Object> loader = mock(CacheLoader.class);
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refresh(1L), new SyncPolicy() {});
 
@@ -97,7 +97,7 @@ class DefaultSyncContextRefreshTest {
     when(detector.contains(KEY)).thenReturn(true);
     CacheLoader<String, Object> loader = mock(CacheLoader.class);
     policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, loader);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refresh(1L), new SyncPolicy() {});
 
@@ -111,7 +111,7 @@ class DefaultSyncContextRefreshTest {
     when(detector.contains(KEY)).thenReturn(true);
     CountingLoader loader = new CountingLoader("fresh");
     policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, loader);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refresh(1L), new SyncPolicy() {});
 
@@ -126,7 +126,7 @@ class DefaultSyncContextRefreshTest {
     resident("old");
     CountingLoader loader = new CountingLoader("new");
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refresh(2L), new SyncPolicy() {});
 
@@ -142,7 +142,7 @@ class DefaultSyncContextRefreshTest {
       throw new IllegalStateException("source down");
     };
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refresh(2L), new SyncPolicy() {});
 
@@ -154,7 +154,7 @@ class DefaultSyncContextRefreshTest {
   void aRefreshLoaderMiss_shouldReportValueNotFound() {
     resident("old");
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, key -> null);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refresh(2L), new SyncPolicy() {});
 
@@ -177,7 +177,7 @@ class DefaultSyncContextRefreshTest {
       }
     };
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refresh(2L), new SyncPolicy() {});
 
@@ -188,7 +188,7 @@ class DefaultSyncContextRefreshTest {
   @Test
   void anInvalidateAdmittedAsInvalidateLocal_shouldStillEvict() {
     resident("old");
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(
       invalidate(2L),
@@ -212,7 +212,7 @@ class DefaultSyncContextRefreshTest {
     Executor rejecting = command -> {
       throw new RejectedExecutionException("saturated");
     };
-    DefaultSyncContext context = context(rejecting);
+    SyncContext context = context(rejecting);
 
     context.apply(refresh(1L), new SyncPolicy() {});
 
@@ -240,7 +240,7 @@ class DefaultSyncContextRefreshTest {
   @Test
   void aColdRefreshIntoADynamicTtlNamespace_shouldRefuseToInventTheDefaultTtl() {
     policies.registerAnnotatedNamespace(NAMESPACE, 0L, 0L, true, null, null);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
     SyncEvent message = new SyncEvent(0L, KEY, SyncType.REFRESH, 1L);
 
     context.apply(new Batch.Value(message, List.of(), null), new SyncPolicy() {});
@@ -255,7 +255,7 @@ class DefaultSyncContextRefreshTest {
     CountingLoader loader = new CountingLoader("new");
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
     List<Runnable> queued = new ArrayList<>();
-    DefaultSyncContext context = context(queued::add);
+    SyncContext context = context(queued::add);
 
     context.apply(refresh(2L), new SyncPolicy() {});
     assertThat(queued).hasSize(1);
@@ -279,7 +279,7 @@ class DefaultSyncContextRefreshTest {
   void aCoveredInvalidateAbsorbedWhileTheRefreshSettlesStillHardRemovesTheResident() {
     hotResident("old");
     List<Runnable> queued = new ArrayList<>();
-    DefaultSyncContext[] holder = new DefaultSyncContext[1];
+    SyncContext[] holder = new SyncContext[1];
     CacheLoader<String, Object> loader = new CacheLoader<>() {
       @Override
       public Object load(String key) {
@@ -295,7 +295,7 @@ class DefaultSyncContextRefreshTest {
       }
     };
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
-    DefaultSyncContext context = context(queued::add);
+    SyncContext context = context(queued::add);
     holder[0] = context;
 
     context.apply(refresh(10L), new SyncPolicy() {});
@@ -316,7 +316,7 @@ class DefaultSyncContextRefreshTest {
     softExpireResident();
     // The earlier soft-expire recorded a tombstone above both messages of the batch.
     lifecycle.recordInvalidation(KEY, 12L);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refreshWithCoveredInvalidate(11L, 10L), new SyncPolicy() {});
 
@@ -332,7 +332,7 @@ class DefaultSyncContextRefreshTest {
   void aSupersededRefreshDeclinedByThePolicyMustNotEvictTheResident() {
     resident("old");
     List<Runnable> queued = new ArrayList<>();
-    DefaultSyncContext[] holder = new DefaultSyncContext[1];
+    SyncContext[] holder = new SyncContext[1];
     AtomicInteger reloads = new AtomicInteger();
     CacheLoader<String, Object> loader = new CacheLoader<>() {
       @Override
@@ -346,7 +346,7 @@ class DefaultSyncContextRefreshTest {
       }
     };
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
-    DefaultSyncContext context = context(queued::add);
+    SyncContext context = context(queued::add);
     holder[0] = context;
 
     context.apply(
@@ -448,7 +448,7 @@ class DefaultSyncContextRefreshTest {
     List<Runnable> queued = new ArrayList<>();
     AtomicInteger reloads = new AtomicInteger();
     AtomicInteger loads = new AtomicInteger();
-    DefaultSyncContext[] holder = new DefaultSyncContext[1];
+    SyncContext[] holder = new SyncContext[1];
     CacheLoader<String, Object> loader = new CacheLoader<>() {
       @Override
       public Object load(String key) {
@@ -467,7 +467,7 @@ class DefaultSyncContextRefreshTest {
       }
     };
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
-    DefaultSyncContext context = context(queued::add);
+    SyncContext context = context(queued::add);
     holder[0] = context;
 
     context.apply(refresh(25L, 20L), new SyncPolicy() {});
@@ -488,7 +488,7 @@ class DefaultSyncContextRefreshTest {
   void anEvictionForAnAlreadyCoveredStampMustNotDropTheFlight() {
     lifecycle.recordInvalidation(KEY, 100L);
     SingleFlight singleFlight = mock(SingleFlight.class);
-    DefaultSyncContext context = context(Runnable::run, null, singleFlight);
+    SyncContext context = context(Runnable::run, null, singleFlight);
 
     context.fallbackEvict(new SyncEvent(0L, KEY, SyncType.INVALIDATE, 90L));
 
@@ -500,7 +500,7 @@ class DefaultSyncContextRefreshTest {
   @Test
   void aLateInvalidateUnderAnExistingTombstoneShouldBeReportedAsCovered() {
     lifecycle.recordInvalidation(KEY, 100L);
-    DefaultSyncContext context = context(Runnable::run, null, mock(SingleFlight.class));
+    SyncContext context = context(Runnable::run, null, mock(SingleFlight.class));
 
     context.apply(invalidate(90L), new SyncPolicy() {});
 
@@ -518,7 +518,7 @@ class DefaultSyncContextRefreshTest {
     resident("old");
     CountingLoader loader = new CountingLoader("new");
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
-    DefaultSyncContext context = context(Runnable::run);
+    SyncContext context = context(Runnable::run);
 
     context.apply(refreshWithCoveredInvalidate(2L, 5L), new SyncPolicy() {});
 
@@ -556,15 +556,15 @@ class DefaultSyncContextRefreshTest {
         skips.add(reason);
       }
     };
-    DefaultSyncContext context = new DefaultSyncContext(
+    SyncContext context = new SyncContext(
       table,
-      null,
       lifecycle,
       List.of(hook),
       null,
       Runnable::run,
       Runnable::run,
       defaultReloader(),
+      null,
       null,
       heatView,
       null,
@@ -580,15 +580,15 @@ class DefaultSyncContextRefreshTest {
     assertThat(table.getIfPresent(KEY)).isNull();
   }
 
-  private DefaultSyncContext context(Executor refreshExecutor) {
+  private SyncContext context(Executor refreshExecutor) {
     return context(refreshExecutor, null, null);
   }
 
-  private DefaultSyncContext context(Executor refreshExecutor, WarmScheduler scheduler) {
+  private SyncContext context(Executor refreshExecutor, WarmScheduler scheduler) {
     return context(refreshExecutor, scheduler, null);
   }
 
-  private DefaultSyncContext context(Executor refreshExecutor, BackgroundReloader reloader) {
+  private SyncContext context(Executor refreshExecutor, BackgroundReloader reloader) {
     return context(refreshExecutor, reloader, null, null);
   }
 
@@ -601,11 +601,11 @@ class DefaultSyncContextRefreshTest {
     return new BackgroundReloader(Runnable::run, Runnable::run, 30_000L, registry);
   }
 
-  private DefaultSyncContext context(Executor refreshExecutor, WarmScheduler scheduler, SingleFlight singleFlight) {
+  private SyncContext context(Executor refreshExecutor, WarmScheduler scheduler, SingleFlight singleFlight) {
     return context(refreshExecutor, defaultReloader(), scheduler, singleFlight);
   }
 
-  private DefaultSyncContext context(
+  private SyncContext context(
     Executor refreshExecutor,
     BackgroundReloader reloader,
     WarmScheduler scheduler,
@@ -625,15 +625,15 @@ class DefaultSyncContextRefreshTest {
         skips.add(reason);
       }
     };
-    return new DefaultSyncContext(
+    return new SyncContext(
       table,
-      null,
       lifecycle,
       List.of(hook),
       singleFlight,
       Runnable::run,
       refreshExecutor,
       reloader,
+      null,
       null,
       heatView,
       scheduler,

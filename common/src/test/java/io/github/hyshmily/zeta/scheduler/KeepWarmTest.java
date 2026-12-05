@@ -27,13 +27,15 @@ import static org.mockito.Mockito.when;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
-import io.github.hyshmily.zeta.counter.TideSnapshot;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
+import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.heat.HeatDirectory;
 import io.github.hyshmily.zeta.heat.HeatView;
+import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
@@ -49,6 +51,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -63,6 +66,7 @@ class KeepWarmTest {
   private static final String NODE = "worker-1";
 
   private Cache<String, CacheEntry> cache;
+  private HotKeyCache hotKeyCache;
   private HotKeyDetector detector;
   private HeatDirectory cluster;
   private CountingRefresher refresher;
@@ -81,6 +85,7 @@ class KeepWarmTest {
     props.getWarm().getKeepWarm().setLeadMaxMs(1_000L);
 
     cache = Caffeine.newBuilder().build();
+    hotKeyCache = mock(HotKeyCache.class);
     detector = mock(HotKeyDetector.class);
     cluster = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
     NamespacePolicyRegistry policies = new NamespacePolicyRegistry(props, null);
@@ -99,6 +104,7 @@ class KeepWarmTest {
 
     keepWarm = new KeepWarm(
       cache,
+      hotKeyCache,
       new HeatView(cluster, detector),
       policies,
       refresher,
@@ -131,6 +137,7 @@ class KeepWarmTest {
     });
     KeepWarm shortSoft = new KeepWarm(
       cache,
+      hotKeyCache,
       new HeatView(cluster, detector),
       policies,
       refresher,
@@ -243,6 +250,7 @@ class KeepWarmTest {
     });
     keepWarm = new KeepWarm(
       cache,
+      hotKeyCache,
       new HeatView(cluster, detector),
       policies,
       refresher,
@@ -345,6 +353,37 @@ class KeepWarmTest {
     assertThat(keepWarm.scheduleIfEligible("other\u0000k", entry, WarmSignal.HEAT)).isFalse();
   }
 
+  /**
+   * A local admission spends its prewarm budget on an absent key, and the store it lands is read
+   * evidence: the task must be armed on completion, because {@code warmAsync} no longer offers the
+   * store itself (a prewarm never arms).
+   */
+  @Test
+  void onLocalAdmitted_shouldArmTheResidentThePrewarmInstalled() {
+    NamespacePolicyRegistry policies = new NamespacePolicyRegistry(props, null);
+    policies.registerProgrammaticNamespace("users\u0000", HeatTrigger.LOCAL, HeatTrigger.LOCAL, key -> "renewed");
+    when(detector.contains(KEY)).thenReturn(true);
+    CompletableFuture<WarmOutcome> prewarm = new CompletableFuture<>();
+    when(hotKeyCache.warmAsync(any(String.class), any(), anyLong(), anyLong())).thenReturn(prewarm);
+    KeepWarm local = new KeepWarm(
+      cache,
+      hotKeyCache,
+      new HeatView(cluster, detector),
+      policies,
+      refresher,
+      scheduler,
+      new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
+      new TtlPolicy(props),
+      props
+    );
+
+    local.onLocalAdmitted(KEY);
+    cache.put(KEY, entry);
+    prewarm.complete(WarmOutcome.STORED);
+
+    assertThat(local.isArmed(KEY)).isTrue();
+  }
+
   @Test
   void aVersionThatCannotBeRenewed_shouldDropTheOldTask() {
     grantClusterLease();
@@ -417,10 +456,19 @@ class KeepWarmTest {
     }
 
     @Override
-    public void triggerBackgroundRefresh(String cacheKey, Supplier<VersionedValue> reader, long softTtlMs) {}
+    public void triggerBackgroundRefresh(
+      String cacheKey,
+      Supplier<VersionedValue> reader,
+      Predicate<Object> admission,
+      long softTtlMs
+    ) {}
 
     @Override
-    public CompletableFuture<RenewOutcome> renewHard(String cacheKey, Supplier<VersionedValue> reader) {
+    public CompletableFuture<RenewOutcome> renewHard(
+      String cacheKey,
+      Supplier<VersionedValue> reader,
+      Predicate<Object> admission
+    ) {
       renewals++;
       if (manual) {
         pending = new CompletableFuture<>();
@@ -433,6 +481,9 @@ class KeepWarmTest {
     }
 
     @Override
+    public void markSuperseded(String cacheKey) {}
+
+    @Override
     public Semaphore getRefreshLimiter() {
       return limiter;
     }
@@ -442,5 +493,4 @@ class KeepWarmTest {
   private static TideSnapshot reads(String key) {
     return new TideSnapshot(new String[] { key }, new long[] { 1L }, 1, 1L, 500L);
   }
-
 }

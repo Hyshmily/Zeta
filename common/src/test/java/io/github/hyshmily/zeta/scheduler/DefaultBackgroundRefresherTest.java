@@ -49,6 +49,7 @@ import org.junit.jupiter.api.Test;
 class DefaultBackgroundRefresherTest {
 
   private static final String KEY = "users\u0000[J:42]";
+  private static final java.util.function.Predicate<Object> ACCEPT_ALL = value -> true;
 
   private Cache<String, CacheEntry> cache;
   private Queue<Runnable> submitted;
@@ -80,9 +81,9 @@ class DefaultBackgroundRefresherTest {
 
   @Test
   void renewHard_shouldUpgradeAnInFlightSoftRefresh() {
-    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), 30_000L);
+    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL, 30_000L);
 
-    var renewal = refresher.renewHard(KEY, () -> new VersionedValue("hard", 3L));
+    var renewal = refresher.renewHard(KEY, () -> new VersionedValue("hard", 3L), ACCEPT_ALL);
     runSubmitted();
 
     assertThat(renewal.join()).isInstanceOf(BackgroundRefresher.RenewOutcome.Applied.class);
@@ -103,13 +104,13 @@ class DefaultBackgroundRefresherTest {
     );
     long hardExpireAtMs = cache.getIfPresent(KEY).getHardExpireAtMs();
 
-    gated.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), 30_000L);
+    gated.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL, 30_000L);
     Runnable task = submitted.poll();
     Thread soft = new Thread(task);
     soft.start();
     assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
 
-    var renewal = gated.renewHard(KEY, () -> new VersionedValue("hard", 3L));
+    var renewal = gated.renewHard(KEY, () -> new VersionedValue("hard", 3L), ACCEPT_ALL);
 
     // The soft settlement owns the ticket; the renewal's future must not complete before that
     // write-back lands, or its caller would reschedule from the pre-refresh entry.
@@ -131,7 +132,7 @@ class DefaultBackgroundRefresherTest {
       EntryDraft.blank(ttlPolicy).value("old").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(deadline).build()
     );
 
-    var renewal = refresher.renewHard(KEY, () -> new VersionedValue("fresh", 1L));
+    var renewal = refresher.renewHard(KEY, () -> new VersionedValue("fresh", 1L), ACCEPT_ALL);
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
     // The source outlives the deadline, exactly when the renewal is the last line of defence.
@@ -152,7 +153,7 @@ class DefaultBackgroundRefresherTest {
       EntryDraft.blank(ttlPolicy).value("old").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(deadline).build()
     );
 
-    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 1L), 30_000L);
+    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 1L), ACCEPT_ALL, 30_000L);
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
     sleepPast(deadline);
@@ -165,7 +166,7 @@ class DefaultBackgroundRefresherTest {
 
   @Test
   void softRefresh_shouldNotRebuildAnEvictedResident() {
-    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), 30_000L);
+    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL, 30_000L);
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
 
@@ -179,7 +180,7 @@ class DefaultBackgroundRefresherTest {
   void renewHard_shouldNotSpendAPermitOnAnAbsentResident() {
     cache.invalidate(KEY);
 
-    var renewal = refresher.renewHard(KEY, () -> new VersionedValue("fresh", 1L));
+    var renewal = refresher.renewHard(KEY, () -> new VersionedValue("fresh", 1L), ACCEPT_ALL);
 
     assertThat(renewal.join()).isSameAs(BackgroundRefresher.RenewOutcome.Skipped.ABSENT_OR_EXPIRED);
     assertThat(refresher.getRefreshLimiter().availablePermits()).isEqualTo(1);
@@ -190,7 +191,7 @@ class DefaultBackgroundRefresherTest {
   void renewHard_shouldReportTheLoaderFailureUnwrapped() {
     var renewal = refresher.renewHard(KEY, () -> {
       throw new IllegalStateException("boom");
-    });
+    }, ACCEPT_ALL);
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
     task.run();
@@ -219,6 +220,7 @@ class DefaultBackgroundRefresherTest {
       () -> {
         throw new IllegalStateException("source down");
       },
+      ACCEPT_ALL,
       30_000L
     );
     runSubmitted();
@@ -240,6 +242,7 @@ class DefaultBackgroundRefresherTest {
       () -> {
         throw new IllegalStateException("source down");
       },
+      ACCEPT_ALL,
       30_000L
     );
     Runnable task = submitted.poll();
@@ -262,7 +265,7 @@ class DefaultBackgroundRefresherTest {
     BackgroundReloader guarded = new BackgroundReloader(submitted::add, Runnable::run, 30_000L, denyAllBreakers());
     DefaultBackgroundRefresher gated = new DefaultBackgroundRefresher(cache, guarded, lifecycle, 1);
 
-    var renewal = gated.renewHard(KEY, () -> new VersionedValue("fresh", 2L));
+    var renewal = gated.renewHard(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL);
 
     assertThat(renewal.join()).isSameAs(BackgroundRefresher.RenewOutcome.Skipped.BREAKER_OPEN);
     assertThat(submitted).isEmpty();
@@ -312,7 +315,7 @@ class DefaultBackgroundRefresherTest {
       EntryDraft.blank(ttlPolicy).value("old").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(deadline).build()
     );
 
-    var renewal = gated.renewHard(KEY, () -> new VersionedValue("fresh", 2L));
+    var renewal = gated.renewHard(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL);
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
 
@@ -334,7 +337,7 @@ class DefaultBackgroundRefresherTest {
    */
   @Test
   void renewHard_shouldNotRebuildAnEvictedResident() {
-    var renewal = refresher.renewHard(KEY, () -> new VersionedValue("fresh", 2L));
+    var renewal = refresher.renewHard(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL);
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
 

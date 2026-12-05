@@ -153,7 +153,7 @@ class CoolingSchedulerTest {
     RuleBinding lowBinding = binding(low);
     registry = new HotKeyRegistry(4, metrics, new AtomicLong(), (key, now) -> 0, wheels);
     dispatcher = mock(DecisionDispatcher.class);
-    doThrow(new AssertionError("poisoned submission")).doReturn(false).when(dispatcher).submit(any(ZetaDecision.class));
+    doThrow(new AssertionError("poisoned submission")).doNothing().when(dispatcher).submit(any(ZetaDecision.class));
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
     scheduler.start();
 

@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.cache;
 
 import static io.github.hyshmily.zeta.constants.ZetaConstants.TOPK_INCR;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
@@ -55,7 +56,7 @@ class AccessCounterRecordTest {
   }
 
   @Test
-  void readPathNoReportBuffersLocallyAndNotifiesTheObserver() {
+  void readPathNoReportBuffersLocallyUntilTheNextTide() {
     AccessCounter counter = counter();
     ReadObserver observer = mock(ReadObserver.class);
     counter.setReadObserver(observer);
@@ -65,7 +66,16 @@ class AccessCounterRecordTest {
     verify(detector, never()).addDirect(anyString(), anyLong());
     assertThat(counter.pendingKeyCount()).isZero();
     verify(reporter, never()).publishDirect(anyMap());
-    verify(observer).onRead(eq("k"), anyLong());
+    // The read thread pays no observer work: the excluded key is its own batch on the next tide.
+    verify(observer, never()).onReads(any(), anyLong());
+
+    counter.onTide(io.github.hyshmily.zeta.counter.TideSnapshot.empty(50L));
+
+    org.mockito.ArgumentCaptor<io.github.hyshmily.zeta.counter.TideSnapshot> reads =
+      org.mockito.ArgumentCaptor.forClass(io.github.hyshmily.zeta.counter.TideSnapshot.class);
+    verify(observer).onReads(reads.capture(), anyLong());
+    assertThat(reads.getValue().keys()).containsExactly("k");
+    assertThat(reads.getValue().counts()).containsExactly(1L);
   }
 
   /** The buffered detection leg reaches the sketch on the next tide, not on the read thread. */

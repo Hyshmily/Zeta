@@ -48,6 +48,7 @@ public final class RuleSet {
   private final HotKeyRule defaultRule;
   private final List<HotKeyRule> rules;
   private final long minHotCount;
+  private final long minPromotableCount;
   private final String hash;
 
   /**
@@ -65,6 +66,7 @@ public final class RuleSet {
     this.defaultRule = defaultRule;
     this.allRules = allOf(this.rules, defaultRule);
     this.minHotCount = floor(this.rules, defaultRule);
+    this.minPromotableCount = lowestHotCount(this.allRules);
     this.hash = fingerprint(canonical(this.allRules));
   }
 
@@ -124,6 +126,19 @@ public final class RuleSet {
    */
   public long minHotCount() {
     return minHotCount;
+  }
+
+  /**
+   * The lowest {@code hotCount} among every rule, {@code EXACT} ones included: the smallest threshold
+   * at which any key can be promoted. This is the bound a structure that folds a key's first access
+   * must be calibrated on, not {@link #minHotCount()}: the floor skips exact rules because they are
+   * indexed and checked before it, so a snapshot whose exact rule promotes on one or two accesses
+   * still reports a floor above them.
+   *
+   * @return the smallest promotion threshold any rule declares
+   */
+  public long minPromotableCount() {
+    return minPromotableCount;
   }
 
   /**
@@ -205,6 +220,14 @@ public final class RuleSet {
       }
     }
     return floor;
+  }
+
+  private static long lowestHotCount(List<HotKeyRule> allRules) {
+    long lowest = Long.MAX_VALUE;
+    for (HotKeyRule rule : allRules) {
+      lowest = Math.min(lowest, rule.hotCount());
+    }
+    return lowest;
   }
 
   private static List<HotKeyRule> allOf(List<HotKeyRule> rules, HotKeyRule defaultRule) {

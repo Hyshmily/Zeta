@@ -37,7 +37,7 @@ class HotKeyHandlerTest {
     HANDLER.onHot(context);
 
     verify(context).armKeepWarm();
-    verify(context, never()).prewarmIfAbsent();
+    verify(context, never()).prewarm();
   }
 
   @Test
@@ -47,7 +47,7 @@ class HotKeyHandlerTest {
 
     HANDLER.onHot(context);
 
-    verify(context).prewarmIfAbsent();
+    verify(context).prewarm();
     verify(context, never()).armKeepWarm();
   }
 
@@ -59,7 +59,7 @@ class HotKeyHandlerTest {
     HANDLER.onHot(context);
 
     verify(context, never()).armKeepWarm();
-    verify(context, never()).prewarmIfAbsent();
+    verify(context, never()).prewarm();
   }
 
   @Test
@@ -71,13 +71,44 @@ class HotKeyHandlerTest {
     HANDLER.onHot(context);
 
     verify(context, never()).armKeepWarm();
-    verify(context, never()).prewarmIfAbsent();
+    verify(context, never()).prewarm();
+  }
+
+  /**
+   * A snapshot repeats the whole hot set at once: loading every key on reconnect is a stampede, but
+   * a resident that was read while disconnected still needs its renewal armed.
+   */
+  @Test
+  @DisplayName("a snapshot grant with a live resident arms the renewal and loads nothing")
+  void aSnapshotGrantWithALiveResidentArmsTheRenewal() {
+    HotKeyContext context = context(true, true, true);
+
+    HANDLER.onHot(context);
+
+    verify(context).armKeepWarm();
+    verify(context, never()).prewarm();
+  }
+
+  @Test
+  @DisplayName("a snapshot grant without a resident loads nothing")
+  void aSnapshotGrantWithoutAResidentLoadsNothing() {
+    HotKeyContext context = context(true, false, true);
+
+    HANDLER.onHot(context);
+
+    verify(context, never()).armKeepWarm();
+    verify(context, never()).prewarm();
   }
 
   private static HotKeyContext context(boolean newlyHot, boolean liveEntry) {
+    return context(newlyHot, liveEntry, false);
+  }
+
+  private static HotKeyContext context(boolean newlyHot, boolean liveEntry, boolean fromSnapshot) {
     HotKeyContext context = mock(HotKeyContext.class);
-    when(context.isNewlyHot()).thenReturn(newlyHot);
+    when(context.newlyHot()).thenReturn(newlyHot);
     when(context.hasLiveEntry()).thenReturn(liveEntry);
+    when(context.fromSnapshot()).thenReturn(fromSnapshot);
     return context;
   }
 }

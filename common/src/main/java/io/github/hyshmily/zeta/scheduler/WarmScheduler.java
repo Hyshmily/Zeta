@@ -35,6 +35,15 @@ public interface WarmScheduler {
   boolean scheduleIfEligible(String cacheKey, CacheEntry entry, WarmSignal signal);
 
   /**
+   * Whether a renewal task is currently armed for the key — a cheap state query for a handler,
+   * not a policy judgment: it answers "is a cycle waiting", never "should one".
+   *
+   * @param cacheKey the physical key
+   * @return {@code true} when the key has an armed renewal task
+   */
+  boolean isArmed(String cacheKey);
+
+  /**
    * Drop any scheduled renewal for the key.
    *
    * @param cacheKey the physical key

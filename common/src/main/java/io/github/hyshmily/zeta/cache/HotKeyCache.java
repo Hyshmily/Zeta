@@ -33,6 +33,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryMutations;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.ReadContext;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.exception.ZetaSuppressedException;
+import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.model.ZetaCacheStats;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
@@ -46,6 +47,7 @@ import io.github.hyshmily.zeta.util.version.VersionGuard;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -61,8 +63,9 @@ import org.jspecify.annotations.Nullable;
  * aware through {@link TransactionSupport}.
  *
  * <p><b>Heat isolation.</b> Hot/cool classification never alters data-plane TTLs or adds bin-lock
- * work to cache hits; the only bridge is offering newly stored entries to {@link WarmScheduler},
- * which reloads values strictly under the caller's declared lifetimes.
+ * work to cache hits; the only bridge is offering newly stored read and write entries to
+ * {@link WarmScheduler}, which reloads values strictly under the caller's declared lifetimes. A
+ * prewarm store is deliberately not offered: it arms no renewal.
  *
  * <p><b>Boundary validation.</b> Callers ({@link Zeta} facade and annotation interceptor) validate
  * keys and resolve TTL overrides before entering this class, so all methods assume non-null,
@@ -349,13 +352,24 @@ public class HotKeyCache {
    * <p>A foreground read that joins this flight as a follower receives the loaded value even when
    * {@link CacheLoader#isCacheable} declines to store it; the refusal only skips the L1 write.
    *
+   * <p><b>A prewarm is a background load and pays the background budget.</b> It shares
+   * {@link BackgroundRefresher#getRefreshLimiter()} with soft refreshes and renewals: without that,
+   * a reconnect snapshot of a few thousand HOT keys submitted one prewarm each and filled the
+   * shared interruptible load pool, starving the foreground reads the pool exists for. A refused
+   * permit answers {@link WarmOutcome#SATURATED} without allocating a flight.
+   *
+   * <p><b>A prewarm never arms keep-warm.</b> The landing store is not offered to the renewal
+   * scheduler: a caller that wants a resident renewed calls {@code HotKeyContext.armKeepWarm()}.
+   * The durations are resolved by the caller; this method assumes a positive hard TTL and a soft TTL
+   * of {@code 0} (disabled) or positive.
+   *
    * @param key     the physical key to warm
    * @param loader  the background cache loader
    * @param hardTtl the namespace's resolved hard TTL in milliseconds
    * @param softTtl the namespace's resolved soft TTL in milliseconds
-   * @return a future completing with {@code true} if a fresh non-expired value is now resident
+   * @return a future completing with the terminal outcome; refusals complete immediately
    */
-  public CompletableFuture<Boolean> warmAsync(
+  public CompletableFuture<WarmOutcome> warmAsync(
     String key,
     CacheLoader<String, Object> loader,
     long hardTtl,
@@ -363,7 +377,11 @@ public class HotKeyCache {
   ) {
     CacheEntry live = caffeineCache.policy().getIfPresentQuietly(key);
     if (ttlPolicy.isLive(live)) {
-      return CompletableFuture.completedFuture(false);
+      return WarmOutcome.ALREADY_RESIDENT.future();
+    }
+    Semaphore limiter = backgroundRefresher.getRefreshLimiter();
+    if (!limiter.tryAcquire()) {
+      return WarmOutcome.SATURATED.future();
     }
     // The reader only loads and stamps; admission belongs to the leader commit. A foreground read
     // may join this flight as a follower, and a value the loader declines to cache must still be
@@ -374,21 +392,82 @@ public class HotKeyCache {
       Object loaded = loader.reload(key);
       return loaded == null ? null : new VersionedValue(loaded, stamp);
     };
-
-    return singleFlight
-      .loadAsync(key, reader, value -> {
-        if (loader.isCacheable(value.value())) {
-          loadCacheEntry(key, hardTtl, softTtl, value, WarmSignal.HEAT);
+    boolean[] declined = { false };
+    boolean[] stored = { false };
+    CompletableFuture<LoaderOutcome<VersionedValue>> flight;
+    try {
+      flight = singleFlight.loadAsync(key, reader, value -> {
+        boolean cacheable = admitsValue(loader, key, value.value());
+        declined[0] = !cacheable;
+        if (cacheable) {
+          stored[0] = loadCacheEntry(key, hardTtl, softTtl, value, null);
         }
-      })
-      .thenApply(outcome -> {
-        if (outcome.status() != LoadStatus.LOADED) {
-          return false;
-        }
-
-        CacheEntry resident = caffeineCache.policy().getIfPresentQuietly(key);
-        return ttlPolicy.isLive(resident);
       });
+    } catch (RuntimeException | Error failure) {
+      // Nothing was submitted, so the permit must not stay checked out: the limiter is shared.
+      limiter.release();
+      throw failure;
+    }
+    return flight
+      .whenComplete((outcome, error) -> limiter.release())
+      .thenApply(outcome -> warmOutcome(key, outcome, declined[0], stored[0]));
+  }
+
+  /**
+   * Reloads the resident entry through {@code loader} and re-arms both declared windows, mapping
+   * the internal {@link BackgroundRefresher.RenewOutcome} onto the public {@link WarmOutcome} so a
+   * caller never sees a background-plane type.
+   *
+   * @param key    the physical key to renew
+   * @param loader the namespace's loader
+   * @return a future completing with the terminal outcome
+   */
+  public CompletableFuture<WarmOutcome> renewAsync(String key, CacheLoader<String, Object> loader) {
+    return backgroundRefresher
+      .renewHard(key, VersionedValue.stampedReload(key, loader, stampClock), loader::isCacheable)
+      .thenApply(HotKeyCache::renewOutcome);
+  }
+
+  /**
+   * Classifies one prewarm flight. A loaded value counts as {@link WarmOutcome#STORED} when a live
+   * entry is resident afterwards — this call's own write, or the leader's when this call merely
+   * followed — so a follower does not report a refusal for a write that did land.
+   */
+  private WarmOutcome warmOutcome(String key, LoaderOutcome<VersionedValue> outcome, boolean declined, boolean stored) {
+    return switch (outcome.status()) {
+      case LOADED -> {
+        CacheEntry resident = caffeineCache.policy().getIfPresentQuietly(key);
+        if (ttlPolicy.isLive(resident)) {
+          yield WarmOutcome.STORED;
+        }
+        yield declined ? WarmOutcome.DECLINED : stored ? WarmOutcome.STORED : WarmOutcome.SUPERSEDED;
+      }
+      case SOURCE_EMPTY -> WarmOutcome.EMPTY;
+      case SUPPRESSED_BREAKER -> WarmOutcome.BREAKER_OPEN;
+      case SUPPRESSED_TIMEOUT -> WarmOutcome.TIMEOUT;
+      case SUPPRESSED_EXECUTOR -> WarmOutcome.SATURATED;
+      case FAILED -> WarmOutcome.FAILED;
+    };
+  }
+
+  /** Translates one renewal result into the public outcome vocabulary. */
+  private static WarmOutcome renewOutcome(BackgroundRefresher.RenewOutcome outcome) {
+    if (outcome instanceof BackgroundRefresher.RenewOutcome.Applied) {
+      return WarmOutcome.STORED;
+    }
+    if (outcome instanceof BackgroundRefresher.RenewOutcome.Failed failed) {
+      if (failed.cause() == null) {
+        return WarmOutcome.EMPTY;
+      }
+      return failed.cause() instanceof java.util.concurrent.TimeoutException ? WarmOutcome.TIMEOUT : WarmOutcome.FAILED;
+    }
+    return switch ((BackgroundRefresher.RenewOutcome.Skipped) outcome) {
+      case LIMITER, EXECUTOR_REJECTED -> WarmOutcome.SATURATED;
+      case BREAKER_OPEN -> WarmOutcome.BREAKER_OPEN;
+      case ABSENT_OR_EXPIRED -> WarmOutcome.ABSENT_OR_EXPIRED;
+      case DECLINED -> WarmOutcome.DECLINED;
+      case SOFT_REFRESH, INVALIDATED, NEWER_VALUE -> WarmOutcome.SUPERSEDED;
+    };
   }
 
   /**
@@ -641,7 +720,12 @@ public class HotKeyCache {
       return;
     }
     long softTtl = ttlPolicy.resolveRefreshSoftTtl(current, ctx.softTtlMs());
-    backgroundRefresher.triggerBackgroundRefresh(key, VersionedValue.stampedReload(key, source, stampClock), softTtl);
+    backgroundRefresher.triggerBackgroundRefresh(
+      key,
+      VersionedValue.stampedReload(key, source, stampClock),
+      source::isCacheable,
+      softTtl
+    );
   }
 
   /**
@@ -1050,11 +1134,19 @@ public class HotKeyCache {
     );
   }
 
-  /** Retires the key's in-flight flight and offers a landed write to {@link #warmScheduler}. */
+  /**
+   * Retires the key's in-flight flight, marks any ticket already reloading this key as superseded,
+   * and offers a landed write to {@link #warmScheduler}.
+   *
+   * <p>The superseded mark is what keeps a slow renewal from resurrecting the value this write just
+   * replaced: a renewal that reserved the previous entry can outlive a short-TTL write, find the key
+   * absent, and rebuild it from its own pre-write snapshot.
+   */
   private @Nullable CacheEntry finishWrite(String key, EntryMutations.Applied applied) {
     CacheEntry stored = applied.changed() ? applied.current() : null;
     if (stored != null) {
       singleFlight.invalidate(key);
+      backgroundRefresher.markSuperseded(key);
       offerWarm(key, stored, WarmSignal.WRITE);
     }
     return stored;
@@ -1100,16 +1192,42 @@ public class HotKeyCache {
    * @param hardTtl resolved hard TTL in milliseconds
    * @param softTtl resolved soft TTL in milliseconds
    * @param loaded  the loaded value paired with its pre-read stamp
-   * @param signal  reason for the store forwarded to {@link #warmScheduler}
+   * @param signal  reason for the store offered to {@link #warmScheduler}, or {@code null} when the
+   *                store must not arm a renewal (a prewarm)
+   * @return whether the value was stored (a refused write leaves the resident untouched)
    */
-  private void loadCacheEntry(String key, long hardTtl, long softTtl, VersionedValue loaded, WarmSignal signal) {
+  private boolean loadCacheEntry(
+    String key,
+    long hardTtl,
+    long softTtl,
+    VersionedValue loaded,
+    @Nullable WarmSignal signal
+  ) {
     EntryMutations.Applied applied = EntryMutations.apply(caffeineCache, key, entry ->
       entryForWrite(key, entry, loaded.value(), loaded.dataVersion(), hardTtl, softTtl)
     );
 
     CacheEntry stored = applied.changed() ? applied.current() : null;
-    if (stored != null) {
+    if (stored == null) {
+      return false;
+    }
+    if (signal != null) {
       offerWarm(key, stored, signal);
+    }
+    return true;
+  }
+
+  /**
+   * Applies the shared admission rule to a loaded value, converting a throwing
+   * {@link CacheLoader#isCacheable} into a refusal: a broken predicate must not write an
+   * uncacheable value, and it must not escape as a load failure either.
+   */
+  private boolean admitsValue(CacheLoader<String, Object> loader, String key, Object value) {
+    try {
+      return loader.isCacheable(value);
+    } catch (Exception e) {
+      log.warn("CacheLoader.isCacheable failed for key={}, treating the value as declined", key, e);
+      return false;
     }
   }
 
@@ -1158,7 +1276,9 @@ public class HotKeyCache {
     if (entryLifecycle.staleAgainstInvalidation(key, stamp)) {
       return true;
     }
-    return entry != null && !ttlPolicy.isLogicallyExpired(entry, now) && VersionGuard.shouldSkipValueWrite(entry, stamp);
+    return (
+      entry != null && !ttlPolicy.isLogicallyExpired(entry, now) && VersionGuard.shouldSkipValueWrite(entry, stamp)
+    );
   }
 
   /**

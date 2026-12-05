@@ -37,13 +37,18 @@ import java.util.function.Supplier;
 public record VersionedValue(Object value, long dataVersion) {
   /**
    * The one stamped reload shared by every background warming path: allocate the stamp before the
-   * load, and decline a value the loader will not store.
+   * load, and leave admission to the caller's settlement.
+   *
+   * <p>{@link CacheLoader#isCacheable} is deliberately not consulted here. This supplier runs
+   * inside the guarded reload, whose failure is charged to the data source's circuit breaker; a
+   * local admission refusal evaluated there would be counted as a source failure and could open the
+   * breaker on a healthy source. The refresher applies admission after the load returns, exactly as
+   * the single-flight commit does.
    *
    * @param key    the key to reload
    * @param loader the warmable source
    * @param clock  the node-local stamp allocator
-   * @return a supplier producing the stamped value, or {@code null} when the source is empty or
-   *         the loader declines it
+   * @return a supplier producing the stamped value, or {@code null} when the source is empty
    */
   public static Supplier<VersionedValue> stampedReload(
     String key,
@@ -53,7 +58,7 @@ public record VersionedValue(Object value, long dataVersion) {
     return () -> {
       long stamp = clock.nextStamp();
       Object value = loader.reload(key);
-      return value != null && loader.isCacheable(value) ? new VersionedValue(value, stamp) : null;
+      return value == null ? null : new VersionedValue(value, stamp);
     };
   }
 }

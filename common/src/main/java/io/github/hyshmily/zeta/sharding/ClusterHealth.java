@@ -444,6 +444,21 @@ public class ClusterHealth implements HealthView {
     return record != null && record.epoch == epoch && aliveAt(record, TimeSource.monotonicMillis());
   }
 
+  /**
+   * Timestamp-threading form of {@link #isCurrentIncarnation(String, long)}: one map lookup judged
+   * against the caller's instant, so a sweep over many leases samples the clock once.
+   *
+   * @param workerId the Worker node ID that issued the stamp; must not be {@code null}
+   * @param epoch    the epoch captured in the stamp
+   * @param now      the monotonic instant to judge against
+   * @return {@code true} if the Worker is alive as of {@code now} and its epoch is unchanged
+   */
+  @Override
+  public boolean isCurrentIncarnation(String workerId, long epoch, long now) {
+    WorkerHealthRecord record = records.get(workerId);
+    return record != null && record.epoch == epoch && aliveAt(record, now);
+  }
+
   /** The one liveness judgment, bound to this view's static and adaptive windows. */
   private boolean aliveAt(WorkerHealthRecord record, long now) {
     return record.isAlive(now, heartbeatTimeoutMs, adaptiveFloorMs);

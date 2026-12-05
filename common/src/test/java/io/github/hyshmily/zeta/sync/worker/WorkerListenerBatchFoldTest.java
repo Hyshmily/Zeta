@@ -26,6 +26,7 @@ import io.github.hyshmily.zeta.heat.HotKeyContextFactory;
 import io.github.hyshmily.zeta.heat.HotKeyHandler;
 import io.github.hyshmily.zeta.heat.HotKeyListener;
 import io.github.hyshmily.zeta.model.DecisionStamp;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -60,10 +61,10 @@ class WorkerListenerBatchFoldTest {
   }
 
   private static WorkerListener listener(HotKeyHandler handler, List<HotKeyListener> observers) {
-    HotKeyContextFactory contexts = (decision, newlyHot) -> {
+    HotKeyContextFactory contexts = (decision, newlyHot, lease, endedLease, endReason, fromSnapshot) -> {
       HotKeyContext context = mock(HotKeyContext.class);
       when(context.decision()).thenReturn(decision);
-      when(context.isNewlyHot()).thenReturn(newlyHot);
+      when(context.newlyHot()).thenReturn(newlyHot);
       return context;
     };
     return new WorkerListener(
@@ -85,9 +86,16 @@ class WorkerListenerBatchFoldTest {
    * same decision.
    */
   private static void dispatch(WorkerListener listener, List<WorkerDecision> batch) throws Exception {
+    Constructor<?> task = Class.forName(WorkerListener.class.getName() + "$LiveDecision")
+      .getDeclaredConstructor(WorkerDecision.class, boolean.class);
+    task.setAccessible(true);
+    List<Object> decisions = new ArrayList<>(batch.size());
+    for (WorkerDecision decision : batch) {
+      decisions.add(task.newInstance(decision, false));
+    }
     Method method = WorkerListener.class.getDeclaredMethod("applyDecisions", List.class);
     method.setAccessible(true);
-    method.invoke(listener, batch);
+    method.invoke(listener, decisions);
   }
 
   private static final class RecordingHandler implements HotKeyHandler {

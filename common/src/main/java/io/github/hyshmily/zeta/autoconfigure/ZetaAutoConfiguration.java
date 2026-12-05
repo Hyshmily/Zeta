@@ -713,14 +713,15 @@ public class ZetaAutoConfiguration {
    * after every singleton exists and the registry is frozen, so replacing or omitting this bean
    * leaves the other components untouched.
    *
-   * @param hotLocalCache the L1 table
-   * @param heatView      the heat query
-   * @param policies      the namespace policy registry
-   * @param refresher     the shared refresh executor
+   * @param hotLocalCache   the L1 table
+   * @param hotKeyCache     the L1 engine, used to spend a local-admission prewarm
+   * @param heatView        the heat query
+   * @param policies        the namespace policy registry
+   * @param refresher       the shared refresh executor
    * @param hotKeyScheduler the shared scheduler
-   * @param stampClock    the data-stamp clock
-   * @param entryLifecycle the entry lifecycle owning the shared TTL arithmetic
-   * @param properties    the live configuration
+   * @param stampClock      the data-stamp clock
+   * @param entryLifecycle  the entry lifecycle owning the shared TTL arithmetic
+   * @param properties      the live configuration
    * @return the renewal scheduler
    */
   @Bean
@@ -728,6 +729,7 @@ public class ZetaAutoConfiguration {
   @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public KeepWarm keepWarm(
     Cache<String, CacheEntry> hotLocalCache,
+    HotKeyCache hotKeyCache,
     HeatView heatView,
     NamespacePolicyRegistry policies,
     BackgroundRefresher refresher,
@@ -738,6 +740,7 @@ public class ZetaAutoConfiguration {
   ) {
     return new KeepWarm(
       hotLocalCache,
+      hotKeyCache,
       heatView,
       policies,
       refresher,

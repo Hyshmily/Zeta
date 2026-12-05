@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.heat;
 
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.model.DecisionStamp;
+import io.github.hyshmily.zeta.util.TimeSource;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -50,6 +51,27 @@ public record HeatLease(String key, DecisionStamp stamp, long grantedAtMonoMs) {
    */
   public @Nullable String namespace() {
     return CacheKeysPolicy.logicalNamespaceOf(key);
+  }
+
+  /**
+   * The key body with its namespace and delimiter stripped, as
+   * {@link CacheKeysPolicy#keyBodyOf(String)} reports it — the form a listener typically audits or
+   * forwards.
+   *
+   * @return the key body, never {@code null}
+   */
+  public String rawKey() {
+    return CacheKeysPolicy.keyBodyOf(key);
+  }
+
+  /**
+   * How long this node has held the lease as of this call, clamped at zero. The grant instant is a
+   * node-local monotonic sample, so this measures it against the same clock.
+   *
+   * @return the lease age in milliseconds
+   */
+  public long ageMs() {
+    return Math.max(0L, TimeSource.monotonicMillis() - grantedAtMonoMs);
   }
 
   /** Why a cluster heat lease ended. */

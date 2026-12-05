@@ -50,6 +50,18 @@ public final class HeatView {
   }
 
   /**
+   * The live cluster lease governing {@code key}, or {@code null} when the key is cold or the
+   * deployment has no Worker plane. A read-only administrative projection: it records no access and
+   * never prunes.
+   *
+   * @param key the physical key
+   * @return the live HOT lease, or {@code null}
+   */
+  public @Nullable HeatLease clusterLease(String key) {
+    return cluster == null ? null : cluster.leaseOf(key);
+  }
+
+  /**
    * @param key the physical key
    * @return whether the local TopK holds the key
    */

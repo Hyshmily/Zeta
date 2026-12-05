@@ -28,6 +28,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.exception.ZetaModeException;
+import io.github.hyshmily.zeta.heat.HeatLease;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
@@ -598,6 +599,13 @@ public class DefaultZeta implements Zeta {
       requireKey(cacheKey);
       requireAppCache("isHotKey");
       return heatView != null && heatView.isHot(cacheKey);
+    }
+
+    @Override
+    public @Nullable HeatLease clusterLease(String cacheKey) {
+      requireKey(cacheKey);
+      requireAppCache("clusterLease");
+      return heatView != null ? heatView.clusterLease(cacheKey) : null;
     }
 
     @Override

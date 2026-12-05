@@ -78,7 +78,7 @@ class SlidingWindowDetectorTest {
   @Test
   void shouldReturnZeroForUnknownKey() {
     SlidingWindowDetector detector = detector(10_000, 10, 0);
-    assertThat(addCount(detector, "unknown", 0)).isZero();
+    assertThat(detector.windowSum("unknown")).isZero();
   }
 
   @Test
@@ -115,44 +115,6 @@ class SlidingWindowDetectorTest {
   }
 
   @Test
-  void shouldHandleZeroCount() {
-    SlidingWindowDetector detector = detector(10_000, 10, 0);
-    long sumBefore = addCount(detector, "key", 50);
-    long sumAfter = addCount(detector, "key", 0);
-    assertThat(sumAfter).isEqualTo(sumBefore);
-  }
-
-  @Test
-  void shouldIgnoreNegativeCount() {
-    SlidingWindowDetector detector = detector(10_000, 10, 0);
-    addCount(detector, "key", 50);
-    long sum = addCount(detector, "key", -20);
-    assertThat(sum).as("a non-positive report cannot subtract from the window").isEqualTo(50);
-  }
-
-  /**
-   * A non-positive add still reports the window at the caller's batch slice. Re-sampling the clock
-   * would let a report evaluated from a slightly older batch sample read as a silent window.
-   */
-  @Test
-  void aNonPositiveAddReadsTheWindowAtTheBatchesSlice() {
-    long base = TimeSource.monotonicMillis();
-    try {
-      TimeSource.setTimeOffsetForTest(0, -base);
-      SlidingWindowDetector detector = detector(1_000, 16, 0);
-      long batchSlice = detector.sliceIndex(TimeSource.monotonicMillis());
-      assertThat(detector.addCountAtSlice("k", 10L, batchSlice)).isEqualTo(10L);
-
-      TimeSource.setTimeOffsetForTest(0, -base + 10_000L);
-      assertThat(detector.addCountAtSlice("k", 0L, batchSlice))
-        .as("the read follows the batch slice, not the wall clock")
-        .isEqualTo(10L);
-    } finally {
-      TimeSource.setTimeOffsetForTest(0, 0);
-    }
-  }
-
-  @Test
   void shouldReturnZeroForEvictedKey() {
     SlidingWindowDetector detector = detector(10_000, 10, 0);
     long base = TimeSource.monotonicMillis();
@@ -162,7 +124,7 @@ class SlidingWindowDetectorTest {
       assertThat(before).isPositive();
       TimeSource.setTimeOffsetForTest(0, -base + 2_000);
       detector.evictStale(1);
-      long after = addCount(detector, "ephemeral", 0);
+      long after = detector.windowSum("ephemeral");
       assertThat(after).isZero();
     } finally {
       TimeSource.setTimeOffsetForTest(0, 0);
@@ -203,7 +165,7 @@ class SlidingWindowDetectorTest {
     SlidingWindowDetector detector = detector(10_000, 10, 0);
     long result = addCount(detector, "key", Long.MAX_VALUE);
     assertThat(result).as("the per-slice counter saturates instead of wrapping").isEqualTo(Integer.MAX_VALUE);
-    long unchanged = addCount(detector, "key", 0);
+    long unchanged = detector.windowSum("key");
     assertThat(unchanged).isEqualTo(Integer.MAX_VALUE);
   }
 
@@ -246,7 +208,7 @@ class SlidingWindowDetectorTest {
   void addCount_shouldHandleFreshKey() {
     SlidingWindowDetector detector = detector(5000, 5, 0);
     assertThatCode(() -> addCount(detector, "fresh", 42)).doesNotThrowAnyException();
-    assertThat(addCount(detector, "fresh", 0)).isEqualTo(42);
+    assertThat(detector.windowSum("fresh")).isEqualTo(42);
   }
 
   @Test
@@ -280,43 +242,22 @@ class SlidingWindowDetectorTest {
     @SuppressWarnings({ "unchecked", "rawtypes" })
     ConcurrentHashMap<String, Object> realWindows = (ConcurrentHashMap<String, Object>) windowsField.get(detector);
 
-    // Hook map: the sweep's iterator triggers the consumer's addCountAtSlice ("timestamp refresh +
-    // add write") while yielding "race" — exactly the interleaving the tombstone CAS must tolerate.
-    // One-shot.
+    // Hook map: the sweep's walk triggers the consumer's addCountAtSlice ("timestamp refresh +
+    // add write") while visiting "race" — exactly the interleaving the tombstone CAS must tolerate.
+    // One-shot. The sweep walks with forEach, so the hook wraps that action rather than an iterator.
     @SuppressWarnings({ "unchecked", "rawtypes" })
     ConcurrentHashMap<String, Object> hooked = new ConcurrentHashMap<String, Object>(realWindows) {
       private boolean fired = false;
 
       @Override
-      public Set<Map.Entry<String, Object>> entrySet() {
-        Set<Map.Entry<String, Object>> real = super.entrySet();
-        return new AbstractSet<>() {
-          @Override
-          public Iterator<Map.Entry<String, Object>> iterator() {
-            Iterator<Map.Entry<String, Object>> delegate = real.iterator();
-            return new Iterator<>() {
-              @Override
-              public boolean hasNext() {
-                return delegate.hasNext();
-              }
-
-              @Override
-              public Map.Entry<String, Object> next() {
-                Map.Entry<String, Object> entry = delegate.next();
-                if ("race".equals(entry.getKey()) && !fired) {
-                  fired = true;
-                  addCount(detector, "race", 7);
-                }
-                return entry;
-              }
-            };
+      public void forEach(java.util.function.BiConsumer<? super String, ? super Object> action) {
+        super.forEach((key, window) -> {
+          if ("race".equals(key) && !fired) {
+            fired = true;
+            addCount(detector, "race", 7);
           }
-
-          @Override
-          public int size() {
-            return real.size();
-          }
-        };
+          action.accept(key, window);
+        });
       }
     };
 
@@ -334,7 +275,7 @@ class SlidingWindowDetectorTest {
     // with its counts intact — the refreshed add of 7 was written into the
     // live window mid-eviction.
     assertThat(detector.activeWindows()).as("window survives the refreshed re-check").isEqualTo(1);
-    assertThat(addCount(detector, "race", 0)).as("counts preserved (100 + 7)").isEqualTo(107);
+    assertThat(detector.windowSum("race")).as("counts preserved (100 + 7)").isEqualTo(107);
   }
 
   /**
@@ -366,7 +307,7 @@ class SlidingWindowDetectorTest {
   void windowSum_shouldReturnZeroForZeroedWindowSlice() {
     SlidingWindowDetector detector = detector(5000, 5, 0);
     addCount(detector, "expired", 100);
-    assertThat(addCount(detector, "never-tracked", 0)).isZero();
+    assertThat(detector.windowSum("never-tracked")).isZero();
   }
 
   @Test
@@ -647,8 +588,8 @@ class SlidingWindowDetectorTest {
     assertThat(detector.addCountAtSlice("span", 10, 100)).isEqualTo(10);
     assertThat(detector.addCountAtSlice("span", 5, 102)).as("the migrated 10 is still in range").isEqualTo(15);
     assertThat(windowOf(detector, "span").slices).as("the window expanded").isNotNull();
-    assertThat(detector.addCountAtSlice("span", 0, 104)).isEqualTo(15);
-    assertThat(detector.addCountAtSlice("span", 0, 105))
+    assertThat(detector.windowSumAt("span", 104L)).isEqualTo(15);
+    assertThat(detector.windowSumAt("span", 105L))
       .as("the migrated count leaves the range one slice past the span, not one slice after migration")
       .isEqualTo(5);
   }
@@ -786,7 +727,7 @@ class SlidingWindowDetectorTest {
       TimeSource.setTimeOffsetForTest(0, -base);
       SlidingWindowDetector detector = detector(64, 4, 10);
       for (int i = 0; i < 18; i++) {
-        recordCount(detector, "hot-" + i, 1);
+        addCount(detector, "hot-" + i, 1);
       }
       // The first ten keys fill the cap; every later arrival is refused, because the pass a full
       // table runs walks only live windows and finds nothing to reclaim.
@@ -827,6 +768,30 @@ class SlidingWindowDetectorTest {
     SlidingWindowDetector detector = detector(10_000, 10, 0);
     recordCount(detector, "k", 42);
     assertThat(detector.windowSum("k")).isEqualTo(42);
+  }
+
+  /**
+   * A key that already holds a registry seat must keep feeding its cool-down window even when a
+   * cold flood has filled the tracked-key table. Refusing it records silence, so the next LOW_QPS
+   * check cools a key that never stopped being served.
+   */
+  @Test
+  void anAlreadyHotReportAtTheTrackedKeyCapStillRecordsItsWindow() {
+    WindowGeometry geometry = WindowGeometry.of(64, 4);
+    SlidingWindowDetector detector = new SlidingWindowDetector(geometry, 1);
+    long sliceMs = geometry.sliceMs();
+    long slice = detector.sliceIndex(TimeSource.monotonicMillis());
+    long nowMs = slice * sliceMs;
+    assertThat(detector.addCountAtSlice("flood", 1, slice)).isEqualTo(1);
+    assertThat(detector.activeWindows()).isOne();
+
+    detector.recordCountAtSlice("hot", 7, slice);
+
+    assertThat(detector.windowSumAt("hot", nowMs))
+      .as("the already-hot path bypasses the tracked-key admission cap")
+      .isEqualTo(7);
+    assertThat(detector.activeWindows()).isEqualTo(2);
+    assertThat(detector.rejectedNewKeys()).as("an already-hot key is not a rejected new key").isZero();
   }
 
   /**

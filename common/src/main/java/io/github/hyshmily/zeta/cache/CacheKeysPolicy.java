@@ -83,6 +83,22 @@ public final class CacheKeysPolicy {
   }
 
   /**
+   * The body of a physical key with its namespace and delimiter stripped: {@code sku-1} for
+   * {@code flash:sku-1}, {@code [J:42]} for {@code users\u0000[J:42]}, and the key itself when it
+   * carries no namespace.
+   *
+   * <p>This is the one place a caller may slice an encoded key: the delimiter it splits at is the
+   * one this class owns, so a handler, a lease and a policy projection all report the same body.
+   *
+   * @param cacheKey the physical key
+   * @return the key body, or the key itself when it has no namespace
+   */
+  public static String keyBodyOf(String cacheKey) {
+    int idx = delimiterIndex(cacheKey);
+    return idx < 0 ? cacheKey : cacheKey.substring(idx + 1);
+  }
+
+  /**
    * The bare prefix of a physical key: the same two-level split as {@link #logicalNamespaceOf},
    * without the annotation delimiter and with a caller-supplied fallback.
    *

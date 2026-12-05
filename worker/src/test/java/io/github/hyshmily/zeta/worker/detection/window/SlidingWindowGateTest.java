@@ -17,6 +17,14 @@ package io.github.hyshmily.zeta.worker.detection.window;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLongArray;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -85,5 +93,65 @@ class SlidingWindowGateTest {
     assertThat(detector.addCountAtSlice("late", 1, 5))
       .as("the newer window's bit survived the stale batch")
       .isEqualTo(2);
+  }
+
+  /**
+   * A previous block the rotation has never filled is only read: the probe answers {@code false} from
+   * an all-zero word, so clearing it eagerly would cost a 1 MiB fill under the rotation lock — and
+   * wipe whatever the window that block belongs to is still recording.
+   */
+  @Test
+  void anIdlePreviousBlockIsProbedWithoutBeingCleared() throws Exception {
+    SlidingWindowDetector detector = gated();
+
+    assertThat(detector.addCountAtSlice("first", 1, 0)).isEqualTo(1);
+
+    AtomicLongArray markers = clearedFor(detector);
+    assertThat(markers.get((int) ((0L - 1L) & 1L)))
+      .as("the block the probe only read keeps its sentinel")
+      .isEqualTo(Long.MIN_VALUE);
+    assertThat(markers.get(0)).as("the block of the hit's own window is cleared for it").isZero();
+  }
+
+  /**
+   * A key's three bits sit in one word, so one atomic read-modify-write decides the first hit: of any
+   * number of concurrent reports of a brand-new key, at most one may absorb it. Two would each drop
+   * their own access, and the window the key earns later would start short by one.
+   */
+  @Test
+  void concurrentFirstHitsAbsorbAtMostOne() throws Exception {
+    SlidingWindowDetector detector = gated();
+    int threads = 4;
+    int rounds = 200;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      for (int round = 0; round < rounds; round++) {
+        String key = "scan-" + round;
+        long slice = 1_000L + round;
+        List<Future<Integer>> reports = new ArrayList<>(threads);
+        for (int thread = 0; thread < threads; thread++) {
+          reports.add(pool.submit(() -> (int) detector.addCountAtSlice(key, 1, slice)));
+        }
+
+        int absorbed = 0;
+        for (Future<Integer> report : reports) {
+          if (report.get(10, TimeUnit.SECONDS) == 1) {
+            absorbed++;
+          }
+        }
+        assertThat(absorbed).as("round %d absorbed this many reports", round).isLessThanOrEqualTo(1);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static AtomicLongArray clearedFor(SlidingWindowDetector detector) throws Exception {
+    Field gateField = SlidingWindowDetector.class.getDeclaredField("singleHitGate");
+    gateField.setAccessible(true);
+    Object gate = gateField.get(detector);
+    Field clearedField = gate.getClass().getDeclaredField("clearedFor");
+    clearedField.setAccessible(true);
+    return (AtomicLongArray) clearedField.get(gate);
   }
 }

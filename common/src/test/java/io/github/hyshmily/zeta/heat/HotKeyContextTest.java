@@ -17,9 +17,11 @@ package io.github.hyshmily.zeta.heat;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -41,7 +43,6 @@ import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.scheduler.WarmSignal;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
-import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -50,6 +51,7 @@ class HotKeyContextTest {
 
   private static final String NAMESPACE = "users\u0000";
   private static final String KEY = NAMESPACE + "u-1";
+  private static final CacheLoader<String, Object> LOADER = key -> "v";
 
   private Cache<String, CacheEntry> table;
   private HotKeyCache cache;
@@ -74,7 +76,7 @@ class HotKeyContextTest {
 
   @Test
   void armKeepWarm_withResident_shouldArmARenewalThroughTheScheduler() {
-    CacheEntry resident = EntryDraft.blank(new TtlPolicy(properties)).value("v").version(1L).ttl(60_000L, 0L).build();
+    CacheEntry resident = resident(1L, 60_000L);
     table.put(KEY, resident);
     policies.registerProgrammaticNamespace(NAMESPACE, null, HeatTrigger.CLUSTER, key -> "v");
     HeatDirectory cluster = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
@@ -100,60 +102,119 @@ class HotKeyContextTest {
 
   @Test
   void armKeepWarm_withoutAScheduler_shouldAnswerFalse() {
-    CacheEntry resident = EntryDraft.blank(new TtlPolicy(properties)).value("v").version(1L).ttl(60_000L, 0L).build();
-    table.put(KEY, resident);
+    table.put(KEY, resident(1L, 60_000L));
 
     assertThat(context(null).armKeepWarm()).isFalse();
   }
 
   @Test
-  void prewarmIfAbsent_withAResident_shouldNotArmBehindTheCallersBack() {
-    CacheEntry resident = EntryDraft.blank(new TtlPolicy(properties)).value("v").version(1L).ttl(60_000L, 0L).build();
-    table.put(KEY, resident);
+  void prewarm_withAResident_shouldNotArmBehindTheCallersBack() {
+    table.put(KEY, resident(1L, 60_000L));
     policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, HeatTrigger.CLUSTER, key -> "v");
     when(detector.contains(KEY)).thenReturn(true);
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
-    assertThat(context(scheduler).prewarmIfAbsent().join()).isFalse();
+    assertThat(context(scheduler).prewarm().join()).isEqualTo(WarmOutcome.ALREADY_RESIDENT);
 
     verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
     verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
   }
 
   @Test
-  void prewarmIfAbsent_withNoWarmingTrigger_shouldSkipTheResidentProbe() {
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, key -> "v");
+  void prewarm_withoutAPrewarmTrigger_shouldSkipTheResidentProbe() {
+    policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.OFF, null, key -> "v");
     WarmScheduler scheduler = mock(WarmScheduler.class);
     HotKeyContext context = context(scheduler);
 
-    assertThat(context.prewarmIfAbsent().join()).isFalse();
+    assertThat(context.prewarm().join()).isEqualTo(WarmOutcome.TRIGGER_REJECTED);
 
     verify(cache, never()).table();
     verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
   }
 
   @Test
-  void prewarmIfAbsent_withoutAResident_shouldLoadThroughTheNamespaceLoader() {
+  void prewarm_withoutAResident_shouldLoadThroughTheNamespaceLoader() {
     when(detector.contains(KEY)).thenReturn(true);
     when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
-      CompletableFuture.completedFuture(true)
+      WarmOutcome.STORED.future()
     );
     policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, key -> "v");
-    HotKeyContext context = context(mock(WarmScheduler.class));
+    WarmScheduler scheduler = mock(WarmScheduler.class);
 
-    assertThat(context.prewarmIfAbsent().join()).isTrue();
+    assertThat(context(scheduler).prewarm().join()).isEqualTo(WarmOutcome.STORED);
+
+    verify(cache).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
+    verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
   }
 
   @Test
-  void prewarmIfAbsent_withTheWarmSwitchOff_shouldNeverQueryTheSource() {
+  void prewarm_withTheWarmSwitchOff_shouldNeverQueryTheSource() {
     properties.getWarm().setEnabled(false);
     when(detector.contains(KEY)).thenReturn(true);
     policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, key -> "v");
-    HotKeyContext context = context(mock(WarmScheduler.class));
 
-    assertThat(context.prewarmIfAbsent().join()).isFalse();
+    assertThat(context(mock(WarmScheduler.class)).prewarm().join()).isEqualTo(WarmOutcome.DISABLED);
 
     verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
+  }
+
+  @Test
+  void prewarmWithExplicitTtls_shouldRejectAnUnresolvedHardTtlBeforeLoading() {
+    HotKeyContext context = context(mock(WarmScheduler.class));
+
+    assertThatThrownBy(() -> context.prewarm(LOADER, 0L, 0L))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("hardTtlMs");
+    assertThatThrownBy(() -> context.prewarm(LOADER, -1L, 0L))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("hardTtlMs");
+
+    verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
+  }
+
+  @Test
+  void prewarmWithExplicitTtls_shouldRejectANegativeSoftTtlBeforeLoading() {
+    HotKeyContext context = context(mock(WarmScheduler.class));
+
+    assertThatThrownBy(() -> context.prewarm(LOADER, 60_000L, -1L))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("softTtlMs");
+
+    verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
+  }
+
+  @Test
+  void prewarmWithExplicitTtls_shouldSubmitTheResolvedDurations() {
+    WarmScheduler scheduler = mock(WarmScheduler.class);
+    when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
+      WarmOutcome.STORED.future()
+    );
+
+    assertThat(context(scheduler).prewarm(LOADER, 60_000L, 0L).join()).isEqualTo(WarmOutcome.STORED);
+
+    verify(cache).warmAsync(KEY, LOADER, 60_000L, 0L);
+    verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
+  }
+
+  @Test
+  void renew_withoutAResident_shouldReturnAbsentOrExpired() {
+    policies.registerProgrammaticNamespace(NAMESPACE, null, null, key -> "v");
+    WarmScheduler scheduler = mock(WarmScheduler.class);
+
+    assertThat(context(scheduler).renew().join()).isEqualTo(WarmOutcome.ABSENT_OR_EXPIRED);
+
+    verify(cache, never()).renewAsync(anyString(), any(CacheLoader.class));
+  }
+
+  @Test
+  void renew_withAResident_shouldReloadThroughTheNamespaceLoader() {
+    table.put(KEY, resident(1L, 60_000L));
+    policies.registerProgrammaticNamespace(NAMESPACE, null, null, key -> "v");
+    when(cache.renewAsync(anyString(), any(CacheLoader.class))).thenReturn(WarmOutcome.STORED.future());
+
+    assertThat(context(mock(WarmScheduler.class)).renew().join()).isEqualTo(WarmOutcome.STORED);
+
+    verify(cache).renewAsync(eq(KEY), any(CacheLoader.class));
   }
 
   @Test
@@ -175,7 +236,7 @@ class HotKeyContextTest {
         .build()
     );
 
-    assertThat(context.currentEntry()).isNotNull();
+    assertThat(context.entry()).isNotNull();
     assertThat(context.hasLiveEntry()).isFalse();
   }
 
@@ -184,7 +245,11 @@ class HotKeyContextTest {
     HotKeyContext typed = context(mock(WarmScheduler.class));
     HotKeyContext plain = HotKeyContextFactory.of(cache, heatView, policies, null, new TtlPolicy(properties)).create(
       new WorkerDecision(1L, "users:u-1", DecisionStamp.hot(1L, "worker-1", 1L)),
-      true
+      true,
+      null,
+      null,
+      null,
+      false
     );
 
     assertThat(typed.namespace()).isEqualTo("users");
@@ -195,7 +260,11 @@ class HotKeyContextTest {
   void namespace_shouldBeNullForAKeyWithoutOne() {
     HotKeyContext context = HotKeyContextFactory.of(cache, heatView, policies, null, new TtlPolicy(properties)).create(
       new WorkerDecision(1L, "plain-key", DecisionStamp.hot(1L, "worker-1", 1L)),
-      true
+      true,
+      null,
+      null,
+      null,
+      false
     );
 
     assertThat(context.namespace()).isNull();
@@ -206,7 +275,11 @@ class HotKeyContextTest {
     HotKeyContext context = context(mock(WarmScheduler.class));
     HotKeyContext plain = HotKeyContextFactory.of(cache, heatView, policies, null, new TtlPolicy(properties)).create(
       new WorkerDecision(1L, "plain-key", DecisionStamp.hot(1L, "worker-1", 1L)),
-      true
+      true,
+      null,
+      null,
+      null,
+      false
     );
 
     assertThat(context.inNamespace("users")).isTrue();
@@ -259,9 +332,9 @@ class HotKeyContextTest {
   }
 
   @Test
-  void isNewlyHot_shouldReportTheGrantTransition() {
-    assertThat(context(true).isNewlyHot()).isTrue();
-    assertThat(context(false).isNewlyHot()).isFalse();
+  void newlyHot_shouldReportTheGrantTransition() {
+    assertThat(context(true).newlyHot()).isTrue();
+    assertThat(context(false).newlyHot()).isFalse();
   }
 
   @Test
@@ -270,6 +343,11 @@ class HotKeyContextTest {
 
     assertThat(context.decision()).isSameAs(decision);
     assertThat(context.key()).isEqualTo(decision.cacheKey());
+    assertThat(context.rawKey()).isEqualTo("u-1");
+  }
+
+  private CacheEntry resident(long version, long hardTtlMs) {
+    return EntryDraft.blank(new TtlPolicy(properties)).value("v").version(version).ttl(hardTtlMs, 0L).build();
   }
 
   private HotKeyContext context(WarmScheduler scheduler) {
@@ -283,7 +361,11 @@ class HotKeyContextTest {
   private HotKeyContext context(boolean newlyHot, WarmScheduler scheduler) {
     return HotKeyContextFactory.of(cache, heatView, policies, scheduler, new TtlPolicy(properties)).create(
       decision,
-      newlyHot
+      newlyHot,
+      null,
+      null,
+      null,
+      false
     );
   }
 }

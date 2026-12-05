@@ -17,13 +17,11 @@ package io.github.hyshmily.zeta.worker.dispatch;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.transport.RecordingDecisionSink;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -49,24 +47,21 @@ class WorkerBroadcasterHotCoolHotTest {
       65_536L
     );
 
-    broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE);
-    broadcaster.send(ZetaDecision.cool("k", 2L), Long.MAX_VALUE);
-    broadcaster.send(ZetaDecision.hot("k", 3L), Long.MAX_VALUE);
+    broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE);
+    broadcaster.send("k", DecisionKind.COOL, 2L, Long.MAX_VALUE);
+    broadcaster.send("k", DecisionKind.HOT, 3L, Long.MAX_VALUE);
 
     assertThat(sink.sent()).hasSize(3);
   }
 
   /**
-   * An expired COOL gives up the century retention; a re-promotion inside the debounce window is
-   * elided (no wire message) but the Worker holds an active HOT seat again, so the settled record
-   * must take the retention back. Otherwise it expires after {@code 2 * maxDecisionAgeMs} while the
-   * cluster still believes the key is hot.
-   *
-   * <p>The elision is driven by a 100 ms wall-clock window, so the terminal outcome is settled
-   * directly instead of trying to race a publish inside it.
+   * An expired COOL gives up the long retention; a re-promotion inside the debounce window is elided
+   * (no wire message) but the Worker holds an active HOT seat again, so the settled record must take
+   * the retention back. Without it the record expires after {@code 2 * maxDecisionAgeMs} while the
+   * cluster still considers the key hot, and the next COOL loses its ordering watermark.
    */
   @Test
-  void anElidedHotRestoresTheRetentionAnExpiredCoolGaveUp() throws Exception {
+  void anElidedHotRestoresTheRetentionAnExpiredCoolGaveUp() {
     RecordingDecisionSink sink = new RecordingDecisionSink();
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
       sink,
@@ -76,55 +71,28 @@ class WorkerBroadcasterHotCoolHotTest {
       90L,
       65_536L
     );
+    long base = TimeSource.monotonicMillis();
+    TimeSource.setTimeOffsetForTest(0L, -base);
+    try {
+      broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE);
+      broadcaster.send("cold", DecisionKind.HOT, 1L, Long.MAX_VALUE);
+      // The COOL is expired the moment it is classified: both records drop the long retention.
+      broadcaster.send("k", DecisionKind.COOL, 2L, 0L);
+      broadcaster.send("cold", DecisionKind.COOL, 2L, 0L);
 
-    broadcaster.send(ZetaDecision.hot("k", 1L), Long.MAX_VALUE);
-    // The COOL is expired the moment it is classified: the record drops the long retention.
-    broadcaster.send(ZetaDecision.cool("k", 2L), 0L);
-    Object cleared = wireRecord(broadcaster, "k");
-    assertThat(hotRetained(cleared)).as("an expired COOL gives up the long retention").isFalse();
+      // Still inside the 100 ms window of the first HOT, so k's re-promotion is elided but re-arms
+      // the long retention. The claim succeeds; a shutdown withdrawal would report no outcome.
+      assertThat(broadcaster.settleIfTerminal("k", DecisionKind.HOT, 3L, Long.MAX_VALUE, () -> true))
+        .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
+      assertThat(broadcaster.acceptedVersion("k")).isEqualTo(3L);
 
-    settle(broadcaster, "ELIDED", cleared, ZetaDecision.hot("k", 3L), TimeSource.monotonicMillis());
-
-    assertThat(broadcaster.acceptedVersion("k")).isEqualTo(3L);
-    assertThat(hotRetained(wireRecord(broadcaster, "k"))).as("an elided HOT still holds the seat").isTrue();
-    assertThat(sink.sent()).hasSize(1);
-  }
-
-  /** Applies one terminal outcome through the private funnel, as {@code send} would. */
-  private static void settle(
-    WorkerBroadcaster broadcaster,
-    String outcome,
-    Object prev,
-    ZetaDecision decision,
-    long nowMs
-  ) throws Exception {
-    Class<?> delivery = Class.forName(WorkerBroadcaster.class.getName() + "$Delivery");
-    Class<?> accepted = Class.forName(WorkerBroadcaster.class.getName() + "$AcceptedDecision");
-    Method settle = WorkerBroadcaster.class.getDeclaredMethod(
-      "settle",
-      delivery,
-      accepted,
-      ZetaDecision.class,
-      long.class
-    );
-    settle.setAccessible(true);
-    settle.invoke(broadcaster, Enum.valueOf((Class<Enum>) delivery, outcome), prev, decision, nowMs);
-  }
-
-  /** Reads the private wire record that the funnel keeps per key. */
-  private static Object wireRecord(WorkerBroadcaster broadcaster, String key) throws Exception {
-    Field acceptedField = WorkerBroadcaster.class.getDeclaredField("accepted");
-    acceptedField.setAccessible(true);
-    Object store = acceptedField.get(broadcaster);
-    Method get = store.getClass().getDeclaredMethod("get", String.class, long.class);
-    get.setAccessible(true);
-    return get.invoke(store, key, TimeSource.monotonicMillis());
-  }
-
-  /** Reads the private wire record's retention bit. */
-  private static boolean hotRetained(Object record) throws Exception {
-    Method hotRetained = record.getClass().getDeclaredMethod("hotRetained");
-    hotRetained.setAccessible(true);
-    return (boolean) hotRetained.invoke(record);
+      // Past 2 * maxDecisionAgeMs: the untouched COOL-state record expires, k's restored HOT one lives.
+      TimeSource.setTimeOffsetForTest(0L, -base + 200L);
+      assertThat(broadcaster.acceptedVersion("cold")).as("the expired COOL gave up the retention").isZero();
+      assertThat(broadcaster.acceptedVersion("k")).as("an elided HOT still holds the seat").isEqualTo(3L);
+      assertThat(sink.sent()).hasSize(2);
+    } finally {
+      TimeSource.setTimeOffsetForTest(0L, 0L);
+    }
   }
 }

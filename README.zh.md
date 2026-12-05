@@ -585,11 +585,11 @@ User user = zeta.get("user:1", userLoader);
 
 **当未注册命名空间 Loader 时的降级行为**：
 
-| 框架组件                              | 已注册 Loader                 | 未注册 Loader                                                                                                                      |
-| ------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `HotKeyHandler` 预热                  | 在有效 HOT 租约上异步加载缺值 | 跳过预热；HOT 仍正常触发 `HotKeyListener`                                                                                          |
-| `CacheSyncListener`（对端 `REFRESH`） | 异步回源并更新 L1             | 降级为按版本本地失效（除非配置了全局 `fallbackLoader`），下次读取时回源                                                            |
-| `SyncPolicy.settle`                   | 可改写回源结果后再落 L1       | 不会进入此步骤（未配任何 Loader 时直接按 `VALUE_NOT_FOUND` 失效）；若命中 `fallbackLoader` 则按原样写入（仍受 `isCacheable` 约束） |
+| 框架组件                              | 已注册 Loader                                            | 未注册 Loader                                                                                                                      |
+| ------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyHandler` 预热                  | 异步加载缺值，并为已驻留条目开启续鲜；连接快照只开启续鲜 | 跳过预热；HOT 仍正常触发 `HotKeyListener`                                                                                          |
+| `CacheSyncListener`（对端 `REFRESH`） | 异步回源并更新 L1                                        | 降级为按版本本地失效（除非配置了全局 `fallbackLoader`），下次读取时回源                                                            |
+| `SyncPolicy.settle`                   | 可改写回源结果后再落 L1                                  | 不会进入此步骤（未配任何 Loader 时直接按 `VALUE_NOT_FOUND` 失效）；若命中 `fallbackLoader` 则按原样写入（仍受 `isCacheable` 约束） |
 
 ### 编程式预热注册（`ZetaWarmConfigurer`）
 
@@ -752,23 +752,40 @@ public class ZetaStrategyConfiguration {
     return new HotKeyHandler() {
       @Override
       public void onHot(HotKeyContext context) {
-        if (!context.isNewlyHot()) {
-          return; // 忽略同一租约的重复续租广播
+        if (!context.newlyHot()) {
+          return; // 同一租约的重复广播不是新的热事件
         }
-        // inNamespace() / namespace() 同时兼容 TYPED 与 PLAIN 两种编码，直接比对逻辑命名空间名
-        if (context.inNamespace("flash")) {
-          if (context.hasLiveEntry()) {
-            context.armKeepWarm(); // 已有活跃条目：开启本地续鲜
-          } else {
-            // 使用指定无状态 Loader 异步预热（跳过命名空间 prewarm 触发器检查，仍需满足静态 TTL 约束）
-            context.prewarmWith(flashSaleLoader);
+        EntryView entry = context.entry();
+        if (entry != null && entry.isLive()) {
+          // 已有活跃条目，但已软过期或临近硬过期：立即异步续鲜，再武装周期续鲜
+          if (entry.softExpired() || entry.remainingHardMs() < 3_000L) {
+            context.renew();
           }
+          context.armKeepWarm();
           return;
         }
-        // 其余命名空间沿用默认逻辑：未驻留则按策略预热，已驻留则按策略开启续鲜
-        HotKeyHandler.super.onHot(context);
+        // 连接快照不做全量冷预热，避免启动风暴
+        if (context.fromSnapshot()) {
+          return;
+        }
+        if (context.inNamespace("flash")) {
+          // 动态 TTL：使用本次调用已知的时长写入。Loader 收到物理 key；
+          // rawKey() 是业务 Loader 需要的解码后 key。
+          context.prewarm((key) -> flashSaleLoader.load(context.rawKey()), 30_000L, 10_000L);
+          return;
+        }
+        context.prewarm(); // 命名空间预热策略 + 静态 TTL
       }
-      // onCool 默认实现会自动撤回不再满足触发条件的续鲜任务，且 COOL 绝不驱逐条目或缩短 TTL
+
+      @Override
+      public void onCool(HotKeyContext context) {
+        context.cancelKeepWarmIfCold();
+        // 只有本机确实持有过租约时 endedLease() 才非空；纯 COOL 墓碑写入返回 null
+        HeatLease ended = context.endedLease();
+        if (ended != null) {
+          auditCool(context.namespace(), ended.rawKey(), ended.ageMs(), context.endReason());
+        }
+      }
     };
   }
 

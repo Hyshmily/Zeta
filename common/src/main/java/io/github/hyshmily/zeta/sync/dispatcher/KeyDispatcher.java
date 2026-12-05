@@ -172,6 +172,26 @@ public class KeyDispatcher<T> implements AutoCloseable {
   }
 
   /**
+   * Submits a control-plane task exempt from the global pending-weight budget, choosing whether a
+   * new key worker may park for start jitter.
+   *
+   * <p>Bypassing the budget is what a control task needs — it must not be dropped because data
+   * traffic filled the queue — but it is exactly why a bulk submit needs jitter: a reconnect
+   * snapshot delivers the whole hot set at once, and submitting every key's first cycle
+   * immediately hands the executor a burst that every other key's work then queues behind. A
+   * single decision keeps the immediate path.
+   *
+   * @param key    the ordering key
+   * @param task   the control task to enqueue
+   * @param jitter {@code true} to spread a new key worker's first cycle over the jitter window
+   * @return {@code true} if accepted; {@code false} if closed, per-key queue full, or refused by
+   *         the executor
+   */
+  public boolean submitControl(Object key, T task, boolean jitter) {
+    return submit(key, task, 1, jitter, true);
+  }
+
+  /**
    * Returns the keys that currently own an active {@link KeyWorker} — queued, running, or parked on
    * start jitter — as a stable snapshot.
    *

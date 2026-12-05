@@ -21,7 +21,6 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import lombok.extern.slf4j.Slf4j;
@@ -43,9 +42,12 @@ import org.jspecify.annotations.Nullable;
  * observed by subsequent admissions.
  *
  * <p>
- * The walk is a Clock-style sweep hand that resumes where the previous pass stopped. A
- * {@link ConcurrentHashMap} iterator pins the table it was created over, so the periodic sweep
- * drops the hand through {@link #releaseHand()} without taking the sampler lock.
+ * The walk is a Clock-style sweep hand that resumes where the previous pass stopped. A pass that
+ * runs off the tail of the table wraps to the head at most once — a pass that already walked from
+ * the head stops there, so no surviving entry is sampled twice in one pass — and a hand whose table
+ * it has consumed is dropped when the pass ends. A {@link ConcurrentHashMap} iterator pins the
+ * table it was created over, so the periodic sweep drops the hand through {@link #releaseHand()}
+ * without taking the sampler lock.
  *
  * <p>
  * design decisions: worker pipeline
@@ -67,17 +69,11 @@ public final class SamplingReclaimer<V> {
   /** Human-readable component name used in the rejection log line. */
   private final String componentName;
 
-  /** Set when an admission at the cap found nothing idle to reclaim. */
-  private final AtomicBoolean reliefRequested = new AtomicBoolean();
-
   /**
-   * Monotonic millisecond deadline until which a completed "nothing idle" pass suppresses admissions at the cap;
-   * {@link Long#MIN_VALUE} when the last pass reclaimed an entry or no pass has run.
+   * Armed by every refusal at the cap and by a pass that reclaimed entries yet still leaves the table
+   * at the cap: either way the periodic sweep should run once with the accelerated threshold.
    */
-  private final AtomicLong saturatedUntilMs = new AtomicLong(Long.MIN_VALUE);
-
-  /** Cumulative idle entries reclaimed to admit a new key at the cap. */
-  private final LongAdder capacityEvictions = new LongAdder();
+  private final AtomicBoolean reliefRequested = new AtomicBoolean();
 
   /**
    * Cumulative new-key admissions rejected by the cap. A key flood rejects from every report thread at once, while
@@ -94,6 +90,20 @@ public final class SamplingReclaimer<V> {
   private final long maxTrackedKeys;
 
   private final int sampleSize;
+
+  /**
+   * Cumulative idle entries reclaimed to admit a new key at the cap. Written by one thread — the
+   * holder of {@link #lock} — so a plain volatile field carries it; a {@link LongAdder} would add a
+   * heap object and a second contended CAS inside the lock for a value with no write competition.
+   */
+  private volatile long capacityEvictions;
+
+  /**
+   * Monotonic millisecond deadline until which a completed "nothing idle" pass suppresses admissions at the cap;
+   * {@link Long#MIN_VALUE} when the window is closed. Written only under {@link #lock}, read lock-free by every
+   * admission at the cap.
+   */
+  private volatile long saturatedUntilMs = Long.MIN_VALUE;
 
   /**
    * The live hand; {@code null} before the first sampling pass, after the tail, or after
@@ -128,7 +138,7 @@ public final class SamplingReclaimer<V> {
 
   /** @return cumulative idle entries reclaimed to admit a new key at the cap */
   public long capacityEvictions() {
-    return capacityEvictions.sum();
+    return capacityEvictions;
   }
 
   /**
@@ -146,16 +156,14 @@ public final class SamplingReclaimer<V> {
     long maxTrackedKeys
   ) {
     this.map = map;
-    // The first pass creates the hand over the table as it is then, not over the empty table this constructor sees;
-    // an iterator created here is exhausted before the first admission.
-    this.cursor = null;
     this.sampleSize = sampleSize;
     this.componentName = componentName;
     this.maxTrackedKeys = maxTrackedKeys;
   }
 
   /**
-   * Consumes the "an admission at the cap found nothing idle" signal. The periodic scan uses it to run once with the
+   * Consumes the relief signal — armed by every refusal at the cap and by a pass that reclaimed
+   * entries yet still leaves the table at the cap. The periodic scan uses it to run once with the
    * accelerated threshold.
    *
    * @return {@code true} if relief was requested since the previous call
@@ -179,6 +187,12 @@ public final class SamplingReclaimer<V> {
    * under concurrent floods; a refusal is temporary (the key's next report retries), and a pass that
    * reclaims entries frees room for subsequent admissions.
    *
+   * <p>The size is read again under the lock before a walk: another pass or the periodic sweep can
+   * free seats between the cap check and the lock, and walking a table that is already below the cap
+   * would evict entries nobody needs to lose while holding the lock against every concurrent
+   * arrival. The refusal itself is recorded after the lock is released, so its DEBUG line and its
+   * counter never extend the critical section.
+   *
    * <p>The evictor runs under the sampler lock and must not acquire a lock that can reach back into
    * this reclaimer.
    *
@@ -193,67 +207,82 @@ public final class SamplingReclaimer<V> {
     if (cap <= 0L || map.mappingCount() < cap) {
       return true;
     }
-    if (isSaturated()) {
+
+    long until = saturatedUntilMs;
+    if (isSaturated(until) || !lock.tryLock()) {
+      // An open window is the newest evidence; a running pass is refused because admitting here
+      // would add the entry it is scanning for. This key retries on its next report.
       return reject(key);
     }
-    if (!lock.tryLock()) {
-      // A pass is running and the table is at the cap: admitting here would add the entry the pass
-      // is scanning for. This key retries on its next report.
-      return reject(key);
-    }
+
+    boolean admitted;
     try {
-      // A pass that reached the lock after another admission opened the saturation window skips the
-      // walk: the window is the newest evidence.
-      if (isSaturated()) {
-        return reject(key);
-      }
-      int reclaimed = sample(nowSlice, evict);
-      if (reclaimed > 0) {
-        // Both writes are usually no-ops: the saturation window is normally closed, and the table is
-        // only still at the cap during a flood.
-        if (saturatedUntilMs.getOpaque() != Long.MIN_VALUE) {
-          saturatedUntilMs.set(Long.MIN_VALUE);
-        }
-        if (map.mappingCount() >= cap) {
-          requestRelief();
-        }
+      long count = map.mappingCount();
+      if (count < cap) {
         return true;
       }
-      if (map.mappingCount() >= cap) {
-        saturatedUntilMs.set(TimeSource.monotonicMillis() + SATURATION_COOLDOWN_MS);
-        requestRelief();
-        // Nothing idle to reclaim: this admission is the saturation, not an exception to it.
-        return reject(key);
+
+      long lockedUntil = saturatedUntilMs;
+      // A window opened by a pass that finished between the two reads is re-judged; the value read
+      // before the lock is the same one only when nothing opened a window since, and an unchanged
+      // deadline cannot have expired on a clock that never runs backwards.
+      if (lockedUntil != until && isSaturated(lockedUntil)) {
+        admitted = false;
+      } else {
+        int reclaimed = sample((int) Math.min(sampleSize, count), nowSlice, evict);
+        long afterCount = map.mappingCount();
+        if (reclaimed == 0 && afterCount >= cap) {
+          saturatedUntilMs = TimeSource.monotonicMillis() + SATURATION_COOLDOWN_MS;
+          // Nothing idle to reclaim: this admission is the saturation, not an exception to it.
+          admitted = false;
+        } else {
+          // A closed window is the common case; the table is only still at the cap during a flood.
+          if (lockedUntil != Long.MIN_VALUE) {
+            saturatedUntilMs = Long.MIN_VALUE;
+          }
+          if (afterCount >= cap) {
+            requestRelief();
+          }
+          admitted = true;
+        }
       }
-      // The pass reclaimed nothing because the periodic sweep had already drained the table; the
-      // caller fits under the cap now.
-      return true;
     } finally {
       lock.unlock();
     }
+    return admitted || reject(key);
   }
 
   /**
-   * One locked sampling pass: walk at most {@code sampleSize} entries and apply the caller's
-   * evictor to each.
+   * One locked sampling pass: walk at most {@code steps} entries and apply the caller's evictor to
+   * each.
+   *
+   * <p>The hand resumes where the previous pass stopped and wraps to the head at most once: a walk
+   * that already started at the head stops when it reaches the tail, so a table that shrank under a
+   * resumed pass cannot hand the same survivor to the evictor once per remaining step. A hand that
+   * ran out is dropped when the pass ends, so an exhausted iterator does not pin the table array and
+   * the entry it last returned until the next pass or the next sweep.
    *
    * <p>The saturation verdict is taken by the caller after this walk, against the map's size as it
    * is then: the periodic sweep does not take the sample lock, so it can release entries during the
    * walk, and a pass over the survivors must not report a saturation that no longer holds.
    *
+   * @param steps    the entry budget for this pass, derived from the size read under the lock
    * @param nowSlice the pass's clock sample, passed through to the evictor
    * @param evict    removes the candidate when it is still idle under its own guard
    * @return the number of entries this pass reclaimed
    */
-  private int sample(long nowSlice, IdleEvictor<V> evict) {
-    int steps = Math.min(sampleSize, map.size());
-    Iterator<Map.Entry<String, V>> it = cursor;
+  private int sample(int steps, long nowSlice, IdleEvictor<V> evict) {
     int reclaimed = 0;
+    boolean fromHead = false;
+    Iterator<Map.Entry<String, V>> it = cursor;
     for (int i = 0; i < steps; i++) {
       if (it == null || !it.hasNext()) {
+        if (fromHead) {
+          break;
+        }
         it = map.entrySet().iterator();
+        fromHead = true;
         if (!it.hasNext()) {
-          cursor = null;
           break;
         }
         cursor = it;
@@ -262,21 +291,24 @@ public final class SamplingReclaimer<V> {
         reclaimed++;
       }
     }
+    if ((it == null || !it.hasNext()) && cursor != null) {
+      cursor = null;
+    }
     if (reclaimed > 0) {
-      capacityEvictions.add(reclaimed);
+      capacityEvictions = capacityEvictions + reclaimed;
     }
     return reclaimed;
   }
 
   /**
-   * Whether a completed pass recently found nothing idle. While {@code true}, an admission at the
+   * Whether the given saturation deadline is still in the future. While it is, an admission at the
    * cap rejects without taking the sampler lock: repeating the walk would only burn a scan to learn
    * the same answer.
    *
+   * @param until the deadline to judge; {@link Long#MIN_VALUE} means no window is open
    * @return {@code true} while the saturation window is open
    */
-  private boolean isSaturated() {
-    long until = saturatedUntilMs.get();
+  private static boolean isSaturated(long until) {
     return until != Long.MIN_VALUE && TimeSource.monotonicMillis() < until;
   }
 
@@ -297,7 +329,6 @@ public final class SamplingReclaimer<V> {
    * @param key the rejected key (used only for the DEBUG line)
    * @return always {@code false}
    */
-  @SuppressWarnings("all")
   private boolean reject(String key) {
     requestRelief();
     rejectedNewKeys.increment();
@@ -317,12 +348,15 @@ public final class SamplingReclaimer<V> {
    * Drops the retained sampling hand; the next {@link #tryAdmit} restarts at the map's head.
    *
    * <p>
-   * The clear is unconditional, not a {@code tryLock}: the sweep runs exactly when admissions
-   * contend the sampler lock, so a {@code tryLock} there would fail exactly when the release is
-   * needed and leave the old table pinned for the whole sweep interval. A pass in progress keeps its
-   * own local iterator, so clearing the field never touches a running walk.
+   * The clear takes no {@code tryLock}: the sweep runs exactly when admissions contend the sampler
+   * lock, so a {@code tryLock} there would fail exactly when the release is needed and leave the old
+   * table pinned for the whole sweep interval. A pass in progress keeps its own local iterator, so
+   * clearing the field never touches a running walk. The read before the write only skips the store
+   * when there is no hand to drop, which is the steady state.
    */
   public void releaseHand() {
-    cursor = null;
+    if (cursor != null) {
+      cursor = null;
+    }
   }
 }

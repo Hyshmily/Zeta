@@ -50,11 +50,22 @@ public interface HotKeyContextFactory {
    * Creates the context for one applied decision, bound to the collaborators this factory captured.
    * Every call builds a new instance; a context is never cached or shared across decisions.
    *
-   * @param decision the applied decision
-   * @param newlyHot whether the decision changed the key from cold to hot
+   * @param decision     the applied decision
+   * @param newlyHot     whether the decision changed the key from cold to hot
+   * @param lease        the lease this decision installed, or {@code null}
+   * @param endedLease   the lease this decision ended, or {@code null}
+   * @param endReason    why {@code endedLease} ended, or {@code null}
+   * @param fromSnapshot whether the decision arrived in a connect-time snapshot
    * @return the context to hand to {@link HotKeyHandler}
    */
-  HotKeyContext create(WorkerDecision decision, boolean newlyHot);
+  HotKeyContext create(
+    WorkerDecision decision,
+    boolean newlyHot,
+    @Nullable HeatLease lease,
+    @Nullable HeatLease endedLease,
+    HeatLease.@Nullable EndReason endReason,
+    boolean fromSnapshot
+  );
 
   /**
    * Binds the factory to the framework's collaborators.
@@ -73,8 +84,20 @@ public interface HotKeyContextFactory {
     @Nullable WarmScheduler warmScheduler,
     TtlPolicy ttlPolicy
   ) {
-    return (decision, newlyHot) ->
-      new DefaultContext(decision, newlyHot, cache, heatView, policies, warmScheduler, ttlPolicy);
+    return (decision, newlyHot, lease, endedLease, endReason, fromSnapshot) ->
+      new DefaultContext(
+        decision,
+        newlyHot,
+        lease,
+        endedLease,
+        endReason,
+        fromSnapshot,
+        cache,
+        heatView,
+        policies,
+        warmScheduler,
+        ttlPolicy
+      );
   }
 }
 
@@ -86,14 +109,16 @@ public interface HotKeyContextFactory {
 record DefaultContext(
   WorkerDecision decision,
   boolean newlyHot,
+  @Nullable HeatLease lease,
+  @Nullable HeatLease endedLease,
+  HeatLease.@Nullable EndReason endReason,
+  boolean fromSnapshot,
   HotKeyCache cache,
   HeatView heatView,
   NamespacePolicyRegistry policies,
   @Nullable WarmScheduler warmScheduler,
   TtlPolicy ttlPolicy
 ) implements HotKeyContext {
-  private static final CompletableFuture<Boolean> FALSE = CompletableFuture.completedFuture(false);
-
   /**
    * {@inheritDoc}
    *
@@ -107,11 +132,33 @@ record DefaultContext(
   /**
    * {@inheritDoc}
    *
+   * <p>Decoded through {@link CacheKeysPolicy#keyBodyOf(String)}, the one owner of the delimiter
+   * arithmetic: a TYPED and a PLAIN encoding of the same key answer the same body.
+   */
+  @Override
+  public String rawKey() {
+    return CacheKeysPolicy.keyBodyOf(key());
+  }
+
+  /**
+   * {@inheritDoc}
+   *
    * <p>Frozen with the decision, so a context a handler retained keeps answering for it.
    */
   @Override
-  public boolean isNewlyHot() {
+  public boolean newlyHot() {
     return newlyHot;
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Decoded through {@link CacheKeysPolicy#logicalNamespaceOf(String)}, so a TYPED and a PLAIN
+   * encoding of the same namespace answer the same name.
+   */
+  @Override
+  public @Nullable String namespace() {
+    return CacheKeysPolicy.logicalNamespaceOf(key());
   }
 
   /**
@@ -121,7 +168,7 @@ record DefaultContext(
    * handler's probe never counts as an access or reaches the frequency sketch.
    */
   @Override
-  public @Nullable EntryView currentEntry() {
+  public @Nullable EntryView entry() {
     return EntryView.snapshot(cache.table(), key(), ttlPolicy);
   }
 
@@ -134,17 +181,6 @@ record DefaultContext(
   @Override
   public boolean hasLiveEntry() {
     return liveResident(key()) != null;
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Decoded through {@link CacheKeysPolicy#logicalNamespaceOf(String)}, so a TYPED and a PLAIN
-   * encoding of the same namespace answer the same name.
-   */
-  @Override
-  public @Nullable String namespace() {
-    return CacheKeysPolicy.logicalNamespaceOf(key());
   }
 
   /**
@@ -171,26 +207,63 @@ record DefaultContext(
   /**
    * {@inheritDoc}
    *
-   * <p>The global warm switch is the first gate: with it off, an outage does not keep every HOT
-   * broadcast prewarming from the source. A namespace with no loader or with {@code prewarm = OFF}
-   * is refused before the TTL and heat gates run, and every refusal shares one completed
-   * {@code false} future, so a refusal allocates nothing. The trigger probe reads only the heat
-   * sources its mask allows.
+   * <p>A deployment without a scheduler answers {@code false} without touching the key.
    */
   @Override
-  public CompletableFuture<Boolean> prewarmIfAbsent() {
+  public boolean isKeepWarmArmed() {
+    WarmScheduler scheduler = warmScheduler;
+    return scheduler != null && scheduler.isArmed(key());
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>One resolution of the key's namespace policy, projected into the public record: no loader
+   * handle, no internal source fields, no allocation per query beyond the record itself.
+   */
+  @Override
+  public Policy policy() {
+    ResolvedNamespacePolicy resolved = policies.resolve(key());
+    return new Policy(
+      resolved.ttl(),
+      resolved.prewarm(),
+      resolved.keepWarm(),
+      resolved.loader() != null,
+      policies.isWarmEnabled()
+    );
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The gates run cheapest-first and in policy order: the global switch, the loader, the trigger,
+   * the TTL contract, then the resident probe. A namespace with {@code prewarm = OFF} therefore never
+   * reads the table at all.
+   */
+  @Override
+  public CompletableFuture<WarmOutcome> prewarm() {
     if (!policies.isWarmEnabled()) {
-      return FALSE;
+      return WarmOutcome.DISABLED.future();
     }
     String key = key();
     ResolvedNamespacePolicy policy = policies.resolve(key);
     CacheLoader<String, ?> loader = policy.loader();
-    if (loader == null || policy.prewarm() == HeatTrigger.OFF) {
-      return FALSE;
+    if (loader == null) {
+      return WarmOutcome.NO_LOADER.future();
     }
-    return policy.ttl().prewarmable() && liveResident(key) == null && heatView.matches(policy.prewarm(), key)
-      ? warmAsync(policy, loader)
-      : FALSE;
+    if (policy.prewarm() == HeatTrigger.OFF) {
+      return WarmOutcome.TRIGGER_REJECTED.future();
+    }
+    if (!policy.ttl().prewarmable()) {
+      return WarmOutcome.DYNAMIC_TTL.future();
+    }
+    if (liveResident(key) != null) {
+      return WarmOutcome.ALREADY_RESIDENT.future();
+    }
+    if (!heatView.matches(policy.prewarm(), key)) {
+      return WarmOutcome.TRIGGER_REJECTED.future();
+    }
+    return warm(key, loader, policy.ttl().hardTtlMs(), policy.ttl().softTtlMs());
   }
 
   /**
@@ -201,14 +274,78 @@ record DefaultContext(
    * never consulted.
    */
   @Override
-  public CompletableFuture<Boolean> prewarmWith(CacheLoader<String, ?> loader) {
-    if (!policies.isWarmEnabled()) {
-      return FALSE;
-    }
+  public CompletableFuture<WarmOutcome> prewarm(CacheLoader<String, ?> loader) {
     Objects.requireNonNull(loader, "loader");
+    if (!policies.isWarmEnabled()) {
+      return WarmOutcome.DISABLED.future();
+    }
     String key = key();
     ResolvedNamespacePolicy policy = policies.resolve(key);
-    return policy.ttl().prewarmable() && liveResident(key) == null ? warmAsync(policy, loader) : FALSE;
+    if (!policy.ttl().prewarmable()) {
+      return WarmOutcome.DYNAMIC_TTL.future();
+    }
+    if (liveResident(key) != null) {
+      return WarmOutcome.ALREADY_RESIDENT.future();
+    }
+    return warm(key, loader, policy.ttl().hardTtlMs(), policy.ttl().softTtlMs());
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Explicit TTLs are the caller's declaration, so the namespace's dynamic-TTL marker is not
+   * consulted: that marker exists because a <em>derived</em> lifetime cannot be guessed, and this
+   * call does not guess one. The durations are validated here, before the load is submitted: an
+   * unresolved {@code 0}/{@code -1} hard TTL or a negative soft TTL fails without spending a
+   * source query.
+   */
+  @Override
+  public CompletableFuture<WarmOutcome> prewarm(CacheLoader<String, ?> loader, long hardTtlMs, long softTtlMs) {
+    Objects.requireNonNull(loader, "loader");
+    CacheEntry.requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
+    CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
+    if (!policies.isWarmEnabled()) {
+      return WarmOutcome.DISABLED.future();
+    }
+    String key = key();
+    if (liveResident(key) != null) {
+      return WarmOutcome.ALREADY_RESIDENT.future();
+    }
+    return warm(key, loader, hardTtlMs, softTtlMs);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>No trigger check: the caller asked for a renewal of a resident entry, and the renewal spends
+   * the same budget any other background load does.
+   */
+  @Override
+  public CompletableFuture<WarmOutcome> renew() {
+    if (!policies.isWarmEnabled()) {
+      return WarmOutcome.DISABLED.future();
+    }
+    String key = key();
+    CacheLoader<String, ?> loader = policies.resolve(key).loader();
+    if (loader == null) {
+      return WarmOutcome.NO_LOADER.future();
+    }
+    return renew(key, loader);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>A caller-supplied loader replaces the namespace's, so only the global switch and residency
+   * gate it.
+   */
+  @Override
+  public CompletableFuture<WarmOutcome> renew(CacheLoader<String, ?> loader) {
+    Objects.requireNonNull(loader, "loader");
+    if (!policies.isWarmEnabled()) {
+      return WarmOutcome.DISABLED.future();
+    }
+    return renew(key(), loader);
   }
 
   /**
@@ -236,8 +373,9 @@ record DefaultContext(
    */
   @Override
   public void cancelKeepWarmIfCold() {
-    if (warmScheduler != null) {
-      warmScheduler.cancelIfCold(key());
+    WarmScheduler scheduler = warmScheduler;
+    if (scheduler != null) {
+      scheduler.cancelIfCold(key());
     }
   }
 
@@ -251,20 +389,33 @@ record DefaultContext(
   }
 
   /**
-   * Joins the single flight that reloads the key under the namespace's resolved hard and soft TTL.
-   * The key comes from the frozen decision, so this helper cannot warm a key other than the one the
-   * context describes.
-   *
-   * <p>The cast narrows the loader to the {@code Object} the cache stores; it does not change what
-   * the loader produces.
+   * Submits one prewarm for the frozen decision's key and maps a refusal into the outcome
+   * vocabulary. The key comes from the decision, so this helper cannot warm a key other than the one
+   * the context describes.
+   */
+  private CompletableFuture<WarmOutcome> warm(
+    String key,
+    CacheLoader<String, ?> loader,
+    long hardTtlMs,
+    long softTtlMs
+  ) {
+    return cache.warmAsync(key, objectLoader(loader), hardTtlMs, softTtlMs);
+  }
+
+  /** Submits one renewal for the frozen decision's key. */
+  private CompletableFuture<WarmOutcome> renew(String key, CacheLoader<String, ?> loader) {
+    if (liveResident(key) == null) {
+      return WarmOutcome.ABSENT_OR_EXPIRED.future();
+    }
+    return cache.renewAsync(key, objectLoader(loader));
+  }
+
+  /**
+   * Narrows a loader to the {@code Object} the cache stores. The cast does not change what the
+   * loader produces; it only aligns the type parameter with the L1 table's value type.
    */
   @SuppressWarnings("unchecked")
-  private CompletableFuture<Boolean> warmAsync(ResolvedNamespacePolicy policy, CacheLoader<String, ?> loader) {
-    return cache.warmAsync(
-      key(),
-      (CacheLoader<String, Object>) loader,
-      policy.ttl().hardTtlMs(),
-      policy.ttl().softTtlMs()
-    );
+  private static CacheLoader<String, Object> objectLoader(CacheLoader<String, ?> loader) {
+    return (CacheLoader<String, Object>) loader;
   }
 }

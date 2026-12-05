@@ -21,12 +21,12 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 /** Admission, reclaim and the saturation verdict are one locked pass over a softly capped map. */
@@ -127,7 +127,7 @@ class SamplingReclaimerTest {
     SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 2, 1);
     Field until = SamplingReclaimer.class.getDeclaredField("saturatedUntilMs");
     until.setAccessible(true);
-    ((AtomicLong) until.get(reclaimer)).set(0L);
+    until.setLong(reclaimer, 0L);
 
     long base = TimeSource.monotonicMillis();
     try {
@@ -256,17 +256,22 @@ class SamplingReclaimerTest {
     map.put("b", 1L);
     SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 2);
     AtomicInteger calls = new AtomicInteger();
+    List<String> walked = new ArrayList<>();
 
     assertThat(
       reclaimer.tryAdmit("new", 0L, (entry, slice) -> {
         calls.incrementAndGet();
+        walked.add(entry.getKey());
         // The periodic sweep removed one entry between the cap check and this pass.
         map.remove("b");
         return false;
       })
     ).isTrue();
 
+    // Two samples, but neither is a rescan: the second is the removed "b" the hand was already
+    // holding when the sweep dropped it from the table.
     assertThat(calls).hasValue(2);
+    assertThat(walked).containsExactlyInAnyOrder("a", "b");
     assertThat(reclaimer.rejectedNewKeys()).isZero();
     assertThat(reclaimer.consumeReliefRequest()).as("the table is below the cap again").isFalse();
 
@@ -345,6 +350,105 @@ class SamplingReclaimerTest {
       })
     ).isTrue();
     assertThat(second).as("the rebuilt hand covers the table again").containsExactlyInAnyOrder("a", "b");
+  }
+
+  /**
+   * A resumed pass can run off the tail of a table that shrank under it. It wraps to the head once
+   * and stops: restarting the iterator once per remaining step would hand the same survivor to the
+   * evictor again and again, holding the sampler lock against every concurrent arrival while it did.
+   */
+  @Test
+  void aResumedPassThatRunsOffTheTailWrapsOnlyOnce() {
+    long base = TimeSource.monotonicMillis();
+    try {
+      TimeSource.setTimeOffsetForTest(0, -base);
+      ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
+      for (int i = 0; i < 8; i++) {
+        map.put("k" + i, 1L);
+      }
+      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 6, 8);
+
+      // The first pass walks six of the eight entries and leaves the hand at the seventh.
+      assertThat(reclaimer.tryAdmit("first", 0L, (entry, slice) -> false)).isFalse();
+      assertThat(map).hasSize(8);
+      // Let the 50 ms window the empty pass opened expire.
+      TimeSource.setTimeOffsetForTest(0, -base + 60);
+
+      AtomicInteger calls = new AtomicInteger();
+      boolean[] swept = { false };
+      String[] survivor = new String[1];
+      assertThat(
+        reclaimer.tryAdmit("second", 0L, (entry, slice) -> {
+          calls.incrementAndGet();
+          if (!swept[0]) {
+            swept[0] = true;
+            // The periodic sweep freed every seat but the one this pass is looking at.
+            survivor[0] = entry.getKey();
+            map.keySet().retainAll(Set.of(survivor[0]));
+          }
+          return false;
+        })
+      ).isTrue();
+
+      assertThat(calls)
+        .as("two samples to the tail, one survivor after the wrap, and no rescan of that survivor")
+        .hasValue(3);
+      assertThat(map).containsOnlyKeys(survivor[0]);
+    } finally {
+      TimeSource.setTimeOffsetForTest(0, 0);
+    }
+  }
+
+  /**
+   * The cap check before the lock is a hint: a pass that just finished, or the periodic sweep, can
+   * free the seats between that check and the lock. The walk must re-read the size under the lock
+   * instead of sampling a table that is already below the cap — it would evict entries nobody needs
+   * to lose, count them as capacity evictions and hold the lock against every concurrent arrival.
+   */
+  @Test
+  void aStaleCapCheckIsRecheckedUnderTheLock() {
+    ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>() {
+      private final AtomicInteger reads = new AtomicInteger();
+
+      @Override
+      public long mappingCount() {
+        long actual = super.mappingCount();
+        // The cap check sees the table as it was before the sweep; the lock-time check sees it now.
+        return reads.getAndIncrement() == 0 ? Math.max(actual, 2L) : actual;
+      }
+    };
+    map.put("only", 1L);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 2);
+    AtomicInteger calls = new AtomicInteger();
+
+    assertThat(
+      reclaimer.tryAdmit("new", 0L, (entry, slice) -> {
+        calls.incrementAndGet();
+        return false;
+      })
+    ).isTrue();
+
+    assertThat(calls).as("the seat was free by the time the lock was held").hasValue(0);
+    assertThat(reclaimer.rejectedNewKeys()).isZero();
+  }
+
+  /**
+   * A pass that consumed the iterator's last entry has no hand left to resume from. Keeping the
+   * reference would pin the table array it was created over and the entry it last returned until the
+   * next pass or the next sweep.
+   */
+  @Test
+  void aPassThatEndedAtTheTailDropsItsHand() throws Exception {
+    ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
+    map.put("a", 1L);
+    map.put("b", 2L);
+    SamplingReclaimer<Long> reclaimer = twoEntryReclaimer(map);
+    Field hand = SamplingReclaimer.class.getDeclaredField("cursor");
+    hand.setAccessible(true);
+
+    assertThat(reclaimer.tryAdmit("new", 0L, (entry, slice) -> false)).isFalse();
+
+    assertThat(hand.get(reclaimer)).as("the exhausted hand is dropped when the pass ends").isNull();
   }
 
   private static void await(CountDownLatch latch) {

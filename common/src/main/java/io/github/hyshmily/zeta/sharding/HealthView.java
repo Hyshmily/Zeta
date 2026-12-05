@@ -127,4 +127,19 @@ public interface HealthView {
   default boolean isCurrentIncarnation(String workerId, long epoch) {
     return isAlive(workerId) && epochOf(workerId) == epoch;
   }
+
+  /**
+   * Timestamp-threading form of {@link #isCurrentIncarnation(String, long)}: the same judgment
+   * against a caller-supplied {@link io.github.hyshmily.zeta.util.TimeSource#monotonicMillis()
+   * monotonic} instant, so a walk over several Workers or leases samples the clock once instead of
+   * once per probe. Implementations without a cheaper form delegate to the two-argument overload.
+   *
+   * @param workerId the Worker node ID that issued the stamp (never {@code null})
+   * @param epoch    the epoch captured in the stamp
+   * @param now      the monotonic instant to judge against
+   * @return {@code true} if the Worker is alive as of {@code now} and has not restarted since
+   */
+  default boolean isCurrentIncarnation(String workerId, long epoch, long now) {
+    return isCurrentIncarnation(workerId, epoch);
+  }
 }

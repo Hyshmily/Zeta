@@ -588,11 +588,11 @@ User user = zeta.get("user:1", userLoader);
 
 **Behaviour without a registered namespace loader**:
 
-| Framework component                  | Loader registered                                           | No loader                                                                                                                |
-| ------------------------------------ | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `HotKeyHandler` prewarm              | Loads the missing value asynchronously on a valid HOT lease | Skips prewarming; HOT still fires `HotKeyListener`                                                                       |
-| `CacheSyncListener` (peer `REFRESH`) | Reloads asynchronously and updates L1                       | Degrades to a versioned local invalidation (unless `fallbackLoader` is set); the next read reloads                       |
-| `SyncPolicy.settle`                  | May rewrite the loaded value before it lands in L1          | Not reached without a loader (`VALUE_NOT_FOUND` invalidates first); under `fallbackLoader`, writes as-is (`isCacheable`) |
+| Framework component                  | Loader registered                                                                                     | No loader                                                                                                                |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `HotKeyHandler` prewarm              | Loads a missing value asynchronously and arms a resident's renewal; a connect-time snapshot arms only | Skips prewarming; HOT still fires `HotKeyListener`                                                                       |
+| `CacheSyncListener` (peer `REFRESH`) | Reloads asynchronously and updates L1                                                                 | Degrades to a versioned local invalidation (unless `fallbackLoader` is set); the next read reloads                       |
+| `SyncPolicy.settle`                  | May rewrite the loaded value before it lands in L1                                                    | Not reached without a loader (`VALUE_NOT_FOUND` invalidates first); under `fallbackLoader`, writes as-is (`isCacheable`) |
 
 ### Programmatic warming (`ZetaWarmConfigurer`)
 
@@ -755,23 +755,41 @@ public class ZetaStrategyConfiguration {
     return new HotKeyHandler() {
       @Override
       public void onHot(HotKeyContext context) {
-        if (!context.isNewlyHot()) {
-          return; // ignore a renewal broadcast over the same lease
+        if (!context.newlyHot()) {
+          return; // a repeat broadcast over the same lease is not a new heat event
         }
-        // inNamespace() / namespace() work with both TYPED and PLAIN encodings and compare logical names
-        if (context.inNamespace("flash")) {
-          if (context.hasLiveEntry()) {
-            context.armKeepWarm(); // already resident: keep it warm locally
-          } else {
-            // prewarm asynchronously with this stateless loader (skips the namespace prewarm trigger, still needs a static TTL)
-            context.prewarmWith(flashSaleLoader);
+        EntryView entry = context.entry();
+        if (entry != null && entry.isLive()) {
+          // Already resident, but stale or close to its hard deadline: reload now, then arm the cycle.
+          if (entry.softExpired() || entry.remainingHardMs() < 3_000L) {
+            context.renew();
           }
+          context.armKeepWarm();
           return;
         }
-        // every other namespace keeps the default: prewarm when absent, arm keep-warm when resident
-        HotKeyHandler.super.onHot(context);
+        // A connect-time snapshot never prewarms the whole hot set: that is the cold-start stampede.
+        if (context.fromSnapshot()) {
+          return;
+        }
+        if (context.inNamespace("flash")) {
+          // Dynamic TTL: store under the lifetime this invocation knows. The loader receives the
+          // physical key; rawKey() is the decoded form this business loader expects.
+          context.prewarm((key) -> flashSaleLoader.load(context.rawKey()), 30_000L, 10_000L);
+          return;
+        }
+        context.prewarm(); // namespace prewarm policy and static TTL
       }
-      // the default onCool withdraws a renewal that no longer satisfies its trigger, and a COOL never evicts or shortens a TTL
+
+      @Override
+      public void onCool(HotKeyContext context) {
+        context.cancelKeepWarmIfCold();
+        // endedLease() is non-null only when this node actually held a lease; a bare COOL tombstone
+        // reports null here.
+        HeatLease ended = context.endedLease();
+        if (ended != null) {
+          auditCool(context.namespace(), ended.rawKey(), ended.ageMs(), context.endReason());
+        }
+      }
     };
   }
 

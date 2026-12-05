@@ -95,7 +95,7 @@ public class SlidingWindowDetector {
 
   /**
    * CAS access to {@link KeyWindow#singleSlot}: the packed single-slice word of a window that has not
-   * expanded, and the point at which {@link #inflate(KeyWindow, long)} freezes it into the ring.
+   * expanded, and the point at which {@link #inflate(KeyWindow)} freezes it into the ring.
    */
   private static final VarHandle SINGLE_SLOT;
 
@@ -183,9 +183,9 @@ public class SlidingWindowDetector {
 
     /**
      * While the window is single-slice, the packed word of its only slice: high 32 bits the absolute
-     * slice tag, low 32 bits the saturating count. {@link #INFLATED} after
-     * {@link #inflate(KeyWindow, long)} froze it into the ring, and never written again. The tag is
-     * read relative to a nearby anchor, which is exact for every slice within {@code 2^31} of it.
+     * slice tag, low 32 bits the saturating count. {@link #INFLATED} after {@link #inflate(KeyWindow)}
+     * froze it into the ring, and never written again. A reader compares the tag against its own slice
+     * as a 32-bit difference, which is exact for every slice inside the window.
      */
     volatile long singleSlot;
 
@@ -220,9 +220,16 @@ public class SlidingWindowDetector {
    * key cost one bit instead of a window, so the tracker only ever hears about keys that came back.
    *
    * <p>Two fixed blocks rotate by the window length: a key counts as seen when either the current or
-   * the previous block holds both of its bits, so the effective memory is between one and two
+   * the previous block holds all of its bits, so the effective memory is between one and two
    * windows. The block that rotates in is cleared in place — no allocation on the rotation path, so a
    * 1 s window never hands the collector a pair of humongous arrays.
+   *
+   * <p><b>One probe is one word.</b> A key's three bits sit in the same 64-bit word, so recording
+   * them and asking whether they were already there is one atomic read-modify-write: the word it
+   * returns is both the answer and the evidence that a concurrent report of the same key completed
+   * the probe, so two concurrent first hits can never both absorb the key. Two words would make that
+   * pair of operations interleavable: each thread would see its own bit set and the other's missing,
+   * both would absorb, and the window the key earns later would start one count short.
    *
    * <p>False positives only weaken the filter (a first hit enters the table, which is exactly the
    * behaviour without a filter); they never drop traffic, because a report that is not admitted is
@@ -250,19 +257,25 @@ public class SlidingWindowDetector {
 
     private final Object[] rotationLocks = { new Object(), new Object() };
 
-    /** Rotation unit in slices: the detector's aligned window length. */
-    private final int windowSlices;
+    /** {@code log2} of the rotation unit: the window length in slices is a power of two. */
+    private final int windowShift;
 
     /**
-     * @param windowSlices the rotation unit in slices, at least one
+     * @param windowSlices the rotation unit in slices: a power of two, at least one
      */
     private Gate(int windowSlices) {
-      this.windowSlices = Math.max(1, windowSlices);
+      this.windowShift = Integer.numberOfTrailingZeros(windowSlices);
     }
 
     /**
      * Records one single-access hit and reports whether the key was already seen inside the filter's
      * memory.
+     *
+     * <p>The previous block is probed only while it still holds this window's predecessor, and only
+     * by reading it: a slot cleared for an older window answers for the wrong window, and clearing
+     * one that is merely idle for the first time would cost a 1 MiB {@code fill} under its rotation
+     * lock to read an all-zero word. A key already seen there is not written into the current block
+     * either: it becomes a window on this hit, so the filter's only job for it is done.
      *
      * <p>The hit is recorded in the block of its own window only while that slot has not rotated
      * past it: a batch whose sample predates a boundary the table has already left behind writes
@@ -270,53 +283,23 @@ public class SlidingWindowDetector {
      *
      * @param key      the cache key
      * @param nowSlice the hit's absolute slice number
-     * @return {@code true} when both probes were already set in the current or the previous block, or
-     *         were completed by a concurrent report of the same key
+     * @return {@code true} when the key's bits were already set in the current or the previous
+     *         block, including by a concurrent report of the same key
      */
     boolean seen(String key, long nowSlice) {
-      long window = Math.floorDiv(nowSlice, windowSlices);
-      long[] current = block((int) (window & 1L), window);
-      long[] previous = block((int) ((window - 1L) & 1L), window - 1L);
-
       long hash = Hashes.mix64(key);
-      long second = Hashes.mix64(hash);
-      int index1 = (int) hash & WORD_MASK;
-      int index2 = (int) second & WORD_MASK;
-      long bit1 = 1L << ((int) (hash >>> 40) & 63);
-      long bit2 = 1L << ((int) (second >>> 40) & 63);
-
-      boolean seen = containsBits(previous, index1, index2, bit1, bit2);
-      if (current == null) {
-        // The sample landed in a window both slots have already rotated past: nothing is recorded.
-        return seen;
+      long window = nowSlice >> windowShift;
+      int word = (int) hash & WORD_MASK;
+      long mask = (1L << (hash >>> 17)) | (1L << (hash >>> 23)) | (1L << (hash >>> 29));
+      int prevSlot = (int) ((window - 1L) & 1L);
+      if (clearedFor.get(prevSlot) == window - 1L && ((long) WORDS.getOpaque(blocks[prevSlot], word) & mask) == mask) {
+        return true;
       }
 
-      // The read-modify-write returns each word as this call found it, so the two returns are both
-      // halves of the current block's probe and the detection of a concurrent report of the same key
-      // that completed them in between: without that read-back both threads absorb the key and the
-      // window it earns later starts one access short. Reading the current block beforehand instead
-      // would add a third load that only ever sees the same bits or fewer.
-      long prior1 = (long) WORDS.getAndBitwiseOr(current, index1, bit1);
-      long prior2 = (long) WORDS.getAndBitwiseOr(current, index2, bit2);
-      return seen || ((prior1 & bit1) != 0L && (prior2 & bit2) != 0L);
-    }
-
-    /**
-     * Checks if the specified bits are set in the given block.
-     *
-     * @param block the block to check
-     * @param index1 the first index to check
-     * @param index2 the second index to check
-     * @param bit1 the first bit to check
-     * @param bit2 the second bit to check
-     * @return true if both bits are set, false otherwise
-     */
-    private static boolean containsBits(long@Nullable [] block, int index1, int index2, long bit1, long bit2) {
-      return (
-        block != null &&
-        ((long) WORDS.getOpaque(block, index1) & bit1) != 0L &&
-        ((long) WORDS.getOpaque(block, index2) & bit2) != 0L
-      );
+      long[] current = block((int) (window & 1L), window);
+      // The read-modify-write returns the word as this call found it: a set bit there means another
+      // report of the key set it first, which is the same linearization point the caller needs.
+      return current != null && (((long) WORDS.getAndBitwiseOr(current, word, mask)) & mask) == mask;
     }
 
     /**
@@ -427,17 +410,13 @@ public class SlidingWindowDetector {
    * at the cap. Callers that do not consume the sum use {@link #recordCountAtSlice(String, long, long)}.
    *
    * @param key      the cache key; must not be {@code null}
-   * @param count    the number of accesses to record (typically the batched add reported by an
-   *                 application instance); non-positive values are ignored, and the returned sum is
-   *                 then taken at {@code nowSlice}
+   * @param count    the number of accesses to record, positive (the ingest drops non-positive
+   *                 reports before they reach the detector)
    * @param nowSlice the batch's absolute slice number, from {@link #sliceIndex(long)}
    * @return the sum of the last {@link #windowSize} slices after adding {@code count}
    * @throws NullPointerException if {@code key} is {@code null}
    */
   public long addCountAtSlice(String key, long count, long nowSlice) {
-    if (count <= 0) {
-      return windowSumAtSlice(key, nowSlice);
-    }
     return recordCount((int) Math.min(count, Integer.MAX_VALUE), key, nowSlice, true);
   }
 
@@ -446,15 +425,19 @@ public class SlidingWindowDetector {
    * path needs the count for the cool-down but has no promotion decision pending, so walking the
    * ring only to discard the result would put hot traffic on the most expensive read.
    *
+   * <p>A key on this path has already earned a registry seat, so its window bypasses the
+   * tracked-key admission cap: refusing it because a cold flood filled the table would record
+   * silence for a key that is still being served and cool it under {@code LOW_QPS}. The seat table
+   * bounds these windows, not the detector's candidate cap.
+   *
    * @param key      the cache key; must not be {@code null}
-   * @param count    the number of accesses to record; non-positive values are ignored
+   * @param count    the number of accesses to record, positive (the ingest drops non-positive
+   *                 reports before they reach the detector)
    * @param nowSlice the batch's absolute slice number, from {@link #sliceIndex(long)}
    * @throws NullPointerException if {@code key} is {@code null}
    */
   public void recordCountAtSlice(String key, long count, long nowSlice) {
-    if (count > 0) {
-      recordCount((int) Math.min(count, Integer.MAX_VALUE), key, nowSlice, false);
-    }
+    recordCount((int) Math.min(count, Integer.MAX_VALUE), key, nowSlice, false);
   }
 
   /**
@@ -524,20 +507,21 @@ public class SlidingWindowDetector {
    *         {@code false}
    */
   private long addToExisting(int delta, long nowSlice, long lastSlice, boolean needSum, KeyWindow window) {
+    long[] slots = null;
     if (lastSlice - nowSlice <= windowSize) {
-      long[] slots = window.slices;
+      slots = window.slices;
       if (slots == null) {
         int inlineCount = addToSingleSlot(delta, nowSlice, window);
         if (inlineCount >= 0) {
-          return needSum ? inlineSpanSum(nowSlice, inlineCount, window) : 0L;
+          return needSum ? inlineCount : 0L;
         }
-        if (inlineCount == DROPPED) {
-          return 0L;
+        if (inlineCount == INFLATE) {
+          slots = inflate(window);
+          addToSlot(window, slots, delta, nowSlice);
         }
-
-        slots = inflate(window, nowSlice);
+      } else {
+        addToSlot(window, slots, delta, nowSlice);
       }
-      addToSlot(window, slots, (int) (nowSlice & lengthMask), delta, nowSlice);
     }
 
     if (!needSum) {
@@ -550,31 +534,21 @@ public class SlidingWindowDetector {
     if (latest == KeyWindow.EVICTED) {
       return 0L;
     }
-
-    long[] slots = window.slices;
-    if (slots == null) {
-      long slot = window.singleSlot;
-      if (slot != KeyWindow.INFLATED) {
-        long slotSlice = singleSlice(slot, nowSlice);
-        return Math.max(nowSlice, latest) - slotSlice <= windowSize ? count(slot) : 0L;
-      }
-      slots = inflate(window, nowSlice);
-    }
-    return sumRange(slots, Math.max(nowSlice, latest), windowSize + 1, lengthMask);
+    return slots != null ? sumRange(slots, latest, windowSize + 1) : sumWindow(window, latest, latest, windowSize + 1);
   }
 
   /**
    * Adds {@code delta} to a window that may still hold every count in one slice.
    *
-   * <p>One CAS decides both the slice and the count, so the two can never disagree. The three
-   * outcomes are the add itself, an expansion (the new write belongs to another live slice) and a
-   * drop (the resident slice is a rotation older than the window, which cannot happen with an
-   * in-window caller slice unless the 32-bit tag aliased).
+   * <p>One CAS decides both the slice and the count, so the two can never disagree. The outcomes are
+   * the add itself, an expansion (the new write belongs to another live slice), a drop (the caller's
+   * slice is older than the window, so its count would be unreachable), and the saturated count.
    *
    * <p>A slot tagged with a later slice is either a concurrent write that already advanced the
    * window — the acquire fence makes its 64-bit {@code lastSlice} advance visible — or the
    * {@code 2^31}-slice alias of a window long dead. The 64-bit last write tells the two apart: a
-   * newer write means two live slices, otherwise the tag is an alias and the slot is reusable.
+   * newer write inside the window means two live slices, a write the window has already left behind
+   * means this add is unreachable, and otherwise the tag is an alias and the slot is reusable.
    *
    * @param delta    the positive count to add
    * @param nowSlice the caller's absolute slice number
@@ -582,7 +556,7 @@ public class SlidingWindowDetector {
    * @return the count after the add, or {@link #INFLATE} / {@link #DROPPED}
    */
   private int addToSingleSlot(int delta, long nowSlice, KeyWindow window) {
-    long current = window.singleSlot;
+    long current = (long) SINGLE_SLOT.getOpaque(window);
     for (;;) {
       if (current == KeyWindow.INFLATED) {
         return INFLATE;
@@ -598,19 +572,21 @@ public class SlidingWindowDetector {
         }
 
         next = pack(nowSlice, saturatingAdd(base, delta));
+      } else if (ahead < -windowSize) {
+        // The resident slice slid out of the window: replace it instead of allocating a ring.
+        next = pack(nowSlice, delta);
       } else if (ahead > 0) {
         VarHandle.acquireFence();
         long latest = window.lastSlice;
-        if (latest == KeyWindow.EVICTED) {
+        if (latest == KeyWindow.EVICTED || latest - nowSlice > windowSize) {
+          // This write's slice is already older than the window the newer one opened; expanding here
+          // would allocate a ring only for the add to be dropped by its tag.
           return DROPPED;
         }
         if (latest > nowSlice) {
           return INFLATE;
         }
 
-        next = pack(nowSlice, delta);
-      } else if (-ahead > windowSize) {
-        // The resident slice slid out of the window: replace it instead of allocating a ring.
         next = pack(nowSlice, delta);
       } else {
         return INFLATE;
@@ -625,29 +601,6 @@ public class SlidingWindowDetector {
   }
 
   /**
-   * The window sum for a window that answered its add from the single slot, or the ring sum when a
-   * concurrent writer inflated it between the add and this read.
-   *
-   * @param nowSlice    the caller's absolute slice number
-   * @param inlineCount the count the caller's {@link #addToSingleSlot} left in the window
-   * @param window      the key's window
-   * @return the sum the caller's add should report
-   */
-  private long inlineSpanSum(long nowSlice, int inlineCount, KeyWindow window) {
-    long latest = window.lastSlice;
-    if (latest == KeyWindow.EVICTED) {
-      return 0L;
-    }
-
-    long[] slots = window.slices;
-    if (slots == null) {
-      return latest - nowSlice <= windowSize ? inlineCount : 0L;
-    }
-
-    return sumRange(slots, Math.max(nowSlice, latest), windowSize + 1, lengthMask);
-  }
-
-  /**
    * Expands a single-slice window into its ring, migrating the inline count.
    *
    * <p>The freeze ({@code getAndSet(INFLATED)}) is the linearization point: an adder that wins its
@@ -657,17 +610,21 @@ public class SlidingWindowDetector {
    * that sees a non-null {@code slices} sees a complete ring. The monitor is entered at most once per
    * window and no map operation runs inside it.
    *
-   * <p>The frozen word carries only the slice's low 32 bits, so the absolute slice is resolved
-   * against the caller's anchor — exact for every slice inside the window. A frozen count whose
-   * resolved slice is outside the ring's span belongs to traffic no sum can reach and is dropped
-   * rather than re-attributed to a live slice.
+   * <p>The frozen word is written through unchanged: it is already the packed slot, tag and count
+   * together, and the ring slot is chosen by that tag. Resolving the tag against the caller's slice
+   * first — and dropping the word when the two disagree — loses the count whenever a concurrent
+   * writer re-tagged the slot after the caller decided to expand: that newer tag is then the newest
+   * traffic, and the window reading the ring must see it. No stale tag can be summed, because the
+   * ring is private until the publication below and every later read matches the tag it expects.
    *
-   * @param window      the window to expand
-   * @param anchorSlice the caller's absolute slice, used to resolve the frozen tag
+   * <p>A section that finds the array absent always finds a live word: the only writer of the
+   * {@code INFLATED} sentinel publishes the array under this same monitor, so the frozen value can
+   * never be the sentinel here.
+   *
+   * @param window the window to expand
    * @return the published ring
    */
-  @SuppressWarnings("all")
-  long[] inflate(KeyWindow window, long anchorSlice) {
+  long[] inflate(KeyWindow window) {
     long[] slots = window.slices;
     if (slots != null) {
       return slots;
@@ -681,17 +638,37 @@ public class SlidingWindowDetector {
 
       slots = new long[windowSize << 1];
       long frozen = (long) SINGLE_SLOT.getAndSet(window, KeyWindow.INFLATED);
-      if (frozen != KeyWindow.INFLATED) {
-        long slotSlice = singleSlice(frozen, anchorSlice);
-        long age = anchorSlice - slotSlice;
-        if (age <= windowSize && age >= -windowSize) {
-          slots[(int) (slotSlice & lengthMask)] = pack(slotSlice, count(frozen));
-        }
-      }
-
+      slots[tag(frozen) & lengthMask] = frozen;
       window.slices = slots;
       return slots;
     }
+  }
+
+  /**
+   * The sum of one window from whichever representation the window holds: the ring when it has one,
+   * the single slot while that slot still lies inside the range, otherwise zero.
+   *
+   * <p>The single-slot branch compares 32-bit tags instead of resolving the slot against an anchor:
+   * the read slice may be far from the slot's own — a write that fell out of the window still asks
+   * for the sum — and the tag subtraction is exact for every slice inside the window without a
+   * 64-bit rebase that could land in the wrong era.
+   *
+   * @param window    the key's window
+   * @param readSlice the absolute slice the caller judges the single slot against
+   * @param endSlice  the newest absolute slice of the range, used when the window has a ring
+   * @param slotCount the number of slices in the range, at most {@code 2 * windowSize}
+   * @return the range's sum
+   */
+  private long sumWindow(KeyWindow window, long readSlice, long endSlice, int slotCount) {
+    long[] slots = window.slices;
+    if (slots == null) {
+      long slot = window.singleSlot;
+      if (slot != KeyWindow.INFLATED) {
+        return tag(slot) - (int) readSlice >= -windowSize ? count(slot) : 0L;
+      }
+      slots = inflate(window);
+    }
+    return sumRange(slots, endSlice, slotCount);
   }
 
   /**
@@ -702,7 +679,18 @@ public class SlidingWindowDetector {
    * admission triggers removes a different key and must not run inside a mapping replacement. The
    * order stays reclaimer → slice CAS → bin lock, with no object monitor. A fresh window is
    * installed already carrying {@code delta}, so the call returns it directly; a live window found
-   * by a lost race receives the add.
+   * by a lost race receives the add, and the advance that found it is the value handed on instead of
+   * a second read of the window's last write.
+   *
+   * <p>An empty bin takes {@link ConcurrentHashMap#putIfAbsent}'s lock-free CAS path, so the common
+   * first touch allocates neither the map's reservation node nor a capturing lambda, and neither
+   * building nor advancing a window ever holds the bin lock. A tombstoned mapping is swapped
+   * atomically by {@link ConcurrentHashMap#replace}; once it is gone, the next {@code putIfAbsent}
+   * retries as a plain creation.
+   *
+   * <p>Only a promotion candidate ({@code needSum}) pays the tracked-key admission sample. An
+   * already-hot report has a registry seat and must be recorded even at the cap, or the cool-down
+   * reads zero for a key that is still being served.
    *
    * @param delta    the positive count to record
    * @param key      the key being admitted
@@ -712,22 +700,35 @@ public class SlidingWindowDetector {
    *         {@code needSum} is {@code false}
    */
   private long admitAndRecord(int delta, String key, long nowSlice, boolean needSum) {
-    if (!reclaimer.tryAdmit(key, nowSlice, sampledEvictor)) {
+    // An already-hot report carries its own seat: its window feeds the LOW_QPS cool-down, and a
+    // refused window reads as silence and cools a key that is still being served. The hot set is
+    // capped by the registry's seats, so admitting these windows cannot grow the table without
+    // bound; only a promotion candidate pays the tracked-key sample.
+    if (needSum && !reclaimer.tryAdmit(key, nowSlice, sampledEvictor)) {
       // A sampled tombstone is already gone, so the replacement is a new admission: it passes the
       // same soft-cap sample and saturation gate as a first touch.
       return 0L;
     }
 
-    KeyWindow existing = publishOrGetExisting(delta, key, nowSlice);
-    if (existing == null) {
-      // The fresh window was installed with `delta` in its single slot; linearizable at publication.
-      return needSum ? delta : 0L;
-    }
+    KeyWindow fresh = new KeyWindow(nowSlice, delta);
+    for (;;) {
+      KeyWindow existing = windows.putIfAbsent(key, fresh);
+      if (existing == null) {
+        // The fresh window was installed with `delta` in its single slot; linearizable at publication.
+        return needSum ? delta : 0L;
+      }
 
-    long latest = existing.lastSlice;
-    // A concurrent eviction between the lost race and this read removed the mapping; there is no
-    // live window left to count against.
-    return latest == KeyWindow.EVICTED ? 0L : addToExisting(delta, nowSlice, latest, needSum, existing);
+      long lastSlice = advance(existing, nowSlice);
+      if (lastSlice != KeyWindow.EVICTED) {
+        return addToExisting(delta, nowSlice, lastSlice, needSum, existing);
+      }
+
+      if (windows.replace(key, existing, fresh)) {
+        // The evictor tombstoned this mapping and is about to remove it; installing the fresh window
+        // keeps the key live.
+        return needSum ? delta : 0L;
+      }
+    }
   }
 
   /**
@@ -747,29 +748,29 @@ public class SlidingWindowDetector {
    *
    * @param window   the key's window, the source of the 64-bit last write
    * @param slots    the window's published ring
-   * @param index    the slot index, {@code addSlice & lengthMask}
    * @param delta    the positive count to add
    * @param addSlice the absolute slice of this add
    */
-  void addToSlot(KeyWindow window, long[] slots, int index, int delta, long addSlice) {
+  void addToSlot(KeyWindow window, long[] slots, int delta, long addSlice) {
+    int index = (int) addSlice & lengthMask;
     long current = (long) SLICES.getOpaque(slots, index);
     for (;;) {
       int base = 0;
+      // An all-zero word is an unwritten slot, not a slice-0 write: without this branch a negative
+      // add slice would make the empty tag look like a newer rotation.
       if (current != 0L) {
-        // An all-zero word is an unwritten slot, not a slice-0 write: without this branch a
-        // negative add slice would make the empty tag look like a newer rotation.
         int ahead = tag(current) - (int) addSlice;
-        if (ahead > 0) {
-          VarHandle.acquireFence();
-          long latest = window.lastSlice;
-          if (latest == KeyWindow.EVICTED || latest - addSlice > windowSize) {
-            return;
-          }
-        } else if (ahead == 0) {
+        if (ahead == 0) {
           base = count(current);
           if (base == Integer.MAX_VALUE) {
             // The slice is already saturated: the packed word would be identical, and the CAS would
             // only make every consumer contend for the same cache line to write it back.
+            return;
+          }
+        } else if (ahead > 0) {
+          VarHandle.acquireFence();
+          long latest = window.lastSlice;
+          if (latest == KeyWindow.EVICTED || latest - addSlice > windowSize) {
             return;
           }
         }
@@ -786,19 +787,6 @@ public class SlidingWindowDetector {
 
   private static int saturatingAdd(int base, int delta) {
     return base >= Integer.MAX_VALUE - delta ? Integer.MAX_VALUE : base + delta;
-  }
-
-  /**
-   * Resolves a packed single slot's absolute slice against a nearby anchor. Only the low 32 bits are
-   * stored, so the difference is a 32-bit value added to the 64-bit anchor; that is exact for every
-   * slice within {@code 2^31} of it, which every live count is.
-   *
-   * @param packed the packed single-slot word
-   * @param anchor an absolute slice near the word's slice
-   * @return the absolute slice the word belongs to
-   */
-  private static long singleSlice(long packed, long anchor) {
-    return anchor + (tag(packed) - (int) anchor);
   }
 
   /** @return the slice tag stored in a packed slot */
@@ -857,42 +845,6 @@ public class SlidingWindowDetector {
   }
 
   /**
-   * Publishes a fresh pre-filled window, or advances the one a concurrent admission published first.
-   *
-   * <p>An empty bin takes {@link ConcurrentHashMap#putIfAbsent}'s lock-free CAS path, so the common
-   * first-touch allocates neither the map's reservation node nor a capturing lambda. The window
-   * build and the last-slice CAS then happen outside the bin lock, so the create path never holds a
-   * map lock while it builds or advances a window. A tombstoned mapping is swapped atomically by
-   * {@link ConcurrentHashMap#replace}; when it is gone already, the next {@code putIfAbsent} retries
-   * as a plain creation.
-   *
-   * @param delta    the positive count to place in a fresh window's single slot
-   * @param key      the key being admitted
-   * @param nowSlice the caller's absolute slice number
-   * @return {@code null} when the fresh window was installed, or the live window that won the race
-   */
-  @Nullable
-  private KeyWindow publishOrGetExisting(int delta, String key, long nowSlice) {
-    KeyWindow fresh = new KeyWindow(nowSlice, delta);
-    for (;;) {
-      KeyWindow existing = windows.putIfAbsent(key, fresh);
-      if (existing == null) {
-        return null;
-      }
-
-      if (advance(existing, nowSlice) != KeyWindow.EVICTED) {
-        return existing;
-      }
-
-      if (windows.replace(key, existing, fresh)) {
-        // The evictor tombstoned this mapping and is about to remove it; installing the fresh window
-        // keeps the key live.
-        return null;
-      }
-    }
-  }
-
-  /**
    * Tombstones one sampled victim with a CAS from the last observed slice and removes the mapping
    * with an identity-matched remove after the CAS. The idle boundary is the same slice boundary
    * {@link #windowSum(String)} uses, so a capacity reclaim can never remove a guard slice a reader
@@ -932,35 +884,31 @@ public class SlidingWindowDetector {
    * Sums the slots for the absolute slices {@code [endSlice - slotCount + 1, endSlice]}. A slot is
    * included only when its tag equals the slice it would represent, so a late write from a previous
    * rotation is ignored rather than re-attributed. The walk is split at the ring's end into at most
-   * two forward runs, which keeps ascending indexes for the hardware prefetcher and pays no mask per
-   * slot.
+   * two forward runs, which keeps ascending indexes for the hardware prefetcher and lets the JIT
+   * prove both indexes inside the array.
    *
-   * @param slices     the doubled ring
-   * @param endSlice   the newest absolute slice in the range
-   * @param slotCount  the number of slices, at most {@code slices.length}
-   * @param lengthMask bitmask for the doubled buffer index
+   * @param slices    the doubled ring
+   * @param endSlice  the newest absolute slice in the range
+   * @param slotCount the number of slices in the range, at least one and at most {@code slices.length}
    * @return the range's sum
    */
-  static long sumRange(long[] slices, long endSlice, int slotCount, int lengthMask) {
-    if (slotCount <= 0) {
-      return 0L;
-    }
+  static long sumRange(long[] slices, long endSlice, int slotCount) {
     long sum = 0L;
-    int capacity = lengthMask + 1;
-    long slice = endSlice - slotCount + 1L;
-    int start = (int) (slice & lengthMask);
+    int capacity = slices.length;
+    int sliceTag = (int) (endSlice - slotCount + 1L);
+    int start = sliceTag & (capacity - 1);
     int firstRun = Math.min(slotCount, capacity - start);
-    for (int i = 0; i < firstRun; i++, slice++) {
-      long packed = (long) SLICES.getOpaque(slices, start + i);
-      if (tag(packed) == (int) slice) {
+    for (int i = start, end = start + firstRun; i < end; i++, sliceTag++) {
+      long packed = (long) SLICES.getOpaque(slices, i);
+      if (tag(packed) == sliceTag) {
         sum += count(packed);
       }
     }
 
     int remaining = slotCount - firstRun;
-    for (int i = 0; i < remaining; i++, slice++) {
+    for (int i = 0; i < remaining; i++, sliceTag++) {
       long packed = (long) SLICES.getOpaque(slices, i);
-      if (tag(packed) == (int) slice) {
+      if (tag(packed) == sliceTag) {
         sum += count(packed);
       }
     }
@@ -995,7 +943,7 @@ public class SlidingWindowDetector {
   }
 
   /**
-   * The shared read-only sum behind {@link #windowSum(String)} and a non-positive add: the same
+   * The read-only sum behind {@link #windowSum(String)} and {@link #windowSumAt(String, long)}: the
    * last-write-anchored range, taken at the caller's slice without re-sampling the clock.
    *
    * <p>A window that has not expanded contributes its single slot while that slot's slice is still
@@ -1023,19 +971,11 @@ public class SlidingWindowDetector {
       return 0L;
     }
 
-    long[] slots = window.slices;
-    if (slots == null) {
-      long slot = window.singleSlot;
-      if (slot != KeyWindow.INFLATED) {
-        return nowSlice - singleSlice(slot, nowSlice) <= windowSize ? count(slot) : 0L;
-      }
-      slots = inflate(window, nowSlice);
-    }
     // Slices after the last write are known empty, so the walk starts there rather than at the
     // current slice: the covered range is [nowSlice - windowSize, lastSlice], and its guard slot
     // drops out one slice at a time as the silence grows.
     long silenceSlices = Math.max(0L, elapsedSlices);
-    return sumRange(slots, lastSlice, (int) (windowSize + 1 - silenceSlices), lengthMask);
+    return sumWindow(window, nowSlice, lastSlice, (int) (windowSize + 1 - silenceSlices));
   }
 
   /**
@@ -1086,13 +1026,12 @@ public class SlidingWindowDetector {
   private void evict(long staleSlices) {
     long nowSlice = sliceIndex(TimeSource.monotonicMillis());
 
-    // The iterator is weakly consistent, so removing an entry through the map while walking it is
-    // safe. The tombstone CAS still guards against a concurrent add refreshing the slice, and the
-    // walk allocates no candidate snapshot: `next()` returns the map's own node.
+    // forEach walks the table's own traverser: an entry iterator would allocate one MapEntry per
+    // entry, which at the default one-million cap is tens of megabytes of young garbage per sweep.
+    // The walk is weakly consistent and removes entries through the map, which the tombstone CAS
+    // below still guards against a concurrent add refreshing the slice.
     try {
-      for (Map.Entry<String, KeyWindow> entry : windows.entrySet()) {
-        removeIfStale(entry.getKey(), nowSlice, staleSlices, entry.getValue());
-      }
+      windows.forEach((key, window) -> removeIfStale(key, nowSlice, staleSlices, window));
     } finally {
       // Drop the hand after the walk, not before: a sample that starts during the sweep can
       // otherwise park a fresh iterator on a table sized for the burst the sweep just drained.

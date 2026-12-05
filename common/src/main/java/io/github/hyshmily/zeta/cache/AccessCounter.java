@@ -61,8 +61,8 @@ import org.springframework.beans.factory.InitializingBean;
  *
  * <p><b>Non-reporting reads stay off the read thread's sketch locks.</b> A read whose
  * {@code GetPolicy.report} is {@code false} is batched into the detector leg and drained on the
- * next tide, while its read evidence is delivered to the {@link ReadObserver} immediately so a
- * keep-warm task is still armed for a locally read key.
+ * next tide, where it is delivered to the {@link ReadObserver} as its own batch — the read thread
+ * itself never resolves a namespace policy or probes heat.
  *
  * <p><b>Thread safety.</b> {@link #record(String, boolean)} is lock-free via {@link WaveCounter}.
  * Detector accumulation and scheduled flushes serialize on {@code this} so shutdown draining never
@@ -195,10 +195,11 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   /**
    * Records a single read access. A reporting read (or any read when no reporter is wired) enters
    * the merged {@link WaveCounter} pipeline; a non-reporting read is buffered into the detector leg
-   * and reported to the {@link ReadObserver} directly.
+   * and observed on the next tide like every other read.
    *
-   * <p>Buffering non-reporting reads keeps the read path off the sketch's stripe locks while
-   * notifying {@link ReadObserver} directly for keep-warm renewal (design decisions: access counting).
+   * <p>Buffering non-reporting reads keeps the read path off the sketch's stripe locks and off the
+   * warm scheduler: a cache hit pays one map increment, never a task-map walk, a policy lookup and
+   * a heat probe.
    *
    * @param cacheKey the accessed physical key
    * @param report   {@code true} to include this read in the worker reporting pipeline
@@ -209,14 +210,6 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       return;
     }
     localOnlyReads.computeIfAbsent(cacheKey, unused -> new AtomicLong()).incrementAndGet();
-    ReadObserver observer = readObserver;
-    if (observer != ReadObserver.NONE) {
-      try {
-        observer.onRead(cacheKey, TimeSource.monotonicMillis());
-      } catch (RuntimeException e) {
-        log.debug("Read observer failed for a local-only read", e);
-      }
-    }
   }
 
   /**
@@ -283,21 +276,50 @@ public class AccessCounter implements InitializingBean, DisposableBean {
 
   /**
    * Consumes one tide snapshot from {@link WaveCounter}: feeds the local detector leg first
-   * (under monitor), notifies {@link #readObserver}, and publishes to {@link #reporter} outside
-   * the monitor so remote backpressure cannot block detector flushes or shutdown draining.
+   * (under monitor), delivers both read batches to {@link #readObserver}, and publishes to
+   * {@link #reporter} outside the monitor so remote backpressure cannot block detector flushes or
+   * shutdown draining.
+   *
+   * <p>The reads excluded from reporting are their own batch: they never entered the
+   * {@link WaveCounter}, and the observer is the only consumer that sees why they were read. Both
+   * batches share one clock sample, so a keep-warm cycle's evidence and the tide it arrived with
+   * agree.
    *
    * @param snapshot the borrowed flat tide snapshot (may be empty; must not be retained)
    */
   void onTide(TideSnapshot snapshot) {
-    mergeIntoSketches(snapshot, drainLocalOnlyReads());
-    try {
-      readObserver.onReads(snapshot, TimeSource.monotonicMillis());
-    } catch (RuntimeException e) {
-      log.debug("Read observer failed for a tide of {} keys", snapshot.size(), e);
-    }
+    TideSnapshot localReads = drainLocalOnlyReads();
+    mergeIntoSketches(snapshot, localReads);
+    notifyReadObserver(snapshot, localReads);
     if (reporter != null) {
       // Deliver empty snapshots too so the reporter's feed loop observes idle windows.
       reporter.publishBatch(snapshot);
+    }
+  }
+
+  /**
+   * Hands both read batches of one tide to {@link #readObserver}, each isolated so a failing
+   * observer cannot skip the reporter leg. An empty batch is not delivered.
+   */
+  private void notifyReadObserver(TideSnapshot reported, TideSnapshot localOnly) {
+    ReadObserver observer = readObserver;
+    if (observer == ReadObserver.NONE) {
+      return;
+    }
+    long now = TimeSource.monotonicMillis();
+    if (!reported.isEmpty()) {
+      try {
+        observer.onReads(reported, now);
+      } catch (RuntimeException e) {
+        log.debug("Read observer failed for a tide of {} keys", reported.size(), e);
+      }
+    }
+    if (!localOnly.isEmpty()) {
+      try {
+        observer.onReads(localOnly, now);
+      } catch (RuntimeException e) {
+        log.debug("Read observer failed for a tide of {} unreported keys", localOnly.size(), e);
+      }
     }
   }
 
