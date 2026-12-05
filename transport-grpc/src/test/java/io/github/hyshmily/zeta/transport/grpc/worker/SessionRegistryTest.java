@@ -164,8 +164,8 @@ class SessionRegistryTest {
     registry.open(hello("app-1"), stalled, 1, 1024, DIRECT);
     registry.open(hello("app-1", "app-2"), healthy, 1, 1024, DIRECT);
 
-    assertThat(registry.broadcast("app-1", frame(WireFrame.TAG_DECISION, 8))).isEqualTo(2);
-    assertThat(registry.broadcast("app-1", frame(WireFrame.TAG_DECISION, 8))).isEqualTo(1);
+    assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isEqualTo(2);
+    assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isEqualTo(1);
     assertThat(registry.dropped()).isEqualTo(1);
     assertThat(stalled.sent).isEmpty();
     assertThat(healthy.sent).hasSize(2);
@@ -206,8 +206,8 @@ class SessionRegistryTest {
 
     first.close();
 
-    assertThat(registry.size("app-1")).isEqualTo(1);
-    assertThat(registry.broadcast("app-1", frame(WireFrame.TAG_DECISION, 8))).isEqualTo(1);
+    assertThat(registry.size()).isEqualTo(1);
+    assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isEqualTo(1);
     assertThat(replacement.pending()).isZero();
     assertThat(registry.opened()).isEqualTo(2);
     assertThat(registry.closed()).isEqualTo(1);
@@ -243,9 +243,9 @@ class SessionRegistryTest {
     observer.failWrites = true;
     registry.open(hello("app-1"), observer, 8, 1024, DIRECT);
 
-    assertThat(registry.broadcast("app-1", frame(WireFrame.TAG_DECISION, 8))).isZero();
+    assertThat(registry.broadcast(frame(WireFrame.TAG_DECISION, 8))).isZero();
     assertThat(registry.dropped()).isEqualTo(1);
-    assertThat(registry.size("app-1")).isZero();
+    assertThat(registry.size()).isZero();
   }
 
   @Test
@@ -289,6 +289,66 @@ class SessionRegistryTest {
     assertThat(registry.size()).isZero();
     assertThat(registry.opened()).isEqualTo(2);
     assertThat(registry.closed()).isEqualTo(2);
+  }
+
+  /**
+   * A close that lands while the drain writes its last budgeted frame is delegated to the drain
+   * (the drain owns the writer token, and {@code onCompleted} may not race an in-flight
+   * {@code onNext}). The budget-exhausted exit therefore has to claim the completion itself:
+   * leaving through that branch with only the token cleared left the session registered forever,
+   * and every shutdown then waited out the server's whole termination grace period.
+   */
+  @Test
+  void aCloseDuringTheLastBudgetedFrameStillCompletesTheStream() {
+    FakeObserver observer = new FakeObserver(false);
+    SessionRegistry registry = new SessionRegistry();
+    // A backlog that exactly fills one scheduled pass, so the write that closes the session is the
+    // one that exhausts the budget.
+    int budget = 64;
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, budget, 1 << 20, DIRECT);
+    for (int i = 0; i < budget; i++) {
+      assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isTrue();
+    }
+    int[] writes = { 0 };
+    observer.onWrite = () -> {
+      if (++writes[0] == budget) {
+        session.close();
+      }
+    };
+
+    observer.ready = true;
+    observer.fireReady();
+
+    assertThat(observer.completed).isTrue();
+    assertThat(registry.size()).isZero();
+    assertThat(registry.closed()).isEqualTo(1);
+  }
+
+  /**
+   * A stalled stream is woken by its {@code onReady} callback, so an offer has nothing to schedule:
+   * the task would see {@code !isReady()} and exit, and one task per broadcast frame is exactly what
+   * turns one slow App into load on the executor every healthy App's uplink callback shares.
+   */
+  @Test
+  void offersToANotReadyStreamDoNotScheduleADrainPerFrame() {
+    ManualExecutor executor = new ManualExecutor();
+    FakeObserver observer = new FakeObserver(false);
+    SessionRegistry registry = new SessionRegistry();
+    SessionRegistry.Session session = registry.open(hello("app-1"), observer, 64, 1 << 20, executor);
+
+    for (int i = 0; i < 8; i++) {
+      assertThat(session.offer(frame(WireFrame.TAG_DECISION, 8))).isTrue();
+    }
+
+    assertThat(executor.size()).isZero();
+    assertThat(session.pending()).isEqualTo(8);
+
+    // Readiness is what starts the drain, and the queued frames leave together.
+    observer.ready = true;
+    session.drain(64);
+
+    assertThat(observer.sent).hasSize(8);
+    assertThat(session.pending()).isZero();
   }
 
   private static TransportMethods.Hello hello(String appName) {
@@ -338,6 +398,7 @@ class SessionRegistryTest {
     private boolean inWrite;
     private boolean completedInsideWrite;
     private Runnable onWrite;
+    private Runnable readyHandler;
 
     FakeObserver(boolean ready) {
       this.ready = ready;
@@ -391,7 +452,13 @@ class SessionRegistryTest {
 
     @Override
     public void setOnReadyHandler(Runnable onReadyHandler) {
-      // The registry installs a drain hook; this fake drives drain() from the test instead.
+      // The registry installs a drain hook; the test drives it through fireReady().
+      this.readyHandler = onReadyHandler;
+    }
+
+    /** Simulates gRPC reporting the stream ready again after a stall. */
+    void fireReady() {
+      readyHandler.run();
     }
 
     @Override

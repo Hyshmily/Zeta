@@ -15,9 +15,11 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.app;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -68,23 +70,27 @@ public final class GrpcAppLinks implements AutoCloseable {
 
   private static final long RETIRE_GRACE_SECONDS = GrpcTransport.SHUTDOWN_GRACE_SECONDS;
 
+  private final ConcurrentMap<String, GrpcTransport> byNodeId = new ConcurrentHashMap<>();
+  private final ReentrantLock refreshLock = new ReentrantLock();
+  private final AtomicBoolean started = new AtomicBoolean();
+  private final ScheduledExecutorService scheduler;
   private final TransportMethods.Hello hello;
   private final Consumer<WireFrame> downlink;
-  private final TransportTuning tuning;
-  private final WorkerDiscovery discovery;
-  private final ConcurrentMap<String, GrpcTransport> byNodeId = new ConcurrentHashMap<>();
-  /**
-   * Transports already detached from {@link #byNodeId} but not yet forced down. Guarded by
-   * {@link #refreshLock}, so {@link #close()} can reclaim them: a retired channel that no refresh
-   * ever revisits must still be shut down with the links.
-   */
-  private final Set<GrpcTransport> retiring = ConcurrentHashMap.newKeySet();
-  private final Map<String, WorkerEndpoint> endpoints = new HashMap<>();
-  private final ReentrantLock refreshLock = new ReentrantLock();
-  private final ScheduledExecutorService scheduler;
   private final ExecutorService callExecutor;
+  private final WorkerDiscovery discovery;
+  private final TransportTuning tuning;
   private final long refreshMillis;
-  private final AtomicBoolean started = new AtomicBoolean();
+
+  /**
+   * Transports already detached from {@link #byNodeId} but not yet forced down, so
+   * {@link #close()} can reclaim them: a retired channel that no refresh ever revisits must still
+   * be shut down with the links.
+   */
+  @GuardedBy("refreshLock")
+  private final Set<GrpcTransport> retiring = ConcurrentHashMap.newKeySet();
+
+  @GuardedBy("refreshLock")
+  private final Map<String, WorkerEndpoint> endpoints = new HashMap<>();
 
   /** The connections as of the last refresh that changed them; replaced, never mutated. */
   private volatile GrpcTransport[] snapshot = new GrpcTransport[0];
@@ -260,7 +266,7 @@ public final class GrpcAppLinks implements AutoCloseable {
       log.warn("Worker discovery returned no endpoints; keeping {} live stream(s)", byNodeId.size());
       return;
     }
-    Map<String, WorkerEndpoint> wanted = new HashMap<>();
+    Map<String, WorkerEndpoint> wanted = new HashMap<>(CollectionSizing.capacity(resolved.size()));
     for (WorkerEndpoint endpoint : resolved) {
       wanted.putIfAbsent(endpoint.nodeId(), endpoint);
     }
@@ -278,11 +284,7 @@ public final class GrpcAppLinks implements AutoCloseable {
           if (wanted.containsKey(nodeId)) {
             return false;
           }
-          GrpcTransport old = byNodeId.remove(nodeId);
-          if (old != null) {
-            retired.add(old);
-            log.info("Closed stream to Worker {}", nodeId);
-          }
+          detachTransport(nodeId, retired);
           return true;
         });
       for (WorkerEndpoint endpoint : wanted.values()) {
@@ -296,11 +298,7 @@ public final class GrpcAppLinks implements AutoCloseable {
           // leave the node looking unaligned, or a later refresh that returns the previous address
           // matches this stale entry, skips the reconnect and never rebuilds the stream.
           endpoints.remove(endpoint.nodeId());
-          GrpcTransport old = byNodeId.remove(endpoint.nodeId());
-          if (old != null) {
-            retired.add(old);
-            log.info("Closed stream to Worker {}", endpoint.nodeId());
-          }
+          detachTransport(endpoint.nodeId(), retired);
         }
         // Connect before recording the endpoint: a transport that cannot even be built must be
         // retried on the next refresh instead of looking already aligned.
@@ -331,6 +329,14 @@ public final class GrpcAppLinks implements AutoCloseable {
     }
   }
 
+  private void detachTransport(String nodeId, List<GrpcTransport> retired) {
+    GrpcTransport old = byNodeId.remove(nodeId);
+    if (old != null) {
+      retired.add(old);
+      log.info("Closed stream to Worker {}", nodeId);
+    }
+  }
+
   private GrpcTransport connect(WorkerEndpoint endpoint) {
     return GrpcTransport.connect(endpoint.host(), endpoint.port(), hello, downlink, tuning, scheduler, callExecutor);
   }
@@ -356,27 +362,19 @@ public final class GrpcAppLinks implements AutoCloseable {
     }
 
     try {
-      scheduler.schedule(
-        () -> {
-          retired.forEach(GrpcTransport::forceClose);
-          refreshLock.lock();
-          try {
-            retiring.removeAll(retired);
-          } finally {
-            refreshLock.unlock();
-          }
-        },
-        RETIRE_GRACE_SECONDS,
-        TimeUnit.SECONDS
-      );
+      scheduler.schedule(() -> forceCloseRetired(retired), RETIRE_GRACE_SECONDS, TimeUnit.SECONDS);
     } catch (RejectedExecutionException e) {
-      retired.forEach(GrpcTransport::forceClose);
-      refreshLock.lock();
-      try {
-        retiring.removeAll(retired);
-      } finally {
-        refreshLock.unlock();
-      }
+      forceCloseRetired(retired);
+    }
+  }
+
+  private void forceCloseRetired(List<GrpcTransport> retired) {
+    retired.forEach(GrpcTransport::forceClose);
+    refreshLock.lock();
+    try {
+      retiring.removeAll(retired);
+    } finally {
+      refreshLock.unlock();
     }
   }
 

@@ -38,9 +38,9 @@ import java.util.function.Supplier;
 @Internal
 public final class GrpcSyncSink implements SyncSink {
 
+  private final AtomicInteger cursor = new AtomicInteger();
   private final Supplier<GrpcTransport[]> transports;
   private final int targets;
-  private final AtomicInteger cursor = new AtomicInteger();
 
   /**
    * Creates the sink.

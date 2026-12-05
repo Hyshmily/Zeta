@@ -60,8 +60,8 @@ class GrpcAppLinksTest {
     assertThat(links.byNodeId()).containsOnlyKeys("zeta-worker-0", "zeta-worker-1");
     assertThat(links.snapshot()).hasSize(2);
     await(() -> links.anyConnected());
-    await(() -> first.sessions().size("app-1") == 1);
-    await(() -> second.sessions().size("app-1") == 1);
+    await(() -> first.sessions().size() == 1);
+    await(() -> second.sessions().size() == 1);
 
     // Scale in: the first Worker disappears from the discovery.
     discovery.endpoints = List.of(endpoint(second, "zeta-worker-1"));
@@ -91,7 +91,7 @@ class GrpcAppLinksTest {
     GrpcWorkerServer server = new GrpcWorkerServer(
       0,
       TransportTuning.defaults().withFrameLimits(1024 * 1024, 64),
-      null
+      "app-1"
     );
     try {
       server.start();

@@ -15,10 +15,12 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.app;
 
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
+import java.util.Hashtable;
 import java.util.List;
 import java.util.Map;
 import javax.naming.Context;
@@ -49,8 +51,8 @@ import org.jspecify.annotations.Nullable;
 @Slf4j
 public final class DnsWorkerDiscovery implements WorkerDiscovery {
 
-  private final String service;
   private final String portName;
+  private final String service;
   private final Lookup lookup;
 
   /**
@@ -78,7 +80,7 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     if (portName == null || portName.isBlank()) {
       throw new IllegalArgumentException("portName must not be blank");
     }
-    this.service = service.endsWith(".") ? service.substring(0, service.length() - 1) : service;
+    this.service = stripTrailingDot(service);
     this.portName = portName;
     this.lookup = lookup;
   }
@@ -97,13 +99,12 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     }
 
     // One endpoint per node id: a repeated SRV target is the same pod announced twice, not two pods.
-    Map<String, WorkerEndpoint> byNodeId = new LinkedHashMap<>();
+    Map<String, WorkerEndpoint> byNodeId = new HashMap<>(CollectionSizing.capacity(records.size()));
     for (String record : records) {
       WorkerEndpoint endpoint = parse(record);
-      if (endpoint == null) {
-        continue;
+      if (endpoint != null) {
+        byNodeId.putIfAbsent(endpoint.nodeId(), endpoint);
       }
-      byNodeId.putIfAbsent(endpoint.nodeId(), endpoint);
     }
     List<WorkerEndpoint> endpoints = new ArrayList<>(byNodeId.values());
     endpoints.sort(Comparator.comparing(WorkerEndpoint::nodeId));
@@ -117,17 +118,13 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
    * @return the endpoint, or {@code null} when the record is malformed (skipped, not fatal)
    */
   private static @Nullable WorkerEndpoint parse(String record) {
-    if (record == null) {
-      return null;
-    }
-
     String[] parts = record.trim().split("\\s+");
     if (parts.length != 4) {
       log.debug("Skipping malformed SRV record: {}", record);
       return null;
     }
-    
-    String target = parts[3].endsWith(".") ? parts[3].substring(0, parts[3].length() - 1) : parts[3];
+
+    String target = stripTrailingDot(parts[3]);
     int nodeSeparator = target.indexOf('.');
     if (nodeSeparator <= 0) {
       // A bare host has no first label to use as the node id.
@@ -142,12 +139,15 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     }
   }
 
+  private static String stripTrailingDot(String value) {
+    return value.endsWith(".") ? value.substring(0, value.length() - 1) : value;
+  }
+
   /**
    * The raw SRV rdata of one query name.
    */
   @FunctionalInterface
   interface Lookup {
-
     /**
      * Queries the SRV records.
      *
@@ -162,14 +162,18 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     // Bound the lookup: a broken resolver must not hold the App's startup or a scheduled refresh
     // thread for JNDI's multi-attempt default timeout.
     Map<String, String> env = Map.of(
-      Context.INITIAL_CONTEXT_FACTORY, "com.sun.jndi.dns.DnsContextFactory",
-      Context.PROVIDER_URL, "dns:",
-      "com.sun.jndi.dns.timeout.initial", "2000",
-      "com.sun.jndi.dns.timeout.retries", "2"
+      Context.INITIAL_CONTEXT_FACTORY,
+      "com.sun.jndi.dns.DnsContextFactory",
+      Context.PROVIDER_URL,
+      "dns:",
+      "com.sun.jndi.dns.timeout.initial",
+      "2000",
+      "com.sun.jndi.dns.timeout.retries",
+      "2"
     );
     DirContext context = null;
     try {
-      context = new InitialDirContext(new java.util.Hashtable<>(env));
+      context = new InitialDirContext(new Hashtable<>(env));
       Attributes attributes = context.getAttributes(name, new String[] { "SRV" });
       Attribute srv = attributes.get("SRV");
       if (srv == null) {

@@ -44,7 +44,11 @@ class InboundBackpressureTest {
     CountDownLatch handlerEntered = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
     try (
-      GrpcWorkerServer server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), null)
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        0,
+        TransportTuning.defaults().withFrameLimits(1 << 20, 64),
+        "order"
+      )
     ) {
       server.on(WireFrame.TAG_REPORT, frame -> {
         delivered.incrementAndGet();

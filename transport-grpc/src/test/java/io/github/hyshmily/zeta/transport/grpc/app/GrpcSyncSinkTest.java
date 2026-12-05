@@ -126,8 +126,8 @@ class GrpcSyncSinkTest {
   }
 
   private void startBoth() throws Exception {
-    first = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), null);
-    second = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), null);
+    first = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), "order");
+    second = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), "order");
     first.on(WireFrame.TAG_SYNC, frame -> firstHits.incrementAndGet());
     second.on(WireFrame.TAG_SYNC, frame -> secondHits.incrementAndGet());
     first.start();

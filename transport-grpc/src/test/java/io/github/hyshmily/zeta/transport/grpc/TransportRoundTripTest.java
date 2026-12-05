@@ -58,7 +58,7 @@ class TransportRoundTripTest {
 
   @BeforeEach
   void setUp() throws Exception {
-    server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(4 * 1024 * 1024, 64), null);
+    server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(4 * 1024 * 1024, 64), "order");
   }
 
   @AfterEach
@@ -78,7 +78,7 @@ class TransportRoundTripTest {
     connect("order", "app-1", received::add);
 
     WireFrame decision = decision("user:42", DecisionKind.HOT, 7L);
-    await("session registered", () -> server.sessions().size("order") == 1);
+    await("session registered", () -> server.sessions().size() == 1);
 
     assertThat(server.broadcast("order", decision)).isEqualTo(1);
     WireFrame delivered = poll(received);
@@ -93,14 +93,14 @@ class TransportRoundTripTest {
     server.on(WireFrame.TAG_REPORT, reports::add);
     startServer();
     connect("order", "app-1", frame -> {});
-    await("session registered", () -> server.sessions().size("order") == 1);
+    await("session registered", () -> server.sessions().size() == 1);
 
     ReportMessage report = new ReportMessage(1L, "order", 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
     assertThat(transport.send(WireCodec.encodeReport(report))).isTrue();
 
     WireFrame received = poll(reports);
     assertThat(received.tag()).isEqualTo(WireFrame.TAG_REPORT);
-    ReportMessage decoded = WireCodec.decodeReport(received, app -> true);
+    ReportMessage decoded = WireCodec.decodeReport(received, (app, ts, epoch, size) -> true);
     assertThat(decoded).isNotNull();
     assertThat(decoded.appName()).isEqualTo("order");
     assertThat(decoded.targetEpoch()).isEqualTo(3L);
@@ -112,7 +112,7 @@ class TransportRoundTripTest {
   void aReconnectingInstanceDisplacesItsPredecessor() {
     startServer();
     connect("order", "app-1", frame -> {});
-    await("first session", () -> server.sessions().size("order") == 1);
+    await("first session", () -> server.sessions().size() == 1);
 
     BlockingQueue<WireFrame> second = new LinkedBlockingQueue<>();
     GrpcTransport secondTransport = GrpcTransport.connect(
@@ -122,7 +122,7 @@ class TransportRoundTripTest {
       second::add
     );
     try {
-      await("predecessor displaced", () -> server.sessions().closed() >= 1 && server.sessions().size("order") == 1);
+      await("predecessor displaced", () -> server.sessions().closed() >= 1 && server.sessions().size() == 1);
       assertThat(server.broadcast("order", decision("k", DecisionKind.COOL, 8L))).isEqualTo(1);
       assertThat(poll(second).tag()).isEqualTo(WireFrame.TAG_DECISION);
     } finally {
@@ -136,7 +136,7 @@ class TransportRoundTripTest {
     startServer();
     connect("order", "app-1", frame -> {});
 
-    await("session registered", () -> server.sessions().size("order") == 1);
+    await("session registered", () -> server.sessions().size() == 1);
   }
 
   @Test
@@ -170,7 +170,7 @@ class TransportRoundTripTest {
       assertThat(terminated.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(failure.get()).isNotNull();
       assertThat(Status.fromThrowable(failure.get()).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
-      assertThat(server.sessions().size("other")).isZero();
+      assertThat(server.sessions().size()).isZero();
     } finally {
       channel.shutdownNow();
     }
@@ -199,7 +199,7 @@ class TransportRoundTripTest {
   void closingTheServerCompletesAnOpenDownlinkInsteadOfWaitingForTheGracePeriod() {
     startServer();
     connect("order", "app-1", frame -> {});
-    await("session registered", () -> server.sessions().size("order") == 1);
+    await("session registered", () -> server.sessions().size() == 1);
 
     long started = System.nanoTime();
     server.close();
@@ -210,7 +210,7 @@ class TransportRoundTripTest {
   @Test
   void anOversizedFrameIsRefusedWithoutKillingTheStreams() {
     TransportTuning tuning = TransportTuning.defaults().withFrameLimits(1024, 64);
-    server = new GrpcWorkerServer(0, tuning, null);
+    server = new GrpcWorkerServer(0, tuning, "order");
     startServer();
     transport = GrpcTransport.connect(
       "127.0.0.1",

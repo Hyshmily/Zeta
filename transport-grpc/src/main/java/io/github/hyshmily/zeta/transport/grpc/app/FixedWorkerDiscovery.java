@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.transport.grpc.app;
 
 import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -41,7 +42,7 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
    */
   public FixedWorkerDiscovery(List<TransportProperties.Worker> workers) {
     List<WorkerEndpoint> parsed = new ArrayList<>(workers.size());
-    Set<String> nodeIds = new HashSet<>(workers.size());
+    Set<String> nodeIds = new HashSet<>(CollectionSizing.capacity(workers.size()));
     for (TransportProperties.Worker worker : workers) {
       String nodeId = worker.getNodeId();
       if (nodeId == null || nodeId.isBlank()) {
@@ -84,12 +85,9 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
       throw new IllegalArgumentException("Worker address must be host:port, got: " + address);
     }
     String host = address.substring(0, colon);
-    if (host.startsWith("[")) {
-      if (!host.endsWith("]")) {
-        throw new IllegalArgumentException("Worker IPv6 address must be bracketed as [host]:port, got: " + address);
-      }
+    if (host.startsWith("[") && host.endsWith("]")) {
       host = host.substring(1, host.length() - 1);
-    } else if (host.indexOf(':') >= 0) {
+    } else if (host.startsWith("[") || host.indexOf(':') >= 0) {
       throw new IllegalArgumentException("Worker IPv6 address must be bracketed as [host]:port, got: " + address);
     }
     if (host.isEmpty()) {

@@ -15,6 +15,8 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.worker;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -64,8 +66,18 @@ import org.jspecify.annotations.Nullable;
 public final class GrpcWorkerServer implements AutoCloseable {
 
   /**
+   * Bounds for the pool that drains a slow session's backlog. A drain blocks on the peer's flow
+   * control, so it must not run on the pool that dispatches inbound frames, and it needs only as many
+   * threads as there are sessions that can be behind at once.
+   */
+  private static final int DRAIN_THREADS_MIN = 2;
+
+  private static final int DRAIN_THREADS_MAX = 4;
+
+  /**
    * Messages requested before the first handler runs. Four keeps the worst-case deframed queue at
-   * four frames while still collapsing the per-frame {@code request(1)} into a quarter of the calls.
+   * four frames while still halving the flow-control cost: one {@code request} per two frames, not
+   * one per frame.
    */
   private static final int UPLINK_PREFETCH = 4;
 
@@ -77,10 +89,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
    */
   private static final int UPLINK_REFILL = 2;
 
-  private final int port;
-  private final TransportTuning tuning;
-  private final @Nullable String appName;
-
   /** One handler per plane tag, indexed by the tag itself; registered before {@link #start()}. */
   @SuppressWarnings("unchecked")
   private final Consumer<WireFrame>[] handlers = new Consumer[WireFrame.TAG_COUNT];
@@ -90,22 +98,38 @@ public final class GrpcWorkerServer implements AutoCloseable {
   /** Serializes {@link #start()} and {@link #close()}, so one call cannot publish a closed server. */
   private final Object lifecycleLock = new Object();
 
-  /** Set by close(); read under {@link #lifecycleLock} and by {@link #start()}. */
+  private final TransportTuning tuning;
+  private final String appName;
+  private final int port;
+
+  /** Set by {@link #close()} before tearing down the server so {@link #start()} refuses a closed endpoint. */
+  @GuardedBy("lifecycleLock")
   private boolean closed;
+
+  /**
+   * Set by {@link #stopAccepting()}. An inbound frame that arrives afterwards is dropped: the planes
+   * it feeds are stopping in the phases that follow, so a promote or abort it produced would be
+   * submitted to a dispatcher that is already draining.
+   */
+  private volatile boolean accepting;
 
   private volatile @Nullable Server server;
   private volatile @Nullable ExecutorService callExecutor;
+  private volatile @Nullable ExecutorService drainExecutor;
+
+  /** Runs once per downlink that became a live session, with a sender bound to that one session. */
+  private volatile @Nullable Consumer<FrameSender> sessionOpened;
 
   /**
    * Creates a single-tenant server that rejects a downlink handshake for any other app name.
    *
    * @param port    the TCP port to bind, {@code 0} for an ephemeral port
    * @param tuning  the resolved stream tuning
-   * @param appName the tenant this Worker serves, or {@code null} to accept any handshake
+   * @param appName the tenant this Worker serves; never blank
    */
   // server / callExecutor are created by start(); this constructor only captures the configuration.
   @SuppressWarnings("NullAway.Init")
-  public GrpcWorkerServer(int port, TransportTuning tuning, @Nullable String appName) {
+  public GrpcWorkerServer(int port, TransportTuning tuning, String appName) {
     this.port = port;
     this.tuning = tuning;
     this.appName = appName;
@@ -128,6 +152,24 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   /**
+   * Registers the callback that runs when a downlink becomes a live session.
+   *
+   * <p>The Worker uses it to push what a one-shot decision stream cannot carry: its incarnation's
+   * heartbeat, and the HOT set as of the moment the session opened. The callback receives a sender
+   * bound to that single session, so it cannot reach the other instances by accident.
+   *
+   * <p>Register before {@link #start()}: the hook runs on the gRPC callback thread and must not
+   * block.
+   *
+   * @param hook the callback, or {@code null} to detach it
+   * @return this server, for chaining
+   */
+  public GrpcWorkerServer onSessionOpened(@Nullable Consumer<FrameSender> hook) {
+    this.sessionOpened = hook;
+    return this;
+  }
+
+  /**
    * Binds the port and starts accepting streams.
    *
    * @throws IOException when the port cannot be bound
@@ -142,11 +184,24 @@ public final class GrpcWorkerServer implements AutoCloseable {
       // callback; a Worker with hundreds of App sessions would pay the context switches, not the
       // detection work.
       int threads = Math.max(4, Runtime.getRuntime().availableProcessors() * 2);
-      ExecutorService executor = Executors.newFixedThreadPool(threads, new ZetaThreadFactory("zeta-grpc-worker"));
+      ExecutorService calls = Executors.newFixedThreadPool(threads, new ZetaThreadFactory("zeta-grpc-worker"));
+      // A session's backlog drain blocks on that peer's flow control, so it uses its own pool
+      // instead of occupying callback threads needed by other sessions' reports (design decisions:
+      // transport).
+      ExecutorService drains = Executors.newFixedThreadPool(
+        Math.min(DRAIN_THREADS_MAX, Math.max(DRAIN_THREADS_MIN, threads / 4)),
+        new ZetaThreadFactory("zeta-grpc-drain")
+      );
+
       Server started;
+      // Published before the server can dispatch a callback: close() releases exactly what these
+      // fields name, so a callback must never observe a started server with no executor.
+      callExecutor = calls;
+      drainExecutor = drains;
+      accepting = true;
       try {
         started = NettyServerBuilder.forPort(port)
-          .executor(executor)
+          .executor(calls)
           .maxInboundMessageSize(tuning.maxInboundMessageBytes())
           .flowControlWindow(tuning.flowControlWindowBytes())
           .keepAliveTime(tuning.keepAliveMillis(), TimeUnit.MILLISECONDS)
@@ -157,12 +212,11 @@ public final class GrpcWorkerServer implements AutoCloseable {
           .build()
           .start();
       } catch (IOException | RuntimeException e) {
-        executor.shutdownNow();
+        calls.shutdownNow();
+        drains.shutdownNow();
         throw e;
       }
-      // Published before the server can dispatch a callback: close() releases exactly what these
-      // fields name, so a callback must never observe a started server with no executor.
-      callExecutor = executor;
+
       server = started;
       log.info("Worker stream endpoint listening on {}", started.getPort());
     }
@@ -175,31 +229,63 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   /**
-   * Offers one frame to every session of a tenant.
+   * Offers one frame to every session of this Worker's tenant.
    *
-   * @param appName the tenant key
+   * @param appName the tenant key the frame is addressed to
    * @param frame   the frame to deliver
    * @return the number of sessions that accepted it
    */
   public int broadcast(String appName, WireFrame frame) {
-    return sessions.broadcast(appName, frame, null);
+    return broadcast(appName, frame, null);
   }
 
   /**
-   * Offers one frame to every session of a tenant except one instance.
+   * Offers one frame to every session of this Worker's tenant except one instance.
    *
-   * @param appName            the tenant key
+   * <p>The endpoint is single-tenant, so the tenant argument is a claim to check rather than a lookup
+   * key: a frame addressed elsewhere has no session here, and delivering it would put another
+   * application's decisions on this application's streams.
+   *
+   * @param appName            the tenant key the frame is addressed to
    * @param frame              the frame to deliver
    * @param excludeInstanceId  the sending instance whose own echo must not be relayed, or {@code null}
    * @return the number of sessions that accepted it
    */
   public int broadcast(String appName, WireFrame frame, @Nullable String excludeInstanceId) {
-    return sessions.broadcast(appName, frame, excludeInstanceId);
+    if (!this.appName.equals(appName)) {
+      log.debug("Refused broadcast for tenant '{}'; this Worker serves '{}'", appName, this.appName);
+      return 0;
+    }
+    return sessions.broadcast(frame, excludeInstanceId);
   }
 
   /** Returns the session index, for wiring and observability. */
   public SessionRegistry sessions() {
     return sessions;
+  }
+
+  /**
+   * Stops accepting new streams and stops dispatching inbound frames, while every established
+   * downlink keeps running.
+   *
+   * <p>This is the first half of a coordinated shutdown: the port stops admitting Apps, but the
+   * live downlinks stay writable so the planes behind this endpoint — the cool-down wheels and the
+   * decision drain — can still deliver their remaining decisions to a connected peer. Inbound traffic
+   * is cut here as well, because the ingest path feeds exactly those planes: an uplink that keeps
+   * delivering reports during the drain would promote keys whose HOT is then dropped, and abort the
+   * promotion into a registry the shutdown already left.
+   *
+   * <p>Completing the sessions belongs to {@link #close()}, which runs after those planes have
+   * drained (design decisions: worker pipeline).
+   *
+   * <p>Idempotent, and safe before {@link #start()}.
+   */
+  public void stopAccepting() {
+    accepting = false;
+    Server current = server;
+    if (current != null) {
+      current.shutdown();
+    }
   }
 
   /**
@@ -210,19 +296,21 @@ public final class GrpcWorkerServer implements AutoCloseable {
    */
   @Override
   public void close() {
-    @Nullable
     Server current;
-    @Nullable
-    ExecutorService executor;
+    ExecutorService calls;
+    ExecutorService drains;
     synchronized (lifecycleLock) {
       if (closed) {
         return;
       }
       closed = true;
+      accepting = false;
       current = server;
-      executor = callExecutor;
+      calls = callExecutor;
+      drains = drainExecutor;
       server = null;
       callExecutor = null;
+      drainExecutor = null;
     }
     if (current != null) {
       current.shutdown();
@@ -241,23 +329,35 @@ public final class GrpcWorkerServer implements AutoCloseable {
       }
     }
 
-    // A terminated server dispatches no further callbacks; the pool it borrowed is ours.
-    if (executor != null) {
-      executor.shutdown();
-      try {
-        if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
-          executor.shutdownNow();
-        }
-      } catch (InterruptedException e) {
-        executor.shutdownNow();
-        interrupted = true;
-      }
-    }
+    interrupted |= shutdown(calls, 2);
+    interrupted |= shutdown(drains, 2);
     // Restored only after both waits: re-asserting it here would make the executor wait throw
     // immediately and leave the pool to its own termination timeout.
     if (interrupted) {
       Thread.currentThread().interrupt();
     }
+  }
+
+  /**
+   * Stops one pool and waits briefly for its threads.
+   *
+   * @return {@code true} when the wait was interrupted
+   */
+  private static boolean shutdown(@Nullable ExecutorService executor, long timeoutSeconds) {
+    if (executor == null) {
+      return false;
+    }
+    // A terminated server dispatches no further callbacks; the pools it borrowed are ours.
+    executor.shutdown();
+    try {
+      if (!executor.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
+        executor.shutdownNow();
+      }
+    } catch (InterruptedException e) {
+      executor.shutdownNow();
+      return true;
+    }
+    return false;
   }
 
   private ServerServiceDefinition service() {
@@ -282,6 +382,11 @@ public final class GrpcWorkerServer implements AutoCloseable {
       @Override
       public void onNext(WireFrame frame) {
         try {
+          if (!accepting) {
+            // Shutdown is draining the planes this frame feeds; dispatching it would submit a
+            // promotion nobody will deliver. The flow-control refill below still runs.
+            return;
+          }
           byte tag = frame.tag();
           Consumer<WireFrame> handler = tag > 0 && tag < WireFrame.TAG_COUNT ? handlers[tag] : null;
           if (handler == null) {
@@ -325,20 +430,22 @@ public final class GrpcWorkerServer implements AutoCloseable {
    */
   private static void requestNext(ServerCallStreamObserver<?> call) {
     try {
-      call.request(GrpcWorkerServer.UPLINK_REFILL);
+      call.request(UPLINK_REFILL);
     } catch (IllegalStateException e) {
       // The peer cancelled between delivery and the next pull; nothing remains to read.
     }
   }
 
   private void downlink(TransportMethods.Hello hello, StreamObserver<WireFrame> responseObserver) {
-    ExecutorService drainExecutor = callExecutor;
-    if (drainExecutor == null) {
-      // The server was closed while this stream was being established: there is no executor left
-      // to drain a backlog, and a session nobody can drain would hold a stream open forever.
+    ExecutorService drainExecutor = this.drainExecutor;
+    if (drainExecutor == null || !accepting) {
+      // The server was closed (or is closing) while this stream was being established: there is no
+      // executor left to drain a backlog, and a session nobody can drain would hold a stream open
+      // forever.
       responseObserver.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
       return;
     }
+
     if (hello.appName().isBlank() || hello.instanceId().isBlank()) {
       // An empty tenant or instance would enter the session index under a key no broadcast can
       // address and no relay can exclude, so the handshake is refused instead of registered.
@@ -348,7 +455,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
       log.warn("Rejected downlink handshake with a blank app name or instance id");
       return;
     }
-    if (appName != null && !appName.equals(hello.appName())) {
+
+    if (!appName.equals(hello.appName())) {
       responseObserver.onError(
         Status.PERMISSION_DENIED.withDescription(
           "this Worker serves tenant '" + appName + "', not '" + hello.appName() + "'"
@@ -357,6 +465,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       log.warn("Rejected downlink handshake for tenant '{}'; this Worker serves '{}'", hello.appName(), appName);
       return;
     }
+
     ServerCallStreamObserver<WireFrame> observer = (ServerCallStreamObserver<WireFrame>) responseObserver;
     SessionRegistry.Session session = sessions.open(
       hello,
@@ -365,6 +474,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       tuning.outboundQueueBytes(),
       drainExecutor
     );
+
     if (session.isClosed()) {
       log.debug(
         "Refused downlink for app={}, instance={}: the server is shutting down",
@@ -373,6 +483,16 @@ public final class GrpcWorkerServer implements AutoCloseable {
       );
     } else {
       log.debug("App session opened: app={}, instance={}", hello.appName(), hello.instanceId());
+      Consumer<FrameSender> hook = sessionOpened;
+      if (hook != null) {
+        try {
+          // Bound to this session alone: the hook pushes state one peer needs, and a broadcast
+          // would repeat it for every other instance on every connect.
+          hook.accept(frame -> session.offer(frame) ? 1 : 0);
+        } catch (RuntimeException e) {
+          log.warn("Session-open hook failed for app={}, instance={}", hello.appName(), hello.instanceId(), e);
+        }
+      }
     }
     // The stream stays open until the client cancels; the session's cancel handler deregisters it.
   }

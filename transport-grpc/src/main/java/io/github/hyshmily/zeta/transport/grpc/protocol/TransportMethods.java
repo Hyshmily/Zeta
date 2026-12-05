@@ -46,24 +46,17 @@ import java.io.UncheckedIOException;
 public final class TransportMethods {
 
   /**
-   * Fully-qualified gRPC service name. The {@code v4} segment makes a mixed-version peer fail with
+   * Fully-qualified gRPC service name. The {@code v5} segment makes a mixed-version peer fail with
    * {@code UNIMPLEMENTED} instead of connecting and then feeding its frames to a decoder that reads
    * a different layout; both ends of a deployment must carry the same service name.
    */
-  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v4.Transport";
+  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v5.Transport";
 
   /** Handshake ceiling: two short strings, so a larger message is a malformed peer. */
   private static final int HELLO_MAX_BYTES = 4 * 1024;
 
   /** One four-byte counter; any other length is a protocol error. */
   private static final int ACK_MAX_BYTES = Integer.BYTES;
-
-  /**
-   * Frame ceiling independent of the configured inbound limit: the reader must have a hard bound
-   * before it sizes an array, and the configured limit is enforced by gRPC on the server and by
-   * {@code GrpcTransport.send} on the client.
-   */
-  private static final int FRAME_MAX_BYTES = 64 * 1024 * 1024;
 
   /** Chunk size for a stream that cannot report its length up front. */
   private static final int READ_CHUNK_BYTES = 8 * 1024;
@@ -111,7 +104,9 @@ public final class TransportMethods {
 
     @Override
     public WireFrame parse(InputStream stream) {
-      return new WireFrame(readBytes(stream, FRAME_MAX_BYTES));
+      // The reader must have a hard bound before it sizes an array; the configured inbound limit is
+      // enforced by gRPC on the server and by GrpcTransport.send on the client.
+      return new WireFrame(readBytes(stream, WireFrame.MAX_FRAME_BYTES));
     }
   }
 

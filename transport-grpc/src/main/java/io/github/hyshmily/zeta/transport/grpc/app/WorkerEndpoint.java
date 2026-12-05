@@ -31,7 +31,6 @@ import io.github.hyshmily.zeta.util.Internal;
  */
 @Internal
 public record WorkerEndpoint(String nodeId, String host, int port) {
-
   /** Rejects a blank identity or an out-of-range port. */
   public WorkerEndpoint {
     if (nodeId == null || nodeId.isBlank()) {

@@ -28,7 +28,6 @@ import java.util.List;
  */
 @Internal
 public interface WorkerDiscovery {
-
   /**
    * Returns every Worker that should have a stream right now.
    *

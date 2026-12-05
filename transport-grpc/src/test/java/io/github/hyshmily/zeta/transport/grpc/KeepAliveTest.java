@@ -47,7 +47,7 @@ class KeepAliveTest {
   @Test
   void aWorkerThatPermitsTheIntervalKeepsTheStreamOpen() throws Exception {
     TransportTuning serverTuning = tuning(300L);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, serverTuning, null)) {
+    try (GrpcWorkerServer server = new GrpcWorkerServer(0, serverTuning, "app-1")) {
       server.on(WireFrame.TAG_DECISION, frame -> {});
       server.start();
 
@@ -58,7 +58,7 @@ class KeepAliveTest {
 
         // Several ping intervals with no downlink traffic: the pings are the only keep-alive.
         assertThat(terminated.await(3, TimeUnit.SECONDS)).isFalse();
-        assertThat(server.sessions().size("app-1")).isEqualTo(1);
+        assertThat(server.sessions().size()).isEqualTo(1);
       } finally {
         channel.shutdownNow();
       }

@@ -60,9 +60,7 @@ class WireFrameMarshallerTest {
   @Test
   void theOutboundStreamIsLengthKnownAndDrainable() throws IOException {
     InputStream stream = marshaller.stream(
-      WireCodec.encodeHeartbeat(
-        new io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage(1L, "w-1", 2L, true, "order")
-      )
+      WireCodec.encodeHeartbeat(new io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage(1L, "w-1", 2L, "order"))
     );
 
     assertThat(stream).isInstanceOf(KnownLength.class);

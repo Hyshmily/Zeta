@@ -15,11 +15,13 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.worker;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.stub.ServerCallStreamObserver;
+import org.jspecify.annotations.Nullable;
+
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -28,11 +30,13 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
-import org.jspecify.annotations.Nullable;
 
 /**
- * The Worker's fan-out index: one entry per connected App instance, grouped by tenant so a decision
- * reaches exactly the instances of its application.
+ * The Worker's fan-out index: one entry per connected App instance.
+ *
+ * <p><b>The index is single-tenant.</b> The endpoint refuses a handshake for any tenant but its own,
+ * so every session here serves the same application and a decision reaches exactly the instances that
+ * application runs. Grouping the sessions by tenant would add a level no broadcast can distinguish.
  *
  * <p><b>A slow reader never stalls the fan-out.</b> Each session owns two queues: a control queue
  * for decisions and heartbeats, and a sync queue for cache-sync frames. The control queue is bounded
@@ -42,25 +46,25 @@ import org.jspecify.annotations.Nullable;
  * megabyte of sync traffic. A frame that finds its queue's bound reached is dropped for that session
  * and counted; the App converges through its hard TTL and the next transition.
  *
- * <p><b>Enqueueing never writes to the stream.</b> {@link Session#offer} holds the session monitor
- * only long enough to append the frame and, when the session was idle, claim the single-writer
- * token ({@code draining}). The thread that claims it — the broadcaster for an idle session, the
- * gRPC callback for a {@code onReady} wake-up, or the drain executor for a backlog — performs the
- * writes outside the monitor, in bounded batches. A session recovering from a stall therefore
- * cannot hold the monitor for the length of its backlog while {@code broadcast} waits behind it:
- * the broadcaster's cost per session is one short critical section, not the peer's write speed.
+ * <p><b>Enqueueing never writes more than the frame it was given.</b> {@link Session#offer} holds the
+ * session monitor only long enough to append the frame and, when the session was idle, claim the
+ * single-writer token ({@code draining}). The thread that claims it — the broadcaster for an idle
+ * session, the gRPC callback for a {@code onReady} wake-up, or the drain executor for a backlog —
+ * writes one frame inline and hands any further backlog to the drain pool, in bounded batches. A
+ * session recovering from a stall therefore cannot hold the monitor for the length of its backlog
+ * while {@code broadcast} waits behind it, and a control-plane thread that offers a heartbeat never
+ * writes the sync frames queued behind it.
  * Because only the token holder writes, {@code onNext} is never concurrent with itself or with the
  * {@code onCompleted} of a close, which is what the gRPC stream API requires.
  *
- * <p>One live session per {@code (appName, instanceId)}: a reconnecting instance replaces its own
- * predecessor in a single map bin operation, and the displaced session's close cannot remove the
- * replacement because deregistration is identity-checked. Closing a session runs its hook outside
- * every registry bin lock, so a stream callback can never deadlock against a concurrent open or
- * broadcast.
+ * <p>One live session per instance: a reconnecting instance replaces its own predecessor in a single
+ * map bin operation, and the displaced session's close cannot remove the replacement because
+ * deregistration is identity-checked. Closing a session runs its hook outside every registry bin
+ * lock, so a stream callback can never deadlock against a concurrent open or broadcast.
  */
 public final class SessionRegistry {
 
-  private final ConcurrentMap<String, ConcurrentMap<String, Session>> byApp = new ConcurrentHashMap<>();
+  private final ConcurrentMap<String, Session> sessions = new ConcurrentHashMap<>();
   private final AtomicInteger activeSessions = new AtomicInteger();
   private final AtomicLong dropped = new AtomicLong();
   private final AtomicLong opened = new AtomicLong();
@@ -94,22 +98,21 @@ public final class SessionRegistry {
   ) {
     Session session = new Session(hello, observer, capacity, byteCapacity, drainExecutor, this::onClosed);
     Session[] displaced = new Session[1];
-    byApp.compute(hello.appName(), (appName, sessions) -> {
+    sessions.compute(hello.instanceId(), (instanceId, previous) -> {
       synchronized (session) {
         if (registryClosed || session.isClosed()) {
-          return sessions;
+          return previous;
         }
-        ConcurrentMap<String, Session> current = sessions != null ? sessions : new ConcurrentHashMap<>();
         // Counted inside the monitor that publishes the session: the close hook runs outside this
         // bin lock, so counting after it would let an immediate cancel increment closed while this
         // path skipped opened, or let this path count a put the hook already removed.
         session.registered = true;
-        displaced[0] = current.put(hello.instanceId(), session);
-        if (displaced[0] == null) {
+        displaced[0] = previous;
+        if (previous == null) {
           activeSessions.incrementAndGet();
         }
         opened.incrementAndGet();
-        return current;
+        return session;
       }
     });
     // A displaced stream is completed outside the bin lock: its cancel callback re-enters the
@@ -117,10 +120,10 @@ public final class SessionRegistry {
     if (displaced[0] != null) {
       displaced[0].close();
     }
-    // A refused session still owns a live stream. So does one whose tenant bin was still a
-    // reservation when closeAll() copied the key set — CHM traversal skips a bin whose head is a
-    // ReservationNode, so that sweep could not see it. Completing it here is idempotent and is what
-    // keeps the shutdown from waiting on a downlink nobody will ever end.
+    // A refused session still owns a live stream. So does one whose bin was still a reservation when
+    // closeAll() copied the key set — CHM traversal skips a bin whose head is a ReservationNode, so
+    // that sweep could not see it. Completing it here is idempotent and is what keeps the shutdown
+    // from waiting on a downlink nobody will ever end.
     if (!session.registered || registryClosed) {
       session.close();
     }
@@ -128,29 +131,23 @@ public final class SessionRegistry {
   }
 
   /**
-   * Offers one frame to every session of the tenant.
+   * Offers one frame to every connected session.
    *
-   * @param appName the tenant whose instances should receive the frame
-   * @param frame   the frame to deliver
+   * @param frame the frame to deliver
    * @return the number of sessions that accepted it
    */
-  public int broadcast(String appName, WireFrame frame) {
-    return broadcast(appName, frame, null);
+  public int broadcast(WireFrame frame) {
+    return broadcast(frame, null);
   }
 
   /**
-   * Offers one frame to every session of the tenant except one instance.
+   * Offers one frame to every connected session except one instance.
    *
-   * @param appName            the tenant whose instances should receive the frame
-   * @param frame              the frame to deliver
-   * @param excludeInstanceId  the sending instance whose own echo must not be relayed, or {@code null}
+   * @param frame             the frame to deliver
+   * @param excludeInstanceId the sending instance whose own echo must not be relayed, or {@code null}
    * @return the number of sessions that accepted it
    */
-  public int broadcast(String appName, WireFrame frame, @Nullable String excludeInstanceId) {
-    ConcurrentMap<String, Session> sessions = byApp.get(appName);
-    if (sessions == null) {
-      return 0;
-    }
+  public int broadcast(WireFrame frame, @Nullable String excludeInstanceId) {
     int accepted = 0;
     int missed = 0;
     for (Session session : sessions.values()) {
@@ -169,20 +166,9 @@ public final class SessionRegistry {
     return accepted;
   }
 
-  /** Returns the live session count across every tenant. */
+  /** Returns the live session count. */
   public int size() {
     return activeSessions.get();
-  }
-
-  /**
-   * Returns the live session count of one tenant.
-   *
-   * @param appName the tenant key
-   * @return the number of connected instances
-   */
-  public int size(String appName) {
-    ConcurrentMap<String, Session> sessions = byApp.get(appName);
-    return sessions == null ? 0 : sessions.size();
   }
 
   /** Returns the cumulative frames dropped because a session queue was full or closed. */
@@ -203,23 +189,15 @@ public final class SessionRegistry {
   /**
    * Refuses further sessions and completes every registered one.
    *
-   * <p>The victims are collected under the per-tenant bin lock that {@link #open} holds, so a
-   * registration that won the race is collected as soon as the sweep reaches its tenant, and one
-   * that lost it observes {@code registryClosed} and returns without publishing. A bin still holding
-   * a compute reservation is skipped by the traversal, and that session closes itself in
-   * {@link #open}: the reservation proves the publish had not landed when the key set was copied, so
-   * {@code registryClosed} is already visible to the check that runs after it.
+   * <p>A session whose bin still holds a compute reservation is skipped by the traversal, and it
+   * closes itself in {@link #open}: the reservation proves the publish had not landed when the values
+   * were copied, so {@code registryClosed} is already visible to the check that runs after it.
    */
   public void closeAll() {
     registryClosed = true;
-    List<Session> victims = new ArrayList<>();
-    for (String appName : List.copyOf(byApp.keySet())) {
-      byApp.computeIfPresent(appName, (app, sessions) -> {
-        victims.addAll(sessions.values());
-        return sessions;
-      });
+    for (Session session : List.copyOf(sessions.values())) {
+      session.close();
     }
-    victims.forEach(Session::close);
   }
 
   /**
@@ -227,26 +205,13 @@ public final class SessionRegistry {
    * session's late close from removing the session that replaced it under the same instance id.
    */
   private void onClosed(Session session) {
-    boolean removed = removeIfSame(session);
-    if (removed) {
+    if (sessions.remove(session.instanceId(), session)) {
       activeSessions.decrementAndGet();
     }
     // A session cancelled before it was published was never counted as opened.
     if (session.registered) {
       closed.incrementAndGet();
     }
-  }
-
-  private boolean removeIfSame(Session target) {
-    boolean[] removed = { false };
-    byApp.computeIfPresent(target.appName(), (appName, sessions) -> {
-      if (!sessions.remove(target.instanceId(), target)) {
-        return sessions;
-      }
-      removed[0] = true;
-      return sessions.isEmpty() ? null : sessions;
-    });
-    return removed[0];
   }
 
   /**
@@ -258,36 +223,55 @@ public final class SessionRegistry {
     /** Frames a scheduled drain writes before yielding the executor to another session. */
     private static final int SCHEDULED_BUDGET = 64;
 
-    /** Frames the offering thread writes inline when the session was idle; a backlog is scheduled. */
-    private static final int INLINE_BUDGET = 8;
+    /**
+     * Frames the offering thread writes inline when the session was idle. Exactly one: the frame it
+     * was handed. Anything queued behind it is a backlog and belongs to the drain pool, because the
+     * offering thread may be the Worker's control plane — a heartbeat that wrote the sync frames
+     * behind it would put a cache-invalidation burst on the heartbeat thread.
+     */
+    private static final int INLINE_BUDGET = 1;
 
-    private final String id;
-    private final String appName;
-    private final String instanceId;
     private final ServerCallStreamObserver<WireFrame> observer;
-    private final int capacity;
-    private final int byteCapacity;
-    private final Executor drainExecutor;
     private final Consumer<Session> onClosed;
+    private final Executor drainExecutor;
+    private final String instanceId;
+    private final int byteCapacity;
+    private final String appName;
+    private final int capacity;
+    private final String id;
+
     /** Decisions and heartbeats; drained before {@link #syncPending}. */
+    @GuardedBy("this")
     private final ArrayDeque<WireFrame> controlPending = new ArrayDeque<>();
+
     /** Cache-sync frames; bounded by payload bytes so a sync burst cannot own the session. */
+    @GuardedBy("this")
     private final ArrayDeque<WireFrame> syncPending = new ArrayDeque<>();
 
-    /** Payload bytes queued per plane; {@code long} because a byte budget is configurable and an
-     * {@code int} sum could overflow at extreme settings. */
-    private long controlPendingBytes;
-    private long syncPendingBytes;
-    private volatile boolean closed;
     /** Whether this session was published to the registry, and therefore counted in {@code opened}. */
     private volatile boolean registered;
+
+    private volatile boolean closed;
+
     /**
-     * The single-writer token: exactly one thread may call {@code observer.onNext}. Claimed under
-     * the monitor by the thread that transitions it to {@code true}, released by whoever finishes
-     * the drain. Guarded by {@code this}.
+     * Payload bytes queued per plane; {@code long} because a byte budget is configurable and an
+     * {@code int} sum could overflow at extreme settings.
      */
+    @GuardedBy("this")
+    private long controlPendingBytes;
+
+    @GuardedBy("this")
+    private long syncPendingBytes;
+
+    /**
+     * The single-writer token: exactly one thread may call {@code observer.onNext}. Claimed by the
+     * thread that transitions it to {@code true}, released by whoever finishes the drain.
+     */
+    @GuardedBy("this")
     private boolean draining;
-    /** Whether {@link #finishClose()} already ran; guarded by {@code this}. */
+
+    /** Whether {@link #finishClose()} already ran. */
+    @GuardedBy("this")
     private boolean finished;
 
     private Session(
@@ -330,13 +314,20 @@ public final class SessionRegistry {
     }
 
     /**
-     * Appends one frame and, when the session was idle, claims the writer token for the caller.
+     * Appends one frame and, when the session was idle and ready, claims the writer token for the
+     * caller.
      *
      * <p>The monitor covers only the append, the bound checks and the token transition; no write
      * happens inside it. An idle session is drained inline by the offering thread — the common
      * case costs one {@code onNext} and no thread hand-off — while a session that already has a
      * backlog schedules the drain and returns immediately, so the broadcaster pays a bounded cost
      * per session regardless of how far behind that peer is.
+     *
+     * <p>A stream that is not ready gets no drain at all: the frame is queued and the session's
+     * {@code onReady} callback owns the wake-up. Scheduling a task here would buy nothing — the
+     * task would see {@code !isReady()} and exit immediately — while putting one task per
+     * broadcast frame onto the executor this session shares with every healthy peer's uplink
+     * callback, so one stalled App would degrade the whole Worker.
      *
      * <p>The queue choice is the plane separation: a frame that is not {@link WireFrame#TAG_SYNC}
      * (a decision or a heartbeat) is admitted by frame count only, while a sync frame must also fit
@@ -355,7 +346,7 @@ public final class SessionRegistry {
         if (!enqueueLocked(frame)) {
           return false;
         }
-        if (draining) {
+        if (draining || !observer.isReady()) {
           return true;
         }
         draining = true;
@@ -396,6 +387,13 @@ public final class SessionRegistry {
      * monopolise a drain thread. Writes happen outside the monitor, which is what keeps a
      * recovering peer from blocking {@code broadcast} for the length of its backlog.
      *
+     * <p><b>Every exit that releases the token re-checks {@code closed}.</b> {@link #close()} sees
+     * {@code draining} and delegates the completion to this thread, so an exit that only cleared
+     * the token would leave a closed session registered and its stream never completed. The budget
+     * exit is the one this matters for: a close can land in the middle of the frame that exhausts
+     * the budget, and the pass then leaves through the continuation branch rather than the loop
+     * head.
+     *
      * @param budget frames this pass may write before yielding
      * @return whether this pass wrote at least one frame
      */
@@ -421,34 +419,42 @@ public final class SessionRegistry {
             }
           }
         }
+
         if (close) {
           finishClose();
           return wrote;
         }
+
         if (next == null) {
           return wrote;
         }
         remaining--;
         if (!write(next)) {
-          boolean notify;
-          synchronized (this) {
-            closeLocked();
-            draining = false;
-            notify = claimFinishLocked();
-          }
-          if (notify) {
-            finishClose();
-          }
+          closeAndReleaseToken();
           return wrote;
         }
+
         wrote = true;
         if (remaining <= 0) {
           boolean more;
           synchronized (this) {
-            more = !closed && observer.isReady() && hasPendingLocked();
-            if (!more) {
+            // A close that landed while this pass wrote its last budgeted frame delegated
+            // finishClose() to this drain; leaving without claiming it would strand the session in
+            // the registry forever, so the server's shutdown would wait out its full grace period.
+            if (closed) {
               draining = false;
+              more = false;
+            } else {
+              more = observer.isReady() && hasPendingLocked();
+              if (!more) {
+                draining = false;
+              }
             }
+            close = closed && claimFinishLocked();
+          }
+          if (close) {
+            finishClose();
+            return wrote;
           }
           if (more) {
             scheduleDrain();
@@ -465,15 +471,19 @@ public final class SessionRegistry {
       } catch (RejectedExecutionException e) {
         // The server is shutting down and will accept no more tasks; complete the stream here
         // rather than leave a queue that nobody drains and a monitor that nobody releases.
-        boolean notify;
-        synchronized (this) {
-          closeLocked();
-          draining = false;
-          notify = claimFinishLocked();
-        }
-        if (notify) {
-          finishClose();
-        }
+        closeAndReleaseToken();
+      }
+    }
+
+    private void closeAndReleaseToken() {
+      boolean notify;
+      synchronized (this) {
+        closeLocked();
+        draining = false;
+        notify = claimFinishLocked();
+      }
+      if (notify) {
+        finishClose();
       }
     }
 

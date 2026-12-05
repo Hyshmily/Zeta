@@ -42,6 +42,7 @@ import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.SmartLifecycle;
 
 /**
  * The point of the transport wiring: with the shipped defaults and no broker
@@ -103,7 +104,7 @@ class GrpcAppTransportConfigurationTest {
 
   @Test
   void aSyncFrameOnTheDownlinkReachesTheCacheSyncListener() throws Exception {
-    GrpcWorkerServer server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), null);
+    GrpcWorkerServer server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), "order");
     server.start();
     try {
       CacheSyncListener listener = mock(CacheSyncListener.class);
@@ -127,7 +128,7 @@ class GrpcAppTransportConfigurationTest {
         )
         .run(context -> {
           assertThat(context).hasNotFailed();
-          await("the downlink session", () -> server.sessions().size("order") == 1);
+          await("the downlink session", () -> server.sessions().size() == 1);
           server.broadcast(
             "order",
             WireCodec.encodeSync("order", "peer-1", 1L, SyncType.INVALIDATE, 1L, 7L, "cache-key")
@@ -167,6 +168,65 @@ class GrpcAppTransportConfigurationTest {
         "zeta.transport.workers[0].address=127.0.0.1:65001"
       )
       .run(context -> assertThat(context).hasFailed());
+  }
+
+  @Test
+  void theLinksBootstrapStopsAfterTheWebServerAndLeavesTheOutboundStreamsOpen() {
+    runner
+      .withPropertyValues(
+        "zeta.app-name=order",
+        "zeta.local.instance-id=app-1",
+        "zeta.sync.enabled=true",
+        "zeta.transport.discovery=static",
+        "zeta.transport.workers[0].node-id=worker-1",
+        "zeta.transport.workers[0].address=127.0.0.1:65001"
+      )
+      .run(context -> {
+        assertThat(context).hasNotFailed();
+        SmartLifecycle bootstrap = context.getBean("grpcLinksBootstrap", SmartLifecycle.class);
+        // The Web server drains at DEFAULT_PHASE - 1024, so the links stop has to run behind it.
+        assertThat(bootstrap.getPhase()).isLessThan(SmartLifecycle.DEFAULT_PHASE - 1024);
+        GrpcAppLinks links = context.getBean(GrpcAppLinks.class);
+        assertThat(links.byNodeId()).containsOnlyKeys("worker-1");
+
+        bootstrap.stop();
+
+        // The outbound channels survive the lifecycle stop: singleton destruction closes them, after
+        // the broadcast buffer has flushed its pending sync frames.
+        assertThat(links.byNodeId()).containsOnlyKeys("worker-1");
+      });
+  }
+
+  @Test
+  void aNonPositiveKeepAliveIntervalFailsStartupThroughBeanValidation() {
+    runner
+      .withPropertyValues(
+        "zeta.app-name=order",
+        "zeta.transport.discovery=static",
+        "zeta.transport.keep-alive-time=0s",
+        "zeta.transport.workers[0].node-id=worker-1",
+        "zeta.transport.workers[0].address=127.0.0.1:65001"
+      )
+      .run(context -> {
+        assertThat(context).hasFailed();
+        assertThat(context.getStartupFailure()).hasStackTraceContaining("zeta.transport.keep-alive-time");
+      });
+  }
+
+  @Test
+  void anInboundLimitAboveTheFrameCeilingFailsStartupThroughBeanValidation() {
+    runner
+      .withPropertyValues(
+        "zeta.app-name=order",
+        "zeta.transport.discovery=static",
+        "zeta.transport.max-inbound-message-bytes=134217728",
+        "zeta.transport.workers[0].node-id=worker-1",
+        "zeta.transport.workers[0].address=127.0.0.1:65001"
+      )
+      .run(context -> {
+        assertThat(context).hasFailed();
+        assertThat(context.getStartupFailure()).hasStackTraceContaining("max-inbound-message-bytes");
+      });
   }
 
   @Test

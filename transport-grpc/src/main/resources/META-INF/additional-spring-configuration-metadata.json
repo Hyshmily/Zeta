@@ -9,7 +9,7 @@
     {
       "name": "zeta.transport.max-inbound-message-bytes",
       "type": "java.lang.Integer",
-      "description": "Largest accepted frame; a report batch or a sync frame must fit.",
+      "description": "Largest accepted frame; a report batch or a sync frame must fit. Capped at 64 MiB: past it the frame marshaller would tear the stream instead of rejecting one frame.",
       "defaultValue": 8388608
     },
     {
@@ -39,13 +39,13 @@
     {
       "name": "zeta.transport.keep-alive-time",
       "type": "java.time.Duration",
-      "description": "Interval between keep-alive pings on an idle connection; set it the same on both ends.",
+      "description": "Interval between keep-alive pings on an idle connection; set it the same on both ends. Must be at least 1ms.",
       "defaultValue": "30s"
     },
     {
       "name": "zeta.transport.keep-alive-timeout",
       "type": "java.time.Duration",
-      "description": "How long a keep-alive ping may stay unanswered before the connection is torn down.",
+      "description": "How long a keep-alive ping may stay unanswered before the connection is torn down. Must be at least 1ms.",
       "defaultValue": "10s"
     },
     {
@@ -75,7 +75,7 @@
     {
       "name": "zeta.transport.dns.refresh-interval",
       "type": "java.time.Duration",
-      "description": "How often the SRV records are re-read; a scaled-out Worker gets a stream within roughly this window.",
+      "description": "How often the SRV records are re-read; a scaled-out Worker gets a stream within roughly this window. Must be at least 1ms.",
       "defaultValue": "30s"
     },
     {

@@ -35,11 +35,11 @@ import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 
 /**
@@ -52,11 +52,13 @@ import org.springframework.context.annotation.Bean;
  * nothing about what the planes do with it. This configuration is ordered before the planes so the
  * sinks it publishes are already registered when their {@code @ConditionalOnBean} gates run.
  *
- * <p><b>The links are opened after the last singleton, not during bean creation.</b> A gRPC channel
- * may deliver a heartbeat or decision before the planes exist, and resolving those planes lazily
- * from the gRPC callback put a Spring bean lookup on every downlink frame. The dispatcher resolves
- * its four listeners once; the bootstrap starts the links only after that, so the first frame
- * already has a destination.
+ * <p><b>The links are opened from a lifecycle callback, not during bean creation.</b> A gRPC
+ * channel may deliver a heartbeat or decision before the planes exist, and resolving those planes
+ * lazily from the gRPC callback put a Spring bean lookup on every downlink frame. The dispatcher
+ * resolves its four listeners once, and the bootstrap starts the links only after that; starting
+ * from {@code SmartLifecycle} rather than from {@code SmartInitializingSingleton} is what also puts
+ * the start behind the warm/policy freeze, which runs in the same initializing-singleton phase but
+ * earlier in bean order.
  */
 @Internal
 @AutoConfiguration(after = ZetaFacadeAutoConfiguration.class, before = ZetaClusterAutoConfiguration.class)
@@ -72,6 +74,7 @@ public class GrpcAppTransportConfiguration {
    * @param syncListeners the cache-sync listener, when the sync plane is enabled
    * @param healthViews   the Worker liveness view, when the facade plane is active
    * @param rings         the routing ring, when the report plane is enabled
+   * @param appProperties this application's tenant key, matched against a heartbeat's stamp
    * @return the dispatcher, unresolved until the last singleton is ready
    */
   @Bean
@@ -79,9 +82,10 @@ public class GrpcAppTransportConfiguration {
     ObjectProvider<WorkerListener> listeners,
     ObjectProvider<CacheSyncListener> syncListeners,
     ObjectProvider<HealthView> healthViews,
-    ObjectProvider<ConsistentHashRing> rings
+    ObjectProvider<ConsistentHashRing> rings,
+    ZetaAppProperties appProperties
   ) {
-    return new DownlinkDispatcher(listeners, syncListeners, healthViews, rings);
+    return new DownlinkDispatcher(listeners, syncListeners, healthViews, rings, appProperties.getAppName());
   }
 
   /**
@@ -116,23 +120,72 @@ public class GrpcAppTransportConfiguration {
   }
 
   /**
-   * Resolves the dispatcher and starts the links after the last singleton is instantiated.
+   * Resolves the dispatcher and starts the links once every singleton exists.
    *
-   * <p>Both steps run in one callback so the order is explicit: resolving first guarantees the
-   * dispatcher's fields are visible before a channel can deliver a frame, and starting here means no
-   * frame is dropped merely because the context was still building the planes. This callback is the
-   * only place that resolves the dispatcher, so the dispatcher needs no lifecycle of its own and no
-   * double-checked lock.
+   * <p>Implemented as a {@link SmartLifecycle} rather than a {@link SmartInitializingSingleton} so
+   * start runs after every {@code afterSingletonsInstantiated} callback — including the warm/policy
+   * registry freeze and renewal scheduler attachment — rather than racing them in bean-definition
+   * order (design decisions: transport).
+   *
+   * <p>Both steps run in one callback so the order stays explicit: resolving first guarantees the
+   * dispatcher's fields are visible before a channel can deliver a frame, and no frame is dropped
+   * merely because the context was still building the planes. This callback is the only place that
+   * resolves the dispatcher, so the dispatcher needs no lifecycle of its own and no double-checked
+   * lock.
+   *
+   * <p>Stopping only refuses new downlink callbacks. The outbound links are closed by the bean's
+   * {@code destroyMethod} during singleton destruction, after {@code BroadcastBuffer.destroy()} has
+   * flushed pending sync frames and after the reporter and send executor have stopped: Spring
+   * destroys a bean's dependents first, and the report/sync sinks — and through them the reporter
+   * and the broadcast buffer — all depend on {@code GrpcAppLinks}. Closing the links in this
+   * lifecycle instead ran at {@code DEFAULT_PHASE}, before the Web server's graceful shutdown at
+   * {@code DEFAULT_PHASE - 1024}, so every in-flight commit and shutdown flush lost its stream.
    *
    * @param links    the link container
    * @param downlink the dispatcher to resolve first
-   * @return the bootstrap hook
+   * @return the lifecycle that opens and closes the streams
    */
   @Bean
-  public SmartInitializingSingleton grpcLinksBootstrap(GrpcAppLinks links, DownlinkDispatcher downlink) {
-    return () -> {
-      downlink.resolve();
-      links.start();
+  public SmartLifecycle grpcLinksBootstrap(GrpcAppLinks links, DownlinkDispatcher downlink) {
+    return new SmartLifecycle() {
+      private volatile boolean running;
+
+      @Override
+      public void start() {
+        if (running) {
+          return;
+        }
+        downlink.resolve();
+        links.start();
+        running = true;
+      }
+
+      @Override
+      public void stop() {
+        running = false;
+        // Keep the outbound channels open: the web server is still draining in-flight requests at
+        // its own phase, and those requests still broadcast sync frames. Only refuse new inbound
+        // decisions so a shutting-down App does not prewarm or evict anything behind the drain.
+        downlink.stopAccepting();
+      }
+
+      @Override
+      public boolean isRunning() {
+        return running;
+      }
+
+      /**
+       * Starts last, but stops after the Web server's graceful shutdown. Spring stops lifecycles in
+       * descending phase order, so {@code DEFAULT_PHASE - 2048} puts this stop behind the Web
+       * server's {@code DEFAULT_PHASE - 1024}. The actual stream close is deferred further, to
+       * singleton destruction, so the shutdown flush still has an outbound channel.
+       *
+       * @return the lifecycle phase
+       */
+      @Override
+      public int getPhase() {
+        return DEFAULT_PHASE - 2048;
+      }
     };
   }
 
@@ -198,26 +251,32 @@ public class GrpcAppTransportConfiguration {
    */
   static final class DownlinkDispatcher implements Consumer<WireFrame> {
 
-    private final ObjectProvider<WorkerListener> listeners;
     private final ObjectProvider<CacheSyncListener> syncListeners;
-    private final ObjectProvider<HealthView> healthViews;
     private final ObjectProvider<ConsistentHashRing> rings;
+    private final ObjectProvider<WorkerListener> listeners;
+    private final ObjectProvider<HealthView> healthViews;
+    private final @Nullable String appName;
 
-    private volatile @Nullable WorkerListener workerListener;
     private volatile @Nullable CacheSyncListener syncListener;
-    private volatile @Nullable HealthView healthView;
+    private volatile @Nullable WorkerListener workerListener;
     private volatile @Nullable ConsistentHashRing ring;
+    private volatile @Nullable HealthView healthView;
+
+    /** Cleared by the links bootstrap's stop, before the outbound channels are closed. */
+    private volatile boolean accepting = true;
 
     DownlinkDispatcher(
       ObjectProvider<WorkerListener> listeners,
       ObjectProvider<CacheSyncListener> syncListeners,
       ObjectProvider<HealthView> healthViews,
-      ObjectProvider<ConsistentHashRing> rings
+      ObjectProvider<ConsistentHashRing> rings,
+      String appName
     ) {
       this.listeners = listeners;
       this.syncListeners = syncListeners;
       this.healthViews = healthViews;
       this.rings = rings;
+      this.appName = appName.isBlank() ? null : appName;
     }
 
     /**
@@ -232,13 +291,27 @@ public class GrpcAppTransportConfiguration {
       ring = rings.getIfAvailable();
     }
 
+    /** Stops delivering downlink frames without touching the channels that carry uplink frames. */
+    void stopAccepting() {
+      accepting = false;
+    }
+
     @Override
     public void accept(WireFrame frame) {
+      if (!accepting) {
+        return;
+      }
       switch (frame.tag()) {
         case WireFrame.TAG_DECISION -> {
           WorkerListener listener = workerListener;
           if (listener != null) {
             listener.onFrame(frame);
+          }
+        }
+        case WireFrame.TAG_HOT_SNAPSHOT -> {
+          WorkerListener listener = workerListener;
+          if (listener != null) {
+            listener.onSnapshot(frame);
           }
         }
         case WireFrame.TAG_SYNC -> {
@@ -253,7 +326,7 @@ public class GrpcAppTransportConfiguration {
             return;
           }
           WorkerHeartbeatMessage heartbeat = WireCodec.decodeHeartbeat(frame);
-          if (heartbeat == null) {
+          if (heartbeat == null || !servesThisApp(heartbeat.appName())) {
             return;
           }
           view.onHeartbeat(heartbeat);
@@ -264,6 +337,21 @@ public class GrpcAppTransportConfiguration {
         }
         default -> log.debug("Unhandled downlink wire frame tag {}", frame.tag());
       }
+    }
+
+    /**
+     * Whether a heartbeat belongs to this application's tenant.
+     *
+     * <p>The Worker stamps its own {@code zeta.app-name}; a Worker dedicated to another tenant
+     * broadcasts on the same streams, and recording it here would make this App's ring count a
+     * Worker that serves none of its keys. An unstamped heartbeat is accepted: a sender that
+     * declares no tenant made no claim to contradict.
+     *
+     * @param sender the heartbeat's application name, or {@code null}
+     * @return {@code true} when the heartbeat may be recorded in this App's health view
+     */
+    private boolean servesThisApp(@Nullable String sender) {
+      return sender == null || appName == null || appName.equals(sender);
     }
   }
 }

@@ -66,17 +66,17 @@ public final class GrpcTransport implements AutoCloseable {
   /** How long {@link #close()} waits for the channel to release its threads. */
   static final long SHUTDOWN_GRACE_SECONDS = 3L;
 
-  private final Channel channel;
+  private final AtomicBoolean oversizedLogged = new AtomicBoolean();
+  private final AtomicBoolean reconnecting = new AtomicBoolean();
+  private final AtomicInteger attempt = new AtomicInteger();
+  private final ScheduledExecutorService reconnector;
+  private final Object uplinkLock = new Object();
   private final TransportMethods.Hello hello;
   private final Consumer<WireFrame> listener;
-  private final ScheduledExecutorService reconnector;
   private final boolean ownsReconnector;
   /** The peer's inbound frame limit: a larger frame is refused here instead of resetting the stream. */
   private final int maxFrameBytes;
-  private final Object uplinkLock = new Object();
-  private final AtomicBoolean reconnecting = new AtomicBoolean();
-  private final AtomicBoolean oversizedLogged = new AtomicBoolean();
-  private final AtomicInteger attempt = new AtomicInteger();
+  private final Channel channel;
 
   private volatile @Nullable ClientCallStreamObserver<WireFrame> uplink;
   private volatile boolean closed;
@@ -88,10 +88,10 @@ public final class GrpcTransport implements AutoCloseable {
   private volatile int generation;
 
   @GuardedBy("uplinkLock")
-  private @Nullable ClientCall<WireFrame, TransportMethods.Ack> uplinkCall;
+  private @Nullable ClientCall<TransportMethods.Hello, WireFrame> downlinkCall;
 
   @GuardedBy("uplinkLock")
-  private @Nullable ClientCall<TransportMethods.Hello, WireFrame> downlinkCall;
+  private @Nullable ClientCall<WireFrame, TransportMethods.Ack> uplinkCall;
 
   /**
    * Creates a transport over an existing channel; the channel is owned by the caller.
@@ -300,8 +300,7 @@ public final class GrpcTransport implements AutoCloseable {
           Status.Code code = Status.fromThrowable(t).getCode();
           if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNIMPLEMENTED) {
             // Neither verdict is transient: the Worker refuses this tenant, or the peer speaks a
-            // different wire contract. At DEBUG the retry loop rebuilt the stream every 10 s and
-            // nothing in the Worker's or the App's log said why no decision ever arrived.
+            // different wire contract; warn instead of looping silently (design decisions: transport).
             log.warn("Downlink rejected by Worker ({}): {}", code, t.getMessage());
           } else {
             log.debug("Downlink closed", t);
@@ -339,7 +338,7 @@ public final class GrpcTransport implements AutoCloseable {
    *         closed flow-control window, or a frame over the peer's inbound limit)
    */
   public boolean send(WireFrame frame) {
-    if (closed || !isConnected()) {
+    if (!isConnected()) {
       // One entry check for every refusal: a closed transport, or one whose channel has no
       // established connection, cannot deliver the frame.
       return false;
@@ -425,9 +424,7 @@ public final class GrpcTransport implements AutoCloseable {
       reconnector.shutdownNow();
     }
 
-    if (downlink != null) {
-      cancelQuietly(downlink);
-    }
+    cancelQuietly(downlink);
 
     if (stream != null) {
       try {
