@@ -181,7 +181,7 @@ class ZetaMicrometerAutoConfigurationTest {
     accessCounter.record("pending-1", 1L, Zeta.TagMode.RECORD);
     accessCounter.record("pending-2", 1L, Zeta.TagMode.RECORD);
     BackgroundRefresher backgroundRefresher = mock(BackgroundRefresher.class);
-    when(backgroundRefresher.getRefreshLimiter()).thenReturn(new Semaphore(8));
+    when(backgroundRefresher.availablePermits()).thenReturn(8);
     StampClock clock = mock(StampClock.class);
     when(clock.skewMillis()).thenReturn(7L);
     CacheSyncPublisher csp = mock(CacheSyncPublisher.class);
@@ -295,9 +295,9 @@ class ZetaMicrometerAutoConfigurationTest {
    * Verifies that the custom MeterBinder gracefully handles a null refresh limiter from BackgroundRefresherImpl.
    */
   @Test
-  void customMeterBinder_handlesNullRefreshLimiter() {
+  void customMeterBinder_gaugeFollowsTheLimiter() {
     BackgroundRefresher backgroundRefresher = mock(BackgroundRefresher.class);
-    when(backgroundRefresher.getRefreshLimiter()).thenReturn(null);
+    when(backgroundRefresher.availablePermits()).thenReturn(0);
 
     MeterBinder binder = config.hotKeyCustomMetrics(
       providerThatReturns(null),
@@ -315,8 +315,10 @@ class ZetaMicrometerAutoConfigurationTest {
     );
     binder.bindTo(registry);
 
-    assertThat(registry.find("zeta.expire.refresh.available").gauge()).isNull();
-    assertThat(registry.getMeters()).isEmpty();
+    // The gauge reads an int, so there is no null limiter to skip: it is always registered.
+    assertThat(registry.find("zeta.expire.refresh.available").gauge()).isNotNull();
+    assertThat(registry.find("zeta.expire.refresh.available").gauge().value()).isZero();
+    assertThat(registry.getMeters()).hasSize(1);
   }
 
   /**

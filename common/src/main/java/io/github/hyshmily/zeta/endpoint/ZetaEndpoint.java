@@ -231,10 +231,7 @@ public class ZetaEndpoint {
     }
 
     if (backgroundRefresher != null) {
-      var refreshLimiter = backgroundRefresher.getRefreshLimiter();
-      if (refreshLimiter != null) {
-        local.put("refreshPoolAvailable", refreshLimiter.availablePermits());
-      }
+      local.put("refreshPoolAvailable", backgroundRefresher.availablePermits());
     }
 
     if (stampClock != null) {

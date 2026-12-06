@@ -484,8 +484,23 @@ class KeepWarmTest {
     public void markSuperseded(String cacheKey) {}
 
     @Override
-    public Semaphore getRefreshLimiter() {
-      return limiter;
+    public boolean isRefreshing(String cacheKey) {
+      return false;
+    }
+
+    @Override
+    public int availablePermits() {
+      return limiter.availablePermits();
+    }
+
+    @Override
+    public boolean tryAcquirePermit() {
+      return limiter.tryAcquire();
+    }
+
+    @Override
+    public void releasePermit() {
+      limiter.release();
     }
   }
 

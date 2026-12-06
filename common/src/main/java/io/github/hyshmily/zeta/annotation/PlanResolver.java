@@ -137,11 +137,15 @@ public final class PlanResolver {
   private final Map<String, WarmSpec> warmSpecs = new LinkedHashMap<>();
 
   /**
-   * The read methods seen in each PLAIN namespace, used to reject a self-warming loader that would
+   * Every read method seen in each PLAIN namespace, used to reject a self-warming loader that would
    * decode keys produced by a sibling method.
+   *
+   * <p>A set, not one representative: keeping only the first method of a namespace made the check
+   * asymmetric — a later subclass override that binds a loader was compared against that one
+   * method and released, silently hiding a second, genuinely conflicting reader.
    */
   @GuardedBy("warmSpecs")
-  private final Map<String, Method> plainReads = new HashMap<>();
+  private final Map<String, Set<Method>> plainReads = new HashMap<>();
 
   /** The self-warming method of each PLAIN namespace. */
   @GuardedBy("warmSpecs")
@@ -662,36 +666,79 @@ public final class PlanResolver {
         }
         batch.merge(prefix, spec, PlanResolver::moreSpecificWarmSpec);
       }
+      // PLAIN declarations are validated into staging maps and published only after every check and
+      // the contract registry have succeeded. Writing them inside the validation loop left the
+      // resolver with half a namespace when a later declaration failed, so a follow-up scan (for
+      // example after a failed bean) saw state from a scan that never completed and reported
+      // conflicts against declarations the application never got.
+      Map<String, Method> stagedPlainWarm = new LinkedHashMap<>();
+      Map<String, Set<Method>> stagedPlainReads = new LinkedHashMap<>();
       for (ReadDeclaration read : reads) {
         if (!read.plain()) {
           continue;
         }
-        Method warmOwner = plainWarmOwners.get(read.prefix());
-        Method otherRead = plainReads.get(read.prefix());
-        if (
-          (read.warm() && otherRead != null && !sameMethod(otherRead, read.specific(), null)) ||
-          (!read.warm() && warmOwner != null && !sameMethod(warmOwner, read.specific(), null))
-        ) {
+        String prefix = read.prefix();
+        Method warmOwner = stagedPlainWarm.containsKey(prefix) ? stagedPlainWarm.get(prefix) : plainWarmOwners.get(prefix);
+        // Both maps are consulted so a batch that scans the same namespace twice cannot hide its
+        // own conflict behind the other map's empty slot.
+        Method conflict = null;
+        if (read.warm()) {
+          conflict = firstConflictingRead(plainReads.get(prefix), read.specific(), read.beanClass());
+          if (conflict == null) {
+            conflict = firstConflictingRead(stagedPlainReads.get(prefix), read.specific(), read.beanClass());
+          }
+        } else if (warmOwner != null && !sameMethod(warmOwner, read.specific(), read.beanClass())) {
+          conflict = warmOwner;
+        }
+        if (conflict != null) {
           throw new IllegalStateException(
             "PLAIN namespace '" +
-              read.prefix() +
+              prefix +
               "' cannot bind a selfWarmLoader while another @ZetaCached method addresses the same keys: " +
-              (read.warm() ? otherRead : warmOwner) +
+              conflict +
               " and " +
               read.specific() +
               "; use one warmed read method, TYPED, or a ZetaWarmConfigurer loader"
           );
         }
         if (read.warm()) {
-          plainWarmOwners.put(read.prefix(), read.specific());
+          stagedPlainWarm.put(prefix, read.specific());
         }
-        plainReads.putIfAbsent(read.prefix(), read.specific());
+        stagedPlainReads.computeIfAbsent(prefix, unused -> new LinkedHashSet<>(2)).add(read.specific());
       }
       if (registry != null) {
         registry.registerAnnotatedNamespaces(toDeclarations(contracts));
       }
+      plainWarmOwners.putAll(stagedPlainWarm);
+      stagedPlainReads.forEach((prefix, methods) ->
+        plainReads.computeIfAbsent(prefix, unused -> new LinkedHashSet<>(2)).addAll(methods)
+      );
       batch.forEach((prefix, spec) -> warmSpecs.merge(prefix, spec, PlanResolver::moreSpecificWarmSpec));
     }
+  }
+
+  /**
+   * The first read method of {@code existing} that is not the same logical method as
+   * {@code specific} when dispatched through {@code beanClass}, or {@code null} when they all are.
+   *
+   * <p>The bean class is what makes an inherited body and an interface view one method; comparing
+   * with an unknown target class rejects a perfectly legal {@code interface Api -> class Impl
+   * extends Base} inheritance as two readers and blocks startup.
+   */
+  private static @Nullable Method firstConflictingRead(
+    @Nullable Set<Method> existing,
+    Method specific,
+    Class<?> beanClass
+  ) {
+    if (existing == null) {
+      return null;
+    }
+    for (Method candidate : existing) {
+      if (!sameMethod(candidate, specific, beanClass)) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   /**
@@ -1432,12 +1479,14 @@ public final class PlanResolver {
    * One {@code @ZetaCached} method seen by a scan, reduced to the facts the PLAIN-namespace
    * ambiguity check needs.
    *
-   * @param prefix   the physical namespace prefix
-   * @param specific the plan's most-specific method
-   * @param warm     whether the method binds itself as the namespace loader
-   * @param plain    whether the namespace uses the PLAIN format
+   * @param prefix    the physical namespace prefix
+   * @param specific  the plan's most-specific method
+   * @param beanClass the bean class that dispatches {@code specific}, the only context in which an
+   *                  inherited body and its interface view compare as one method
+   * @param warm      whether the method binds itself as the namespace loader
+   * @param plain     whether the namespace uses the PLAIN format
    */
-  private record ReadDeclaration(String prefix, Method specific, boolean warm, boolean plain) {}
+  private record ReadDeclaration(String prefix, Method specific, Class<?> beanClass, boolean warm, boolean plain) {}
 
   /**
    * A namespace contract resolved during one scan, published only after every method in that scan
@@ -1662,7 +1711,9 @@ public final class PlanResolver {
         warmed.add(WarmSpec.of(beanClass, plan, ns.encoding()));
       }
       String prefix = ns.encoding().physicalPrefix();
-      reads.add(new ReadDeclaration(prefix, specific, read.selfWarmLoader(), ns.encoding().format() == KeyFormat.PLAIN));
+      reads.add(
+        new ReadDeclaration(prefix, specific, beanClass, read.selfWarmLoader(), ns.encoding().format() == KeyFormat.PLAIN)
+      );
 
       contracts.add(
         new PendingContract(

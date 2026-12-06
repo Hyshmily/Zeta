@@ -46,8 +46,8 @@ import io.github.hyshmily.zeta.util.clock.StampClock;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -317,7 +317,12 @@ public class HotKeyCache {
           if (value != null) {
             requestHits.increment();
             accessCounter.record(key, options.report());
-            if (softExpired && stalePolicy == StalePolicy.SOFT_REFRESH && reader != null) {
+            if (
+              softExpired &&
+              stalePolicy == StalePolicy.SOFT_REFRESH &&
+              reader != null &&
+              !backgroundRefresher.isRefreshing(key)
+            ) {
               if (ctx == null) {
                 ctx = ReadContext.of(reader::apply, options);
               }
@@ -353,7 +358,7 @@ public class HotKeyCache {
    * {@link CacheLoader#isCacheable} declines to store it; the refusal only skips the L1 write.
    *
    * <p><b>A prewarm is a background load and pays the background budget.</b> It shares
-   * {@link BackgroundRefresher#getRefreshLimiter()} with soft refreshes and renewals: without that,
+   * {@link BackgroundRefresher#tryAcquirePermit()} with soft refreshes and renewals: without that,
    * a reconnect snapshot of a few thousand HOT keys submitted one prewarm each and filled the
    * shared interruptible load pool, starving the foreground reads the pool exists for. A refused
    * permit answers {@link WarmOutcome#SATURATED} without allocating a flight.
@@ -369,7 +374,7 @@ public class HotKeyCache {
    * @param softTtl the namespace's resolved soft TTL in milliseconds
    * @return a future completing with the terminal outcome; refusals complete immediately
    */
-  public CompletableFuture<WarmOutcome> warmAsync(
+  public CompletionStage<WarmOutcome> warmAsync(
     String key,
     CacheLoader<String, Object> loader,
     long hardTtl,
@@ -377,11 +382,10 @@ public class HotKeyCache {
   ) {
     CacheEntry live = caffeineCache.policy().getIfPresentQuietly(key);
     if (ttlPolicy.isLive(live)) {
-      return WarmOutcome.ALREADY_RESIDENT.future();
+      return WarmOutcome.ALREADY_RESIDENT.stage();
     }
-    Semaphore limiter = backgroundRefresher.getRefreshLimiter();
-    if (!limiter.tryAcquire()) {
-      return WarmOutcome.SATURATED.future();
+    if (!backgroundRefresher.tryAcquirePermit()) {
+      return WarmOutcome.SATURATED.stage();
     }
     // The reader only loads and stamps; admission belongs to the leader commit. A foreground read
     // may join this flight as a follower, and a value the loader declines to cache must still be
@@ -405,11 +409,11 @@ public class HotKeyCache {
       });
     } catch (RuntimeException | Error failure) {
       // Nothing was submitted, so the permit must not stay checked out: the limiter is shared.
-      limiter.release();
+      backgroundRefresher.releasePermit();
       throw failure;
     }
     return flight
-      .whenComplete((outcome, error) -> limiter.release())
+      .whenComplete((outcome, error) -> backgroundRefresher.releasePermit())
       .thenApply(outcome -> warmOutcome(key, outcome, declined[0], stored[0]));
   }
 
@@ -422,7 +426,7 @@ public class HotKeyCache {
    * @param loader the namespace's loader
    * @return a future completing with the terminal outcome
    */
-  public CompletableFuture<WarmOutcome> renewAsync(String key, CacheLoader<String, Object> loader) {
+  public CompletionStage<WarmOutcome> renewAsync(String key, CacheLoader<String, Object> loader) {
     return backgroundRefresher
       .renewHard(key, VersionedValue.stampedReload(key, loader, stampClock), loader::isCacheable)
       .thenApply(HotKeyCache::renewOutcome);
@@ -509,7 +513,10 @@ public class HotKeyCache {
    * @param sync      {@code true} to announce every applied entry to peers
    */
   public void putAll(Map<String, ?> entries, long hardTtlMs, long softTtlMs, boolean sync) {
-    Map<String, ?> snapshot = TransactionSupport.isDeferred(false) ? Map.copyOf(entries) : entries;
+    // A deferred write must not observe later mutations of the caller's map, but the snapshot has to
+    // keep the caller's insertion order: Map.copyOf returns an ImmutableCollections.MapN whose salt
+    // hash order reshuffles a batch the facade built as an ordered map on purpose.
+    Map<String, ?> snapshot = TransactionSupport.isDeferred(false) ? new LinkedHashMap<>(entries) : entries;
     TransactionSupport.run(false, () -> executePutAll(snapshot, hardTtlMs, softTtlMs, sync));
   }
 
@@ -570,8 +577,9 @@ public class HotKeyCache {
     if (cacheKeys.isEmpty()) {
       return;
     }
-    List<String> keysSnapshot = TransactionSupport.isDeferred(policy.immediate()) ? List.copyOf(cacheKeys) : cacheKeys;
-    TransactionSupport.run(policy.immediate(), () -> executeBatchInvalidate(keysSnapshot, policy));
+    // The caller (the facade) hands a freshly allocated list — its own validation pass built it — so
+    // a second defensive copy here only duplicates the whole batch on every call.
+    TransactionSupport.run(policy.immediate(), () -> executeBatchInvalidate(cacheKeys, policy));
   }
 
   /**
@@ -665,7 +673,16 @@ public class HotKeyCache {
           if (value != null) {
             requestHits.increment();
             accessCounter.record(key, options.report());
-            if (softExpired && policy == StalePolicy.SOFT_REFRESH && (reader != null || loader != null)) {
+            if (
+              softExpired &&
+              policy == StalePolicy.SOFT_REFRESH &&
+              (reader != null || loader != null) &&
+              !backgroundRefresher.isRefreshing(key)
+            ) {
+              // The ticket table is the dedup, so a hit while a refresh is already in flight would
+              // build a loader, a ReadContext and (for a SpEL TTL) evaluate the expression only to
+              // have the trigger refused. The window lasts as long as the source call, which is
+              // precisely when every concurrent read of the hot key lands here.
               refreshSoftExpire(key, live, readContext(reader, loader, options), now);
             }
             return value;
@@ -1013,7 +1030,9 @@ public class HotKeyCache {
     int remaining = entries.size();
 
     while (iterator.hasNext()) {
-      int blockSize = Math.min(Math.max(1, remaining), StampClock.MAX_ATOMIC_RANGE);
+      // Same chunk as every other wire-bound batch: one stamp block never exceeds what a single
+      // frame may carry, so the sender does not have to split the list again downstream.
+      int blockSize = Math.min(Math.max(1, remaining), Math.min(SyncEntry.MAX_BATCH_ENTRIES, StampClock.MAX_ATOMIC_RANGE));
       long base = stampClock.nextStamps(blockSize);
       // One control frame per block replaces a value broadcast per key.
       List<SyncEntry> invalidations = sync ? new ArrayList<>(blockSize) : null;
@@ -1074,7 +1093,19 @@ public class HotKeyCache {
     }
     if (applyRefreshWrite(key, value, stamp, fallbackHardTtlMs, fallbackSoftTtlMs) != null && sync) {
       // A REFRESH hint, not a value: peers reload the same key through their own loader.
-      broadcastBuffer.record(key, stamp, version -> !entryLifecycle.staleAgainstInvalidation(key, version));
+      //
+      // The guard runs at flush time, and it also asks whether this stamp is still the newest fact:
+      // a write that landed after the refresh sampled its version has already sent its own
+      // INVALIDATE, and a tombstone check alone answers true for it (a put writes no tombstone), so
+      // the stale REFRESH would be broadcast after the newer write and make peers reload the old
+      // value back. A resident at a version above this stamp is exactly that case.
+      broadcastBuffer.record(key, stamp, version -> {
+        if (entryLifecycle.staleAgainstInvalidation(key, version)) {
+          return false;
+        }
+        CacheEntry current = caffeineCache.policy().getIfPresentQuietly(key);
+        return current == null || current.getDataVersion() <= version;
+      });
     }
   }
 

@@ -95,7 +95,7 @@ public class ZetaSchedulingConfiguration {
   public ZetaSchedulingConfiguration(
     List<TopK> topKInstances,
     @Qualifier("hotKeyScheduler") ScheduledExecutorService scheduler,
-    ObjectProvider<Cache<String, CacheEntry>> l1CacheProvider,
+    @Qualifier("hotLocalCache") ObjectProvider<Cache<String, CacheEntry>> l1CacheProvider,
     ObjectProvider<HeatDirectory> heatDirectoryProvider,
     ObjectProvider<KeepWarm> keepWarmProvider
   ) {

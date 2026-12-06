@@ -565,7 +565,7 @@ reclaims what the iteration can see. Closing the window would need a lock on eve
 hot path for a stale entry that already dies at its TTL. Owner: `HotKeyCache.sweep`.
 
 **The sweep commits its count per key, and a failed sweep does not kill the drain.**
-`DefaultSyncContext.sweep` reuses one outcome holder across the entire entry loop — one allocation
+`SyncContext.sweep` reuses one outcome holder across the entire entry loop — one allocation
 per sweep, not per key — and resets it before each key's mutation, because a contended
 `computeIfPresent` can re-run that function against a different image and must not carry the
 previous key's result into this key's count. It distinguishes a live removal (counted) from an
@@ -575,7 +575,7 @@ cannot be judged live and expired in the same pass. The deferred drain catches a
 from the sweep, reports it through `ZetaExceptionHandler`, and continues with the next coalesced
 marks: the watermarks are already recorded, so the anti-resurrection guard holds and the remaining
 entries converge through their hard TTL; without the guard an unexpected sweep failure escaped on
-the sweep executor and dropped the rest of that drain cycle. Owner: `DefaultSyncContext.sweep`,
+the sweep executor and dropped the rest of that drain cycle. Owner: `SyncContext.sweep`,
 `drainSweep`.
 
 **The prefix is validated at the facade boundary, not inside the watermark table.** `Zeta.clearPrefix`
@@ -1202,7 +1202,7 @@ peer PUT/REFRESH on a HOT/COOL entry updates the value, data stamp and birth sta
 the soft window, capped by the existing hard deadline. The active regime, its hard bound and the
 stored normal hard/soft baselines all survive; so do the decision lease and its kind. A NORMAL
 value update re-arms both normal deadlines. This is one tail — `EntryLifecycle.writeValue` — used
-by `putLocal`, `putThrough`, `refresh`, the load path and `DefaultSyncContext`; the receiver no
+by `putLocal`, `putThrough`, `refresh`, the load path and `SyncContext`; the receiver no
 longer re-arms a HOT/COOL hard deadline that the sender preserved. A logically expired resident is
 treated as absent: it gets a fresh lifetime instead of inheriting its dead deadline. Overwriting an
 elevated regime would leave an entry whose TTLs the Worker can never repair, because the Worker only
@@ -1254,14 +1254,14 @@ in which a racing reload is stamped with the old version and then pinned by the 
 higher version.
 
 **An expired resident cannot veto a tombstone.** The per-key guard in
-`DefaultSyncContext.evict` compares only a live resident. A logically expired entry with a higher
+`SyncContext.evict` compares only a live resident. A logically expired entry with a higher
 data stamp must not skip the invalidation: the read path already treats it as absent, and
 `HotKeyCache.writeRefused` will let a fill that started before the invalidation land once that
 entry is expired. Recording the tombstone at the invalidation's lower stamp blocks the older fill;
 a fresh fill receives a stamp above the dead entry and is unaffected. The previous guard compared
 the raw resident, so a hard-expired higher-version entry vetoed the tombstone and left that older
 fill unblocked. `sweep` records the clear watermark before its walk, so its live-resident guard is
-cleanup rather than the protection. Owner: `DefaultSyncContext.evict`, `sweep`,
+cleanup rather than the protection. Owner: `SyncContext.evict`, `sweep`,
 `HotKeyCache.writeRefused`.
 
 **A covered stamp cannot condemn anything, and must not kill the key's flight.** `evict` recorded
@@ -1275,7 +1275,7 @@ tombstone. The short-circuit is keyed on the live resident rather than on the to
 resident that is merely soft-expired still has to be hard-removed when the same stamp arrives again.
 `applyInvalidate` mirrors the guard by consulting the tombstone only when no live resident exists —
 with one, the version comparison already orders the event and a tombstone at or above it cannot
-exist. Owner: `DefaultSyncContext.evict`, `applyInvalidate`.
+exist. Owner: `SyncContext.evict`, `applyInvalidate`.
 
 **REMOTE-only invalidation follows the same after-commit contract.** A remote-only call allocates
 its stamp and broadcasts inside `TransactionSupport.run(immediate, …)`, and the batched form freezes
@@ -1311,7 +1311,7 @@ which is why the scoped path is not a blanket `invalidateAll`. The kill happens 
 sweep, not per removed key: the watermark recorded first already refuses every pre-clear fill, so a
 per-key `invalidate` inside the sweep would only drop flights created by reads that started after
 the clear — forcing a duplicate load for every key the sweep touches. Owner: `HotKeyCache.doClear`,
-`DefaultSyncContext.applyClearBatch`, `SingleFlight`.
+`SyncContext.applyClearBatch`, `SingleFlight`.
 
 **The watermark guards every write path.** The per-key tombstones and the clear watermark live in
 `EntryLifecycle`, and peer applies, load fills, background refreshes, Worker preloads and the
@@ -1366,7 +1366,7 @@ converging form. The former `flushLocalEmergency` verb was this exact operation
 (2026-10); `unsafe().raw()` remains the escape hatch for anything the verbs do not cover.
 
 Owner: `HotKeyCache` (`invalidate`, `dropAndBroadcastInvalidate`, `sweep`, `doClear`),
-`BroadcastBuffer`, `DefaultSyncContext`.
+`BroadcastBuffer`, `SyncContext`.
 
 ---
 
@@ -1380,6 +1380,31 @@ silently changed which lifetime a key ran under — the failure that let a 5-min
 for an hour once traffic rose. A lease keeps that contract in one table, so the read path has no
 heat branch at all and a plain hit pays one L1 lookup. Owner: `HeatDirectory`, `HeatView`,
 `HotKeyCache`.
+
+**A dead Worker must stop costing a full table scan, and a mid-sweep restart must not hide its own
+leases.** `trackedEpochs` holds the lowest epoch this node granted under, per Worker, and
+`cleanUp` short-circuits when every tracked epoch is still current. The re-anchor comes from the
+sweep itself: it records the minimum epoch of the leases that are still hot per Worker, drops a
+Worker with none, and raises a Worker whose minimum moved up. Failure it prevents: nothing in
+production calls `HealthView.removeRecord`, so a dead or scaled-down Worker's epoch never returned
+`UNKNOWN`, the record was never removed, and after the first death the short-circuit could never
+hold again — every 5 s walked the whole lease table for the life of the process, and the dead
+Worker's HOT leases (retention `Long.MAX_VALUE`) never expired, crowding a healthy Worker's leases
+out of `max-cluster-leases`. Re-anchoring from a fresh health probe also lost a restart that landed
+between two probes: the sweep had skipped the old epoch's leases, then the probe raised the tracked
+epoch and every later pass short-circuited over them. The sweep now counts what it actually saw, so
+a lease of the old epoch is either ended in this pass or recorded as surviving. Owner:
+`HeatDirectory.cleanUp`.
+
+**A COOL from a dead incarnation is judged dead before it is judged stale.** `revoke` probes the
+sender's incarnation first and only then consults `VersionGuard`. Failure it prevents: a Worker
+rolling from epoch 5 to 6 sends an in-flight COOL(5) after a HOT(6) has been applied; the version
+guard saw an epoch regression, bumped `EPOCH_REGRESS_SKIPS` and reported `VERSION_STALE`, so
+operators chased a phantom "lost epoch file" while the real cause was a dead sender. `revokeAbsent`
+re-judges liveness inside its bin lock for the same reason: the caller's walk and the tombstone write
+are separate instants, and a Worker that restarted between them would get a COOL tombstone owned by
+an incarnation no later decision can outrank. Owner: `HeatDirectory.revoke`,
+`HeatDirectory.revokeAbsent`.
 
 **The lease table owns decision ordering.** `HeatDirectory.grant`/`revoke` run one per-key
 `compute` that compares the incoming `DecisionStamp` under `VersionGuard.shouldSkipForWorker`
@@ -1481,7 +1506,7 @@ renewing through the loader captured when the task was armed; a synchronous reje
 `renewHard` releases the task slot so the key can be re-armed. A resident whose `dataVersion`
 moved without a scheduler offer (a peer write or a soft refresh) is re-armed against the new
 resident instead of dropping renewal, and a peer-driven removal cancels the key's task. Owner:
-`KeepWarm`, `DefaultBackgroundRefresher.renewHard`, `DefaultSyncContext`.
+`KeepWarm`, `DefaultBackgroundRefresher.renewHard`, `SyncContext`.
 
 **A write carries read evidence forward only within one renewal window.** A value write on a key
 with an armed task starts a new cycle bound to the new version, but it is not a read: the task
@@ -1581,6 +1606,20 @@ observer pays nothing per decision. Owner: `WorkerListener.dispatchBatch`,
 
 ## Access counting
 
+**The unreported-read buffer drains into growing arrays, not a fixed-length copy.** A read whose
+`GetPolicy.report` is `false` is buffered in `localOnlyReads`, which the tide swaps for a fresh map
+before draining. A read thread that loaded the old map just before the swap can still insert into
+it, so the drained map may be larger than the size sampled before the walk. Failure it prevents: the
+drain used to size `String[]`/`long[]` from `drained.size()` and index the tail, so one such insert
+threw `ArrayIndexOutOfBoundsException` on the tide thread — the exception escaped `onTide`, aborting
+that entire tide: no sketch ingest, no read observation and no Worker report for the window, while
+the growth that caused it repeated on the next tide. The buffer is also capped at
+`maxAccumulatedKeys` (16,384, the detector accumulator's own bound): a high-cardinality burst of
+unreported reads otherwise grew it without limit, because nothing ever evicted a key — the map is
+only replaced, never shrunk. A new key past the cap is dropped for this window only; its counts
+belong to a tide that was already full. Owner: `AccessCounter.record`,
+`AccessCounter.drainLocalOnlyReads`.
+
 **Every served read counts once.** `AccessCounter` owns a single `WaveCounter`. Each tide
 feeds the reporter's batch; once `detect-interval-ms` (500 ms) has elapsed, or a tide reaches the
 accumulator's key cap, the residual accumulator and that tide go into `HotKeyDetector.ingest`.
@@ -1597,7 +1636,12 @@ Owner: `AccessCounter.record`, `HotKeyCache.recordAccess`.
 
 **A tag batch is validated once and routed as one shape.** `Zeta.tagAll(Map, TagMode)` copies while
 validating (non-blank key, positive count, non-null mode) and hands one snapshot to
-`AccessCounter.recordAll`; the collection overload builds that snapshot with duplicate keys summed.
+`AccessCounter.recordAll`. The collection overload does the same in one pass: it validates each key
+and merges duplicates into one ordered map, then records. Failure it prevents: the collection form
+used to fold into `tagAll(Map, TagMode)` and that method copied again, so one batch allocated two
+`LinkedHashMap`s and walked the keys twice. The reverse direction is worse than wasted work —
+`Map.copyOf` in the inner copy reordered the batch, and the caller's order is what makes a
+duplicate-heavy tag batch reproducible. Owner: `Zeta.tagAll`, `DefaultZeta.tagAll`.
 `RECORD` iterates the shared reservoir, `DETECT_ONLY` hands the map to `ingest`, and `REPORT_ONLY`
 publishes it as one batch. Single-key tagging uses the same mode switch, so the two entry points
 cannot diverge in routing. Failure it prevents: a batch that drops a bad row (or a zero count) and
@@ -1932,7 +1976,7 @@ the read path stopped calling the source while the two background paths kept ham
 outage was re-fed by the code meant to protect it. A denied admission is `BreakerOpenException`, which
 callers degrade like a failure but report as a skip: the source was never called, and charging it as a
 second failure would double-count the outage that opened the breaker. Owner: `BackgroundReloader`,
-`DefaultBackgroundRefresher.dispatchTicket`, `DefaultSyncContext.executeRefreshTask`.
+`DefaultBackgroundRefresher.dispatchTicket`, `SyncContext.executeRefreshTask`.
 
 **The breaker settles before any caller sees the outcome.** `reload` returns the _dependent_ future
 produced by `whenComplete(settle)`, not the load future. JDK dependents run in LIFO order, so a
@@ -4785,7 +4829,7 @@ definition above every stamp this node will mint until wall time catches up, so 
 a `dataVersion` blinds every later local write to that key — the version guard rejects each one
 for the whole lead duration. The sync receiver therefore re-stamps a refused message with a
 freshly allocated local stamp when the mutation is **applied**, not when it is consumed: the
-listener (`CacheSyncListener`) only merges the observed stamp, and `DefaultSyncContext`
+listener (`CacheSyncListener`) only merges the observed stamp, and `SyncContext`
 allocates the replacement on the per-key serialized dispatcher after `Batch.reduce`. The
 replacement is cached per peer version for a short bounded window: the same message forwarded by
 every Worker maps to one local stamp, so the second copy cannot mint a higher stamp and overwrite a
@@ -5009,6 +5053,25 @@ Owner: `VersionGuard`, `HeatDirectory`.
 
 ## Sync messages
 
+**A clear run sweeps only on the watermark it actually advanced.** `SyncContext.applyClearRun`
+records the table watermark and each prefix watermark and keeps the ones that advanced; events
+covered by a concurrent local clear or by a wider prefix receive the terminal skip callback and do
+not sweep. Failure it prevents: the run recorded its watermarks and discarded the answers, so a
+`clearAll()` racing on another thread could have advanced the table stamp past the batch while the
+batch still killed every SingleFlight load started after it, swept the table again and fired
+`afterClear` for a clear that never happened — besides overriding the hook contract, the kill
+aborted legitimate in-flight loads. The batch also built its `afterClear` event list from the peer
+stamps instead of the applied ones, so a batch carrying `INVALIDATE_ALL(v12)` and
+`INVALIDATE_PREFIX(v10)` reported v10 to hooks that guard subsequent fills at v12. Owner:
+`SyncContext.applyClearRun`.
+
+**A fallback clear that cannot be submitted releases the drain flag.** `dispatchClearFallback`
+catches `RejectedExecutionException` (runs inline) and every other `RuntimeException`/`Error`
+(resets `fallbackSweepRunning` and rethrows). Failure it prevents: any other submission failure left
+the flag set forever, so every later refused clear only merged into `pendingFallbackPrefixes` — a
+map that then grew without bound while no sweep was ever scheduled, and the table never observed the
+recorded watermarks' effect. Owner: `SyncContext.dispatchClearFallback`.
+
 **Five types, one meaning each.**
 
 | Message             | Carries                         | Sent when                                     | Receiver effect                                                           |
@@ -5044,7 +5107,7 @@ decoder, so an unservable key never reaches the cluster loader. Owner: `Decision
 declined-vs-missing distinction, while a clean miss and a loader failure carry a null value — the
 shared `EntryView` snapshot and the hook loop that isolates a broken hook. The caller checks its
 list for emptiness before building the capturing callback, so the default no-hook deployment
-allocates nothing on the apply path. Owner: `DecisionPlaneSupport`, `DefaultSyncContext`,
+allocates nothing on the apply path. Owner: `DecisionPlaneSupport`, `SyncContext`,
 `WorkerListener`.
 
 **The batch frame is decoded before the dispatcher, and every entry becomes a message.**
@@ -5069,18 +5132,18 @@ policy call fails, that highest covered INVALIDATE evicts at its own version ins
 lost with the refused winner. Previously the reduce kept only the highest covered INVALIDATE
 and reported it from selected apply branches: lower covered INVALIDATEs never received a
 terminal callback, and a policy-refused value message left the covered removal unapplied — the
-resident kept serving pre-invalidation data. Owner: `Batch.reduce`, `DefaultSyncContext`,
+resident kept serving pre-invalidation data. Owner: `Batch.reduce`, `SyncContext`,
 `CacheSyncPublisher.claim`.
 
 **A clear is applied once per watermark.** Every Worker forwards the same clear, so a receiver in a
 W-Worker cluster sees W copies. The per-key watermarks already make a duplicate INVALIDATE harmless,
 but a clear has no per-key guard: without an applied-clear watermark, one `INVALIDATE_ALL` or
 `INVALIDATE_PREFIX` ran W full-table sweeps, killed W times the SingleFlight entries started after
-the first copy, and fired `afterClear` W times. `DefaultSyncContext` now records the effective
+the first copy, and fired `afterClear` W times. `SyncContext` now records the effective
 full-clear and per-prefix stamps it applied and skips a later copy at or below them, reporting the
 duplicate through `onSkipped(INVALIDATION_TOMBSTONE)` so every message still receives one terminal
 callback. The prefix map is bounded; clears are rare, so saturation clears it rather than growing an
-unbounded per-prefix history. Owner: `DefaultSyncContext.applyClearBatch`, `recordWatermarks`.
+unbounded per-prefix history. Owner: `SyncContext.applyClearBatch`, `recordWatermarks`.
 
 **A value event is idempotent at an equal stamp.** A PUT or REFRESH whose version the resident
 already carries is settled as a skip, before any payload decode or loader call. The stamp identifies
@@ -5093,9 +5156,9 @@ data instead of both skipping it. INVALIDATE and the clear sweep keep the opposi
 stamp applies) because a removal at the same version outranks a value by
 `SyncType.priority()`, and a sweep must remove an entry stamped exactly at the clear. A version-less
 resident (`dataVersion == 0`) still accepts any stamp on both paths. Owner:
-`DefaultSyncContext.staleReason`, `writePeerValue`, `VersionGuard.shouldSkipForSync`.
+`SyncContext.staleReason`, `writePeerValue`, `VersionGuard.shouldSkipForSync`.
 
-**A peer REFRESH load leaves the ordering threads.** `DefaultSyncContext` submits the blocking
+**A peer REFRESH load leaves the ordering threads.** `SyncContext` submits the blocking
 reload to a dedicated refresh executor and keeps PUT decode, INVALIDATE and the clear family on the
 ordered dispatcher. A REFRESH storm or a slow source previously occupied every scheduler thread
 with synchronous `loader.load` calls; the O(1) INVALIDATE/PUT/CLEAR tasks queued behind them, so a
@@ -5140,7 +5203,7 @@ time — `afterValueDegraded` fired twice for one delivery and the second evicti
 later message had just written. The pool is the
 bounded `peerRefreshExecutor`, sized from the refresh concurrency bound and separate from the
 interruptible load pool, so a peer burst cannot park a local read-miss load. Owner:
-`DefaultSyncContext.scheduleAsyncRefresh`, `drainAsyncRefresh`, `KeyDispatcher`,
+`SyncContext.scheduleAsyncRefresh`, `drainAsyncRefresh`, `KeyDispatcher`,
 `ZetaAutoConfiguration.peerRefreshExecutor`.
 
 **A cold REFRESH is a prewarm, not a write mirror.** A peer write of a key this node never served
@@ -5157,7 +5220,7 @@ before the blocking load. Deciding once at enqueue time meant a dynamic-TTL name
 blocking source call per queued task and then discarded the value at `writePeerValue`, while a
 static-TTL namespace with prewarm off wrote the cold value into L1 — the one outcome the gate exists
 to prevent.
-Owner: `DefaultSyncContext.canColdRefresh`, `coldRefusal`, `applyValue`, `executeRefreshTask`.
+Owner: `SyncContext.canColdRefresh`, `coldRefusal`, `applyValue`, `executeRefreshTask`.
 
 **A dynamic-TTL namespace has no cold baseline.** `NamespacePolicyRegistry` marks a namespace with
 a per-call TTL as non-prewarmable and publishes the global default only as a placeholder.
@@ -5165,7 +5228,7 @@ a per-call TTL as non-prewarmable and publishes the global default only as a pla
 runtime TTL into the long global one. Both the admission path and the atomic write now refuse a
 cold value when the resolved contract is not prewarmable (`TTL_NOT_PREWARMABLE`), degrading to the
 versioned invalidation; a resident keeps its own stored durations, which is the only correct
-lifetime for a peer value. Owner: `DefaultSyncContext.applyValue`, `writePeerValue`,
+lifetime for a peer value. Owner: `SyncContext.applyValue`, `writePeerValue`,
 `NamespacePolicyRegistry.registerAnnotatedNamespace`.
 
 **Control invalidations bypass the payload budget.** `INVALIDATE`, `INVALIDATE_ALL` and
@@ -5182,7 +5245,7 @@ REFRESH may close only the soft window of a live resident and keep the hard-vali
 fallback. Requiring `isClusterHot` disabled that fallback in a deployment without the Worker plane
 or for a purely local hot key, so the next read paid a full reload even though the instance was
 still serving the key. `evict` now tests `HeatView.isHot`: a local TopK hit is enough to keep the
-value, and a key with no heat signal is removed. Owner: `DefaultSyncContext.evict`.
+value, and a key with no heat signal is removed. Owner: `SyncContext.evict`.
 
 **A clear batch has no winner; its shape is the classification.** The clear family shares one
 dispatcher channel so all table sweeps serialize, and every clear watermark covers a different key
@@ -5192,7 +5255,7 @@ routes on the batch type, not on a synthesized winner, so the old `outranksClear
 the meaningless clear-batch `winner` field are gone. `Batch.Value` still takes a single-message
 fast path without allocating a covered list, and `allowSoftExpire()` is derived from the winner
 and the covered invalidate rather than stored as a second field that could drift. Owner: `Batch`,
-`CacheSyncListener.dispatchBatch`, `DefaultSyncContext.applyClearBatch`.
+`CacheSyncListener.dispatchBatch`, `SyncContext.applyClearBatch`.
 
 **Semantics, stated once.** At-most-once for every sync/decision message (ack before update). A
 crash between ack and update loses one message; the next write or the TTL heals it.
@@ -5239,7 +5302,7 @@ future is replayed for its whole window — and the receiver stamps whatever it 
 **message's** version. A reused load would therefore claim a version it was never read at, which
 is the unsafe direction (the read path's stamp is a pre-read lower bound by construction).
 Bounding this call needs a no-reuse load, not a shared one. Ruled out: routing the REFRESH
-receiver through `SingleFlight`; a `DefaultSyncContextTest` case pins the value-less
+receiver through `SingleFlight`; a `SyncContextTest` case pins the value-less
 fallback that a reused future silently broke.
 
 **Collection invalidation is batched.** An
@@ -5268,7 +5331,7 @@ value-carrying PUT.
 the value-carrying PUT and this codec were removed with the shared broker; a `sync` frame now carries
 control operations only. The paragraph is kept for the two failure shapes it records.)_ The
 polymorphic mapper, the size cap and the bounded write buffer lived inside `CacheSyncPublisher`, so
-`DefaultSyncContext` had to inject the outbound publisher (and transitively the publisher's send path)
+`SyncContext` had to inject the outbound publisher (and transitively the publisher's send path)
 just to decode an inbound body. The codec owned the mapper, `encode` and `decode`, and
 both sides shared one bean; the publisher kept only transport publishing and the dedup window. The
 bounded stream overrides `write(int)` and `write(byte[], int, int)` only: `writeBytes(byte[])`
@@ -5313,7 +5376,7 @@ framework or a double-brace initializer is copied to `LinkedHashMap` (same for `
 keys as declared `Object` values) instead of being encoded under a type id the receiver must refuse;
 a `LinkedList` root is already a standard container and keeps its type.
 Owner: the removed PUT payload codec,
-`CacheSyncPublisher`, `DefaultSyncContext`.
+`CacheSyncPublisher`, `SyncContext`.
 
 **A value-less REFRESH cannot keep a known-stale value.** The peer's write already happened, so
 the local copy is stale by definition. With no cluster loader the receiver force-expires the soft
@@ -5337,8 +5400,8 @@ or the covered-INVALIDATE fallback. A loader exception used to be swallowed by `
 reported as `VALUE_NOT_FOUND`, so a source outage looked like an absent row and `REFRESH_FAILED`
 was unreachable on the peer path; the load result now carries a separate failure sentinel and the
 two outcomes reach `afterValueDegraded` with their own cause. Owner:
-`DefaultSyncContext.degradeToInvalidate`, `DefaultSyncContext.admitsValue`,
-`DefaultSyncContext.loadValue`, `SyncHook`.
+`SyncContext.degradeToInvalidate`, `SyncContext.admitsValue`,
+`SyncContext.loadValue`, `SyncHook`.
 
 **A failed deduped send drops its claim instead of restoring the displaced version.** The
 claim previously rolled back to the version it displaced — but that version's own send may
@@ -5347,7 +5410,7 @@ for the whole dedup window and a retry of it was silently skipped. Dropping the 
 re-sends one idempotent broadcast (the plane's at-most-once contract); keeping a phantom claim
 can lose the mutation for the window. Owner: `CacheSyncPublisher.publishDeduped`.
 
-Owner: `CacheSyncPublisher`, `CacheSyncListener`, `DefaultSyncContext`, `SyncEvent`,
+Owner: `CacheSyncPublisher`, `CacheSyncListener`, `SyncContext`, `SyncEvent`,
 `Messages.AppIsolationFilter`.
 
 ---
@@ -5712,7 +5775,7 @@ collapsing a scoped clear
 into the table-wide one, or two prefixes into their maximum, would evict entries written
 legitimately after the lower-stamped clear. Ordering against per-key work is unaffected either
 way — anti-resurrection is carried by `EntryLifecycle`'s watermarks, not by the dispatcher.
-Owner: `CacheSyncListener` (`CLEAR_DISPATCH_KEY`), `DefaultSyncContext.applyClearBatch`.
+Owner: `CacheSyncListener` (`CLEAR_DISPATCH_KEY`), `SyncContext.applyClearBatch`.
 
 **A refusal is applied on the consumer thread, without hooks.** The sync plane acks before the
 ordered dispatcher runs, so a message the dispatcher refuses (per-key queue full, global budget
@@ -5727,7 +5790,7 @@ entry past its hard deadline is removed and its warm task cancelled, but the cle
 servable value away, and counting it inflated `afterClear` by every expired resident the sweep walked
 past. The refusal path is one call — `fallbackEvict(SyncEvent)` — instead of rebuilding a batch,
 a `Batch.Clear`, a `TreeSet` of stamps and a `ClearMarks` for a single message. Owner:
-`CacheSyncListener.onDispatchRejected`, `DefaultSyncContext.fallbackEvict` /
+`CacheSyncListener.onDispatchRejected`, `SyncContext.fallbackEvict` /
 `dispatchClearFallback`, `sweep`.
 
 **A refused first drive publishes no worker; a refused re-drive retires it.** `submit` hands the
@@ -5833,7 +5896,7 @@ line under exactly the write burst the buffer exists to absorb. The pair stays t
 size reset is already one write each under the swap's write side (2026-11). Owner:
 `BroadcastBuffer`.
 
-Owner: `BroadcastBuffer`, `KeyDispatcher`, `DefaultSyncContext`.
+Owner: `BroadcastBuffer`, `KeyDispatcher`, `SyncContext`.
 
 ---
 
@@ -6091,6 +6154,31 @@ Owner: `ZetaAutoConfiguration`, `ElasticThreadPool`, `ZetaExceptionHandler`.
 ---
 
 ## Scheduling
+
+**A warm cycle's placeholder is counted by one owner and by edge, not by observation.** `KeepWarm`
+keeps an exhausted placeholder per data version so a failing source is not re-hit on every tide, and
+`exhaustedPlaceholders` gates the cleanup pass. The count moves on exactly two atomic state edges,
+both owned by `WarmTask` itself: `ARMED -> EXHAUSTED` (increments) and `EXHAUSTED|ARMED -> CANCELLED`
+(decrements, reporting whether it was exhausted). Every removal path — replacement by a newer
+version, COOL, invalidation, `cleanUp`, shutdown, retirement after a fire — goes through the same
+`cancelTask` helper. Two failures this closes. A positive leak: a placeholder replaced by a newer
+write, retired by a `plan == null` entry, or removed by COOL never decremented, so the count stayed
+above zero forever and every maintenance tick walked up to `max-tasks` entries for nothing. A
+negative underflow: `cleanUp` decremented inside a `removeIf` predicate, which runs *before* the
+map's own removal, so a concurrent `cancel` of the same entry decremented again — the counter fell
+below zero (`get() == 0` then never held), and cleanup was skipped permanently while real
+placeholders kept consuming the task budget. Owner: `KeepWarm.cleanUp`, `KeepWarm.cancelTask`,
+`WarmTask`.
+
+**A retried renewal never resurrects a cancelled cycle.** `retryAfterBackoff` installs its retry only
+when the map still holds *that* task instance; a missing entry means the cycle was ended while the
+renewal was in flight (a COOL verdict, a newer write, a shutdown), and re-creating it there resumed a
+warm loop the application had already stopped. The closed check is re-run after the `compute`, the
+same way the arming path does it, so a shutdown that lands mid-compute cannot leave a retry in a
+delay queue nobody will drain. A replacement cycle also starts with `retries = 0` instead of
+inheriting the old version's count: inheriting it handed a freshly written hot key a permanently
+exhausted back-off budget, so its first limiter refusal retired it. Owner: `KeepWarm.retryAfterBackoff`,
+`KeepWarm.scheduleWithPolicy`.
 
 **Fixed-rate work is phase-anchored.** `PeriodicScheduler` keeps the cadence fixed to
 the original phase; a run that overshoots skips every missed slot and lands on the next slot of the
@@ -7849,7 +7937,7 @@ facade-local view record per observation surface; with one shape the copy is pur
 **Admission governs the L1 store, not the read.** `CacheLoader.isCacheable` is
 consulted wherever the engine is about to store a value it obtained on the loader's behalf: the read path (`HotKeyCache`), Worker HOT
 warm-up, a peer `REFRESH` reload (both through the cluster loader's admitted load) and a peer `PUT`'s carried value
-(`DefaultSyncContext.applyValue`, whose value arrives on the wire rather than
+(`SyncContext.applyValue`, whose value arrives on the wire rather than
 through a loader). An explicit `put` is the caller's own write and is never filtered, and the
 predicate receives no key, so a per-key rule cannot be expressed there. A declined value is answered as "no authoritative value", so each plane takes its
 existing fallback — HOT keeps its current L1 entry or skips with `NO_PROMOTABLE_VALUE`, REFRESH
@@ -7912,11 +8000,11 @@ and `POLICY_FAILED` for a refusal or an exception. A `null` policy result is a b
 logs one WARN and settles as `POLICY_FAILED`. The previous shape handed a policy a mutable write
 context; a policy that forgot `context.skip()` left a covered message without its terminal
 callback, and one that called `context.value` twice could double-apply a value. Owner:
-`HotKeyHandler`, `HotKeyListener`, `HotKeyContext`, `SyncPolicy`, `DefaultSyncContext`, `EntryView`,
+`HotKeyHandler`, `HotKeyListener`, `HotKeyContext`, `SyncPolicy`, `SyncContext`, `EntryView`,
 `SyncEvent`.
 
 **The sync listener thread never runs a user hook or a table sweep.** A refused sync message
-is applied by `DefaultSyncContext.fallbackEvict`: the INVALIDATE path is an O(1)
+is applied by `SyncContext.fallbackEvict`: the INVALIDATE path is an O(1)
 tombstone + removal, the CLEAR path records the watermarks and kills the pre-clear flights,
 then hands the table sweep to the applier's sweep executor (coalesced; inline only when the
 executor refuses during shutdown/saturation). The policy and `SyncHook` run only on the
@@ -7924,14 +8012,14 @@ ordered dispatcher. The previous fallback called the hook-bearing `invalidate` a
 sweeping `clear` on the consumer thread; under the broker a slow `SyncHook` delayed `basicAck` until
 the heartbeat window closed and the broker dropped the channel, and a rejected clear locked the
 consumer behind an O(N) walk. Owner: `CacheSyncListener.onDispatchRejected`,
-`DefaultSyncContext`, `SyncHook`.
+`SyncContext`, `SyncHook`.
 
 **A rejected clear is still swept, not just watermarked.** The clear watermark is a write-path
 guard: `staleAgainstInvalidation` refuses later fills, but the read path does not consult it.
 Recording only the watermark would leave every resident entry servable until its hard TTL.
 The consumer-thread fallback therefore records the marks, kills the covered flights and
 schedules the sweep; the watermark alone is never treated as an invalidation of existing
-entries. Owner: `DefaultSyncContext.fallbackEvict`, `EntryLifecycle.staleAgainstInvalidation`,
+entries. Owner: `SyncContext.fallbackEvict`, `EntryLifecycle.staleAgainstInvalidation`,
 `HotKeyCache` read path.
 
 **A PUT claims the dedup slot.** `broadcastPut` records the same `(version, type)` claim as a
@@ -8069,7 +8157,7 @@ left the peer's stale value resident on every INVALIDATE, and the only trace was
 looked like a broken policy. The event already removes the local copy, so the answer now proceeds
 on INVALIDATE and the clear family alike; only a value event degrades. `POLICY_FAILED` keeps its
 real meaning: an unactionable `SyncValueAction` or a throwing policy. Owner:
-`DefaultSyncContext.applyInvalidate`, `SyncAdmission`.
+`SyncContext.applyInvalidate`, `SyncAdmission`.
 
 **A warm declaration that was never published fails startup.** `DefaultWarmRegistry` tracks every
 builder it hands out and `assertFullyRegistered` rejects the ones still pending before the policy
@@ -8234,7 +8322,7 @@ give the App two places to configure one bound. Owner: `ConsumerProperties`,
 **Published strategy SPIs stay interfaces.** `SyncPolicy` and `HotKeyHandler` are
 documented in the README as caller-replaceable: the interface's default methods are the standard
 actions (run the framework's admit/settle pipeline, prewarm on HOT and do nothing on COOL), and a
-`DefaultSyncContext` and the default `HotKeyContext` are the framework-owned write paths; the
+`SyncContext` and the default `HotKeyContext` are the framework-owned write paths; the
 policy/handler is the published seam. The same applies to `SingleFlight`, `CacheLoader`, `TopK`,
 `SyncHook`, `HotKeyListener` and the message records — each has a real second implementation (test
 doubles, benchmark stubs or caller-supplied loaders).
@@ -8874,7 +8962,7 @@ cross-node invalidation could miss its hard-TTL window. The fallback then moved 
 onto the sync consumer thread, exactly the path the dispatcher exists to keep free. The dedicated
 refresh executor keeps one active load and one parked replacement per key; the cost is a second
 pool and a per-key slot table, and the benefit is that backpressure on loads cannot delay a
-removal. Owner: `DefaultSyncContext`.
+removal. Owner: `SyncContext`.
 
 **Reloading every cold key a peer names.** _Reversed._ A REFRESH broadcast reaches every instance,
 so loading an absent key unconditionally multiplied the source read by the cluster size and wrote
@@ -8882,13 +8970,13 @@ entries no instance had served, evicting the local working set. A cold key is no
 decision: it reloads only when the namespace's prewarm trigger accepts the heat signal, otherwise
 it records a versioned tombstone (zero I/O). The cost is that a key whose prewarm is off stays
 absent on a peer that never read it, which is exactly the declared policy. Owner:
-`DefaultSyncContext.canColdRefresh`.
+`SyncContext.canColdRefresh`.
 
 **Applying the global TTL to a cold entry in a dynamic-TTL namespace.** _Reversed._ The registry
 publishes the global default as a placeholder because a per-call TTL has no static baseline; writing
 that placeholder turned a short dynamic TTL into the long global one and violated the caller's
 declaration. The cold write is now refused (`TTL_NOT_PREWARMABLE`) and degrades to invalidation;
-a resident keeps its stored durations. Owner: `DefaultSyncContext.writePeerValue`.
+a resident keeps its stored durations. Owner: `SyncContext.writePeerValue`.
 
 **Cancelling every renewal on COOL, or none.** Both shapes are wrong: cancelling all drops a
 locally hot `keepWarm = LOCAL` task, while cancelling none leaves a cluster-only key renewing after
@@ -9004,14 +9092,14 @@ downlink frame. Owner: `GrpcTransport`.
 a table-wide or prefix clear, so W Workers meant W full-table sweeps, W `SingleFlight` invalidations
 and W `afterClear` callbacks for one logical operation. The receiver now records the effective clear
 watermarks it already applied and settles a later copy as a skip. Owner:
-`DefaultSyncContext.applyClearBatch`.
+`SyncContext.applyClearBatch`.
 
 **Re-stamping every refused copy of a peer version independently.** _Ruled out._ A clock-ahead
 peer's version is refused on every delivery, and minting a fresh local stamp per copy produced a
 monotonically increasing sequence for one old frame: a REFRESH reloaded the source once per Worker,
 and a local write that landed between two copies was overwritten by the second copy's higher stamp.
 The re-stamp is cached per peer version for a short bounded window. Owner:
-`DefaultSyncContext.resolveEffectiveVersion`.
+`SyncContext.resolveEffectiveVersion`.
 
 **An atomic seat ledger bounding the window table.** `SamplingReclaimer` reserved one seat per window
 before creation, released it from the tombstone CAS winner, and enforced the soft cap plus
@@ -9065,7 +9153,7 @@ concrete classes. Each entry below states what the removed seam cost and what no
 invariant it used to hold.
 
 **The sync plane has one event type.** A wire frame decodes straight into the `SyncEvent` that
-`SyncPolicy`, `SyncHook` and `DefaultSyncContext` consume; the transport shape (`SyncMessage`) is
+`SyncPolicy`, `SyncHook` and `SyncContext` consume; the transport shape (`SyncMessage`) is
 gone. _The failure it removes:_ the two records were isomorphic except for how a table-wide clear
 named its target — `"*"` in the transport shape, `null` in the event — so every path between the
 decoder and the context had to translate, and a clear that missed a translation point carried a
@@ -9153,7 +9241,7 @@ returned, so the newer removal was never applied and the key served pre-invalida
 hard TTL. `degradeSlot` applies whatever covered stamp the released slot still owed before the slot
 disappears, and `collectMarks` maps each clear stamp to its effective value **before** taking the
 maximum: taking the raw maximum first published a stamp the local clock never accepted. Owner:
-`DefaultSyncContext.applyValue`, `settleStaleValue`, `degradeWithCovered`, `degradeSlot`,
+`SyncContext.applyValue`, `settleStaleValue`, `degradeWithCovered`, `degradeSlot`,
 `collectMarks`.
 
 **Prefix-clear watermarks are a bounded hint, not a ledger.** `appliedPrefixClearStamps` is a
@@ -9162,7 +9250,7 @@ clearing a `ConcurrentHashMap` at the cap. The durable watermarks live in `Entry
 what guards fills; the map only suppresses a duplicate sweep. The failure this closes: an
 `ConcurrentHashMap` that cleared itself at 4096 prefixes dropped every suppression hint at once (a
 burst of duplicate sweeps over the full table) while the same unbounded growth was the reason the
-cap existed. Owner: `DefaultSyncContext.recordWatermarks`, `isClearAlreadyCovered`.
+cap existed. Owner: `SyncContext.recordWatermarks`, `isClearAlreadyCovered`.
 
 **Every count-driven wire array is bounded before it is allocated.** `ReportMessage.MAX_ENTRIES`
 caps a report frame; a report admits at most `remaining/2` entries, a sync batch at most
@@ -9285,7 +9373,7 @@ or below a locally applied clear was admitted, swept the table again and called
 `SingleFlight.invalidateAll()` — killing loads that had started _after_ the local clear, i.e. loads
 that were reading post-clear data. Inside one batch the same hole admitted the duplicate twice
 (two Workers forwarding one clear): the policy saw two events, the hooks reported two clears, and
-the repeat received no terminal skip callback. Owner: `DefaultSyncContext.isClearAlreadyCovered`,
+the repeat received no terminal skip callback. Owner: `SyncContext.isClearAlreadyCovered`,
 `applyClearBatch`, `EntryLifecycle.clearStamp`.
 
 **An equal stamp never applies to a local write.** `entryForWrite` uses the same guard as the peer

@@ -146,6 +146,26 @@ public class DefaultZeta implements Zeta {
   }
 
   @Override
+  public void tagAll(Collection<String> cacheKeys, TagMode mode) {
+    Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+    Objects.requireNonNull(mode, "mode must not be null");
+    HotKeyCache cache = requireAppCache("tagAll");
+    if (cacheKeys.isEmpty()) {
+      return;
+    }
+    // One pass, one ordered map: merge duplicates and validate in the same walk, then record.
+    Map<String, Long> counts = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
+    for (String cacheKey : cacheKeys) {
+      requireKey(cacheKey);
+      counts.merge(cacheKey, 1L, Long::sum);
+    }
+    if (mode == TagMode.SILENT) {
+      return;
+    }
+    cache.recordAccess(counts, mode);
+  }
+
+  @Override
   public void tagAll(Map<String, Long> keyCounts, TagMode mode) {
     Objects.requireNonNull(keyCounts, "keyCounts must not be null");
     Objects.requireNonNull(mode, "mode must not be null");
@@ -323,7 +343,7 @@ public class DefaultZeta implements Zeta {
 
   @Override
   @SuppressWarnings("all")
-  public void refreshAll(Map<String, Supplier<?>> loaders, boolean sync) {
+  public void refreshAll(Map<String, ? extends Supplier<?>> loaders, boolean sync) {
     Objects.requireNonNull(loaders, "loaders must not be null");
     // The mode check precedes the empty short-circuit: Worker-only deployments throw for every
     // data-plane call, even one that carries no loaders.
@@ -334,8 +354,8 @@ public class DefaultZeta implements Zeta {
     // Validate and snapshot every entry before submitting anything: argument errors are caller
     // errors, not per-key loader failures. The snapshot also closes the race where a concurrent
     // map insertion between validation and submission could bypass the checks.
-    List<Map.Entry<String, Supplier<?>>> validated = new ArrayList<>(loaders.size());
-    for (Map.Entry<String, Supplier<?>> entry : loaders.entrySet()) {
+    List<Map.Entry<String, ? extends Supplier<?>>> validated = new ArrayList<>(loaders.size());
+    for (Map.Entry<String, ? extends Supplier<?>> entry : loaders.entrySet()) {
       String key = entry.getKey();
       Supplier<?> loader = entry.getValue();
       requireKey(key);
@@ -345,7 +365,7 @@ public class DefaultZeta implements Zeta {
     // One entry: run on the calling thread. A fan-out task would add a queue
     // allocation, a thread switch and a future to wait on for no parallelism.
     if (validated.size() == 1) {
-      Map.Entry<String, Supplier<?>> single = validated.get(0);
+      Map.Entry<String, ? extends Supplier<?>> single = validated.get(0);
       try {
         cache.refresh(single.getKey(), single.getValue(), sync);
       } catch (Throwable failure) {
@@ -368,7 +388,7 @@ public class DefaultZeta implements Zeta {
    * @param validated the validated key-to-loader snapshot
    * @param sync      {@code true} to broadcast each refreshed value
    */
-  private void refreshAllFanOut(HotKeyCache cache, List<Map.Entry<String, Supplier<?>>> validated, boolean sync) {
+  private void refreshAllFanOut(HotKeyCache cache, List<Map.Entry<String, ? extends Supplier<?>>> validated, boolean sync) {
     // Independent per key: fan out so one slow loader cannot head-block the rest, and rethrow
     // the first failure after the fan-out settles. The injected refresh pool keeps this off the
     // JVM-global common pool; its admission policy owns back-pressure.
@@ -376,7 +396,7 @@ public class DefaultZeta implements Zeta {
     List<CompletableFuture<Void>> futures = new ArrayList<>(validated.size());
     Queue<Throwable> failures = new ConcurrentLinkedQueue<>();
     try {
-      for (Map.Entry<String, Supplier<?>> entry : validated) {
+      for (Map.Entry<String, ? extends Supplier<?>> entry : validated) {
         try {
           futures.add(
             CompletableFuture.runAsync(

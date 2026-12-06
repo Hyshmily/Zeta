@@ -252,7 +252,7 @@ public class ZetaClusterAutoConfiguration {
     @Bean
     @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
     public SyncContext syncContext(
-      Cache<String, CacheEntry> hotLocalCache,
+      @Qualifier("hotLocalCache") Cache<String, CacheEntry> hotLocalCache,
       EntryLifecycle entryLifecycle,
       ObjectProvider<SingleFlight> singleFlightProvider,
       ObjectProvider<SyncHook> syncHookProvider,

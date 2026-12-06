@@ -129,10 +129,11 @@ public interface CacheLoader<K, V> {
    * are unaffected — a rejected key still counts toward hot-key statistics.
    *
    * <p><b>Not a global cacheability switch.</b> An explicit {@code put} stores
-   * the caller's value regardless of this predicate, and a keep-warm renewal or
-   * a raw-table write rewrites an existing entry without re-consulting it. The
-   * filter covers values the engine obtains on the loader's behalf, not writes
-   * the caller performs itself.
+   * the caller's value regardless of this predicate, and a raw-table write
+   * rewrites an existing entry without re-consulting it. The filter covers
+   * values the engine obtains on the loader's behalf — including a keep-warm
+   * renewal, which consults it exactly like a foreground miss: a refusal there
+   * abandons the renewal and leaves the resident value in place.
    *
    * <p><b>Value-only.</b> The key is not passed, so a per-key rule cannot be
    * expressed here. On the annotation path {@code unless} can inspect the

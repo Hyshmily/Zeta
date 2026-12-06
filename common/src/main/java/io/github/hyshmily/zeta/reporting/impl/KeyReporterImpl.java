@@ -328,9 +328,12 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     }
 
     Map<String, Long> epochs = new HashMap<>(CollectionSizing.capacity(aliveNodes.size()));
+    // One clock sample for the whole admission: the two-argument form samples the clock again for
+    // every node, so a handful of Workers cost a handful of clock reads per flush for one answer.
+    long now = TimeSource.monotonicMillis();
     for (String node : aliveNodes) {
       long epoch = healthView.epochOf(node);
-      if (epoch != HealthView.UNKNOWN_EPOCH && healthView.isCurrentIncarnation(node, epoch)) {
+      if (epoch != HealthView.UNKNOWN_EPOCH && healthView.isCurrentIncarnation(node, epoch, now)) {
         epochs.put(node, epoch);
       }
     }
@@ -459,7 +462,13 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
           noteUnroutable(key, 1, "locateNode returned null");
           return null;
         }
-        return buckets.get(fallback);
+        ShardBucket fallbackBucket = buckets.get(fallback);
+        if (fallbackBucket == null) {
+          // A custom ring can name a node this flush did not admit into the prebuilt table. Dropping
+          // silently would leave RoutingStats claiming the key was routed.
+          noteUnroutable(key, 1, "locateNode returned unadmitted node: " + fallback);
+        }
+        return fallbackBucket;
       } catch (RuntimeException e) {
         noteUnroutable(key, 1, "locateNode failed: " + e.getMessage());
         return null;
@@ -701,7 +710,10 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     void start() {
       running = true;
       for (int i = 0; i < consumerCount; i++) {
-        consumers.submit(this::consumeLoop);
+        // execute(), not submit(): the discarded Future of submit() captures any Error the loop
+        // throws and swallows it, so an OOM or linkage failure killed one consumer thread silently
+        // and permanently halved the publish capacity.
+        consumers.execute(this::consumeLoop);
       }
     }
 

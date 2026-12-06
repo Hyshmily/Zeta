@@ -209,7 +209,18 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       counter.count(cacheKey, TOPK_INCR);
       return;
     }
-    localOnlyReads.computeIfAbsent(cacheKey, unused -> new AtomicLong()).incrementAndGet();
+    ConcurrentHashMap<String, AtomicLong> reads = localOnlyReads;
+    AtomicLong existing = reads.get(cacheKey);
+    if (existing != null) {
+      existing.incrementAndGet();
+      return;
+    }
+    // Drop a brand-new key once the buffer is at its bound: the map is swapped on every tide, so a
+    // saturated window only loses keys read for the first time while the tide drains.
+    if (reads.size() >= maxAccumulatedKeys) {
+      return;
+    }
+    reads.computeIfAbsent(cacheKey, unused -> new AtomicLong()).incrementAndGet();
   }
 
   /**
@@ -401,27 +412,40 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     }
   }
 
-  /** Drains the non-reporting read buffer into one borrowed flat batch. */
+  /**
+   * Drains the non-reporting read buffer into one borrowed flat batch.
+   *
+   * <p>The buffer is swapped for a fresh map so a concurrent read thread can keep appending to the
+   * map being drained; that writer may push the drained map past the length captured here, so the
+   * arrays grow instead of indexing the tail — a fixed-length copy would throw
+   * {@link ArrayIndexOutOfBoundsException} on the tide thread and abort the whole tide.
+   */
   private TideSnapshot drainLocalOnlyReads() {
     ConcurrentHashMap<String, AtomicLong> drained = localOnlyReads;
     if (drained.isEmpty()) {
       return TideSnapshot.empty(1L);
     }
     localOnlyReads = new ConcurrentHashMap<>();
-    String[] keys = new String[drained.size()];
-    long[] counts = new long[drained.size()];
+    int capacity = Math.max(1, drained.size());
+    String[] keys = new String[capacity];
+    long[] counts = new long[capacity];
     long sum = 0L;
     int size = 0;
     for (Map.Entry<String, AtomicLong> entry : drained.entrySet()) {
       long count = entry.getValue().getAndSet(0L);
       if (count > 0L) {
+        if (size == keys.length) {
+          int grown = keys.length + Math.max(16, keys.length >>> 1);
+          keys = Arrays.copyOf(keys, grown);
+          counts = Arrays.copyOf(counts, grown);
+        }
         keys[size] = entry.getKey();
         counts[size] = count;
         sum += count;
         size++;
       }
     }
-    return new TideSnapshot(keys, counts, size, sum, 1L);
+    return size == 0 ? TideSnapshot.empty(1L) : new TideSnapshot(keys, counts, size, sum, 1L);
   }
 
   /** Merges one flat batch into the dense accumulator. */

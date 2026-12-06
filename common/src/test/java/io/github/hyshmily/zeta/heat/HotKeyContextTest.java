@@ -114,7 +114,7 @@ class HotKeyContextTest {
     when(detector.contains(KEY)).thenReturn(true);
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
-    assertThat(context(scheduler).prewarm().join()).isEqualTo(WarmOutcome.ALREADY_RESIDENT);
+    assertThat(context(scheduler).prewarm().toCompletableFuture().join()).isEqualTo(WarmOutcome.ALREADY_RESIDENT);
 
     verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
     verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
@@ -126,7 +126,7 @@ class HotKeyContextTest {
     WarmScheduler scheduler = mock(WarmScheduler.class);
     HotKeyContext context = context(scheduler);
 
-    assertThat(context.prewarm().join()).isEqualTo(WarmOutcome.TRIGGER_REJECTED);
+    assertThat(context.prewarm().toCompletableFuture().join()).isEqualTo(WarmOutcome.TRIGGER_REJECTED);
 
     verify(cache, never()).table();
     verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
@@ -136,12 +136,12 @@ class HotKeyContextTest {
   void prewarm_withoutAResident_shouldLoadThroughTheNamespaceLoader() {
     when(detector.contains(KEY)).thenReturn(true);
     when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
-      WarmOutcome.STORED.future()
+      WarmOutcome.STORED.stage()
     );
     policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, key -> "v");
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
-    assertThat(context(scheduler).prewarm().join()).isEqualTo(WarmOutcome.STORED);
+    assertThat(context(scheduler).prewarm().toCompletableFuture().join()).isEqualTo(WarmOutcome.STORED);
 
     verify(cache).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
     verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
@@ -153,7 +153,7 @@ class HotKeyContextTest {
     when(detector.contains(KEY)).thenReturn(true);
     policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, key -> "v");
 
-    assertThat(context(mock(WarmScheduler.class)).prewarm().join()).isEqualTo(WarmOutcome.DISABLED);
+    assertThat(context(mock(WarmScheduler.class)).prewarm().toCompletableFuture().join()).isEqualTo(WarmOutcome.DISABLED);
 
     verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
   }
@@ -187,10 +187,10 @@ class HotKeyContextTest {
   void prewarmWithExplicitTtls_shouldSubmitTheResolvedDurations() {
     WarmScheduler scheduler = mock(WarmScheduler.class);
     when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
-      WarmOutcome.STORED.future()
+      WarmOutcome.STORED.stage()
     );
 
-    assertThat(context(scheduler).prewarm(LOADER, 60_000L, 0L).join()).isEqualTo(WarmOutcome.STORED);
+    assertThat(context(scheduler).prewarm(LOADER, 60_000L, 0L).toCompletableFuture().join()).isEqualTo(WarmOutcome.STORED);
 
     verify(cache).warmAsync(KEY, LOADER, 60_000L, 0L);
     verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
@@ -201,7 +201,7 @@ class HotKeyContextTest {
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, key -> "v");
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
-    assertThat(context(scheduler).renew().join()).isEqualTo(WarmOutcome.ABSENT_OR_EXPIRED);
+    assertThat(context(scheduler).renew().toCompletableFuture().join()).isEqualTo(WarmOutcome.ABSENT_OR_EXPIRED);
 
     verify(cache, never()).renewAsync(anyString(), any(CacheLoader.class));
   }
@@ -210,9 +210,9 @@ class HotKeyContextTest {
   void renew_withAResident_shouldReloadThroughTheNamespaceLoader() {
     table.put(KEY, resident(1L, 60_000L));
     policies.registerProgrammaticNamespace(NAMESPACE, null, null, key -> "v");
-    when(cache.renewAsync(anyString(), any(CacheLoader.class))).thenReturn(WarmOutcome.STORED.future());
+    when(cache.renewAsync(anyString(), any(CacheLoader.class))).thenReturn(WarmOutcome.STORED.stage());
 
-    assertThat(context(mock(WarmScheduler.class)).renew().join()).isEqualTo(WarmOutcome.STORED);
+    assertThat(context(mock(WarmScheduler.class)).renew().toCompletableFuture().join()).isEqualTo(WarmOutcome.STORED);
 
     verify(cache).renewAsync(eq(KEY), any(CacheLoader.class));
   }

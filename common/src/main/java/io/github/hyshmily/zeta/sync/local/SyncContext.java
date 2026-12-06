@@ -34,6 +34,7 @@ import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.scheduler.WarmSignal;
 import io.github.hyshmily.zeta.sync.DecisionPlaneSupport;
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.clock.StampClock;
@@ -1065,10 +1066,35 @@ public class SyncContext {
       return;
     }
     Map<String, Long> prefixStamps = prunePrefixMarks(acceptedFull, acceptedPrefixes);
-    recordWatermarks(acceptedFull, prefixStamps);
-    killClearedFlights(acceptedFull, prefixStamps);
-    int removed = prefixStamps.isEmpty() ? sweepSingle(null, acceptedFull) : sweep(acceptedFull, prefixStamps);
-    fireAfterClear(accepted, removed);
+    // The watermark's own advance is the sweep's authority, exactly as on the single-clear path. A
+    // concurrent local clearAll() may have advanced the table watermark past this batch between the
+    // admission check and here; sweeping on the peer's stamp would then kill SingleFlight loads that
+    // started after the local clear and report an afterClear the hook contract says never happened.
+    boolean fullAdvanced = acceptedFull > 0L && entryLifecycle.recordClear(acceptedFull);
+    Map<String, Long> advancedPrefixes = recordAdvancedPrefixes(prefixStamps);
+    if (!fullAdvanced && advancedPrefixes.isEmpty()) {
+      for (SyncEvent event : accepted) {
+        fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
+      }
+      return;
+    }
+    long effectiveFull = fullAdvanced ? acceptedFull : 0L;
+    List<SyncEvent> appliedEvents = new ArrayList<>(accepted.size());
+    for (SyncEvent event : accepted) {
+      boolean covered =
+        event.type() == SyncType.INVALIDATE_ALL
+          ? !fullAdvanced
+          : !fullAdvanced &&
+            !advancedPrefixes.containsKey(Objects.requireNonNull(event.prefix(), "a prefix clear carries a prefix"));
+      if (covered) {
+        fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
+      } else {
+        appliedEvents.add(event);
+      }
+    }
+    killClearedFlights(effectiveFull, advancedPrefixes);
+    int removed = advancedPrefixes.isEmpty() ? sweepSingle(null, effectiveFull) : sweep(effectiveFull, advancedPrefixes);
+    fireAfterClear(clearEvents(appliedEvents, effectiveFull, advancedPrefixes), removed);
   }
 
   /**
@@ -1501,17 +1527,27 @@ public class SyncContext {
   }
 
   /**
-   * Records clear watermarks before the sweep. The order is a guard, not a convenience: an in-flight
-   * peer fill that checks staleness after the watermark is recorded is rejected, whereas recording it
-   * afterwards would let that fill repopulate a key the clear just removed.
+   * Records each prefix watermark of a clear run and keeps only the ones that actually advanced.
+   *
+   * <p>Recording is the sweep's gate, not a side effect to discard: a prefix already covered by a
+   * concurrent local clear must not sweep again, and reporting it through afterClear would claim a
+   * clear that never happened. The batch form cannot answer per prefix, so this walks them; a clear
+   * run carries a handful.
+   *
+   * @param prefixStamps the pruned prefix stamps of this run, never {@code null}
+   * @return the prefix stamps this run advanced, in no particular order
    */
-  private void recordWatermarks(long fullStamp, Map<String, Long> prefixStamps) {
-    if (fullStamp > 0L) {
-      entryLifecycle.recordClear(fullStamp);
+  private Map<String, Long> recordAdvancedPrefixes(Map<String, Long> prefixStamps) {
+    if (prefixStamps.isEmpty()) {
+      return Map.of();
     }
-    if (!prefixStamps.isEmpty()) {
-      entryLifecycle.recordPrefixClears(prefixStamps);
+    Map<String, Long> advanced = new HashMap<>(CollectionSizing.capacity(prefixStamps.size()));
+    for (Map.Entry<String, Long> prefixStamp : prefixStamps.entrySet()) {
+      if (entryLifecycle.recordPrefixClear(prefixStamp.getKey(), prefixStamp.getValue())) {
+        advanced.put(prefixStamp.getKey(), prefixStamp.getValue());
+      }
     }
+    return advanced;
   }
 
   /**
@@ -1585,6 +1621,14 @@ public class SyncContext {
     } catch (RejectedExecutionException ignored) {
       // A rejected sweep runs inline so the clear still lands before the delivery is acknowledged.
       task.run();
+    } catch (RuntimeException | Error failure) {
+      // Any other submission failure leaves no task to clear the flag. Without this reset the drain
+      // stays "running" forever: every later refused clear only merges into the pending sets, and
+      // the prefix map grows for a sweep that will never be submitted.
+      synchronized (fallbackSweepLock) {
+        fallbackSweepRunning = false;
+      }
+      throw failure;
     }
   }
 

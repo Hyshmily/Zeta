@@ -119,13 +119,32 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   }
 
   /**
-   * Returns the semaphore bounding concurrent background refresh executions.
+   * {@inheritDoc}
    *
-   * @return the shared refresh concurrency limiter
+   * <p>The limiter itself stays private: handing the {@link Semaphore} out let any caller drain
+   * permits or release twice, permanently widening the bound every refresh relies on.
    */
   @Override
-  public Semaphore getRefreshLimiter() {
-    return limiter;
+  public boolean isRefreshing(String cacheKey) {
+    return refreshes.containsKey(cacheKey);
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  public int availablePermits() {
+    return limiter.availablePermits();
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  public boolean tryAcquirePermit() {
+    return limiter.tryAcquire();
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  public void releasePermit() {
+    limiter.release();
   }
 
   /**
@@ -361,7 +380,19 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      */
     @SuppressWarnings("unchecked")
     private CompletableFuture<RenewOutcome> upgradeToHard() {
-      TICKET_STATE.compareAndSet(this, STATE_SOFT, STATE_UPGRADED_HARD);
+      // The superseded flag is a write's verdict on this ticket, not part of its mode: mask it out
+      // for the comparison so a write that landed mid-load cannot make the upgrade CAS fail
+      // silently. The flag stays set in the stored word and the hard bit is OR-ed into it, so the
+      // ticket still settles as a renewal (and still refuses to rebuild from a stale snapshot).
+      for (;;) {
+        int current = (int) TICKET_STATE.getVolatile(this);
+        if ((current & ~FLAG_SUPERSEDED) != STATE_SOFT) {
+          break;
+        }
+        if (TICKET_STATE.compareAndSet(this, current, current | FLAG_HARD)) {
+          break;
+        }
+      }
       for (;;) {
         Object current = TICKET_COMPLETION.getVolatile(this);
         if (current instanceof CompletableFuture<?> future) {
@@ -541,10 +572,13 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      */
     private RenewOutcome settleLoaded(VersionedValue loaded, boolean hard) {
       RenewOutcome[] outcome = { RenewOutcome.Skipped.SOFT_REFRESH };
-      boolean writeSuperseded = superseded();
       cache
         .asMap()
         .compute(key, (k, entry) -> {
+          // Read inside the bin lock, at the same instant as the resident: a short-TTL write that
+          // landed between this ticket's load and the lock expires its own entry, and a superseded
+          // flag sampled before the lock would let the settlement rebuild the pre-write value.
+          boolean writeSuperseded = superseded();
           if (entryLifecycle.staleAgainstInvalidation(key, loaded.dataVersion())) {
             outcome[0] = RenewOutcome.Skipped.INVALIDATED;
             return entry;

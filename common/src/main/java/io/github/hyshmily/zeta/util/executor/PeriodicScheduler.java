@@ -476,6 +476,13 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
       // discards it.
       if (stateCode() != ACTIVE || closing) {
         terminate();
+        if (initial && stateCode() == TERMINATED) {
+          // A concurrent shutdown() won the race after the checks above and terminated this chain
+          // before the link was queued. The first link follows the ScheduledExecutorService
+          // contract — a submission to a shut-down executor throws — rather than handing the caller
+          // a silent, already-terminal future it would believe is a running periodic task.
+          throw new RejectedExecutionException("PeriodicScheduler is shut down");
+        }
       }
     }
 

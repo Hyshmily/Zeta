@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta;
 
 import com.github.benmanes.caffeine.cache.Cache;
-import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
@@ -189,9 +188,21 @@ public interface Zeta {
   }
 
   /**
-   * Batch tag a collection of keys once each under one shared mode. Duplicate keys are
-   * summed into one count; the facade builds the snapshot once and delegates to
-   * {@link #tagAll(Map, TagMode)}, so the same all-or-nothing validation applies.
+   * Batched tagging on the full pipeline ({@link TagMode#RECORD}), one tag per key.
+   *
+   * @param cacheKeys the keys to tag; every element must be non-blank (never {@code null})
+   */
+  default void tagAll(Collection<String> cacheKeys) {
+    tagAll(cacheKeys, TagMode.RECORD);
+  }
+
+  /**
+   * Batch tag a collection of keys once each under one shared mode. Duplicate keys are summed into
+   * one count, and the whole batch is validated before any count is recorded.
+   *
+   * <p>Abstract rather than a default that folds into a map and calls
+   * {@link #tagAll(Map, TagMode)}: that shape allocated two ordered maps and walked the batch
+   * twice for one operation. An implementation counts in one pass.
    *
    * @param cacheKeys the keys to tag; every element must be non-blank (never {@code null})
    * @param mode      how much of the pipeline to run (never {@code null})
@@ -199,15 +210,7 @@ public interface Zeta {
    * @throws IllegalArgumentException when any element is null or blank
    * @throws NullPointerException     when {@code cacheKeys} or {@code mode} is {@code null}
    */
-  default void tagAll(Collection<String> cacheKeys, TagMode mode) {
-    Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
-    Objects.requireNonNull(mode, "mode must not be null");
-    Map<String, Long> counts = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
-    for (String cacheKey : cacheKeys) {
-      counts.merge(cacheKey, 1L, Long::sum);
-    }
-    tagAll(counts, mode);
-  }
+  void tagAll(Collection<String> cacheKeys, TagMode mode);
 
   /**
    * Inspect the resident L1 value without loading, refreshing, counting a request or feeding
@@ -580,24 +583,22 @@ public interface Zeta {
   }
 
   /**
-   * Clear one annotation namespace: equivalent to
-   * {@code clearPrefix(cache + NUL, options)}.
+   * Clear one annotation namespace: equivalent to {@code clearPrefix(prefix, options)} where
+   * {@code prefix} is the namespace's own physical prefix.
    *
-   * <p>The namespace delimiter is an implementation detail; callers address
-   * the same {@code cache} value they used on {@code @ZetaCached},
-   * {@code @ZetaPut} or {@code @ZetaInvalidate}.
+   * <p>The delimiter is an implementation detail owned by the namespace's key format — {@code cache
+   * + NUL} under {@code TYPED}, {@code cache + ':'} under {@code PLAIN} — so callers address the
+   * same {@code cache} value they used on {@code @ZetaCached}, {@code @ZetaPut} or
+   * {@code @ZetaInvalidate} and let the implementation resolve the prefix. This is deliberately
+   * abstract: a default body here would hard-code the TYPED delimiter and silently clear nothing
+   * for a PLAIN namespace in any decorator or test double that did not override it.
    *
    * @param cache   the annotation namespace; must not be null or blank
    * @param options the invalidation options ({@code null} = defaults)
    * @throws IllegalArgumentException when {@code cache} is null or blank
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
    */
-  default void clearNamespace(String cache, @Nullable InvalidatePolicy options) {
-    if (cache == null || cache.isBlank()) {
-      throw new IllegalArgumentException("cache must not be blank");
-    }
-    clearPrefix(CacheKeysPolicy.namespacePrefix(cache), options);
-  }
+  void clearNamespace(String cache, @Nullable InvalidatePolicy options);
 
   /**
    * Clear one annotation namespace, including peers, with the default
@@ -718,7 +719,7 @@ public interface Zeta {
    *                                  refresh resolves to a permanent hard TTL
    * @throws NullPointerException     when the map or a loader is null
    */
-  void refreshAll(Map<String, Supplier<?>> loaders, boolean sync);
+  void refreshAll(Map<String, ? extends Supplier<?>> loaders, boolean sync);
 
   /**
    * Batch refresh with the local-only default.
@@ -726,7 +727,7 @@ public interface Zeta {
    *
    * @param loaders a map of key → value supplier
    */
-  default void refreshAll(Map<String, Supplier<?>> loaders) {
+  default void refreshAll(Map<String, ? extends Supplier<?>> loaders) {
     refreshAll(loaders, false);
   }
 

@@ -116,7 +116,7 @@ public class ZetaActuatorAutoConfiguration {
   public ZetaEndpoint hotKeyEndpoint(
     ObjectProvider<TopK> hotKeyDetectorProvider,
     @Qualifier("heavyKeeper") ObjectProvider<TopK> defaultTopKProvider,
-    ObjectProvider<Cache<String, CacheEntry>> hotLocalCacheProvider,
+    @Qualifier("hotLocalCache") ObjectProvider<Cache<String, CacheEntry>> hotLocalCacheProvider,
     ObjectProvider<SingleFlight> singleFlightProvider,
     ObjectProvider<KeyReporter> hotKeyReporterProvider,
     ObjectProvider<AccessCounter> accessCounterProvider,

@@ -414,7 +414,10 @@ public class WorkerListener {
         lease.key(),
         new DecisionStamp(lease.stamp().decisionVersion(), revoke.workerId(), revoke.epoch(), DecisionKind.COOL)
       );
-      invokeHandler(cool, false, null, lease, HeatLease.EndReason.COOL, false);
+      // A snapshot reconciliation is exactly the "this did not happen just now" case: the lease was
+      // granted while this instance was disconnected, so a handler must not treat the revoke as a
+      // live transition.
+      invokeHandler(cool, false, null, lease, HeatLease.EndReason.COOL, true);
       notifyCool(lease, HeatLease.EndReason.COOL);
     } catch (Exception e) {
       log.warn("Error reconciling a snapshot-absent lease: {}", revoke, e);

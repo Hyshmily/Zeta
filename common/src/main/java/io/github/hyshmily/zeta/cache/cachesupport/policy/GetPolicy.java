@@ -81,7 +81,8 @@ public record GetPolicy(
   boolean callerRunsLoader
 ) {
   /** Shared zero supplier for "no TTL override". */
-  static final LongSupplier ZERO = () -> 0L;
+  /** The shared "no override" supplier: a value type, so two policies built alike compare equal. */
+  static final LongSupplier ZERO = new FixedTtl(0L);
   /** Singleton carrying all-default semantics. */
   private static final GetPolicy DEFAULTS = new GetPolicy(ZERO, ZERO, StalePolicy.SOFT_REFRESH, true, false);
 
@@ -128,7 +129,23 @@ public record GetPolicy(
    */
   private static LongSupplier constantSupplier(long ttlMs, boolean allowDisable) {
     CacheEntry.requireDeclaredTtl(ttlMs, "TTL override");
-    return (allowDisable ? ttlMs == 0L : ttlMs <= 0L) ? ZERO : () -> ttlMs;
+    return (allowDisable ? ttlMs == 0L : ttlMs <= 0L) ? ZERO : new FixedTtl(ttlMs);
+  }
+
+  /**
+   * A constant {@link LongSupplier} with value semantics.
+   *
+   * <p>A lambda would work as a supplier, but two policies declaring the same TTL would then hold
+   * different supplier instances: {@code GetPolicy.create(5000, 1000, ...).equals(...)} answered
+   * false, and {@code PutPolicy.defaults().setSync(true)} compared unequal to
+   * {@link PutPolicy#synced()} for two options that are indistinguishable. The record's own
+   * equals/hashCode is what callers compare, so the supplier has to be one too.
+   */
+  record FixedTtl(long value) implements LongSupplier {
+    @Override
+    public long getAsLong() {
+      return value;
+    }
   }
 
   /**

@@ -42,11 +42,20 @@ import org.jspecify.annotations.Nullable;
  */
 @Internal
 public record WorkerHeartbeatMessage(long id, String workerId, long epoch, @Nullable String appName) {
-  /** Normalizes the identity and the optional tenant; a missing identity cannot be recorded. */
+  /**
+   * Normalizes the identity and the optional tenant; a missing identity cannot be recorded.
+   *
+   * <p>A negative epoch is rejected at the type, not only at the decoder: every same-node comparison
+   * treats a higher epoch as the newer incarnation, so one negative record would outrank nothing
+   * and be outranked by everything — a permanently stale Worker in the health table.
+   */
   public WorkerHeartbeatMessage {
     workerId = Objects.requireNonNull(workerId, "workerId must not be null").trim();
     if (workerId.isBlank()) {
       throw new IllegalArgumentException("workerId must not be blank");
+    }
+    if (epoch < 0L) {
+      throw new IllegalArgumentException("epoch must not be negative: " + epoch);
     }
     appName = appName == null || appName.isBlank() ? null : appName;
   }

@@ -198,6 +198,11 @@ public final class WireCodec {
       return null;
     }
     long epoch = reader.readLong();
+    if (epoch < 0L) {
+      // No Worker mints a negative incarnation; admitting one would write a lease whose stamp can
+      // never be outranked by a real decision, or trip the epoch-regression alarm for a healthy node.
+      return null;
+    }
     long id = reader.readLong();
     String nodeId = reader.readNullableString();
     String cacheKey = reader.readString();

@@ -248,6 +248,7 @@ public final class CompiledExpression {
     return referencesInvocationContext;
   }
 
+
   /**
    * Returns whether evaluating this expression needs the {@code #root} object, either because it
    * names {@code #root}/{@code #this} or because it accesses a member of the implicit root. A
@@ -628,7 +629,12 @@ public final class CompiledExpression {
       } else if (node instanceof VariableReference reference) {
         inspectVariable(reference, inElement);
       } else if (node instanceof BeanReference) {
-        referencesInvocationContext = true;
+        // A bean reference resolves through the context's bean resolver, which every evaluation
+        // context of this layer carries regardless of the invocation: `@bean` needs no method
+        // arguments, no target and no result snapshot. Marking it as an invocation-context
+        // reference rejected `@validator.ok(#result)` on a self-warming method at startup and forced
+        // a context allocation on every L1 hit for an expression that never reads one.
+        referencesRuntimeCall = true;
       } else {
         if (isRuntimeCall(node)) {
           referencesRuntimeCall = true;

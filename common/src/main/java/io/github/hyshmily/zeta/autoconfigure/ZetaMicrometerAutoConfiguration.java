@@ -41,7 +41,6 @@ import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.Semaphore;
 import java.util.function.ToLongFunction;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
@@ -110,7 +109,9 @@ public class ZetaMicrometerAutoConfiguration {
    */
   @Bean
   @ConditionalOnMissingBean(name = "hotKeyCaffeineMetrics")
-  public MeterBinder hotKeyCaffeineMetrics(ObjectProvider<Cache<String, CacheEntry>> hotLocalCacheProvider) {
+  public MeterBinder hotKeyCaffeineMetrics(
+    @Qualifier("hotLocalCache") ObjectProvider<Cache<String, CacheEntry>> hotLocalCacheProvider
+  ) {
     return registry ->
       hotLocalCacheProvider.ifAvailable(cache -> CaffeineCacheMetrics.monitor(registry, cache, "zeta.l1"));
   }
@@ -213,12 +214,9 @@ public class ZetaMicrometerAutoConfiguration {
       cacheSyncPublisherProvider.ifAvailable(csp ->
         counter(registry, "zeta.sync.send.failed.total", csp, CacheSyncPublisher::sendFailures)
       );
-      backgroundRefresherProvider.ifAvailable(refresher -> {
-        var limiter = refresher.getRefreshLimiter();
-        if (limiter != null) {
-          gauge(registry, "zeta.expire.refresh.available", limiter, Semaphore::availablePermits);
-        }
-      });
+      backgroundRefresherProvider.ifAvailable(refresher ->
+        gauge(registry, "zeta.expire.refresh.available", refresher, BackgroundRefresher::availablePermits)
+      );
       stampClockProvider.ifAvailable(clock ->
         gauge(registry, "zeta.version.clock.skew", clock, StampClock::skewMillis)
       );

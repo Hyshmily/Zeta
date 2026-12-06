@@ -15,7 +15,9 @@
  */
 package io.github.hyshmily.zeta.heat;
 
+import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 /**
  * The terminal state of one background warming request: a prewarm, a renewal or an admitted
@@ -24,9 +26,11 @@ import java.util.concurrent.CompletableFuture;
  * catch an exception to learn that a load was refused.
  *
  * <p><b>No allocation on the refusal paths.</b> Every constant caches its own completed
- * {@link CompletableFuture}, so the gates that answer synchronously — a live resident, a dynamic
- * TTL, a closed global switch, a saturated limiter — hand back one of these instead of building a
- * future per call.
+ * {@link CompletionStage} — the JDK's immutable minimal stage, not a mutable
+ * {@code CompletableFuture} — so the gates that answer synchronously (a live resident, a dynamic
+ * TTL, a closed global switch, a saturated limiter) hand back one of these instead of building a
+ * future per call. A mutable future on a public SPI would let any caller {@code obtrudeValue} the
+ * shared constant and poison the answer every other caller receives.
  *
  * <p><b>What a caller may conclude.</b> {@link #applied()} is true for exactly one constant:
  * {@link #STORED} is the only outcome that wrote or refreshed L1. Every other outcome left the
@@ -67,15 +71,15 @@ public enum WarmOutcome {
   /** The load threw. */
   FAILED(false);
 
-  /** One completed future per constant, so a refused warm path allocates nothing. */
-  private final CompletableFuture<WarmOutcome> future;
+  /** One completed stage per constant, so a refused warm path allocates nothing and mutates nothing. */
+  private final CompletionStage<WarmOutcome> stage;
 
   /** Whether this outcome wrote L1. */
   private final boolean applied;
 
   WarmOutcome(boolean applied) {
     this.applied = applied;
-    this.future = CompletableFuture.completedFuture(this);
+    this.stage = CompletableFuture.completedStage(this);
   }
 
   /**
@@ -88,12 +92,14 @@ public enum WarmOutcome {
   }
 
   /**
-   * This outcome as an already-completed future — the alloc-free answer of every synchronous
-   * refusal.
+   * This outcome as an already-completed stage — the alloc-free answer of every synchronous
+   * refusal. The stage is immutable: unlike the {@code CompletableFuture} it wraps, it exposes no
+   * way to replace the completion.
    *
-   * @return a completed future holding this constant
+   * @return a completed stage holding this constant
    */
-  public CompletableFuture<WarmOutcome> future() {
-    return future;
+  @Internal
+  public CompletionStage<WarmOutcome> stage() {
+    return stage;
   }
 }

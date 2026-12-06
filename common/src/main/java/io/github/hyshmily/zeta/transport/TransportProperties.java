@@ -21,6 +21,7 @@ import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -107,6 +108,7 @@ public class TransportProperties {
   private boolean keepAliveWithoutCalls = true;
 
   /** Workers this App connects to, each with the node id its heartbeats carry. */
+  @NotNull
   @Valid
   private List<Worker> workers = new ArrayList<>();
 
@@ -115,6 +117,7 @@ public class TransportProperties {
    * its headless Service needs no endpoint list at all. A deployment with a fixed list opts into
    * {@link Discovery#STATIC}.
    */
+  @NotNull
   private Discovery discovery = Discovery.DNS;
 
   /** SRV discovery settings; read only when {@link #discovery} is {@link Discovery#DNS}. */
@@ -142,9 +145,11 @@ public class TransportProperties {
      * The headless Service to query, fully qualified:
      * {@code zeta-worker.<namespace>.svc.cluster.local}.
      */
+    @NotNull
     private String service = "";
 
     /** The Service port name whose SRV records are read; must match the Service's port name. */
+    @NotBlank
     private String portName = "stream";
 
     /** How often the SRV records are re-read; new pods appear within roughly this window. */

@@ -157,6 +157,12 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    * @return a new policy carrying the TTL overrides unchanged
    */
   public PutPolicy setSync(boolean sync) {
+    // The no-TTL pair is the shared ZERO supplier, so flipping the flag on a defaults-built instance
+    // must land on the same singleton the factory returns: otherwise two identical option sets
+    // compare unequal purely because one of them was assembled instead of looked up.
+    if (hardTtlMs == GetPolicy.ZERO && softTtlMs == GetPolicy.ZERO) {
+      return sync ? SYNC : DEFAULTS;
+    }
     return new PutPolicy(hardTtlMs, softTtlMs, sync);
   }
 }

@@ -20,7 +20,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -225,9 +225,9 @@ public interface HotKeyContext {
    * {@link WarmOutcome#DISABLED} when the global warm switch is off. It never arms keep-warm: a
    * resident key that should be renewed is {@link #armKeepWarm()}'s job.
    *
-   * @return a future completing with the terminal outcome
+   * @return a completed-stage carrying the terminal outcome
    */
-  CompletableFuture<WarmOutcome> prewarm();
+  CompletionStage<WarmOutcome> prewarm();
 
   /**
    * Load a missing entry through a caller-supplied loader and store it under the namespace's static
@@ -242,9 +242,9 @@ public interface HotKeyContext {
    * <p>Like {@link #prewarm()}, it never arms keep-warm: the store is a prewarm, not a renewal.
    *
    * @param loader the warmable loader; it is invoked with the physical key
-   * @return a future completing with the terminal outcome
+   * @return a completed-stage carrying the terminal outcome
    */
-  CompletableFuture<WarmOutcome> prewarm(CacheLoader<String, ?> loader);
+  CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader);
 
   /**
    * Load a missing entry through a caller-supplied loader and store it under explicit TTLs. This is
@@ -261,29 +261,29 @@ public interface HotKeyContext {
    * @param loader    the warmable loader; it is invoked with the physical key
    * @param hardTtlMs the hard lifetime to store the prewarmed value with (positive)
    * @param softTtlMs the soft lifetime to store it with ({@code 0} disables the soft window)
-   * @return a future completing with the terminal outcome
+   * @return a completed-stage carrying the terminal outcome
    * @throws IllegalArgumentException when {@code hardTtlMs} is not a resolved hard duration or
    *                                  {@code softTtlMs} is negative or unencodable
    */
-  CompletableFuture<WarmOutcome> prewarm(CacheLoader<String, ?> loader, long hardTtlMs, long softTtlMs);
+  CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, long hardTtlMs, long softTtlMs);
 
   /**
    * Reload the resident entry through the namespace's loader and re-arm both of its declared
    * lifetimes, immediately instead of waiting for the renewal scheduler.
    *
-   * @return a future completing with the terminal outcome ({@link WarmOutcome#ABSENT_OR_EXPIRED}
+   * @return a completed-stage carrying the terminal outcome ({@link WarmOutcome#ABSENT_OR_EXPIRED}
    *         when nothing is resident)
    */
-  CompletableFuture<WarmOutcome> renew();
+  CompletionStage<WarmOutcome> renew();
 
   /**
    * Reload the resident entry through {@code loader} and re-arm both of its declared lifetimes. The
    * loader receives the physical key, exactly as {@link #prewarm(CacheLoader)} documents.
    *
    * @param loader the loader to reload through
-   * @return a future completing with the terminal outcome
+   * @return a completed-stage carrying the terminal outcome
    */
-  CompletableFuture<WarmOutcome> renew(CacheLoader<String, ?> loader);
+  CompletionStage<WarmOutcome> renew(CacheLoader<String, ?> loader);
 
   /**
    * Arm this key's local renewal when it is resident, the namespace has a loader, and its

@@ -27,8 +27,9 @@ import lombok.Getter;
  * data source was never consulted or never answered — mapping it to {@code null} would let 500s
  * masquerade as 404s. A suppression first serves a hard-valid stale entry when one exists;
  * otherwise it throws this exception. A <em>failed</em> load under an open breaker is a different
- * outcome: it degrades to the stale entry or a miss. Keeps its stack trace (a diagnostic, not
- * hot-path control flow).
+ * outcome: it returns a hard-valid stale entry when one exists and otherwise rethrows the original
+ * load exception — never a {@code null} that would answer "no such key" for a source nobody asked.
+ * Keeps its stack trace (a diagnostic, not hot-path control flow).
  */
 @Getter
 public class ZetaSuppressedException extends IllegalStateException {

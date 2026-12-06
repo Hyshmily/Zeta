@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.autoconfigure;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.KeyFormat;
@@ -223,6 +224,7 @@ public class ZetaProperties {
    * Only the refresh fan-out pool honors {@code CALLER_RUNS}: the load and send pools always abort,
    * and a load-pool rejection is a suppressed read, never a miss.
    */
+  @NotNull
   private ExecutorRejection executorRejection = ExecutorRejection.ABORT;
 
   /**
@@ -232,6 +234,7 @@ public class ZetaProperties {
    *
    * @return whether {@code executor-max-pool-size >= executor-core-pool-size}
    */
+  @JsonIgnore
   @AssertTrue(message = "zeta.local.executor-max-pool-size must be >= zeta.local.executor-core-pool-size")
   public boolean isExecutorPoolSizeValid() {
     return executorMaxPoolSize >= executorCorePoolSize;
@@ -242,6 +245,7 @@ public class ZetaProperties {
    *
    * @return whether both effective maximums are at least their effective core sizes
    */
+  @JsonIgnore
   @AssertTrue(
     message = "the effective load and send executor max pool sizes must be >= their effective core pool sizes"
   )
@@ -339,6 +343,7 @@ public class ZetaProperties {
    * @return whether the value is {@code -1} (inherit), in {@code [0, TTL_MAX_MS]}, or
    *         {@link Long#MAX_VALUE} (permanent)
    */
+  @JsonIgnore
   @AssertTrue(
     message = "zeta.local.hard-ttl-ms must be -1 or 0 (inherit), a duration up to 2147483647000 ms, or Long.MAX_VALUE (permanent)"
   )
@@ -352,6 +357,7 @@ public class ZetaProperties {
    * @return whether the value is {@code -1} (inherit), in {@code [0, TTL_MAX_MS]}, or
    *         {@link Long#MAX_VALUE} (never stale)
    */
+  @JsonIgnore
   @AssertTrue(
     message = "zeta.local.soft-ttl-ms must be -1 or 0 (inherit), a duration up to 2147483647000 ms, or Long.MAX_VALUE (never stale)"
   )
@@ -463,6 +469,7 @@ public class ZetaProperties {
    *
    * @return whether the interval range is consistent
    */
+  @JsonIgnore
   @AssertTrue(message = "zeta.local.report-interval-max-ms must be >= zeta.local.report-interval-min-ms")
   public boolean isReportIntervalRangeValid() {
     return reportIntervalTuning == ReportIntervalTuning.OFF || reportIntervalMaxMs >= reportIntervalMinMs;
@@ -647,6 +654,7 @@ public class ZetaProperties {
      *
      * @return whether the adaptive window bounds are ordered
      */
+    @JsonIgnore
     @AssertTrue(message = "zeta.local.heartbeat.adaptive-floor-ms must be <= zeta.local.heartbeat.timeout-ms")
     public boolean isAdaptiveWindowValid() {
       return !adaptiveTimeout || adaptiveFloorMs <= timeoutMs;
@@ -689,6 +697,7 @@ public class ZetaProperties {
      *
      * @return whether the window geometry is consistent
      */
+    @JsonIgnore
     @AssertTrue(
       message = "zeta.local.circuit-breaker.window-time-ms must be >= zeta.local.circuit-breaker.window-buckets"
     )

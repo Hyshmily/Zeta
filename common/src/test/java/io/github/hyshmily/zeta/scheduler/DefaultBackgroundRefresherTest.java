@@ -121,7 +121,7 @@ class DefaultBackgroundRefresherTest {
     assertThat(renewal.join()).isSameAs(BackgroundRefresher.RenewOutcome.Skipped.SOFT_REFRESH);
     assertThat(cache.getIfPresent(KEY).getDataVersion()).isEqualTo(2L);
     assertThat(cache.getIfPresent(KEY).getHardExpireAtMs()).isEqualTo(hardExpireAtMs);
-    assertThat(gated.getRefreshLimiter().availablePermits()).isEqualTo(1);
+    assertThat(gated.availablePermits()).isEqualTo(1);
   }
 
   @Test
@@ -183,7 +183,7 @@ class DefaultBackgroundRefresherTest {
     var renewal = refresher.renewHard(KEY, () -> new VersionedValue("fresh", 1L), ACCEPT_ALL);
 
     assertThat(renewal.join()).isSameAs(BackgroundRefresher.RenewOutcome.Skipped.ABSENT_OR_EXPIRED);
-    assertThat(refresher.getRefreshLimiter().availablePermits()).isEqualTo(1);
+    assertThat(refresher.availablePermits()).isEqualTo(1);
     assertThat(submitted).isEmpty();
   }
 
@@ -201,7 +201,7 @@ class DefaultBackgroundRefresherTest {
     assertThat(((BackgroundRefresher.RenewOutcome.Failed) outcome).cause())
       .isInstanceOf(IllegalStateException.class)
       .hasMessage("boom");
-    assertThat(refresher.getRefreshLimiter().availablePermits()).isEqualTo(1);
+    assertThat(refresher.availablePermits()).isEqualTo(1);
   }
 
   /**
@@ -228,7 +228,7 @@ class DefaultBackgroundRefresherTest {
     CacheEntry resident = cache.getIfPresent(KEY);
     assertThat(resident.getValue()).isEqualTo("old");
     assertThat(resident.getSoftExpireAtMs()).isEqualTo(resident.getHardExpireAtMs());
-    assertThat(refresher.getRefreshLimiter().availablePermits()).isEqualTo(1);
+    assertThat(refresher.availablePermits()).isEqualTo(1);
   }
 
   /**
@@ -269,7 +269,7 @@ class DefaultBackgroundRefresherTest {
 
     assertThat(renewal.join()).isSameAs(BackgroundRefresher.RenewOutcome.Skipped.BREAKER_OPEN);
     assertThat(submitted).isEmpty();
-    assertThat(gated.getRefreshLimiter().availablePermits()).isEqualTo(1);
+    assertThat(gated.availablePermits()).isEqualTo(1);
   }
 
   /**
@@ -328,7 +328,7 @@ class DefaultBackgroundRefresherTest {
     assertThat(resident).isNotNull();
     assertThat(resident.getValue()).isEqualTo("fresh");
     assertThat(resident.getHardExpireAtMs()).isGreaterThan(deadline);
-    assertThat(gated.getRefreshLimiter().availablePermits()).isEqualTo(1);
+    assertThat(gated.availablePermits()).isEqualTo(1);
   }
 
   /**

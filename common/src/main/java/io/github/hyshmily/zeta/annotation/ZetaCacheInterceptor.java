@@ -134,10 +134,17 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
         Object proxy = pm.getProxy();
         Class<?> proxyClass = proxy.getClass();
         // A repository proxy's target implements the parent interface, not the child that carries
-        // the verb, so only the proxy exposes the annotated view. Every other JDK proxy delegates
-        // to a body that already implements the view: scanning the generated class there would
-        // resolve the interface without the implementation and fail at runtime.
-        if (Proxy.isProxyClass(proxyClass) && !declaring.isInstance(target)) {
+        // the verb, so only the proxy exposes the annotated view. The same holds when the proxy
+        // exposes a child view that overrides the declaring interface's method: the receiver's body
+        // implements only the parent, its table answers the parent's plan, and the override would be
+        // ignored. Every other JDK proxy delegates to a body that already implements the view:
+        // scanning the generated class there would resolve the interface without the implementation
+        // and fail at runtime.
+        Class<?> specificView = Proxy.isProxyClass(proxyClass)
+          ? ProxySupport.mostSpecificInterface(proxyClass.getInterfaces(), declaring)
+          : null;
+        boolean overriddenView = specificView != null && specificView != declaring;
+        if (Proxy.isProxyClass(proxyClass) && (overriddenView || !declaring.isInstance(target))) {
           CachePlan plan = resolver.lookupPlanForMethod(method, proxyClass);
           if (plan != null) {
             return dispatch(
@@ -626,10 +633,18 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
      * @return {@code true} if both proxy identity and plan match
      */
     boolean matches(@Nullable Object candidate, CachePlan current) {
+      if (candidate == null) {
+        return false;
+      }
+      // Identity alone is not enough: an outer RefreshScope-style proxy delegates to the inner AOP
+      // proxy, so the re-entrant call arrives with the outer instance while this token holds the
+      // inner one. Both expose the same ultimate target, and that is the receiver the refresh is
+      // rewriting — keying on it keeps the bypass from letting the re-entrant read hit the stale
+      // entry the refresh is meant to replace.
+      Class<?> candidateTarget = AopProxyUtils.ultimateTargetClass(candidate);
+      boolean sameTarget = candidate == proxy || candidateTarget == AopProxyUtils.ultimateTargetClass(proxy);
       return (
-        candidate == proxy &&
-        (plan == current ||
-          PlanResolver.sameMethod(plan.specific(), current.specific(), AopProxyUtils.ultimateTargetClass(proxy)))
+        sameTarget && (plan == current || PlanResolver.sameMethod(plan.specific(), current.specific(), candidateTarget))
       );
     }
   }

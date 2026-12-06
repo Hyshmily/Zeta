@@ -111,13 +111,17 @@ public class ZetaAnnotationAutoConfiguration {
    * Bind every {@code selfWarmLoader} method to its bean. The finalizer runs this after all
    * singletons exist, so the plan built at proxy time can be paired with the target object.
    *
+   * <p>The back-off is keyed on the concrete binder, never on the {@code WarmLoaderBinder}
+   * interface: any unrelated binder bean the application registers would otherwise silently
+   * disable every {@code selfWarmLoader} declaration.
+   *
    * @param beanFactory the bean factory that owns the target beans
    * @param resolver    the plan resolver holding the warmed method specs
    * @param policies    the namespace warming registry
    * @return the binder
    */
   @Bean
-  @ConditionalOnMissingBean
+  @ConditionalOnMissingBean(AnnotatedWarmLoaderBinder.class)
   @ConditionalOnBean(NamespacePolicyRegistry.class)
   public WarmLoaderBinder annotatedWarmLoaderBinder(
     ListableBeanFactory beanFactory,

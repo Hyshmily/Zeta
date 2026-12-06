@@ -410,7 +410,11 @@ class CompiledExpressionTest {
   @Test
   @DisplayName("type, constructor and bean references are standard SpEL, never folded as constants")
   void runtimeReferencesAreAccepted() {
-    assertThat(compiled("@cacheConfig").referencesInvocationContext()).isTrue();
+    // A bean reference resolves through the bean resolver every evaluation context carries; it needs
+    // no method arguments, target or result snapshot, so it is a runtime call and not an
+    // invocation-context dependency.
+    assertThat(compiled("@cacheConfig").referencesInvocationContext()).isFalse();
+    assertThat(compiled("@cacheConfig").needsContext()).isFalse();
     assertThat(compiled("@cacheConfig").isPureConstant()).isFalse();
     assertThat(compiled("T(java.lang.Math).abs(-1)").isPureConstant()).isFalse();
     assertThat(compiled("new java.math.BigDecimal('1')").isPureConstant()).isFalse();

@@ -150,11 +150,16 @@ public class ZetaAutoConfiguration {
    * nearest power of two so bucket indexing takes the mask fast path (the
    * aligned value is logged at INFO).
    *
+   * <p>Matches on the {@link TopK} contract, not on {@code HeavyKeeper}: a deployment that
+   * registers its own {@code TopK} bean owns the sketch, and this default must step aside instead
+   * of coexisting with it — two {@code TopK} beans make every by-type lookup ambiguous and the
+   * user's sketch would be silently discarded.
+   *
    * @param properties the HotKey configuration properties (never {@code null})
    * @return a new HeavyKeeper TopK instance
    */
   @Bean
-  @ConditionalOnMissingBean
+  @ConditionalOnMissingBean(TopK.class)
   public HeavyKeeper heavyKeeper(ZetaProperties properties) {
     return new HeavyKeeper(
       properties.getTopK(),
@@ -340,7 +345,10 @@ public class ZetaAutoConfiguration {
    */
   @Bean
   @ConditionalOnMissingBean
-  public EntryLifecycle entryLifecycle(Cache<String, CacheEntry> hotLocalCache, ZetaProperties properties) {
+  public EntryLifecycle entryLifecycle(
+    @Qualifier("hotLocalCache") Cache<String, CacheEntry> hotLocalCache,
+    ZetaProperties properties
+  ) {
     return new EntryLifecycle(hotLocalCache, properties);
   }
 
@@ -359,7 +367,7 @@ public class ZetaAutoConfiguration {
   @Bean
   @ConditionalOnMissingBean
   public BackgroundRefresher backgroundRefresher(
-    Cache<String, CacheEntry> hotLocalCache,
+    @Qualifier("hotLocalCache") Cache<String, CacheEntry> hotLocalCache,
     BackgroundReloader reloader,
     EntryLifecycle entryLifecycle,
     ZetaProperties properties
@@ -666,10 +674,7 @@ public class ZetaAutoConfiguration {
    */
   @Bean
   @ConditionalOnMissingBean
-  public HeatView heatView(
-    ObjectProvider<HeatDirectory> heatDirectoryProvider,
-    @Qualifier("hotKeyDetector") HotKeyDetector hotKeyDetector
-  ) {
+  public HeatView heatView(ObjectProvider<HeatDirectory> heatDirectoryProvider, HotKeyDetector hotKeyDetector) {
     return new HeatView(heatDirectoryProvider.getIfAvailable(), hotKeyDetector);
   }
 
@@ -689,7 +694,7 @@ public class ZetaAutoConfiguration {
   @ConditionalOnMissingBean
   @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public HotKeyCache hotKeyCache(
-    Cache<String, CacheEntry> hotLocalCache,
+    @Qualifier("hotLocalCache") Cache<String, CacheEntry> hotLocalCache,
     SingleFlight singleFlight,
     EntryLifecycle entryLifecycle,
     BackgroundRefresher backgroundRefresher,
@@ -728,7 +733,7 @@ public class ZetaAutoConfiguration {
   @ConditionalOnMissingBean
   @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public KeepWarm keepWarm(
-    Cache<String, CacheEntry> hotLocalCache,
+    @Qualifier("hotLocalCache") Cache<String, CacheEntry> hotLocalCache,
     HotKeyCache hotKeyCache,
     HeatView heatView,
     NamespacePolicyRegistry policies,
@@ -780,7 +785,7 @@ public class ZetaAutoConfiguration {
     ObjectProvider<WarmLoaderBinder> binders,
     HotKeyCache hotKeyCache,
     AccessCounter accessCounter,
-    @Qualifier("hotKeyDetector") HotKeyDetector hotKeyDetector,
+    HotKeyDetector hotKeyDetector,
     ObjectProvider<KeepWarm> keepWarm
   ) {
     return new WarmRegistryFinalizer(
@@ -819,13 +824,20 @@ public class ZetaAutoConfiguration {
    * replacing this one must enable {@code recordStats()} itself for those
    * counters to be populated.
    *
+   * <p>Both the bean name and the back-off condition are name-based. {@code @ConditionalOnMissingBean}
+   * without a name matches on the <em>erased</em> return type, so any host-declared
+   * {@code Cache<?, ?>} bean (a simple {@code @Bean Cache<Long, User> userCache()}) would suppress
+   * this L1 table and leave every downstream {@code Cache<String, CacheEntry>} injection point
+   * unsatisfied. Every other infrastructure bean in this configuration is keyed by name for the
+   * same reason.
+   *
    * @param properties the HotKey configuration properties (never {@code null})
    * @param customizerProvider ordered provider of application {@link ZetaCacheCustomizer}
    *                           beans, applied just before {@code build()} (design decisions: api surface)
    * @return a configured Caffeine {@link Cache} instance
    */
-  @Bean
-  @ConditionalOnMissingBean
+  @Bean(name = "hotLocalCache")
+  @ConditionalOnMissingBean(name = "hotLocalCache")
   public Cache<String, CacheEntry> hotLocalCache(
     ZetaProperties properties,
     ObjectProvider<ZetaCacheCustomizer> customizerProvider

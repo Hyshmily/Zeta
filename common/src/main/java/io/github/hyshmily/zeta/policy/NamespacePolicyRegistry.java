@@ -465,18 +465,22 @@ public final class NamespacePolicyRegistry {
       ResolvedNamespacePolicy policy = resolve(cacheKey);
       return isKeepWarmActive(policy) ? policy : null;
     }
+    if (!snapshot.activeKeepWarm()) {
+      // Nothing can answer yes: no prefix probe, no key split, no map lookup for the caller's key.
+      return null;
+    }
     if (snapshot.fastKeepWarmLookup()) {
       String[] prefixes = snapshot.keepWarmPrefixes();
       ResolvedNamespacePolicy[] candidates = snapshot.keepWarmPolicies();
-      ResolvedNamespacePolicy matched = null;
-      int matchedLength = -1;
       for (int i = 0; i < prefixes.length; i++) {
-        if (prefixes[i].length() > matchedLength && cacheKey.startsWith(prefixes[i])) {
-          matched = candidates[i];
-          matchedLength = prefixes[i].length();
+        if (cacheKey.startsWith(prefixes[i])) {
+          // Namespace names cannot carry a delimiter, so no physical prefix can be a prefix of
+          // another — the first match is the only match and the longest-wins bookkeeping is dead
+          // weight on every read of a warm namespace.
+          return candidates[i];
         }
       }
-      return matched;
+      return null;
     }
     String prefix = CacheKeysPolicy.physicalPrefixOf(cacheKey);
     ResolvedNamespacePolicy policy = prefix == null ? null : snapshot.policies().get(prefix);

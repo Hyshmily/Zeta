@@ -25,10 +25,12 @@ import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.DecisionSkipReason;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -254,21 +256,26 @@ public final class HeatDirectory {
     clusterLeases
       .asMap()
       .compute(key, (k, existing) -> {
-        if (existing != null && VersionGuard.shouldSkipForWorker(existing.stamp(), incoming)) {
-          result[0] = LeaseOutcome.SKIPPED_STALE;
-          return existing;
-        }
-
         boolean incomingAlive = isIncarnationAlive(incoming);
         boolean sameOwner = existing != null && sameIncarnation(existing.stamp(), incoming);
         // A resident of the same incarnation shares the probe above: asking twice could split the
         // verdict (alive for the COOL, dead for the lease) and pick INCARNATION_DEAD for a pair
         // that is in fact one live incarnation cooling its own grant.
         boolean aliveResident = existing != null && (sameOwner ? incomingAlive : isIncarnationAlive(existing.stamp()));
+
+        // Liveness first: a COOL that arrives after its own Worker restarted carries a lower epoch
+        // than the resident's. The version guard reports that ordering as an epoch regression and
+        // the operator sees "Worker epoch file lost" for a healthy rolling restart; the real cause
+        // is that the sender's incarnation is gone. Judging the sender first keeps the two alarms
+        // apart (grant() has always ordered it this way).
         if (!incomingAlive) {
           // A delayed COOL from a dead incarnation may still pair-close the HOT it issued in the
           // same incarnation; it must never revoke a lease owned by a live or newer incarnation.
           if (existing != null && existing.isHot() && sameOwner) {
+            if (VersionGuard.shouldSkipForWorker(existing.stamp(), incoming)) {
+              result[0] = LeaseOutcome.SKIPPED_STALE;
+              return existing;
+            }
             result[0] = LeaseOutcome.revoked(existing, HeatLease.EndReason.INCARNATION_DEAD);
             // Leave the COOL tombstone behind instead of deleting the record: a heartbeat gap inside
             // one epoch is not a restart, so the incarnation may come back, and a network-delayed
@@ -280,6 +287,11 @@ public final class HeatDirectory {
           }
 
           result[0] = LeaseOutcome.SKIPPED_DEAD;
+          return existing;
+        }
+
+        if (existing != null && VersionGuard.shouldSkipForWorker(existing.stamp(), incoming)) {
+          result[0] = LeaseOutcome.SKIPPED_STALE;
           return existing;
         }
 
@@ -364,14 +376,14 @@ public final class HeatDirectory {
    * @return the ended lease, or {@code null} when no lease matched or the incarnation is gone
    */
   public @Nullable HeatLease revokeAbsent(String key, String workerId, long epoch, long fenceVersion) {
-    if (!isIncarnationAlive(workerId, epoch)) {
-      return null;
-    }
     HeatLease[] ended = new HeatLease[1];
     clusterLeases
       .asMap()
       .computeIfPresent(key, (k, existing) -> {
-        if (!matchesFence(existing, workerId, epoch, fenceVersion)) {
+        // Liveness is re-judged at the same instant as the resident: a Worker that restarted
+        // between the caller's walk and this bin lock would otherwise leave a COOL tombstone owned
+        // by an incarnation no later decision can outrank.
+        if (!isIncarnationAlive(workerId, epoch) || !matchesFence(existing, workerId, epoch, fenceVersion)) {
           return existing;
         }
         ended[0] = existing;
@@ -466,6 +478,7 @@ public final class HeatDirectory {
     if (allCurrent) {
       return;
     }
+    Map<String, Long> survivingMinEpochs = new HashMap<>(CollectionSizing.capacity(trackedEpochs.size()));
     for (Map.Entry<String, HeatLease> entry : clusterLeases.asMap().entrySet()) {
       HeatLease lease = entry.getValue();
       DecisionStamp stamp = lease.stamp();
@@ -473,23 +486,31 @@ public final class HeatDirectory {
       if (!lease.isHot() || nodeId == null || nodeId.isBlank()) {
         continue;
       }
-      boolean current = isCurrentIncarnation(nodeId, stamp.decisionEpoch(), now);
-      if (!current && clusterLeases.asMap().remove(entry.getKey(), lease)) {
-        notifyPassiveEnd(lease);
+      if (!isCurrentIncarnation(nodeId, stamp.decisionEpoch(), now)) {
+        if (clusterLeases.asMap().remove(entry.getKey(), lease)) {
+          notifyPassiveEnd(lease);
+        }
+      } else {
+        survivingMinEpochs.merge(nodeId, stamp.decisionEpoch(), Math::min);
       }
     }
-    // Re-anchor the tracked epochs: a restarted Worker is now tracked at its current epoch, and a
-    // Worker whose record is gone (confirmed dead) stops costing a steady-state probe.
-    trackedEpochs
-      .entrySet()
-      .removeIf(tracked -> {
-        long epoch = healthView == null ? HealthView.UNKNOWN_EPOCH : healthView.epochOf(tracked.getKey());
-        if (epoch == HealthView.UNKNOWN_EPOCH) {
-          return true;
-        }
-        tracked.setValue(epoch);
-        return false;
-      });
+    // Re-anchor every tracked Worker from what this sweep actually saw, never from a fresh health
+    // probe. A Worker with no surviving lease is dropped, so a dead or scaled-down Worker costs no
+    // steady-state probe and, more importantly, cannot keep failing the all-current short-circuit:
+    // with no production caller of HealthView.removeRecord, an epoch that never returns UNKNOWN
+    // kept the table in permanent full-scan mode. A surviving higher minimum means the old epoch's
+    // leases are all gone — the restart happened mid-sweep — so the record follows it up; leases of
+    // that old epoch are never skipped, because they were counted in this same sweep.
+    for (Map.Entry<String, Long> tracked : trackedEpochs.entrySet()) {
+      String workerId = tracked.getKey();
+      long seenEpoch = tracked.getValue();
+      Long surviving = survivingMinEpochs.get(workerId);
+      if (surviving == null) {
+        trackedEpochs.remove(workerId, seenEpoch);
+      } else if (surviving > seenEpoch) {
+        trackedEpochs.replace(workerId, seenEpoch, surviving);
+      }
+    }
   }
 
   /**

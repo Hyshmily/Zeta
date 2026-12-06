@@ -104,8 +104,34 @@ public interface BackgroundRefresher {
    */
   void markSuperseded(String cacheKey);
 
-  /** @return the refresh limiter semaphore for monitoring */
-  Semaphore getRefreshLimiter();
+  /**
+   * Whether a soft refresh or hard renewal currently holds the key's single in-flight ticket.
+   *
+   * <p>A read path must ask this before building a read context for a soft-expired entry: while a
+   * refresh is in flight, a second trigger is refused by the ticket table anyway, so constructing
+   * the loader, the {@code ReadContext} and the TTL expression only to drop them is pure waste on
+   * the hottest possible window.
+   *
+   * @param cacheKey the physical cache key
+   * @return whether the key has a refresh in flight
+   */
+  boolean isRefreshing(String cacheKey);
+
+  /** @return permits currently available on the refresh limiter, for monitoring */
+  int availablePermits();
+
+  /**
+   * Takes one permit of the shared background-load budget without blocking.
+   *
+   * <p>Callers that spend the budget outside a refresh ticket (a prewarm) must pair this with
+   * {@link #releasePermit()} in a {@code finally} or completion callback.
+   *
+   * @return whether a permit was taken
+   */
+  boolean tryAcquirePermit();
+
+  /** Returns one permit taken by {@link #tryAcquirePermit()}. */
+  void releasePermit();
 
   /** The result of one renewal. */
   sealed interface RenewOutcome permits RenewOutcome.Applied, RenewOutcome.Skipped, RenewOutcome.Failed {

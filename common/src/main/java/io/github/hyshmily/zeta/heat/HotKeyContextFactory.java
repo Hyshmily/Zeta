@@ -29,7 +29,7 @@ import io.github.hyshmily.zeta.scheduler.WarmSignal;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -241,27 +241,27 @@ record DefaultContext(
    * reads the table at all.
    */
   @Override
-  public CompletableFuture<WarmOutcome> prewarm() {
+  public CompletionStage<WarmOutcome> prewarm() {
     if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.future();
+      return WarmOutcome.DISABLED.stage();
     }
     String key = key();
     ResolvedNamespacePolicy policy = policies.resolve(key);
     CacheLoader<String, ?> loader = policy.loader();
     if (loader == null) {
-      return WarmOutcome.NO_LOADER.future();
+      return WarmOutcome.NO_LOADER.stage();
     }
     if (policy.prewarm() == HeatTrigger.OFF) {
-      return WarmOutcome.TRIGGER_REJECTED.future();
+      return WarmOutcome.TRIGGER_REJECTED.stage();
     }
     if (!policy.ttl().prewarmable()) {
-      return WarmOutcome.DYNAMIC_TTL.future();
+      return WarmOutcome.DYNAMIC_TTL.stage();
     }
     if (liveResident(key) != null) {
-      return WarmOutcome.ALREADY_RESIDENT.future();
+      return WarmOutcome.ALREADY_RESIDENT.stage();
     }
     if (!heatView.matches(policy.prewarm(), key)) {
-      return WarmOutcome.TRIGGER_REJECTED.future();
+      return WarmOutcome.TRIGGER_REJECTED.stage();
     }
     return warm(key, loader, policy.ttl().hardTtlMs(), policy.ttl().softTtlMs());
   }
@@ -274,18 +274,18 @@ record DefaultContext(
    * never consulted.
    */
   @Override
-  public CompletableFuture<WarmOutcome> prewarm(CacheLoader<String, ?> loader) {
+  public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader) {
     Objects.requireNonNull(loader, "loader");
     if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.future();
+      return WarmOutcome.DISABLED.stage();
     }
     String key = key();
     ResolvedNamespacePolicy policy = policies.resolve(key);
     if (!policy.ttl().prewarmable()) {
-      return WarmOutcome.DYNAMIC_TTL.future();
+      return WarmOutcome.DYNAMIC_TTL.stage();
     }
     if (liveResident(key) != null) {
-      return WarmOutcome.ALREADY_RESIDENT.future();
+      return WarmOutcome.ALREADY_RESIDENT.stage();
     }
     return warm(key, loader, policy.ttl().hardTtlMs(), policy.ttl().softTtlMs());
   }
@@ -300,16 +300,16 @@ record DefaultContext(
    * source query.
    */
   @Override
-  public CompletableFuture<WarmOutcome> prewarm(CacheLoader<String, ?> loader, long hardTtlMs, long softTtlMs) {
+  public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, long hardTtlMs, long softTtlMs) {
     Objects.requireNonNull(loader, "loader");
     CacheEntry.requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
     CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
     if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.future();
+      return WarmOutcome.DISABLED.stage();
     }
     String key = key();
     if (liveResident(key) != null) {
-      return WarmOutcome.ALREADY_RESIDENT.future();
+      return WarmOutcome.ALREADY_RESIDENT.stage();
     }
     return warm(key, loader, hardTtlMs, softTtlMs);
   }
@@ -321,14 +321,14 @@ record DefaultContext(
    * the same budget any other background load does.
    */
   @Override
-  public CompletableFuture<WarmOutcome> renew() {
+  public CompletionStage<WarmOutcome> renew() {
     if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.future();
+      return WarmOutcome.DISABLED.stage();
     }
     String key = key();
     CacheLoader<String, ?> loader = policies.resolve(key).loader();
     if (loader == null) {
-      return WarmOutcome.NO_LOADER.future();
+      return WarmOutcome.NO_LOADER.stage();
     }
     return renew(key, loader);
   }
@@ -340,10 +340,10 @@ record DefaultContext(
    * gate it.
    */
   @Override
-  public CompletableFuture<WarmOutcome> renew(CacheLoader<String, ?> loader) {
+  public CompletionStage<WarmOutcome> renew(CacheLoader<String, ?> loader) {
     Objects.requireNonNull(loader, "loader");
     if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.future();
+      return WarmOutcome.DISABLED.stage();
     }
     return renew(key(), loader);
   }
@@ -393,7 +393,7 @@ record DefaultContext(
    * vocabulary. The key comes from the decision, so this helper cannot warm a key other than the one
    * the context describes.
    */
-  private CompletableFuture<WarmOutcome> warm(
+  private CompletionStage<WarmOutcome> warm(
     String key,
     CacheLoader<String, ?> loader,
     long hardTtlMs,
@@ -403,9 +403,9 @@ record DefaultContext(
   }
 
   /** Submits one renewal for the frozen decision's key. */
-  private CompletableFuture<WarmOutcome> renew(String key, CacheLoader<String, ?> loader) {
+  private CompletionStage<WarmOutcome> renew(String key, CacheLoader<String, ?> loader) {
     if (liveResident(key) == null) {
-      return WarmOutcome.ABSENT_OR_EXPIRED.future();
+      return WarmOutcome.ABSENT_OR_EXPIRED.stage();
     }
     return cache.renewAsync(key, objectLoader(loader));
   }

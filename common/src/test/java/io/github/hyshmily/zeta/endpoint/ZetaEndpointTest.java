@@ -35,7 +35,6 @@ import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
 import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Semaphore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException;
@@ -148,7 +147,7 @@ class ZetaEndpointTest {
     when(singleFlight.estimatedInFlightSize()).thenReturn(3L);
     when(keyReporter.dispatcherStats()).thenReturn(new KeyReporter.DispatcherStats(7, 2, 0, 0, 1));
     when(accessCounter.pendingKeyCount()).thenReturn(5L);
-    when(backgroundRefresher.getRefreshLimiter()).thenReturn(new Semaphore(50));
+    when(backgroundRefresher.availablePermits()).thenReturn(50);
     when(stampClock.skewMillis()).thenReturn(0L);
     when(syncListener.foreignAppDrops()).thenReturn(4L);
     when(syncListener.lastForeignApp()).thenReturn("other-app");
@@ -341,20 +340,20 @@ class ZetaEndpointTest {
     assertThat(worker).containsKey("health");
   }
 
-  /* null refresh limiter */
+  /* refresh pool permits */
 
   /**
-   * Verifies that the local section skips the refresh pool available field when the limiter is null.
+   * Verifies that the local section reports the refresh limiter's free permits.
    */
   @Test
-  void localSection_shouldSkipRefreshPoolWhenLimiterNull() {
+  void localSection_shouldReportRefreshPoolPermits() {
     mockTopK(hotKeyDetector, List.of(), 0L);
     when(caffeineCache.estimatedSize()).thenReturn(0L);
-    when(backgroundRefresher.getRefreshLimiter()).thenReturn(null);
+    when(backgroundRefresher.availablePermits()).thenReturn(0);
     ZetaEndpoint ep = endpointWithAll();
     Map<String, Object> info = ep.hotKeyInfo(100);
     Map<String, Object> local = (Map<String, Object>) info.get("local");
-    assertThat(local).doesNotContainKey("refreshPoolAvailable");
+    assertThat(local).containsEntry("refreshPoolAvailable", 0);
   }
 
   /* non-HeavyKeeper TopK should not expose algorithm params */
