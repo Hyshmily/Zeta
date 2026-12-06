@@ -35,14 +35,11 @@ zeta:
   worker:
     enabled: true
 
-    # The default rule for keys nothing else matches: required in full.
-    detection:
-      defaults:
-        hot-qps: 1000
-        cool:
-          strategy: COOL_FOR_LOW_QPS
-          cool-qps: 100
-          low-qps-for: 30s
+    # Detection rules are NOT packaged here. Spring merges configuration sources per leaf key, so a
+    # default rule in this file would leak `cool-qps`/`low-qps-for` into an operator's
+    # COOL_FOR_EXPIRE block and fail startup, and a container that configures only environment
+    # variables has no way to unset them. WorkerDetectionDefaults injects the fallback rule only
+    # when the deployment configures no zeta.worker.detection.defaults.* at all.
 
 logging:
   level:

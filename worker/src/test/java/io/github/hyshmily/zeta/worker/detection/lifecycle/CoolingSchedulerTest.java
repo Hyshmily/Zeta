@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doReturn;
@@ -209,6 +210,24 @@ class CoolingSchedulerTest {
     long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
 
     assertThat(elapsedMs).isLessThan(1_000L);
+  }
+
+  /**
+   * A shutdown that reaches the scheduler before {@code start()} — a context that failed while
+   * initializing, where {@code @PreDestroy} still runs — must leave it permanently stopped. It used
+   * to return without recording anything, so a later start quietly launched threads into a context
+   * that was already closing.
+   */
+  @Test
+  void aShutdownBeforeStartPermanentlyStopsTheScheduler() {
+    scheduler = new CoolingScheduler(wheels, registry, dispatcher);
+
+    scheduler.shutdown();
+
+    assertThat(scheduler.isRunning()).isFalse();
+    assertThatThrownBy(scheduler::start)
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already been shut down");
   }
 
   private static boolean isCool(ZetaDecision decision) {

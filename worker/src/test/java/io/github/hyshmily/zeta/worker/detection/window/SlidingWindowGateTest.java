@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -140,6 +141,45 @@ class SlidingWindowGateTest {
           }
         }
         assertThat(absorbed).as("round %d absorbed this many reports", round).isLessThanOrEqualTo(1);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  /**
+   * The absorbed access belongs to exactly one window. Handing it to every concurrent loser of the
+   * window creation counted it once per loser: four reports of one access each were summed as six,
+   * and eight as fourteen, so a key below its threshold could be promoted as HOT.
+   */
+  @Test
+  void concurrentSingleHitsSumToTheirRealAccessCount() throws Exception {
+    SlidingWindowDetector detector = gated();
+    int threads = 8;
+    int rounds = 200;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      for (int round = 0; round < rounds; round++) {
+        String key = "burst-" + round;
+        long slice = 1_000L + round;
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Long>> reports = new ArrayList<>(threads);
+        for (int thread = 0; thread < threads; thread++) {
+          reports.add(
+            pool.submit(() -> {
+              start.await();
+              return detector.addCountAtSlice(key, 1, slice);
+            })
+          );
+        }
+        start.countDown();
+        for (Future<Long> report : reports) {
+          report.get(10, TimeUnit.SECONDS);
+        }
+
+        assertThat(detector.windowSumAt(key, slice))
+          .as("round %d: one access per report, absorbed hit included exactly once", round)
+          .isEqualTo(threads);
       }
     } finally {
       pool.shutdownNow();

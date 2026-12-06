@@ -474,17 +474,19 @@ public class SlidingWindowDetector {
           // The first hit of a key seen once: one bit now, a window only if it comes back.
           return 1L;
         }
-        // The absorbed first access is still traffic: the window starts with both of them.
-        delta = 2;
+        // The gate holds an earlier access of this key. Only the thread that CREATES the window may
+        // carry it: the others add their own access alone, or every one of them would replay the
+        // same absorbed hit into the shared window.
+        return admitAndRecord(2, delta, key, nowSlice, needSum);
       }
-      return admitAndRecord(delta, key, nowSlice, needSum);
+      return admitAndRecord(delta, delta, key, nowSlice, needSum);
     }
     long lastSlice = window.lastSlice;
     if (lastSlice < nowSlice && lastSlice != KeyWindow.EVICTED) {
       lastSlice = advance(window, nowSlice);
     }
     if (lastSlice == KeyWindow.EVICTED) {
-      return admitAndRecord(delta, key, nowSlice, needSum);
+      return admitAndRecord(delta, delta, key, nowSlice, needSum);
     }
     return addToExisting(delta, nowSlice, lastSlice, needSum, window);
   }
@@ -672,15 +674,18 @@ public class SlidingWindowDetector {
   }
 
   /**
-   * Installs a window whose single slot is {@code delta}, or advances the window a concurrent
+   * Installs a window whose single slot is {@code initialDelta}, or advances the window a concurrent
    * admission published first.
    *
    * <p>The admission gate runs before the mapping is touched, because the sampling pass an at-cap
    * admission triggers removes a different key and must not run inside a mapping replacement. The
    * order stays reclaimer → slice CAS → bin lock, with no object monitor. A fresh window is
-   * installed already carrying {@code delta}, so the call returns it directly; a live window found
-   * by a lost race receives the add, and the advance that found it is the value handed on instead of
-   * a second read of the window's last write.
+   * installed already carrying {@code initialDelta}, so the call returns it directly; a live window
+   * found by a lost race receives only this caller's own {@code delta}. The two differ for a key
+   * whose single-hit gate absorbed an earlier access: that access belongs in the window exactly
+   * once, and handing {@code initialDelta} to every concurrent report would replay it per loser.
+   * The advance that found the live window is the value handed on instead of a second read of the
+   * window's last write.
    *
    * <p>An empty bin takes {@link ConcurrentHashMap#putIfAbsent}'s lock-free CAS path, so the common
    * first touch allocates neither the map's reservation node nor a capturing lambda, and neither
@@ -692,14 +697,16 @@ public class SlidingWindowDetector {
    * already-hot report has a registry seat and must be recorded even at the cap, or the cool-down
    * reads zero for a key that is still being served.
    *
-   * @param delta    the positive count to record
+   * @param initialDelta the count a freshly created window starts with, which includes an access the
+   *                     single-hit gate already absorbed
+   * @param delta    the count this call adds to a window another thread published first
    * @param key      the key being admitted
    * @param nowSlice the caller's absolute slice number
    * @param needSum  whether to return the sliding-window sum
    * @return the sliding-window sum, or {@code 0} when the cap refused the admission or
    *         {@code needSum} is {@code false}
    */
-  private long admitAndRecord(int delta, String key, long nowSlice, boolean needSum) {
+  private long admitAndRecord(int initialDelta, int delta, String key, long nowSlice, boolean needSum) {
     // An already-hot report carries its own seat: its window feeds the LOW_QPS cool-down, and a
     // refused window reads as silence and cools a key that is still being served. The hot set is
     // capped by the registry's seats, so admitting these windows cannot grow the table without
@@ -710,12 +717,13 @@ public class SlidingWindowDetector {
       return 0L;
     }
 
-    KeyWindow fresh = new KeyWindow(nowSlice, delta);
     for (;;) {
+      KeyWindow fresh = new KeyWindow(nowSlice, initialDelta);
       KeyWindow existing = windows.putIfAbsent(key, fresh);
       if (existing == null) {
-        // The fresh window was installed with `delta` in its single slot; linearizable at publication.
-        return needSum ? delta : 0L;
+        // The fresh window was installed with `initialDelta` in its single slot; linearizable at
+        // publication.
+        return needSum ? initialDelta : 0L;
       }
 
       long lastSlice = advance(existing, nowSlice);
@@ -723,10 +731,11 @@ public class SlidingWindowDetector {
         return addToExisting(delta, nowSlice, lastSlice, needSum, existing);
       }
 
-      if (windows.replace(key, existing, fresh)) {
+      KeyWindow replacement = new KeyWindow(nowSlice, initialDelta);
+      if (windows.replace(key, existing, replacement)) {
         // The evictor tombstoned this mapping and is about to remove it; installing the fresh window
         // keeps the key live.
-        return needSum ? delta : 0L;
+        return needSum ? initialDelta : 0L;
       }
     }
   }

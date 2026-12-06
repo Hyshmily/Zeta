@@ -401,6 +401,39 @@ public class WorkerBroadcaster {
   }
 
   /**
+   * The version a connect-time snapshot may publish for one HOT entry, or {@code 0} when this entry's
+   * decision never reached the wire.
+   *
+   * <p>A snapshot grants a lease with no expiry, so it may only describe state the funnel already
+   * accepted. An entry whose HOT is still queued — or was refused at a full lane and rolled back —
+   * is not cluster state yet; publishing it here would grant a lease the Worker is about to abort,
+   * and the abort sends no COOL because no App ever held the key. An accepted HOT at or above the
+   * entry's version is wire truth and is published at the entry's own version. A re-promotion inside
+   * the debounce window is folded into the last real send by the funnel, so the snapshot publishes
+   * that accepted version: the elided decision leaves the wire state unchanged, which makes the two
+   * statements identical.
+   *
+   * <p>Only the dispatcher's drain thread calls this — the same thread that sends the decisions — so
+   * the read reuses the ledger without a lock (the snapshot is sampled between two rounds, never
+   * beside a send).
+   *
+   * @param cacheKey     the entry's cache key
+   * @param entryVersion the version the registry allocated for the entry
+   * @param nowMs        the monotonic sample of the snapshot walk
+   * @return the version to publish, or {@code 0} when the entry has no accepted HOT
+   */
+  long publishedHotVersion(String cacheKey, long entryVersion, long nowMs) {
+    AcceptedDecision prev = accepted.get(cacheKey, nowMs);
+    if (prev == null || !prev.hot()) {
+      return 0L;
+    }
+    if (prev.version() >= entryVersion) {
+      return entryVersion;
+    }
+    return prev.debounced(true, nowMs) ? prev.version() : 0L;
+  }
+
+  /**
    * Broadcasts one decision, honouring its causal version, in <b>one</b> wire-state lookup.
    *
    * <p>A decision at or below the last accepted version is suppressed in memory:
@@ -556,7 +589,13 @@ public class WorkerBroadcaster {
    * as superseded, never misreported as expired.
    */
   @Nullable
-  private static Delivery decide(long nowMs, DecisionKind kind, long version, long expiresAtMs, @Nullable AcceptedDecision prev) {
+  private static Delivery decide(
+    long nowMs,
+    DecisionKind kind,
+    long version,
+    long expiresAtMs,
+    @Nullable AcceptedDecision prev
+  ) {
     if (prev == null) {
       return nowMs >= expiresAtMs ? Delivery.EXPIRED : null;
     }

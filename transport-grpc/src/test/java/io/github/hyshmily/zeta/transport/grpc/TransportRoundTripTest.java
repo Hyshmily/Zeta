@@ -40,6 +40,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -322,6 +323,127 @@ class TransportRoundTripTest {
     // The peer never saw the oversized frame, so neither stream was reset and the next one goes out.
     assertThat(transport.isConnected()).isTrue();
     assertThat(transport.send(accepted)).isTrue();
+  }
+
+  /**
+   * The peer half-closing its uplink and the Worker closing the server are two threads writing the
+   * same non-thread-safe call. Exactly one terminal signal may reach the peer, and neither the
+   * callback nor {@link GrpcWorkerServer#close()} may fail or wait out the termination grace.
+   */
+  @Test
+  void aConcurrentHalfCloseAndShutdownWriteExactlyOneTerminalSignal() throws Exception {
+    CountDownLatch delivered = new CountDownLatch(1);
+    server.on(WireFrame.TAG_REPORT, frame -> delivered.countDown());
+    startServer();
+    ManagedChannel channel = uplinkChannel("order", "app-1");
+    AtomicInteger terminals = new AtomicInteger();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    try {
+      ClientCallStreamObserver<WireFrame> uplink = openUplink(
+        channel,
+        new StreamObserver<>() {
+          @Override
+          public void onNext(TransportMethods.Ack ack) {}
+
+          @Override
+          public void onError(Throwable t) {
+            failure.set(t);
+            terminals.incrementAndGet();
+          }
+
+          @Override
+          public void onCompleted() {
+            terminals.incrementAndGet();
+          }
+        }
+      );
+      uplink.onNext(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 1 }));
+      assertThat(delivered.await(AWAIT_MS, TimeUnit.MILLISECONDS)).isTrue();
+
+      CountDownLatch go = new CountDownLatch(1);
+      AtomicLong closeMillis = new AtomicLong(-1L);
+      Thread halfClose = new Thread(
+        () -> {
+          awaitLatch(go);
+          uplink.onCompleted();
+        },
+        "test-uplink-half-close"
+      );
+      Thread shutdown = new Thread(
+        () -> {
+          awaitLatch(go);
+          long started = System.nanoTime();
+          server.close();
+          closeMillis.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        },
+        "test-worker-shutdown"
+      );
+      halfClose.start();
+      shutdown.start();
+      go.countDown();
+      halfClose.join(AWAIT_MS);
+      shutdown.join(AWAIT_MS);
+
+      assertThat(closeMillis.get()).as("the close did not wait the 5 s termination grace").isLessThan(2_000L);
+      await("one terminal signal", () -> terminals.get() == 1);
+      Throwable observed = failure.get();
+      if (observed != null) {
+        assertThat(Status.fromThrowable(observed).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+      }
+    } finally {
+      channel.shutdownNow();
+    }
+  }
+
+  /**
+   * Once the endpoint stops taking work, a new uplink is refused instead of being registered into a
+   * set nobody sweeps any more, and no frame it sent reaches a plane.
+   */
+  @Test
+  void anUplinkOpenedAfterStopAcceptingIsRefusedWithoutReachingAPlane() throws Exception {
+    AtomicInteger delivered = new AtomicInteger();
+    server.on(WireFrame.TAG_REPORT, frame -> delivered.incrementAndGet());
+    startServer();
+    server.stopAccepting();
+    ManagedChannel channel = uplinkChannel("order", "app-1");
+    try {
+      CountDownLatch terminated = new CountDownLatch(1);
+      ClientCallStreamObserver<WireFrame> uplink = openUplink(
+        channel,
+        new StreamObserver<>() {
+          @Override
+          public void onNext(TransportMethods.Ack ack) {}
+
+          @Override
+          public void onError(Throwable t) {
+            terminated.countDown();
+          }
+
+          @Override
+          public void onCompleted() {
+            terminated.countDown();
+          }
+        }
+      );
+      try {
+        uplink.onNext(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 1 }));
+      } catch (RuntimeException e) {
+        // The refusal can land before the frame is handed to the transport.
+      }
+
+      assertThat(terminated.await(AWAIT_MS, TimeUnit.MILLISECONDS)).isTrue();
+      assertThat(delivered.get()).isZero();
+    } finally {
+      channel.shutdownNow();
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await(AWAIT_MS, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   private void startServer() {

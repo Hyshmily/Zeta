@@ -34,11 +34,13 @@ import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -109,10 +111,20 @@ public final class GrpcWorkerServer implements AutoCloseable {
   private final SessionRegistry sessions = new SessionRegistry();
 
   /**
-   * The live uplinks, so {@link #close()} can end a stream whose peer never closes its own half: a
-   * partitioned or stalled App would otherwise hold the server open for the whole termination grace.
+   * Admission and termination of the live uplinks, under one lock: {@link #close()} must be able to
+   * end a stream whose peer never closes its own half (a partitioned or stalled App would otherwise
+   * hold the server open for the whole termination grace), and a stream admitted into that sweep
+   * would be closed by nobody and stall the termination anyway.
    */
-  private final Set<ServerCallStreamObserver<TransportMethods.Ack>> uplinks = ConcurrentHashMap.newKeySet();
+  private final Object uplinkLock = new Object();
+
+  /** The live uplinks, guarded by {@link #uplinkLock} so the close sweep sees a stable set. */
+  @GuardedBy("uplinkLock")
+  private final Set<UplinkCall> uplinks = new HashSet<>();
+
+  /** Set by the close sweep: every later uplink is refused before it is granted any inbound frame. */
+  @GuardedBy("uplinkLock")
+  private boolean uplinksClosed;
 
   /** Serializes {@link #start()} and {@link #close()}, so one call cannot publish a closed server. */
   private final Object lifecycleLock = new Object();
@@ -306,12 +318,16 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * promotion into a registry the shutdown already left.
    *
    * <p>Completing the sessions belongs to {@link #close()}, which runs after those planes have
-   * drained (design decisions: worker pipeline).
+   * drained (design decisions: worker pipeline). The uplink admission flag is flipped under the
+   * uplink lock so a stream that is entering {@code uplink()} right now either observes it or is
+   * already registered for the close sweep.
    *
    * <p>Idempotent, and safe before {@link #start()}.
    */
   public void stopAccepting() {
-    accepting = false;
+    synchronized (uplinkLock) {
+      accepting = false;
+    }
     Server current = server;
     if (current != null) {
       current.shutdown();
@@ -376,16 +392,30 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * an App behind a partition or frozen mid-callback never observes anything, and the server then
    * waits out its whole termination grace before forcing the stream down. Closing the inbound half
    * here is what makes the wait proportional to the streams that can actually finish.
+   *
+   * <p>The sweep closes the door before it takes the snapshot, so no stream is registered after it
+   * and left to nobody. Each call is ended exactly once: {@link UplinkCall#finished} is the single
+   * gate between this sweep and the stream's own terminal callback, which gRPC may run concurrently
+   * on its callback thread — a {@code ServerCallStreamObserver} is not thread-safe, and
+   * {@code onError} beside {@code onCompleted} is a protocol violation, not a harmless race.
    */
   private void closeUplinks() {
-    for (ServerCallStreamObserver<TransportMethods.Ack> call : uplinks) {
+    List<UplinkCall> live;
+    synchronized (uplinkLock) {
+      uplinksClosed = true;
+      live = List.copyOf(uplinks);
+      uplinks.clear();
+    }
+    for (UplinkCall handle : live) {
+      if (!handle.finished.compareAndSet(false, true)) {
+        continue;
+      }
       try {
-        call.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
+        handle.call.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
       } catch (RuntimeException e) {
         // Already completed, or cancelled by its peer.
       }
     }
-    uplinks.clear();
   }
 
   /**
@@ -423,9 +453,31 @@ public final class GrpcWorkerServer implements AutoCloseable {
     ServerCallStreamObserver<TransportMethods.Ack> call = (ServerCallStreamObserver<
       TransportMethods.Ack
     >) responseObserver;
+    UplinkCall handle = new UplinkCall(call);
+    boolean admitted;
+    synchronized (uplinkLock) {
+      // Admission and the close sweep share this lock, so this stream is either in the sweep's
+      // snapshot or refused here — never registered afterwards, where nobody would close it and the
+      // graceful wait would run to its deadline.
+      admitted = accepting && !uplinksClosed;
+      if (admitted) {
+        uplinks.add(handle);
+      }
+    }
+    if (!admitted) {
+      // Refused before any inbound frame is granted: no prefetch, no registration, and a peer that
+      // learns the Worker is going away instead of streaming into a half that is never read.
+      call.disableAutoInboundFlowControl();
+      call.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
+      return IgnoredUplink.INSTANCE;
+    }
+
     call.disableAutoInboundFlowControl();
-    call.request(UPLINK_PREFETCH);
-    uplinks.add(call);
+    try {
+      call.request(UPLINK_PREFETCH);
+    } catch (IllegalStateException e) {
+      // The close sweep ended this call between the registration and the grant.
+    }
     return new StreamObserver<>() {
       private int accepted;
       private int consumed;
@@ -463,17 +515,33 @@ public final class GrpcWorkerServer implements AutoCloseable {
 
       @Override
       public void onError(Throwable t) {
-        uplinks.remove(call);
+        deregister(handle);
+        handle.finished.set(true);
         logStreamClosed("Uplink", t);
       }
 
       @Override
       public void onCompleted() {
-        uplinks.remove(call);
-        responseObserver.onNext(new TransportMethods.Ack(accepted));
-        responseObserver.onCompleted();
+        deregister(handle);
+        // A peer half-close triggers this callback while the same call may already be ending in the
+        // close sweep. Only one terminal signal may reach the peer.
+        if (handle.finished.compareAndSet(false, true)) {
+          call.onNext(new TransportMethods.Ack(accepted));
+          call.onCompleted();
+        }
       }
     };
+  }
+
+  /**
+   * Removes one uplink from the sweep's set.
+   *
+   * @param handle the stream that ended
+   */
+  private void deregister(UplinkCall handle) {
+    synchronized (uplinkLock) {
+      uplinks.remove(handle);
+    }
   }
 
   /**
@@ -563,6 +631,47 @@ public final class GrpcWorkerServer implements AutoCloseable {
       }
     }
     // The stream stays open until the client cancels; the session's cancel handler deregisters it.
+  }
+
+  /**
+   * One registered uplink and the single gate on its terminal signal.
+   *
+   * <p>The stream's own {@code onCompleted}/{@code onError} runs on the call's callback thread while
+   * {@link #closeUplinks()} may run on the shutdown thread, and a
+   * {@code ServerCallStreamObserver} is not thread-safe. {@link #finished} is the one
+   * compare-and-set both sides must win to write a terminal event, so exactly one of them reaches
+   * the peer. It is taken outside {@link #uplinkLock} because the winner may then call into gRPC,
+   * which can re-enter this class's callbacks; a lock around that call would deadlock.
+   */
+  private static final class UplinkCall {
+
+    private final ServerCallStreamObserver<TransportMethods.Ack> call;
+
+    /** {@code true} once a terminal event has been written to {@link #call}, by either side. */
+    private final AtomicBoolean finished = new AtomicBoolean();
+
+    private UplinkCall(ServerCallStreamObserver<TransportMethods.Ack> call) {
+      this.call = call;
+    }
+  }
+
+  /**
+   * The observer returned for a stream refused at admission on an already closing endpoint. Its call
+   * is ended before it is returned, so every callback arrives on a closed stream and none is
+   * expected to do any work.
+   */
+  private static final class IgnoredUplink implements StreamObserver<WireFrame> {
+
+    private static final IgnoredUplink INSTANCE = new IgnoredUplink();
+
+    @Override
+    public void onNext(WireFrame frame) {}
+
+    @Override
+    public void onError(Throwable t) {}
+
+    @Override
+    public void onCompleted() {}
   }
 
   /**

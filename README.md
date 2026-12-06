@@ -295,7 +295,7 @@ mvn clean package -pl worker -am
 java -jar worker/target/zeta-worker-2.0.0.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
 
-`/etc/zeta/application.yml` — the packaged defaults already enable the Worker and the default detection rule:
+`/etc/zeta/application.yml` — the packaged configuration enables the Worker, and a Worker that configures no `detection.defaults.*` at all runs the built-in fallback rule (`hot-qps: 1000`, `COOL_FOR_LOW_QPS` below 100 QPS for 30 s); anything written under `detection.defaults` replaces that fallback entirely and must be complete:
 
 ```yaml
 zeta:

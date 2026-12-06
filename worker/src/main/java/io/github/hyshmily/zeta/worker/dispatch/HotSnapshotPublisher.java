@@ -24,9 +24,11 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import lombok.extern.slf4j.Slf4j;
 
 /**
  * Pushes the Worker's live HOT set to one App session, in chunks, when its downlink opens.
@@ -37,43 +39,96 @@ import java.util.concurrent.atomic.AtomicLong;
  * Re-broadcasting on a timer would answer that with steady traffic proportional to the hot set; a
  * snapshot answers it once per connection, with the state as of that instant.
  *
+ * <p><b>Only confirmed HOT decisions may enter the snapshot.</b> A lease carries no expiry, so an
+ * entry whose decision is still queued — or was refused at a full lane and aborted, which broadcasts
+ * no COOL because no App ever held the key — would leave a permanent ghost lease in the receiving
+ * session. {@link WorkerBroadcaster#publishedHotVersion} answers with the accepted wire version, or
+ * {@code 0} for an entry the wire knows nothing about.
+ *
  * <p><b>The walk belongs to the decision drain thread.</b> {@code HotKeyRegistry.promote} allocates
  * a version before it publishes the entry, and the entry's HOT is submitted after the publication.
  * Sampling here, on the same thread that sends those decisions, is what makes "every entry this walk
  * missed is above the fence" true: no HOT can be sent between two chunks of a snapshot that
  * describes it.
  *
+ * <p><b>Every frame fits the transport.</b> A chunk is sized in encoded bytes against both the
+ * chunk budget and {@code zeta.transport.max-inbound-message-bytes}; a frame over that limit is
+ * refused by the peer with {@code RESOURCE_EXHAUSTED}, which resets the whole bidirectional stream
+ * and reconnects into the same oversize snapshot — an endless reconnect loop that also carries every
+ * heartbeat, decision and sync frame. A single key that cannot fit one frame alone is skipped and
+ * logged rather than sent in a frame that cannot be read.
+ *
  * <p><b>An empty set still sends one frame.</b> The receiver reconciles its leases against the
  * snapshot, so an absent frame would leave every missed COOL in place; an empty last chunk is the
  * statement "this incarnation holds nothing".
  */
+@Slf4j
 @Internal
 public final class HotSnapshotPublisher {
 
   /**
-   * Encoded-entry budget per chunk. A key contributes at most {@code 3 * key.length() + 9} bytes
-   * (a UTF-8 code unit is at most three bytes for one UTF-16 char, plus the length prefix and the
-   * eight-byte version), so a chunk stays well inside one transport frame while still amortizing
-   * the header over hundreds of ASCII keys.
+   * Encoded-entry budget per chunk before the transport's own limit is applied. A chunk of ASCII
+   * keys amortizes the header over hundreds of entries while staying well inside the default 8 MiB
+   * frame; the effective budget is the smaller of this and what the configured frame limit leaves
+   * after the header.
    */
   private static final int CHUNK_BYTES = 48 * 1024;
 
+  /**
+   * Largest snapshot frame header: tag, tenant, snapshot id, worker id, epoch, fence, chunk index,
+   * last-chunk flag and entry count. Its two strings travel as a varint length plus UTF-8 bytes, and
+   * each varint occupies at most five bytes.
+   */
+  private static final int FRAME_HEADER_BYTES = 1 + 5 + 8 + 5 + 8 + 8 + 5 + 1 + 5;
+
+  /**
+   * Per-entry overhead besides the key bytes: a five-byte length varint and the eight-byte version.
+   */
+  private static final int ENTRY_OVERHEAD_BYTES = 13;
+
   private final HotKeyRegistry registry;
+  private final WorkerBroadcaster broadcaster;
   private final WorkerIdentity identity;
   private final String appName;
+
+  /**
+   * Encoded bytes one chunk may carry after the fixed header: the frame limit minus everything the
+   * header always costs, and never more than {@link #CHUNK_BYTES}.
+   */
+  private final long chunkBudget;
 
   /** Sequence ids are wall-clock seeded and never repeat inside one process. */
   private final AtomicLong snapshotIds = new AtomicLong(TimeSource.currentTimeMillis());
 
   /**
-   * @param registry the authoritative HOT set
-   * @param identity this process's node id and epoch, stamped on every chunk
-   * @param appName  the tenant this Worker serves
+   * @param registry                the HOT set every entry is filtered through
+   * @param broadcaster             the ledger that proves a HOT reached the wire
+   * @param identity                this process's node id and epoch, stamped on every chunk
+   * @param appName                 the tenant this Worker serves
+   * @param maxInboundMessageBytes  the largest frame either end accepts ({@code
+   *                                zeta.transport.max-inbound-message-bytes})
    */
-  public HotSnapshotPublisher(HotKeyRegistry registry, WorkerIdentity identity, String appName) {
+  public HotSnapshotPublisher(
+    HotKeyRegistry registry,
+    WorkerBroadcaster broadcaster,
+    WorkerIdentity identity,
+    String appName,
+    int maxInboundMessageBytes
+  ) {
     this.registry = registry;
+    this.broadcaster = broadcaster;
     this.identity = identity;
     this.appName = appName;
+    long headerBytes = FRAME_HEADER_BYTES + utf8Bytes(appName) + utf8Bytes(identity.nodeId());
+    this.chunkBudget = Math.min(CHUNK_BYTES, maxInboundMessageBytes) - headerBytes;
+    if (chunkBudget <= 0L) {
+      log.warn(
+        "zeta.transport.max-inbound-message-bytes ({}) does not leave room for a HOT snapshot header ({} bytes); " +
+          "every snapshot frame will exceed the transport limit and be refused",
+        maxInboundMessageBytes,
+        headerBytes
+      );
+    }
   }
 
   /**
@@ -85,29 +140,55 @@ public final class HotSnapshotPublisher {
    * @param target the single session to deliver to
    */
   public void publish(FrameSender target) {
+    long nowMs = TimeSource.monotonicMillis();
     long fenceVersion = registry.lastDecisionVersion();
     long snapshotId = snapshotIds.incrementAndGet();
 
     List<HotSnapshot.Entry> chunk = new ArrayList<>();
-    int chunkBytes = 0;
+    long chunkBytes = 0L;
     int chunkIndex = 0;
     for (HE entry : registry.hotEntries()) {
       String key = entry.key();
+      long version = broadcaster.publishedHotVersion(key, entry.version(), nowMs);
+      if (version == 0L) {
+        // The decision is queued or was rolled back: a lease granted here would never be cooled.
+        continue;
+      }
       // The wire writes UTF-8 bytes, so a non-ASCII char can cost three bytes on the wire. The
       // estimate must follow the encoded size, not the UTF-16 length, or a chunk of CJK keys can
       // exceed the transport's frame budget by almost 3x.
-      int cost = key.length() * 3 + 9;
-      if (!chunk.isEmpty() && chunkBytes + cost > CHUNK_BYTES) {
+      long cost = 3L * key.length() + ENTRY_OVERHEAD_BYTES;
+      if (cost > chunkBudget) {
+        // The bound is only an upper estimate; measure the real encoding before dropping the key.
+        cost = key.getBytes(StandardCharsets.UTF_8).length + (long) ENTRY_OVERHEAD_BYTES;
+        if (cost > chunkBudget) {
+          log.warn(
+            "Skipping a hot key of {} chars: its {} encoded bytes cannot fit the {} byte snapshot chunk budget",
+            key.length(),
+            cost,
+            chunkBudget
+          );
+          continue;
+        }
+      }
+      if (!chunk.isEmpty() && chunkBytes + cost > chunkBudget) {
         if (!send(target, frame(snapshotId, fenceVersion, chunkIndex++, false, chunk))) {
           return;
         }
         chunk = new ArrayList<>();
-        chunkBytes = 0;
+        chunkBytes = 0L;
       }
-      chunk.add(new HotSnapshot.Entry(key, entry.version()));
+      chunk.add(new HotSnapshot.Entry(key, version));
       chunkBytes += cost;
     }
     send(target, frame(snapshotId, fenceVersion, chunkIndex, true, chunk));
+  }
+
+  /**
+   * @return the UTF-8 length of a text, {@code 0} for a blank one
+   */
+  private static int utf8Bytes(String value) {
+    return value.getBytes(StandardCharsets.UTF_8).length;
   }
 
   /**

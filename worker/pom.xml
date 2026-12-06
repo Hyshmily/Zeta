@@ -39,11 +39,17 @@
       <version>${project.version}</version>
     </dependency>
 
-    <!-- Declared explicitly: WorkerBroadcaster uses Caffeine for decision dedup.
+    <!-- Declared explicitly: RuleResolver's match cache uses Caffeine.
          Previously inherited transitively (and non-optionally) through zeta. -->
     <dependency>
       <groupId>com.github.ben-manes.caffeine</groupId>
       <artifactId>caffeine</artifactId>
+    </dependency>
+    <!-- The Worker image ships /actuator/prometheus without a rebuild: the registry is the only
+         missing piece, and the shipped exposure list still leaves it off until an operator opts in. -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-registry-prometheus</artifactId>
     </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>

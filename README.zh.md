@@ -295,7 +295,7 @@ mvn clean package -pl worker -am
 java -jar worker/target/zeta-worker-2.0.0.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
 
-`/etc/zeta/application.yml`（包内默认配置已开启 Worker 与默认检测规则）：
+`/etc/zeta/application.yml`（包内配置已开启 Worker；完全不配置 `detection.defaults.*` 时使用内置兜底规则 `hot-qps: 1000`、低于 100 QPS 持续 30s 即冷却；一旦写了 `detection.defaults` 下的任意键，兜底规则整体失效，该块必须写全）：
 
 ```yaml
 zeta:

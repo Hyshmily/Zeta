@@ -175,18 +175,24 @@ public class CoolingScheduler implements SmartLifecycle {
    * Stops the wheel owners once, whether reached through {@link #stop()} or singleton destruction.
    * A second call returns immediately, so a blocked send cannot make context close wait the
    * same bounded join twice.
+   *
+   * <p>The stop is recorded even when no thread was ever started: a {@code @PreDestroy} that runs
+   * before {@link #start()} — a context that failed while initializing — must leave this scheduler
+   * permanently stopped, exactly as {@link DecisionDispatcher#shutdown()} does, instead of leaving a
+   * silent restart available. The thread list is cleared with the snapshot, so the finished threads
+   * are not retained for the life of the process.
    */
   @PreDestroy
   public void shutdown() {
     List<Thread> toJoin;
     synchronized (this) {
-      if (threads.isEmpty() || stopped) {
-        running = false;
-        return;
-      }
       running = false;
       stopped = true;
+      if (threads.isEmpty()) {
+        return;
+      }
       toJoin = List.copyOf(threads);
+      threads.clear();
     }
 
     wheels.signalAll();

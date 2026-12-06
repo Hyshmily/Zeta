@@ -16,9 +16,13 @@
 package io.github.hyshmily.zeta.worker.dispatch;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
@@ -28,24 +32,20 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
- * Pins the snapshot chunk budget against the encoded frame size: the wire writes UTF-8 bytes, so a
- * chunk sized by UTF-16 length can grow almost threefold for non-ASCII keys.
+ * The snapshot is a set of leases with no expiry, so it may only carry decisions the wire already
+ * accepted, and every frame it writes must fit the transport's frame limit.
  */
 class HotSnapshotPublisherTest {
 
+  private static final int DEFAULT_FRAME_BYTES = 8 * 1024 * 1024;
+
   @Test
   void nonAsciiKeysKeepEveryChunkInsideAModestTransportFrame() {
-    HotKeyRegistry registry = mock(HotKeyRegistry.class);
     List<HE> entries = new ArrayList<>();
     for (int i = 0; i < 600; i++) {
-      HE entry = mock(HE.class);
-      when(entry.key()).thenReturn("热".repeat(100) + i);
-      when(entry.version()).thenReturn((long) i + 1L);
-      entries.add(entry);
+      entries.add(entry("热".repeat(100) + i, i + 1L));
     }
-    when(registry.hotEntries()).thenReturn(entries);
-    when(registry.lastDecisionVersion()).thenReturn(1L);
-    HotSnapshotPublisher publisher = new HotSnapshotPublisher(registry, new WorkerIdentity("worker-1", 7L), "order");
+    HotSnapshotPublisher publisher = publisher(registry(entries), acceptedEveryEntry(), DEFAULT_FRAME_BYTES);
     List<WireFrame> frames = new ArrayList<>();
 
     publisher.publish(frame -> {
@@ -57,5 +57,120 @@ class HotSnapshotPublisherTest {
     assertThat(frames).allSatisfy(frame ->
       assertThat(frame.size()).as("a non-ASCII chunk must stay under 64 KiB").isLessThan(64 * 1024)
     );
+    assertThat(keys(frames)).as("every accepted entry is published once").hasSize(600);
+  }
+
+  /**
+   * A promotion whose HOT is still queued, or was refused at a full lane and aborted, never reached
+   * an App. Granting it here would leave a lease no COOL will ever end: the abort sends nothing.
+   */
+  @Test
+  void anUnconfirmedHotDoesNotEnterTheSnapshot() {
+    HotKeyRegistry registry = registry(List.of(entry("k1", 100L), entry("k2", 101L)));
+    WorkerBroadcaster broadcaster = mock(WorkerBroadcaster.class);
+    when(broadcaster.publishedHotVersion(anyString(), anyLong(), anyLong())).thenReturn(0L);
+    List<WireFrame> frames = new ArrayList<>();
+
+    publisher(registry, broadcaster, DEFAULT_FRAME_BYTES).publish(frame -> {
+      frames.add(frame);
+      return 1;
+    });
+
+    assertThat(frames).as("an empty set still states that this incarnation holds nothing").hasSize(1);
+    assertThat(entries(frames)).isEmpty();
+  }
+
+  /**
+   * A re-promotion inside the debounce window is folded into the last real send, so the snapshot
+   * publishes that accepted version and the decision the funnel elides changes nothing.
+   */
+  @Test
+  void aRepromotionInsideTheDebounceWindowPublishesTheAcceptedVersion() {
+    HotKeyRegistry registry = registry(List.of(entry("k", 7L)));
+    WorkerBroadcaster broadcaster = mock(WorkerBroadcaster.class);
+    when(broadcaster.publishedHotVersion(anyString(), anyLong(), anyLong())).thenReturn(5L);
+    List<WireFrame> frames = new ArrayList<>();
+
+    publisher(registry, broadcaster, DEFAULT_FRAME_BYTES).publish(frame -> {
+      frames.add(frame);
+      return 1;
+    });
+
+    assertThat(entries(frames))
+      .singleElement()
+      .satisfies(carried -> assertThat(carried.version()).isEqualTo(5L));
+  }
+
+  /**
+   * The frame limit is the peer's, not a constant: a snapshot sized against our own 48 KiB budget
+   * alone is refused with {@code RESOURCE_EXHAUSTED}, and the reconnect produces it again.
+   */
+  @Test
+  void aSmallFrameLimitBoundsEveryChunkAndSkipsAnOversizeKey() {
+    List<HE> entries = new ArrayList<>();
+    for (int i = 0; i < 200; i++) {
+      entries.add(entry("orders:item:" + i, i + 1L));
+    }
+    entries.add(entry("x".repeat(5_000), 999L));
+    HotSnapshotPublisher publisher = publisher(registry(entries), acceptedEveryEntry(), 4 * 1024);
+    List<WireFrame> frames = new ArrayList<>();
+
+    publisher.publish(frame -> {
+      frames.add(frame);
+      return 1;
+    });
+
+    assertThat(frames).allSatisfy(frame -> assertThat(frame.size()).isLessThanOrEqualTo(4 * 1024));
+    assertThat(keys(frames)).as("the key that cannot fit a single frame is skipped").hasSize(200);
+    assertThat(keys(frames)).noneMatch(key -> key.length() > 1_000);
+  }
+
+  private static HotSnapshotPublisher publisher(
+    HotKeyRegistry registry,
+    WorkerBroadcaster broadcaster,
+    int maxInboundMessageBytes
+  ) {
+    return new HotSnapshotPublisher(
+      registry,
+      broadcaster,
+      new WorkerIdentity("worker-1", 7L),
+      "order",
+      maxInboundMessageBytes
+    );
+  }
+
+  /** Answers with each entry's own version: the state a fully acknowledged hot set would have. */
+  private static WorkerBroadcaster acceptedEveryEntry() {
+    WorkerBroadcaster broadcaster = mock(WorkerBroadcaster.class);
+    when(broadcaster.publishedHotVersion(anyString(), anyLong(), anyLong())).thenAnswer(call -> call.getArgument(1));
+    return broadcaster;
+  }
+
+  private static HotKeyRegistry registry(List<HE> entries) {
+    HotKeyRegistry registry = mock(HotKeyRegistry.class);
+    when(registry.hotEntries()).thenReturn(entries);
+    when(registry.lastDecisionVersion()).thenReturn(1L);
+    return registry;
+  }
+
+  private static HE entry(String key, long version) {
+    HE entry = mock(HE.class);
+    when(entry.key()).thenReturn(key);
+    when(entry.version()).thenReturn(version);
+    return entry;
+  }
+
+  private static List<HotSnapshot.Entry> entries(List<WireFrame> frames) {
+    List<HotSnapshot.Entry> entries = new ArrayList<>();
+    for (WireFrame frame : frames) {
+      HotSnapshot chunk = WireCodec.decodeHotSnapshot(frame, appName -> true);
+      assertThat(chunk).as("every chunk this publisher writes must decode").isNotNull();
+      entries.addAll(chunk.entries());
+    }
+    return entries;
+  }
+
+  private static List<String> keys(List<WireFrame> frames) {
+    return entries(frames).stream().map(HotSnapshot.Entry::key).toList();
   }
 }

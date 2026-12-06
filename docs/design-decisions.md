@@ -266,6 +266,18 @@ every live uplink it tracks as well. Without that, one half-open App held the wh
 termination deadline on every shutdown — a deploy that waits five seconds to exit for a peer that is
 already gone. Owner: `GrpcWorkerServer`, `SessionRegistry`.
 
+**Ending an uplink is one lock and one terminal write.** Admission to `uplink()` shares
+`uplinkLock` with the close sweep, so a stream that arrives as the sweep begins is either registered
+into the swept set or refused before it is granted a single frame — never registered afterwards,
+where nothing would close it and `awaitTermination` would run its full five seconds. The sweep sets
+`uplinksClosed`, copies and clears the set under the lock, then ends each call outside it, so the
+lock never spans a call into gRPC. Every terminal write passes the call's own `finished`
+compare-and-set: the peer half-closing its stream runs `onCompleted` on a callback thread while the
+shutdown thread may be ending the same call, and a `ServerCallStreamObserver` is not thread-safe — an
+`Ack` followed by `onCompleted` beside an `onError(UNAVAILABLE)` is a protocol violation, not a
+duplicate. Owner: `GrpcWorkerServer.uplink`, `GrpcWorkerServer.closeUplinks`,
+`GrpcWorkerServer.UplinkCall`.
+
 **start() is idempotent, and a failed bind leaves nothing behind.** A second `start()` on the same
 endpoint overwrote `server` and leaked the first server with both of its pools; a bind that threw
 left `accepting` true and the executor fields pointing at pools it had already shut down, so the
@@ -469,6 +481,25 @@ and `@Valid` on its `grpc` and `workers[]` fields is what makes the class's `@Mi
 binding and failed later in the transport, or silently used a value the operator never saw accepted.
 The validation is at the configuration boundary, so the discovery and tuning code may assume the
 values are in range. Owner: `TransportProperties`.
+
+**A nested configuration block is a live instance that cannot be rebound.** `broadcast`,
+`reportConsumer` and `heartbeat` are `final` with a live value, like `TransportProperties.dns`. A
+mutable field with `@Valid` is not enough: an empty block (`zeta.worker.broadcast:`) binds the field
+to `null`, Bean Validation skips a `null` value, and the first reader — the dispatcher and broadcaster
+beans — dies with a bare `NullPointerException` while the context is still being created. A final
+field gives the loader a nest to bind into and makes `null` unrepresentable, so no reader carries a
+check that the configuration layer cannot actually honour. Owner: `WorkerProperties`.
+
+**The default detection rule is supplied by the application, not by the packaged
+`application.yml`.** Spring merges configuration sources per leaf key, so a shipped
+`defaults.cool.cool-qps` survived an operator's switch to `COOL_FOR_EXPIRE` (whose only legal fields
+are `strategy` and `cool-after`) and the startup validator rejected the mixture; a container driven by
+environment variables had no way to unset the inherited keys at all. `WorkerDetectionDefaults` — an
+`ApplicationEnvironmentPreparedEvent` listener registered by `WorkerApplication` — binds
+`zeta.worker.detection.defaults` and adds the fallback rule as the lowest-precedence source only when
+nothing is bound. One configured key therefore makes the block the operator's own, and the validator
+reports an incomplete rule by name instead of the listener completing it silently. Owner:
+`WorkerDetectionDefaults`, `application.yml`.
 
 ---
 
@@ -3198,6 +3229,18 @@ key: the second of two scattered hits then enters the table as a window of two a
 that had two accesses. Owner: `SlidingWindowDetector`, `SlidingWindowDetector.Gate`,
 `WorkerAutoConfiguration.slidingWindowDetector`.
 
+**The absorbed hit belongs to exactly one window.** A report that finds the gate's bits already set
+still carries that earlier access into the window it creates, but only the thread that wins the
+mapping may start from it. The first shape gave every loser `delta = 2`, so four concurrent
+single-access reports of a new key were summed as six and eight as fourteen: each loser replayed the
+same absorbed access into the window the winner had published. The admission now takes the initial
+count and the caller's own delta separately — the fresh window starts at `initialDelta` (two when the
+gate folded an earlier access), and a window another thread already published receives only this
+caller's `delta`. A tombstone rebuild passes `(delta, delta)`, because nothing was absorbed for it.
+The failure this closes is a false promotion, not a rounding error: a key below its `hotCount` reads
+above it for a whole window and takes a HOT seat every App then holds. Owner:
+`SlidingWindowDetector.recordCount`, `SlidingWindowDetector.admitAndRecord`.
+
 **A probe is one word.** A key's three bits sit in the same 64-bit word, and one
 `getAndBitwiseOr` both records them and returns the word as it was, so "was this key already seen"
 and "did this report complete the probe" share a single linearization point. The previous shape
@@ -3755,6 +3798,15 @@ fire+re-arm with no allocation, versus ~150 ns and 40 B for the `DelayQueue<Cool
 queue heap, the admission cap and the stale-check path, and its cost does not grow with the seat
 count. Owner: `TimerWheel`.
 
+**A stop is recorded even when no thread was started.** `CoolingScheduler.shutdown()` used to return
+early on an empty thread list — the state `@PreDestroy` sees when a context fails while
+initializing — without setting `stopped`, so a later `start()` launched wheel owners into a context
+that was already closing: the wheels advance over a registry whose dispatcher has drained, and every
+COOL they submit is dropped as submitted after shutdown. The stop now sets both flags before the
+empty check and clears the thread list in the same critical section that snapshots it, so a
+terminated context is permanently stopped and the finished threads are not retained for the life of
+the process. Owner: `CoolingScheduler.shutdown`.
+
 ---
 
 ## Decision delivery
@@ -3793,12 +3845,28 @@ to the hot set. The Worker therefore pushes the set to a session the moment its 
 heartbeat first (a grant from an incarnation the receiver has not recorded is dropped as dead), then
 the HOT set in chunks whose estimated entries stay at most 48 KiB.
 
-The chunk estimate is counted in **UTF-8 bytes**, `3 * key.length() + 9`, not UTF-16 chars. A CJK key
+The chunk estimate is counted in **UTF-8 bytes**, `3 * key.length() + 13`, not UTF-16 chars. A CJK key
 is three bytes per char on the wire, so the old `key.length() + 9` estimate let a nominal 48 KiB chunk
-grow to almost 144 KiB. With `max-inbound-message-bytes` configured at 64–128 KiB, that oversized frame
-is refused and resets the whole shared stream — every decision, not just the snapshot, is lost until the
-link reconnects. The three-byte bound keeps a chunk inside a modest frame while still amortizing the
-header over hundreds of ASCII keys. Owner: `HotSnapshotPublisher.publish`.
+grow to almost 144 KiB; the `+ 13` is the entry's five-byte length varint and eight-byte version. The
+estimate alone is still not a frame bound: the chunk budget is the smaller of 48 KiB and
+`max-inbound-message-bytes` **minus the fixed frame header** (46 bytes plus the tenant and node id, at
+five bytes per length varint), because the transport limits the whole frame, not its payload. A single
+key whose real encoding exceeds that budget cannot be published in any frame; it is skipped and logged
+rather than sent in a frame the peer must refuse. The failure this closes is a reconnect loop, not one
+lost frame: a snapshot over `max-inbound-message-bytes` is answered with `RESOURCE_EXHAUSTED`, which
+resets the whole bidirectional stream, and the reconnect produces the same oversize snapshot — every
+heartbeat, decision and sync frame on that link stops with it. Owner: `HotSnapshotPublisher.publish`.
+
+**A snapshot publishes only decisions that reached the wire.** A lease carries no expiry, so an entry
+the funnel has not accepted yet — the HOT is still queued, or the lane was full and `abort` removed the
+promotion without broadcasting anything — would leave the connecting App permanently hot for a key the
+Worker no longer holds: no COOL is ever sent for a promotion that never reached the cluster. The walk
+therefore asks the accepted ledger for each entry (`publishedHotVersion`): an accepted HOT at or above
+the entry's version is published at the entry's own version, an entry folded into the last send by the
+100 ms same-type debounce is published at that accepted version, and anything else is skipped. The
+decision the funnel then elides changes nothing, so the snapshot and the wire state agree. The read
+needs no lock because it runs on the same drain thread that sends the decisions. Owner:
+`HotSnapshotPublisher.publish`, `WorkerBroadcaster.publishedHotVersion`.
 
 Two facts make the receiver's difference check safe. **It only runs on a complete sequence**: chunks
 carry `(snapshotId, chunkIndex, lastChunk)`, a partial or out-of-order sequence grants what it

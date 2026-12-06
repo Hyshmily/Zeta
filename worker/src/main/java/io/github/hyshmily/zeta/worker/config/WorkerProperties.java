@@ -74,14 +74,20 @@ public class WorkerProperties {
    */
   private String epochFile = "";
 
+  /**
+   * The nested blocks are {@code final} with a live instance: a configuration that writes an empty
+   * block ({@code zeta.worker.broadcast:}) binds it to nothing, and every reader of the block would
+   * then dereference {@code null} while the beans are being created. A final field cannot be
+   * rebound to {@code null}, so the loader has a nest to bind into and the readers never check.
+   */
   @Valid
-  private Broadcast broadcast = new Broadcast();
+  private final Broadcast broadcast = new Broadcast();
 
   @Valid
-  private ReportConsumer reportConsumer = new ReportConsumer();
+  private final ReportConsumer reportConsumer = new ReportConsumer();
 
   @Valid
-  private Heartbeat heartbeat = new Heartbeat();
+  private final Heartbeat heartbeat = new Heartbeat();
 
   @Valid
   private Detection detection = new Detection();

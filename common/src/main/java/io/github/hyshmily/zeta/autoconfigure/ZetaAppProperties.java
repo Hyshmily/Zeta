@@ -15,9 +15,11 @@
  */
 package io.github.hyshmily.zeta.autoconfigure;
 
+import jakarta.annotation.PostConstruct;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import lombok.Data;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
@@ -36,6 +38,7 @@ import org.springframework.validation.annotation.Validated;
  * startup WARN flags the default).
  */
 @Data
+@Slf4j
 @Validated
 @ConfigurationProperties(prefix = "zeta")
 public class ZetaAppProperties {
@@ -62,5 +65,21 @@ public class ZetaAppProperties {
    */
   public boolean isDefaultAppName() {
     return DEFAULT_APP_NAME.equals(appName);
+  }
+
+  /**
+   * Flags the shared default tenant once per context. Two applications that keep it consider each
+   * other "the same app", so a deployment sharing a Worker cluster processes one another's decisions
+   * and invalidations — and nothing else in the process indicates it.
+   */
+  @PostConstruct
+  void warnOnSharedDefaultName() {
+    if (isDefaultAppName()) {
+      log.warn(
+        "zeta.app-name is the shared default '{}': every application using it is one tenant and processes the " +
+          "others' HOT/COOL decisions and invalidations. Set a unique zeta.app-name per application.",
+        DEFAULT_APP_NAME
+      );
+    }
   }
 }

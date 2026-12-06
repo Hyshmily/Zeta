@@ -49,7 +49,7 @@ zeta:
 | `zeta.local.instance-id`                | `""`      | Instance identity used for session naming and default `node-id` derivation. When blank it is derived per application context as `<server.port / SERVER_PORT / instance>-<HOSTNAME / local>-<random 8 hex>`, so two instances on one host or two contexts in one JVM cannot collide. |
 | `zeta.local.node-id`                    | unset     | 10-bit version-stamp node id (`0..1023`). When unset it is the stable CRC32 of `instance-id`. In a multi-instance cluster assign a unique value per instance so two nodes cannot mint equal stamps in the same millisecond.                                                         |
 | `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`. How far a peer's version stamp may lead local physical time. A stamp past the bound does not raise the local logical clock (so one broken clock cannot poison the cluster), but its message is still applied; `0` accepts only stamps not later than local time.            |
-| `zeta.worker.enabled`                   | `false`   | `true` selects Worker-only mode: no L1 cache or App-side components are created, and `get()`/`put()` throw `ZetaModeException`.                                                                                                                                                     |
+| `zeta.worker.enabled`                   | `false`   | `true` selects Worker-only mode: the App-side beans — the `Zeta` facade, L1 cache, reporter and sync plane — are not registered at all, so a Worker application has no `Zeta` bean to inject.                                                                                       |
 | `zeta.worker-listener.enabled`          | `false`   | `true` makes the App consume Worker heartbeats and `HOT`/`COOL` decisions. **With a Worker cluster deployed and this off, the App cannot see Worker liveness and its reports are silently discarded.**                                                                              |
 | `zeta.monitor.redact-keys`              | `false`   | `true` renders business keys in the Actuator diagnostics endpoints as process-local HMAC tokens (`k#…(len=N)`) instead of verbatim. The token is stable within one process and cannot be reversed offline; the endpoints still need their own access control.                       |
 
@@ -408,10 +408,10 @@ A Worker-only process (`zeta.worker.enabled=true`) receives App reports, maintai
 
 **Deployment shapes**:
 
-| Shape       | `zeta.worker.enabled` | Components activated                                                                      |
-| ----------- | --------------------- | ----------------------------------------------------------------------------------------- |
-| App mode    | `false` (default)     | L1 cache, local TopK, reporter, sync plane, App Actuator endpoints                        |
-| Worker mode | `true`                | Only the Worker detection and broadcast plane (`get()`/`put()` throw `ZetaModeException`) |
+| Shape       | `zeta.worker.enabled` | Components activated                                                                                               |
+| ----------- | --------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| App mode    | `false` (default)     | L1 cache, local TopK, reporter, sync plane, App Actuator endpoints                                                 |
+| Worker mode | `true`                | Only the Worker detection and broadcast plane; the App-side beans (including the `Zeta` facade) are not registered |
 
 ```yaml
 zeta:
@@ -497,6 +497,8 @@ zeta:
         max-hot-broadcasts-per-second: 500
         max-cool-broadcasts-per-second: 500
 ```
+
+> **The default rule is not packaged in `application.yml`.** Spring merges configuration sources per leaf key, so a shipped `cool-qps`/`low-qps-for` would survive an operator's switch to `COOL_FOR_EXPIRE` and fail startup, and a container driven only by environment variables has no way to unset them. `WorkerDetectionDefaults` therefore injects `hot-qps: 1000` / `COOL_FOR_LOW_QPS` (`cool-qps: 100`, `low-qps-for: 30s`) as the lowest-precedence source **only when the deployment configures no `zeta.worker.detection.defaults.*` at all**. As soon as any of those keys is written — the complete rule, or a `COOL_FOR_EXPIRE` switch — the block is the operator's own and is validated exactly as written.
 
 | Property                                                      | Default                                        | Validation and notes                                                                                                                                                                                                         |
 | ------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

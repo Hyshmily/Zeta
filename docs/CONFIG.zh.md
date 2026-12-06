@@ -49,7 +49,7 @@ zeta:
 | `zeta.local.instance-id`                | `""`      | 实例标识，用于会话命名与默认 `node-id` 派生。留空时按应用上下文自动生成 `<server.port / SERVER_PORT / instance>-<HOSTNAME / local>-<8 位随机十六进制>`，避免同机多实例或同 JVM 多上下文冲突。 |
 | `zeta.local.node-id`                    | 未设置    | 10 位版本戳节点 ID（`0..1023`）。未设置时取 `instance-id` 的稳定 CRC32。多实例集群建议显式分配唯一值，避免同毫秒版本戳碰撞。                                                                  |
 | `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`。对端版本戳允许领先本地物理时间的最大毫秒数。超限版本戳不会抬高本地逻辑时钟（防止坏时钟污染全集群），但对应消息仍会正常应用；`0` 表示仅接受不晚于本地当前时间的戳。                    |
-| `zeta.worker.enabled`                   | `false`   | `true` 启用纯 Worker 模式：不创建 L1 缓存与本地组件，调用 `get()`/`put()` 将抛出 `ZetaModeException`。                                                                                        |
+| `zeta.worker.enabled`                   | `false`   | `true` 启用纯 Worker 模式：App 侧组件（`Zeta` 门面、L1 缓存、上报与同步平面）根本不会被注册，因此 Worker 应用中没有可注入的 `Zeta` Bean。                                                     |
 | `zeta.worker-listener.enabled`          | `false`   | `true` 使 App 接收 Worker 心跳与 `HOT`/`COOL` 决策。**若已部署 Worker 集群但未开启此项，App 无法感知 Worker 存活，上报会被静默丢弃。**                                                        |
 | `zeta.monitor.redact-keys`              | `false`   | `true` 时 Actuator 诊断端点将业务 Key 渲染为进程内 HMAC 令牌（`k#…(len=N)`），而非明文。令牌在单进程内稳定、无法离线反推；端点本身仍需独立的访问控制。                                        |
 
@@ -408,10 +408,10 @@ zeta:
 
 **部署形态对比**：
 
-| 部署形态    | `zeta.worker.enabled` | 激活组件                                                                |
-| ----------- | --------------------- | ----------------------------------------------------------------------- |
-| App 模式    | `false`（默认）       | L1 缓存、本地 TopK、上报器、同步平面、App Actuator 端点                 |
-| Worker 模式 | `true`                | 仅 Worker 检测与广播平面（调用 `get()`/`put()` 抛 `ZetaModeException`） |
+| 部署形态    | `zeta.worker.enabled` | 激活组件                                                     |
+| ----------- | --------------------- | ------------------------------------------------------------ |
+| App 模式    | `false`（默认）       | L1 缓存、本地 TopK、上报器、同步平面、App Actuator 端点      |
+| Worker 模式 | `true`                | 仅 Worker 检测与广播平面；App 侧组件（含 `Zeta` 门面）不注册 |
 
 ```yaml
 zeta:
@@ -497,6 +497,8 @@ zeta:
         max-hot-broadcasts-per-second: 500
         max-cool-broadcasts-per-second: 500
 ```
+
+> **默认规则不再写进 `application.yml`。** Spring 按叶子键合并配置源，内置的 `cool-qps`/`low-qps-for` 会在运维改用 `COOL_FOR_EXPIRE` 时继续生效并导致启动失败；只靠环境变量的容器也没有办法把它们“取消”。因此 `WorkerDetectionDefaults` 仅在部署侧**完全没有**配置任何 `zeta.worker.detection.defaults.*` 时，以最低优先级注入 `hot-qps: 1000` / `COOL_FOR_LOW_QPS`（`cool-qps: 100`、`low-qps-for: 30s`）。一旦配置了其中任意一个键——完整规则或切换为 `COOL_FOR_EXPIRE`——该块完全归运维所有，由校验器按原样判定。
 
 | 配置项                                                        | 默认值                                        | 校验与说明                                                                                                                                                    |
 | ------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |

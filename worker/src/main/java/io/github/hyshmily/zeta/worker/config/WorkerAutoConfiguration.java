@@ -598,8 +598,8 @@ public class WorkerAutoConfiguration {
    * <p>The node id is resolved once, in order: {@code zeta.worker.node-id}, {@code INSTANCE_ID}
    * (the deployment-supplied identity: Kubernetes downward API, Nomad meta, ...). Only when both are
    * blank does {@link NodeIdentity#resolve(String, Integer)} generate a random id; that path is
-   * logged at WARN because the default epoch file name and the report queue name would change on
-   * every restart.
+   * logged at WARN because the default epoch file name changes on every restart — epoch persistence
+   * resets, and the id Apps address this Worker by no longer matches their configuration.
    *
    * <p>A Worker reads no {@code zeta.local.*} identity: it serves applications, not an instance
    * (design decisions: scheduling).
@@ -616,8 +616,8 @@ public class WorkerAutoConfiguration {
     if (configured == null || configured.isBlank()) {
       log.warn(
         "Neither zeta.worker.node-id nor INSTANCE_ID is set: the Worker id is generated per start. " +
-          "Epoch persistence is lost and a new report queue is created on every restart; " +
-          "set zeta.worker.node-id (or INSTANCE_ID) to a stable value."
+          "Epoch persistence resets on every restart, and an App that lists this Worker by node id " +
+          "stops matching it; set zeta.worker.node-id (or INSTANCE_ID) to a stable value."
       );
     }
     NodeIdentity nodeIdentity = NodeIdentity.resolve(configured, null);
@@ -695,19 +695,33 @@ public class WorkerAutoConfiguration {
   /**
    * Builds the connect-time HOT snapshot a session receives when its downlink opens.
    *
+   * <p>The transport's frame limit is resolved here rather than read per send: a chunk that exceeds
+   * the peer's limit is refused with {@code RESOURCE_EXHAUSTED}, which resets the whole stream and
+   * reconnects into the same oversize snapshot.
+   *
    * @param registry      the authoritative HOT set
+   * @param broadcaster   the accepted-decision ledger that proves a HOT reached the wire
    * @param identity      this process's node id and epoch, stamped on every chunk
    * @param appProperties the tenant the snapshot is addressed to
+   * @param transport     the transport settings supplying the frame limit
    * @return a new {@link HotSnapshotPublisher}
    */
   @Bean
   @ConditionalOnMissingBean
   public HotSnapshotPublisher hotSnapshotPublisher(
     HotKeyRegistry registry,
+    WorkerBroadcaster broadcaster,
     WorkerIdentity identity,
-    ZetaAppProperties appProperties
+    ZetaAppProperties appProperties,
+    TransportProperties transport
   ) {
-    return new HotSnapshotPublisher(registry, identity, appProperties.getAppName());
+    return new HotSnapshotPublisher(
+      registry,
+      broadcaster,
+      identity,
+      appProperties.getAppName(),
+      transport.getMaxInboundMessageBytes()
+    );
   }
 
   /**

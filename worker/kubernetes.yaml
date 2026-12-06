@@ -46,6 +46,16 @@ data:
   # application.yml, so a rule change needs no image rebuild. After editing, run
   # `kubectl -n order rollout restart statefulset/zeta-worker`; Spring does not hot-reload it.
   application.yml: |
+    management:
+      endpoints:
+        web:
+          exposure:
+            # 与下方 NetworkPolicy 中 monitoring 命名空间抓取 8080 的规则对应。镜像内置的
+            # application.yml 只暴露 health，因此在这里显式加上 prometheus；不需要监控时可改回 health。
+            # Matches the 8080 scrape the NetworkPolicy below allows from the monitoring namespace.
+            # The packaged application.yml exposes health only, so prometheus is added here; put
+            # `health` back if no metrics are scraped.
+            include: health,prometheus
     zeta:
       worker:
         detection:

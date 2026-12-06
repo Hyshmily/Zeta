@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker;
 
 import io.github.hyshmily.zeta.autoconfigure.ZetaActuatorAutoConfiguration;
+import io.github.hyshmily.zeta.worker.config.WorkerDetectionDefaults;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
@@ -29,6 +30,9 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * <p>The App-only {@code /actuator/hotkey} and {@code /actuator/hotkeyring} endpoint
  * auto-configuration is excluded: this process exposes health and, only when an operator opts in,
  * the Worker's own detection view.
+ *
+ * <p>{@link WorkerDetectionDefaults} is registered here rather than declared as a bean: it decides
+ * whether the deployment configured a default rule while the environment is still being prepared.
  */
 @SpringBootApplication(exclude = ZetaActuatorAutoConfiguration.class)
 public class WorkerApplication {
@@ -39,6 +43,8 @@ public class WorkerApplication {
    * @param args command-line arguments
    */
   public static void main(String[] args) {
-    SpringApplication.run(WorkerApplication.class, args);
+    SpringApplication application = new SpringApplication(WorkerApplication.class);
+    application.addListeners(new WorkerDetectionDefaults());
+    application.run(args);
   }
 }
