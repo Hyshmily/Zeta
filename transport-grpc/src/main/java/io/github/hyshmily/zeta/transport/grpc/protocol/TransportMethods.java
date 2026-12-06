@@ -16,8 +16,8 @@
 package io.github.hyshmily.zeta.transport.grpc.protocol;
 
 import io.github.hyshmily.zeta.transport.wire.ByteReader;
-import io.github.hyshmily.zeta.transport.wire.ByteWriter;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.grpc.Context;
 import io.grpc.Drainable;
 import io.grpc.KnownLength;
 import io.grpc.Metadata;
@@ -39,10 +39,10 @@ import java.nio.charset.StandardCharsets;
  * and never inspects it, so all layout knowledge stays in
  * {@link io.github.hyshmily.zeta.transport.wire.WireCodec}.
  *
- * <p>Both directions name the tenant. The downlink carries it in the {@code Hello} message it sends;
- * the uplink carries it in the call metadata {@link #handshakeHeaders}, which the Worker reads in
- * {@code startCall} — before the first message is granted, so an App that names the wrong tenant is
- * refused without a frame ever being deframed for it.
+ * <p>Both RPCs authenticate in {@code startCall} through {@link #handshakeHeaders}: every request
+ * carries the tenant key and instance id in call metadata before the Worker grants or opens a
+ * stream, so an App that names the wrong tenant is refused without a frame or request payload
+ * ever being deframed for it.
  *
  * <p>The metadata values travel as {@code -bin} headers so any legal {@code zeta.app-name} — UTF-8,
  * spaces, punctuation — survives the wire unchanged.
@@ -50,12 +50,11 @@ import java.nio.charset.StandardCharsets;
 public final class TransportMethods {
 
   /**
-   * Fully-qualified gRPC service name. The {@code v6} segment makes a mixed-version peer fail with
-   * {@code UNIMPLEMENTED} instead of connecting and then feeding its frames to a decoder that reads
-   * a different layout, or to an endpoint that expects the uplink handshake; both ends of a
-   * deployment must carry the same service name.
+   * Fully-qualified gRPC service name. The {@code v7} segment isolates callers using the metadata
+   * handshake on both streams from peers on older contracts with {@code UNIMPLEMENTED}; both ends
+   * of a deployment must carry the same service name.
    */
-  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v6.Transport";
+  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v7.Transport";
 
   /** UTF-8 transport for the handshake metadata: a binary header carries the string as raw bytes. */
   private static final Metadata.BinaryMarshaller<String> UTF8 = new Metadata.BinaryMarshaller<>() {
@@ -76,8 +75,10 @@ public final class TransportMethods {
   /** The sender's instance id, as call metadata. */
   public static final Metadata.Key<String> INSTANCE_ID = Metadata.Key.of("x-zeta-instance-id-bin", UTF8);
 
-  /** Handshake ceiling: two short strings, so a larger message is a malformed peer. */
-  private static final int HELLO_MAX_BYTES = 4 * 1024;
+  /** Peer instance id bound by {@code TenantGate} in {@code startCall} for both RPCs. */
+  public static final Context.Key<String> PEER_INSTANCE_ID = Context.key("zeta-peer-instance-id");
+
+  private static final byte[] EMPTY_BYTES = new byte[0];
 
   /** One four-byte counter; any other length is a protocol error. */
   private static final int ACK_MAX_BYTES = Integer.BYTES;
@@ -96,11 +97,11 @@ public final class TransportMethods {
     .setResponseMarshaller(new AckMarshaller())
     .build();
 
-  /** Decisions and heartbeats travel Worker to App on this stream. */
-  public static final MethodDescriptor<Hello, WireFrame> DOWNLINK = MethodDescriptor.<Hello, WireFrame>newBuilder()
+  /** Decisions, heartbeats, sync relays and hot snapshots travel Worker to App on this stream. */
+  public static final MethodDescriptor<Empty, WireFrame> DOWNLINK = MethodDescriptor.<Empty, WireFrame>newBuilder()
     .setType(MethodDescriptor.MethodType.SERVER_STREAMING)
     .setFullMethodName(MethodDescriptor.generateFullMethodName(SERVICE, "Downlink"))
-    .setRequestMarshaller(new HelloMarshaller())
+    .setRequestMarshaller(EmptyMarshaller.INSTANCE)
     .setResponseMarshaller(new WireFrameMarshaller())
     .build();
 
@@ -109,8 +110,8 @@ public final class TransportMethods {
   /**
    * Builds the metadata every call this App opens carries: the tenant and the instance id.
    *
-   * <p>The Worker reads it in {@code startCall} for the uplink; the downlink repeats the same two
-   * values in its {@code Hello} message, which is the one message that names the session.
+   * <p>The Worker validates both headers in {@code startCall} on both {@link #UPLINK} and
+   * {@link #DOWNLINK} before admitting the call.
    *
    * @param appName    the tenant key this App serves
    * @param instanceId this App instance's stable id
@@ -123,13 +124,10 @@ public final class TransportMethods {
     return headers;
   }
 
-  /**
-   * The downlink handshake: which tenant, and which App instance within it.
-   *
-   * @param appName    the tenant key; the Worker fan-out is scoped to it
-   * @param instanceId this App instance's stable id, unique per process
-   */
-  public record Hello(String appName, String instanceId) {}
+  /** Zero-byte request sentinel for the server-streaming downlink. */
+  public enum Empty {
+    INSTANCE,
+  }
 
   /**
    * The uplink summary returned when the client closes its stream.
@@ -154,26 +152,25 @@ public final class TransportMethods {
     }
   }
 
-  /** Binary marshaller for the small handshake message. */
-  private static final class HelloMarshaller implements MethodDescriptor.Marshaller<Hello> {
+  /** Zero-byte marshaller for the downlink request sentinel. */
+  private enum EmptyMarshaller implements MethodDescriptor.Marshaller<Empty> {
+    INSTANCE;
 
     @Override
-    public InputStream stream(Hello value) {
-      ByteWriter writer = new ByteWriter(64);
-      writer.writeString(value.appName());
-      writer.writeString(value.instanceId());
-      return new BytesInputStream(writer.toByteArray());
+    public InputStream stream(Empty value) {
+      return new BytesInputStream(EMPTY_BYTES);
     }
 
     @Override
-    public Hello parse(InputStream stream) {
-      byte[] bytes = readBytes(stream, HELLO_MAX_BYTES);
-      ByteReader reader = new ByteReader(bytes, 0);
-      Hello hello = new Hello(reader.readString(), reader.readString());
-      if (reader.remaining() != 0) {
-        throw new IllegalArgumentException("Trailing bytes in Hello message");
+    public Empty parse(InputStream stream) {
+      try {
+        if (stream.read() != -1) {
+          throw new IllegalArgumentException("Unexpected payload in Empty message");
+        }
+        return Empty.INSTANCE;
+      } catch (IOException e) {
+        throw new UncheckedIOException("Cannot read a transport message", e);
       }
-      return hello;
     }
   }
 
@@ -182,9 +179,8 @@ public final class TransportMethods {
 
     @Override
     public InputStream stream(Ack value) {
-      ByteWriter writer = new ByteWriter(Integer.BYTES);
-      writer.writeInt(value.accepted());
-      return new BytesInputStream(writer.toByteArray());
+      int n = value.accepted();
+      return new BytesInputStream(new byte[] { (byte) (n >>> 24), (byte) (n >>> 16), (byte) (n >>> 8), (byte) n });
     }
 
     @Override

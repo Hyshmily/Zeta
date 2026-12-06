@@ -19,27 +19,28 @@ import io.github.hyshmily.zeta.reporting.ReportMessage;
 import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.util.Internal;
-import java.util.Map;
+import java.util.function.Function;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Stream implementation of the report channel: one connection per Worker, addressed by the Worker
  * node id the ring already routes on.
  *
- * <p>A refused send is reported by throwing, which the reporter counts as a failed batch — the
- * counts are not retried, because a stale window is worse than a missing one.
+ * <p>A refused send returns {@code false}, which the reporter counts as a failed batch — the counts
+ * are not retried, because a stale window is worse than a missing one.
  */
 @Internal
 public final class GrpcReportSink implements ReportSink {
 
-  private final Map<String, GrpcTransport> transports;
+  private final Function<String, @Nullable GrpcTransport> lookup;
 
   /**
    * Creates the sink.
    *
-   * @param transports the live connection of each Worker node, keyed by node id
+   * @param lookup returns the live transport for a Worker node id, or {@code null} when absent
    */
-  public GrpcReportSink(Map<String, GrpcTransport> transports) {
-    this.transports = transports;
+  public GrpcReportSink(Function<String, @Nullable GrpcTransport> lookup) {
+    this.lookup = lookup;
   }
 
   /**
@@ -50,17 +51,12 @@ public final class GrpcReportSink implements ReportSink {
    *
    * @param workerNodeId the target Worker's node id
    * @param message      the batch
-   * @throws IllegalStateException when this App has no connection to that Worker, or the stream
-   *                               refused the frame
+   * @return {@code true} when handed to the stream, {@code false} when no link exists or the
+   *         stream refused the report
    */
   @Override
-  public void publish(String workerNodeId, ReportMessage message) {
-    GrpcTransport transport = transports.get(workerNodeId);
-    if (transport == null) {
-      throw new IllegalStateException("no stream to Worker '" + workerNodeId + "'");
-    }
-    if (!transport.isReady() || !transport.send(WireCodec.encodeReport(message))) {
-      throw new IllegalStateException("stream to Worker '" + workerNodeId + "' refused the report");
-    }
+  public boolean publish(String workerNodeId, ReportMessage message) {
+    GrpcTransport transport = lookup.apply(workerNodeId);
+    return transport != null && transport.send(() -> WireCodec.encodeReport(message));
   }
 }

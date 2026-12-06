@@ -53,7 +53,7 @@ class CacheSyncPublisherTest {
     assertThat(sent).hasSize(3);
     int decoded = 0;
     for (WireFrame frame : sent) {
-      WireCodec.ParsedSyncBatch batch = RecordingSyncSink.decode(frame).batch();
+      WireCodec.BatchSync batch = (WireCodec.BatchSync) RecordingSyncSink.decode(frame);
       assertThat(batch).isNotNull();
       assertThat(batch.entries()).hasSizeLessThanOrEqualTo(SyncEntry.MAX_BATCH_ENTRIES);
       decoded += batch.entries().size();
@@ -68,7 +68,7 @@ class CacheSyncPublisherTest {
     );
 
     assertThat(sink.sent()).hasSize(1);
-    WireCodec.ParsedSyncBatch batch = RecordingSyncSink.decode(sink.only()).batch();
+    WireCodec.BatchSync batch = (WireCodec.BatchSync) RecordingSyncSink.decode(sink.only());
     assertThat(batch).isNotNull();
     assertThat(batch.entries()).extracting(SyncEvent::key).containsExactly("kept");
   }

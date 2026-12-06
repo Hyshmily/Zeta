@@ -31,6 +31,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -82,7 +83,6 @@ public final class GrpcTransport implements AutoCloseable {
   private final AtomicInteger attempt = new AtomicInteger();
   private final ScheduledExecutorService reconnector;
   private final Object uplinkLock = new Object();
-  private final TransportMethods.Hello hello;
   private final Consumer<WireFrame> listener;
   private final boolean ownsReconnector;
   /** The peer's inbound frame limit: a larger frame is refused here instead of resetting the stream. */
@@ -99,29 +99,29 @@ public final class GrpcTransport implements AutoCloseable {
   private volatile int generation;
 
   @GuardedBy("uplinkLock")
-  private @Nullable ClientCall<TransportMethods.Hello, WireFrame> downlinkCall;
+  private @Nullable ScheduledFuture<?> reconnectFuture;
 
   @GuardedBy("uplinkLock")
   private @Nullable ClientCall<WireFrame, TransportMethods.Ack> uplinkCall;
+
+  @GuardedBy("uplinkLock")
+  private @Nullable ClientCall<TransportMethods.Empty, WireFrame> downlinkCall;
 
   /**
    * Creates a transport over an existing channel; the channel is owned by the caller.
    *
    * @param channel            the channel to the Worker
-   * @param hello              the downlink handshake
    * @param listener           receives every downlink frame
    * @param sharedReconnector  the links' shared reconnect scheduler, or {@code null} to own one
    * @param maxFrameBytes      the largest frame the peer accepts on the uplink
    */
   GrpcTransport(
     Channel channel,
-    TransportMethods.Hello hello,
     Consumer<WireFrame> listener,
     @Nullable ScheduledExecutorService sharedReconnector,
     int maxFrameBytes
   ) {
     this.channel = channel;
-    this.hello = hello;
     this.listener = listener;
     this.maxFrameBytes = maxFrameBytes;
     if (sharedReconnector != null) {
@@ -134,64 +134,28 @@ public final class GrpcTransport implements AutoCloseable {
   }
 
   /**
-   * Opens a plaintext channel to a Worker with the default tuning and starts the downlink.
-   *
-   * @param host     the Worker host
-   * @param port     the Worker stream port
-   * @param hello    the downlink handshake
-   * @param listener receives every downlink frame
-   * @return a connected transport
-   */
-  public static GrpcTransport connect(
-    String host,
-    int port,
-    TransportMethods.Hello hello,
-    Consumer<WireFrame> listener
-  ) {
-    return connect(host, port, hello, listener, TransportTuning.defaults(), null, null);
-  }
-
-  /**
-   * Opens a plaintext channel to a Worker and immediately starts the downlink.
+   * Opens a plaintext channel to a Worker and starts both streams.
    *
    * <p>The keep-alive values must match what the Worker permits: a ping faster than its
    * {@code permitKeepAliveTime} is answered with {@code GOAWAY too_many_pings}, which would churn
    * the very connections the keep-alive exists to protect. The flow-control window bounds the
    * decisions buffered on this side before the listener runs.
    *
-   * @param host     the Worker host
-   * @param port     the Worker stream port
-   * @param hello    the downlink handshake
-   * @param listener receives every downlink frame
-   * @param tuning   the resolved stream tuning
+   * @param host         the Worker host
+   * @param port         the Worker stream port
+   * @param appName      the tenant key sent in call metadata
+   * @param instanceId   this App instance's stable id sent in call metadata
+   * @param listener     receives every downlink frame
+   * @param tuning       the resolved stream tuning
+   * @param reconnector  the links' shared scheduler, or {@code null} to own one
+   * @param callExecutor the links' bounded callback executor, or {@code null} for gRPC's default
    * @return a connected transport
    */
   public static GrpcTransport connect(
     String host,
     int port,
-    TransportMethods.Hello hello,
-    Consumer<WireFrame> listener,
-    TransportTuning tuning
-  ) {
-    return connect(host, port, hello, listener, tuning, null, null);
-  }
-
-  /**
-   * Opens a plaintext channel that schedules its reconnects on the shared links scheduler.
-   *
-   * @param host       the Worker host
-   * @param port       the Worker stream port
-   * @param hello      the downlink handshake
-   * @param listener   receives every downlink frame
-   * @param tuning      the resolved stream tuning
-   * @param reconnector the links' shared scheduler, or {@code null} to own one
-   * @param callExecutor the links' bounded callback executor, or {@code null} for gRPC's default
-   * @return a connected transport
-   */
-  static GrpcTransport connect(
-    String host,
-    int port,
-    TransportMethods.Hello hello,
+    String appName,
+    String instanceId,
     Consumer<WireFrame> listener,
     TransportTuning tuning,
     @Nullable ScheduledExecutorService reconnector,
@@ -205,19 +169,15 @@ public final class GrpcTransport implements AutoCloseable {
       .keepAliveTime(tuning.keepAliveMillis(), TimeUnit.MILLISECONDS)
       .keepAliveTimeout(tuning.keepAliveTimeoutMillis(), TimeUnit.MILLISECONDS)
       .keepAliveWithoutCalls(tuning.keepAliveWithoutCalls())
-      // Names this instance on every call; the Worker gates the uplink on it before it reads a frame.
-      .intercept(
-        MetadataUtils.newAttachHeadersInterceptor(
-          TransportMethods.handshakeHeaders(hello.appName(), hello.instanceId())
-        )
-      );
+      // Names this instance on every call; TenantGate validates both streams on it in startCall.
+      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(appName, instanceId)));
     if (callExecutor != null) {
       // One bounded executor serves every link: gRPC's default is a shared unbounded cached pool,
       // which turns a decision/sync burst into one thread per callback.
       builder.executor(callExecutor);
     }
     ManagedChannel channel = builder.build();
-    GrpcTransport transport = new GrpcTransport(channel, hello, listener, reconnector, tuning.maxInboundMessageBytes());
+    GrpcTransport transport = new GrpcTransport(channel, listener, reconnector, tuning.maxInboundMessageBytes());
     try {
       transport.open();
     } catch (RuntimeException | Error e) {
@@ -262,7 +222,7 @@ public final class GrpcTransport implements AutoCloseable {
     cancelQuietly(previousDownlink);
 
     ClientCall<WireFrame, TransportMethods.Ack> newUplinkCall = null;
-    ClientCall<TransportMethods.Hello, WireFrame> newDownlinkCall = null;
+    ClientCall<TransportMethods.Empty, WireFrame> newDownlinkCall = null;
     boolean published = false;
     try {
       newUplinkCall = channel.newCall(TransportMethods.UPLINK, CallOptions.DEFAULT);
@@ -292,7 +252,7 @@ public final class GrpcTransport implements AutoCloseable {
       newDownlinkCall = channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT);
       ClientCalls.asyncServerStreamingCall(
         newDownlinkCall,
-        hello,
+        TransportMethods.Empty.INSTANCE,
         new StreamObserver<>() {
           @Override
           public void onNext(WireFrame frame) {
@@ -361,11 +321,21 @@ public final class GrpcTransport implements AutoCloseable {
    *         closed flow-control window, or a frame over the peer's inbound limit)
    */
   public boolean send(WireFrame frame) {
-    if (!isReady()) {
-      // One entry check, before the write lock: a closed transport, an unconnected channel and a
-      // window the peer has not reopened all refuse the frame here.
-      return false;
-    }
+    return isReady() && sendFrame(frame);
+  }
+
+  /**
+   * Encodes and sends one frame only when the uplink is ready, avoiding encoding cost under
+   * backpressure or while disconnected.
+   *
+   * @param encoder produces the frame only after readiness is confirmed
+   * @return {@code true} when handed to the stream, {@code false} when refused
+   */
+  public boolean send(Supplier<WireFrame> encoder) {
+    return isReady() && sendFrame(encoder.get());
+  }
+
+  private boolean sendFrame(WireFrame frame) {
     if (frame.size() > maxFrameBytes) {
       // Both ends read the same max-inbound-message-bytes. A larger frame makes the peer reset this
       // stream with RESOURCE_EXHAUSTED, and a failed half cancels its sibling on this side, so one
@@ -454,21 +424,27 @@ public final class GrpcTransport implements AutoCloseable {
    * that never connected waits out its grace period for a stream that has nowhere to go.
    */
   void beginClose() {
+    ScheduledFuture<?> pendingReconnect;
     ClientCallStreamObserver<WireFrame> stream;
-    ClientCall<TransportMethods.Hello, WireFrame> downlink;
     ClientCall<WireFrame, TransportMethods.Ack> uplinkCall;
+    ClientCall<TransportMethods.Empty, WireFrame> downlink;
     synchronized (uplinkLock) {
       if (closed) {
         return;
       }
       closed = true;
       generation++;
+      pendingReconnect = reconnectFuture;
+      reconnectFuture = null;
       stream = uplink;
       uplink = null;
       uplinkCall = this.uplinkCall;
       downlink = downlinkCall;
       this.uplinkCall = null;
       downlinkCall = null;
+    }
+    if (pendingReconnect != null) {
+      pendingReconnect.cancel(false);
     }
     if (ownsReconnector) {
       reconnector.shutdownNow();
@@ -547,10 +523,15 @@ public final class GrpcTransport implements AutoCloseable {
     if (closed || !reconnecting.compareAndSet(false, true)) {
       return;
     }
+    AtomicBoolean executed = new AtomicBoolean();
     long delay = backoff(attempt.getAndIncrement());
     try {
-      reconnector.schedule(
+      ScheduledFuture<?> future = reconnector.schedule(
         () -> {
+          executed.set(true);
+          synchronized (uplinkLock) {
+            reconnectFuture = null;
+          }
           reconnecting.set(false);
           if (closed) {
             return;
@@ -574,6 +555,16 @@ public final class GrpcTransport implements AutoCloseable {
         delay,
         TimeUnit.MILLISECONDS
       );
+      boolean cancelNow;
+      synchronized (uplinkLock) {
+        cancelNow = closed;
+        if (!cancelNow && !executed.get()) {
+          reconnectFuture = future;
+        }
+      }
+      if (cancelNow) {
+        future.cancel(false);
+      }
     } catch (RejectedExecutionException e) {
       // The shared scheduler was shut down by a concurrent close; the transport is going away.
       reconnecting.set(false);
@@ -606,6 +597,7 @@ public final class GrpcTransport implements AutoCloseable {
     Status.Code code = Status.fromThrowable(failure).getCode();
     boolean persistent =
       code == Status.Code.PERMISSION_DENIED ||
+      code == Status.Code.INVALID_ARGUMENT ||
       code == Status.Code.UNIMPLEMENTED ||
       code == Status.Code.RESOURCE_EXHAUSTED;
     if (persistent) {

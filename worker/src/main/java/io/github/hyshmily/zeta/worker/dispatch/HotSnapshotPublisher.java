@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.dispatch;
 
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.wire.ByteWriter;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
@@ -24,7 +25,6 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -119,7 +119,8 @@ public final class HotSnapshotPublisher {
     this.broadcaster = broadcaster;
     this.identity = identity;
     this.appName = appName;
-    long headerBytes = FRAME_HEADER_BYTES + utf8Bytes(appName) + utf8Bytes(identity.nodeId());
+    long headerBytes =
+      FRAME_HEADER_BYTES + (long) ByteWriter.utf8Length(appName) + ByteWriter.utf8Length(identity.nodeId());
     this.chunkBudget = Math.min(CHUNK_BYTES, maxInboundMessageBytes) - headerBytes;
     if (chunkBudget <= 0L) {
       log.warn(
@@ -154,41 +155,39 @@ public final class HotSnapshotPublisher {
         // The decision is queued or was rolled back: a lease granted here would never be cooled.
         continue;
       }
-      // The wire writes UTF-8 bytes, so a non-ASCII char can cost three bytes on the wire. The
-      // estimate must follow the encoded size, not the UTF-16 length, or a chunk of CJK keys can
-      // exceed the transport's frame budget by almost 3x.
-      long cost = 3L * key.length() + ENTRY_OVERHEAD_BYTES;
+      long cost = (long) ByteWriter.utf8Length(key) + ENTRY_OVERHEAD_BYTES;
       if (cost > chunkBudget) {
-        // The bound is only an upper estimate; measure the real encoding before dropping the key.
-        cost = key.getBytes(StandardCharsets.UTF_8).length + (long) ENTRY_OVERHEAD_BYTES;
-        if (cost > chunkBudget) {
-          log.warn(
-            "Skipping a hot key of {} chars: its {} encoded bytes cannot fit the {} byte snapshot chunk budget",
-            key.length(),
-            cost,
-            chunkBudget
-          );
-          continue;
-        }
+        log.warn(
+          "Skipping a hot key of {} chars: its {} encoded bytes cannot fit the {} byte snapshot chunk budget",
+          key.length(),
+          cost,
+          chunkBudget
+        );
+        continue;
       }
       if (!chunk.isEmpty() && chunkBytes + cost > chunkBudget) {
-        if (!send(target, frame(snapshotId, fenceVersion, chunkIndex++, false, chunk))) {
+        if (!send(target, frame(snapshotId, fenceVersion, chunkIndex, false, chunk))) {
+          log.warn(
+            "Aborted HOT snapshot {} at chunk {}: session outbound queue refused the frame",
+            snapshotId,
+            chunkIndex
+          );
           return;
         }
+        chunkIndex++;
         chunk = new ArrayList<>();
         chunkBytes = 0L;
       }
       chunk.add(new HotSnapshot.Entry(key, version));
       chunkBytes += cost;
     }
-    send(target, frame(snapshotId, fenceVersion, chunkIndex, true, chunk));
-  }
-
-  /**
-   * @return the UTF-8 length of a text, {@code 0} for a blank one
-   */
-  private static int utf8Bytes(String value) {
-    return value.getBytes(StandardCharsets.UTF_8).length;
+    if (!send(target, frame(snapshotId, fenceVersion, chunkIndex, true, chunk))) {
+      log.warn(
+        "Aborted HOT snapshot {} at final chunk {}: session outbound queue refused the frame",
+        snapshotId,
+        chunkIndex
+      );
+    }
   }
 
   /**

@@ -23,18 +23,19 @@ import io.github.hyshmily.zeta.util.Internal;
  * the same application.
  *
  * <p>The publisher owns the operation, the version and the body, and hands over a finished frame; an
- * implementation owns only the cluster-wide fan-out. Fan-out is best-effort: a failure is reported
- * by throwing, and the publisher counts it and lets the peers converge through their own hard TTL
- * rather than retrying here.
+ * implementation owns only the cluster-wide fan-out. Fan-out is best-effort: when every Worker stream
+ * refuses the frame this method returns {@code 0}, and the publisher counts it and lets the peers
+ * converge through their own hard TTL rather than retrying here.
  */
 @Internal
+@FunctionalInterface
 public interface SyncSink {
   /**
    * Publishes one sync frame to every peer of this application, including this instance when the
    * transport echoes the sender.
    *
    * @param frame the encoded frame, never {@code null}
-   * @throws RuntimeException when the frame could not be handed to the transport
+   * @return the number of Worker streams that accepted the frame; {@code 0} when none accepted it
    */
-  void send(WireFrame frame);
+  int send(WireFrame frame);
 }

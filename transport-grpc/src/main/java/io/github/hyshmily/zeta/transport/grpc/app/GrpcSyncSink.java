@@ -64,14 +64,14 @@ public final class GrpcSyncSink implements SyncSink {
    * contract — the sync plane is at-most-once.
    *
    * @param frame the encoded sync frame
-   * @throws IllegalStateException when no Worker accepted the frame
+   * @return the number of Worker streams that accepted the frame; {@code 0} when none accepted it
    */
   @Override
-  public void send(WireFrame frame) {
+  public int send(WireFrame frame) {
     GrpcTransport[] current = transports.get();
     int size = current.length;
     if (size == 0) {
-      throw new IllegalStateException("no Worker accepted the sync frame");
+      return 0;
     }
 
     int wanted = Math.min(targets, size);
@@ -79,11 +79,9 @@ public final class GrpcSyncSink implements SyncSink {
     int accepted = 0;
     for (int i = 0; i < size; i++) {
       if (current[(start + i) % size].send(frame) && ++accepted >= wanted) {
-        return;
+        return accepted;
       }
     }
-    if (accepted == 0) {
-      throw new IllegalStateException("no Worker accepted the sync frame");
-    }
+    return accepted;
   }
 }

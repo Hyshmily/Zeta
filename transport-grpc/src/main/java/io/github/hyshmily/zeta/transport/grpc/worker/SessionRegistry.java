@@ -16,7 +16,7 @@
 package io.github.hyshmily.zeta.transport.grpc.worker;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.stub.ServerCallStreamObserver;
 import java.util.ArrayDeque;
@@ -72,7 +72,6 @@ public final class SessionRegistry {
 
   private final AtomicLong dropped = new AtomicLong();
   private final AtomicLong opened = new AtomicLong();
-  private final AtomicLong closed = new AtomicLong();
 
   /** The live sessions as of the last change; replaced, never mutated, so a broadcast is lock-free. */
   private volatile Session[] snapshot = EMPTY;
@@ -89,20 +88,20 @@ public final class SessionRegistry {
    *
    * <p>Publication and the counters are serialized by the session's own monitor, which
    * {@link Session#close()} also takes: a cancel either lands before registration — the session is
-   * skipped and counted as neither opened nor closed — or after it, where the close hook sees
-   * {@code registered} and removes it. A closed registry refuses the session instead of indexing a
-   * stream nobody will ever complete.
+   * skipped and not counted as opened — or after it, where the close hook sees {@code registered}
+   * and removes it. A closed registry refuses the session instead of indexing a stream nobody will
+   * ever complete.
    *
-   * @param hello        the handshake naming the tenant and instance
-   * @param observer     the downlink response stream
-   * @param greeting     the frame this peer must receive first, or {@code null} for none
-   * @param capacity     the per-session outbound frame capacity
-   * @param byteCapacity the per-session outbound payload-byte capacity
+   * @param instanceId    this App instance's validated id
+   * @param observer      the downlink response stream
+   * @param greeting      the frame this peer must receive first, or {@code null} for none
+   * @param capacity      the per-session outbound frame capacity
+   * @param byteCapacity  the per-session outbound payload-byte capacity
    * @param drainExecutor runs the drain of a session with a backlog; must not be {@code null}
    * @return the session, already closed when the registry refused it
    */
   public Session open(
-    TransportMethods.Hello hello,
+    String instanceId,
     ServerCallStreamObserver<WireFrame> observer,
     @Nullable WireFrame greeting,
     int capacity,
@@ -110,7 +109,7 @@ public final class SessionRegistry {
     Executor drainExecutor
   ) {
     Session session = new Session(
-      hello.instanceId(),
+      instanceId,
       observer,
       greeting,
       capacity,
@@ -186,6 +185,22 @@ public final class SessionRegistry {
     return accepted;
   }
 
+  /**
+   * Returns a single-session {@link FrameSender} whose drops are charged to {@link #dropped()}.
+   *
+   * @param session the target downlink session
+   * @return sender targeting {@code session}
+   */
+  public FrameSender senderFor(Session session) {
+    return frame -> {
+      if (session.offer(frame)) {
+        return 1;
+      }
+      dropped.incrementAndGet();
+      return 0;
+    };
+  }
+
   /** Returns the live session count. */
   public int size() {
     return snapshot.length;
@@ -199,11 +214,6 @@ public final class SessionRegistry {
   /** Returns the cumulative sessions registered since startup. */
   public long opened() {
     return opened.get();
-  }
-
-  /** Returns the cumulative sessions closed since startup. */
-  public long closed() {
-    return closed.get();
   }
 
   /**
@@ -229,8 +239,8 @@ public final class SessionRegistry {
   }
 
   /**
-   * Deregisters one closed session and counts it. The identity check is what keeps a displaced
-   * session's late close from removing the session that replaced it under the same instance id.
+   * Deregisters one closed session. The identity check is what keeps a displaced session's late
+   * close from removing the session that replaced it under the same instance id.
    */
   private void onClosed(Session session) {
     registryLock.lock();
@@ -241,10 +251,6 @@ public final class SessionRegistry {
       }
     } finally {
       registryLock.unlock();
-    }
-    // A session cancelled before it was published was never counted as opened.
-    if (session.registered) {
-      closed.incrementAndGet();
     }
   }
 
@@ -409,11 +415,9 @@ public final class SessionRegistry {
      * recovering peer from blocking {@code broadcast} for the length of its backlog.
      *
      * @param budget frames this pass may write before yielding
-     * @return whether this pass wrote at least one frame
      */
-    boolean drain(int budget) {
+    void drain(int budget) {
       int remaining = budget;
-      boolean wrote = false;
       for (;;) {
         WireFrame next;
         boolean close = false;
@@ -429,29 +433,28 @@ public final class SessionRegistry {
             next = pollLocked();
             if (next == null) {
               draining = false;
-              return wrote;
+              return;
             }
           }
         }
 
         if (close) {
           finishClose();
-          return wrote;
+          return;
         }
 
         if (next == null) {
-          return wrote;
+          return;
         }
         remaining--;
         if (!write(next)) {
           closeAndReleaseToken();
-          return wrote;
+          return;
         }
 
-        wrote = true;
         if (remaining <= 0) {
           releaseAfterWrite();
-          return wrote;
+          return;
         }
       }
     }
@@ -606,12 +609,12 @@ public final class SessionRegistry {
     }
 
     /** Returns the frames still queued for this session across both queues. */
-    public synchronized int pending() {
+    synchronized int pending() {
       return controlPending.size() + syncPending.size();
     }
 
     /** Returns the payload bytes still queued for the sync plane. */
-    public synchronized long pendingBytes() {
+    synchronized long pendingBytes() {
       return syncPendingBytes;
     }
 

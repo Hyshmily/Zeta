@@ -27,12 +27,13 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Tests the diff the discovery loop performs, against real loopback streams: a new Worker gets a
- * stream, a removed Worker loses its stream promptly, and a transient empty answer keeps every live
- * stream untouched.
+ * stream, a removed Worker loses it promptly and its health record is dropped, and a transient empty
+ * answer keeps every live stream untouched.
  */
 class GrpcAppLinksTest {
 
   private final List<GrpcWorkerServer> servers = new CopyOnWriteArrayList<>();
+  private final List<String> removedNodes = new CopyOnWriteArrayList<>();
   private GrpcAppLinks links;
 
   @AfterEach
@@ -50,26 +51,29 @@ class GrpcAppLinksTest {
 
     ScriptedDiscovery discovery = new ScriptedDiscovery();
     discovery.endpoints = List.of(endpoint(first, "zeta-worker-0"));
-    links = GrpcAppLinks.open("app-1", identity(), discovery, frame -> {}, TransportTuning.defaults());
-    assertThat(links.byNodeId()).containsOnlyKeys("zeta-worker-0");
+    links = links(discovery);
+    assertThat(links.transport("zeta-worker-0")).isNotNull();
     assertThat(links.snapshot()).hasSize(1);
 
     // Scale out: the second Worker appears in the discovery.
     discovery.endpoints = List.of(endpoint(first, "zeta-worker-0"), endpoint(second, "zeta-worker-1"));
     links.refresh();
-    assertThat(links.byNodeId()).containsOnlyKeys("zeta-worker-0", "zeta-worker-1");
+    assertThat(links.transport("zeta-worker-0")).isNotNull();
+    assertThat(links.transport("zeta-worker-1")).isNotNull();
     assertThat(links.snapshot()).hasSize(2);
-    await(() -> links.anyConnected());
+    await(() -> links.transport("zeta-worker-1").isConnected());
     await(() -> first.sessions().size() == 1);
     await(() -> second.sessions().size() == 1);
 
     // Scale in: the first Worker disappears from the discovery.
     discovery.endpoints = List.of(endpoint(second, "zeta-worker-1"));
     links.refresh();
-    assertThat(links.byNodeId()).containsOnlyKeys("zeta-worker-1");
+    assertThat(links.transport("zeta-worker-0")).isNull();
+    assertThat(links.transport("zeta-worker-1")).isNotNull();
     assertThat(links.snapshot()).hasSize(1);
     // The closed stream deregisters its session on the Worker side.
     await(() -> first.sessions().size() == 0);
+    assertThat(removedNodes).containsExactly("zeta-worker-0");
   }
 
   @Test
@@ -77,22 +81,33 @@ class GrpcAppLinksTest {
     GrpcWorkerServer server = start();
     ScriptedDiscovery discovery = new ScriptedDiscovery();
     discovery.endpoints = List.of(endpoint(server, "zeta-worker-0"));
-    links = GrpcAppLinks.open("app-1", identity(), discovery, frame -> {}, TransportTuning.defaults());
+    links = links(discovery);
 
     discovery.endpoints = List.of();
     links.refresh();
 
-    assertThat(links.byNodeId()).containsOnlyKeys("zeta-worker-0");
+    assertThat(links.transport("zeta-worker-0")).isNotNull();
     assertThat(links.snapshot()).hasSize(1);
-    await(() -> links.anyConnected());
+    await(() -> links.transport("zeta-worker-0").isConnected());
+    assertThat(removedNodes).isEmpty();
+  }
+
+  private GrpcAppLinks links(ScriptedDiscovery discovery) {
+    GrpcAppLinks created = GrpcAppLinks.create(
+      "app-1",
+      identity(),
+      discovery,
+      frame -> {},
+      tuning(),
+      0L,
+      removedNodes::add
+    );
+    created.start();
+    return created;
   }
 
   private GrpcWorkerServer start() {
-    GrpcWorkerServer server = new GrpcWorkerServer(
-      0,
-      TransportTuning.defaults().withFrameLimits(1024 * 1024, 64),
-      "app-1"
-    );
+    GrpcWorkerServer server = new GrpcWorkerServer(0, tuning(), "app-1");
     try {
       server.start();
     } catch (Exception e) {
@@ -100,6 +115,10 @@ class GrpcAppLinksTest {
     }
     servers.add(server);
     return server;
+  }
+
+  private static TransportTuning tuning() {
+    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
   }
 
   private static WorkerEndpoint endpoint(GrpcWorkerServer server, String nodeId) {

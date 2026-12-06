@@ -30,6 +30,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -72,6 +73,7 @@ public class CacheSyncListener {
   private final AppIsolationFilter isolation;
   private final @Nullable StampClock stampClock;
   private final KeyDispatcher<SyncEvent> dispatcher;
+  private final Predicate<@Nullable String> syncTenant;
 
   private final LongAdder nodeIdCollisions = new LongAdder();
   private final LongAdder syncDispatchRejections = new LongAdder();
@@ -110,6 +112,7 @@ public class CacheSyncListener {
     this.identity = identity;
     this.stampClock = stampClock;
     this.isolation = new AppIsolationFilter(appName);
+    this.syncTenant = isolation.acceptor(log, "sync message");
     this.dispatcher = new KeyDispatcher<>(
       scheduler,
       "cache-sync",
@@ -140,29 +143,22 @@ public class CacheSyncListener {
    * @param frame the received frame, never {@code null}
    */
   public void onFrame(WireFrame frame) {
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(
-      frame,
-      app -> !isolation.dropIfForeign(app, log, "sync message"),
-      identity.instanceId()
-    );
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, syncTenant, identity.instanceId());
     if (decoded == null) {
       return;
     }
     detectNodeIdCollision(decoded.originNodeId(), decoded.originInstance());
-    if (decoded.batch() != null) {
-      processBatchInvalidate(decoded.batch());
-      return;
+    if (decoded instanceof WireCodec.BatchSync batch) {
+      processBatchInvalidate(batch);
+    } else if (decoded instanceof WireCodec.SingleSync single) {
+      SyncEvent event = single.event();
+      // Merge the peer stamp on the consumer thread; a stamp rejected by anti-drift is
+      // re-allocated later on the ordered dispatcher instead of here.
+      if (stampClock != null) {
+        stampClock.observe(event.version());
+      }
+      submit(event, frame.size());
     }
-    SyncEvent event = Objects.requireNonNull(
-      decoded.single(),
-      "a decoded sync frame carries either a batch or a single event"
-    );
-    // Merge the peer stamp on the consumer thread; a stamp rejected by anti-drift is
-    // re-allocated later on the ordered dispatcher instead of here.
-    if (stampClock != null) {
-      stampClock.observe(event.version());
-    }
-    submit(event, frame.size());
   }
 
   /** Returns the cumulative count of foreign-application sync messages dropped since startup. */
@@ -191,7 +187,7 @@ public class CacheSyncListener {
    *
    * @param batch the decoded batch, never {@code null}
    */
-  private void processBatchInvalidate(WireCodec.ParsedSyncBatch batch) {
+  private void processBatchInvalidate(WireCodec.BatchSync batch) {
     if (stampClock != null && !stampClock.observe(batch.maxVersion())) {
       // Frame max was rejected by anti-drift and does not cover individual entries; probe each one.
       for (SyncEvent entry : batch.entries()) {

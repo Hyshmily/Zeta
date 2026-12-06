@@ -173,6 +173,35 @@ public final class ByteWriter {
     }
   }
 
+  /**
+   * Returns the exact UTF-8 byte length of {@code value} without allocating an intermediate array.
+   *
+   * @param value the text, never {@code null}
+   * @return UTF-8 encoded length in bytes, matching {@code value.getBytes(UTF_8).length}
+   */
+  public static int utf8Length(String value) {
+    int len = value.length();
+    int bytes = len;
+    for (int i = 0; i < len; i++) {
+      char c = value.charAt(i);
+      if (c < 0x80) {
+        continue;
+      }
+      if (c < 0x800) {
+        bytes++;
+      } else if (Character.isSurrogate(c)) {
+        if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(value.charAt(i + 1))) {
+          bytes += 2;
+          i++;
+        }
+        // Unpaired surrogate maps to '?' (1 byte), already counted in `bytes = len`.
+      } else {
+        bytes += 2;
+      }
+    }
+    return bytes;
+  }
+
   private static boolean isAscii(String value, int length) {
     for (int i = 0; i < length; i++) {
       if (value.charAt(i) >= 0x80) {

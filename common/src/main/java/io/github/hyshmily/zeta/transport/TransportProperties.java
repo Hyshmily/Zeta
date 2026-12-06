@@ -46,6 +46,12 @@ import org.springframework.validation.annotation.Validated;
 @ConfigurationProperties("zeta.transport")
 public class TransportProperties {
 
+  /** Lower bound enforced on idle keep-alive ping interval by grpc-netty's KeepAliveManager. */
+  private static final long MIN_KEEP_ALIVE_MS = 10_000L;
+
+  /** Lower bound enforced on keep-alive ping acknowledgement timeout by grpc-netty. */
+  private static final long MIN_KEEP_ALIVE_TIMEOUT_MS = 10L;
+
   /** Worker listen port for the stream endpoint; {@code 0} binds an ephemeral port. */
   @Min(0)
   @Max(65535)
@@ -75,8 +81,8 @@ public class TransportProperties {
   @Min(1)
   private int syncTargets = 1;
 
-  /** Per-stream HTTP/2 flow-control window; bounds the bytes in flight before deframing. */
-  @Min(1024)
+  /** Per-stream HTTP/2 flow-control window; at least the 65,535-byte HTTP/2 connection floor. */
+  @Min(65_535)
   private int flowControlWindow = 256 * 1024;
 
   /** Interval between keep-alive pings on an idle connection; set it the same on both ends. */
@@ -86,22 +92,24 @@ public class TransportProperties {
   private Duration keepAliveTimeout = Duration.ofSeconds(10);
 
   /**
-   * A zero or negative ping interval turns into a 1 ms loop once Netty's keep-alive floor is
-   * bypassed, so it is rejected here rather than at the first connection.
+   * {@code grpc-netty} clamps the idle keep-alive interval up to 10 s; reject smaller settings at
+   * startup so both ends agree on the true probe period.
    *
-   * @return {@code true} when the configured ping interval is at least one millisecond
+   * @return {@code true} when the configured ping interval is at least 10 s
    */
-  @AssertTrue(message = "zeta.transport.keep-alive-time must be >= 1ms")
-  public boolean isKeepAliveTimePositive() {
-    return keepAliveTime != null && keepAliveTime.toMillis() >= 1L;
+  @AssertTrue(message = "zeta.transport.keep-alive-time must be >= 10s")
+  public boolean isKeepAliveTimeValid() {
+    return keepAliveTime != null && keepAliveTime.toMillis() >= MIN_KEEP_ALIVE_MS;
   }
 
   /**
-   * @return {@code true} when the configured ping timeout is at least one millisecond
+   * {@code grpc-netty} clamps the ping timeout up to 10 ms; reject smaller settings at startup.
+   *
+   * @return {@code true} when the configured ping timeout is at least 10 ms
    */
-  @AssertTrue(message = "zeta.transport.keep-alive-timeout must be >= 1ms")
-  public boolean isKeepAliveTimeoutPositive() {
-    return keepAliveTimeout != null && keepAliveTimeout.toMillis() >= 1L;
+  @AssertTrue(message = "zeta.transport.keep-alive-timeout must be >= 10ms")
+  public boolean isKeepAliveTimeoutValid() {
+    return keepAliveTimeout != null && keepAliveTimeout.toMillis() >= MIN_KEEP_ALIVE_TIMEOUT_MS;
   }
 
   /** Whether to ping while no call is active, so a half-open connection is detected. */

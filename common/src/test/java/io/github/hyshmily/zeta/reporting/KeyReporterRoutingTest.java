@@ -64,10 +64,11 @@ class KeyReporterRoutingTest {
     volatile int publishCount = 0;
 
     @Override
-    public void publish(String target, ReportMessage message) {
+    public boolean publish(String target, ReportMessage message) {
       targets.add(target);
       messages.add(message);
       publishCount++;
+      return true;
     }
   }
 

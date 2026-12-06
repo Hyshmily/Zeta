@@ -15,9 +15,9 @@ Zeta 的全部配置均挂载在 `zeta.*` 前缀下，按部署角色划分如�
 
 ## 1. 部署与租户身份
 
-`zeta.app-name` 是全链路唯一的租户隔离键。App 与 Worker 握手时的租户校验、决策与同步帧的 `appName` 消息头、以及 Worker 侧的上报归属检查均依赖它，因此 **App 与 Worker 必须配置完全一致的值**。
+`zeta.app-name` 是全链路唯一的租户隔离键。Worker 对每次调用握手元数据执行的租户校验、决策与同步帧内的 `appName` 字段、App 对每个入站帧的校验、以及 Worker 侧的上报归属检查均依赖它，因此 **App 与 Worker 必须配置完全一致的值**。
 
-`zeta.worker.enabled` 决定当前进程以 App 模式还是纯 Worker 模式运行；`zeta.worker-listener.enabled` 决定 App 是否消费 Worker 下发的心跳与 `HOT`/`COOL` 决策。
+`zeta.worker.enabled` 决定当前进程以 App 模式还是纯 Worker 模式运行；`zeta.worker-listener.enabled` 决定 App 是否消费 Worker 下发的 `HOT`/`COOL` 决策与 `HOT` 快照。心跳由下行分发器直接写入 `HealthView`，与该开关无关；上报链路也不受影响。
 
 **App 侧基础配置**：
 
@@ -50,7 +50,7 @@ zeta:
 | `zeta.local.node-id`                    | 未设置    | 10 位版本戳节点 ID（`0..1023`）。未设置时取 `instance-id` 的稳定 CRC32。多实例集群建议显式分配唯一值，避免同毫秒版本戳碰撞。                                                                  |
 | `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`。对端版本戳允许领先本地物理时间的最大毫秒数。超限版本戳不会抬高本地逻辑时钟（防止坏时钟污染全集群），但对应消息仍会正常应用；`0` 表示仅接受不晚于本地当前时间的戳。                    |
 | `zeta.worker.enabled`                   | `false`   | `true` 启用纯 Worker 模式：App 侧组件（`Zeta` 门面、L1 缓存、上报与同步平面）根本不会被注册，因此 Worker 应用中没有可注入的 `Zeta` Bean。                                                     |
-| `zeta.worker-listener.enabled`          | `false`   | `true` 使 App 接收 Worker 心跳与 `HOT`/`COOL` 决策。**若已部署 Worker 集群但未开启此项，App 无法感知 Worker 存活，上报会被静默丢弃。**                                                        |
+| `zeta.worker-listener.enabled`          | `false`   | `true` 使 App 消费 `HOT`/`COOL` 决策与建连时的 `HOT` 快照。心跳、Worker 存活感知与上报路由均独立装配，关闭它只停用决策驱动的预热/续鲜。                                                        |
 | `zeta.monitor.redact-keys`              | `false`   | `true` 时 Actuator 诊断端点将业务 Key 渲染为进程内 HMAC 令牌（`k#…(len=N)`），而非明文。令牌在单进程内稳定、无法离线反推；端点本身仍需独立的访问控制。                                        |
 
 ---
@@ -279,10 +279,10 @@ zeta:
 
 ## 7. gRPC 流传输与服务发现
 
-每个 App 实例与每台 Worker 之间建立一条**持久化双向 gRPC 流**，复用承载全部四个平面：上报与同步上行，决策与心跳下行。
+每个 App 实例与每台 Worker 之间建立一条**持久化 gRPC 连接**，承载上下行两条单向 HTTP/2 流：**上行流**（上报、缓存同步帧）App→Worker，**下行流**（决策、心跳、中转的同步帧、建连时的 `HOT` 快照）Worker→App。帧标签：`report`=1、`sync`=2、`decision`=3、`heartbeat`=4、`hot_snapshot`=5。
 
 - **服务发现模式**：默认使用 `discovery: dns`，定时解析 Kubernetes Headless Service 的 SRV 记录（目标主机名首段即节点 ID），实现 Worker 扩缩容免配置感知；非 K8s 环境切换为 `discovery: static` 并配置 `workers[]`。无论哪种发现方式，连接模型始终保持**每台 Worker 一条直连通道**（确保 Key 路由确定性），不使用负载均衡连接池。
-- **双出队优先级与背压隔离**：Worker 侧每个会话维护**控制队列**（决策、心跳，受 `outbound-queue` 帧数限制）与**同步队列**（同时受 `outbound-queue` 帧数与 `outbound-queue-bytes` 字节数限制），且始终优先排空控制队列。单会话超限即丢弃并计数，慢客户端不会拖垮 Worker 或阻塞其他健康实例。入方向 Worker 按 4 帧批拉取并流控，防止突发洪峰冲垮执行器。
+- **双出队优先级与背压隔离**：Worker 侧每个会话维护**控制队列**（决策、心跳与 `HOT` 快照，受 `outbound-queue` 帧数限制）与**同步队列**（同时受 `outbound-queue` 帧数与 `outbound-queue-bytes` 字节数限制），且始终优先排空控制队列。单会话超限即丢弃并计数，慢客户端不会拖垮 Worker 或阻塞其他健康实例。入方向关闭自动流控，先预取 4 帧、每消费 2 帧再补 2 帧，防止突发洪峰冲垮执行器。
 
 ```yaml
 zeta:
@@ -309,9 +309,9 @@ zeta:
 | `zeta.transport.outbound-queue`            | `256`     | `>= 1`。Worker 单会话控制队列与同步队列各自的最大排队帧数，满即丢弃。                                                                                                                                                                |
 | `zeta.transport.outbound-queue-bytes`      | `1048576` | `>= 1024`。Worker 单会话同步队列最大载荷字节数（默认 1 MiB），防止同步大帧按实例数放大。                                                                                                                                             |
 | `zeta.transport.sync-targets`              | `1`       | `>= 1`。单条同步帧在判定失败前尝试投递的 Worker 连接数。全连通拓扑下 `1` 即可；仅在部分连通拓扑下按需调高。                                                                                                                          |
-| `zeta.transport.flow-control-window`       | `262144`  | `>= 1024`。单条流双向 HTTP/2 流控窗口大小（默认 256 KiB）。                                                                                                                                                                          |
-| `zeta.transport.keep-alive-time`           | `30s`     | `>= 1ms`。空闲连接 ping 周期。**两端必须设成相同值**：Worker 拒绝快于自身周期 3/4 的客户端 ping，否则触发 `GOAWAY too_many_pings`。                                                                                                  |
-| `zeta.transport.keep-alive-timeout`        | `10s`     | `>= 1ms`。ping 未应答多久后断开并重建连接。                                                                                                                                                                                          |
+| `zeta.transport.flow-control-window`       | `262144`  | `>= 65535`。单条流 HTTP/2 流控窗口大小（默认 256 KiB）。下限是协议默认的连接窗口，单流窗口无法把它调小。                                                                                                                                                                          |
+| `zeta.transport.keep-alive-time`           | `30s`     | `>= 10s`。空闲连接 ping 周期。**两端必须设成相同值**：Worker 拒绝快于自身周期 3/4 的客户端 ping，否则触发 `GOAWAY too_many_pings`。                                                                                                  |
+| `zeta.transport.keep-alive-timeout`        | `10s`     | `>= 10ms`。ping 未应答多久后断开并重建连接；更小的值会被 grpc-netty 抬到 10ms，因此启动时直接拒绝。                                                                                                                                                                                          |
 | `zeta.transport.keep-alive-without-calls`  | `true`    | 无活跃调用时是否继续发送 ping，用于及时识别网络分区后的半开连接。                                                                                                                                                                    |
 | `zeta.transport.discovery`                 | `dns`     | App 端点发现方式：`dns`（Headless Service SRV 记录）或 `static`（读取 `workers[]`）。                                                                                                                                                |
 | `zeta.transport.workers[]`                 | `[]`      | 仅 App 侧 `static` 模式生效。每项包含 `node-id`（必须等于 Worker 的 `zeta.worker.node-id`）与 `address`（`host:port`，IPv6 需加方括号如 `[::1]:9090`）。`discovery: static` 下列表为空会使启动失败：该模式下的拓扑只由这份列表声明。 |
@@ -323,7 +323,7 @@ zeta:
 
 ## 8. Worker 监听、心跳与哈希环
 
-App 在下行流接收 Worker 的 `HOT`/`COOL` 决策与心跳，并将心跳汇总到 `HealthView`，用于决定上报路由目标以及集群热度租约是否可信。握手阶段 App 会校验租户键，属于其他 `app-name` 的 Worker 不会进入本实例的哈希环。
+App 在下行流接收 Worker 的 `HOT`/`COOL` 决策、心跳、中转的同步帧与 `HOT` 快照，并将心跳汇总到 `HealthView`，用于决定上报路由目标以及集群热度租约是否可信。Worker 在 `startCall` 阶段对两条 RPC 统一校验 App 的租户，App 则校验收到的每个决策与心跳帧内的 `appName`，因此属于其他 `app-name` 的 Worker 不会进入本实例的哈希环。
 
 ```yaml
 zeta:
@@ -347,7 +347,7 @@ zeta:
 
 | 配置项                                     | 默认值   | 校验与说明                                                                                                 |
 | ------------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------- |
-| `zeta.worker-listener.enabled`             | `false`  | 开启心跳消费、HOT/COOL 决策监听与 `HealthView`。部署了 Worker 集群时必须设为 `true`。                      |
+| `zeta.worker-listener.enabled`             | `false`  | 开启 `HOT`/`COOL` 决策监听与 `HOT` 快照消费。心跳与 `HealthView` 独立装配，该开关只决定是否处理决策驱动的预热/续鲜。                      |
 | `zeta.worker-listener.jitter-ms`           | `50`     | `>= 0`。应用 HOT 广播前的最大随机延迟（打散集群冷预热）；`0` 表示立即执行。COOL 属于控制消息，不参与抖动。 |
 | `zeta.worker-listener.scheduler-pool-size` | `4`      | `>= 1`。执行抖动延迟任务的调度线程池大小。                                                                 |
 | `zeta.worker-listener.max-pending-units`   | `200000` | `>= 1`。有序决策分发器的全局待处理加权上限；超限直接丢弃，最终由硬 TTL 或后续状态转换收敛。                |

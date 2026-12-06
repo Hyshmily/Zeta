@@ -26,8 +26,7 @@ import io.github.hyshmily.zeta.transport.TransportProperties;
  * from its last read, which precedes the server's receipt — equal values would trip the limiter on
  * ordinary clock skew. {@link #permitKeepAliveMillis()} is therefore derived below
  * {@link #keepAliveMillis()} by a fixed margin, leaving room for that offset while still refusing a
- * peer that pings far faster than this deployment declares. The derivation holds for every legal
- * interval, including the millisecond values a test declares.
+ * peer that pings far faster than this deployment declares.
  *
  * @param maxInboundMessageBytes the largest frame either end accepts
  * @param outboundCapacity       frames a Worker session may queue in each of its control and sync queues
@@ -52,21 +51,6 @@ public record TransportTuning(
   private static final long PERMIT_DENOMINATOR = 4L;
 
   /**
-   * The tuning the shipped defaults resolve to, derived from the properties themselves so the two
-   * can never drift apart.
-   */
-  private static final TransportTuning DEFAULTS = of(new TransportProperties());
-
-  /**
-   * The defaults a Worker or link uses when the deployment supplies no explicit tuning.
-   *
-   * @return the default tuning
-   */
-  public static TransportTuning defaults() {
-    return DEFAULTS;
-  }
-
-  /**
    * Resolves the tuning a deployment configured.
    *
    * @param properties the bound {@code zeta.transport} block
@@ -82,31 +66,7 @@ public record TransportTuning(
       keepAlive,
       properties.getKeepAliveTimeout().toMillis(),
       properties.isKeepAliveWithoutCalls(),
-      // A quarter-interval margin, expressed as a subtraction: a clamped lower bound of 1s made a
-      // sub-second interval produce a permit above the ping it was supposed to allow, and the
-      // multiplication could overflow for a very large interval. Any positive keep-alive therefore
-      // yields 0 <= permit < keep-alive.
       Math.max(0L, keepAlive - Math.max(1L, keepAlive / PERMIT_DENOMINATOR))
-    );
-  }
-
-  /**
-   * Returns the same tuning with a different frame limit and session frame capacity.
-   *
-   * @param maxInbound the largest accepted frame
-   * @param capacity   frames a session may queue
-   * @return the adjusted tuning
-   */
-  public TransportTuning withFrameLimits(int maxInbound, int capacity) {
-    return new TransportTuning(
-      maxInbound,
-      capacity,
-      outboundQueueBytes,
-      flowControlWindowBytes,
-      keepAliveMillis,
-      keepAliveTimeoutMillis,
-      keepAliveWithoutCalls,
-      permitKeepAliveMillis
     );
   }
 }

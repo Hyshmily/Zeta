@@ -16,11 +16,9 @@
 package io.github.hyshmily.zeta.transport.grpc.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sync.local.SyncType;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
-import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -118,7 +116,7 @@ class GrpcSyncSinkTest {
   void aFrameWithNoWorkerConnectionIsRefused() {
     GrpcSyncSink sink = sink(1);
 
-    assertThatThrownBy(() -> sink.send(syncFrame(6L))).isInstanceOf(IllegalStateException.class);
+    assertThat(sink.send(syncFrame(6L))).isZero();
   }
 
   private GrpcSyncSink sink(int targets) {
@@ -126,10 +124,10 @@ class GrpcSyncSinkTest {
   }
 
   private void startBoth() throws Exception {
-    first = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), "order");
-    second = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), "order");
-    first.on(WireFrame.TAG_SYNC, frame -> firstHits.incrementAndGet());
-    second.on(WireFrame.TAG_SYNC, frame -> secondHits.incrementAndGet());
+    first = new GrpcWorkerServer(0, tuning(), "order");
+    second = new GrpcWorkerServer(0, tuning(), "order");
+    first.on(WireFrame.Tag.SYNC, frame -> firstHits.incrementAndGet());
+    second.on(WireFrame.Tag.SYNC, frame -> secondHits.incrementAndGet());
     first.start();
     second.start();
     firstTransport = connect(first);
@@ -143,12 +141,11 @@ class GrpcSyncSinkTest {
   }
 
   private static GrpcTransport connect(GrpcWorkerServer server) {
-    return GrpcTransport.connect(
-      "127.0.0.1",
-      server.port(),
-      new TransportMethods.Hello("order", "instance-1"),
-      frame -> {}
-    );
+    return GrpcTransport.connect("127.0.0.1", server.port(), "order", "instance-1", frame -> {}, tuning(), null, null);
+  }
+
+  private static TransportTuning tuning() {
+    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
   }
 
   private static void await(BooleanSupplier condition) {

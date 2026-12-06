@@ -114,7 +114,8 @@ public interface KeyReporter {
    * @param expiredDeadTarget batches discarded because their target Worker failed the incarnation
    *                          check
    * @param expiredStale      batches discarded because they waited past the staleness bound
-   * @param publishFailed     batches whose publisher call threw (broker error, publish timeout)
+   * @param publishFailed     batches refused by the report sink (missing link, backpressure or
+   *                          oversized frame)
    * @param dropped           batches not accepted by the dispatcher: the shared offer budget
    *                          expired, the queue stayed full past it, the dispatcher was already
    *                          closed, the batch was withdrawn after the offer during shutdown, or

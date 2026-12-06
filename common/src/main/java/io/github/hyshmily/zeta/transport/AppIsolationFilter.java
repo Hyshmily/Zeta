@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.transport;
 
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
@@ -77,6 +78,18 @@ public final class AppIsolationFilter {
       localApp
     );
     return true;
+  }
+
+  /**
+   * Returns a reusable predicate matching sender application names belonging to this tenant and
+   * recording foreign drops at DEBUG.
+   *
+   * @param logger     the calling listener's logger
+   * @param planeLabel descriptive plane label (e.g. {@code "sync message"}, {@code "worker decision"})
+   * @return predicate returning {@code true} only for frames belonging to this tenant
+   */
+  public Predicate<@Nullable String> acceptor(Logger logger, String planeLabel) {
+    return senderApp -> !dropIfForeign(senderApp, logger, planeLabel);
   }
 
   /** Returns the cumulative count of foreign-application messages dropped since startup. */

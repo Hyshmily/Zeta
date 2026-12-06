@@ -117,21 +117,14 @@ class CacheSyncPublisherTest {
     assertThat(publisher.sendFailures()).isZero();
   }
 
-  /** A transport failure is reported to the caller and counted by the publisher. */
+  /** A transport that refuses the frame is reported to the caller and counted by the publisher. */
   @Test
-  void aBrokerFailureReturnsFalseAndCounts() {
-    CacheSyncPublisher failing = new CacheSyncPublisher(
-      frame -> {
-        throw new RuntimeException("broker down");
-      },
-      properties,
-      null,
-      identity
-    );
+  void aRefusedSendReturnsFalseAndCounts() {
+    CacheSyncPublisher refusing = new CacheSyncPublisher(frame -> 0, properties, null, identity);
 
-    assertThat(failing.broadcastRefresh("key1", 1L)).isFalse();
-    assertThat(failing.broadcastInvalidate("key2", 1L)).isFalse();
-    assertThat(failing.sendFailures()).isEqualTo(2);
+    assertThat(refusing.broadcastRefresh("key1", 1L)).isFalse();
+    assertThat(refusing.broadcastInvalidate("key2", 1L)).isFalse();
+    assertThat(refusing.sendFailures()).isEqualTo(2);
   }
 
   /**
@@ -232,7 +225,7 @@ class CacheSyncPublisherTest {
   void broadcastInvalidateAll_carriesTheClearStampWithoutAKey() {
     publisher.broadcastInvalidateAll(13L);
 
-    SyncEvent message = RecordingSyncSink.decode(sentFrame()).single();
+    SyncEvent message = ((WireCodec.SingleSync) RecordingSyncSink.decode(sentFrame())).event();
 
     assertThat(message).isNotNull();
     assertThat(message.type()).isEqualTo(SyncType.INVALIDATE_ALL);

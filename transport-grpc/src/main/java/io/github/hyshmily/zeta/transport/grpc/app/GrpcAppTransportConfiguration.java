@@ -117,7 +117,8 @@ public class GrpcAppTransportConfiguration {
       TransportTuning.of(transport),
       transport.getDiscovery() == TransportProperties.Discovery.DNS
         ? Math.max(1L, transport.getDns().getRefreshInterval().toMillis())
-        : 0L
+        : 0L,
+      downlink::onWorkerRemoved
     );
   }
 
@@ -238,7 +239,7 @@ public class GrpcAppTransportConfiguration {
   @Bean
   @ConditionalOnMissingBean
   public ReportSink grpcReportSink(GrpcAppLinks links) {
-    return new GrpcReportSink(links.byNodeId());
+    return new GrpcReportSink(links::transport);
   }
 
   /**
@@ -309,6 +310,19 @@ public class GrpcAppTransportConfiguration {
       accepting = false;
     }
 
+    /**
+     * Evicts a Worker removed from discovery so cluster health and routing reflect the shrink
+     * immediately without waiting for its heartbeat timeout.
+     */
+    void onWorkerRemoved(String nodeId) {
+      HealthView view = healthView;
+      if (view == null) {
+        return;
+      }
+      view.removeRecord(nodeId);
+      rebuildRing(view);
+    }
+
     @Override
     public void accept(WireFrame frame) {
       if (!accepting) {
@@ -343,12 +357,16 @@ public class GrpcAppTransportConfiguration {
             return;
           }
           view.onHeartbeat(heartbeat);
-          ConsistentHashRing currentRing = ring;
-          if (currentRing != null) {
-            currentRing.rebuildIfPossible(view);
-          }
+          rebuildRing(view);
         }
         default -> log.debug("Unhandled downlink wire frame tag {}", frame.tag());
+      }
+    }
+
+    private void rebuildRing(HealthView view) {
+      ConsistentHashRing currentRing = ring;
+      if (currentRing != null) {
+        currentRing.rebuildIfPossible(view);
       }
     }
 

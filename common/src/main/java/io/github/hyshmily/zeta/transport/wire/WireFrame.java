@@ -53,6 +53,28 @@ public record WireFrame(byte[] bytes) {
   public static final int TAG_COUNT = 6;
 
   /**
+   * Strongly typed plane tags carried as the first byte of every {@link WireFrame}.
+   */
+  public enum Tag {
+    REPORT(TAG_REPORT),
+    SYNC(TAG_SYNC),
+    DECISION(TAG_DECISION),
+    HEARTBEAT(TAG_HEARTBEAT),
+    HOT_SNAPSHOT(TAG_HOT_SNAPSHOT);
+
+    private final byte code;
+
+    Tag(byte code) {
+      this.code = code;
+    }
+
+    /** Returns the raw one-byte wire tag. */
+    public byte code() {
+      return code;
+    }
+  }
+
+  /**
    * Hard ceiling on one encoded frame. A reader must bound the array it sizes before it knows
    * anything about the payload, and a configured inbound limit above this would ask the marshaller
    * to read past the stream instead of rejecting one frame.
@@ -78,16 +100,6 @@ public record WireFrame(byte[] bytes) {
    */
   public byte tag() {
     return bytes[0];
-  }
-
-  /**
-   * Returns the encoded frame including its tag.
-   *
-   * @return the shared array; callers must not modify it
-   */
-  @Override
-  public byte[] bytes() {
-    return bytes;
   }
 
   /**

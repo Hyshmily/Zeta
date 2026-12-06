@@ -21,6 +21,8 @@ import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
+import io.grpc.Context;
+import io.grpc.Contexts;
 import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.ServerCall;
@@ -51,14 +53,15 @@ import org.jspecify.annotations.Nullable;
  * plane, and fans decisions out to the sessions of one tenant.
  *
  * <p>A frame's tag is its plane ({@code report}, {@code sync}, {@code decision},
- * {@code heartbeat}), not an address: the App opens one connection per Worker, so the connection is
+ * {@code heartbeat}, {@code hot_snapshot}), not an address: the App opens one connection per Worker,
+ * so the connection is
  * the destination and no routing key is emulated on top of it.
  *
- * <p><b>Both directions are tenant-gated before a payload is read.</b> The downlink names its tenant
- * in the {@code Hello} handshake, and the uplink names it in the call metadata, which
- * {@link TenantGate} checks in {@code startCall} — the one instant before any message is granted and
- * deframed. An App pointed at the wrong Worker therefore costs one rejected header block, not a
- * prefetch window of {@code max-inbound-message-bytes} frames.
+ * <p><b>Both directions are tenant-gated before a payload is read.</b> Each call names its tenant and
+ * instance id in the call metadata, which {@link TenantGate} checks in {@code startCall} — the one
+ * instant before any message is granted and deframed. An App pointed at the wrong Worker therefore
+ * costs one rejected header block, not a prefetch window of {@code max-inbound-message-bytes}
+ * frames.
  *
  * <p>An inbound handler runs on the gRPC stream thread and must be non-blocking; a handler
  * exception is logged and the frame discarded, because a poison frame must not close a stream that
@@ -145,6 +148,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
   private volatile boolean accepting;
 
   private volatile @Nullable Server server;
+
+  /**
+   * The port this endpoint bound, kept after the server stops listening: a graceful shutdown
+   * terminates {@link Server} as soon as its last call completes, and {@code getPort()} throws on a
+   * terminated server even though the address a caller needs has not changed.
+   */
+  private volatile int boundPort = -1;
+
   private volatile @Nullable ExecutorService callExecutor;
   private volatile @Nullable ExecutorService drainExecutor;
 
@@ -173,15 +184,12 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * Registers the handler of one inbound plane. Register before {@link #start()}: the handlers are
    * plain array slots published to the call threads by the server start.
    *
-   * @param tag     the plane tag the handler consumes, one of the {@link WireFrame} constants
+   * @param tag     the plane tag the handler consumes
    * @param handler the non-blocking handler
    * @return this server, for chaining
    */
-  public GrpcWorkerServer on(byte tag, Consumer<WireFrame> handler) {
-    if (tag <= 0 || tag >= WireFrame.TAG_COUNT) {
-      throw new IllegalArgumentException("Unknown wire frame tag: " + tag);
-    }
-    handlers[tag] = handler;
+  public GrpcWorkerServer on(WireFrame.Tag tag, Consumer<WireFrame> handler) {
+    handlers[tag.code()] = handler;
     return this;
   }
 
@@ -267,14 +275,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
       }
 
       server = started;
-      log.info("Worker stream endpoint listening on {}", started.getPort());
+      boundPort = started.getPort();
+      log.info("Worker stream endpoint listening on {}", boundPort);
     }
   }
 
   /** Returns the bound port, or {@code -1} before {@link #start()}. */
   public int port() {
-    Server current = server;
-    return current == null ? -1 : current.getPort();
+    return boundPort;
   }
 
   /**
@@ -284,7 +292,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * @return the number of sessions that accepted it
    */
   public int broadcast(WireFrame frame) {
-    return sessions.broadcast(frame, null);
+    return sessions.broadcast(frame);
   }
 
   /**
@@ -453,6 +461,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
     ServerCallStreamObserver<TransportMethods.Ack> call = (ServerCallStreamObserver<
       TransportMethods.Ack
     >) responseObserver;
+    // Disabled before admission check so a refused stream receives no implicit prefetch grant.
+    call.disableAutoInboundFlowControl();
     UplinkCall handle = new UplinkCall(call);
     boolean admitted;
     synchronized (uplinkLock) {
@@ -467,12 +477,10 @@ public final class GrpcWorkerServer implements AutoCloseable {
     if (!admitted) {
       // Refused before any inbound frame is granted: no prefetch, no registration, and a peer that
       // learns the Worker is going away instead of streaming into a half that is never read.
-      call.disableAutoInboundFlowControl();
       call.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
       return IgnoredUplink.INSTANCE;
     }
 
-    call.disableAutoInboundFlowControl();
     try {
       call.request(UPLINK_PREFETCH);
     } catch (IllegalStateException e) {
@@ -515,8 +523,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
 
       @Override
       public void onError(Throwable t) {
-        deregister(handle);
         handle.finished.set(true);
+        deregister(handle);
         logStreamClosed("Uplink", t);
       }
 
@@ -560,16 +568,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
   /** Logs a stream failure: a verdict the peer will repeat is a warning, the rest is chatter. */
   private static void logStreamClosed(String plane, Throwable failure) {
     Status.Code code = Status.fromThrowable(failure).getCode();
-    if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNIMPLEMENTED) {
-      log.warn("{} rejected by its peer ({}): {}", plane, code, failure.getMessage());
-    } else if (code == Status.Code.RESOURCE_EXHAUSTED) {
+    if (code == Status.Code.RESOURCE_EXHAUSTED) {
       log.warn("{} reset by its peer ({}): {}", plane, code, failure.getMessage());
     } else {
       log.debug("{} closed", plane, failure);
     }
   }
 
-  private void downlink(TransportMethods.Hello hello, StreamObserver<WireFrame> responseObserver) {
+  private void downlink(TransportMethods.Empty ignored, StreamObserver<WireFrame> responseObserver) {
     ExecutorService drainExecutor = this.drainExecutor;
     if (drainExecutor == null || !accepting) {
       // The server was closed (or is closing) while this stream was being established: there is no
@@ -579,30 +585,11 @@ public final class GrpcWorkerServer implements AutoCloseable {
       return;
     }
 
-    if (hello.appName().isBlank() || hello.instanceId().isBlank()) {
-      // An empty tenant or instance would enter the session index under a key no relay can exclude,
-      // so the handshake is refused instead of registered.
-      responseObserver.onError(
-        Status.INVALID_ARGUMENT.withDescription("appName and instanceId must not be blank").asRuntimeException()
-      );
-      log.warn("Rejected downlink handshake with a blank app name or instance id");
-      return;
-    }
-
-    if (!appName.equals(hello.appName())) {
-      responseObserver.onError(
-        Status.PERMISSION_DENIED.withDescription(
-          "this Worker serves tenant '" + appName + "', not '" + hello.appName() + "'"
-        ).asRuntimeException()
-      );
-      log.warn("Rejected downlink handshake for tenant '{}'; this Worker serves '{}'", hello.appName(), appName);
-      return;
-    }
-
+    String instanceId = TransportMethods.PEER_INSTANCE_ID.get();
     ServerCallStreamObserver<WireFrame> observer = (ServerCallStreamObserver<WireFrame>) responseObserver;
     Supplier<WireFrame> greetingSource = greeting;
     SessionRegistry.Session session = sessions.open(
-      hello,
+      instanceId,
       observer,
       greetingSource == null ? null : greetingSource.get(),
       tuning.outboundCapacity(),
@@ -611,23 +598,19 @@ public final class GrpcWorkerServer implements AutoCloseable {
     );
 
     if (session.isClosed()) {
-      log.debug(
-        "Refused downlink for app={}, instance={}: the server is shutting down",
-        hello.appName(),
-        hello.instanceId()
-      );
+      log.debug("Refused downlink for app={}, instance={}: the server is shutting down", appName, instanceId);
       return;
     }
 
-    log.debug("App session opened: app={}, instance={}", hello.appName(), hello.instanceId());
+    log.debug("App session opened: app={}, instance={}", appName, instanceId);
     Consumer<FrameSender> hook = sessionOpened;
     if (hook != null) {
       try {
         // Bound to this session alone: the hook pushes state one peer needs, and a broadcast
         // would repeat it for every other instance on every connect.
-        hook.accept(frame -> session.offer(frame) ? 1 : 0);
+        hook.accept(sessions.senderFor(session));
       } catch (RuntimeException e) {
-        log.warn("Session-open hook failed for app={}, instance={}", hello.appName(), hello.instanceId(), e);
+        log.warn("Session-open hook failed for app={}, instance={}", appName, instanceId, e);
       }
     }
     // The stream stays open until the client cancels; the session's cancel handler deregisters it.
@@ -675,13 +658,12 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   /**
-   * Rejects an uplink whose call metadata does not name this Worker's tenant, in {@code startCall}.
+   * Rejects any RPC whose call metadata does not name this Worker's tenant and a non-blank
+   * instance id, in {@code startCall}, and binds {@link TransportMethods#PEER_INSTANCE_ID}.
    *
-   * <p>This is the gate the uplink needs and cannot get from a message: the flow-control grant that
-   * follows it deframes up to {@link #UPLINK_PREFETCH} frames of {@code max-inbound-message-bytes}
-   * each, so a mismatched App that was admitted here could make the Worker allocate its whole
-   * prefetch window before the first payload was even inspected — and it would learn nothing, since
-   * no status code reached it.
+   * <p>Gating {@code startCall} prevents a mismatched peer from entering {@link #UPLINK_PREFETCH}
+   * or opening a downlink session or deframing a single message before seeing {@code PERMISSION_DENIED}
+   * or {@code INVALID_ARGUMENT}.
    */
   private static final class TenantGate implements ServerInterceptor {
 
@@ -697,11 +679,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
       Metadata headers,
       ServerCallHandler<ReqT, RespT> next
     ) {
-      if (!TransportMethods.UPLINK.getFullMethodName().equals(call.getMethodDescriptor().getFullMethodName())) {
-        // The downlink names its tenant in the Hello message it carries.
-        return next.startCall(call, headers);
-      }
-
       String tenant = headers.get(TransportMethods.APP_NAME);
       String instance = headers.get(TransportMethods.INSTANCE_ID);
       Status refusal;
@@ -712,11 +689,12 @@ public final class GrpcWorkerServer implements AutoCloseable {
           "this Worker serves tenant '" + appName + "', not '" + tenant + "'"
         );
       } else {
-        return next.startCall(call, headers);
+        Context context = Context.current().withValue(TransportMethods.PEER_INSTANCE_ID, instance);
+        return Contexts.interceptCall(context, call, headers, next);
       }
 
       call.close(refusal, new Metadata());
-      log.warn("Rejected uplink handshake: {}", refusal.getDescription());
+      log.warn("Rejected {} handshake: {}", call.getMethodDescriptor().getBareMethodName(), refusal.getDescription());
       return new ServerCall.Listener<>() {};
     }
   }

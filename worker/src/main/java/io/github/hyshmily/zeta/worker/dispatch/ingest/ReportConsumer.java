@@ -115,9 +115,8 @@ public class ReportConsumer {
    * The decoder's header gate, in cost order: tenant, detection enabled, incarnation fence, optional
    * staleness, then the empty batch.
    *
-   * <p>The tenant comparison stays on the report frame, not on the handshake: the uplink is a
-   * separate call and carries no {@code Hello}, so this check is the only boundary that keeps another
-   * application's counts out of this Worker's single-tenant detection window.
+   * <p>{@code TenantGate} enforces tenant matching at {@code startCall} on the stream; this check
+   * enforces the same tenant contract per decoded report frame as defense in depth.
    *
    * @param senderApp   the reporting application's name, or {@code null} when the frame declares none
    * @param timestamp   the batch's wall-clock send time

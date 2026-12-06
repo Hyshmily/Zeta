@@ -34,7 +34,8 @@ import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The one encoder and decoder of the four planes' frames.
+ * The one encoder and decoder of every frame kind on the wire: report, sync, decision, heartbeat
+ * and hot snapshot.
  *
  * <p>Every frame starts with its {@link WireFrame#tag()} and the sender's application name, which is
  * a nullable string so an unlabelled sender stays decodable. A report's tenant, incarnation and
@@ -334,27 +335,42 @@ public final class WireCodec {
   public record SyncRoute(@Nullable String appName, @Nullable String originInstance) {}
 
   /**
-   * Per-key invalidations decomposed from one batch frame and the frame's highest stamp.
-   *
-   * @param entries    non-empty list of per-key {@link SyncType#INVALIDATE} events
-   * @param maxVersion the highest entry version
+   * One decoded sync frame: either a single operation or a decomposed multi-key invalidation batch.
    */
-  public record ParsedSyncBatch(List<SyncEvent> entries, long maxVersion) {}
+  public sealed interface DecodedSync permits SingleSync, BatchSync {
+    @Nullable
+    String originInstance();
+
+    long originNodeId();
+  }
 
   /**
-   * One decoded sync frame: exactly one of {@code single} and {@code batch} is non-null.
+   * One decoded single-key or clear sync operation.
    *
    * @param originInstance the publishing instance, or {@code null}
    * @param originNodeId   the publishing instance's data-version node id
-   * @param single         the single-key or clear operation
-   * @param batch          the decomposed multi-key invalidation
+   * @param event          the decoded sync operation
    */
-  public record DecodedSync(
+  public record SingleSync(
     @Nullable String originInstance,
     long originNodeId,
-    @Nullable SyncEvent single,
-    @Nullable ParsedSyncBatch batch
-  ) {}
+    SyncEvent event
+  ) implements DecodedSync {}
+
+  /**
+   * Per-key invalidations decomposed from one batch frame and the frame's highest stamp.
+   *
+   * @param originInstance the publishing instance, or {@code null}
+   * @param originNodeId   the publishing instance's data-version node id
+   * @param entries        non-empty list of per-key {@link SyncType#INVALIDATE} events
+   * @param maxVersion     the highest entry version
+   */
+  public record BatchSync(
+    @Nullable String originInstance,
+    long originNodeId,
+    List<SyncEvent> entries,
+    long maxVersion
+  ) implements DecodedSync {}
 
   /**
    * Encodes one single-key or clear operation.
@@ -475,7 +491,7 @@ public final class WireCodec {
     if ((key != null && invalidCacheKey(key)) || reader.remaining() != 0) {
       return null;
     }
-    return new DecodedSync(origin, originNodeId, new SyncEvent(id, key, type, version), null);
+    return new SingleSync(origin, originNodeId, new SyncEvent(id, key, type, version));
   }
 
   private static @Nullable DecodedSync decodeBatch(
@@ -503,7 +519,7 @@ public final class WireCodec {
     if (entries.isEmpty() || reader.remaining() != 0) {
       return null;
     }
-    return new DecodedSync(origin, originNodeId, null, new ParsedSyncBatch(entries, maxVersion));
+    return new BatchSync(origin, originNodeId, entries, maxVersion);
   }
 
   private static void writeSyncHead(

@@ -33,7 +33,7 @@ import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 
 /**
- * The wire contract of the four planes: every message survives its frame unchanged, the tenant gate
+ * The wire contract of every frame kind: every message survives its frame unchanged, the tenant gate
  * sees the sender before a count can size an allocation, and a frame that contradicts its own
  * declared structure is rejected instead of partially imported.
  */
@@ -202,11 +202,10 @@ class WireCodecTest {
 
       WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
 
-      assertThat(decoded).as("%s", type).isNotNull();
-      assertThat(decoded.batch()).isNull();
+      assertThat(decoded).as("%s", type).isInstanceOf(WireCodec.SingleSync.class);
       assertThat(decoded.originInstance()).isEqualTo("inst-1");
       assertThat(decoded.originNodeId()).isEqualTo(7L);
-      SyncEvent message = decoded.single();
+      SyncEvent message = ((WireCodec.SingleSync) decoded).event();
       assertThat(message.type()).isEqualTo(type);
       assertThat(message.version()).isEqualTo(5L);
       assertThat(message.id()).isEqualTo(11L);
@@ -226,10 +225,8 @@ class WireCodecTest {
 
     WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
 
-    assertThat(decoded).isNotNull();
-    assertThat(decoded.single()).isNull();
-    WireCodec.ParsedSyncBatch batch = decoded.batch();
-    assertThat(batch).isNotNull();
+    assertThat(decoded).isInstanceOf(WireCodec.BatchSync.class);
+    WireCodec.BatchSync batch = (WireCodec.BatchSync) decoded;
     assertThat(batch.maxVersion()).isEqualTo(9L);
     assertThat(batch.entries()).extracting(SyncEvent::key).containsExactly("a", "b");
     assertThat(batch.entries()).allMatch(entry -> entry.type() == SyncType.INVALIDATE);

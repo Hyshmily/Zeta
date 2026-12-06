@@ -19,7 +19,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.transport.FrameSender;
-import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
@@ -144,14 +143,14 @@ class WorkerContextTest {
       assertThat(dispatcher.getPhase()).isLessThan(cooling.getPhase());
       assertThat(cooling.getPhase()).isLessThan(endpoint.getPhase());
 
-      server.sessions().open(hello("instance-1"), first, null, 8, 1024, Runnable::run);
+      server.sessions().open("instance-1", first, null, 8, 1024, Runnable::run);
 
       endpoint.stop();
 
       // The registry is untouched by the endpoint's own stop: a session it already holds stays
       // writable, which is what the drain behind this step still needs.
       assertThat(first.completed).as("stop() completed a downlink the drain still writes to").isFalse();
-      server.sessions().open(hello("instance-2"), second, null, 8, 1024, Runnable::run);
+      server.sessions().open("instance-2", second, null, 8, 1024, Runnable::run);
       assertThat(second.completed).isFalse();
       assertThat(server.sessions().size()).isEqualTo(2);
     });
@@ -159,10 +158,6 @@ class WorkerContextTest {
     // Destroying the bean — after every lifecycle has stopped — is what completes the sessions.
     assertThat(first.completed).isTrue();
     assertThat(second.completed).isTrue();
-  }
-
-  private static TransportMethods.Hello hello(String instanceId) {
-    return new TransportMethods.Hello("order", instanceId);
   }
 
   /** Records whether the stream was completed; the session index only ever calls these two. */

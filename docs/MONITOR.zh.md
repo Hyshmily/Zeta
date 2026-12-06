@@ -183,7 +183,7 @@ curl -s "$APP/actuator/hotkey" | jq '{
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
 | `health`                  | 心跳视图满足 `min-alive-workers` 阈值时为 `healthy`，否则为 `unhealthy`。                                                         | [§8](CONFIG.zh.md#8-worker-监听心跳与哈希环) |
 | `msSinceLastAnyHeartbeat` | 距最近一次收到任意 Worker 心跳经过的毫秒数；`-1` 表示从未收到。                                                                   | [§8](CONFIG.zh.md#8-worker-监听心跳与哈希环) |
-| `foreignAppDrops`         | 因 `appName` 消息头不匹配而丢弃的 HOT/COOL 决策累计数。                                                                           | [§8](CONFIG.zh.md#8-worker-监听心跳与哈希环) |
+| `foreignAppDrops`         | 因二进制帧内 `appName` 与本应用租户不匹配而丢弃的 `TAG_DECISION` 与 `TAG_HOT_SNAPSHOT` 帧累计数。                                    | [§8](CONFIG.zh.md#8-worker-监听心跳与哈希环) |
 | `lastForeignApp`          | 最近一次被拦截的外来 `appName`（仅发生过丢弃时返回）。                                                                            | [§8](CONFIG.zh.md#8-worker-监听心跳与哈希环) |
 | `coolDispatchRejections`  | 有序分发器拒收的 COOL 决策数（单 Key 队列满或已关闭）。被拒的 COOL 会在消费线程就地补执行，不丢数据，但持续增长表明分发器已饱和。 | [§8](CONFIG.zh.md#8-worker-监听心跳与哈希环) |
 
@@ -441,3 +441,6 @@ curl -s "$APP/actuator/prometheus" | grep -E '^(zeta_|cache_)'
 | `zeta.worker.reports.stale.dropped`                   | Counter                       | 被可选陈旧过滤器丢弃的上报批次数                                                                                                                 |
 | `zeta.worker.detection.disabled.dropped`              | Counter                       | `detection.enabled=false` 时跳过的上报条数                                                                                                       |
 | `zeta.worker.report.eval`                             | Timer                         | 单批上报评估耗时（单调时钟纳秒精度；全畸形未进入管线的批次不采样）                                                                               |
+| `zeta.worker.sessions.active`                         | Gauge                         | 当前在该 Worker 上持有活跃下行会话的 App 实例数                                                                                                  |
+| `zeta.worker.sessions.opened.total`                   | FunctionCounter               | 该 Worker 启动以来建立的下行会话总数（含顶替旧会话的重连）                                                                                       |
+| `zeta.worker.sessions.dropped.total`                  | FunctionCounter               | 因会话控制队列或同步队列已满/已关闭而丢弃的帧数                                                                                                  |

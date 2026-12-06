@@ -15,9 +15,9 @@ Every Zeta setting lives under the `zeta.*` prefix and is grouped by deployment 
 
 ## 1. Deployment and tenant identity
 
-`zeta.app-name` is the only tenant key in the whole path. The tenant check during the App/Worker handshake, the `appName` header on decision and sync frames, and the Worker-side report ownership check all rely on it, so **both ends must configure exactly the same value**.
+`zeta.app-name` is the only tenant key in the whole path. The tenant check the Worker applies to each call's handshake metadata, the `appName` field on decision and sync frames, the App-side check on each inbound frame, and the Worker-side report ownership check all rely on it, so **both ends must configure exactly the same value**.
 
-`zeta.worker.enabled` decides whether the process runs as an App or a Worker-only node; `zeta.worker-listener.enabled` decides whether an App consumes the heartbeats and `HOT`/`COOL` decisions a Worker sends.
+`zeta.worker.enabled` decides whether the process runs as an App or a Worker-only node; `zeta.worker-listener.enabled` decides whether an App consumes the `HOT`/`COOL` decisions and `HOT` snapshots a Worker sends. Heartbeats are consumed by the downlink dispatcher into `HealthView` regardless of that flag, and reporting is unaffected by it.
 
 **App-side basics**:
 
@@ -50,7 +50,7 @@ zeta:
 | `zeta.local.node-id`                    | unset     | 10-bit version-stamp node id (`0..1023`). When unset it is the stable CRC32 of `instance-id`. In a multi-instance cluster assign a unique value per instance so two nodes cannot mint equal stamps in the same millisecond.                                                         |
 | `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`. How far a peer's version stamp may lead local physical time. A stamp past the bound does not raise the local logical clock (so one broken clock cannot poison the cluster), but its message is still applied; `0` accepts only stamps not later than local time.            |
 | `zeta.worker.enabled`                   | `false`   | `true` selects Worker-only mode: the App-side beans — the `Zeta` facade, L1 cache, reporter and sync plane — are not registered at all, so a Worker application has no `Zeta` bean to inject.                                                                                       |
-| `zeta.worker-listener.enabled`          | `false`   | `true` makes the App consume Worker heartbeats and `HOT`/`COOL` decisions. **With a Worker cluster deployed and this off, the App cannot see Worker liveness and its reports are silently discarded.**                                                                              |
+| `zeta.worker-listener.enabled`          | `false`   | `true` makes the App consume `HOT`/`COOL` decisions and connection-time `HOT` snapshots. Heartbeats, Worker liveness and report routing are wired independently, so turning this off disables decision-driven prewarm/keep-warm only.                                                  |
 | `zeta.monitor.redact-keys`              | `false`   | `true` renders business keys in the Actuator diagnostics endpoints as process-local HMAC tokens (`k#…(len=N)`) instead of verbatim. The token is stable within one process and cannot be reversed offline; the endpoints still need their own access control.                       |
 
 ---
@@ -279,10 +279,10 @@ zeta:
 
 ## 7. gRPC stream transport and discovery
 
-Every App instance opens one **persistent bidirectional gRPC stream** to every Worker, carrying all four planes: reports and sync uplink, decisions and heartbeats downlink.
+Every App instance opens one **persistent gRPC connection** to every Worker, carrying two unidirectional HTTP/2 streams: the **uplink** (reports, cache-sync frames) App→Worker and the **downlink** (decisions, heartbeats, relayed cache-sync frames, connection-time `HOT` snapshots) Worker→App. Frame tags: `report`=1, `sync`=2, `decision`=3, `heartbeat`=4, `hot_snapshot`=5.
 
 - **Discovery modes**: `discovery: dns` by default resolves the SRV records of a Kubernetes headless Service on a cadence (the first label of the target host is the node id), so scaling Workers needs no configuration. Outside Kubernetes, switch to `discovery: static` and list `workers[]`. Either way the connection model stays **one direct channel per Worker** (which keeps key routing deterministic) — no load-balanced connection pool.
-- **Two queues with priority and isolated back-pressure**: each Worker session keeps a **control queue** (decisions and heartbeats, bounded by `outbound-queue` frames) and a **sync queue** (bounded by both `outbound-queue` frames and `outbound-queue-bytes` bytes), and always drains the control queue first. A session that exceeds either bound drops and counts, so a slow client can neither stall the Worker nor block healthy instances. On the inbound side the Worker prefetches four frames at a time under flow control, so a burst cannot swamp the executor.
+- **Two queues with priority and isolated back-pressure**: each Worker session keeps a **control queue** (decisions, heartbeats and `HOT` snapshots, bounded by `outbound-queue` frames) and a **sync queue** (bounded by both `outbound-queue` frames and `outbound-queue-bytes` bytes), and always drains the control queue first. A session that exceeds either bound drops and counts, so a slow client can neither stall the Worker nor block healthy instances. On the inbound side the Worker disables automatic flow control and pulls four frames up front, requesting two more after every two consumed, so a burst cannot swamp the executor.
 
 ```yaml
 zeta:
@@ -309,9 +309,9 @@ zeta:
 | `zeta.transport.outbound-queue`            | `256`     | `>= 1`. Maximum queued frames in each of the Worker session's control and sync queues; a full queue drops.                                                                                                                                                                                 |
 | `zeta.transport.outbound-queue-bytes`      | `1048576` | `>= 1024`. Maximum payload bytes in the Worker session's sync queue (1 MiB by default), so a large sync frame cannot multiply by the instance count.                                                                                                                                       |
 | `zeta.transport.sync-targets`              | `1`       | `>= 1`. How many Worker links one sync frame is offered to before the send is declared failed. `1` suffices in a full mesh; raise it only for partially connected topologies.                                                                                                              |
-| `zeta.transport.flow-control-window`       | `262144`  | `>= 1024`. HTTP/2 flow-control window per stream (256 KiB by default).                                                                                                                                                                                                                     |
-| `zeta.transport.keep-alive-time`           | `30s`     | `>= 1ms`. Ping interval on an idle connection. **Both ends must set the same value**: the Worker refuses a client ping faster than three quarters of its own interval, otherwise it answers `GOAWAY too_many_pings`.                                                                       |
-| `zeta.transport.keep-alive-timeout`        | `10s`     | `>= 1ms`. How long a ping may stay unanswered before the connection is dropped and rebuilt.                                                                                                                                                                                                |
+| `zeta.transport.flow-control-window`       | `262144`  | `>= 65535`. HTTP/2 flow-control window per stream (256 KiB by default). The floor is the protocol's default connection window, which a lower per-stream value cannot shrink.                                                                                                                |
+| `zeta.transport.keep-alive-time`           | `30s`     | `>= 10s`. Ping interval on an idle connection. **Both ends must set the same value**: the Worker refuses a client ping faster than three quarters of its own interval, otherwise it answers `GOAWAY too_many_pings`. grpc-netty clamps a smaller value up to 10 s, so startup rejects it instead of letting the two ends disagree. |
+| `zeta.transport.keep-alive-timeout`        | `10s`     | `>= 10ms`. How long a ping may stay unanswered before the connection is dropped and rebuilt; grpc-netty clamps a smaller value up to 10 ms, so startup rejects it.                                                                                                                          |
 | `zeta.transport.keep-alive-without-calls`  | `true`    | Whether to keep pinging while no call is active, so a half-open connection after a network partition is detected.                                                                                                                                                                          |
 | `zeta.transport.discovery`                 | `dns`     | App endpoint source: `dns` (headless Service SRV records) or `static` (read `workers[]`).                                                                                                                                                                                                  |
 | `zeta.transport.workers[]`                 | `[]`      | App side only, `static` mode. Each entry has `node-id` (must equal that Worker's `zeta.worker.node-id`) and `address` (`host:port`; an IPv6 literal needs brackets, e.g. `[::1]:9090`). An empty list with `discovery: static` fails startup: the list is the topology that mode declares. |
@@ -323,7 +323,7 @@ zeta:
 
 ## 8. Worker listener, heartbeat and the hash ring
 
-The App receives `HOT`/`COOL` decisions and heartbeats on the downlink and aggregates the heartbeats into `HealthView`, which decides report routing and whether cluster heat leases are trustworthy. During the handshake the App checks the tenant key, so Workers belonging to another `app-name` never enter this instance's hash ring.
+The App receives `HOT`/`COOL` decisions, heartbeats, relayed sync frames and `HOT` snapshots on the downlink, and aggregates the heartbeats into `HealthView`, which decides report routing and whether cluster heat leases are trustworthy. The Worker checks the App's tenant in `startCall` on both RPCs, and the App checks the `appName` of every decision and heartbeat it receives, so Workers belonging to another `app-name` never enter this instance's hash ring.
 
 ```yaml
 zeta:
@@ -347,7 +347,7 @@ zeta:
 
 | Property                                   | Default  | Validation and notes                                                                                                                                                    |
 | ------------------------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.worker-listener.enabled`             | `false`  | Enables heartbeat consumption, `HOT`/`COOL` decision listening and `HealthView`. Must be `true` whenever a Worker cluster is deployed.                                  |
+| `zeta.worker-listener.enabled`             | `false`  | Enables `HOT`/`COOL` decision listening and `HOT` snapshot consumption. Heartbeats and `HealthView` are wired independently of this flag, so it only gates decision-driven prewarm/keep-warm. |
 | `zeta.worker-listener.jitter-ms`           | `50`     | `>= 0`. Maximum random delay before a HOT broadcast is applied (spreads cold prewarms); `0` applies immediately. COOL is a control message and is not jittered.         |
 | `zeta.worker-listener.scheduler-pool-size` | `4`      | `>= 1`. Size of the scheduled pool that runs the jittered tasks.                                                                                                        |
 | `zeta.worker-listener.max-pending-units`   | `200000` | `>= 1`. Global weighted budget of pending tasks in the ordered decision dispatcher; beyond it a task is dropped and converges through a hard TTL or a later transition. |

@@ -29,8 +29,9 @@ public final class RecordingSyncSink implements SyncSink {
   private final List<WireFrame> sent = new CopyOnWriteArrayList<>();
 
   @Override
-  public void send(WireFrame frame) {
+  public int send(WireFrame frame) {
     sent.add(frame);
+    return 1;
   }
 
   /** Returns every frame handed to the sink, in send order. */

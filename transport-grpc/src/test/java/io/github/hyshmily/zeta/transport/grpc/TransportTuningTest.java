@@ -25,8 +25,8 @@ import org.junit.jupiter.api.Test;
 class TransportTuningTest {
 
   @Test
-  void defaultsBoundBothSessionQueuesAndPermitPingsBelowTheInterval() {
-    TransportTuning tuning = TransportTuning.defaults();
+  void theDefaultPropertiesBoundBothSessionQueuesAndPermitPingsBelowTheInterval() {
+    TransportTuning tuning = TransportTuning.of(new TransportProperties());
 
     assertThat(tuning.outboundCapacity()).isEqualTo(256);
     assertThat(tuning.outboundQueueBytes()).isEqualTo(1024 * 1024);
@@ -58,35 +58,18 @@ class TransportTuningTest {
     assertThat(tuning.keepAliveMillis()).isEqualTo(10_000L);
     assertThat(tuning.keepAliveTimeoutMillis()).isEqualTo(3_000L);
     assertThat(tuning.keepAliveWithoutCalls()).isFalse();
+    // 10 s is Netty's floor, so the smallest accepted interval still leaves a 2.5 s margin.
     assertThat(tuning.permitKeepAliveMillis()).isEqualTo(7_500L);
   }
 
   @Test
-  void aSubSecondIntervalStillKeepsThePermitBelowThePing() {
+  void aPermitNeverReachesTheIntervalItself() {
     TransportProperties grpc = new TransportProperties();
-    grpc.setKeepAliveTime(Duration.ofMillis(200));
+    grpc.setKeepAliveTime(Duration.ofSeconds(10));
 
-    // 200 - 50 = 150 ms: the permit stays below the interval instead of being clamped above it.
-    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isEqualTo(150L);
-    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isLessThan(200L);
-  }
-
-  @Test
-  void aOneMillisecondIntervalYieldsAZeroPermitBelowThePing() {
-    TransportProperties grpc = new TransportProperties();
-    grpc.setKeepAliveTime(Duration.ofMillis(1));
-
-    // The margin is at least one millisecond, so the permit cannot reach the interval itself.
-    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isZero();
-  }
-
-  @Test
-  void withFrameLimitsKeepsTheRestOfTheTuning() {
-    TransportTuning tuned = TransportTuning.defaults().withFrameLimits(4096, 8);
-
-    assertThat(tuned.maxInboundMessageBytes()).isEqualTo(4096);
-    assertThat(tuned.outboundCapacity()).isEqualTo(8);
-    assertThat(tuned.keepAliveMillis()).isEqualTo(TransportTuning.defaults().keepAliveMillis());
-    assertThat(tuned.outboundQueueBytes()).isEqualTo(TransportTuning.defaults().outboundQueueBytes());
+    // The margin is at least one millisecond, so the permit stays below the ping interval instead
+    // of letting a ping that arrives a hair early trip the server's limiter.
+    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isEqualTo(7_500L);
+    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isLessThan(10_000L);
   }
 }

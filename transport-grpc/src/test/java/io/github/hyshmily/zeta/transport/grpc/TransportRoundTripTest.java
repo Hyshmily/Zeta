@@ -61,8 +61,8 @@ class TransportRoundTripTest {
   private GrpcTransport transport;
 
   @BeforeEach
-  void setUp() throws Exception {
-    server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(4 * 1024 * 1024, 64), "order");
+  void setUp() {
+    server = new GrpcWorkerServer(0, tuning(4 * 1024 * 1024), "order");
   }
 
   @AfterEach
@@ -94,7 +94,7 @@ class TransportRoundTripTest {
   @Test
   void anUplinkFrameReachesItsPlaneHandler() {
     BlockingQueue<WireFrame> reports = new LinkedBlockingQueue<>();
-    server.on(WireFrame.TAG_REPORT, reports::add);
+    server.on(WireFrame.Tag.REPORT, reports::add);
     startServer();
     connect("order", "app-1", frame -> {});
     await("session registered", () -> server.sessions().size() == 1);
@@ -122,11 +122,15 @@ class TransportRoundTripTest {
     GrpcTransport secondTransport = GrpcTransport.connect(
       "127.0.0.1",
       server.port(),
-      new TransportMethods.Hello("order", "app-1"),
-      second::add
+      "order",
+      "app-1",
+      second::add,
+      tuning(4 * 1024 * 1024),
+      null,
+      null
     );
     try {
-      await("predecessor displaced", () -> server.sessions().closed() >= 1 && server.sessions().size() == 1);
+      await("predecessor displaced", () -> server.sessions().opened() >= 2 && server.sessions().size() == 1);
       assertThat(server.broadcast(decision("k", DecisionKind.COOL, 8L))).isEqualTo(1);
       assertThat(poll(second).tag()).isEqualTo(WireFrame.TAG_DECISION);
     } finally {
@@ -136,7 +140,7 @@ class TransportRoundTripTest {
 
   @Test
   void aMatchingTenantRegistersASession() {
-    server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1024 * 1024, 64), "order");
+    server = new GrpcWorkerServer(0, tuning(1024 * 1024), "order");
     startServer();
     connect("order", "app-1", frame -> {});
 
@@ -145,15 +149,18 @@ class TransportRoundTripTest {
 
   @Test
   void aForeignTenantIsRejectedAtTheHandshake() throws Exception {
-    server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1024 * 1024, 64), "order");
+    server = new GrpcWorkerServer(0, tuning(1024 * 1024), "order");
     startServer();
-    ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.port()).usePlaintext().build();
+    ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.port())
+      .usePlaintext()
+      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("other", "app-1")))
+      .build();
     try {
       CountDownLatch terminated = new CountDownLatch(1);
       AtomicReference<Throwable> failure = new AtomicReference<>();
       ClientCalls.asyncServerStreamingCall(
         channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-        new TransportMethods.Hello("other", "app-1"),
+        TransportMethods.Empty.INSTANCE,
         new StreamObserver<>() {
           @Override
           public void onNext(WireFrame frame) {}
@@ -189,8 +196,12 @@ class TransportRoundTripTest {
     GrpcTransport unreachable = GrpcTransport.connect(
       "127.0.0.1",
       port,
-      new TransportMethods.Hello("order", "app-1"),
-      frame -> {}
+      "order",
+      "app-1",
+      frame -> {},
+      tuning(4 * 1024 * 1024),
+      null,
+      null
     );
     try {
       assertThat(unreachable.isConnected()).isFalse();
@@ -218,7 +229,7 @@ class TransportRoundTripTest {
   @Test
   void closingTheServerEndsAnUplinkItsPeerNeverCloses() throws Exception {
     CountDownLatch delivered = new CountDownLatch(1);
-    server.on(WireFrame.TAG_REPORT, frame -> delivered.countDown());
+    server.on(WireFrame.Tag.REPORT, frame -> delivered.countDown());
     startServer();
     ManagedChannel channel = uplinkChannel("order", "app-1");
     try {
@@ -254,7 +265,7 @@ class TransportRoundTripTest {
   @Test
   void anUplinkForAnotherTenantIsRejectedBeforeItsFirstFrameReachesAPlane() throws Exception {
     AtomicInteger delivered = new AtomicInteger();
-    server.on(WireFrame.TAG_REPORT, frame -> delivered.incrementAndGet());
+    server.on(WireFrame.Tag.REPORT, frame -> delivered.incrementAndGet());
     startServer();
     ManagedChannel channel = uplinkChannel("another-app", "app-1");
     try {
@@ -296,16 +307,10 @@ class TransportRoundTripTest {
 
   @Test
   void anOversizedFrameIsRefusedWithoutKillingTheStreams() {
-    TransportTuning tuning = TransportTuning.defaults().withFrameLimits(1024, 64);
-    server = new GrpcWorkerServer(0, tuning, "order");
+    TransportTuning narrow = tuning(1024);
+    server = new GrpcWorkerServer(0, narrow, "order");
     startServer();
-    transport = GrpcTransport.connect(
-      "127.0.0.1",
-      server.port(),
-      new TransportMethods.Hello("order", "app-1"),
-      frame -> {},
-      tuning
-    );
+    transport = GrpcTransport.connect("127.0.0.1", server.port(), "order", "app-1", frame -> {}, narrow, null, null);
     await("stream established", transport::isConnected);
 
     WireFrame oversized = WireCodec.encodeSync(
@@ -333,7 +338,7 @@ class TransportRoundTripTest {
   @Test
   void aConcurrentHalfCloseAndShutdownWriteExactlyOneTerminalSignal() throws Exception {
     CountDownLatch delivered = new CountDownLatch(1);
-    server.on(WireFrame.TAG_REPORT, frame -> delivered.countDown());
+    server.on(WireFrame.Tag.REPORT, frame -> delivered.countDown());
     startServer();
     ManagedChannel channel = uplinkChannel("order", "app-1");
     AtomicInteger terminals = new AtomicInteger();
@@ -402,9 +407,13 @@ class TransportRoundTripTest {
   @Test
   void anUplinkOpenedAfterStopAcceptingIsRefusedWithoutReachingAPlane() throws Exception {
     AtomicInteger delivered = new AtomicInteger();
-    server.on(WireFrame.TAG_REPORT, frame -> delivered.incrementAndGet());
+    server.on(WireFrame.Tag.REPORT, frame -> delivered.incrementAndGet());
     startServer();
+    int boundPort = server.port();
     server.stopAccepting();
+    // A graceful listener shutdown terminates the underlying server once its last call completes;
+    // the bound port must stay readable so a peer can still be told where the endpoint was.
+    assertThat(server.port()).isEqualTo(boundPort);
     ManagedChannel channel = uplinkChannel("order", "app-1");
     try {
       CountDownLatch terminated = new CountDownLatch(1);
@@ -458,9 +467,21 @@ class TransportRoundTripTest {
     transport = GrpcTransport.connect(
       "127.0.0.1",
       server.port(),
-      new TransportMethods.Hello(appName, instanceId),
-      sink
+      appName,
+      instanceId,
+      sink,
+      tuning(4 * 1024 * 1024),
+      null,
+      null
     );
+  }
+
+  /**
+   * A tuning with the given inbound frame limit, matching the shipped defaults everywhere else: the
+   * client refuses a frame over the peer's limit instead of resetting the stream.
+   */
+  private static TransportTuning tuning(int maxInboundMessageBytes) {
+    return new TransportTuning(maxInboundMessageBytes, 64, 1024 * 1024, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
   }
 
   /** A bare channel carrying the handshake metadata, for driving one RPC by hand. */

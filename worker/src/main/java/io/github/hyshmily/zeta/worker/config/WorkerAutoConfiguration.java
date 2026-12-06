@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.grpc.worker.SessionRegistry;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
@@ -44,6 +45,8 @@ import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.HotKeyEndpoint;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
+import io.micrometer.core.instrument.FunctionCounter;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -755,6 +758,34 @@ public class WorkerAutoConfiguration {
     }
 
     /**
+     * Exposes Worker downlink session gauges and monotonic frame/session counters to Micrometer
+     * when a {@link MeterRegistry} is present.
+     *
+     * @param server           the stream endpoint holding the session registry
+     * @param registryProvider optional Micrometer registry
+     * @return initializer binding the meters after singletons exist
+     */
+    @Bean
+    public SmartInitializingSingleton grpcWorkerSessionMeters(
+      GrpcWorkerServer server,
+      ObjectProvider<MeterRegistry> registryProvider
+    ) {
+      return () ->
+        registryProvider.ifAvailable(registry -> {
+          SessionRegistry sessions = server.sessions();
+          Gauge.builder("zeta.worker.sessions.active", sessions, SessionRegistry::size)
+            .description("App instances currently holding a live downlink session")
+            .register(registry);
+          FunctionCounter.builder("zeta.worker.sessions.dropped.total", sessions, SessionRegistry::dropped)
+            .description("Frames dropped because a session outbound queue was full or closed")
+            .register(registry);
+          FunctionCounter.builder("zeta.worker.sessions.opened.total", sessions, SessionRegistry::opened)
+            .description("Cumulative downlink sessions opened since startup")
+            .register(registry);
+        });
+    }
+
+    /**
      * Registers the plane handlers and binds the port as the last lifecycle step.
      *
      * <p>The handlers need {@link ReportConsumer}, which needs the decision funnel, which needs the
@@ -800,12 +831,12 @@ public class WorkerAutoConfiguration {
             return;
           }
           String appName = appProperties.getAppName();
-          server.on(WireFrame.TAG_REPORT, consumer::onFrame);
+          server.on(WireFrame.Tag.REPORT, consumer::onFrame);
           // Sync is a peer fan-out, not a Worker-local operation: the receiving Worker relays the
           // frame to its own sessions, which is how an App reaches instances connected to another
           // Worker. The relay reads only the tenant and the sender, then forwards the same encoded
           // bytes. The sender's own session is skipped: its local mutation already applied.
-          server.on(WireFrame.TAG_SYNC, frame -> {
+          server.on(WireFrame.Tag.SYNC, frame -> {
             WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
             String tenant = route.appName();
             if (!appName.equals(tenant)) {

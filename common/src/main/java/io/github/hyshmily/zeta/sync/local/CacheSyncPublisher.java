@@ -21,6 +21,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.transport.SyncSink;
+import io.github.hyshmily.zeta.transport.wire.ByteWriter;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
@@ -110,8 +111,8 @@ public class CacheSyncPublisher {
   }
 
   /**
-   * Broadcasts multi-key invalidations in chunks of at most {@link SyncEntry#MAX_BATCH_ENTRIES}
-   * entries without deduplication.
+   * Broadcasts multi-key invalidations without deduplication, splitting chunks at both
+   * {@link SyncEntry#MAX_BATCH_ENTRIES} and {@link SyncEntry#MAX_BATCH_BYTES}.
    *
    * @param entries key/version pairs to invalidate; {@code null}/empty is a no-op and invalid
    *                entries are skipped
@@ -122,23 +123,33 @@ public class CacheSyncPublisher {
     if (entries == null || entries.isEmpty()) {
       return true;
     }
+    long chunkBytes = 0L;
     boolean published = true;
+    long budget = Math.max(0L, SyncEntry.MAX_BATCH_BYTES - syncBatchHeaderBytes());
     List<SyncEntry> chunk = new ArrayList<>(Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES));
     for (SyncEntry entry : entries) {
       if (entry == null || invalidCacheKey(entry.key()) || entry.version() <= 0L) {
         continue;
       }
-      chunk.add(entry);
-      if (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES) {
+      long cost = ByteWriter.utf8Length(entry.key()) + 13L;
+      if (!chunk.isEmpty() && (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES || chunkBytes + cost > budget)) {
         published &= publishBatchChunk(chunk);
         // Safe to reuse: publishBatchChunk encodes and sends synchronously without retaining chunk.
         chunk.clear();
+        chunkBytes = 0L;
       }
+      chunk.add(entry);
+      chunkBytes += cost;
     }
     if (!chunk.isEmpty()) {
       published &= publishBatchChunk(chunk);
     }
     return published;
+  }
+
+  private long syncBatchHeaderBytes() {
+    // Upper bound on writeSyncHead + varint count: tag(1) + app(5+bytes) + instance(5+bytes) + node(10) + type(1) + id(8) + count(5).
+    return 35L + (appName == null ? 0L : ByteWriter.utf8Length(appName)) + ByteWriter.utf8Length(identity.instanceId());
   }
 
   /**
@@ -280,20 +291,18 @@ public class CacheSyncPublisher {
   }
 
   /**
-   * Hands one finished frame to the sink, counting any unchecked transport error without logging
-   * (callers aggregate batch-level warnings).
+   * Hands one finished frame to the sink, counting refused sends without logging (callers aggregate
+   * batch-level behavior).
    *
    * @param frame the encoded frame
-   * @return {@code true} on success, {@code false} on failure
+   * @return {@code true} when at least one Worker accepted the frame, {@code false} otherwise
    */
   private boolean publishFrame(WireFrame frame) {
-    try {
-      syncSink.send(frame);
+    if (syncSink.send(frame) > 0) {
       return true;
-    } catch (RuntimeException e) {
-      sendFailureCounter.increment();
-      return false;
     }
+    sendFailureCounter.increment();
+    return false;
   }
 
   /**

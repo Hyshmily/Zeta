@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.transport.grpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -24,31 +25,75 @@ import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.ClientCalls;
+import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.Validation;
+import jakarta.validation.Validator;
+import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests the keep-alive contract end to end: a Worker that permits the configured interval keeps an
- * idle stream open across many ping cycles, which is what detects a half-open connection after a
- * network partition.
+ * Pins the keep-alive floor both ends actually enforce.
  *
- * <p>Why the permit is derived rather than copied: gRPC's limiter accepts a ping only when it
- * arrives at least {@code permitKeepAliveTime} after the previous one, so a permit equal to the
- * client's interval can reject a ping that merely arrives a few milliseconds early — and three
- * rejections end the connection with {@code GOAWAY too_many_pings}. {@link
- * TransportTuning#permitKeepAliveMillis()} sits below the interval for that reason.
+ * <p>{@code grpc-netty}'s {@code KeepAliveManager} clamps an idle ping interval up to 10 s and a ping
+ * timeout up to 10 ms; a smaller configured value is silently raised on the wire while this
+ * deployment derives its permit from the configured one. The properties therefore reject a smaller
+ * value at startup instead of letting the two ends disagree.
+ *
+ * <p>The end-to-end half proves a stream survives the first real ping at that floor: the server
+ * permits {@link TransportTuning#permitKeepAliveMillis()} of a quarter-interval margin, so the ping
+ * that the client sends at ten seconds is accepted rather than answered with
+ * {@code GOAWAY too_many_pings}.
  */
 class KeepAliveTest {
 
-  private static final long PING_MILLIS = 400L;
+  /** Netty's floor; below this the client is clamped and the test would prove nothing. */
+  private static final long PING_MILLIS = 10_000L;
+
+  private static final Validator VALIDATOR = Validation.buildDefaultValidatorFactory().getValidator();
 
   @Test
-  void aWorkerThatPermitsTheIntervalKeepsTheStreamOpen() throws Exception {
-    TransportTuning serverTuning = tuning(300L);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, serverTuning, "app-1")) {
-      server.on(WireFrame.TAG_DECISION, frame -> {});
+  void aPingIntervalBelowTheNettyFloorIsRejectedAtStartup() {
+    TransportProperties properties = new TransportProperties();
+    properties.setKeepAliveTime(Duration.ofMillis(400));
+
+    Set<ConstraintViolation<TransportProperties>> violations = VALIDATOR.validate(properties);
+
+    assertThat(violations)
+      .extracting(violation -> violation.getPropertyPath().toString())
+      .contains("keepAliveTimeValid");
+  }
+
+  @Test
+  void aPingTimeoutBelowTheNettyFloorIsRejectedAtStartup() {
+    TransportProperties properties = new TransportProperties();
+    properties.setKeepAliveTimeout(Duration.ofMillis(1));
+
+    Set<ConstraintViolation<TransportProperties>> violations = VALIDATOR.validate(properties);
+
+    assertThat(violations)
+      .extracting(violation -> violation.getPropertyPath().toString())
+      .contains("keepAliveTimeoutValid");
+  }
+
+  @Test
+  void aWorkerThatPermitsTheIntervalKeepsTheStreamOpenAcrossARealPing() throws Exception {
+    TransportTuning tuning = new TransportTuning(
+      1024 * 1024,
+      64,
+      1024 * 1024,
+      256 * 1024,
+      PING_MILLIS,
+      1_000L,
+      true,
+      PING_MILLIS - PING_MILLIS / 4
+    );
+    try (GrpcWorkerServer server = new GrpcWorkerServer(0, tuning, "app-1")) {
+      server.on(WireFrame.Tag.DECISION, frame -> {});
       server.start();
 
       CountDownLatch terminated = new CountDownLatch(1);
@@ -56,17 +101,16 @@ class KeepAliveTest {
       try {
         openDownlink(channel, terminated);
 
-        // Several ping intervals with no downlink traffic: the pings are the only keep-alive.
-        assertThat(terminated.await(3, TimeUnit.SECONDS)).isFalse();
+        // One full idle interval plus its timeout: the ping has been sent and answered, and a
+        // rejected ping would have torn the stream down instead of leaving the session in place.
+        assertThat(terminated.await(PING_MILLIS + 2_000L, TimeUnit.MILLISECONDS))
+          .as("the stream survived the first keep-alive ping")
+          .isFalse();
         assertThat(server.sessions().size()).isEqualTo(1);
       } finally {
         channel.shutdownNow();
       }
     }
-  }
-
-  private static TransportTuning tuning(long permitMillis) {
-    return new TransportTuning(1024 * 1024, 64, 1024 * 1024, 64 * 1024, PING_MILLIS, 1_000L, true, permitMillis);
   }
 
   private static ManagedChannel channel(int port, long pingMillis) {
@@ -75,13 +119,14 @@ class KeepAliveTest {
       .keepAliveTime(pingMillis, TimeUnit.MILLISECONDS)
       .keepAliveTimeout(1, TimeUnit.SECONDS)
       .keepAliveWithoutCalls(true)
+      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("app-1", "instance-1")))
       .build();
   }
 
   private static void openDownlink(ManagedChannel channel, CountDownLatch terminated) {
     ClientCalls.asyncServerStreamingCall(
       channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-      new TransportMethods.Hello("app-1", "instance-1"),
+      TransportMethods.Empty.INSTANCE,
       new StreamObserver<>() {
         @Override
         public void onNext(WireFrame frame) {}

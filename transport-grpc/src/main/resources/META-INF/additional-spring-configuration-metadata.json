@@ -33,19 +33,19 @@
     {
       "name": "zeta.transport.flow-control-window",
       "type": "java.lang.Integer",
-      "description": "Per-stream HTTP/2 flow-control window; bounds the bytes in flight before deframing.",
+      "description": "Per-stream HTTP/2 flow-control window; bounds the bytes in flight before deframing. Must be at least 65535.",
       "defaultValue": 262144
     },
     {
       "name": "zeta.transport.keep-alive-time",
       "type": "java.time.Duration",
-      "description": "Interval between keep-alive pings on an idle connection; set it the same on both ends. Must be at least 1ms.",
+      "description": "Interval between keep-alive pings on an idle connection; set it the same on both ends. Must be at least 10s.",
       "defaultValue": "30s"
     },
     {
       "name": "zeta.transport.keep-alive-timeout",
       "type": "java.time.Duration",
-      "description": "How long a keep-alive ping may stay unanswered before the connection is torn down. Must be at least 1ms.",
+      "description": "How long a keep-alive ping may stay unanswered before the connection is torn down. Must be at least 10ms.",
       "defaultValue": "10s"
     },
     {

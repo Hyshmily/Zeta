@@ -23,18 +23,20 @@ import io.github.hyshmily.zeta.util.Internal;
  * key's ring position.
  *
  * <p>The reporter owns batching, routing and the retry-free drop policy; an implementation owns only
- * how the message reaches {@code workerNodeId}. A send may throw any {@link RuntimeException}; the
- * reporter counts it as a failed batch and keeps the window's counts out of the Worker, so an
- * implementation must not retry internally (design decisions: reporting).
+ * how the message reaches {@code workerNodeId}. Refused sends keep the window's counts out of the
+ * Worker; an implementation returns {@code false} rather than throwing on backpressure or missing
+ * links and must not retry internally (design decisions: reporting).
  */
 @Internal
+@FunctionalInterface
 public interface ReportSink {
   /**
    * Sends one batch to the given Worker node.
    *
    * @param workerNodeId the target Worker's stable node id, never {@code null}
    * @param message      the batch to send, never {@code null}
-   * @throws RuntimeException when the message could not be handed to the transport
+   * @return {@code true} when handed to the transport, {@code false} when refused (no link,
+   *         backpressure or oversized frame)
    */
-  void publish(String workerNodeId, ReportMessage message);
+  boolean publish(String workerNodeId, ReportMessage message);
 }

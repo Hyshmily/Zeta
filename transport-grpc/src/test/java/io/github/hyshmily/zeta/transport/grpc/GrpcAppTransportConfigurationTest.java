@@ -87,7 +87,7 @@ class GrpcAppTransportConfigurationTest {
         assertThat(context.getBean(SyncSink.class)).isInstanceOf(GrpcSyncSink.class);
         assertThat(context).hasSingleBean(KeyReporter.class);
         assertThat(context).hasSingleBean(CacheSyncPublisher.class);
-        assertThat(context.getBean(GrpcAppLinks.class).byNodeId()).containsOnlyKeys("worker-1");
+        assertThat(context.getBean(GrpcAppLinks.class).transport("worker-1")).isNotNull();
       });
   }
 
@@ -104,7 +104,7 @@ class GrpcAppTransportConfigurationTest {
 
   @Test
   void aSyncFrameOnTheDownlinkReachesTheCacheSyncListener() throws Exception {
-    GrpcWorkerServer server = new GrpcWorkerServer(0, TransportTuning.defaults().withFrameLimits(1 << 20, 64), "order");
+    GrpcWorkerServer server = new GrpcWorkerServer(0, tuning(), "order");
     server.start();
     try {
       CacheSyncListener listener = mock(CacheSyncListener.class);
@@ -132,9 +132,7 @@ class GrpcAppTransportConfigurationTest {
           server.broadcast(WireCodec.encodeSync("order", "peer-1", 1L, SyncType.INVALIDATE, 1L, 7L, "cache-key"));
           await("the sync frame", () -> received.get() != null);
           assertThat(
-            WireCodec.decodeSync(received.get(), app -> true, "app-1")
-              .single()
-              .key()
+            ((WireCodec.SingleSync) WireCodec.decodeSync(received.get(), app -> true, "app-1")).event().key()
           ).isEqualTo("cache-key");
         });
     } finally {
@@ -184,13 +182,13 @@ class GrpcAppTransportConfigurationTest {
         // The Web server drains at DEFAULT_PHASE - 1024, so the links stop has to run behind it.
         assertThat(bootstrap.getPhase()).isLessThan(SmartLifecycle.DEFAULT_PHASE - 1024);
         GrpcAppLinks links = context.getBean(GrpcAppLinks.class);
-        assertThat(links.byNodeId()).containsOnlyKeys("worker-1");
+        assertThat(links.transport("worker-1")).isNotNull();
 
         bootstrap.stop();
 
         // The outbound channels survive the lifecycle stop: singleton destruction closes them, after
         // the broadcast buffer has flushed its pending sync frames.
-        assertThat(links.byNodeId()).containsOnlyKeys("worker-1");
+        assertThat(links.transport("worker-1")).isNotNull();
       });
   }
 
@@ -201,6 +199,22 @@ class GrpcAppTransportConfigurationTest {
         "zeta.app-name=order",
         "zeta.transport.discovery=static",
         "zeta.transport.keep-alive-time=0s",
+        "zeta.transport.workers[0].node-id=worker-1",
+        "zeta.transport.workers[0].address=127.0.0.1:65001"
+      )
+      .run(context -> {
+        assertThat(context).hasFailed();
+        assertThat(context.getStartupFailure()).hasStackTraceContaining("zeta.transport.keep-alive-time");
+      });
+  }
+
+  @Test
+  void aKeepAliveBelowTheNettyFloorFailsStartupInsteadOfBeingSilentlyRaised() {
+    runner
+      .withPropertyValues(
+        "zeta.app-name=order",
+        "zeta.transport.discovery=static",
+        "zeta.transport.keep-alive-time=2s",
         "zeta.transport.workers[0].node-id=worker-1",
         "zeta.transport.workers[0].address=127.0.0.1:65001"
       )
@@ -236,6 +250,10 @@ class GrpcAppTransportConfigurationTest {
           .hasMessageContaining("zeta.transport.dns.service")
           .hasMessageContaining("discovery=static");
       });
+  }
+
+  private static TransportTuning tuning() {
+    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
   }
 
   private static void await(String what, BooleanSupplier condition) {

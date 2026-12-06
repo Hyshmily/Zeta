@@ -139,8 +139,7 @@ the frame. The array also removes a per-send iterator and a linear skip of `star
 `GrpcAppLinks`, `GrpcSyncSink`.
 
 **Every downlink tag has exactly one dispatcher arm.** The downlink switch is the complete routing
-table: `TAG_DECISION` to the `WorkerListener`, `TAG_SYNC` to the `CacheSyncListener`,
-`TAG_HEARTBEAT` to the health view and ring. A tag without an arm is not ignored traffic — it is a
+table: `TAG_DECISION` and `TAG_HOT_SNAPSHOT` to the `WorkerListener` (a live decision and the connection-time snapshot of the same lease table), `TAG_SYNC` to the `CacheSyncListener`, `TAG_HEARTBEAT` to the health view and ring. A tag without an arm is not ignored traffic — it is a
 silently dropped plane. The `sync` arm is what makes cross-instance REFRESH/INVALIDATE reach the
 receiver; without it every sync frame fell into the default debug line while the sender's `send`
 still reported success, so the instances diverged until their hard TTL. Owner:
@@ -155,14 +154,12 @@ reached a registry that was not frozen and a keep-warm scheduler that was not at
 silently skipped their work — a warm-up that never happened, with nothing in the log. Starting the
 links from `SmartLifecycle` puts the same two steps (resolve the dispatcher, open the streams) after
 every initializing-singleton callback by construction, and still before the first frame: nothing is
-subscribed until `start()`. Stopping closes the links while the pools they dispatch into are alive;
-the bean's `destroyMethod` remains the fallback for a context that fails before the lifecycle starts.
+subscribed until `start()`. Stopping only refuses new downlink callbacks and leaves the outbound channels open, because the Web server is still draining and those requests still broadcast sync frames; the links themselves close from the bean's `destroyMethod`, after the reporter, the broadcast buffer and the send executor have stopped — dependents are destroyed before the bean they depend on.
 Owner: `GrpcAppTransportConfiguration.grpcLinksBootstrap`, `WarmRegistryFinalizer`.
 
 **A session replaces the report fence.** A reconnect rebuilds both directions, and the outbound
 report buffer dies with the connection, so a pre-restart window cannot be replayed into the new
-incarnation. That is why `ReportMessage.targetEpoch` no longer has a consumer-side check to perform;
-the fence is structural rather than a field a queue could preserve. Owner: `GrpcTransport`,
+incarnation. That is also why `ReportMessage.targetEpoch` is still checked on the receiving side: a batch that crosses an incarnation fence is refused by `ReportConsumer.acceptHeader` instead of confirming HOT from a previous incarnation's traffic. The fence is structural for a live connection and a field check for anything the dispatcher still holds. Owner: `GrpcTransport`,
 `GrpcAppLinks`.
 
 **A frame is one pre-encoded array whose first byte is its plane tag.** The plane that owns a
@@ -2716,7 +2713,7 @@ already read. Owner: `WireCodec.decodeReport`, `WireCodec.ReportGate`,
 lowest phase first and stops them highest first, and components sharing a phase have no defined
 order. The shipped ladder is `DecisionDispatcher` (`MAX_VALUE - 20`) → `CoolingScheduler`
 (`MAX_VALUE - 10`) → the stream endpoint (`MAX_VALUE - 5`) → `WorkerScheduling`
-(`DEFAULT_PHASE`, `MAX_VALUE`). Starting therefore readies the final drain and the cool-down wheels
+(`DEFAULT_PHASE`, i.e. `Integer.MAX_VALUE`). Starting therefore readies the final drain and the cool-down wheels
 before the endpoint binds, and starts the heartbeat last; stopping reverses it, so `WorkerScheduling`
 cancels the heartbeat before anything else moves, and the drain stops before the last COOL. A
 default-phase consumer and `WorkerScheduling` in the same phase made that order a race in both
@@ -3103,8 +3100,8 @@ WARN naming the three stable sources. Owner: `WorkerProperties.nodeId`, `WorkerA
 
 **The planes are separated by tag, encoder and thread pool.** Heartbeats travel as heartbeat frames,
 decisions as decision frames, on the same downlink session; each is encoded by its own sender
-(`WorkerHeartbeatProducer` and `WorkerBroadcaster`) and handed to the session's control queue through
-one shared `Consumer<WireFrame>`, bounded by frame count, so a frame that finds the bound reached is
+(`WorkerHeartbeatProducer` and `WorkerBroadcaster`) and handed to the session through one shared `FrameSender`,
+bounded by frame count, so a frame that finds the bound reached is
 dropped for that session and counted rather than blocking the funnel. Cache-sync frames travel in the session's separate sync queue, which also carries the
 payload-byte bound. Both planes are fire-and-forget — a lost beat heals on the
 next one, a lost decision on the next promotion or the App's hard TTL — which is why the broker's
@@ -3125,7 +3122,7 @@ blocked by decision traffic or by a stalled peer — and the session's control-f
 two thread pools above are where it now lives.
 
 **The Worker's senders own the frame they publish.** `WorkerAutoConfiguration` defines the shared
-`Consumer<WireFrame>` over the stream server, and the broadcaster and the heartbeat producer receive
+`FrameSender` (`GrpcWorkerServer::broadcast`) over the stream server, and the broadcaster and the heartbeat producer receive
 it by type; each stamps its own header (node id, epoch, tenant) and encodes the frame, so no wrapper
 class sits between a decision and its bytes; the app-plane nested configurations (`ReportPlane`, `SyncPlane`,
 `DecisionPlane` in `ZetaClusterAutoConfiguration`) are disabled whenever
@@ -3898,7 +3895,7 @@ five bytes per length varint), because the transport limits the whole frame, not
 key whose real encoding exceeds that budget cannot be published in any frame; it is skipped and logged
 rather than sent in a frame the peer must refuse. The failure this closes is a reconnect loop, not one
 lost frame: a snapshot over `max-inbound-message-bytes` is answered with `RESOURCE_EXHAUSTED`, which
-resets the whole bidirectional stream, and the reconnect produces the same oversize snapshot — every
+resets the whole stream pair, and the reconnect produces the same oversize snapshot — every
 heartbeat, decision and sync frame on that link stops with it. Owner: `HotSnapshotPublisher.publish`.
 
 **A snapshot publishes only decisions that reached the wire.** A lease carries no expiry, so an entry
@@ -9166,14 +9163,14 @@ framed batch is the one shape that is not an event. Owner: `WireCodec.decodeSync
 `Batch`.
 
 **The Worker's senders encode their own frames.** `WorkerBroadcaster` and `WorkerHeartbeatProducer`
-hold a `Consumer<WireFrame>` and encode the bytes themselves; the `DecisionSink` / `MembershipSink`
+hold a `FrameSender` and encode the bytes themselves; the `DecisionSink` / `MembershipSink`
 interfaces and their two gRPC adapters are gone. _The failure it removes:_ both adapters were pure
 pass-throughs — one built a `DecisionStamp` and a `WorkerDecision` per broadcast before calling the
 encoder, the other forwarded a single line — so a decision cost two temporary objects and a second
 method hop with no policy in between, and a policy that has to be added later had no obvious home.
 _What holds it now:_ the broadcaster owns the decision ledger and the debounce and is the only
 component that knows how a decision reaches the wire; the transport owns the fan-out behind one
-shared lambda (`frame -> server.broadcast(appName, frame)`), which is also the seam a unit test
+shared bound method reference (`server::broadcast`), which is also the seam a unit test
 replaces. The App-side `ReportSink` and `SyncSink` stay interfaces: they carry routing, target
 rotation and failover, and they gate the single-node and cluster bean graphs. Owner:
 `WorkerBroadcaster`, `WorkerHeartbeatProducer`,
@@ -9278,13 +9275,16 @@ none still disables its own gate. Owner: `AppIsolationFilter`.
 
 **A node-id collision heals on exactly one side, deterministically.** The sync listener keeps a
 1024-bit bitmap of observed peer node ids, reads it lock-free on the steady path and sets a bit only
-on the first sighting. On a collision the instance with the **smaller** instance id waits for the
-other, and the larger one moves to an observed-free node id and reassigns the `NodeIdentity` and the
-stamp clock in the same critical section, with the warning logged outside the lock. The failure
+on the first sighting. On a collision **every instance that observes it heals itself**: the first
+frame whose `originNodeId` equals the local id moves this instance to an observed-free node id and
+reassigns the `NodeIdentity` and the stamp clock in the same critical section, with the warning
+logged outside the lock. The heal re-checks under the lock so a concurrent frame cannot move the
+instance twice. The failure
 this closes: two instances sharing a 10-bit node id minted equal stamps, so each side's version
 guard skipped the other's writes and the pair silently stopped converging — with no signal beyond a
-DEBUG line. A unilateral heal by arrival order could make both sides move at once and land on each
-other's new id; the instance-id comparison makes the choice total. Owner: `CacheSyncListener`,
+DEBUG line. A unilateral heal by arrival order makes both sides move at once; the observed bitmap is
+what keeps that safe, because each instance picks an id it has not seen the peer use, and the
+under-lock re-check stops it from moving twice on the same frame. Owner: `CacheSyncListener`,
 `NodeIdentity.reassignNodeId`, `StampClock.reassignNodeId`.
 
 **The stopped-state clock shares one slew budget.** `TimeSource` measures the fallback advance from

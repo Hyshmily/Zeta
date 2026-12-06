@@ -812,7 +812,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     }
 
     /**
-     * Returns the count of batches whose {@link ReportSink#publish} call threw an exception.
+     * Returns the count of batches refused by {@link ReportSink#publish}.
      *
      * @return publish failure count
      */
@@ -847,8 +847,8 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
      * Validates target incarnation and staleness for one {@link ShardBatch}, then publishes it.
      *
      * <p>The health probe can throw; the batch is then counted as dropped and the consumer survives.
-     * The publish itself is a non-blocking hand-off, so no watchdog or interrupt cleanup exists: a
-     * throwing sink is counted and the loop continues with the next batch.
+     * The publish itself is a non-blocking hand-off returning {@code false} on refusal, so no
+     * watchdog or interrupt cleanup exists: a refused send is counted and the loop continues.
      *
      * @param batch the dequeued shard batch
      */
@@ -868,22 +868,21 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
         return;
       }
 
-      try {
-        reportSink.publish(
-          batch.target(),
-          new ReportMessage(
-            TimeSource.currentTimeMillis(),
-            appName,
-            batch.timestamp(),
-            batch.targetEpoch(),
-            batch.keys(),
-            batch.counts(),
-            batch.size()
-          )
-        );
-      } catch (RuntimeException e) {
+      boolean sent = reportSink.publish(
+        batch.target(),
+        new ReportMessage(
+          TimeSource.currentTimeMillis(),
+          appName,
+          batch.timestamp(),
+          batch.targetEpoch(),
+          batch.keys(),
+          batch.counts(),
+          batch.size()
+        )
+      );
+      if (!sent) {
         publishFailedCount.incrementAndGet();
-        log.warn("Failed to publish report batch for target={}, keys={}", batch.target(), batch.size(), e);
+        log.debug("Report sink refused batch for target={}, keys={}", batch.target(), batch.size());
       }
     }
   }

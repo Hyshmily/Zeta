@@ -496,11 +496,11 @@ public final class HeatDirectory {
     }
     // Re-anchor every tracked Worker from what this sweep actually saw, never from a fresh health
     // probe. A Worker with no surviving lease is dropped, so a dead or scaled-down Worker costs no
-    // steady-state probe and, more importantly, cannot keep failing the all-current short-circuit:
-    // with no production caller of HealthView.removeRecord, an epoch that never returns UNKNOWN
-    // kept the table in permanent full-scan mode. A surviving higher minimum means the old epoch's
-    // leases are all gone — the restart happened mid-sweep — so the record follows it up; leases of
-    // that old epoch are never skipped, because they were counted in this same sweep.
+    // steady-state probe and cannot keep failing the all-current short-circuit when its health
+    // record stays present without returning UNKNOWN (for example, a static topology entry). A
+    // surviving higher minimum means the old epoch's leases are all gone — the restart happened
+    // mid-sweep — so the record follows it up; leases of that old epoch are never skipped, because
+    // they were counted in this same sweep.
     for (Map.Entry<String, Long> tracked : trackedEpochs.entrySet()) {
       String workerId = tracked.getKey();
       long seenEpoch = tracked.getValue();

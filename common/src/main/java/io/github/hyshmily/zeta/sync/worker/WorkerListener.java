@@ -29,14 +29,14 @@ import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
 import jakarta.annotation.PreDestroy;
-import lombok.extern.slf4j.Slf4j;
-import org.jspecify.annotations.Nullable;
-
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
+import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Inbound listener for Worker HOT/COOL heat decisions, applying them to {@link HeatDirectory}
@@ -81,6 +81,8 @@ public class WorkerListener {
   private final List<HotKeyListener> listeners;
   private final @Nullable WarmScheduler warmScheduler;
   private final KeyDispatcher<DispatchTask> dispatcher;
+  private final Predicate<@Nullable String> decisionTenant;
+  private final Predicate<@Nullable String> snapshotTenant;
 
   private final LongAdder coolDispatchRejections = new LongAdder();
   private volatile boolean closed;
@@ -122,6 +124,8 @@ public class WorkerListener {
     this.contexts = contexts;
     this.warmScheduler = warmScheduler;
     this.isolation = new AppIsolationFilter(appName);
+    this.decisionTenant = isolation.acceptor(log, "worker decision");
+    this.snapshotTenant = isolation.acceptor(log, "hot snapshot");
     this.dispatcher = new KeyDispatcher<>(
       scheduler,
       "worker-listener",
@@ -159,9 +163,7 @@ public class WorkerListener {
    * @param frame the received frame, never {@code null}
    */
   public void onFrame(WireFrame frame) {
-    WorkerDecision decision = WireCodec.decodeDecision(frame, app ->
-      !isolation.dropIfForeign(app, log, "worker decision")
-    );
+    WorkerDecision decision = WireCodec.decodeDecision(frame, decisionTenant);
     if (decision == null) {
       return;
     }
@@ -207,7 +209,7 @@ public class WorkerListener {
     if (closed) {
       return;
     }
-    HotSnapshot chunk = WireCodec.decodeHotSnapshot(frame, app -> !isolation.dropIfForeign(app, log, "hot snapshot"));
+    HotSnapshot chunk = WireCodec.decodeHotSnapshot(frame, snapshotTenant);
     if (chunk == null) {
       return;
     }

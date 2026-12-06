@@ -19,7 +19,7 @@
 
 **Zeta** is a **local-first** caching and real-time hot-key management framework for multi-instance Spring Boot applications.
 
-It needs no external coordination store such as Redis or ZooKeeper and no message broker. Purely through the **direct bidirectional gRPC streams** between application instances (Apps) and the Worker cluster, it delivers end-to-end hot-key detection, automatic prewarming and keep-warm renewal, multi-node cache coherence and load degradation at minimal overhead — with **zero per-key pre-registration**.
+It needs no external coordination store such as Redis or ZooKeeper and no message broker. Purely through the **direct gRPC connections** between application instances (Apps) and the Worker cluster — an uplink and a downlink stream on one HTTP/2 connection each, it delivers end-to-end hot-key detection, automatic prewarming and keep-warm renewal, multi-node cache coherence and load degradation at minimal overhead — with **zero per-key pre-registration**.
 
 > [!NOTE]
 > Zeta `2.0.0` requires **Java 17+** with **Spring Boot 3.5.x**.
@@ -39,7 +39,7 @@ It needs no external coordination store such as Redis or ZooKeeper and no messag
 
 ## Core features
 
-- **No external middleware**: single-node mode works out of the box; cluster mode only needs stateless or lightly stateful Worker nodes, and Apps talk to them over direct bidirectional gRPC streams.
+- **No external middleware**: single-node mode works out of the box; cluster mode only needs stateless or lightly stateful Worker nodes, and Apps talk to them over direct gRPC connections, each carrying one uplink and one downlink stream.
 - **Two-tier heat awareness**: locally, a HeavyKeeper sketch gives microsecond-level Top-K counting; cluster-wide, Workers issue authoritative `HOT` / `COOL` leases from a sliding window and ordered rules (`EXACT` / `NAMESPACE` / `PREFIX` / `REGEX`).
 - **Heat decoupled from TTL**: heat state only decides whether background prewarm and keep-warm run; it never rewrites a TTL the application declared.
 - **Lightweight multi-node eventual consistency**: a lock-free monotonic version stamp (`StampClock`), a short write-coalescing window (`BroadcastBuffer`), causal cancellation and invalidation tombstones deliver cross-instance `INVALIDATE` / `REFRESH` without a consensus protocol.
@@ -65,11 +65,11 @@ Product cached = zeta.peek("product:123");
 ```
 
 - **Local layer (on by default)**: every instance runs a HeavyKeeper Top-K sketch. A key entering the Top-K set is marked **local-hot**; that is its own evidence for local prewarm and keep-warm renewal and it is exposed as observability data, but it **never rewrites the TTL the application declared**. A read miss coalesces concurrent requests through SingleFlight; background refresh of soft-expired entries is off by default.
-- **Cluster layer (on demand)**: each instance reports access counts over the gRPC stream to the Worker that owns the key on the consistent-hash ring. The Worker keeps a sliding window per key; thresholds are declared in **QPS** (`hot-qps` / `cool-qps`) and converted to window counts against the window actually in force at startup, then compared with the window sum (rules are ordered by `priority` descending, then by match specificity `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX`). `HOT` / `COOL` decisions are broadcast back to every instance of that tenant over the same bidirectional stream, and an instance that connects (a scale-out Pod, a reconnect) receives the Worker's live HOT set on the spot instead of waiting for the next transition.
+- **Cluster layer (on demand)**: each instance reports access counts over the gRPC stream to the Worker that owns the key on the consistent-hash ring. The Worker keeps a sliding window per key; thresholds are declared in **QPS** (`hot-qps` / `cool-qps`) and converted to window counts against the window actually in force at startup, then compared with the window sum (rules are ordered by `priority` descending, then by match specificity `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX`). `HOT` / `COOL` decisions are broadcast back to every instance of that tenant over the downlink stream of the same gRPC connection, and an instance that connects (a scale-out Pod, a reconnect) receives the Worker's live HOT set on the spot instead of waiting for the next transition.
 
 ### Multi-node cache coherence
 
-Zeta borrows the log-replication idea from databases and builds lightweight eventual consistency on the bidirectional streams between Apps and Workers, avoiding heavy consensus protocols such as Paxos or Raft:
+Zeta borrows the log-replication idea from databases and builds lightweight eventual consistency on the uplink and downlink streams each App holds to each Worker, avoiding heavy consensus protocols such as Paxos or Raft:
 
 1. **Lock-free monotonic version stamps**: when any instance issues a synced write (`put(key, value, PutPolicy.synced())`) or an invalidation, the local lock-free `StampClock` allocates a monotonically increasing `dataVersion`.
 2. **Short-window coalescing and causal cancellation**: `BroadcastBuffer` merges writes inside a short window (50 ms by default) and cancels buffered records of older versions before an `INVALIDATE` leaves.
@@ -340,7 +340,7 @@ Three steps confirm the App-to-Worker path; each block shows the Compose command
    # the App's management port, not the Worker's
    curl -s localhost:8080/actuator/hotkey | jq '.worker'
    ```
-   `health` should be `healthy` and `msSinceLastAnyHeartbeat` close to `1000`. If it is `-1`, check the `address`, the `app-name` match and whether `zeta.worker-listener.enabled` is `true`.
+   `health` should be `healthy` and `msSinceLastAnyHeartbeat` close to `1000`. If it is `-1`, check `zeta.transport.*` connectivity (discovery, Worker `address`), that `zeta.app-name` matches the Worker's tenant, and that the Worker process is alive. Heartbeats are recorded by the downlink dispatcher regardless of `zeta.worker-listener.enabled`, which only gates `TAG_DECISION` and `TAG_HOT_SNAPSHOT`.
 3. **The Worker receives report traffic** (expose `hotkeyworker` first: `MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,hotkeyworker`):
    ```bash
    # default path; with path-mapping it is /actuator/hotkey-worker

@@ -160,7 +160,9 @@ public class HotHitBenchmark {
   static final class DropPublisher implements ReportSink {
 
     @Override
-    public void publish(String target, ReportMessage message) {}
+    public boolean publish(String target, ReportMessage message) {
+      return true;
+    }
   }
 
   ScheduledExecutorService scheduler;

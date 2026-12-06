@@ -31,4 +31,7 @@ import io.github.hyshmily.zeta.util.Internal;
 public record SyncEntry(String key, long version) {
   /** Maximum entries accepted in one decoded {@link SyncType#INVALIDATE_BATCH} frame. */
   public static final int MAX_BATCH_ENTRIES = 1000;
+
+  /** Target byte ceiling per emitted {@link SyncType#INVALIDATE_BATCH} frame. */
+  public static final int MAX_BATCH_BYTES = 128 * 1024;
 }

@@ -44,14 +44,8 @@ class InboundBackpressureTest {
     AtomicInteger delivered = new AtomicInteger();
     CountDownLatch handlerEntered = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
-    try (
-      GrpcWorkerServer server = new GrpcWorkerServer(
-        0,
-        TransportTuning.defaults().withFrameLimits(1 << 20, 64),
-        "order"
-      )
-    ) {
-      server.on(WireFrame.TAG_REPORT, frame -> {
+    try (GrpcWorkerServer server = new GrpcWorkerServer(0, tuning(), "order")) {
+      server.on(WireFrame.Tag.REPORT, frame -> {
         delivered.incrementAndGet();
         handlerEntered.countDown();
         try {
@@ -91,6 +85,10 @@ class InboundBackpressureTest {
         channel.shutdownNow();
       }
     }
+  }
+
+  private static TransportTuning tuning() {
+    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
   }
 
   private static ClientCallStreamObserver<WireFrame> uplink(ManagedChannel channel) {

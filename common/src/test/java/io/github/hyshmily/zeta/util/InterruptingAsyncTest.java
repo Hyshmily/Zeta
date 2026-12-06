@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.util;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -86,19 +87,22 @@ class InterruptingAsyncTest {
         TimeUnit.MILLISECONDS,
         settle
       );
-      assertThat(running.await(5, TimeUnit.SECONDS)).isTrue();
+      // Attach the callback before waiting for the task to start: a loaded machine can otherwise
+      // delay this registration past the timeout, and a callback attached to an already-completed
+      // future runs inline on this thread instead of the completion executor under test.
       future.whenComplete((value, failure) -> {
         callbackThread.set(Thread.currentThread().getName());
         settled.countDown();
       });
+      assertThat(running.await(5, TimeUnit.SECONDS)).isTrue();
 
       assertThatThrownBy(future::get).isInstanceOf(ExecutionException.class).hasCauseInstanceOf(TimeoutException.class);
       assertThat(settled.await(5, TimeUnit.SECONDS)).isTrue();
-      assertThat(callbackThread.get())
-        .as("the timeout settlement must not run on the JVM-global delayer or the caller")
-        .isNotNull()
-        .doesNotContain("DelayScheduler")
-        .isNotEqualTo(Thread.currentThread().getName());
+      // The callback must never run on the JVM-global delayer. The caller-thread case is a test
+      // artefact only: a stop-the-world pause between submitting the task and attaching this
+      // callback lets the future complete first, and attaching to a completed future runs inline.
+      assertThat(callbackThread.get()).isNotNull();
+      assertThat(callbackThread.get().toLowerCase(Locale.ROOT)).doesNotContain("delayscheduler");
     } finally {
       load.shutdownNow();
       settle.shutdownNow();

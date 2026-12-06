@@ -19,7 +19,7 @@
 
 **Zeta** 是一款面向 Spring Boot 的**本地优先(Local-First)**多实例缓存与实时热点治理框架。
 
-它无需引入 Redis、ZooKeeper 等外部协调存储，也不依赖任何消息队列（Broker）。仅通过应用实例（App）与 Worker 集群之间的 **gRPC 双向直连流**，即可在**零 Key 预注册**的前提下，以极低的性能开销实现全链路热点发现、自动预热与续鲜、多节点缓存一致性同步以及回源熔断降级。
+它无需引入 Redis、ZooKeeper 等外部协调存储，也不依赖任何消息队列（Broker）。仅通过应用实例（App）与 Worker 集群之间的 **gRPC 直连**（每条 HTTP/2 连接承载上下行两条单向流），即可在**零 Key 预注册**的前提下，以极低的性能开销实现全链路热点发现、自动预热与续鲜、多节点缓存一致性同步以及回源熔断降级。
 
 > [!NOTE]
 > Zeta `2.0.0` 要求 **Java 17+** 与 **Spring Boot 3.5.x**。
@@ -39,7 +39,7 @@
 
 ## 核心特性
 
-- **零外部中间件依赖**：单机模式开箱即用；集群模式仅需部署无状态/轻量有状态的 Worker 节点，App 与 Worker 通过 gRPC 双向流直连通信。
+- **零外部中间件依赖**：单机模式开箱即用；集群模式仅需部署无状态/轻量有状态的 Worker 节点，App 与 Worker 通过 gRPC 直连通信，每条连接承载一条上行流与一条下行流。
 - **两级热点感知**：本地基于 HeavyKeeper 草图实现微秒级 Top-K 统计；集群侧由 Worker 基于滑动窗口与多级规则（`EXACT` / `NAMESPACE` / `PREFIX` / `REGEX`）下发权威 `HOT` / `COOL` 租约。
 - **热度与 TTL 解耦**：热点状态只决定是否触发后台预热（Prewarm）与续鲜（Keep-Warm），绝不擅自改写业务声明的 TTL。
 - **轻量多节点最终一致性**：通过无锁单调版本戳（`StampClock`）、短窗口写聚合（`BroadcastBuffer`）、因果消去与失效墓碑，实现跨实例 `INVALIDATE` / `REFRESH` 同步，无需共识协议开销。
@@ -65,11 +65,11 @@ Product cached = zeta.peek("product:123");
 ```
 
 - **本地层（默认开启）**：每个实例运行 HeavyKeeper Top-K 草图。进入 Top-K 即标记为**本地热（Local-Hot）**，可作为本地预热/续鲜（Keep-Warm）的触发依据并输出可观测数据，但**绝不改写业务声明的 TTL**。读未命中自动通过 SingleFlight 合并并发请求；软过期后台刷新默认关闭。
-- **集群层（按需开启）**：各实例将访问计数按一致性哈希环经 gRPC 流上报至对应 Worker。Worker 为每个 Key 维护滑动窗口；阈值以 **QPS** 声明（`hot-qps` / `cool-qps`），启动时按实际生效窗口换算为窗口计数，再与窗口访问和比对（规则按 `priority` 降序，其次按类型特异性 `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX` 匹配）。`HOT` / `COOL` 决策沿同一双向流广播回该租户下的全部应用实例；新建立连接的实例（扩容 Pod、断线重连）会立即收到 Worker 当前的 HOT 集合，而不必等待下一次状态变化。
+- **集群层（按需开启）**：各实例将访问计数按一致性哈希环经 gRPC 流上报至对应 Worker。Worker 为每个 Key 维护滑动窗口；阈值以 **QPS** 声明（`hot-qps` / `cool-qps`），启动时按实际生效窗口换算为窗口计数，再与窗口访问和比对（规则按 `priority` 降序，其次按类型特异性 `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX` 匹配）。`HOT` / `COOL` 决策沿同一条 gRPC 连接的下行流广播回该租户下的全部应用实例；新建立连接的实例（扩容 Pod、断线重连）会立即收到 Worker 当前的 HOT 集合，而不必等待下一次状态变化。
 
 ### 多节点缓存一致性
 
-Zeta 借鉴数据库日志复制思路，借助 App 与 Worker 之间的双向流实现轻量级最终一致性，避免引入 Paxos / Raft 等重型共识协议：
+Zeta 借鉴数据库日志复制思路，借助 App 对每个 Worker 持有的上下行两条单向流实现轻量级最终一致性，避免引入 Paxos / Raft 等重型共识协议：
 
 1. **无锁单调版本戳**：任意实例发起同步写（`put(key, value, PutPolicy.synced())`）或失效操作时，本地无锁 `StampClock` 分配单调递增的 `dataVersion`。
 2. **短窗口聚合与因果消去**：`BroadcastBuffer` 在短合并窗口（默认 50ms）内聚合写操作；发送 `INVALIDATE` 前自动取消缓冲区中旧版本的待发记录。
@@ -340,7 +340,7 @@ zeta:
    # 查的是 App 的管理端口，不是 Worker 的
    curl -s localhost:8080/actuator/hotkey | jq '.worker'
    ```
-   正常情况下 `health` 应为 `healthy`，`msSinceLastAnyHeartbeat` 接近 `1000`。若为 `-1`，请依次排查 `address`、`app-name` 一致性以及 `zeta.worker-listener.enabled` 是否为 `true`。
+   正常情况下 `health` 应为 `healthy`，`msSinceLastAnyHeartbeat` 接近 `1000`。若为 `-1`，请依次排查 `zeta.transport.*` 连通性（发现方式、Worker `address`）、`zeta.app-name` 是否与 Worker 租户一致，以及 Worker 进程是否存活。心跳由下行分发器直接写入健康视图，与 `zeta.worker-listener.enabled` 无关，该开关只决定是否消费 `TAG_DECISION` 与 `TAG_HOT_SNAPSHOT`。
 3. **确认 Worker 已收到上报流量**（先暴露 `hotkeyworker`：`MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,hotkeyworker`）：
    ```bash
    # 未配 path-mapping 时的默认路径；配置后为 /actuator/hotkey-worker
