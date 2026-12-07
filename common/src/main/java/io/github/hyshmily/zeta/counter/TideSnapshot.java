@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.counter;
 
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -67,7 +68,7 @@ public record TideSnapshot(String[] keys, long[] counts, int size, long totalSum
    * @return a new mutable map of the valid entries
    */
   public Map<String, Long> toMap() {
-    Map<String, Long> boxed = new HashMap<>(Math.max(16, (int) (size / 0.75f) + 1));
+    Map<String, Long> boxed = new HashMap<>(CollectionSizing.capacity(size));
     for (int i = 0; i < size; i++) {
       boxed.put(keys[i], counts[i]);
     }

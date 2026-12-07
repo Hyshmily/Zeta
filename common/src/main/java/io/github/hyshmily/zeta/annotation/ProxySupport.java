@@ -130,19 +130,6 @@ final class ProxySupport {
   }
 
   /**
-   * The business view a JDK proxy exposes for {@code declaring}: the most-specific proxied interface
-   * assignable to it, or {@code declaring} itself when the proxy adds no narrower view.
-   *
-   * @param proxyClass the generated proxy class
-   * @param declaring  the invoked method's declaring interface
-   * @return the interface the plan and {@code #root.targetClass} describe
-   */
-  static Class<?> viewClass(Class<?> proxyClass, Class<?> declaring) {
-    Class<?> view = mostSpecificInterface(proxyClass.getInterfaces(), declaring);
-    return view != null ? view : declaring;
-  }
-
-  /**
    * Whether {@code ifc} is a Spring AOP infrastructure interface excluded from business view
    * resolution.
    *

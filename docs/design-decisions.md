@@ -2295,7 +2295,9 @@ writer's working hot set, not just amortize a merge: past the bound every add of
 no slot bypasses to the shared table, so a bound far below the set turns the hot path into a
 per-add shared add (at 128 a 1,024-key hot set bypassed on ~87% of its adds). The price is memory:
 512 keys, counts, tags, drained baselines and the bitmap are ~12 KB per active writer — 0.8-3 MB
-across a 64-256 thread pool, ~50 MB at the `MAX_HOT_WRITERS` ceiling. A heap-constrained deployment
+across a 64-256 thread pool, ~50 MB at the `MAX_HOT_WRITERS` ceiling; a virtual-thread writer owns
+no map at all, because a per-request thread never reaches the batch that amortizes one, so that
+ceiling is a platform-thread bound. A heap-constrained deployment
 can pin it back to 128/256: the sticky-full bypass, the sequence-free add and the reclaim all work
 at that size, they just bypass more.
 
@@ -4790,8 +4792,8 @@ same node id therefore mint identical stamps whenever they write in the same mil
 peer applies the other's write until a later millisecond or TTL expiry. The default derives the
 node id as a stable CRC32 hash of the instance id and logs it once when first resolved;
 `zeta.local.node-id` (`0..1023`) makes the identity explicit and unique per instance. Every sync
-message carries the sender's id in `originNodeId`, letting the receiver WARN once when a peer
-shares its id. Instance id, JVM id and node id live in one `NodeIdentity` holder so queue naming,
+message carries the sender's id in `originNodeId`, letting the receiver detect a shared id and heal
+itself (next entry). Instance id, JVM id and node id live in one `NodeIdentity` holder so queue naming,
 message origins and stamp allocation read the same resolved identity; the derived node id is
 cached per instance id, so a late `zeta.local.instance-id` override cannot leave a stale
 derivation behind. The effective identity is one immutable `Identity` record — instance id and
@@ -4812,6 +4814,63 @@ _Ruled out:_ allocating node ids by registering with the Worker cluster at start
 App initialization to the Worker plane and leaves the id ambiguous when an App starts during a
 Worker partition; a configured id (or a unique instance id) is local, visible in the startup log,
 and has no availability dependency.
+
+**A node-id collision is healed by the observer, and the heal is written into both the holder and
+the clock.** `detectNodeIdCollision` fires on a decoded frame whose `originNodeId` equals this
+instance's own: it raises the collision meter, picks an id the observed-peer bitmap marks free,
+and writes it into `NodeIdentity` and `MonotonicStampClock` together, under one lock. Updating only
+the holder leaves the clock minting the colliding low bits — the process keeps issuing stamps the
+peer's equal-version guard discards, which is exactly the failure the heal exists to end. The heal
+is unconditional; nothing arbitrates which side yields. `NodeIdentity` alone is the wrong place to
+read the id from on the stamp path and `StampClock` alone is the wrong place to read it from for
+queue naming, which is why both are written and why the choice lives in one place.
+Owners: `CacheSyncListener`, `NodeIdentity`, `MonotonicStampClock`.
+
+_Ruled out:_ ordering the pair by instance id so exactly one side moves. It assumes both sides
+publish: a read-only instance never sends a frame, so its peer can never observe the collision and
+can never learn that it was the side required to yield, while the reader keeps minting stamps that
+collide with the writer's within the same millisecond — skipped by the equal-version guard for the
+life of the process, with no TTL to rescue it because every new write re-collides. An
+unconditional heal on the observing side always converges in one frame: two instances healing in
+the same instant draw independent free ids, and a residual collision is observable on the next
+frame and heals again.
+
+_Known boundary:_ the 10-bit birthday bound makes a colliding pair the normal state above ~38
+instances (50% chance of one pair at 38), and widening the field is not the fix: the threshold
+scales as √N, so two extra node bits move it to 54 and cost half the 4096/ms sequence window. The
+heal is also not free — it costs one frame of divergence plus a WARN — so a fleet that restarts
+often must not re-heal the same pair on every boot. That is what the state directory below is for.
+
+**A healed node id is durable only where the instance id is stable.** `zeta.local.state-dir`
+(default `~/.zeta`) holds one record per instance, named `node-id-<crc32 of the instance id>`;
+`NodeIdentity.resolve` reads it before falling back to the CRC32 derivation, and `reassignNodeId`
+writes it after the sync plane heals a collision. Persistence is gated on two conditions, and both
+gates are load-bearing. It is keyed by the instance id, so it is consulted only when
+`zeta.local.instance-id` is configured — the auto-detected id carries a fresh random suffix per
+process (`autoInstanceId`), so a file written under the previous process's id would never be read
+again, and only the litter would survive. It is disabled when `zeta.local.node-id` is configured —
+the operator's pin wins the next boot regardless, so persisting a heal under it would store a value
+that is ignored on load, which reads as a working mechanism that never takes effect.
+Owners: `NodeIdentity`, `NodeIdStore`, `ZetaProperties.stateDir`.
+
+_Ruled out:_ keying the file by `host:port` or by the auto instance id. `host:port` is stable across
+restarts but not per context: two Spring contexts in one JVM would share one record and therefore
+one node id, reintroducing the exact collision the file exists to prevent. The auto instance id is
+the mirror image — unique per context but rotated per process, so a record keyed by it is never found
+again. The configured instance id is the one key that is both stable and per context.
+
+**A state record describes one instance or is ignored.** The file name is a CRC32 of the instance id
+rather than a fixed `node-id`, because the default directory is shared: a fixed name would let the
+last healer erase the record of the instance that healed first, and the erased instance would come
+back on its derived id and re-collide. The instance id recorded <em>inside</em> the file is still the
+authority — a directory copied to another deployment, or restored from a backup onto a
+differently-named instance, carries the right file name only by accident and is ignored, because
+applying it would hand that instance a stranger's id and mint stamps that collide with a live peer:
+silent, and exactly the failure the heal exists to end. Every other failure mode degrades to
+derivation instead of failing startup: a missing file, an unparseable one, an id outside `0..1023`,
+or an unwritable directory (one WARN, then the id stays in memory for the process and is re-derived
+on the next boot). The write is a temp-file rename so a record is never read half-written. Owner:
+`NodeIdStore`.
 
 **The clock merges observed stamps, within a forward-drift bound — and reports acceptance.**
 `observe(stamp)` raises a local floor to the highest accepted stamp and returns whether the stamp

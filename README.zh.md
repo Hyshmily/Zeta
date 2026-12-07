@@ -17,20 +17,24 @@
   <a href="docs/MONITOR.zh.md">监控指南</a>
 </p>
 
-**Zeta** 是一款面向 Spring Boot 的**本地优先(Local-First)**多实例缓存与实时热点治理框架。
+**Zeta** 是一个面向 Spring Boot 的**本地优先（Local-First）**、基于直连 `gRPC` 的多实例 L1 缓存与实时热点治理框架。
 
-它无需引入 Redis、ZooKeeper 等外部协调存储，也不依赖任何消息队列（Broker）。仅通过应用实例（App）与 Worker 集群之间的 **gRPC 直连**（每条 HTTP/2 连接承载上下行两条单向流），即可在**零 Key 预注册**的前提下，以极低的性能开销实现全链路热点发现、自动预热与续鲜、多节点缓存一致性同步以及回源熔断降级。
+无需引入 `Redis`、`ZooKeeper` 或消息队列（`Broker`）。只需引入 `Starter` 并部署轻量级 `Worker` 节点，即可在不预先注册任何 Key 的前提下，自动获得**进程内内存级读延迟、端到端实时热点检测、按策略自动预热与后台异步主动刷新，以及多实例缓存一致性**能力。
+
+框架支持将各实例的本地热点访问计数按潮汐节拍汇总上报至独立部署的 Worker 集群；Worker 识别并跟踪全集群热点后，将 `HOT` / `COOL` 决策广播至同租户下的所有应用实例。收到 `HOT` 广播（授予热度租约）后，满足命名空间策略的实例会自动异步预热缺失数据，并为驻留条目开启后台主动刷新（Keep-Warm）任务——在临近过期前异步从数据源合并回源加载新值，从而将刷新开销完全移出前台请求路径，**在不阻塞业务线程的前提下保持热点数据新鲜**，并**显著减少同 Key 重复回源请求**（调度周期由配置控制）；收到 `COOL` 广播（结束热度租约）后，按命名空间策略自动取消对应的主动刷新调度任务。
+
+同时，Zeta 通过扩展点（`HotKeyHandler` / `HotKeyListener`、`SyncPolicy` / `SyncHook`）将控制权交还给业务：你可以自定义收到 Worker 热点决策广播后的预热、主动刷新与可观测逻辑，也可以接管跨实例缓存同步广播的消费与降级策略。
 
 > [!NOTE]
-> Zeta `2.0.0` 要求 **Java 17+** 与 **Spring Boot 3.5.x**。
+> Zeta `2.0.0` 需要 **Java 17+** 与 **Spring Boot 3.5.x**。
 
 ## 目录
 
 - [核心特性](#核心特性)
 - [核心机制与性能基准](#核心机制与性能基准)
 - [快速开始](#快速开始)
-- [声明式注解](#声明式注解)
 - [编程式 API 与数据加载器](#编程式-api-与数据加载器)
+- [声明式注解](#声明式注解)
 - [扩展点与事件监听](#扩展点与事件监听)
 - [监控与文档导航](#监控与文档导航)
 - [致谢与许可](#致谢与许可)
@@ -39,12 +43,16 @@
 
 ## 核心特性
 
-- **零外部中间件依赖**：单机模式开箱即用；集群模式仅需部署无状态/轻量有状态的 Worker 节点，App 与 Worker 通过 gRPC 直连通信，每条连接承载一条上行流与一条下行流。
-- **两级热点感知**：本地基于 HeavyKeeper 草图实现微秒级 Top-K 统计；集群侧由 Worker 基于滑动窗口与多级规则（`EXACT` / `NAMESPACE` / `PREFIX` / `REGEX`）下发权威 `HOT` / `COOL` 租约。
-- **热度与 TTL 解耦**：热点状态只决定是否触发后台预热（Prewarm）与续鲜（Keep-Warm），绝不擅自改写业务声明的 TTL。
-- **轻量多节点最终一致性**：通过无锁单调版本戳（`StampClock`）、短窗口写聚合（`BroadcastBuffer`）、因果消去与失效墓碑，实现跨实例 `INVALIDATE` / `REFRESH` 同步，无需共识协议开销。
-- **完备的回源保护**：内置 `SingleFlight` 并发回源合并、软过期异步刷新（Stale-While-Revalidate）以及按命名空间分片的滑动窗口熔断器。
-- **开箱即用的可观测性**：提供 Spring Boot Actuator 诊断端点与细粒度 Micrometer 指标。
+- **零外部中间件依赖**  
+  不依赖 `Redis`、`ZooKeeper` 或 `MQ`。App 与 Worker 通过 gRPC（HTTP/2）直连，原生支持静态列表与 Kubernetes Headless Service（SRV 记录）DNS 服务发现。
+- **零预注册的全链路热点治理**  
+  无需提前声明热点 Key。流量进入后自动完成全集群热点识别、租约下发与冷却回收；新扩容或重连的 App 实例通过建连快照自动对齐当前热态。
+- **防击穿、熔断降级与后台主动刷新（Keep-Warm）**  
+  内置进程内单飞合并并发回源、按命名空间分片的滑动窗口熔断器、加载策略（软过期后台刷新 / 故障陈旧兜底），以及热点自动预热与自动后台主动刷新。
+- **事务感知的多实例缓存同步**  
+  跨实例广播 `INVALIDATE` 与 `REFRESH`。原生集成并支持 Spring 事务回滚。
+- **Spring Boot 原生体验与可观测性**  
+  提供 `@ZetaCached`、`@ZetaPut`、`@ZetaInvalidate` 注解与简洁的 `Zeta` 编程式门面；内置 Micrometer 指标、Spring Boot Actuator 诊断端点（`/actuator/hotkey`、`/actuator/hotkeyring`）及 Key 脱敏支持。
 
 ## 核心机制与性能基准
 
@@ -64,66 +72,63 @@ zeta.tagAll(Map.of("product:123", 3L, "product:456", 1L));
 Product cached = zeta.peek("product:123");
 ```
 
-- **本地层（默认开启）**：每个实例运行 HeavyKeeper Top-K 草图。进入 Top-K 即标记为**本地热（Local-Hot）**，可作为本地预热/续鲜（Keep-Warm）的触发依据并输出可观测数据，但**绝不改写业务声明的 TTL**。读未命中自动通过 SingleFlight 合并并发请求；软过期后台刷新默认关闭。
-- **集群层（按需开启）**：各实例将访问计数按一致性哈希环经 gRPC 流上报至对应 Worker。Worker 为每个 Key 维护滑动窗口；阈值以 **QPS** 声明（`hot-qps` / `cool-qps`），启动时按实际生效窗口换算为窗口计数，再与窗口访问和比对（规则按 `priority` 降序，其次按类型特异性 `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX` 匹配）。`HOT` / `COOL` 决策沿同一条 gRPC 连接的下行流广播回该租户下的全部应用实例；新建立连接的实例（扩容 Pod、断线重连）会立即收到 Worker 当前的 HOT 集合，而不必等待下一次状态变化。
+- **本地层（默认开启）**：所有 Key 读未命中均通过 `SingleFlight` 自动合并并发回源，降低数据源压力。同时，每个实例在本地进入前 N 的热点 Key 会被标记作为命名空间预热/主动刷新策略的本地信号，并对外输出可观测指标。
+- **集群层（按需开启）**：各实例将聚合后的访问计数按一致性哈希环，经 `gRPC` 上行流路由至对应的 Worker 节点。Worker 为跟踪中的 Key 维护滑动窗口，触发配置规则后生成 `HOT` / `COOL` 决策并沿同一条 `gRPC` 连接的下行流广播至该租户下的全部在线的应用实例。
 
 ### 多节点缓存一致性
 
-Zeta 借鉴数据库日志复制思路，借助 App 对每个 Worker 持有的上下行两条单向流实现轻量级最终一致性，避免引入 Paxos / Raft 等重型共识协议：
+Zeta 不引入 `Paxos` / `Raft` 等共识协议，也不依赖外部 `MQ`，而是基于自定义的逻辑时钟与无载荷控制帧，复用 App 与 Worker 间的上下行 gRPC 流实现轻量级最终一致性：
 
-1. **无锁单调版本戳**：任意实例发起同步写（`put(key, value, PutPolicy.synced())`）或失效操作时，本地无锁 `StampClock` 分配单调递增的 `dataVersion`。
-2. **短窗口聚合与因果消去**：`BroadcastBuffer` 在短合并窗口（默认 50ms）内聚合写操作；发送 `INVALIDATE` 前自动取消缓冲区中旧版本的待发记录。
-3. **无载荷同步与顺序归约**：同步写**不在网络中传输业务值**——仅广播带版本的 `INVALIDATE`；`refresh(..., sync = true)` 广播 `REFRESH` 提示。对端经 `KeyDispatcher` 按 Key 保序归约、校验版本与失效墓碑后，执行本地删除或调用自身 `CacheLoader` 回源。
-4. **最终一致兜底**：依赖版本比对、失效墓碑与硬 TTL 兜底，确保消息偶发丢失时仍能在 TTL 内收敛。
+1. **去中心化**：同步层内置时钟超前漂移防护，无需中心调度即可维持跨节点版本序可用。
+2. **Spring 事务感知**：原生集成 Spring 事务。
+3. **更低的网络通信**：所有实例间的广播会先进入本地缓冲区。发送实例间广播前会自动取消合并缓冲区中旧版本的待发广播，大幅减少网络通信和 `I/O` 开销。
 
 ### 性能基准
 
-#### 更快：本地热路径吞吐
+#### 本地热路径吞吐
 
 `HotHitBenchmark`，Intel Ultra 9 285H，JDK 26：
 
-| 操作场景                        | 吞吐量          | 单次耗时   | 路径说明                         |
-| ------------------------------- | --------------- | ---------- | -------------------------------- |
-| `peek`（纯内存探测）            | **~123M ops/s** | 8.1 ns/op  | Caffeine 查询 + 解包，无副作用   |
-| `get`（L1 命中，单线程）        | **~40M ops/s**  | 25.3 ns/op | 完整热路径（含 TopK + Reporter） |
-| `get`（L1 命中，8 线程聚合）    | **~99M ops/s**  | 80.8 ns/op | 完整热路径（含 TopK + Reporter） |
-| `get`（L1 命中，1KB String 值） | **~39M ops/s**  | 25.9 ns/op | 完整热路径                       |
+| 操作场景                        |      聚合吞吐量 | 单线程平均耗时 | 路径说明                                                  |
+| :------------------------------ | --------------: | -------------: | :-------------------------------------------------------- |
+| `peek`（纯内存探测）            | **~123M ops/s** |      8.1 ns/op | Caffeine 查询 + 解包（纯本地基线）                        |
+| `get`（L1 命中，单线程）        |  **~40M ops/s** |     25.3 ns/op | 完整热路径（含 TopK + Reporter，相对 `peek` 仅增 ~17 ns） |
+| `get`（L1 命中，8 线程）        |  **~99M ops/s** |     80.8 ns/op | 完整热路径（8 线程并发聚合，均摊每线程 80.8 ns）          |
+| `get`（L1 命中，1KB String 值） |  **~39M ops/s** |     25.9 ns/op | 完整热路径（堆内引用直返，零反序列化开销）                |
 
-#### 延迟更低：集群控制面
+#### 集群控制面延迟
 
-单机 2 App + 2 Worker，loopback，2 ms 轮询，单位：ms：
+单机 2 App + 2 Worker（loopback，2 ms 状态轮询，不含跨机房 RTT），单位：ms：
 
 <p align="left">
-  <img src="docs/img/zeta_cluster_latency.png" alt="直连 gRPC 控制面的端到端传播延迟：同步写到对端失效 p50 7 ms / p99 18 ms，REFRESH 到对端回源写入 p50 28 ms / p99 58 ms，流量突发到双 App 获得 HOT 租约 p50 77 ms / p99 122 ms" width="820">
+  <img src="docs/img/zeta_cluster_latency.png" alt="直连 gRPC 控制面的端到端传播延迟：同步写到对端失效 p50 7 ms / max 18 ms，REFRESH 到对端回源写入 p50 28 ms / max 58 ms，流量突发到双 App 获得 HOT 租约 p50 77 ms / max 122 ms" width="820">
 </p>
 
-| 触发事件 → 生效结果               | 样本数 (n) | p50 | p90 | p99 | max |
-| --------------------------------- | ---------: | --: | --: | --: | --: |
-| 流量突发 → 双 App 均获得 HOT 租约 |          8 |  77 | 122 | 122 | 122 |
-| 同步写 → 对端本地副本失效         |         20 |   7 |  17 |  18 |  18 |
-| `REFRESH` → 对端回源写入完成      |         20 |  28 |  45 |  58 |  58 |
+| 触发事件 → 生效结果               | 样本数 (n) |    p50 | p90 | max | 说明                                               |
+| :-------------------------------- | ---------: | -----: | --: | --: | :------------------------------------------------- |
+| 同步写 → 对端本地副本失效         |         20 |  **7** |  17 |  18 | `INVALIDATE` 立即直发                              |
+| `REFRESH` → 对端回源写入完成      |         20 | **28** |  45 |  58 | 含 `BroadcastBuffer` 50 ms 合批等待（均值 ~25 ms） |
+| 流量突发 → 双 App 均获得 HOT 租约 |          8 | **77** | 122 | 122 | 含端侧潮汐上报 + Worker 滑窗判定与下发             |
 
-#### 更轻：内存与 GC
+#### 内存与 GC 占用
 
-3 分钟分阶段 + 30 分钟 soak（1,000 新建 key/s + 1,000 读/s，16 万跟踪 key），JDK 21，G1，App 256 MB / Worker 512 MB：
+3 分钟分阶段 + 30 分钟长稳压测（实测 ~1.6k ops/s 持续读写与新 Key 创建，峰值 16 万跟踪 Key），JDK 21，G1，堆上限 App 256 MB / Worker 512 MB：
 
-| 指标                             |                         App |                Worker |
-| -------------------------------- | --------------------------: | --------------------: |
-| Zeta 类实例（idle）              |                     0.11 MB |               0.03 MB |
-| 每缓存条                         |                0.33–0.45 KB |                     — |
-| 每跟踪 key（12/76/268 字符）     |                           — | 0.14 / 0.16 / 0.36 KB |
-| 10k 条 / 60k key                 |                     +3–4 MB |               +7.3 MB |
-| 30 分钟 live set                 |              33.3 → 33.5 MB | 47.0 / 50.3 / 77.4 MB |
-| young GC（30 分钟，~1.6k ops/s） | 29–30 次/分，p99 2.1–2.8 ms |     每 10 分钟 0–1 次 |
-| JVM CPU（30 分钟，~1.6k ops/s）  |              0.37–0.44 core |        0.02–0.04 core |
-
-<small>阶段末 full GC 后的 live set；full GC 为诊断操作。第一行仅统计 Zeta 类实例（key 字符串/数组归 JDK）。窗口 1 s / 16 slices，保留 3 分钟，16 万跟踪 key。</small>
+| 指标                                  |                         App |                                         Worker |
+| :------------------------------------ | --------------------------: | ---------------------------------------------: |
+| Zeta 类实例（idle）                   |                     0.11 MB |                                        0.03 MB |
+| 单条缓存占用                          |                0.33–0.45 KB |                                              — |
+| 单跟踪 Key 占用（12 / 76 / 268 字符） |                           — |                          0.14 / 0.16 / 0.36 KB |
+| 增量占用（10k 缓存条 / 60k 跟踪 Key） |                     +3–4 MB |                                        +7.3 MB |
+| 30 分钟稳态 live set                  |              33.3 → 33.5 MB | 47.0 / 50.3 / 77.4 MB（按 12 / 76 / 268 字符） |
+| Young GC（30 分钟）                   | 29–30 次/分，p99 2.1–2.8 ms |                              每 10 分钟 0–1 次 |
+| JVM CPU（30 分钟）                    |              0.37–0.44 core |                                 0.02–0.04 core |
 
 ## 快速开始
 
-### 1. 单机模式接入
+### I. 单机模式(单App,无Worker)接入
 
-在 Spring Boot 项目中引入核心依赖即可启用 L1 本地缓存、SingleFlight 防击穿、本地热点检测与声明式注解：
+在 Spring Boot 项目中引入核心依赖即可启用本地缓存、单飞、本地热点检测与声明式注解：
 
 ```xml
 <dependency>
@@ -137,7 +142,7 @@ Zeta 借鉴数据库日志复制思路，借助 App 对每个 Worker 持有的�
 
 ```yaml
 zeta:
-  # 单机：不要引入 zeta-transport-grpc —— 默认 dns 发现缺少 dns.service 会启动失败
+  # 单机：不要引入 zeta-transport-grpc,默认的 dns 发现缺少 dns.service 会启动失败
   local:
     top-k: 100 # 本地 Top-K 排行容量
     min-count: 10 # 进入 Top-K 的最小访问计数
@@ -148,15 +153,14 @@ zeta:
     key-format: TYPED # 物理 Key 编码格式：TYPED（防碰撞）| PLAIN（cache:value）
     key-formats: {} # 按命名空间覆盖，例如 {products: PLAIN}
     warm:
-      enabled: true # 预热与续鲜总开关
+      enabled: true # 预热与主动刷新总开关
       prewarm:
-        trigger: OFF # 预热触发源：OFF | LOCAL | CLUSTER | ANY（需命名空间显式开启）
+        # OFF | LOCAL | CLUSTER | ANY；单机模式在 LOCAL 与 ANY 下触发（全局默认适用于未显式声明策略的命名空间；启用的命名空间必须具备 Loader，且启用预热时须有静态 TTL）
+        trigger: OFF # 预热触发策略
       keep-warm:
-        trigger: OFF # 续鲜触发源：与 soft-ttl 独立（需命名空间显式开启）
+        # OFF | LOCAL | CLUSTER | ANY
+        trigger: OFF # 主动刷新触发策略
 ```
-
-> [!TIP]
-> `zeta.report.enabled` 默认为 `false`（因此默认也不会创建上报器与一致性哈希环）。需要把访问计数送入 Worker 集群时显式设置 `zeta.report.enabled=true`；上报器还依赖传输层提供的 `ReportSink`，只引入 `zeta`（未引入 `zeta-transport-grpc`）时不存在该通道，不会创建上报器，访问计数只送本地 HeavyKeeper。
 
 如需暴露运行时诊断端点，引入 `spring-boot-starter-actuator` 并放开端点：
 
@@ -174,9 +178,9 @@ management:
 curl -s localhost:8080/actuator/hotkey | jq '{topK: .local.topK, cacheSize: .local.cacheSize, total: .local.totalRequests}'
 ```
 
-### 2. 集群模式接入（App 侧）
+### II. 1.集群模式接入部署App:
 
-在单机依赖基础上追加 gRPC 传输模块：
+在单机依赖基础上追加 `gRPC` 传输模块：
 
 ```xml
 <dependency>
@@ -186,42 +190,21 @@ curl -s localhost:8080/actuator/hotkey | jq '{topK: .local.topK, cacheSize: .loc
 </dependency>
 ```
 
-#### 方式一：Kubernetes DNS 服务发现（默认）
+App 提供两种部署方式：
 
-在 Kubernetes 环境中，Worker 以 StatefulSet 部署，Pod 名称即节点 ID。App 只需指定 Headless Service 的全限定域名，即可自动发现扩缩容后的 Worker 节点：
-
-```yaml
-zeta:
-  app-name: order # 租户隔离标识，必须与 Worker 侧完全一致
-  report:
-    enabled: true # 默认关闭：显式开启后向 Worker 上报访问计数
-  worker-listener:
-    enabled: true # 接收 Worker 下发的 HOT/COOL 决策与心跳
-  sync:
-    enabled: true # 可选：开启跨实例 INVALIDATE / REFRESH 同步
-  local:
-    instance-id: ${HOSTNAME}-1 # 每副本唯一：版本戳节点 ID 取其 CRC32
-  transport:
-    discovery: dns # 默认值：定时解析 Headless Service SRV 记录
-    dns:
-      service: zeta-worker.order.svc.cluster.local
-      port-name: stream
-      refresh-interval: 30s
-```
-
-#### 方式二：静态 Worker 列表
+#### 方式A：静态 Worker 列表
 
 在物理机、虚拟机或 Docker Compose 环境中，切换为 `static` 模式，逐台列出 App 可达的 `host:port`：
 
 ```yaml
 zeta:
-  app-name: order
+  app-name: default # 租户隔离标识，必须与对应 Worker 完全一致
   report:
     enabled: true # 默认关闭；集群热点检测必须显式开启
   worker-listener:
-    enabled: true
+    enabled: true # 接收 Worker 下发的 HOT/COOL 决策与心跳
   sync:
-    enabled: true
+    enabled: true # 可选：开启跨实例 INVALIDATE / REFRESH 同步
   transport:
     discovery: static
     workers:
@@ -231,11 +214,77 @@ zeta:
         address: worker-2:9090 # 宿主机跑 App 用 localhost:9091
 ```
 
-### 3. 部署 Worker 集群
+#### 方式B：Kubernetes DNS 服务发现（默认）
 
-Worker 负责聚合全集群上报流量、维护滑动窗口并执行规则判定，同时承担实例间心跳与同步转发。提供四种部署方式：
+在 Kubernetes 环境中，Worker 以 StatefulSet 部署，Pod 名称即节点 ID。App 只需指定 Headless Service 的全限定域名，即可自动发现扩缩容后的 Worker 节点：
+
+```yaml
+zeta:
+  app-name: default # 租户隔离标识，必须与对应 Worker 完全一致
+  report:
+    enabled: true # 默认关闭；集群热点检测必须显式开启
+  worker-listener:
+    enabled: true # 接收 Worker 下发的 HOT/COOL 决策与心跳
+  sync:
+    enabled: true # 可选：开启跨实例 INVALIDATE / REFRESH 同步
+  local:
+    instance-id: ${HOSTNAME}-1 # 每副本唯一：版本戳节点 ID 取其 CRC32
+  transport:
+    discovery: dns # 默认值：定时解析 Headless Service SRV 记录
+    dns:
+      service: zeta-worker.demo.svc.cluster.local
+      port-name: stream
+      refresh-interval: 30s
+```
+
+### II. 2.集群模式接入部署Worker:
+
+#### Worker 规则配置（适用于所有部署方式）
+
+无论以 Docker Compose、独立容器、Kubernetes（ConfigMap 挂载至 `/etc/zeta`）还是直接运行 JAR 启动，Worker 包内已默认开启自身服务，且遵循同一套配置与兜底规则：
+
+- **默认热点兜底规则（全有或全无）**：所有未命中 `detection.rules` 的 Key 均落入 `detection.defaults`。当**完全不配置** `zeta.worker.detection.defaults.*` 时，自动启用内置兜底（`hot-qps: 1000`，低于 `100 QPS` 持续 `30s` 冷却）；一旦通过配置文件或环境变量设置了该块下的**任意键**，内置兜底将整块关闭，必须按所选冷却策略写全对应字段。
+- **外部配置示例**（如 `/etc/zeta/application.yml` 或 K8s ConfigMap 中的 `application.yml`，等效项也可通过环境变量注入）：
+
+```yaml
+zeta:
+  worker:
+    detection:
+      defaults:
+        hot-qps: 1000
+        cool:
+          strategy: COOL_FOR_LOW_QPS
+          cool-qps: 100
+          low-qps-for: 30s
+```
+
+完整配置项、默认值与启动期校验规则见[配置参考 §11 Worker 热点检测规则与冷却](docs/CONFIG.zh.md#11-worker-热点检测规则与冷却)。
+
+> [!NOTE]
+> Worker 默认仅暴露 `/actuator/health`。如需开启只读的检测诊断端点，在配置中放行 `hotkeyworker` 即可（默认访问 `/actuator/hotkeyworker`）。由于 Spring Boot Actuator 要求端点 ID 仅包含字母和数字，若希望使用 `/actuator/hotkey-worker` 路径，可额外补充 `path-mapping` 映射：
+>
+> ```yaml
+> management:
+>   endpoints:
+>     web:
+>       exposure:
+>         include: health,hotkeyworker
+>       path-mapping:
+>         hotkeyworker: hotkey-worker # 可选：不配则直接访问 /actuator/hotkeyworker
+> ```
+
+Worker 提供四种部署方式：
+
+| 方式                                                         | 适用环境            | 说明                                                     |
+| :----------------------------------------------------------- | :------------------ | :------------------------------------------------------- |
+| [A. Docker Compose](#方式-adocker-compose推荐本地与快速验证) | 本地 / CI 快速验证  | 一条命令拉起单台或双台 Worker，镜像与配置随仓库提供      |
+| [B. 独立 Docker 容器](#方式-b独立-docker-容器)               | 已有容器运行时      | 逐台 `docker run`，node id 与 epoch 卷由启动参数显式指定 |
+| [C. Kubernetes StatefulSet](#方式-ckubernetes-statefulset)   | Kubernetes 生产集群 | 稳定 Pod 名即 node id，配合 DNS 发现自动跟随扩缩容       |
+| [D. 直接运行 Worker JAR](#方式-d直接运行-worker-jar)         | 物理机 / 虚拟机     | `java -jar` 启动，可用外部目录覆盖默认配置               |
 
 #### 方式 A：Docker Compose（推荐本地与快速验证）
+
+##### 启动I.
 
 ```bash
 # 镜像打包依赖已构建的 Worker JAR；源码构建需 JDK 21+（镜像运行 17+）
@@ -244,11 +293,48 @@ mvn clean package -pl worker -am
 docker compose -f worker/docker-compose.yml up -d --build
 ```
 
-- 对外暴露流通信端口 `9090`，管理端口 `8080` 仅限容器内部访问。
-- 将 `worker/.env` 中的 `ZETA_APP_NAME` 设为与 App 相同的 `zeta.app-name`。
-- Compose 默认将 `ZETA_WORKER_NODE_ID` 固定为 `worker-1`，需与 App 静态配置中的 `workers[].node-id` 保持一致。
-- `docker compose -f worker/docker-compose.yml --profile cluster up -d` 追加第二台 Worker（`worker-2`，宿主端口 `9091`，独立 epoch 卷）。
-- `worker_epoch` / `worker_epoch_2` 保存重启代际：`down` 保留，`down -v` 会删除。
+默认会启动一台 Worker节点:
+
+| 容器名称      | node id    | 宿主端口 | 容器内端口 | epoch 卷            | App 侧 `address`                             |
+| :------------ | :--------- | :------- | :--------- | :------------------ | :------------------------------------------- |
+| `zeta-worker` | `worker-1` | `9090`   | `9090`     | `zeta_worker_epoch` | `<host>:9090`（本机调试用 `localhost:9090`） |
+
+```bash
+docker compose -f worker/docker-compose.yml exec worker \
+  curl -fsS http://localhost:8080/actuator/health
+```
+
+##### 启动II.
+
+按设定的集群模式启动:
+
+```bash
+docker compose -f worker/docker-compose.yml --profile cluster up -d
+```
+
+该命令会默认启动两台 Worker 节点：
+
+| 容器服务   | node id    | 宿主端口 | 容器内端口 | epoch 卷         | App 侧 `address`                           |
+| :--------- | :--------- | :------- | :--------- | :--------------- | :----------------------------------------- |
+| `worker`   | `worker-1` | `9090`   | `9090`     | `worker_epoch`   | `worker:9090`（宿主机 `localhost:9090`）   |
+| `worker-2` | `worker-2` | `9091`   | `9090`     | `worker_epoch_2` | `worker-2:9090`（宿主机 `localhost:9091`） |
+
+两台共享 `x-worker-environment` 中的租户配置，管理端口 `8080` 均不发布到宿主机，只在各自容器网络内可达；停止或 `down` 时同样要带 `--profile cluster`，否则 `worker-2` 会被跳过。
+
+如需要启动第三台及其以上，在 compose 中复制一份 service 即可：
+
+```yaml
+worker-3:
+  <<: *worker
+  profiles: ["cluster"]
+  ports:
+    - "9092:9090"
+  environment:
+    <<: *worker-environment
+    ZETA_WORKER_NODE_ID: worker-3
+  volumes:
+    - worker_epoch_3:/var/lib/zeta
+```
 
 #### 方式 B：独立 Docker 容器
 
@@ -256,50 +342,60 @@ docker compose -f worker/docker-compose.yml up -d --build
 docker run -d --name zeta-worker \
   -p 9090:9090 \
   -e ZETA_WORKER_ENABLED=true \
-  -e ZETA_APP_NAME=order \
+  -e ZETA_APP_NAME=default \
   -e ZETA_WORKER_NODE_ID=worker-1 \
   -e ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch \
   -v zeta_worker_epoch:/var/lib/zeta \
   ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-> [!WARNING]
-> 生产环境务必显式配置稳定的 `ZETA_WORKER_NODE_ID` 并挂载持久卷保存 `epoch` 文件。若未指定节点 ID，Worker 会回退尝试 `INSTANCE_ID`，最终每次重启随机生成，导致静态配置的 App 无法匹配且重启代际（Epoch）持久化失效。
+| 容器名称      | node id    | 宿主端口 | 容器内端口 | epoch 卷            | App 侧 `address`                             |
+| :------------ | :--------- | :------- | :--------- | :------------------ | :------------------------------------------- |
+| `zeta-worker` | `worker-1` | `9090`   | `9090`     | `zeta_worker_epoch` | `<host>:9090`（本机调试用 `localhost:9090`） |
 
 #### 方式 C：Kubernetes StatefulSet
 
+清单默认在 `demo` 命名空间内创建 Namespace、ConfigMap（`zeta-worker-config`）、Headless Service、StatefulSet、PDB 与 NetworkPolicy。选用 StatefulSet 是为了给每个副本提供稳定的 `node-id`（取 `metadata.name`）和独立的 `epoch` 持久化卷；配合 `discovery: dns` 时扩缩容无需改 App。
+
+**部署前核对：**
+
+| 配置项   | 所在位置                            | 要求与修改说明                                                                                                                      |
+| :------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
+| 镜像地址 | `StatefulSet` (`image:`)            | 确保节点可拉取；私有仓库补充 `imagePullSecrets`                                                                                     |
+| 租户标识 | `StatefulSet` env (`ZETA_APP_NAME`) | 必须与 App 侧 `zeta.app-name` 一致                                                                                                  |
+| 持久化卷 | `volumeClaimTemplates` (`epoch-*`)  | 依赖集群默认 `StorageClass`（否则显式指定 `storageClassName`）                                                                      |
+| 流量放行 | `NetworkPolicy` (`app: demo`)       | 需 CNI 支持；将 `app: demo` 替换为实际 App Pod 标签                                                                                 |
+| 命名空间 | 清单 + App 配置                     | 替换 `demo` 须三处联动：清单 `Namespace`/各资源 `namespace`、`NetworkPolicy` 的 `kubernetes.io/metadata.name`、App 侧 `dns.service` |
+
+**部署、扩缩容与改规则：**
+
 ```bash
+# 1. 部署（按上表改完清单后执行）
 kubectl apply -f worker/kubernetes.yaml
+
+# 2. 扩缩容（新副本自动命名为 zeta-worker-<n> 并挂独立 PVC）
+#    - 缩容会保留旧序号 PVC 以延续 epoch 单调递增，确认永久下线后再手动删除
+#    - DNS 发现模式自动跟随；静态列表模式需同步增删 App 节点配置
+kubectl -n demo scale statefulset/zeta-worker --replicas=3
+
+# 3. 改配置与规则（ConfigMap 挂载至 /etc/zeta，经 SPRING_CONFIG_ADDITIONAL_LOCATION 加载，无需重建镜像）
+kubectl -n demo edit configmap zeta-worker-config
+kubectl -n demo rollout restart statefulset/zeta-worker
 ```
 
-清单会在 `order` 命名空间内创建 Namespace、ConfigMap（`zeta-worker-config`）、Headless Service、StatefulSet、PodDisruptionBudget 以及 NetworkPolicy：
+#### 方式 D：直接运行 Worker JAR
 
-- **部署前提**：`image:` 要能被集群拉取（GHCR 上的镜像公开可拉）；`epoch-*` PVC 需要默认 StorageClass；CNI 需支持 NetworkPolicy，且把 `app: order` 换成 App 标签。
-- **命名空间**：对象里的 `order`、`kubernetes.io/metadata.name` 选择器和 App 的 `dns.service` 要一起改。
-- **为何使用 StatefulSet**：每副本需要稳定 node id（取 `metadata.name`）和独立 epoch 卷；`discovery: dns` 下扩容不用改 App。
-- **扩缩容**：`kubectl -n order scale statefulset/zeta-worker --replicas=3`（缩容用同一条命令）；新 Pod 为 `zeta-worker-<n>` 并带独立 epoch PVC，缩掉的序号保留 PVC 直到手动删除，静态列表需增删条目（DNS 自动跟随）。
-- **改规则**：规则在 ConfigMap（挂载 `/etc/zeta`，经 `SPRING_CONFIG_ADDITIONAL_LOCATION` 加载），改完滚动重启即可，无需重建镜像：
+模块打出来的是可执行 JAR（类位于 `BOOT-INF/`，不能作为库依赖引入）。构建后可直接运行，也可通过外部目录覆盖默认配置（目录或文件不存在时同样可启动）：
 
-```bash
-kubectl -n order edit configmap zeta-worker-config
-kubectl -n order rollout restart statefulset/zeta-worker
-```
-
-#### 方式 D：在 JVM 上直接运行 Worker JAR
-
-模块打出来的是可执行 jar——类在 `BOOT-INF/` 下，不能作为库依赖引入。构建后可用外部配置文件覆盖默认值（没有该文件也能启动）：
-
-```bash
-# 构建需 JDK 21+；jar 运行在 17+
+```sh
+# 构建需 JDK 21+；运行时需 JDK 17+
 mvn clean package -pl worker -am
 java -jar worker/target/zeta-worker-2.0.0.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
 
-`/etc/zeta/application.yml`（包内配置已开启 Worker；完全不配置 `detection.defaults.*` 时使用内置兜底规则 `hot-qps: 1000`、低于 100 QPS 持续 30s 即冷却；一旦写了 `detection.defaults` 下的任意键，兜底规则整体失效，该块必须写全）：
-
 ```yaml
 zeta:
-  app-name: order # 必须与 App 的 zeta.app-name 一致
+  app-name: default # 租户隔离标识，必须与 App 的 zeta.app-name 一致
   report:
     enabled: false # 纯 Worker 节点不执行上报
   worker:
@@ -307,7 +403,7 @@ zeta:
     node-id: worker-1 # 稳定节点 ID，同时用于派生默认 epoch 文件名
     epoch-file: /var/lib/zeta/epoch # 必须跨重启保留
     detection:
-      defaults: # 开启检测时 defaults（hot-qps + cool）必须配置完整
+      defaults: # 一旦出现任意键，hot-qps + cool 必须按策略写全
         hot-qps: 1000
         cool:
           strategy: COOL_FOR_LOW_QPS
@@ -321,36 +417,150 @@ zeta:
     keep-alive-time: 30s # 必须与 App 侧保持一致
 ```
 
-> [!NOTE]
-> Worker 发行包默认仅暴露 `health` 端点。如需开启只读的检测诊断视图 `/actuator/hotkey-worker`，需在 `management.endpoints.web.exposure.include` 中加入 `hotkeyworker`，并配置路径映射 `management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker`（Spring Boot 3.5 要求端点 ID 为纯字母数字）。
+### III. 部署验证
 
-### 4. 部署验证
+1. **确认 Worker 流端口已监听**（确保 App 所在网络与 NetworkPolicy 放行 TCP `9090`）：
 
-按以下三步确认 App 与 Worker 链路；每段同时给出 Compose 与 Kubernetes 命令。
-
-1. **确认 Worker 流端口已监听**（同时确保 App 所在网络与 NetworkPolicy 放行 TCP `9090`）：
    ```bash
-   # Docker Compose
+   # Docker Compose（服务名按 docker-compose.yml 实际定义调整）
    docker compose -f worker/docker-compose.yml logs worker | grep "stream endpoint listening"
-   # Kubernetes
-   kubectl -n order logs statefulset/zeta-worker | grep "stream endpoint listening"
+   # Kubernetes（多副本默认只看单 Pod；查看全部副本可改用 -l app=zeta-worker）
+   kubectl -n demo logs statefulset/zeta-worker | grep "stream endpoint listening"
    ```
-2. **确认 App 已收到 Worker 心跳**：
+
+2. **确认 App 已收到 Worker 心跳**（需确保 App 已暴露 `hotkey` 端点，且请求的是 **App 管理端口**而非 Worker 的 `8080`）：
+
    ```bash
-   # 查的是 App 的管理端口，不是 Worker 的
-   curl -s localhost:8080/actuator/hotkey | jq '.worker'
+   # 本地 / Docker Compose（按 App 实际管理地址替换）
+   curl -s http://<app-host>:<app-mgmt-port>/actuator/hotkey | jq '.worker'
+   # Kubernetes（在 App Pod 内执行或先 port-forward 至本地）
+   kubectl -n demo exec <app-pod> -- curl -s localhost:8080/actuator/hotkey | jq '.worker'
    ```
-   正常情况下 `health` 应为 `healthy`，`msSinceLastAnyHeartbeat` 接近 `1000`。若为 `-1`，请依次排查 `zeta.transport.*` 连通性（发现方式、Worker `address`）、`zeta.app-name` 是否与 Worker 租户一致，以及 Worker 进程是否存活。心跳由下行分发器直接写入健康视图，与 `zeta.worker-listener.enabled` 无关，该开关只决定是否消费 `TAG_DECISION` 与 `TAG_HOT_SNAPSHOT`。
-3. **确认 Worker 已收到上报流量**（先暴露 `hotkeyworker`：`MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,hotkeyworker`）：
+
+   正常情况下 `health` 应为 `healthy`，`msSinceLastAnyHeartbeat` 保持在心跳周期内波动（通常 `0–1000+` ms）。若为 `-1`，请依次排查 `zeta.transport.*` 连通性（发现方式与 Worker 地址）、`zeta.app-name` 是否与 Worker 租户一致，以及 Worker 进程是否存活。心跳由下行通道直接写入健康视图，即使关闭 `zeta.worker-listener.enabled` 也会正常更新。
+
+3. **确认 Worker 已收到上报流量**：先在 Worker 侧放行诊断端点（`MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,hotkeyworker`），再向 App 发起几次针对目标 Key（如 `user:42`）的读请求后查询：
    ```bash
    # 未配 path-mapping 时的默认路径；配置后为 /actuator/hotkey-worker
    # Docker Compose
    docker compose -f worker/docker-compose.yml exec worker curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
    # Kubernetes
-   kubectl -n order exec zeta-worker-0 -- curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
-   # 多副本时该 key 可能落在其他 Worker，windowSum 为 0 请查其他副本
+   kubectl -n demo exec zeta-worker-0 -- curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
+   # 多副本时该 Key 可能路由至其他 Worker；若 windowSum 为 0，请查询其余副本
    ```
-   若 `windowSum` 为正数，或在持续流量下 `hot` 变为 `true`，即表明全链路已贯通。详细字段见 [监控指南 §4](docs/MONITOR.zh.md#4-worker-检测诊断actuatorhotkey-worker)。
+   若 `windowSum` 大于 `0`，或在持续压测下 `hot` 变为 `true`，即表明全链路已贯通。详细字段见 [监控指南 §4](docs/MONITOR.zh.md#4-worker-检测诊断actuatorhotkey-worker)。
+
+## 编程式 API 与数据加载器
+
+### 门面接口 `Zeta`
+
+注入 `Zeta` Bean 即可调用完整编程式接口。
+
+### `CacheLoader` SPI
+
+Zeta 不内置数据库或 RPC 客户端，所有前台回源、后台刷新、主动调用 `refresh`、预热与对端 `REFRESH` 均通过函数式接口 `io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader<K, V>` 接入（简单场景可直接传入 Lambda 或 `Supplier`）：
+
+| 方法                       | 职责与调用时机                                                        | 默认行为    |
+| -------------------------- | --------------------------------------------------------------------- | ----------- |
+| `V load(K key)`            | 前台读未命中时调用                                                    | 抽象方法    |
+| `V reload(K key)`          | 后台刷新 / 主动调用 `refresh` / 预热 / 对端 `REFRESH`（脱离原调用栈） | 委托 `load` |
+| `boolean isCacheable(V v)` | 写入 L1 前的准入判断（`null` 永不缓存且不回调本方法）                 | 返回 `true` |
+
+```java
+// 简单场景：直接传 Supplier 或 Lambda（isCacheable 默认返回 true）
+User simple = zeta.get("user:1", () -> userRepository.findByKey("user:1"));
+
+// 完整控制：区分前后台回源并按值过滤准入
+CacheLoader<String, User> userLoader = new CacheLoader<>() {
+  @Override
+  public User load(String key) {
+    // 前台未命中：开启 GetPolicy.callerRunsLoader 时在原调用栈执行，可访问调用方事务或安全上下文
+    return userRepository.findByKey(key);
+  }
+
+  @Override
+  public User reload(String key) {
+    // 后台刷新 / 预热 / 对端 REFRESH：必须无状态且线程安全
+    // 刷新路径返回 null 表示本次不替换，旧条目继续服务直至 hardTtl 到期，避免将可用值刷成未命中
+    return userReadOnlyRepository.findSnapshotByKey(key);
+  }
+
+  @Override
+  public boolean isCacheable(User value) {
+    // 返回 false 时仍返回给本次调用方，但不落入 L1；切勿在此处执行阻塞 I/O
+    return !value.isPlaceholder() && value.isActive();
+  }
+};
+
+User user = zeta.get("user:1", userLoader);
+```
+
+**不同 Loader 注册状态下的框架行为**：
+
+| 框架组件                                       | 已注册命名空间 Loader（或命中 `fallbackLoader`）                      | 均未注册 Loader                                                                                                                                                               |
+| ---------------------------------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyHandler` 预热                           | 异步加载缺值，并为已驻留条目开启主动刷新；连接快照只开启主动刷新      | 跳过预热；`HOT` 仍正常触发 `HotKeyListener`                                                                                                                                   |
+| `CacheSyncListener`（对端 `REFRESH`）          | 异步回源并按版本更新 L1                                               | 降级为按版本本地失效（存在活跃驻留条目或允许冷预热时记 `VALUE_NOT_FOUND`；若缺失/硬过期且不可预热，则记 `TTL_NOT_PREWARMABLE` 或 `ABSENT_NOT_PREWARMABLE`），下次读取时再回源 |
+| `SyncPolicy.settle`（对端 `REFRESH` 落库钩子） | 回源完成后进入 `settle`，可改写或拦截结果（改写后复检 `isCacheable`） | 不会进入此步骤（因无 Loader 可回源，已在上一步降级为本地失效）                                                                                                                |
+
+### 编程式预热注册（`ZetaWarmConfigurer`）
+
+除注解 `@ZetaCached(selfWarmLoader = true)` 外，还可通过实现 `ZetaWarmConfigurer` Bean 在启动期统一注册各命名空间的 Loader 与预热/主动刷新触发器。所有 Configurer 执行完毕后注册表即冻结，不再接受运行时变更：
+
+```java
+@Configuration
+public class WarmConfiguration {
+
+  @Bean
+  ZetaWarmConfigurer warmConfig(UserRepository userRepo, QuoteFeed quoteFeed, GenericSource fallbackSource) {
+    return (registry) -> {
+      // 1. 类型化命名空间：框架按配置好的 Key 格式反解物理 Key，Loader 直接接收 Long
+      // Key 格式由 zeta.local.key-formats.<name> 指定，未配置时使用全局默认（TYPED）
+      registry
+        .namespace("users", Long.class)
+        .cacheLoader(
+          new CacheLoader<Long, User>() {
+            @Override
+            public User load(Long id) {
+              return userRepo.findById(id);
+            }
+
+            @Override
+            public boolean isCacheable(User user) {
+              return user.isActive();
+            }
+          }
+        )
+        .prewarm(HeatTrigger.CLUSTER) // OFF | LOCAL | CLUSTER | ANY
+        .keepWarm(HeatTrigger.ANY) // 与 softTtl 独立，需显式开启
+        .register();
+
+      // 2. 原始 Key 命名空间：Loader 直接接收完整物理 Key，适合自定义解析或 PLAIN 多形态 Key
+      // 若配置 zeta.local.key-formats.quotes=PLAIN，则物理 Key 以 "quotes:" 开头
+      registry
+        .namespaceRaw("quotes")
+        .loader((physicalKey) -> quoteFeed.snapshot(physicalKey.substring("quotes:".length())))
+        .prewarm(HeatTrigger.ANY)
+        .keepWarm(HeatTrigger.CLUSTER)
+        .register();
+
+      // 3. 全局兜底 Loader：仅对未归属任何已注册命名空间的 Key 生效（如动态多租户前缀）
+      registry.fallbackLoader(fallbackSource::load);
+    };
+  }
+}
+```
+
+| 注册方法                    | Loader 接收参数        | 适用场景                                        |
+| --------------------------- | ---------------------- | ----------------------------------------------- |
+| `.namespace(name, K.class)` | 反解后的逻辑 Key (`K`) | 单一可逆标量 Key（`Long`、`String`、`UUID` 等） |
+| `.namespaceRaw(name)`       | 完整物理 Key（含前缀） | PLAIN 多形态 Key 或自定义格式解析               |
+| `.fallbackLoader(loader)`   | 完整物理 Key           | 动态多租户前缀等未注册命名空间                  |
+
+> [!IMPORTANT]
+>
+> - `.loader(Function)` 与 `.cacheLoader(CacheLoader)` 二选一；每个命名空间至多绑定一个 Loader（**Loader 绑定**与 `@ZetaCached(selfWarmLoader = true)` 互斥，但已由注解绑定 Loader 的命名空间仍可在此仅注册 `prewarm`/`keepWarm` 触发器）。
+> - Key 格式统一由 `zeta.local.key-formats.<name>` 声明；重复注册同一命名空间时，若双方均绑定了 Loader 或声明了相互冲突的触发器会在启动期报错（无冲突的声明会自动合并）；开启触发器却无可用 Loader，或创建 Builder 后漏调 `.register()`，同样会在启动期直接报错。
 
 ## 声明式注解
 
@@ -361,9 +571,6 @@ Zeta 提供与 Spring Cache 风格贴近、但语义更严谨的声明式注解�
 | `@ZetaCached`     | 方法、注解类型           | 读穿透：命中直接返回，未命中执行一次并缓存非 `null` 结果。`condition` 在 Key 解析前生效；`Optional<T>` 自动拆包存储领域值。                     |
 | `@ZetaPut`        | 方法、注解类型           | 写穿透：先执行方法体再缓存非 `null` 结果。支持在 Key 中引用 `#result`（方法体返回后求值）；默认开启 `sync = true` 向对端广播失效。              |
 | `@ZetaInvalidate` | 方法、注解类型（可重复） | 缓存失效：默认方法体返回后执行（可用 `#result`）；`beforeInvocation = true` 改为前置失效。支持 `eachKey` 批量展开与 `allEntries` 清空命名空间。 |
-
-> [!NOTE]
-> 单个方法上只能声明一种读/写/失效动词（`@ZetaCached`、`@ZetaPut`、`@ZetaInvalidate` 互斥），但 `@ZetaInvalidate` 可在同一方法上重复声明多个。
 
 ### 组合注解
 
@@ -437,7 +644,8 @@ public class OrderGuardService {
 public class ProductWarmReadService {
 
   // selfWarmLoader = true：启动期自动将本方法绑定为 "products" 的后台加载器
-  // 约束：Key 必须可逆（无参常量 / 单标量参数）、禁止配置 condition、unless 仅允许读取 #result、预热需静态 TTL
+  // 约束：Key 必须可逆（无参常量、单标量参数，或 TYPED 下多参数默认 Key；PLAIN 仅允许单个显式标量 Key）、
+  // 禁止配置 condition、unless 仅允许读取 #result、启用预热（prewarm）时须使用静态 TTL
   // 若方法上存在事务或安全切面，启动期会输出 WARN 提示，此类场景建议改用 ZetaWarmConfigurer 注册
   @ZetaCached(
     cache = "products",
@@ -538,115 +746,6 @@ public class ConfigWriteService {
   }
 }
 ```
-
-## 编程式 API 与数据加载器
-
-### 门面接口 `Zeta`
-
-注入 `Zeta` Bean 即可调用完整编程式接口：
-
-- **数据面**：`get` / `getAll`、`put` / `putAll`、`invalidate`（单个或批量）/ `clearNamespace` / `clearPrefix` / `clearAll`、`refresh` / `refreshAll`、`peek`、`tag` / `tagAll`。
-- **诊断与底层逃生口**：`isCacheAvailable()`、`warmPolicies()`、`stats()`（L1 统计）、`detector()`（本地 Top-K 查询）、`unsafe()`（直访底层 Caffeine 表）。
-
-### `CacheLoader` SPI
-
-Zeta 不内置数据库或 RPC 客户端，所有回源、后台刷新、预热与对端 `REFRESH` 均通过 `io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader<K, V>` 接入：
-
-| 方法                       | 职责与调用时机                                        | 默认行为    |
-| -------------------------- | ----------------------------------------------------- | ----------- |
-| `V load(K key)`            | 前台读未命中时调用                                    | 抽象方法    |
-| `V reload(K key)`          | 后台刷新 / 预热 / 对端 `REFRESH` 调用（脱离原调用栈） | 委托 `load` |
-| `boolean isCacheable(V v)` | 写入 L1 前的准入判断（`null` 永不缓存且不回调本方法） | 返回 `true` |
-
-```java
-CacheLoader<String, User> userLoader = new CacheLoader<>() {
-  @Override
-  public User load(String key) {
-    // 前台未命中：启用 callerRunsLoader 时在原调用栈执行，可访问调用方事务或安全上下文
-    return userRepository.findByKey(key);
-  }
-
-  @Override
-  public User reload(String key) {
-    // 后台刷新 / 预热 / 对端 REFRESH：必须无状态且线程安全
-    // 返回 null 表示本次不替换，旧条目继续服务直至 hardTtl 到期，避免将可用值刷成未命中
-    return userReadOnlyRepository.findSnapshotByKey(key);
-  }
-
-  @Override
-  public boolean isCacheable(User value) {
-    // 返回 false 时仍返回给本次调用方，但不落入 L1；切勿在此处执行阻塞 I/O
-    return !value.isPlaceholder() && value.isActive();
-  }
-};
-
-User user = zeta.get("user:1", userLoader);
-```
-
-**当未注册命名空间 Loader 时的降级行为**：
-
-| 框架组件                              | 已注册 Loader                                            | 未注册 Loader                                                                                                                      |
-| ------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `HotKeyHandler` 预热                  | 异步加载缺值，并为已驻留条目开启续鲜；连接快照只开启续鲜 | 跳过预热；HOT 仍正常触发 `HotKeyListener`                                                                                          |
-| `CacheSyncListener`（对端 `REFRESH`） | 异步回源并更新 L1                                        | 降级为按版本本地失效（除非配置了全局 `fallbackLoader`），下次读取时回源                                                            |
-| `SyncPolicy.settle`                   | 可改写回源结果后再落 L1                                  | 不会进入此步骤（未配任何 Loader 时直接按 `VALUE_NOT_FOUND` 失效）；若命中 `fallbackLoader` 则按原样写入（仍受 `isCacheable` 约束） |
-
-### 编程式预热注册（`ZetaWarmConfigurer`）
-
-除注解 `selfWarmLoader = true` 外，还可通过实现 `ZetaWarmConfigurer` Bean 在启动期统一注册各命名空间的 Loader 与预热/续鲜策略。所有 Configurer 执行完毕后注册表即冻结，不再接受运行时变更：
-
-```java
-@Configuration
-public class WarmConfiguration {
-
-  @Bean
-  ZetaWarmConfigurer warmConfig(UserRepository userRepo, QuoteFeed quoteFeed, GenericSource fallbackSource) {
-    return (registry) -> {
-      // 1. 类型化命名空间：框架自动按 Key 类型反解物理 Key，Loader 直接接收 Long
-      // Key 格式由配置 zeta.local.key-formats.<name> 指定，未配置时使用全局默认（TYPED）
-      registry
-        .namespace("users", Long.class)
-        .cacheLoader(
-          new CacheLoader<Long, User>() {
-            @Override
-            public User load(Long id) {
-              return userRepo.findById(id);
-            }
-
-            @Override
-            public boolean isCacheable(User user) {
-              return user.isActive();
-            }
-          }
-        )
-        .prewarm(HeatTrigger.CLUSTER) // OFF | LOCAL | CLUSTER | ANY
-        .keepWarm(HeatTrigger.ANY) // 与 softTtl 独立，需显式开启
-        .register();
-
-      // 2. 原始 Key 命名空间：Loader 直接接收完整物理 Key，适合自定义解析或 PLAIN 多形态 Key
-      // 若配置 zeta.local.key-formats.quotes=PLAIN，则物理 Key 以 "quotes:" 开头
-      registry
-        .namespaceRaw("quotes")
-        .loader((physicalKey) -> quoteFeed.snapshot(physicalKey.substring("quotes:".length())))
-        .prewarm(HeatTrigger.ANY)
-        .keepWarm(HeatTrigger.CLUSTER)
-        .register();
-
-      // 3. 全局兜底 Loader：仅对未归属任何已注册命名空间的 Key 生效（如动态多租户前缀）
-      registry.fallbackLoader(fallbackSource::load);
-    };
-  }
-}
-```
-
-| 注册方法                    | Loader 接收参数        | 适用场景                                        |
-| --------------------------- | ---------------------- | ----------------------------------------------- |
-| `.namespace(name, K.class)` | 反解后的逻辑 Key (`K`) | 单一可逆标量 Key（`Long`、`String`、`UUID` 等） |
-| `.namespaceRaw(name)`       | 完整物理 Key（含前缀） | PLAIN 多形态 Key 或自定义格式解析               |
-| `.fallbackLoader(loader)`   | 完整物理 Key           | 动态多租户前缀等未注册命名空间                  |
-
-> [!IMPORTANT]
-> `.loader(Function)` 与 `.cacheLoader(CacheLoader)` 二选一；每个命名空间至多绑定一个 Loader（与 `@ZetaCached(selfWarmLoader = true)` 互斥）。Key 格式统一由 `zeta.local.key-formats.<name>` 声明，重复注册同一命名空间会在启动期直接报错。
 
 ## 扩展点与事件监听
 
@@ -757,7 +856,7 @@ public class ZetaStrategyConfiguration {
         }
         EntryView entry = context.entry();
         if (entry != null && entry.isLive()) {
-          // 已有活跃条目，但已软过期或临近硬过期：立即异步续鲜，再武装周期续鲜
+          // 已有活跃条目，但已软过期或临近硬过期：立即异步主动刷新，再开启周期主动刷新
           if (entry.softExpired() || entry.remainingHardMs() < 3_000L) {
             context.renew();
           }
@@ -769,8 +868,9 @@ public class ZetaStrategyConfiguration {
           return;
         }
         if (context.inNamespace("flash")) {
-          // 动态 TTL：使用本次调用已知的时长写入。Loader 收到物理 key；
-          // rawKey() 是业务 Loader 需要的解码后 key。
+          // 动态 TTL：使用本次调用已知的时长写入。Loader 收到物理 Key；
+          // rawKey() 会剥离命名空间与分隔符（keyBodyOf）：PLAIN 命名空间（如 flash:sku-1）返回原始标量 Key（sku-1），
+          // 而 TYPED 命名空间返回编码后的 Key 体（如 [J:42]）。
           context.prewarm((key) -> flashSaleLoader.load(context.rawKey()), 30_000L, 10_000L);
           return;
         }
@@ -836,14 +936,11 @@ public class ZetaStrategyConfiguration {
 | ------------------------------ | ------------------------------------------------------------------ |
 | `SyncValueAction.apply(val)`   | 按事件版本写入，写入前复检守卫与 `isCacheable`；被拒绝时降级为失效 |
 | `SyncValueAction.INVALIDATE`   | 丢弃回源值，按版本本地失效（`DEGRADED_TO_INVALIDATE`）             |
-| `SyncValueAction.SKIP`         | 保持本地常驻条目不变（`POLICY_REJECTED`）                          |
-
-> [!NOTE]
-> `admit` 仅对归约后的生效事件调用一次（被覆盖的旧消息直接报告 `COVERED_BY_NEWER_EVENT`），且版本/墓碑预检先于策略执行。若策略抛出异常或返回 `null`，框架统一按 `POLICY_FAILED` 结算，确保每条事件恰好触发一次 `SyncHook` 终态回调。
+| `SyncValueAction.SKIP`         | 保持本地驻留条目不变（`POLICY_REJECTED`）                          |
 
 ## 监控与文档导航
 
-Zeta 同时提供 **Actuator 诊断端点**（`/actuator/hotkey`、`/actuator/hotkeyring`、`/actuator/hotkey-worker`）与 **Micrometer 指标**。设置 `zeta.monitor.redact-keys=true` 可将业务 Key 渲染为进程内令牌而非明文。
+Zeta 同时提供 **Actuator 诊断端点**（`/actuator/hotkey`、`/actuator/hotkeyring`、`/actuator/hotkeyworker`——仅当配置 `management.endpoints.web.path-mapping.hotkeyworker` 时映射为 `/actuator/hotkey-worker`）与 **Micrometer 指标**。设置 `zeta.monitor.redact-keys=true` 可将业务 Key 渲染为进程内令牌而非明文。
 
 - 完整配置项、默认值、校验规则与调优建议：[配置参考（CONFIG.zh.md）](docs/CONFIG.zh.md)
 - 端点请求示例、返回字段详解与全量指标说明：[监控指南（MONITOR.zh.md）](docs/MONITOR.zh.md)

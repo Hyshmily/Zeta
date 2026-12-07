@@ -121,7 +121,7 @@ public record EntryView(
    *         window never closes
    */
   public long remainingHardMs() {
-    return hardExpireAtMs == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, hardExpireAtMs - TimeSource.monotonicMillis());
+    return remainingMs(hardExpireAtMs);
   }
 
   /**
@@ -131,6 +131,10 @@ public record EntryView(
    *         window never closes
    */
   public long remainingSoftMs() {
-    return softExpireAtMs == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, softExpireAtMs - TimeSource.monotonicMillis());
+    return remainingMs(softExpireAtMs);
+  }
+
+  private static long remainingMs(long expireAtMs) {
+    return expireAtMs == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, expireAtMs - TimeSource.monotonicMillis());
   }
 }

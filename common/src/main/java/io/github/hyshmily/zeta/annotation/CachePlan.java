@@ -134,10 +134,6 @@ sealed interface CachePlan {
     public boolean needsPreContext() {
       return condition.needsGuardContext() || key.needsContext();
     }
-
-    boolean hasUnless() {
-      return !unless.absent();
-    }
   }
 
   /**
@@ -441,7 +437,7 @@ sealed interface CachePlan {
         Object value = slot >= 0 ? (slot < args.length ? args[slot] : null) : expression().getValue(context);
         if (value == null) {
           if (!afterBody) {
-            throw new IllegalStateException("cache key '" + expression().raw() + "' resolved to null for " + specific);
+            throw nullKeyException(expression(), specific);
           }
           return null;
         }
@@ -555,6 +551,10 @@ sealed interface CachePlan {
         }
       }
     }
+  }
+
+  private static IllegalStateException nullKeyException(CompiledExpression expression, Method method) {
+    return new IllegalStateException("cache key '" + expression.raw() + "' resolved to null for " + method);
   }
 
   private static boolean anyReferencesRoot(
@@ -706,7 +706,7 @@ sealed interface CachePlan {
           }
         }
       }
-      throw new IllegalStateException("cache key '" + expression.raw() + "' resolved to null for " + method);
+      throw nullKeyException(expression, method);
     }
 
     private @Nullable String resolveArgument(Object[] args) {
@@ -769,7 +769,7 @@ sealed interface CachePlan {
         );
       }
       if (value == null) {
-        throw new IllegalStateException("cache key '" + compiled.raw() + "' resolved to null for " + method);
+        throw nullKeyException(compiled, method);
       }
       return encoding.encodeSingle(value);
     }
@@ -850,11 +850,6 @@ sealed interface CachePlan {
       return expression == null && millis == DISABLE;
     }
 
-    /** Whether this TTL reads {@code #result}. */
-    boolean resultDependent() {
-      return expression != null && expression.referencesResult();
-    }
-
     /**
      * This TTL as a supplier evaluated without a per-invocation context, or {@code null} when the
      * expression reads invocation state.
@@ -881,7 +876,7 @@ sealed interface CachePlan {
         return millis;
       }
       Number value = expr.getNumber(context);
-      return value == null ? 0L : toMillis(value);
+      return value == null ? 0L : toMillis(value, role, method, disableAllowed);
     }
 
     static Ttl of(
@@ -894,11 +889,8 @@ sealed interface CachePlan {
       boolean resultAllowed,
       boolean disableAllowed
     ) {
-      String literal = raw == null ? "" : raw.strip();
-      if (literal.isEmpty()) {
-        return constant(0L, role, method, disableAllowed);
-      }
-      Ttl parsedLiteral = tryParseLiteral(role, method, literal, disableAllowed);
+      String literal = normalizeLiteral(raw);
+      Ttl parsedLiteral = parseOptionalLiteral(role, method, literal, disableAllowed);
       if (parsedLiteral != null) {
         return parsedLiteral;
       }
@@ -926,11 +918,8 @@ sealed interface CachePlan {
      * {@code "1/0"} or {@code "T(java.lang.Runtime)"} run as code the annotation author never wrote.
      */
     static Ttl ofLiteral(String role, @Nullable String raw, Method method, boolean disableAllowed) {
-      String literal = raw == null ? "" : raw.strip();
-      if (literal.isEmpty()) {
-        return constant(0L, role, method, disableAllowed);
-      }
-      Ttl parsed = tryParseLiteral(role, method, literal, disableAllowed);
+      String literal = normalizeLiteral(raw);
+      Ttl parsed = parseOptionalLiteral(role, method, literal, disableAllowed);
       if (parsed != null) {
         return parsed;
       }
@@ -942,6 +931,22 @@ sealed interface CachePlan {
           method +
           ", which is not an integer millisecond literal"
       );
+    }
+
+    private static String normalizeLiteral(@Nullable String raw) {
+      return raw == null ? "" : raw.strip();
+    }
+
+    private static @Nullable Ttl parseOptionalLiteral(
+      String role,
+      Method method,
+      String literal,
+      boolean disableAllowed
+    ) {
+      if (literal.isEmpty()) {
+        return constant(0L, role, method, disableAllowed);
+      }
+      return tryParseLiteral(role, method, literal, disableAllowed);
     }
 
     /** Parses an optionally signed integer literal with an optional {@code L} suffix. */
@@ -970,7 +975,11 @@ sealed interface CachePlan {
       CompiledExpression compiled
     ) {
       try {
-        return dynamic(role, method, disableAllowed, compiled).foldValue();
+        Number value = compiled.getNumber(null);
+        if (value == null) {
+          throw invalidValue(role, method, "null", "must be an integral number of milliseconds");
+        }
+        return toMillis(value, role, method, disableAllowed);
       } catch (IllegalStateException invalid) {
         throw invalid;
       } catch (RuntimeException failure) {
@@ -1028,38 +1037,26 @@ sealed interface CachePlan {
     }
 
     /**
-     * Folds a context-free expression at resolution; a {@code null} result is a declaration error
-     * because only a dynamic expression may inherit the default TTL at evaluation time.
-     */
-    private long foldValue() {
-      Number value = Objects.requireNonNull(expression, "only a dynamic TTL folds").getNumber(null);
-      if (value == null) {
-        throw invalidValue("null", "must be an integral number of milliseconds");
-      }
-      return toMillis(value);
-    }
-
-    /**
      * An integral result must be exactly representable as a {@code long}: a {@code BigInteger} or
      * {@code BigDecimal} outside the range fails instead of wrapping, because a wrapped negative
      * value would either disable a window or throw "must be &gt;= -1" for a value the caller never
      * wrote.
      */
-    private long toMillis(Number value) {
+    private static long toMillis(Number value, String role, Method method, boolean disableAllowed) {
       long evaluated;
       if (value instanceof Double || value instanceof Float) {
-        throw invalidValue(value, "must be an integral number of milliseconds");
+        throw invalidValue(role, method, value, "must be an integral number of milliseconds");
       } else if (value instanceof BigInteger integer) {
         try {
           evaluated = integer.longValueExact();
         } catch (ArithmeticException overflow) {
-          throw invalidValue(value, "exceeds the long range");
+          throw invalidValue(role, method, value, "exceeds the long range");
         }
       } else if (value instanceof BigDecimal decimal) {
         try {
           evaluated = decimal.longValueExact();
         } catch (ArithmeticException invalid) {
-          throw invalidValue(value, "must be an integral number of milliseconds within the long range");
+          throw invalidValue(role, method, value, "must be an integral number of milliseconds within the long range");
         }
       } else {
         evaluated = value.longValue();
@@ -1068,13 +1065,13 @@ sealed interface CachePlan {
         return disableAllowed ? DISABLE : 0L;
       }
       if (evaluated < 0L) {
-        throw invalidValue(value, "must be >= -1");
+        throw invalidValue(role, method, value, "must be >= -1");
       }
       CacheEntry.requireEncodableTtl(evaluated, role);
       return evaluated;
     }
 
-    private IllegalStateException invalidValue(Object value, String requirement) {
+    private static IllegalStateException invalidValue(String role, Method method, Object value, String requirement) {
       return new IllegalStateException(
         role + " evaluated to " + value + " for " + method + "; the value " + requirement
       );

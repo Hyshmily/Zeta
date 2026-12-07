@@ -315,9 +315,6 @@ public final class DefaultKey {
       checkDepth(depth);
       pushContainer(set, depth);
       int size = set.size();
-      if (size > remainingElements) {
-        throw tooManyElements();
-      }
       if (size == 0) {
         target.append("t[]");
         return;
@@ -330,7 +327,6 @@ public final class DefaultKey {
         appendPart(buffer, element, depth);
         encoded.add(buffer.toString());
       }
-      encoded.sort(null);
       appendSortedParts(target, encoded, 't');
     }
 
@@ -351,9 +347,6 @@ public final class DefaultKey {
       checkDepth(depth);
       pushContainer(map, depth);
       int size = map.size();
-      if (size > remainingElements) {
-        throw tooManyElements();
-      }
       if (size == 0) {
         target.append("m[]");
         return;
@@ -368,18 +361,18 @@ public final class DefaultKey {
         appendPart(buffer, entry.getValue(), depth);
         encoded.add(buffer.toString());
       }
-      encoded.sort(null);
       appendSortedParts(target, encoded, 'm');
     }
 
     /**
-     * Appends a sorted container body as {@code <tag>[part,part,...]}.
+     * Sorts and appends a container body as {@code <tag>[part,part,...]}.
      *
      * @param target  the destination buffer
-     * @param encoded the sorted element texts
+     * @param encoded the encoded element texts
      * @param tag     the container tag ({@code 't'} for a set, {@code 'm'} for a map)
      */
     private static void appendSortedParts(StringBuilder target, List<String> encoded, char tag) {
+      encoded.sort(null);
       target.append(tag).append('[');
       for (int i = 0, size = encoded.size(); i < size; i++) {
         if (i > 0) {
@@ -406,7 +399,7 @@ public final class DefaultKey {
         throw tooManyElements();
       }
       target.append("l[");
-      if (iterable instanceof List<?> list && iterable instanceof RandomAccess) {
+      if (iterable instanceof List<?> list && list instanceof RandomAccess) {
         for (int i = 0, size = list.size(); i < size; i++) {
           consumeElements(1);
           if (i > 0) {

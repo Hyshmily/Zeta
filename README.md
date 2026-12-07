@@ -13,117 +13,122 @@
 
 <p align="center">
   <a href="README.zh.md"><strong>中文</strong></a> ·
-  <a href="docs/CONFIG.md">Configuration reference</a> ·
-  <a href="docs/MONITOR.md">Monitoring guide</a>
+  <a href="docs/CONFIG.md">Configuration Reference</a> ·
+  <a href="docs/MONITOR.md">Monitoring Guide</a>
 </p>
 
-**Zeta** is a **local-first** caching and real-time hot-key management framework for multi-instance Spring Boot applications.
+**Zeta** is a **Local-First**, multi-instance L1 caching and real-time hotkey governance `gRPC` framework for Spring Boot.
 
-It needs no external coordination store such as Redis or ZooKeeper and no message broker. Purely through the **direct gRPC connections** between application instances (Apps) and the Worker cluster — an uplink and a downlink stream on one HTTP/2 connection each, it delivers end-to-end hot-key detection, automatic prewarming and keep-warm renewal, multi-node cache coherence and load degradation at minimal overhead — with **zero per-key pre-registration**.
+No `Redis`, `ZooKeeper`, or message queue (`Broker`) is required. Simply include the `Starter` and deploy lightweight `Worker` nodes to automatically achieve **in-memory local read latency, end-to-end real-time hotkey detection, automatic prewarming and proactive asynchronous refresh, and multi-instance cache consistency** with zero key pre-registration.
+
+The framework provides cluster-level reporting of local hot keys, identified and tracked by independently deployed Worker nodes, and broadcasts hotkey decisions to all bound application instances. Instances receiving a `HOT` broadcast automatically prewarm missing data asynchronously when the configured namespace policy is satisfied, and attach a background proactive refresh (keep-warm) task to the key (asynchronously coalescing loads from the configured data source shortly before expiration). This moves refresh overhead off foreground request paths, keeping hot keys up to date **without blocking business threads** and **significantly reducing duplicate data-source requests for the same key** (with the scheduling cadence controlled by configuration). Upon receiving a `COOL` broadcast, the corresponding scheduled tasks are automatically canceled according to the namespace policy.
+
+At the same time, Zeta returns control to your application via extension points (`HotKeyHandler` / `HotKeyListener`, `SyncPolicy` / `SyncHook`): you can customize prewarming, proactive refresh, and observability behavior after receiving Worker hotkey decision broadcasts, as well as customize how cross-instance cache sync broadcasts are consumed or degraded.
 
 > [!NOTE]
-> Zeta `2.0.0` requires **Java 17+** with **Spring Boot 3.5.x**.
+> Zeta `2.0.0` requires **Java 17+** and **Spring Boot 3.5.x**.
 
-## Contents
+## Table of Contents
 
-- [Core features](#core-features)
-- [Core mechanisms and benchmarks](#core-mechanisms-and-benchmarks)
-- [Quick start](#quick-start)
-- [Declarative annotations](#declarative-annotations)
-- [Programmatic API and loaders](#programmatic-api-and-loaders)
-- [Extension points and event listeners](#extension-points-and-event-listeners)
-- [Monitoring and documentation map](#monitoring-and-documentation-map)
-- [Acknowledgements and license](#acknowledgements-and-license)
-- [Configuration reference (CONFIG.md)](docs/CONFIG.md)
-- [Monitoring guide (MONITOR.md)](docs/MONITOR.md)
+- [Key Features](#key-features)
+- [Core Mechanisms & Benchmarks](#core-mechanisms--benchmarks)
+- [Quick Start](#quick-start)
+- [Programmatic API & Data Loaders](#programmatic-api--data-loaders)
+- [Declarative Annotations](#declarative-annotations)
+- [Extension Points & Event Listeners](#extension-points--event-listeners)
+- [Monitoring & Documentation](#monitoring--documentation)
+- [Acknowledgments & License](#acknowledgments--license)
+- [Configuration Reference (CONFIG.md)](docs/CONFIG.md)
+- [Monitoring Guide (MONITOR.md)](docs/MONITOR.md)
 
-## Core features
+## Key Features
 
-- **No external middleware**: single-node mode works out of the box; cluster mode only needs stateless or lightly stateful Worker nodes, and Apps talk to them over direct gRPC connections, each carrying one uplink and one downlink stream.
-- **Two-tier heat awareness**: locally, a HeavyKeeper sketch gives microsecond-level Top-K counting; cluster-wide, Workers issue authoritative `HOT` / `COOL` leases from a sliding window and ordered rules (`EXACT` / `NAMESPACE` / `PREFIX` / `REGEX`).
-- **Heat decoupled from TTL**: heat state only decides whether background prewarm and keep-warm run; it never rewrites a TTL the application declared.
-- **Lightweight multi-node eventual consistency**: a lock-free monotonic version stamp (`StampClock`), a short write-coalescing window (`BroadcastBuffer`), causal cancellation and invalidation tombstones deliver cross-instance `INVALIDATE` / `REFRESH` without a consensus protocol.
-- **Complete source-load protection**: built-in `SingleFlight` coalescing, soft-expiry asynchronous refresh (stale-while-revalidate) and a per-namespace sliding-window circuit breaker.
-- **Observability out of the box**: Spring Boot Actuator diagnostic endpoints and fine-grained Micrometer meters.
+- **Zero External Middleware Dependencies**  
+  No `Redis`, `ZooKeeper`, or `MQ` required. Apps connect directly to Workers over gRPC (HTTP/2), with native support for static worker lists and Kubernetes Headless Service (SRV record) DNS service discovery.
+- **Zero Pre-Registration End-to-End Hotkey Governance**  
+  No need to declare hot keys ahead of time. Once traffic arrives, cluster-wide hotkey detection, lease issuance, and cooldown reclamation happen automatically; newly scaled-out or reconnected App instances align with current heat state via a connection snapshot.
+- **Stampede Protection, Circuit Breaking & Background Keep-Warm (Proactive Refresh)**  
+  Built-in in-process SingleFlight to coalesce concurrent origin loads, namespace-sharded sliding-window circuit breakers, loading strategies (soft-TTL background refresh / stale-on-error fallback), plus automatic hotkey prewarming and background keep-warm (proactive refresh).
+- **Transaction-Aware Multi-Instance Cache Synchronization**  
+  Broadcasts `INVALIDATE` and `REFRESH` across instances, with native Spring transaction integration and rollback support.
+- **Spring Boot Native Experience & Observability**  
+  Provides `@ZetaCached`, `@ZetaPut`, and `@ZetaInvalidate` annotations alongside a clean `Zeta` programmatic facade; includes built-in Micrometer metrics, Spring Boot Actuator diagnostic endpoints (`/actuator/hotkey`, `/actuator/hotkeyring`), and key redaction support.
 
-## Core mechanisms and benchmarks
+## Core Mechanisms & Benchmarks
 
-### Local and cluster detection
+### Two-Tier Hotkey Detection (Local & Cluster)
 
 ```java
 private final Zeta zeta;
 
-// read-through: an L1 hit returns immediately; a miss coalesces through SingleFlight and counts as an access
+// Read-through cache: returns directly on L1 hit; coalesces origin loads via SingleFlight on miss and automatically participates in hotkey counting
 User user = zeta.get("user:123", () -> userRepository.findById(123L));
 
-// count heat only (no L1 read or write; for external caches or detection-only deployments)
+// Hotkey counting and reporting only (does not read or write L1; ideal for protecting external caches or pure hotkey detection)
 zeta.tag("product:123");
 zeta.tagAll(Map.of("product:123", 3L, "product:456", 1L));
 
-// pure in-memory probe: no load, no access counting, no reporting side effect
+// Pure in-memory probe: triggers no origin load and produces no hotkey counting or reporting side effects
 Product cached = zeta.peek("product:123");
 ```
 
-- **Local layer (on by default)**: every instance runs a HeavyKeeper Top-K sketch. A key entering the Top-K set is marked **local-hot**; that is its own evidence for local prewarm and keep-warm renewal and it is exposed as observability data, but it **never rewrites the TTL the application declared**. A read miss coalesces concurrent requests through SingleFlight; background refresh of soft-expired entries is off by default.
-- **Cluster layer (on demand)**: each instance reports access counts over the gRPC stream to the Worker that owns the key on the consistent-hash ring. The Worker keeps a sliding window per key; thresholds are declared in **QPS** (`hot-qps` / `cool-qps`) and converted to window counts against the window actually in force at startup, then compared with the window sum (rules are ordered by `priority` descending, then by match specificity `EXACT` > `NAMESPACE` > `PREFIX` > `REGEX`). `HOT` / `COOL` decisions are broadcast back to every instance of that tenant over the downlink stream of the same gRPC connection, and an instance that connects (a scale-out Pod, a reconnect) receives the Worker's live HOT set on the spot instead of waiting for the next transition.
+- **Local Tier (Enabled by Default)**: All cache misses automatically coalesce concurrent origin loads via `SingleFlight` to reduce pressure on downstream data sources. Meanwhile, keys entering an instance's local Top-K are marked as local signals for namespace prewarm/keep-warm policies and exposed as observability metrics.
+- **Cluster Tier (Opt-In)**: Each instance routes aggregated access counts over a consistent hash ring via an upstream `gRPC` stream to the corresponding Worker node. Workers maintain sliding windows for tracked keys, emit `HOT` / `COOL` decisions when configured rules trigger, and broadcast them along the downstream stream of the same `gRPC` connection to all online application instances under that tenant.
 
-### Multi-node cache coherence
+### Multi-Node Cache Consistency
 
-Zeta borrows the log-replication idea from databases and builds lightweight eventual consistency on the uplink and downlink streams each App holds to each Worker, avoiding heavy consensus protocols such as Paxos or Raft:
+Zeta introduces neither consensus protocols like `Paxos` / `Raft` nor an external `MQ`. Instead, it uses a custom logical clock and payload-free control frames over the existing bidirectional gRPC streams between Apps and Workers to provide lightweight eventual consistency:
 
-1. **Lock-free monotonic version stamps**: when any instance issues a synced write (`put(key, value, PutPolicy.synced())`) or an invalidation, the local lock-free `StampClock` allocates a monotonically increasing `dataVersion`.
-2. **Short-window coalescing and causal cancellation**: `BroadcastBuffer` merges writes inside a short window (50 ms by default) and cancels buffered records of older versions before an `INVALIDATE` leaves.
-3. **Payload-free sync and in-order reduction**: a synced write **carries no business value over the network** — it only broadcasts a versioned `INVALIDATE`; `refresh(..., sync = true)` broadcasts a `REFRESH` hint. Peers reduce each key's batch in order through `KeyDispatcher`, check the version and the invalidation tombstone, then delete locally or reload through their own `CacheLoader`.
-4. **Eventual-consistency backstop**: version comparison, invalidation tombstones and hard TTLs converge within the TTL even when a message is lost.
+1. **Decentralized**: The synchronization layer includes built-in forward clock-drift protection, maintaining reliable cross-node version ordering without a central coordinator.
+2. **Spring Transaction-Aware**: Natively integrates with Spring transactions.
+3. **Lower Network Overhead**: All cross-instance broadcasts first enter a local buffer. Before transmission, stale pending broadcasts for older versions in the buffer are automatically canceled and coalesced, significantly reducing network and `I/O` overhead.
 
-### Benchmarks
+### Performance Benchmarks
 
-#### Faster: local hot-path throughput
+#### Local Hot-Path Throughput
 
 `HotHitBenchmark`, Intel Ultra 9 285H, JDK 26:
 
-| Operation                            | Throughput      | Latency    | Path                                            |
-| ------------------------------------ | --------------- | ---------- | ----------------------------------------------- |
-| `peek` (in-memory probe)             | **~123M ops/s** | 8.1 ns/op  | Caffeine lookup plus unwrapping, no side effect |
-| `get` (L1 hit, single thread)        | **~40M ops/s**  | 25.3 ns/op | Full hot path (TopK + reporter included)        |
-| `get` (L1 hit, 8 threads aggregated) | **~99M ops/s**  | 80.8 ns/op | Full hot path (TopK + reporter included)        |
-| `get` (L1 hit, 1 KB String value)    | **~39M ops/s**  | 25.9 ns/op | Full hot path                                   |
+| Operation Scenario               | Aggregate Throughput | Avg Latency (Single Thread) | Path Description                                                               |
+| :------------------------------- | -------------------: | --------------------------: | :----------------------------------------------------------------------------- |
+| `peek` (pure in-memory probe)    |      **~123M ops/s** |                   8.1 ns/op | Caffeine lookup + unwrapping (pure local baseline)                             |
+| `get` (L1 hit, single thread)    |       **~40M ops/s** |                  25.3 ns/op | Full hot path (incl. TopK + Reporter; only ~17 ns overhead over `peek`)        |
+| `get` (L1 hit, 8 threads)        |       **~99M ops/s** |                  80.8 ns/op | Full hot path (8-thread concurrent aggregate; 80.8 ns amortized per thread)    |
+| `get` (L1 hit, 1KB String value) |       **~39M ops/s** |                  25.9 ns/op | Full hot path (direct in-heap reference return; zero deserialization overhead) |
 
-#### Lower latency: cluster control plane
+#### Cluster Control-Plane Latency
 
-2 Apps + 2 Workers on one host, loopback, 2 ms polling, in ms:
+Single machine, 2 Apps + 2 Workers (loopback, 2 ms state polling, excluding cross-DC RTT), unit: ms:
 
 <p align="left">
-  <img src="docs/img/zeta_cluster_latency.png" alt="End-to-end propagation latency of the direct gRPC control plane: synced write to peer invalidation p50 7 ms / p99 18 ms, REFRESH to peer reload p50 28 ms / p99 58 ms, traffic burst to HOT lease on both Apps p50 77 ms / p99 122 ms" width="820">
+  <img src="docs/img/zeta_cluster_latency.png" alt="End-to-end propagation latency over the direct gRPC control plane: sync write to peer invalidation p50 7 ms / max 18 ms, REFRESH to peer origin load write p50 28 ms / max 58 ms, traffic burst to both Apps receiving HOT leases p50 77 ms / max 122 ms" width="820">
 </p>
 
-| Event → effect                             | Samples (n) | p50 | p90 | p99 | max |
-| ------------------------------------------ | ----------: | --: | --: | --: | --: |
-| Traffic burst → both Apps hold a HOT lease |           8 |  77 | 122 | 122 | 122 |
-| Synced write → peer local copy invalidated |          20 |   7 |  17 |  18 |  18 |
-| `REFRESH` → peer reload written            |          20 |  28 |  45 |  58 |  58 |
+| Trigger Event → Effective Outcome              | Samples (n) |    p50 | p90 | max | Notes                                                             |
+| :--------------------------------------------- | ----------: | -----: | --: | --: | :---------------------------------------------------------------- |
+| Sync write → peer local copy invalidated       |          20 |  **7** |  17 |  18 | `INVALIDATE` dispatched immediately                               |
+| `REFRESH` → peer origin load & write completed |          20 | **28** |  45 |  58 | Includes 50 ms `BroadcastBuffer` batching window (~25 ms average) |
+| Traffic burst → both Apps acquire `HOT` lease  |           8 | **77** | 122 | 122 | Includes client-side periodic reporting + Worker windowing & push |
 
-#### Lighter: memory and GC
+#### Memory & GC Footprint
 
-3-min phases + 30-min soak (1,000 new keys/s + 1,000 reads/s, 160k tracked keys), JDK 21, G1, App 256 MB / Worker 512 MB:
+3-minute staged test + 30-minute steady-state soak test (measured ~1.6k ops/s sustained reads/writes and new key creation, peaking at 160k tracked keys), JDK 21, G1GC, max heap App 256 MB / Worker 512 MB:
 
-| Metric                            |                       App |                Worker |
-| --------------------------------- | ------------------------: | --------------------: |
-| Zeta classes, idle                |                   0.11 MB |               0.03 MB |
-| Per cached entry                  |              0.33–0.45 KB |                     — |
-| Per tracked key (12/76/268 chars) |                         — | 0.14 / 0.16 / 0.36 KB |
-| 10k entries / 60k keys            |                   +3–4 MB |               +7.3 MB |
-| 30-min live set                   |            33.3 → 33.5 MB | 47.0 / 50.3 / 77.4 MB |
-| Young GC (30 min, ~1.6k ops/s)    | 29–30/min, p99 2.1–2.8 ms |        0–1 per 10 min |
-| JVM CPU (30 min, ~1.6k ops/s)     |            0.37–0.44 core |        0.02–0.04 core |
+| Metric                                         |                              App |                                          Worker |
+| :--------------------------------------------- | -------------------------------: | ----------------------------------------------: |
+| Zeta class instances (idle)                    |                          0.11 MB |                                         0.03 MB |
+| Memory per cached entry                        |                     0.33–0.45 KB |                                               — |
+| Memory per tracked key (12 / 76 / 268 chars)   |                                — |                           0.14 / 0.16 / 0.36 KB |
+| Incremental footprint (10k entries / 60k keys) |                          +3–4 MB |                                         +7.3 MB |
+| 30-min steady-state live set                   |                   33.3 → 33.5 MB | 47.0 / 50.3 / 77.4 MB (for 12 / 76 / 268 chars) |
+| Young GC (30 min)                              | 29–30 cycles/min, p99 2.1–2.8 ms |                            0–1 cycle per 10 min |
+| JVM CPU (30 min)                               |                   0.37–0.44 core |                                  0.02–0.04 core |
 
-<small>Phase-end live sets; full GCs are diagnostic. First row counts Zeta class instances only; key strings/arrays are JDK-attributed. Window 1 s / 16 slices, 3-min retention, 160k tracked keys.</small>
+## Quick Start
 
-## Quick start
+### I. Standalone Mode (Single App, No Worker)
 
-### 1. Single-node setup
-
-Add the core dependency to a Spring Boot project to enable the L1 cache, SingleFlight deduplication, local hot-key detection and the declarative annotations:
+Add the core dependency to your Spring Boot project to enable local caching, SingleFlight, local hotkey detection, and declarative annotations:
 
 ```xml
 <dependency>
@@ -133,32 +138,31 @@ Add the core dependency to a Spring Boot project to enable the L1 cache, SingleF
 </dependency>
 ```
 
-Basic configuration (`application.yml`):
+Basic configuration example (`application.yml`):
 
 ```yaml
 zeta:
-  # single node: keep zeta-transport-grpc off the classpath — the default dns discovery fails without dns.service
+  # Standalone: do NOT include zeta-transport-grpc; default DNS discovery fails startup without dns.service
   local:
-    top-k: 100 # local Top-K capacity
-    min-count: 10 # minimum count to enter the Top-K
+    top-k: 100 # Local Top-K ranking capacity
+    min-count: 10 # Minimum access count to enter Top-K
     cache:
-      max-size: 100000 # process-wide L1 entry bound
-    hard-ttl-ms: 300000 # hard expiry (default 5 minutes; Long.MAX_VALUE means never)
-    soft-ttl-ms: 0 # background refresh on soft expiry (0 and -1 both mean off)
-    key-format: TYPED # physical key encoding: TYPED (collision-safe) | PLAIN (cache:value)
-    key-formats: {} # per-namespace overrides, e.g. {products: PLAIN}
+      max-size: 100000 # Max entries in process-level L1 cache
+    hard-ttl-ms: 300000 # Hard TTL (default 5 min; Long.MAX_VALUE means never expire)
+    soft-ttl-ms: 0 # Soft-TTL background refresh (0 or -1 disables it by default)
+    key-format: TYPED # Physical key encoding format: TYPED (collision-safe) | PLAIN (cache:value)
+    key-formats: {} # Per-namespace overrides, e.g. {products: PLAIN}
     warm:
-      enabled: true # global switch for prewarm and keep-warm
+      enabled: true # Master switch for prewarming and keep-warm
       prewarm:
-        trigger: OFF # prewarm trigger: OFF | LOCAL | CLUSTER | ANY (a namespace must opt in)
+        # OFF | LOCAL | CLUSTER | ANY; standalone fires on LOCAL and ANY (global default applies to namespaces without an explicit policy; enabled namespaces require a loader and, for prewarm, a static TTL)
+        trigger: OFF # Prewarm trigger policy
       keep-warm:
-        trigger: OFF # keep-warm trigger: independent of soft-ttl (a namespace must opt in)
+        # OFF | LOCAL | CLUSTER | ANY
+        trigger: OFF # Keep-Warm (proactive refresh) trigger policy
 ```
 
-> [!TIP]
-> `zeta.report.enabled` defaults to `false` (so neither the reporter nor the hash ring is created by default). Turn it on with `zeta.report.enabled=true` to feed a Worker cluster; the reporter also needs a `ReportSink` from the transport, so with only `zeta` on the classpath (no `zeta-transport-grpc`) no reporter is created and access counts only reach the local HeavyKeeper.
-
-To expose the runtime diagnostic endpoints, add `spring-boot-starter-actuator` and expose them:
+To expose runtime diagnostic endpoints, add `spring-boot-starter-actuator` and expose the endpoints:
 
 ```yaml
 management:
@@ -168,15 +172,15 @@ management:
         include: health,hotkey,hotkeyring
 ```
 
-Verify local state:
+Verify local status:
 
 ```bash
 curl -s localhost:8080/actuator/hotkey | jq '{topK: .local.topK, cacheSize: .local.cacheSize, total: .local.totalRequests}'
 ```
 
-### 2. Cluster setup (App side)
+### II. 1. Cluster Mode: Deploying the App
 
-Add the gRPC transport module on top of the single-node dependency:
+Add the `gRPC` transport module on top of the standalone dependency:
 
 ```xml
 <dependency>
@@ -186,128 +190,220 @@ Add the gRPC transport module on top of the single-node dependency:
 </dependency>
 ```
 
-#### Option 1: Kubernetes DNS discovery (default)
+Apps support two discovery modes:
 
-On Kubernetes the Worker runs as a StatefulSet, so the pod name is the node id. Naming the headless Service's fully qualified domain name is enough for the App to follow Workers as they scale:
+#### Option A: Static Worker List
+
+For bare-metal, VM, or Docker Compose environments, switch to `static` mode and list each Worker's reachable `host:port`:
 
 ```yaml
 zeta:
-  app-name: order # tenant key, must match the Worker side exactly
+  app-name: default # Tenant isolation ID; must match the corresponding Workers exactly
   report:
-    enabled: true # off by default: opt in to report access counts to the Workers
+    enabled: true # Disabled by default; must be explicitly enabled for cluster hotkey detection
   worker-listener:
-    enabled: true # receive HOT/COOL decisions and heartbeats from the Workers
+    enabled: true # Receives HOT/COOL decisions and heartbeats from Workers
   sync:
-    enabled: true # optional: cross-instance INVALIDATE / REFRESH sync
-  local:
-    instance-id: ${HOSTNAME}-1 # unique per replica: the version-stamp node id is its CRC32
+    enabled: true # Optional: enables cross-instance INVALIDATE / REFRESH sync
   transport:
-    discovery: dns # default: resolve the headless Service's SRV records on a cadence
+    discovery: static
+    workers:
+      - node-id: worker-1 # Must match the Worker's zeta.worker.node-id
+        address: worker:9090 # Compose service name; use localhost:9090 when running on host
+      - node-id: worker-2 # Requires `--profile cluster`
+        address: worker-2:9090 # Use localhost:9091 when running App on host
+```
+
+#### Option B: Kubernetes DNS Service Discovery (Default)
+
+In Kubernetes environments, Workers are deployed as a StatefulSet where each Pod name serves as its node ID. The App only needs the Headless Service FQDN to automatically discover scaled Worker nodes:
+
+```yaml
+zeta:
+  app-name: default # Tenant isolation ID; must match the corresponding Workers exactly
+  report:
+    enabled: true # Disabled by default; must be explicitly enabled for cluster hotkey detection
+  worker-listener:
+    enabled: true # Receives HOT/COOL decisions and heartbeats from Workers
+  sync:
+    enabled: true # Optional: enables cross-instance INVALIDATE / REFRESH sync
+  local:
+    instance-id: ${HOSTNAME}-1 # Unique per replica: version-stamp node ID derives from its CRC32
+  transport:
+    discovery: dns # Default: periodically resolves Headless Service SRV records
     dns:
-      service: zeta-worker.order.svc.cluster.local
+      service: zeta-worker.demo.svc.cluster.local
       port-name: stream
       refresh-interval: 30s
 ```
 
-#### Option 2: static Worker list
+### II. 2. Cluster Mode: Deploying Workers
 
-On bare metal, virtual machines or Docker Compose, switch to `static` and list each Worker as a `host:port` the App can reach:
+#### Worker Rule Configuration (Applies to All Deployment Modes)
+
+Whether started via Docker Compose, standalone Docker containers, Kubernetes (ConfigMap mounted at `/etc/zeta`), or directly as a JAR, the Worker artifact enables its own service by default and follows the same configuration and fallback rules:
+
+- **Default Hotkey Fallback Rule (All-or-Nothing)**: Any key not matching `detection.rules` falls back to `detection.defaults`. When **none** of `zeta.worker.detection.defaults.*` is configured, the built-in fallback is enabled automatically (`hot-qps: 1000`, cooling down after staying below `100 QPS` for `30s`). Once **any key** under this block is set via config file or environment variable, the entire built-in fallback is disabled and you must specify all required fields for the chosen cooldown strategy.
+- **External Configuration Example** (e.g., `/etc/zeta/application.yml` or `application.yml` in a K8s ConfigMap; equivalents can also be injected via environment variables):
 
 ```yaml
 zeta:
-  app-name: order
-  report:
-    enabled: true # off by default: cluster detection needs it
-  worker-listener:
-    enabled: true
-  sync:
-    enabled: true
-  transport:
-    discovery: static
-    workers:
-      - node-id: worker-1 # must match that Worker's zeta.worker.node-id
-        address: worker:9090 # Compose service name; use localhost:9090 from the host
-      - node-id: worker-2 # requires `--profile cluster`
-        address: worker-2:9090 # localhost:9091 from the host
+  worker:
+    detection:
+      defaults:
+        hot-qps: 1000
+        cool:
+          strategy: COOL_FOR_LOW_QPS
+          cool-qps: 100
+          low-qps-for: 30s
 ```
 
-### 3. Deploy the Worker cluster
+For full configuration options, defaults, and startup validation rules, see [Configuration Reference §11 Worker Hotspot Detection Rules and Cooling](docs/CONFIG.md#11-worker-hotspot-detection-rules-and-cooling).
 
-The Worker aggregates the cluster's report traffic, maintains the sliding windows, evaluates the rules, and relays heartbeats and sync frames between instances. Four deployment options:
+> [!NOTE]
+> Workers expose only `/actuator/health` by default. To enable the read-only detection diagnostic endpoint, expose `hotkeyworker` in configuration (accessible at `/actuator/hotkeyworker` by default). Because Spring Boot Actuator requires endpoint IDs to be alphanumeric, add `path-mapping` if you prefer the `/actuator/hotkey-worker` path:
+>
+> ```yaml
+> management:
+>   endpoints:
+>     web:
+>       exposure:
+>         include: health,hotkeyworker
+>       path-mapping:
+>         hotkeyworker: hotkey-worker # Optional: omit to access /actuator/hotkeyworker directly
+> ```
 
-#### Option A: Docker Compose (recommended for local and quick verification)
+Workers support four deployment options:
+
+| Option                                                                                | Target Environment          | Description                                                                                 |
+| :------------------------------------------------------------------------------------ | :-------------------------- | :------------------------------------------------------------------------------------------ |
+| [A. Docker Compose](#option-a-docker-compose-recommended-for-local--quick-validation) | Local / CI quick validation | Spin up one or two Workers with a single command; Dockerfile & config included in repo      |
+| [B. Standalone Docker Container](#option-b-standalone-docker-container)               | Existing container runtime  | Run individual containers with `docker run`, explicitly passing node ID and epoch volume    |
+| [C. Kubernetes StatefulSet](#option-c-kubernetes-statefulset)                         | Kubernetes production       | Stable Pod names serve as node IDs; pairs with DNS discovery to track scaling automatically |
+| [D. Running the Worker JAR Directly](#option-d-running-the-worker-jar-directly)       | Bare-metal / VM             | Launch with `java -jar` and optionally override default settings from an external directory |
+
+#### Option A: Docker Compose (Recommended for Local & Quick Validation)
+
+##### Startup I.
 
 ```bash
-# the image build needs the Worker JAR; a source build needs JDK 21+ (the image runs on 17+)
-# the release archive already contains worker/target/ and .env: run only the compose line
+# Image build depends on the packaged Worker JAR; source builds require JDK 21+ (runtime image uses 17+)
+# Release archives already include worker/target/ and .env: only run the compose command
 mvn clean package -pl worker -am
 docker compose -f worker/docker-compose.yml up -d --build
 ```
 
-- Exposes the stream port `9090`; the management port `8080` stays inside the container.
-- Set `ZETA_APP_NAME` in `worker/.env` to the same value as the App's `zeta.app-name`.
-- Compose pins `ZETA_WORKER_NODE_ID` to `worker-1` by default; it must match `workers[].node-id` in the App's static configuration.
-- `docker compose -f worker/docker-compose.yml --profile cluster up -d` adds a second Worker (`worker-2`, host port `9091`, its own epoch volume).
-- `worker_epoch` / `worker_epoch_2` keep the restart epoch across restarts: `down` keeps them, `down -v` deletes them.
+Starts a single Worker node by default:
 
-#### Option B: standalone Docker container
+| Compose Service | node id    | Host Port | Container Port | Epoch Volume   | App-Side `address`                       |
+| :-------------- | :--------- | :-------- | :------------- | :------------- | :--------------------------------------- |
+| `worker`        | `worker-1` | `9090`    | `9090`         | `worker_epoch` | `worker:9090` (`localhost:9090` on host) |
+
+```bash
+docker compose -f worker/docker-compose.yml exec worker \
+  curl -fsS http://localhost:8080/actuator/health
+```
+
+##### Startup II.
+
+Start in cluster profile mode:
+
+```bash
+docker compose -f worker/docker-compose.yml --profile cluster up -d
+```
+
+Starts two Worker nodes by default:
+
+| Compose Service | node id    | Host Port | Container Port | Epoch Volume     | App-Side `address`                         |
+| :-------------- | :--------- | :-------- | :------------- | :--------------- | :----------------------------------------- |
+| `worker`        | `worker-1` | `9090`    | `9090`         | `worker_epoch`   | `worker:9090` (`localhost:9090` on host)   |
+| `worker-2`      | `worker-2` | `9091`    | `9090`         | `worker_epoch_2` | `worker-2:9090` (`localhost:9091` on host) |
+
+Both share the tenant settings in `x-worker-environment`. Management port `8080` is not published to the host and is reachable only inside the container network. Always include `--profile cluster` when stopping or running `down`; otherwise `worker-2` will be skipped.
+
+To add a third or additional Worker, duplicate the service block in Compose:
+
+```yaml
+worker-3:
+  <<: *worker
+  profiles: ["cluster"]
+  ports:
+    - "9092:9090"
+  environment:
+    <<: *worker-environment
+    ZETA_WORKER_NODE_ID: worker-3
+  volumes:
+    - worker_epoch_3:/var/lib/zeta
+```
+
+#### Option B: Standalone Docker Container
 
 ```bash
 docker run -d --name zeta-worker \
   -p 9090:9090 \
   -e ZETA_WORKER_ENABLED=true \
-  -e ZETA_APP_NAME=order \
+  -e ZETA_APP_NAME=default \
   -e ZETA_WORKER_NODE_ID=worker-1 \
   -e ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch \
   -v zeta_worker_epoch:/var/lib/zeta \
   ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-> [!WARNING]
-> In production always set a stable `ZETA_WORKER_NODE_ID` and mount a persistent volume for the `epoch` file. Without a node id the Worker falls back to `INSTANCE_ID` and finally generates one per start, so a statically configured App no longer matches it and epoch persistence across restarts is lost.
+| Container name | node id    | Host Port | Container Port | Epoch Volume        | App-Side `address`                       |
+| :------------- | :--------- | :-------- | :------------- | :------------------ | :--------------------------------------- |
+| `zeta-worker`  | `worker-1` | `9090`    | `9090`         | `zeta_worker_epoch` | `<host>:9090` (`localhost:9090` locally) |
 
 #### Option C: Kubernetes StatefulSet
 
+By default, the manifest creates a Namespace (`demo`), ConfigMap (`zeta-worker-config`), Headless Service, StatefulSet, PDB, and NetworkPolicy. A StatefulSet gives each replica a stable `node-id` (derived from `metadata.name`) and an independent persistent `epoch` volume; combined with `discovery: dns`, scaling requires zero App configuration changes.
+
+**Pre-Deployment Checklist:**
+
+| Setting           | Location                            | Requirements & Notes                                                                                                                                            |
+| :---------------- | :---------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Image             | `StatefulSet` (`image:`)            | Ensure cluster nodes can pull the image; add `imagePullSecrets` for private registries                                                                          |
+| Tenant ID         | `StatefulSet` env (`ZETA_APP_NAME`) | Must match `zeta.app-name` on the App side                                                                                                                      |
+| Persistent Volume | `volumeClaimTemplates` (`epoch-*`)  | Relies on the cluster's default `StorageClass` (otherwise specify `storageClassName` explicitly)                                                                |
+| Traffic Policy    | `NetworkPolicy` (`app: demo`)       | Requires CNI NetworkPolicy support; replace `app: demo` with your actual App Pod label                                                                          |
+| Namespace         | Manifest + App config               | Renaming `demo` requires updating 3 places: `Namespace` / resource `namespace` in manifest, `kubernetes.io/metadata.name` in `NetworkPolicy`, and `dns.service` |
+
+**Deployment, Scaling & Updating Rules:**
+
 ```bash
+# 1. Deploy (after updating the manifest per the checklist above)
 kubectl apply -f worker/kubernetes.yaml
+
+# 2. Scale (new replicas are named zeta-worker-<n> with dedicated PVCs)
+#    - Scaling down retains older PVCs so epochs remain monotonically increasing; delete manually only after permanent decommissioning
+#    - DNS discovery tracks changes automatically; static-list mode requires updating App configs in sync
+kubectl -n demo scale statefulset/zeta-worker --replicas=3
+
+# 3. Update config & rules (ConfigMap mounts at /etc/zeta via SPRING_CONFIG_ADDITIONAL_LOCATION; no image rebuild needed)
+kubectl -n demo edit configmap zeta-worker-config
+kubectl -n demo rollout restart statefulset/zeta-worker
 ```
 
-The manifest creates the Namespace, a ConfigMap (`zeta-worker-config`), the headless Service, the StatefulSet, a PodDisruptionBudget and a NetworkPolicy in the `order` namespace:
+#### Option D: Running the Worker JAR Directly
 
-- **Before applying**: `image:` must be pullable (the published GHCR image is public); `epoch-*` PVCs need a default StorageClass; the CNI must enforce NetworkPolicy, and `app: order` must become the App's label.
-- **Namespace**: change `order` in every object, the `kubernetes.io/metadata.name` selector and the App's `dns.service`.
-- **Why a StatefulSet**: each replica needs a stable node id (`metadata.name`) and its own epoch volume; with `discovery: dns`, scaling needs no App change.
-- **Scaling**: `kubectl -n order scale statefulset/zeta-worker --replicas=3` (the same command scales down); a new pod is `zeta-worker-<n>` with its own epoch PVC, a removed ordinal keeps its PVC until deleted, and a static list needs the entry changed (DNS follows automatically).
-- **Rules**: they live in the ConfigMap (mounted at `/etc/zeta`, loaded through `SPRING_CONFIG_ADDITIONAL_LOCATION`), so editing plus a rollout restart is enough — no rebuild:
+This module builds an executable Spring Boot JAR (classes live under `BOOT-INF/`, so it cannot be added as a library dependency). Once built, run it directly and optionally override defaults via an external directory (starts normally even if the directory or file does not exist):
 
-```bash
-kubectl -n order edit configmap zeta-worker-config
-kubectl -n order rollout restart statefulset/zeta-worker
-```
-
-#### Option D: run the Worker JAR on a JVM
-
-The module ships as an executable jar — its classes live under `BOOT-INF/`, so it cannot be added as a library dependency. Build it and run it with an optional external config file:
-
-```bash
-# needs JDK 21+ to build; the jar runs on 17+
+```sh
+# Building requires JDK 21+; runtime requires JDK 17+
 mvn clean package -pl worker -am
 java -jar worker/target/zeta-worker-2.0.0.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
 
-`/etc/zeta/application.yml` — the packaged configuration enables the Worker, and a Worker that configures no `detection.defaults.*` at all runs the built-in fallback rule (`hot-qps: 1000`, `COOL_FOR_LOW_QPS` below 100 QPS for 30 s); anything written under `detection.defaults` replaces that fallback entirely and must be complete:
-
 ```yaml
 zeta:
-  app-name: order # must match the App's zeta.app-name
+  app-name: default # Tenant isolation ID; must match App's zeta.app-name
   report:
-    enabled: false # a Worker-only node never reports
+    enabled: false # Dedicated Worker nodes do not report metrics upstream
   worker:
     enabled: true
-    node-id: worker-1 # stable node id, also the basis of the default epoch file name
-    epoch-file: /var/lib/zeta/epoch # must survive restarts
+    node-id: worker-1 # Stable node ID; also used to derive default epoch filename
+    epoch-file: /var/lib/zeta/epoch # Must persist across restarts
     detection:
-      defaults: # with detection on, defaults (hot-qps + cool) must be complete
+      defaults: # Once any key is present, hot-qps + cool must be fully specified per strategy
         hot-qps: 1000
         cool:
           strategy: COOL_FOR_LOW_QPS
@@ -317,57 +413,169 @@ zeta:
     port: 9090
     max-inbound-message-bytes: 8388608
     outbound-queue: 256
-    outbound-queue-bytes: 1048576 # per-session payload bound of the sync queue
-    keep-alive-time: 30s # must match the App side
+    outbound-queue-bytes: 1048576 # Per-session sync queue payload byte limit
+    keep-alive-time: 30s # Must match the App side
 ```
 
-> [!NOTE]
-> The Worker distribution exposes only `health` by default. To enable the read-only detection view `/actuator/hotkey-worker`, add `hotkeyworker` to `management.endpoints.web.exposure.include` and map the path with `management.endpoints.web.path-mapping.hotkeyworker: hotkey-worker` (Spring Boot 3.5 requires an alphanumeric endpoint id).
+### III. Deployment Verification
 
-### 4. Deployment verification
+1. **Verify the Worker stream endpoint is listening** (ensure App networking and NetworkPolicy allow TCP `9090`):
 
-Three steps confirm the App-to-Worker path; each block shows the Compose command and the Kubernetes equivalent.
-
-1. **The Worker's stream port is listening** (and TCP `9090` is allowed from the App's network by the NetworkPolicy):
    ```bash
-   # Docker Compose
+   # Docker Compose (adjust service name per docker-compose.yml)
    docker compose -f worker/docker-compose.yml logs worker | grep "stream endpoint listening"
-   # Kubernetes
-   kubectl -n order logs statefulset/zeta-worker | grep "stream endpoint listening"
+   # Kubernetes (defaults to one Pod for multi-replica sets; use -l app=zeta-worker to inspect all replicas)
+   kubectl -n demo logs statefulset/zeta-worker | grep "stream endpoint listening"
    ```
-2. **The App receives Worker heartbeats**:
+
+2. **Verify the App is receiving Worker heartbeats** (ensure the App exposes the `hotkey` endpoint, and query the **App management port**, not Worker port `8080`):
+
    ```bash
-   # the App's management port, not the Worker's
-   curl -s localhost:8080/actuator/hotkey | jq '.worker'
+   # Local / Docker Compose (substitute your App's actual management host and port)
+   curl -s http://<app-host>:<app-mgmt-port>/actuator/hotkey | jq '.worker'
+   # Kubernetes (run inside the App Pod or port-forward locally first)
+   kubectl -n demo exec <app-pod> -- curl -s localhost:8080/actuator/hotkey | jq '.worker'
    ```
-   `health` should be `healthy` and `msSinceLastAnyHeartbeat` close to `1000`. If it is `-1`, check `zeta.transport.*` connectivity (discovery, Worker `address`), that `zeta.app-name` matches the Worker's tenant, and that the Worker process is alive. Heartbeats are recorded by the downlink dispatcher regardless of `zeta.worker-listener.enabled`, which only gates `TAG_DECISION` and `TAG_HOT_SNAPSHOT`.
-3. **The Worker receives report traffic** (expose `hotkeyworker` first: `MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,hotkeyworker`):
+
+   Under normal operation, `health` should be `healthy` and `msSinceLastAnyHeartbeat` should stay within the heartbeat interval (typically `0–1000+` ms). If it reads `-1`, check `zeta.transport.*` connectivity (discovery mode and Worker addresses), verify `zeta.app-name` matches the Worker tenant, and confirm the Worker process is running. Heartbeats update the health view directly from the downstream channel even when `zeta.worker-listener.enabled` is `false`.
+
+3. **Verify the Worker is receiving reported traffic**: expose the diagnostic endpoint on the Worker (`MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,hotkeyworker`), issue several read requests to the App for a target key (e.g., `user:42`), then query:
    ```bash
-   # default path; with path-mapping it is /actuator/hotkey-worker
+   # Default path without path-mapping; /actuator/hotkey-worker if mapped
    # Docker Compose
    docker compose -f worker/docker-compose.yml exec worker curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
    # Kubernetes
-   kubectl -n order exec zeta-worker-0 -- curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
-   # several Workers: the key may hash to another replica, so check each pod
+   kubectl -n demo exec zeta-worker-0 -- curl -fsS 'localhost:8080/actuator/hotkeyworker?key=user:42'
+   # In multi-replica deployments, the key may hash to another Worker; if windowSum is 0, check the remaining replicas
    ```
-   A positive `windowSum`, or `hot` turning `true` under sustained traffic, means the whole path works. Field details are in [Monitoring guide §4](docs/MONITOR.md#4-worker-detection-diagnostics-actuatorhotkey-worker).
+   A `windowSum` greater than `0`—or `hot` flipping to `true` under sustained load—confirms the full pipeline is connected. See [Monitoring Guide §4](docs/MONITOR.md#4-worker-detection-diagnostics-actuatorhotkey-worker) for detailed field descriptions.
 
-## Declarative annotations
+## Programmatic API & Data Loaders
 
-Zeta's annotations follow the Spring Cache style but with stricter semantics:
+### Facade Interface: `Zeta`
 
-| Annotation        | Target                               | Semantics                                                                                                                                                                                               |
-| ----------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ZetaCached`     | Method, annotation type              | Read-through: a hit returns directly, a miss runs the body once and caches a non-`null` result. `condition` is evaluated before key resolution; `Optional<T>` is unwrapped and the domain value stored. |
-| `@ZetaPut`        | Method, annotation type              | Write-through: the body runs first, then a non-`null` result is cached. A key may reference `#result` (evaluated after the body); `sync = true` (default) broadcasts an invalidation to peers.          |
-| `@ZetaInvalidate` | Method, annotation type (repeatable) | Invalidation: after the body returns by default (may use `#result`); `beforeInvocation = true` invalidates first. Supports `eachKey` expansion and `allEntries` namespace clearing.                     |
+Inject the `Zeta` bean to access the full programmatic API.
 
-> [!NOTE]
-> A method may declare only one read/write/invalidate verb (`@ZetaCached`, `@ZetaPut` and `@ZetaInvalidate` are mutually exclusive), but `@ZetaInvalidate` may be repeated on the same method.
+### `CacheLoader` SPI
 
-### Composed annotations
+Zeta does not bundle a database or RPC client. All foreground origin loads, background refreshes, manual `refresh` calls, prewarming, and peer `REFRESH` operations plug in through the functional interface `io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader<K, V>` (for simple cases, pass a Lambda or `Supplier` directly):
 
-`@AliasFor` can wrap business-semantic annotations with identical effect:
+| Method                     | Responsibility & Invocation Context                                                 | Default Behavior    |
+| -------------------------- | ----------------------------------------------------------------------------------- | ------------------- |
+| `V load(K key)`            | Called on foreground read misses                                                    | Abstract method     |
+| `V reload(K key)`          | Background refresh / manual `refresh` / prewarm / peer `REFRESH` (off caller stack) | Delegates to `load` |
+| `boolean isCacheable(V v)` | Admission check before writing to L1 (`null` is never cached and skips this method) | Returns `true`      |
+
+```java
+// Simple usage: pass a Supplier or Lambda directly (isCacheable defaults to true)
+User simple = zeta.get("user:1", () -> userRepository.findByKey("user:1"));
+
+// Full control: distinguish foreground vs. background loads and filter cache admission by value
+CacheLoader<String, User> userLoader = new CacheLoader<>() {
+  @Override
+  public User load(String key) {
+    // Foreground miss: runs on the caller stack when GetPolicy.callerRunsLoader is enabled,
+    // allowing access to caller transactions or security context
+    return userRepository.findByKey(key);
+  }
+
+  @Override
+  public User reload(String key) {
+    // Background refresh / prewarm / peer REFRESH: must be stateless and thread-safe
+    // Returning null on refresh paths skips replacement so the existing entry continues serving until hardTtl expires
+    return userReadOnlyRepository.findSnapshotByKey(key);
+  }
+
+  @Override
+  public boolean isCacheable(User value) {
+    // When false, the value is still returned to the current caller without being stored in L1; never perform blocking I/O here
+    return !value.isPlaceholder() && value.isActive();
+  }
+};
+
+User user = zeta.get("user:1", userLoader);
+```
+
+**Framework Behavior Across Loader Registration States**:
+
+| Framework Component                              | Namespace Loader Registered (or `fallbackLoader` Matched)                                                    | No Loader Registered                                                                                                                                                                                                                        |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyHandler` prewarm                          | Asynchronously loads missing values and arms keep-warm for resident entries; snapshots arm keep-warm only    | Skips prewarming; `HOT` still triggers `HotKeyListener` normally                                                                                                                                                                            |
+| `CacheSyncListener` (peer `REFRESH`)             | Asynchronously reloads from origin and updates L1 by version                                                 | Degrades to versioned local invalidation (`VALUE_NOT_FOUND` when a live resident exists or cold prewarm is eligible; `TTL_NOT_PREWARMABLE` or `ABSENT_NOT_PREWARMABLE` when absent/hard-expired and not prewarmable); reloaded on next read |
+| `SyncPolicy.settle` (peer `REFRESH` commit hook) | Invoked after reload completes to transform or intercept the result (re-checks `isCacheable` if transformed) | Not invoked (already degraded to local invalidation due to missing Loader)                                                                                                                                                                  |
+
+### Programmatic Prewarm Registration (`ZetaWarmConfigurer`)
+
+In addition to `@ZetaCached(selfWarmLoader = true)`, you can register namespace Loaders and prewarm/keep-warm triggers centrally at startup by providing a `ZetaWarmConfigurer` bean. Once all configurers finish running, the registry is frozen and rejects runtime mutations:
+
+```java
+@Configuration
+public class WarmConfiguration {
+
+  @Bean
+  ZetaWarmConfigurer warmConfig(UserRepository userRepo, QuoteFeed quoteFeed, GenericSource fallbackSource) {
+    return (registry) -> {
+      // 1. Typed namespace: framework decodes the physical key per its configured format; Loader receives Long directly
+      // Key format is specified by zeta.local.key-formats.<name>, falling back to the global default (TYPED)
+      registry
+        .namespace("users", Long.class)
+        .cacheLoader(
+          new CacheLoader<Long, User>() {
+            @Override
+            public User load(Long id) {
+              return userRepo.findById(id);
+            }
+
+            @Override
+            public boolean isCacheable(User user) {
+              return user.isActive();
+            }
+          }
+        )
+        .prewarm(HeatTrigger.CLUSTER) // OFF | LOCAL | CLUSTER | ANY
+        .keepWarm(HeatTrigger.ANY) // Independent of softTtl; must be explicitly enabled
+        .register();
+
+      // 2. Raw key namespace: Loader receives the full physical key; ideal for custom parsing or polymorphic PLAIN keys
+      // With zeta.local.key-formats.quotes=PLAIN, physical keys start with "quotes:"
+      registry
+        .namespaceRaw("quotes")
+        .loader((physicalKey) -> quoteFeed.snapshot(physicalKey.substring("quotes:".length())))
+        .prewarm(HeatTrigger.ANY)
+        .keepWarm(HeatTrigger.CLUSTER)
+        .register();
+
+      // 3. Global fallback Loader: applies only to keys not belonging to any registered namespace (e.g., dynamic multi-tenant prefixes)
+      registry.fallbackLoader(fallbackSource::load);
+    };
+  }
+}
+```
+
+| Registration Method         | Parameter Passed to Loader      | Use Case                                                      |
+| --------------------------- | ------------------------------- | ------------------------------------------------------------- |
+| `.namespace(name, K.class)` | Decoded logical key (`K`)       | Single reversible scalar key (`Long`, `String`, `UUID`, etc.) |
+| `.namespaceRaw(name)`       | Full physical key (with prefix) | Polymorphic PLAIN keys or custom key format parsing           |
+| `.fallbackLoader(loader)`   | Full physical key               | Unregistered namespaces such as dynamic multi-tenant prefixes |
+
+> [!IMPORTANT]
+>
+> - Choose either `.loader(Function)` or `.cacheLoader(CacheLoader)`; each namespace can bind at most one Loader (**Loader binding** is mutually exclusive with `@ZetaCached(selfWarmLoader = true)`, though a namespace whose Loader is bound via annotation may still register only `prewarm`/`keepWarm` triggers here).
+> - Key formats are declared uniformly via `zeta.local.key-formats.<name>`. Registering the same namespace twice fails fast when both bind a loader or declare conflicting triggers (non-conflicting declarations merge cleanly); enabling triggers without an available Loader or forgetting to call `.register()` on a builder also fail fast at startup.
+
+## Declarative Annotations
+
+Zeta provides declarative annotations similar in style to Spring Cache, with stricter semantics:
+
+| Annotation        | Target                          | Core Semantics                                                                                                                                                                        |
+| ----------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ZetaCached`     | Method, Annotation Type         | Read-through: returns immediately on hit; on miss executes once and caches non-`null` results. `condition` runs before key evaluation; `Optional<T>` is unwrapped automatically.      |
+| `@ZetaPut`        | Method, Annotation Type         | Write-through: executes method body first, then caches non-`null` results. Supports `#result` in `key` (evaluated post-return); defaults to `sync = true` to broadcast invalidations. |
+| `@ZetaInvalidate` | Method, Annotation (Repeatable) | Cache invalidation: runs after method return by default (supports `#result`); `beforeInvocation = true` invalidates beforehand. Supports `eachKey` expansion and `allEntries`.        |
+
+### Composed Annotations
+
+Supports `@AliasFor` to encapsulate domain-specific cache annotations with identical semantics to direct annotations:
 
 ```java
 @Target(ElementType.METHOD)
@@ -379,48 +587,48 @@ public @interface DictCached {
 }
 ```
 
-### Common `@ZetaCached` usages
+### Common `@ZetaCached` Usage
 
 ```java
-// 1. default composite keys, configuration placeholders and SpEL context variables
+// 1. Default composite key, property placeholders, and SpEL root variables
 @Service
 public class CatalogService {
 
-  // cache / hardTtl / softTtl all accept ${...} placeholders (resolved once at startup)
-  // with no key, every argument is encoded per DefaultKey (type-tagged, Sets sorted, arrays by content)
+  // cache / hardTtl / softTtl all support ${...} placeholders (resolved once at startup)
+  // Omitting key encodes all parameters via DefaultKey (type-aware, sorted Sets, content-encoded arrays)
   @ZetaCached(cache = "${app.cache.catalog:catalog}", hardTtl = "${app.cache.catalog-ttl:120000}")
   public PageResult<Product> listProducts(Long categoryId, Set<String> tags, int page) {
     return productRepository.findByCategory(categoryId, tags, page);
   }
 
-  // supports #root.methodName, #root.args, #root.target, #root.targetClass and #p0 (#a0)
+  // Supports #root.methodName, #root.args, #root.target, #root.targetClass, and positional vars #p0 (#a0)
   @ZetaCached(cache = "catalog_views", key = "#root.methodName + ':' + @tenantContext.current() + ':' + #p0")
   public ProductView view(Long productId) {
     return productRepository.findView(productId);
   }
 }
 
-// 2. soft expiry (stale-while-revalidate) plus a dynamic TTL
+// 2. Soft Expiration (Stale-While-Revalidate) + Dynamic TTL
 @Service
 public class OrderReadService {
 
-  // softTtl = 10s: a soft-expired entry returns the stale value while one refresh runs in the background
-  // hardTtl accepts a dynamic expression, evaluated only on a miss or refresh — the L1 hit path pays nothing
-  // note: background refresh calls the method reflectively, outside transactions and security; do not set softTtl
-  // on a method whose body depends on request-scoped state
+  // softTtl = 10s: returns stale value immediately after soft expiry and coalesces a single background refresh
+  // hardTtl supports dynamic SpEL: evaluated only on miss or refresh; zero overhead on L1 hit path
+  // Note: background refresh invokes the target method directly via reflection, bypassing outer transaction/security aspects;
+  // do not configure softTtl on methods that depend on request-scoped context
   @ZetaCached(cache = "orders", key = "#orderId", softTtl = "10000", hardTtl = "#isVip ? 120000 : 60000")
   public Order getOrder(String orderId, boolean isVip) {
     return orderRepository.findById(orderId);
   }
 }
 
-// 3. precondition bypass and postcondition veto
+// 3. Pre-Condition Bypass & Post-Execution Result Veto
 @Service
 public class OrderGuardService {
 
-  // condition runs before key evaluation: with a null orderId the body runs directly, no empty-key error
-  // unless runs after a non-null return (#result is the unwrapped domain value): true returns normally without storing
-  // a null return is never cached, so unless does not need to re-check #result == null
+  // condition runs before key evaluation: when orderId is null, executes method directly without null-key errors
+  // unless runs after a non-null return (#result is the unwrapped domain value): returns normally without writing to L1 when true
+  // null returns are never cached; no need to check #result == null in unless
   @ZetaCached(
     cache = "orders",
     key = "#orderId",
@@ -432,15 +640,15 @@ public class OrderGuardService {
   }
 }
 
-// 4. PLAIN encoding plus a self-registering background warm loader (at most one per namespace)
-// configure the format once: zeta.local.key-formats.products=PLAIN
+// 4. PLAIN Encoding + Self-Registered Background Prewarm Loader (at most one per namespace)
+// Configure format once: zeta.local.key-formats.products=PLAIN
 @Service
 public class ProductWarmReadService {
 
-  // selfWarmLoader = true: at startup this method becomes the namespace's background loader
-  // constraints: the key must be reversible (no-arg constant or single scalar argument), condition is forbidden,
-  // unless may only read #result, and prewarming needs a static TTL
-  // a transaction or security aspect on the method logs a startup WARN; register through ZetaWarmConfigurer instead
+  // selfWarmLoader = true: automatically binds this method as the background loader for "products" at startup
+  // Constraints: key must be reversible (no-arg constant, single scalar arg, or under TYPED a multi-arg default key;
+  // PLAIN requires a single explicit scalar key), no condition, unless may only read #result, static TTL required when prewarm is enabled
+  // Emits a startup WARN if transactional/security aspects are detected; prefer ZetaWarmConfigurer in those cases
   @ZetaCached(
     cache = "products",
     key = "#id",
@@ -454,15 +662,15 @@ public class ProductWarmReadService {
 }
 ```
 
-### Common `@ZetaPut` usages
+### Common `@ZetaPut` Usage
 
 ```java
 @Service
 public class AccountWriteService {
 
-  // 1. write back by generated key after an insert, with a dynamic TTL and a result veto
-  // a key referencing #result is evaluated after the body returns; unless true or a null #result.id skips the write
-  // sync = true (default): store locally and broadcast a versioned INVALIDATE (no value, so permanent hardTtl works)
+  // 1. Write-back by generated ID after insert, with dynamic TTL and result veto
+  // Keys referencing #result are evaluated post-return; skips write if unless is true or #result.id is null
+  // sync = true (default): writes locally and broadcasts a versioned INVALIDATE to peers (payload-free; supports infinite hardTtl)
   @ZetaPut(
     cache = "accounts",
     key = "#result.id",
@@ -476,8 +684,8 @@ public class AccountWriteService {
     return account;
   }
 
-  // 2. local write only: sync = false sends no cross-node broadcast
-  // Optional<T> is unwrapped before storing; Optional.empty() skips the write
+  // 2. Local-only write: sync = false suppresses cross-node broadcasts
+  // Optional<T> is unwrapped automatically; Optional.empty() skips writing
   @ZetaPut(
     cache = "user_sessions",
     key = "#token",
@@ -492,38 +700,38 @@ public class AccountWriteService {
 }
 ```
 
-### Common `@ZetaInvalidate` usages
+### Common `@ZetaInvalidate` Usage
 
 ```java
-// 1. invalidate first, expand a batch and clear a namespace
+// 1. Pre-Invocation Invalidation, Batch Expansion, and Namespace Clear
 @Service
 public class InventoryWriteService {
 
-  // beforeInvocation = true: delete before the body runs (no afterCommit delay, #result unavailable)
+  // beforeInvocation = true: deletes immediately before method execution (not deferred to transaction afterCommit; cannot reference #result)
   @ZetaInvalidate(cache = "inventory", key = "#skuId", beforeInvocation = true, scope = InvalidatePolicy.Scope.BOTH)
   public void deductStock(Long skuId, int quantity) {
     inventoryRepository.decrease(skuId, quantity);
   }
 
-  // eachKey = true expands an array or Iterable (at most 1024 elements per call; key is mandatory)
+  // eachKey = true: expands arrays or Iterables for batch invalidation (up to 1024 elements per call; key must be declared explicitly)
   @ZetaInvalidate(cache = "inventory", key = "#skuIds", eachKey = true, condition = "#skuIds != null")
   public void deleteAll(long[] skuIds) {
     inventoryRepository.deleteAll(skuIds);
   }
 
-  // allEntries = true clears the whole namespace; mutually exclusive with key / eachKey
+  // allEntries = true: clears the entire namespace; mutually exclusive with key / eachKey
   @ZetaInvalidate(cache = "inventory", allEntries = true)
   public void rebuildInventory() {
     inventoryRepository.rebuild();
   }
 }
 
-// 2. repeatable declarations, post-invocation safe navigation and remote-only invalidation
+// 2. Repeatable Annotations + Safe Navigation + Remote-Only Invalidation
 @Service
 public class ConfigWriteService {
 
-  // post-invocation (default): an exception skips the delete; #result?.configKey tolerates a null return
-  // scope = REMOTE: keep this instance's copy and only tell peers to drop theirs
+  // Post-invocation (default): skipped if method throws; #result?.configKey safely tolerates null returns (silently skipped if key evaluates to null)
+  // scope = REMOTE: preserves local entry and only instructs peer instances to drop stale copies
   @ZetaInvalidate(
     cache = "config",
     key = "#result?.configKey",
@@ -541,133 +749,23 @@ public class ConfigWriteService {
 }
 ```
 
-## Programmatic API and loaders
+## Extension Points & Event Listeners
 
-### The `Zeta` facade
+### Observing Heat Leases & Sync Terminal States (Read-Only Listeners)
 
-Inject the `Zeta` bean to reach the full programmatic surface:
-
-- **Data plane**: `get` / `getAll`, `put` / `putAll`, `invalidate` (single or batch) / `clearNamespace` / `clearPrefix` / `clearAll`, `refresh` / `refreshAll`, `peek`, `tag` / `tagAll`.
-- **Diagnostics and escape hatches**: `isCacheAvailable()`, `warmPolicies()`, `stats()` (L1 statistics), `detector()` (local Top-K queries), `unsafe()` (direct access to the underlying Caffeine table).
-
-### The `CacheLoader` SPI
-
-Zeta ships no database or RPC client. Every load, background refresh, prewarm and peer `REFRESH` goes through `io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader<K, V>`:
-
-| Method                     | Responsibility and timing                                                        | Default behaviour   |
-| -------------------------- | -------------------------------------------------------------------------------- | ------------------- |
-| `V load(K key)`            | Called on a foreground read miss                                                 | Abstract            |
-| `V reload(K key)`          | Background refresh / prewarm / peer `REFRESH` (detached from the original call)  | Delegates to `load` |
-| `boolean isCacheable(V v)` | Admission check before an L1 write (`null` is never cached and never reaches it) | Returns `true`      |
-
-```java
-CacheLoader<String, User> userLoader = new CacheLoader<>() {
-  @Override
-  public User load(String key) {
-    // foreground miss: runs on the caller's stack when callerRunsLoader is on, so the caller's
-    // transaction and security context are visible
-    return userRepository.findByKey(key);
-  }
-
-  @Override
-  public User reload(String key) {
-    // background refresh / prewarm / peer REFRESH: must be stateless and thread-safe
-    // returning null keeps the old entry serving until hardTtl instead of turning a usable value into a miss
-    return userReadOnlyRepository.findSnapshotByKey(key);
-  }
-
-  @Override
-  public boolean isCacheable(User value) {
-    // false still returns the value to this caller but skips the L1 write; never do blocking I/O here
-    return !value.isPlaceholder() && value.isActive();
-  }
-};
-
-User user = zeta.get("user:1", userLoader);
-```
-
-**Behaviour without a registered namespace loader**:
-
-| Framework component                  | Loader registered                                                                                     | No loader                                                                                                                |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `HotKeyHandler` prewarm              | Loads a missing value asynchronously and arms a resident's renewal; a connect-time snapshot arms only | Skips prewarming; HOT still fires `HotKeyListener`                                                                       |
-| `CacheSyncListener` (peer `REFRESH`) | Reloads asynchronously and updates L1                                                                 | Degrades to a versioned local invalidation (unless `fallbackLoader` is set); the next read reloads                       |
-| `SyncPolicy.settle`                  | May rewrite the loaded value before it lands in L1                                                    | Not reached without a loader (`VALUE_NOT_FOUND` invalidates first); under `fallbackLoader`, writes as-is (`isCacheable`) |
-
-### Programmatic warming (`ZetaWarmConfigurer`)
-
-Besides the annotation attribute `selfWarmLoader = true`, a `ZetaWarmConfigurer` bean registers each namespace's loader and its prewarm / keep-warm policy at startup. The registry freezes once every configurer has run and accepts no runtime change:
-
-```java
-@Configuration
-public class WarmConfiguration {
-
-  @Bean
-  ZetaWarmConfigurer warmConfig(UserRepository userRepo, QuoteFeed quoteFeed, GenericSource fallbackSource) {
-    return (registry) -> {
-      // 1. typed namespace: the framework decodes the physical key back to the key type, so the loader takes Long
-      // (key format comes from zeta.local.key-formats.<name>, defaulting to zeta.local.key-format = TYPED)
-      registry
-        .namespace("users", Long.class)
-        .cacheLoader(
-          new CacheLoader<Long, User>() {
-            @Override
-            public User load(Long id) {
-              return userRepo.findById(id);
-            }
-
-            @Override
-            public boolean isCacheable(User user) {
-              return user.isActive();
-            }
-          }
-        )
-        .prewarm(HeatTrigger.CLUSTER) // OFF | LOCAL | CLUSTER | ANY
-        .keepWarm(HeatTrigger.ANY) // independent of softTtl; must be enabled explicitly
-        .register();
-
-      // 2. raw-key namespace: the loader receives the whole physical key, for custom parsing or PLAIN multi-shape keys
-      // with zeta.local.key-formats.quotes=PLAIN, physical keys use the "quotes:" prefix
-      registry
-        .namespaceRaw("quotes")
-        .loader((physicalKey) -> quoteFeed.snapshot(physicalKey.substring("quotes:".length())))
-        .prewarm(HeatTrigger.ANY)
-        .keepWarm(HeatTrigger.CLUSTER)
-        .register();
-
-      // 3. global fallback loader: only keys outside every registered namespace (dynamic multi-tenant prefixes)
-      registry.fallbackLoader(fallbackSource::load);
-    };
-  }
-}
-```
-
-| Registration method         | Loader argument                 | Use case                                                      |
-| --------------------------- | ------------------------------- | ------------------------------------------------------------- |
-| `.namespace(name, K.class)` | Decoded logical key (`K`)       | A single reversible scalar key (`Long`, `String`, `UUID`, …)  |
-| `.namespaceRaw(name)`       | Full physical key (with prefix) | PLAIN multi-shape keys or custom format parsing               |
-| `.fallbackLoader(loader)`   | Full physical key               | Namespaces outside the registry, e.g. dynamic tenant prefixes |
-
-> [!IMPORTANT]
-> `.loader(Function)` and `.cacheLoader(CacheLoader)` are alternatives; each namespace binds at most one loader (and that is mutually exclusive with `@ZetaCached(selfWarmLoader = true)`). Key formats are declared solely via `zeta.local.key-formats.<name>`; a duplicate namespace registration fails startup.
-
-## Extension points and event listeners
-
-### Observing heat leases and sync outcomes (read-only)
-
-`HotKeyListener` and `SyncHook` are registered as Spring `@Bean`s and may be declared several times. The framework isolates an exception thrown by one callback so it cannot break the per-key ordered dispatch thread.
+Both `HotKeyListener` and `SyncHook` are registered as Spring `@Bean`s, and multiple beans can be registered simultaneously. The framework isolates exceptions thrown by individual callbacks so key-ordered dispatch threads are never disrupted.
 
 ```java
 @Configuration
 public class ZetaObserverConfiguration {
 
-  // observe the full lifecycle of Worker heat leases
+  // Observe the full lifecycle of Worker heat leases
   @Bean
   public HotKeyListener heatLifecycleMonitor(MeterRegistry metrics) {
     return new HotKeyListener() {
       @Override
       public void onHot(WorkerDecision decision, boolean newlyHot) {
-        // newlyHot == false means a renewal broadcast over a live lease
+        // newlyHot == false indicates a lease renewal broadcast for an already active lease
         if (newlyHot) {
           metrics.counter("zeta.hot.granted", "worker", decision.stamp().decisionNodeId()).increment();
         }
@@ -675,7 +773,7 @@ public class ZetaObserverConfiguration {
 
       @Override
       public void onCool(HeatLease lease, HeatLease.EndReason reason) {
-        // end reasons: COOL (cluster cool-down), INCARNATION_DEAD (Worker gone or restarted), EVICTED (lease table full)
+        // End reasons: COOL (cluster cooldown), INCARNATION_DEAD (Worker down/restarted), EVICTED (lease table capacity eviction)
         metrics.counter("zeta.hot.ended", "reason", reason.name()).increment();
       }
 
@@ -691,7 +789,7 @@ public class ZetaObserverConfiguration {
     };
   }
 
-  // observe sync outcomes: every event the dispatcher handles hits exactly one of these five callbacks
+  // Observe cross-node sync terminal outcomes: every dispatched event triggers exactly one of these five callbacks
   @Bean
   public SyncHook syncAuditHook(MeterRegistry metrics) {
     return new SyncHook() {
@@ -712,7 +810,7 @@ public class ZetaObserverConfiguration {
 
       @Override
       public void afterClear(List<SyncEvent> clears, int affectedEntries) {
-        // a batch of clears becomes one table scan, so this fires once
+        // A batch of clears is merged into a single table scan and fires this callback once
         log.info("Sync clear applied: batches={}, removed={}", clears.size(), affectedEntries);
       }
 
@@ -725,66 +823,66 @@ public class ZetaObserverConfiguration {
 }
 ```
 
-**Callback timing cheat sheet**:
+**Callback Trigger Quick Reference**:
 
-| Extension        | Callback                          | Trigger and enum values                                                                                                                                                                                                                                        |
-| ---------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HotKeyListener` | `onHot(decision, newlyHot)`       | A valid HOT lease was granted (`newlyHot` is `false` for a renewal broadcast)                                                                                                                                                                                  |
-| `HotKeyListener` | `onCool(lease, reason)`           | A live HOT lease ended: `COOL`, `INCARNATION_DEAD`, `EVICTED`                                                                                                                                                                                                  |
-| `HotKeyListener` | `onHotSkipped(decision, reason)`  | HOT refused: `VERSION_STALE`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                                                                  |
-| `HotKeyListener` | `onCoolSkipped(decision, reason)` | COOL refused: `VERSION_STALE`, `GHOST_COOL`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                                                   |
-| `SyncHook`       | `afterValueApplied`               | A peer `REFRESH` reloaded successfully and wrote L1                                                                                                                                                                                                            |
-| `SyncHook`       | `afterValueDegraded`              | A value sync degraded to a local invalidation: `VALUE_NOT_FOUND`, `VALUE_DECLINED_BY_LOADER`, `DEGRADED_TO_INVALIDATE`, `ABSENT_NOT_PREWARMABLE`, `TTL_NOT_PREWARMABLE`, `REFRESH_REJECTED`, `REFRESH_SUPPRESSED_BREAKER`, `REFRESH_TIMEOUT`, `REFRESH_FAILED` |
-| `SyncHook`       | `afterInvalidate`                 | A peer `INVALIDATE` was applied                                                                                                                                                                                                                                |
-| `SyncHook`       | `afterClear`                      | A merged clear scan finished                                                                                                                                                                                                                                   |
-| `SyncHook`       | `onSkipped`                       | A sync event had no effect: `VERSION_STALE`, `INVALIDATION_TOMBSTONE`, `COVERED_BY_NEWER_EVENT`, `POLICY_REJECTED`, `POLICY_FAILED`                                                                                                                            |
+| Extension Interface | Callback Method                   | Trigger Condition & Enum Values                                                                                                                                                                                                                            |
+| ------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyListener`    | `onHot(decision, newlyHot)`       | Valid `HOT` lease granted (`newlyHot` is `false` on lease renewal broadcasts)                                                                                                                                                                              |
+| `HotKeyListener`    | `onCool(lease, reason)`           | Active `HOT` lease ended: `COOL`, `INCARNATION_DEAD`, `EVICTED`                                                                                                                                                                                            |
+| `HotKeyListener`    | `onHotSkipped(decision, reason)`  | `HOT` rejected: `VERSION_STALE`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                                                           |
+| `HotKeyListener`    | `onCoolSkipped(decision, reason)` | `COOL` rejected: `VERSION_STALE`, `GHOST_COOL`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                                            |
+| `SyncHook`          | `afterValueApplied`               | Peer `REFRESH` reloaded successfully and wrote to L1                                                                                                                                                                                                       |
+| `SyncHook`          | `afterValueDegraded`              | Value sync degraded to local invalidation: `VALUE_NOT_FOUND`, `VALUE_DECLINED_BY_LOADER`, `DEGRADED_TO_INVALIDATE`, `ABSENT_NOT_PREWARMABLE`, `TTL_NOT_PREWARMABLE`, `REFRESH_REJECTED`, `REFRESH_SUPPRESSED_BREAKER`, `REFRESH_TIMEOUT`, `REFRESH_FAILED` |
+| `SyncHook`          | `afterInvalidate`                 | Peer `INVALIDATE` applied                                                                                                                                                                                                                                  |
+| `SyncHook`          | `afterClear`                      | Merged batch clear scan completed                                                                                                                                                                                                                          |
+| `SyncHook`          | `onSkipped`                       | Sync event not applied: `VERSION_STALE`, `INVALIDATION_TOMBSTONE`, `COVERED_BY_NEWER_EVENT`, `POLICY_REJECTED`, `POLICY_FAILED`                                                                                                                            |
 
 ---
 
-### Custom heat actions and sync policy (replacing the defaults)
+### Customizing Heat Actions & Sync Policies (Replacing Defaults)
 
-Exposing a `HotKeyHandler` or `SyncPolicy` bean takes over the default heat response or sync admission logic (autoconfiguration falls back with `@ConditionalOnMissingBean`, so one bean per type wins). The framework still owns lease ordering, the version and tombstone guards, batch reduction and the terminal callbacks; the policy only decides.
+Expose a `HotKeyHandler` or `SyncPolicy` bean to replace the default heat response actions or sync admission logic (auto-configuration backs off via `@ConditionalOnMissingBean`; only one bean per type is active). The framework continues to handle lease ordering, version/tombstone guards, batch reduction, and terminal callbacks, leaving your code focused purely on policy decisions.
 
 ```java
 @Configuration
 public class ZetaStrategyConfiguration {
 
-  // note: this runs on the per-key ordered dispatch thread, so no blocking I/O
+  // Note: executes on a key-ordered dispatch thread; never perform synchronous blocking I/O here
   @Bean
   public HotKeyHandler customHotKeyHandler(FlashSaleLoader flashSaleLoader) {
     return new HotKeyHandler() {
       @Override
       public void onHot(HotKeyContext context) {
         if (!context.newlyHot()) {
-          return; // a repeat broadcast over the same lease is not a new heat event
+          return; // Repeated broadcast for an existing lease is not a new heat event
         }
         EntryView entry = context.entry();
         if (entry != null && entry.isLive()) {
-          // Already resident, but stale or close to its hard deadline: reload now, then arm the cycle.
+          // Live resident entry exists and is soft-expired or close to hard expiry: trigger immediate keep-warm refresh now, then arm keep-warm
           if (entry.softExpired() || entry.remainingHardMs() < 3_000L) {
             context.renew();
           }
           context.armKeepWarm();
           return;
         }
-        // A connect-time snapshot never prewarms the whole hot set: that is the cold-start stampede.
+        // Skip bulk cold prewarming from connection snapshots to avoid startup storms
         if (context.fromSnapshot()) {
           return;
         }
         if (context.inNamespace("flash")) {
-          // Dynamic TTL: store under the lifetime this invocation knows. The loader receives the
-          // physical key; rawKey() is the decoded form this business loader expects.
+          // Dynamic TTL: write with durations known at invocation time. The Loader receives the physical key;
+          // rawKey() strips the namespace and delimiter (keyBodyOf): for PLAIN namespaces (e.g., flash:sku-1) it
+          // yields the raw scalar key (sku-1), whereas for TYPED namespaces it yields the encoded key body (e.g., [J:42]).
           context.prewarm((key) -> flashSaleLoader.load(context.rawKey()), 30_000L, 10_000L);
           return;
         }
-        context.prewarm(); // namespace prewarm policy and static TTL
+        context.prewarm(); // Namespace prewarm policy + static TTL
       }
 
       @Override
       public void onCool(HotKeyContext context) {
         context.cancelKeepWarmIfCold();
-        // endedLease() is non-null only when this node actually held a lease; a bare COOL tombstone
-        // reports null here.
+        // endedLease() is non-null only if this instance actually held a lease; pure COOL tombstone writes return null
         HeatLease ended = context.endedLease();
         if (ended != null) {
           auditCool(context.namespace(), ended.rawKey(), ended.ageMs(), context.endReason());
@@ -798,11 +896,11 @@ public class ZetaStrategyConfiguration {
     return new SyncPolicy() {
       @Override
       public SyncAdmission admit(SyncEvent event, @Nullable EntryView current) {
-        // current is always null for a clear event; affectsNamespace() handles whole-table and prefix clears
+        // current is always null for clear events; affectsNamespace() handles overlap between full-table and prefix clears
         if (event.isClear()) {
           return event.affectsNamespace("users") ? SyncAdmission.PROCEED : SyncAdmission.SKIP;
         }
-        // the orders namespace refuses cross-node reloads and degrades to a local invalidation
+        // Reject cross-node origin reload for the orders namespace; invalidate locally instead
         if (event.isValue() && "orders".equals(event.namespace())) {
           return SyncAdmission.INVALIDATE_LOCAL;
         }
@@ -811,13 +909,13 @@ public class ZetaStrategyConfiguration {
 
       @Override
       public SyncValueAction settle(SyncEvent event, Object resolvedValue, @Nullable EntryView current) {
-        // only runs after a successful REFRESH load; the framework re-checks version, tombstone and isCacheable before writing
+        // Runs only after a peer REFRESH reload succeeds; framework re-checks version, tombstones, and isCacheable before writing
         if (resolvedValue instanceof User user) {
           if (user.deletedAt() != null) {
-            return SyncValueAction.INVALIDATE; // a soft delete degrades to a versioned local invalidation
+            return SyncValueAction.INVALIDATE; // Degrade soft-deleted records to versioned local invalidation
           }
           if (!user.isComplete() && EntryView.isLive(current)) {
-            return SyncValueAction.SKIP; // keep the local copy that has not expired yet
+            return SyncValueAction.SKIP; // Retain the live complete local copy
           }
           return SyncValueAction.apply(user.masked());
         }
@@ -828,32 +926,29 @@ public class ZetaStrategyConfiguration {
 }
 ```
 
-**`SyncAdmission` and `SyncValueAction` semantics**:
+**`SyncAdmission` & `SyncValueAction` Semantics**:
 
-| Admission decision (`SyncAdmission`) | `REFRESH`                                                           | `INVALIDATE`                                   | `INVALIDATE_ALL` / `INVALIDATE_PREFIX`          |
-| ------------------------------------ | ------------------------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------- |
-| `PROCEED`                            | Reloads; a success is settled by `settle`                           | Evicts the local entry by version              | Records the watermark and joins the merged scan |
-| `INVALIDATE_LOCAL`                   | Skips the reload and invalidates locally (`DEGRADED_TO_INVALIDATE`) | Same as `PROCEED` (it is already a delete)     | Same as `PROCEED` (it is already a local scan)  |
-| `SKIP`                               | Leaves the entry untouched (`POLICY_REJECTED`)                      | Leaves the entry untouched (`POLICY_REJECTED`) | That clear skips the scan (`POLICY_REJECTED`)   |
+| Admission Decision (`SyncAdmission`) | `REFRESH`                                                                      | `INVALIDATE`                               | `INVALIDATE_ALL` / `INVALIDATE_PREFIX`                |
+| ------------------------------------ | ------------------------------------------------------------------------------ | ------------------------------------------ | ----------------------------------------------------- |
+| `PROCEED`                            | Triggers origin reload, then passes result to `settle`                         | Evicts local entry by version              | Records watermark and joins merged scan               |
+| `INVALIDATE_LOCAL`                   | Skips origin reload; degrades to local invalidation (`DEGRADED_TO_INVALIDATE`) | Same as `PROCEED` (already a delete)       | Same as `PROCEED` (already a local scan)              |
+| `SKIP`                               | Leaves entry unchanged (`POLICY_REJECTED`)                                     | Leaves entry unchanged (`POLICY_REJECTED`) | Excludes this clear from the scan (`POLICY_REJECTED`) |
 
-| Value decision (`SyncValueAction`) | Effect                                                                                                            |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `SyncValueAction.apply(val)`       | Writes at the event version after re-checking the guards and `isCacheable`; a refusal degrades to an invalidation |
-| `SyncValueAction.INVALIDATE`       | Discards the loaded value and invalidates locally by version (`DEGRADED_TO_INVALIDATE`)                           |
-| `SyncValueAction.SKIP`             | Leaves the resident local entry untouched (`POLICY_REJECTED`)                                                     |
+| Value Decision (`SyncValueAction`) | Effective Behavior                                                                                           |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `SyncValueAction.apply(val)`       | Writes at the event version after re-checking guards and `isCacheable`; degrades to invalidation if rejected |
+| `SyncValueAction.INVALIDATE`       | Discards the reloaded value and invalidates locally by version (`DEGRADED_TO_INVALIDATE`)                    |
+| `SyncValueAction.SKIP`             | Keeps the resident local entry unchanged (`POLICY_REJECTED`)                                                 |
 
-> [!NOTE]
-> `admit` runs once per reduced effective event (a superseded message reports `COVERED_BY_NEWER_EVENT` directly), and the version/tombstone pre-check runs before the policy. If the policy throws or returns `null`, the framework settles it as `POLICY_FAILED`, so every event fires exactly one terminal `SyncHook` callback.
+## Monitoring & Documentation
 
-## Monitoring and documentation map
+Zeta provides both **Actuator diagnostic endpoints** (`/actuator/hotkey`, `/actuator/hotkeyring`, `/actuator/hotkeyworker` — `/actuator/hotkey-worker` only when `management.endpoints.web.path-mapping.hotkeyworker` is configured) and **Micrometer metrics**. Setting `zeta.monitor.redact-keys=true` renders business keys as process-local tokens instead of plaintext.
 
-Zeta provides both **Actuator diagnostic endpoints** (`/actuator/hotkey`, `/actuator/hotkeyring`, `/actuator/hotkey-worker`) and **Micrometer meters**. Set `zeta.monitor.redact-keys=true` to render business keys as process-local tokens instead of verbatim.
+- Full configuration properties, defaults, validation rules, and tuning tips: [Configuration Reference (CONFIG.md)](docs/CONFIG.md)
+- Endpoint request examples, response field details, and full metrics catalog: [Monitoring Guide (MONITOR.md)](docs/MONITOR.md)
 
-- Every property, default, validation rule and tuning hint: [Configuration reference (CONFIG.md)](docs/CONFIG.md)
-- Endpoint request examples, response fields and the full meter list: [Monitoring guide (MONITOR.md)](docs/MONITOR.md)
+## Acknowledgments & License
 
-## Acknowledgements and license
+Zeta's design is inspired by JD's [hotkey](https://gitee.com/jd-platform-opensource/hotkey) project, with parts of its algorithms referencing [Aegis](https://github.com/go-kratos/aegis) and [neural](https://github.com/yu120/neural/tree/master).
 
-Zeta's design was inspired by JD's [hotkey](https://gitee.com/jd-platform-opensource/hotkey); some algorithm implementations reference [Aegis](https://github.com/go-kratos/aegis) and [neural](https://github.com/yu120/neural/tree/master).
-
-This project is open source under the [Apache License 2.0](LICENSE).
+This project is licensed under the [Apache License 2.0](LICENSE).

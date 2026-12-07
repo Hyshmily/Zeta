@@ -66,7 +66,7 @@ public class RuleResolver {
    * @param metrics          detection meters (a meter-less instance is a no-op)
    */
   public RuleResolver(RuleSet ruleSet, int maxActiveHotKeys, WorkerDetectionMetrics metrics) {
-    long cacheSize = Math.max(MIN_CACHE_SIZE, 4L * Math.max(1, maxActiveHotKeys));
+    long cacheSize = Math.max(MIN_CACHE_SIZE, 4L * maxActiveHotKeys);
     List<HotKeyRule> allRules = ruleSet.allRules();
     Map<String, RuleBinding> bindingsById = new HashMap<>(allRules.size());
     List<RuleBinding> ordered = new ArrayList<>(allRules.size());

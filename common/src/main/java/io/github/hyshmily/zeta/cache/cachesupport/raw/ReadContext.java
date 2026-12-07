@@ -146,17 +146,15 @@ public final class ReadContext {
   }
 
   /**
-   * Whether the given non-{@code null} loaded value may be stored in L1.
-   * A {@code null} value is never admitted (never cached regardless of the
-   * loader). A call with no source, or a plain-supplier adapter whose
-   * {@code isCacheable} keeps its default {@code true}, admits every non-null
-   * value.
+   * Whether the given non-{@code null} loaded value may be stored in L1. A call with no source, or
+   * a plain-supplier adapter whose {@code isCacheable} keeps its default {@code true}, admits every
+   * non-null value.
    *
-   * @param value the loaded value
+   * @param value the non-{@code null} loaded value
    * @return {@code true} when the value may take L1 residency
    */
   public boolean admits(Object value) {
-    return value != null && (loader == null || loader.isCacheable(value));
+    return loader == null || loader.isCacheable(value);
   }
 
   /** @return whether this read feeds the Worker detection/reporting plane */

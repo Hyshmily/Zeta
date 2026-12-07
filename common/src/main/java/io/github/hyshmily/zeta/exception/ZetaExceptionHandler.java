@@ -56,11 +56,7 @@ public final class ZetaExceptionHandler {
    * @param exceptionHandler the handler to use on this thread, or {@code null} to clear it
    */
   public static void setThreadExceptionHandler(@Nullable Handler exceptionHandler) {
-    if (exceptionHandler == null) {
-      THREAD_LOCAL_HANDLER.remove();
-    } else {
-      THREAD_LOCAL_HANDLER.set(exceptionHandler);
-    }
+    bindHandler(THREAD_LOCAL_HANDLER, exceptionHandler);
   }
 
   /**
@@ -72,10 +68,14 @@ public final class ZetaExceptionHandler {
    * @param exceptionHandler the handler to inherit, or {@code null} to clear it
    */
   public static void setInheritableExceptionHandler(@Nullable Handler exceptionHandler) {
+    bindHandler(INHERITED_HANDLER, exceptionHandler);
+  }
+
+  private static void bindHandler(ThreadLocal<Handler> slot, @Nullable Handler exceptionHandler) {
     if (exceptionHandler == null) {
-      INHERITED_HANDLER.remove();
+      slot.remove();
     } else {
-      INHERITED_HANDLER.set(exceptionHandler);
+      slot.set(exceptionHandler);
     }
   }
 

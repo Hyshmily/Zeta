@@ -1,72 +1,88 @@
-[← Back to Home](../README.md) · [Monitoring guide →](MONITOR.md)
+[← Back to Home](../README.md) · [Monitoring Guide →](MONITOR.md)
 
-# Configuration Reference
+# Zeta Configuration Reference
 
-Every Zeta setting lives under the `zeta.*` prefix and is grouped by deployment role:
+All Zeta configuration properties live under the `zeta.*` prefix and are organized as follows:
 
-- **Shared by both ends**: `zeta.app-name` (the tenant key) and `zeta.transport.*` (the gRPC stream transport)
-- **App side**: `zeta.local.*`, `zeta.report.*`, `zeta.worker-listener.*`, `zeta.sync.*`
-- **Worker side**: `zeta.worker.*`
+- **Shared by both sides**: `zeta.app-name` (tenant isolation identifier), `zeta.transport.*` (gRPC stream transport settings), `zeta.monitor.*` (diagnostic redaction)
+- **App-side**: `zeta.local.*`, `zeta.report.*`, `zeta.worker-listener.*`, `zeta.sync.*`, `zeta.scheduling.*`
+- **Worker-side**: `zeta.worker.*`
 
 > [!NOTE]
-> When a value takes effect: TTL, refresh and breaker settings are read live at runtime; construction-time values (sketch geometry, pool sizes, queue capacities, Worker detection rules and window geometry) are read when their bean is created, and completeness is validated at startup.
+> Configuration effective timing: `hard-ttl-ms`, `soft-ttl-ms`, `ttl-jitter-ratio`, `warm.enabled`, `warm.keep-warm.{max-tasks,min-window-ms,lead-max-ms}`, and runtime circuit-breaker toggles/thresholds (`enabled`, `fail-threshold`, `request-volume-threshold`, `single-test-interval-ms`, `half-open-max-probes`, `consecutive-success-threshold`, `log-enabled`) are read live at runtime. Construction-time parameters—`refresh-max-pools`, `refresh-timeout-ms`, `warm.{prewarm,keep-warm}.trigger`, `warm.overrides`, circuit-breaker structural/filter fields (`window-time-ms`, `window-buckets`, `exclude-exceptions`, `include-exceptions`, `max-prefixes`), Sketch geometry, thread pool sizes, queue capacities, Worker detection rules, and window geometry—are frozen at bean initialization and validated for integrity at startup.
+
+## Table of Contents
+
+- [1. Deployment and Tenant Identity](#1-deployment-and-tenant-identity)
+- [2. Local Hotspot Detection (HeavyKeeper TopK)](#2-local-hotspot-detection-heavykeeper-topk)
+- [3. L1 Cache, TTL, and Background Warming](#3-l1-cache-ttl-and-background-warming)
+- [4. Origin Loading, Thread Pools, and Refresh](#4-origin-loading-thread-pools-and-refresh)
+- [5. Circuit Breaker](#5-circuit-breaker)
+- [6. Reporting Cadence and Queues](#6-reporting-cadence-and-queues)
+- [7. gRPC Stream Transport and Service Discovery](#7-grpc-stream-transport-and-service-discovery)
+- [8. Worker Listener, Heartbeat, and Hash Ring](#8-worker-listener-heartbeat-and-hash-ring)
+- [9. Multi-Node Cache Synchronization](#9-multi-node-cache-synchronization)
+- [10. Worker Basics and Broadcast Control](#10-worker-basics-and-broadcast-control)
+- [11. Worker Hotspot Detection Rules and Cooling](#11-worker-hotspot-detection-rules-and-cooling)
+- [12. Shared Scheduling Thread Pool](#12-shared-scheduling-thread-pool)
 
 ---
 
-## 1. Deployment and tenant identity
+## 1. Deployment and Tenant Identity
 
-`zeta.app-name` is the only tenant key in the whole path. The tenant check the Worker applies to each call's handshake metadata, the `appName` field on decision and sync frames, the App-side check on each inbound frame, and the Worker-side report ownership check all rely on it, so **both ends must configure exactly the same value**.
+`zeta.app-name` is the sole end-to-end tenant isolation key. Worker-side tenant validation on handshake metadata for every call, the `appName` field inside decision and sync frames, App-side validation on every inbound frame, and Worker-side report ownership checks all rely on it. Therefore, **App and Worker must be configured with the exact same value**.
 
-`zeta.worker.enabled` decides whether the process runs as an App or a Worker-only node; `zeta.worker-listener.enabled` decides whether an App consumes the `HOT`/`COOL` decisions and `HOT` snapshots a Worker sends. Heartbeats are consumed by the downlink dispatcher into `HealthView` regardless of that flag, and reporting is unaffected by it.
+`zeta.worker.enabled` determines whether the process runs in App mode or standalone Worker mode. `zeta.worker-listener.enabled` controls whether the App consumes `HOT`/`COOL` decisions and `HOT` snapshots pushed by Workers. Heartbeats are written directly to `HealthView` by the downlink dispatcher regardless of this switch, and the reporting pipeline is unaffected as well.
 
-**App-side basics**:
+**Basic App-side configuration**:
 
 ```yaml
 zeta:
-  app-name: order
+  app-name: order-service # Defaults to "default"; set a unique business name in production
   local:
-    instance-id: ${HOSTNAME} # unique per replica; the node id is derived from it
+    instance-id: ${HOSTNAME} # Unique per replica; node-id is derived from it
   report:
     enabled: true
   worker-listener:
-    enabled: true # required whenever a Worker cluster is deployed
+    enabled: true # Required when a Worker cluster is deployed
 ```
 
-**Worker-side basics**:
+**Basic Worker-side configuration**:
 
 ```yaml
 zeta:
-  app-name: order
+  app-name: order-service # Must match zeta.app-name on the App side
   worker:
     enabled: true
     node-id: worker-1
-    epoch-file: /data/zeta/epoch # must live on storage that survives restarts
+    epoch-file: /data/zeta/epoch # Must reside on persistent storage across restarts
 ```
 
-| Property                                | Default   | Validation and notes                                                                                                                                                                                                                                                                |
-| --------------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.app-name`                         | `default` | Non-blank, must match `^[A-Za-z0-9_-]+$`. Applications sharing one Worker cluster must each set a unique value; keeping the default `default` disables cross-application isolation and logs a startup WARN.                                                                         |
-| `zeta.local.instance-id`                | `""`      | Instance identity used for session naming and default `node-id` derivation. When blank it is derived per application context as `<server.port / SERVER_PORT / instance>-<HOSTNAME / local>-<random 8 hex>`, so two instances on one host or two contexts in one JVM cannot collide. |
-| `zeta.local.node-id`                    | unset     | 10-bit version-stamp node id (`0..1023`). When unset it is the stable CRC32 of `instance-id`. In a multi-instance cluster assign a unique value per instance so two nodes cannot mint equal stamps in the same millisecond.                                                         |
-| `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`. How far a peer's version stamp may lead local physical time. A stamp past the bound does not raise the local logical clock (so one broken clock cannot poison the cluster), but its message is still applied; `0` accepts only stamps not later than local time.            |
-| `zeta.worker.enabled`                   | `false`   | `true` selects Worker-only mode: the App-side beans — the `Zeta` facade, L1 cache, reporter and sync plane — are not registered at all, so a Worker application has no `Zeta` bean to inject.                                                                                       |
-| `zeta.worker-listener.enabled`          | `false`   | `true` makes the App consume `HOT`/`COOL` decisions and connection-time `HOT` snapshots. Heartbeats, Worker liveness and report routing are wired independently, so turning this off disables decision-driven prewarm/keep-warm only.                                                  |
-| `zeta.monitor.redact-keys`              | `false`   | `true` renders business keys in the Actuator diagnostics endpoints as process-local HMAC tokens (`k#…(len=N)`) instead of verbatim. The token is stable within one process and cannot be reversed offline; the endpoints still need their own access control.                       |
+| Property                                | Default   | Validation & Description                                                                                                                                                                                                                                                                                                                                                                                                             |
+| --------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `zeta.app-name`                         | `default` | Non-empty; must match `^[A-Za-z0-9_-]+$`. Each Worker cluster serves only a single `app-name`. Distinct applications should configure unique identifiers and connect to dedicated Worker clusters. Keeping `default` forfeits cross-application misconnection isolation and logs a WARN at startup.                                                                                                                                  |
+| `zeta.local.instance-id`                | `""`      | Instance identifier used for session naming and default `node-id` derivation. When blank, auto-generated per application context as `<server.port / SERVER_PORT / instance>-<HOSTNAME / local>-<8-char random hex>` to prevent collisions across multi-instance hosts or multiple contexts in the same JVM.                                                                                                                          |
+| `zeta.local.node-id`                    | Unset     | 10-bit version-stamp node ID (`0..1023`). When unset, prefers the persisted ID for this instance in `state-dir`, falling back to a stable CRC32 of `instance-id`. Explicit unique assignment is recommended in multi-instance clusters to avoid same-millisecond version-stamp collisions.                                                                                                                                           |
+| `zeta.local.state-dir`                  | `~/.zeta` | Directory for persisting self-healed `node-id` values (written to `node-id-<CRC32 of instance-id>` with the owning instance ID recorded inside; records owned by other instances are ignored). Active only when `instance-id` is explicitly set and `node-id` is unset, enabling direct recovery across restarts. Set to empty (`state-dir=`) to disable. Write failures warn once and fall back to memory without blocking startup. |
+| `zeta.local.clock-max-forward-drift-ms` | `60000`   | `>= 0`. Maximum milliseconds a peer's version stamp may lead local physical time. Out-of-bounds stamps do not advance the local logical clock (preventing a bad clock from poisoning the cluster), though the message is still applied normally. `0` accepts only stamps no later than local current time.                                                                                                                           |
+| `zeta.worker.enabled`                   | `false`   | When `true`, enables pure Worker mode: App-side components (`Zeta` facade, L1 cache, reporting, and sync plane) are not registered at all, so no injectable `Zeta` bean exists in a Worker application.                                                                                                                                                                                                                              |
+| `zeta.worker-listener.enabled`          | `false`   | When `true`, enables the App to consume `HOT`/`COOL` decisions and on-connect `HOT` snapshots. Heartbeats, Worker liveness tracking, and report routing are wired independently; disabling this switch only stops decision-driven prewarming and keep-warm.                                                                                                                                                                          |
+| `zeta.monitor.redact-keys`              | `false`   | When `true`, Actuator diagnostic endpoints render business keys as per-process HMAC tokens (`k#…(len=N)`) instead of plaintext. Tokens are stable within a single process and cannot be reversed offline; endpoints still require independent access control.                                                                                                                                                                        |
 
 ---
 
-## 2. Local hot-key detection (HeavyKeeper TopK)
+## 2. Local Hotspot Detection (HeavyKeeper TopK)
 
-The App maintains a local Top-K ranking with HeavyKeeper (a Count-Min Sketch variant). A key that enters the Top-K set becomes **local-hot**, which drives local prewarm/keep-warm (when the trigger includes `LOCAL` or `ANY`) and the observability meters.
+The App side maintains a local Top-K ranking using HeavyKeeper (a Count-Min Sketch variant). Keys entering Top-K become **Local-Hot**, driving local prewarming/keep-warm (when triggers include `LOCAL` or `ANY`) and observability metrics.
 
 > [!TIP]
-> The local Top-K **never rewrites a TTL the application declared**; it is only a lightweight local heat signal. The authoritative cluster-wide `HOT`/`COOL` leases belong to the Worker.
+> Local Top-K **never rewrites business-declared TTLs**; it acts solely as a lightweight local heat signal. Authoritative cluster-level `HOT`/`COOL` leases are decided by Workers.
 
 ```yaml
 zeta:
   local:
     top-k: 100
-    width: 50000 # aligned up to a power of two at creation (65,536 in practice)
+    width: 50000 # Rounded up to a power of 2 at initialization (65,536 effective)
     depth: 5
     decay: 0.92
     min-count: 10
@@ -74,25 +90,25 @@ zeta:
     expelled-queue-capacity: 10000
 ```
 
-| Property                             | Default | Validation and notes                                                                                                                                                                                  |
-| ------------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.top-k`                   | `100`   | `>= 1`. Capacity of the local Top-K set.                                                                                                                                                              |
-| `zeta.local.width`                   | `50000` | `1..200000`. Sketch width; aligned up to the nearest power of two when the bean is created (65,536 in practice) so bucket indexing uses the bit-mask fast path.                                       |
-| `zeta.local.depth`                   | `5`     | `1..10`. Sketch depth (number of hash functions). The local layer only needs a fast heuristic, so the default five rows suffice.                                                                      |
-| `zeta.local.decay`                   | `0.92`  | `(0.0, 1.0]`. Base of the collision-decay probability: a colliding unit decrements an occupant with probability `decay^count`. Larger values decay faster; smaller values protect established counts. |
-| `zeta.local.min-count`               | `10`    | `>= 1`. Minimum access count for a key to enter the local Top-K.                                                                                                                                      |
-| `zeta.local.sketch-window-count`     | `4`     | `2..10`. Ring of sliding windows per bucket (aligned up to a power of two at creation) that smooths hotspot drift.                                                                                    |
-| `zeta.local.expelled-queue-capacity` | `10000` | `>= 1`. Staging queue for keys expelled from the Top-K, bounding memory while the sketch scales or traffic swings.                                                                                    |
+| Property                             | Default | Validation & Description                                                                                                                                                                                    |
+| ------------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.top-k`                   | `100`   | `>= 1`. Capacity of the local Top-K set.                                                                                                                                                                    |
+| `zeta.local.width`                   | `50000` | `1..200000`. Sketch width; rounded up to the nearest power of 2 at bean creation (65,536 by default) to allow bitmask indexing.                                                                             |
+| `zeta.local.depth`                   | `5`     | `1..10`. Sketch depth (number of hash functions). Local tracking only needs fast heuristic estimation, so the default 5 rows suffice.                                                                       |
+| `zeta.local.decay`                   | `0.92`  | `(0.0, 1.0]`. Collision decay probability base: on collision, the incumbent count is decremented by 1 with probability `decay^count`. Higher values decay faster; lower values protect existing hot counts. |
+| `zeta.local.min-count`               | `10`    | `>= 1`. Minimum access count required for a key to enter local Top-K.                                                                                                                                       |
+| `zeta.local.sketch-window-count`     | `4`     | `2..10`. Number of circular sliding windows per bucket (rounded up to a power of 2 at initialization) to smooth hotspot drift.                                                                              |
+| `zeta.local.expelled-queue-capacity` | `10000` | `>= 1`. Capacity of the staging queue for keys evicted from Top-K, preventing unbounded memory growth during scaling or heavy churn.                                                                        |
 
 ---
 
-## 3. L1 cache, TTL and background warming
+## 3. L1 Cache, TTL, and Background Warming
 
-Every cache namespace shares one Caffeine table, and `cache.max-size` is the process-wide bound on that table. Each entry follows exactly one TTL declaration:
+All cache namespaces share a single Caffeine table; `cache.max-size` is the process-wide entry cap across that entire table. Every entry follows a single TTL declaration:
 
-- **Hard TTL**: Caffeine's real eviction bound; an expired entry can no longer serve.
-- **Soft TTL**: the stale-while-revalidate window; past it the stale value is served while one asynchronous refresh runs.
-- **One-sided random jitter**: `ttl-jitter-ratio` applies a **strictly subtractive** offset — by default an entry may expire up to 5% early and never late — which desynchronizes expiry storms.
+- **Hard TTL**: Caffeine's actual eviction boundary. Once expired, the entry can no longer be served.
+- **Soft TTL**: Stale-While-Revalidate window. Once expired, the stale value is returned immediately while an asynchronous background refresh runs.
+- **One-way random jitter**: `ttl-jitter-ratio` applies a **strictly subtractive** offset, expiring entries up to 5% earlier by default and never extending them, spreading out synchronized expiration storms.
 
 ```yaml
 zeta:
@@ -101,11 +117,11 @@ zeta:
       max-size: 100000
       tombstone-maximum-size: 10000
       tombstone-ttl-seconds: 600
-    hard-ttl-ms: 300000 # 5 minutes by default
-    soft-ttl-ms: 0 # background soft refresh off by default
-    ttl-jitter-ratio: 0.05 # subtractive jitter, up to 5% early
+    hard-ttl-ms: 300000 # Default 5 minutes
+    soft-ttl-ms: 0 # Soft-TTL background refresh disabled by default
+    ttl-jitter-ratio: 0.05 # Subtractive jitter, up to 5% earlier
     key-format: TYPED
-    key-formats: {} # per-namespace overrides, e.g. {products: PLAIN}
+    key-formats: {} # Per-namespace overrides, e.g., {products: PLAIN}
     warm:
       enabled: true
       max-cluster-leases: 50000
@@ -117,40 +133,43 @@ zeta:
         max-tasks: 100000
         min-window-ms: 2000
         lead-max-ms: 30000
+      # Example per-namespace trigger overrides (namespace must be registered):
+      # overrides:
+      #   users: { prewarm: CLUSTER, keep-warm: OFF }
 ```
 
-### L1 and TTL settings
+### L1 and TTL Configuration
 
-| Property                                  | Default          | Validation and notes                                                                                                                                                                                                                                |
-| ----------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.cache.max-size`               | `100000`         | `>= 1`. Maximum entries in the global L1 table, shared by every namespace.                                                                                                                                                                          |
-| `zeta.local.cache.tombstone-maximum-size` | `10000`          | `>= 1`. Maximum per-key invalidation tombstones; they stop a stale load from resurrecting an entry and bound memory during a mass invalidation.                                                                                                     |
-| `zeta.local.cache.tombstone-ttl-seconds`  | `600`            | `>= 1`. Tombstone retention in seconds; it only has to outlive one in-flight load.                                                                                                                                                                  |
-| `zeta.local.hard-ttl-ms`                  | `300000` (5 min) | `0` and `-1` both fall back to the built-in `300000`; a finite positive value is capped at `2147483647000` ms; for "never expire" set `Long.MAX_VALUE` (`9223372036854775807`) explicitly.                                                          |
-| `zeta.local.soft-ttl-ms`                  | `0` (off)        | `0` and `-1` disable background soft refresh; a finite positive value is capped at `2147483647000` ms; `Long.MAX_VALUE` means never stale. Off by default because a background refresh runs outside the caller's transaction and security context.  |
-| `zeta.local.ttl-jitter-ratio`             | `0.05`           | `[0.0, 1.0]`. Subtractive jitter ratio; the random offset falls in `[-(ttl * ratio), 0]` and never extends an expiry; `0` disables it.                                                                                                              |
-| `zeta.local.key-format`                   | `TYPED`          | `TYPED` (type-tagged, length-prefixed, `U+0000`-separated, collision-safe) or `PLAIN` (`cache:value`; a namespace must not use the default multi-argument key).                                                                                     |
-| `zeta.local.key-formats.<namespace>`      | empty            | Per-namespace format override. This is the only place a namespace's format is declared; annotations and `ZetaWarmConfigurer` registrations read it. A namespace with `selfWarmLoader` and another `@ZetaCached` method under `PLAIN` fails startup. |
+| Property                                  | Default          | Validation & Description                                                                                                                                                                                                                                     |
+| ----------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `zeta.local.cache.max-size`               | `100000`         | `>= 1`. Global maximum entry count for the L1 cache, shared across all namespaces.                                                                                                                                                                           |
+| `zeta.local.cache.tombstone-maximum-size` | `10000`          | `>= 1`. Maximum capacity of per-key invalidation tombstones, preventing stale in-flight loads from overwriting newer invalidations (anti-resurrection) and capping memory during mass invalidation.                                                          |
+| `zeta.local.cache.tombstone-ttl-seconds`  | `600`            | `>= 1`. Retention duration (in seconds) for invalidation tombstones; only needs to cover the duration of a single in-flight origin load.                                                                                                                     |
+| `zeta.local.hard-ttl-ms`                  | `300000` (5 min) | Both `0` and `-1` fall back to the built-in default `300000`. Maximum finite positive value is `2147483647000` ms. To never expire, explicitly set `Long.MAX_VALUE` (`9223372036854775807`).                                                                 |
+| `zeta.local.soft-ttl-ms`                  | `0` (disabled)   | Both `0` and `-1` disable soft-TTL background refresh. Maximum finite positive value is `2147483647000` ms; `Long.MAX_VALUE` means never stale. Disabled by default because background refreshes run outside the caller's transaction/security context.      |
+| `zeta.local.ttl-jitter-ratio`             | `0.05`           | `[0.0, 1.0]`. Subtractive jitter ratio; random offsets fall in `[-(ttl * ratio), 0]` and never extend expiration. `0` disables jitter.                                                                                                                       |
+| `zeta.local.key-format`                   | `TYPED`          | `TYPED` (type-tagged and length-prefixed, delimited by `U+0000`, collision-proof) or `PLAIN` (`cache:value`, disallows default multi-argument keys).                                                                                                         |
+| `zeta.local.key-formats.<namespace>`      | Empty            | Per-namespace key format override. Namespace formats are declared exclusively here; annotations and `ZetaWarmConfigurer` registrations read from it. Declaring `selfWarmLoader` on a `PLAIN` namespace alongside another `@ZetaCached` method fails startup. |
 
-### Prewarm and keep-warm settings
+### Prewarm and Keep-Warm Configuration
 
-| Property                                  | Default  | Validation and notes                                                                                                                                                                                                                      |
-| ----------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.warm.enabled`                 | `true`   | Global switch for background prewarm and keep-warm.                                                                                                                                                                                       |
-| `zeta.local.warm.max-cluster-leases`      | `50000`  | `>= 1`. Upper bound on the cluster lease and COOL tombstone records `HeatDirectory` retains.                                                                                                                                              |
-| `zeta.local.warm.cool-tombstone-ms`       | `60000`  | `>= 1000`. Retention of a COOL tombstone, which rejects a late, lower-version HOT decision from the network.                                                                                                                              |
-| `zeta.local.warm.prewarm.trigger`         | `OFF`    | Cold-load prewarm trigger: `OFF` / `LOCAL` / `CLUSTER` / `ANY`. Registering a loader does not enable prewarming; the namespace or the global default must opt in.                                                                         |
-| `zeta.local.warm.keep-warm.trigger`       | `OFF`    | Resident-entry renewal trigger: `OFF` / `LOCAL` / `CLUSTER` / `ANY`. Fully orthogonal to `soft-ttl-ms`: a namespace with only a hard TTL can still enable renewal.                                                                        |
-| `zeta.local.warm.keep-warm.max-tasks`     | `100000` | `>= 1`. Maximum scheduled renewal tasks; excess admissions are dropped.                                                                                                                                                                   |
-| `zeta.local.warm.keep-warm.min-window-ms` | `2000`   | `>= 1`. A TTL window shorter than this is not worth a background renewal.                                                                                                                                                                 |
-| `zeta.local.warm.keep-warm.lead-max-ms`   | `30000`  | `>= 1`. Maximum lead time before the deadline; the actual lead is also capped at a quarter of the remaining window.                                                                                                                       |
-| `zeta.local.warm.overrides`               | `{}`     | Operator override of `prewarm` / `keepWarm` keyed by bare namespace (an annotation `cache` name or a programmatic key prefix). Only a trigger can be overridden, never a TTL or a loader. Naming an unregistered namespace fails startup. |
+| Property                                  | Default  | Validation & Description                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.warm.enabled`                 | `true`   | Master switch for background prewarming and keep-warm.                                                                                                                                                                                                                                                                                                                           |
+| `zeta.local.warm.max-cluster-leases`      | `50000`  | `>= 1`. Maximum number of cluster leases and `COOL` tombstone records tracked by `HeatDirectory`.                                                                                                                                                                                                                                                                                |
+| `zeta.local.warm.cool-tombstone-ms`       | `60000`  | `>= 1000`. Retention duration for `COOL` tombstones, used to reject delayed lower-version `HOT` decisions from the network.                                                                                                                                                                                                                                                      |
+| `zeta.local.warm.prewarm.trigger`         | `OFF`    | Cold prewarm trigger on missing entries: `OFF` / `LOCAL` / `CLUSTER` / `ANY`. Registering a loader does not automatically enable prewarming; it must be explicitly enabled globally or per namespace.                                                                                                                                                                            |
+| `zeta.local.warm.keep-warm.trigger`       | `OFF`    | Resident-entry keep-warm trigger: `OFF` / `LOCAL` / `CLUSTER` / `ANY`. Fully orthogonal to `soft-ttl-ms`; namespaces with only a Hard TTL can still enable keep-warm.                                                                                                                                                                                                            |
+| `zeta.local.warm.keep-warm.max-tasks`     | `100000` | `>= 1`. Maximum scheduled keep-warm tasks; excess tasks are dropped immediately.                                                                                                                                                                                                                                                                                                 |
+| `zeta.local.warm.keep-warm.min-window-ms` | `2000`   | `>= 1`. Background keep-warm is skipped if the entry's declared TTL window is shorter than this threshold (evaluated against declared `softTtlMs`, falling back to declared `hardTtlMs` when `softTtlMs < min-window-ms` or the soft deadline has passed).                                                                                                                       |
+| `zeta.local.warm.keep-warm.lead-max-ms`   | `30000`  | `>= 1`. Maximum lead time before expiration to trigger keep-warm; actual lead time is also capped at 1/4 of the remaining window.                                                                                                                                                                                                                                                |
+| `zeta.local.warm.overrides`               | `{}`     | Operational trigger overrides for `prewarm` / `keep-warm` keyed by bare namespace (annotation `cache` name or programmatic key prefix). Overrides triggers only—not TTL or Loader. Startup also fails if an override key contains `:` or `U+0000`, names an unregistered namespace, if an enabled namespace has no loader, or if an enabled prewarm namespace has no static TTL. |
 
 ---
 
-## 4. Source loading, executors and refresh
+## 4. Origin Loading, Thread Pools, and Refresh
 
-On a read miss, `SingleFlight` coalesces concurrent loads of the same key into one execution, and `in-flight-timeout-seconds` bounds one load (queue wait excluded). Zeta maintains a refresh fan-out pool, an interruptible load pool (`load-executor`) and a broadcast send pool (`send-executor`); the latter two inherit the shared pool settings by default and can be resized independently.
+On a read miss, `SingleFlight` coalesces concurrent origin loads for the same key into a single execution, and `in-flight-timeout-seconds` bounds single-load execution time (excluding queue wait). Internally, Zeta maintains a refresh fan-out pool, an interruptible load pool (`load-executor`), and a broadcast send pool (`send-executor`). The latter two inherit shared pool defaults unless scaled independently.
 
 ```yaml
 zeta:
@@ -168,31 +187,31 @@ zeta:
     send-executor-core-pool-size: 0 # 0 = inherit executor-core-pool-size
     send-executor-max-pool-size: 0 # 0 = inherit executor-max-pool-size
     send-executor-queue-capacity: 0 # 0 = inherit executor-queue-capacity
-    refresh-max-pools: 0 # 0 = half the effective load-pool maximum (at least 1)
+    refresh-max-pools: 0 # 0 = half of effective load-executor max threads (at least 1)
     refresh-timeout-ms: 30000
 ```
 
-| Property                               | Default       | Validation and notes                                                                                                                                                                                                                                                                                             |
-| -------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.in-flight-max-size`        | `50000`       | `>= 1`. Maximum entries in the SingleFlight deduplication table.                                                                                                                                                                                                                                                 |
-| `zeta.local.in-flight-ttl-seconds`     | `5`           | `>= 1`. Retention of a deduplication entry; keep it above the slowest data source's response time. The effective retention is `max(in-flight-ttl-seconds, timeout + 1)`.                                                                                                                                         |
-| `zeta.local.in-flight-timeout-seconds` | `3`           | `>= 1`. Execution timeout of one load in seconds. On timeout the outcome is `SUPPRESSED_TIMEOUT`: a stale value still inside its hard TTL is returned instead, otherwise `ZetaSuppressedException` is thrown.                                                                                                    |
-| `zeta.local.executor-core-pool-size`   | `8`           | `>= 1`. Default core size of the refresh fan-out pool and of both dedicated pools.                                                                                                                                                                                                                               |
-| `zeta.local.executor-max-pool-size`    | `32`          | Must be `>= executor-core-pool-size`. Default maximum size.                                                                                                                                                                                                                                                      |
-| `zeta.local.executor-queue-capacity`   | `2000`        | `>= 1`. Default queue capacity.                                                                                                                                                                                                                                                                                  |
-| `zeta.local.executor-rejection`        | `abort`       | `abort` (throw a rejection) or `caller-runs` (run on the submitting thread). **Only the refresh fan-out pool honours it**; the load and send pools always abort. A load-pool rejection takes the `SUPPRESSED_EXECUTOR` path: stale fallback or `ZetaSuppressedException`.                                        |
-| `zeta.local.load-executor-*`           | `0` (inherit) | `core-pool-size` / `max-pool-size` / `queue-capacity`. Enlarging the load pool for a slow data source does not resize the broadcast send pool; the effective `max` must be `>=` the effective `core`.                                                                                                            |
-| `zeta.local.send-executor-*`           | `0` (inherit) | `core-pool-size` / `max-pool-size` / `queue-capacity`. Overrides for the broadcast send pool; the effective `max` must be `>=` the effective `core`.                                                                                                                                                             |
-| `zeta.local.refresh-max-pools`         | `0` (auto)    | `>= 0`. Maximum concurrent background soft refreshes. `0` means half the effective load-pool maximum (at least 1); a value above the pool maximum converges to it, so background refreshes cannot starve foreground read misses.                                                                                 |
-| `zeta.local.refresh-timeout-ms`        | `30000`       | `>= 1`. Execution budget of one background reload: a soft refresh, a hard renewal or a peer `REFRESH`. The load is interrupted at that budget and degrades to a local invalidation; the refresh permit and the key's dedup slot stay held for the whole budget, so keep it below the shortest business hard TTL. |
+| Property                               | Default       | Validation & Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.in-flight-max-size`        | `50000`       | `>= 1`. Maximum entries in the `SingleFlight` concurrency deduplication table.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `zeta.local.in-flight-ttl-seconds`     | `5`           | `>= 1`. Deduplication entry retention duration; recommended to exceed the slowest downstream data source latency. Effective retention is `max(in-flight-ttl-seconds, timeout + 1)`.                                                                                                                                                                                                                                                                                                                                                                                       |
+| `zeta.local.in-flight-timeout-seconds` | `3`           | `>= 1`. Single origin-load execution timeout (seconds). On timeout, marked as `SUPPRESSED_TIMEOUT`: falls back to a hard-unexpired stale value if present, otherwise throws `ZetaSuppressedException`.                                                                                                                                                                                                                                                                                                                                                                    |
+| `zeta.local.executor-core-pool-size`   | `8`           | `>= 1`. Default core thread count for the refresh fan-out pool and both dedicated pools.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `zeta.local.executor-max-pool-size`    | `32`          | Must be `>= executor-core-pool-size`. Default maximum thread count.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `zeta.local.executor-queue-capacity`   | `2000`        | `>= 1`. Default queue capacity.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `zeta.local.executor-rejection`        | `abort`       | `abort` (throws rejection exception) or `caller-runs` (executes on submitting thread). **Applies only to the refresh fan-out pool**; load and send pools always use `abort`. On load-pool rejection, handles as `SUPPRESSED_EXECUTOR` (stale fallback or `ZetaSuppressedException`).                                                                                                                                                                                                                                                                                      |
+| `zeta.local.load-executor-*`           | `0` (inherit) | `core-pool-size` / `max-pool-size` / `queue-capacity`. Sizing up the load pool for slow data sources does not affect the broadcast send pool. `load-executor-queue-capacity` is also inherited by `peerRefreshExecutor`, and `load-executor-max-pool-size` caps and derives `effectiveRefreshMaxPools()`. Effective `max` must be `>=` effective `core`.                                                                                                                                                                                                                  |
+| `zeta.local.send-executor-*`           | `0` (inherit) | `core-pool-size` / `max-pool-size` / `queue-capacity`. Overrides for the dedicated broadcast send pool. Effective `max` must be `>=` effective `core`.                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `zeta.local.refresh-max-pools`         | `0` (auto)    | `>= 0`. Max concurrency limit for background reloads: sets the shared semaphore in `DefaultBackgroundRefresher` (for soft-TTL background refreshes, keep-warm proactive refreshes, and prewarm permits) and the core/max pool size of `peerRefreshExecutor`. `0` uses half of the effective load-executor max threads (at least 1). Values exceeding the load-pool ceiling are clamped to it so background refreshes cannot starve foreground misses.                                                                                                                     |
+| `zeta.local.refresh-timeout-ms`        | `30000`       | `>= 1`. Execution budget for a single background reload, covering soft-TTL background refresh, keep-warm, and peer `REFRESH`. All three interrupt the loader at the budget, but **only peer `REFRESH` downgrades to local invalidation**; soft-TTL background refresh closes the soft retry window (resident stays servable until its hard deadline), and keep-warm marks the cycle `EXHAUSTED` leaving the resident and its deadlines untouched. Occupies a refresh permit and the key's deduplication slot for its duration; keep below the shortest business Hard TTL. |
 
 ---
 
-## 5. Circuit breaker
+## 5. Circuit Breaker
 
-The breaker acts on `SingleFlight`'s source-load execution, sharded by namespace/prefix (`SingleFlight` takes each shard's verdict from `CircuitBreakerRegistry`). When a shard is open, new loads are suppressed immediately with `SUPPRESSED_BREAKER`, and the read path returns a stale entry that is still inside its hard TTL when one exists; otherwise it throws `ZetaSuppressedException` (never pretending the value is simply absent).
+The circuit breaker applies to `SingleFlight` origin loads, sharded by namespace/prefix (`SingleFlight` queries `CircuitBreakerRegistry` for shard verdicts). When a shard opens, new origin loads are immediately suppressed as `SUPPRESSED_BREAKER`; reads prefer returning any stale entry still within its Hard TTL, or throw `ZetaSuppressedException` if none exists (never disguising suppression as a cache miss).
 
-Because enabling it changes how the read path fails, it is **off by default**; turn it on where a downstream data source is prone to timeout cascades.
+Because enabling the circuit breaker alters read-path failure semantics, it is **disabled by default** and should be enabled as needed when downstream sources are prone to timeout cascades.
 
 ```yaml
 zeta:
@@ -211,47 +230,47 @@ zeta:
         - java.lang.IllegalArgumentException
 ```
 
-| Property                                                   | Default | Validation and notes                                                                                                                                                                                                                        |
-| ---------------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.circuit-breaker.enabled`                       | `false` | Whether the sliding-window breaker is enabled.                                                                                                                                                                                              |
-| `zeta.local.circuit-breaker.window-time-ms`                | `10000` | `>= 1`, and must be `>= window-buckets`. Length of the sliding statistical window (advanced by request traffic; there is no background rotation thread).                                                                                    |
-| `zeta.local.circuit-breaker.window-buckets`                | `10`    | `>= 1`. Bucket count of the window (at least 1 ms each).                                                                                                                                                                                    |
-| `zeta.local.circuit-breaker.fail-threshold`                | `0.5`   | `[0.0, 1.0]`. Failure-rate threshold; exceeding it opens the breaker.                                                                                                                                                                       |
-| `zeta.local.circuit-breaker.request-volume-threshold`      | `20`    | `>= 0`. Minimum requests in the window before the failure rate is evaluated.                                                                                                                                                                |
-| `zeta.local.circuit-breaker.single-test-interval-ms`       | `5000`  | `>= 1`. Half-open probe interval, and also the no-progress timeout of a `HALF_OPEN` episode (a hung probe cannot pin the breaker half-open forever).                                                                                        |
-| `zeta.local.circuit-breaker.half-open-max-probes`          | `3`     | `>= 1`. Maximum concurrent probes allowed in the half-open state; beyond it requests are refused.                                                                                                                                           |
-| `zeta.local.circuit-breaker.consecutive-success-threshold` | `3`     | `>= 1`. Consecutive successes required to close the breaker, so one lucky probe does not cause flapping.                                                                                                                                    |
-| `zeta.local.circuit-breaker.log-enabled`                   | `true`  | Whether `OPEN` / `HALF_OPEN` / `CLOSED` transitions are logged.                                                                                                                                                                             |
-| `zeta.local.circuit-breaker.exclude-exceptions`            | `[]`    | Fully qualified names of exceptions that do not count as failures (matching either the exception or its `cause` counts as a success; this check runs before `include-exceptions`).                                                          |
-| `zeta.local.circuit-breaker.include-exceptions`            | `[]`    | When non-empty, only these exceptions count as failures; empty means every exception counts. A class name that cannot be loaded matches nothing.                                                                                            |
-| `zeta.local.circuit-breaker.max-prefixes`                  | `64`    | `>= 1`. Maximum live breaker shards (an annotated key uses the namespace before `U+0000`, a programmatic key the segment before the first `:`, and a key with neither shares one bucket), so one sick data source trips only its own shard. |
+| Property                                                   | Default | Validation & Description                                                                                                                                                                                                            |
+| ---------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.circuit-breaker.enabled`                       | `false` | Enables the sliding-window circuit breaker.                                                                                                                                                                                         |
+| `zeta.local.circuit-breaker.window-time-ms`                | `10000` | `1..1099511758848` (`Long.MAX_VALUE / 8388607`), and must be `>= window-buckets`. Total sliding statistics window duration (driven by request traffic with no background rotation thread).                                          |
+| `zeta.local.circuit-breaker.window-buckets`                | `10`    | `1..8388607` (`2^23 - 1`). Number of buckets in the window (at least 1 ms per bucket).                                                                                                                                              |
+| `zeta.local.circuit-breaker.fail-threshold`                | `0.5`   | `[0.0, 1.0]`. Failure-rate threshold above which the circuit opens.                                                                                                                                                                 |
+| `zeta.local.circuit-breaker.request-volume-threshold`      | `20`    | `>= 0`. Minimum request volume within the window required before evaluating failure rate.                                                                                                                                           |
+| `zeta.local.circuit-breaker.single-test-interval-ms`       | `5000`  | `>= 1`. Half-open probe interval; also serves as a no-progress fallback timeout during `HALF_OPEN` to prevent a hung probe from wedging the state permanently.                                                                      |
+| `zeta.local.circuit-breaker.half-open-max-probes`          | `3`     | `>= 1`. Maximum concurrent probes permitted in `HALF_OPEN` state; excess requests are rejected immediately.                                                                                                                         |
+| `zeta.local.circuit-breaker.consecutive-success-threshold` | `3`     | `>= 1`. Number of consecutive probe successes in `HALF_OPEN` required to close the breaker, avoiding flapping on sporadic successes.                                                                                                |
+| `zeta.local.circuit-breaker.log-enabled`                   | `true`  | Logs `OPEN` / `HALF_OPEN` / `CLOSED` state transitions.                                                                                                                                                                             |
+| `zeta.local.circuit-breaker.exclude-exceptions`            | `[]`    | Fully qualified class names of exceptions excluded from failures (matching the exception or its `cause` counts as a success; takes precedence over `include-exceptions`).                                                           |
+| `zeta.local.circuit-breaker.include-exceptions`            | `[]`    | Only listed exceptions count as failures; empty means all exceptions count. Unloadable class names match no exception.                                                                                                              |
+| `zeta.local.circuit-breaker.max-prefixes`                  | `64`    | `>= 1`. Maximum active breaker shards (namespace before `U+0000` for annotated keys, prefix before the first `:` for programmatic keys, shared fallback bucket if unprefixed), isolating single-source failures from other domains. |
 
 ---
 
-## 6. Report cadence and queues
+## 6. Reporting Cadence and Queues
 
-The App read path accumulates access counts in a shared counter and reports them to the Worker in batches on a "tide" cadence.
+The App read path aggregates access counts in a shared counter and flushes them in batches to Workers on a "Tide" cycle.
 
-### Adaptive report cadence (feed loop)
+### Adaptive Reporting Cadence (Feed Loop)
 
-`zeta.local.report-interval-tuning` controls whether the flush cadence is fixed or adapts to traffic density:
+`zeta.local.report-interval-tuning` controls whether the reporting interval is fixed or dynamically tuned to traffic density:
 
-| Mode               | Behaviour                                                                                                       |
-| ------------------ | --------------------------------------------------------------------------------------------------------------- |
-| `off`              | No tuning; the cadence stays at `report-interval-ms`; `min-ms` / `max-ms` / `target-batch` have no effect.      |
-| `shadow` (default) | The target interval is computed and exposed through the `zeta.reporter.feedloop.*` gauges, without applying it. |
-| `on`               | Every flush (including an empty window) applies the computed interval, clamped into `[min-ms, max-ms]`.         |
+| Mode               | Behavior                                                                                                                                            |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `off`              | Tuning disabled; uses fixed `report-interval-ms`. `min-ms` / `max-ms` / `target-batch` have no effect.                                              |
+| `shadow` (default) | Computes target intervals in the background and exposes recommendations via `zeta.reporter.feedloop.*` metrics without altering the actual cadence. |
+| `on`               | Applies the computed interval on every flush (including empty windows), clamped to `[min-ms, max-ms]`.                                              |
 
-**Dynamic tuning example** (100–800 ms adaptive, matching a 1 s Worker window):
+**Dynamic tuning example** (100–800 ms adaptive, aligned with a 1 s Worker window):
 
 ```yaml
 zeta:
   report:
     enabled: true
   local:
-    report-interval-ms: 200 # initial seed (clamped into [min, max])
+    report-interval-ms: 200 # Initial seed (clamped automatically if outside [min, max])
     report-interval-min-ms: 100
-    report-interval-max-ms: 800 # worst-case idle first report is 2 × 800 = 1600 ms, still under two Worker windows
+    report-interval-max-ms: 800 # Worst-case idle first-report latency: 2 × 800 = 1600 ms (< 2 Worker windows)
     report-interval-target-batch: 512
     report-interval-tuning: on
     queue-capacity: 1024
@@ -260,29 +279,29 @@ zeta:
 ```
 
 > [!NOTE]
-> When no reporter is active (`zeta.report.enabled=false`, the transport module is missing, or Worker-only mode), the shared counter feeds the local HeavyKeeper directly on `detect-interval-ms`, skipping network reporting.
+> When the reporter is inactive (`zeta.report.enabled=false` or the transport dependency is absent), the shared counter feeds counts directly into the local HeavyKeeper at `detect-interval-ms`, bypassing network reporting. In pure Worker mode (`zeta.worker.enabled=true`), `ZetaAutoConfiguration` is skipped so no `AccessCounter`, `HeavyKeeper`, or `HotKeyDetector` bean is created.
 
-| Property                                  | Default  | Validation and notes                                                                                                                                                                                                                        |
-| ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.report.enabled`                     | `false`  | Whether App-to-Worker count aggregation and reporting is enabled. Off by default: turn it on for an App that feeds the Worker cluster.                                                                                                      |
-| `zeta.local.report-interval-ms`           | `50`     | `>= 1`. Base report cadence (the initial seed in `on` mode). The WaveCounter scheduler floor is 50 ms, so values below 50 ms still run at 50 ms.                                                                                            |
-| `zeta.local.detect-interval-ms`           | `500`    | `>= 1`. Maximum interval between two local sketch ingests; also the tide base when no reporter is wired.                                                                                                                                    |
-| `zeta.local.report-interval-tuning`       | `shadow` | `off` / `shadow` / `on`, see the table above.                                                                                                                                                                                               |
-| `zeta.local.report-interval-target-batch` | `512`    | `>= 1`. Target keys per flush for the tuner: sparse batches lengthen the interval, dense batches shorten it.                                                                                                                                |
-| `zeta.local.report-interval-min-ms`       | `50`     | `>= 1`. Lower bound of the tuned interval (bounded by the WaveCounter 50 ms cadence; below 50 ms is effectively 50 ms).                                                                                                                     |
-| `zeta.local.report-interval-max-ms`       | `1000`   | `>= 1`, and `>= min-ms` when `shadow`/`on`. Upper bound of the tuned interval; it also bounds a new hot key's first report (at most `max-ms` under traffic, `2 × max-ms` while idle).                                                       |
-| `zeta.local.queue-capacity`               | `1024`   | `>= 1`. Capacity of the report dispatch queue, in batches. A full queue is the only back-pressure on the reporting side; a batch waiting more than 5 s is dropped on dequeue without retry. Raise it when many Workers fan out in one tide. |
-| `zeta.local.queue-offer-timeout-ms`       | `100`    | `>= 1`. Enqueue wait budget (ms) shared by one flush; when it expires the rest of that flush's batches are dropped.                                                                                                                         |
-| `zeta.local.consumer-count`               | `0`      | `>= 0`. Report consumer threads; `0` derives `max(4, availableProcessors / 2)`.                                                                                                                                                             |
+| Property                                  | Default  | Validation & Description                                                                                                                                                                                                                         |
+| ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `zeta.report.enabled`                     | `false`  | Enables App → Worker count reporting and aggregation. Disabled by default; enable on Apps that report counts to a Worker cluster.                                                                                                                |
+| `zeta.local.report-interval-ms`           | `50`     | `>= 1`. Baseline reporting interval (initial seed in `on` mode). `WaveCounter` has a 50 ms scheduling floor; lower values still execute at 50 ms.                                                                                                |
+| `zeta.local.detect-interval-ms`           | `500`    | `>= 1`. Maximum interval between local Sketch ingestions; doubles as the baseline Tide interval when no reporter is wired (driving `WaveCounter` directly, where it is subject to `WaveCounter`'s 50 ms scheduling floor).                       |
+| `zeta.local.report-interval-tuning`       | `shadow` | `off` / `shadow` / `on`; see table above.                                                                                                                                                                                                        |
+| `zeta.local.report-interval-target-batch` | `512`    | `>= 1`. Target distinct keys per batch for the tuner: lengthens interval on sparse batches, shortens it on dense batches.                                                                                                                        |
+| `zeta.local.report-interval-min-ms`       | `50`     | `>= 1`. Lower bound for tuned intervals (subject to the 50 ms `WaveCounter` tick floor; values below 50 ms behave as 50 ms).                                                                                                                     |
+| `zeta.local.report-interval-max-ms`       | `1000`   | `>= 1`; must be `>= min-ms` when `shadow` or `on`. Upper bound for tuned intervals and for first-report latency of a new hotspot (at most `max-ms` under traffic, `2 × max-ms` when idle).                                                       |
+| `zeta.local.queue-capacity`               | `1024`   | `>= 1`. Reporting dispatch queue capacity (in batches). Queue saturation is the sole reporting-side backpressure; stale batches waiting over 5 seconds are dropped on dequeue without retry. Increase when fan-out across many Workers is large. |
+| `zeta.local.queue-offer-timeout-ms`       | `100`    | `>= 1`. Shared enqueue timeout budget (ms) for a single flush. Once the shared flush deadline expires, remaining batches switch to non-blocking `offer` (still enqueuing if capacity opened up and dropping only if the queue is still full).    |
+| `zeta.local.consumer-count`               | `0`      | `>= 0`. Number of reporting consumer/sender threads; `0` defaults to `max(4, availableProcessors / 2)`.                                                                                                                                          |
 
 ---
 
-## 7. gRPC stream transport and discovery
+## 7. gRPC Stream Transport and Service Discovery
 
-Every App instance opens one **persistent gRPC connection** to every Worker, carrying two unidirectional HTTP/2 streams: the **uplink** (reports, cache-sync frames) App→Worker and the **downlink** (decisions, heartbeats, relayed cache-sync frames, connection-time `HOT` snapshots) Worker→App. Frame tags: `report`=1, `sync`=2, `decision`=3, `heartbeat`=4, `hot_snapshot`=5.
+Each App instance establishes one **persistent gRPC connection** to every Worker, carrying two unidirectional HTTP/2 streams: an **uplink stream** (reports and cache sync frames, App → Worker) and a **downlink stream** (decisions, heartbeats, relayed sync frames, and on-connect `HOT` snapshots, Worker → App). Frame tags: `report`=1, `sync`=2, `decision`=3, `heartbeat`=4, `hot_snapshot`=5.
 
-- **Discovery modes**: `discovery: dns` by default resolves the SRV records of a Kubernetes headless Service on a cadence (the first label of the target host is the node id), so scaling Workers needs no configuration. Outside Kubernetes, switch to `discovery: static` and list `workers[]`. Either way the connection model stays **one direct channel per Worker** (which keeps key routing deterministic) — no load-balanced connection pool.
-- **Two queues with priority and isolated back-pressure**: each Worker session keeps a **control queue** (decisions, heartbeats and `HOT` snapshots, bounded by `outbound-queue` frames) and a **sync queue** (bounded by both `outbound-queue` frames and `outbound-queue-bytes` bytes), and always drains the control queue first. A session that exceeds either bound drops and counts, so a slow client can neither stall the Worker nor block healthy instances. On the inbound side the Worker disables automatic flow control and pulls four frames up front, requesting two more after every two consumed, so a burst cannot swamp the executor.
+- **Service discovery modes**: Defaults to `discovery: dns`, periodically resolving SRV records of a Kubernetes Headless Service (where the first label of the target hostname is the node ID) for zero-config Worker scaling. Outside Kubernetes, switch to `discovery: static` and configure `workers[]`. Regardless of discovery mode, the connection model always maintains **one direct channel per Worker** (guaranteeing deterministic key routing) without a load-balanced connection pool.
+- **Dual outbound priority queues and backpressure isolation**: On the Worker side, each session maintains a **control queue** (decisions, heartbeats, and `HOT` snapshots, bounded by `outbound-queue` frame count) and a **sync queue** (bounded by both `outbound-queue` frame count and `outbound-queue-bytes`), always draining the control queue first. Exceeding limits drops frames for that session and increments metrics, so a slow client cannot degrade the Worker or stall healthy peers. Inbound auto flow control is disabled: the receiver prefetches 4 frames and replenishes 2 frames for every 2 consumed, protecting executors against traffic bursts.
 
 ```yaml
 zeta:
@@ -296,34 +315,39 @@ zeta:
     keep-alive-time: 30s
     keep-alive-timeout: 10s
     keep-alive-without-calls: true
-    discovery: static # dns by default; use static when you list workers[]
-    workers: # App side only, static mode
+    discovery: static # Defaults to dns; set to static when using workers[]
+    workers: # App-side static mode only
       - node-id: zeta-worker-0
         address: zeta-worker-0.zeta-worker:9090
+    # Under the default discovery: dns mode, use the following instead of static + workers[]:
+    # dns:
+    #   service: zeta-worker.demo.svc.cluster.local
+    #   port-name: stream
+    #   refresh-interval: 30s
 ```
 
-| Property                                   | Default   | Validation and notes                                                                                                                                                                                                                                                                       |
-| ------------------------------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `zeta.transport.port`                      | `9090`    | `0..65535`. Listen port of the Worker's stream endpoint; `0` binds an ephemeral port.                                                                                                                                                                                                      |
-| `zeta.transport.max-inbound-message-bytes` | `8388608` | `1024..67108864`. Largest frame either end accepts (8 MiB by default); it must fit one report batch or sync frame. The App refuses to send a larger frame rather than letting the Worker reset the whole shared stream. The 64 MiB ceiling is the frame marshaller's own hard bound.       |
-| `zeta.transport.outbound-queue`            | `256`     | `>= 1`. Maximum queued frames in each of the Worker session's control and sync queues; a full queue drops.                                                                                                                                                                                 |
-| `zeta.transport.outbound-queue-bytes`      | `1048576` | `>= 1024`. Maximum payload bytes in the Worker session's sync queue (1 MiB by default), so a large sync frame cannot multiply by the instance count.                                                                                                                                       |
-| `zeta.transport.sync-targets`              | `1`       | `>= 1`. How many Worker links one sync frame is offered to before the send is declared failed. `1` suffices in a full mesh; raise it only for partially connected topologies.                                                                                                              |
-| `zeta.transport.flow-control-window`       | `262144`  | `>= 65535`. HTTP/2 flow-control window per stream (256 KiB by default). The floor is the protocol's default connection window, which a lower per-stream value cannot shrink.                                                                                                                |
-| `zeta.transport.keep-alive-time`           | `30s`     | `>= 10s`. Ping interval on an idle connection. **Both ends must set the same value**: the Worker refuses a client ping faster than three quarters of its own interval, otherwise it answers `GOAWAY too_many_pings`. grpc-netty clamps a smaller value up to 10 s, so startup rejects it instead of letting the two ends disagree. |
-| `zeta.transport.keep-alive-timeout`        | `10s`     | `>= 10ms`. How long a ping may stay unanswered before the connection is dropped and rebuilt; grpc-netty clamps a smaller value up to 10 ms, so startup rejects it.                                                                                                                          |
-| `zeta.transport.keep-alive-without-calls`  | `true`    | Whether to keep pinging while no call is active, so a half-open connection after a network partition is detected.                                                                                                                                                                          |
-| `zeta.transport.discovery`                 | `dns`     | App endpoint source: `dns` (headless Service SRV records) or `static` (read `workers[]`).                                                                                                                                                                                                  |
-| `zeta.transport.workers[]`                 | `[]`      | App side only, `static` mode. Each entry has `node-id` (must equal that Worker's `zeta.worker.node-id`) and `address` (`host:port`; an IPv6 literal needs brackets, e.g. `[::1]:9090`). An empty list with `discovery: static` fails startup: the list is the topology that mode declares. |
-| `zeta.transport.dns.service`               | `""`      | Required with `discovery: dns`: the headless Service's fully qualified name (e.g. `zeta-worker.<ns>.svc.cluster.local`). Missing it fails startup.                                                                                                                                         |
-| `zeta.transport.dns.port-name`             | `stream`  | Service port name the SRV query uses; must match the Kubernetes Service definition.                                                                                                                                                                                                        |
-| `zeta.transport.dns.refresh-interval`      | `30s`     | `>= 1ms`. SRV re-resolution cadence. A failed lookup or an empty answer keeps the existing live connections untouched. While no Worker is known the retry starts at 1s and doubles up to this value, so a cold start connects in seconds.                                                  |
+| Property                                   | Default   | Validation & Description                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.transport.port`                      | `9090`    | `0..65535`. Worker stream endpoint listening port; `0` binds an ephemeral system port.                                                                                                                                                                                                                                           |
+| `zeta.transport.max-inbound-message-bytes` | `8388608` | `1024..67108864`. Maximum single-frame size accepted by both sides (default 8 MiB); must cover a single report batch or sync frame. Oversized frames are rejected proactively on the App side to prevent the Worker from resetting the shared stream; 64 MiB is the hard codec limit.                                            |
+| `zeta.transport.outbound-queue`            | `256`     | `>= 1`. Maximum queued frames per Worker session for each of the control queue and sync queue; full queues drop new frames.                                                                                                                                                                                                      |
+| `zeta.transport.outbound-queue-bytes`      | `1048576` | `>= 1024`. Maximum payload bytes in a Worker session's sync queue (default 1 MiB), preventing large sync frames from amplifying memory by instance count.                                                                                                                                                                        |
+| `zeta.transport.sync-targets`              | `1`       | `>= 1`. Target number of **accepting** Worker connections (`Math.min(targets, size)`) for a single sync frame. `GrpcSyncSink` scans up to all connections failing over past refusals, declaring failure only when `0` Workers accept. `1` suffices in fully connected topologies; raise only for partially connected topologies. |
+| `zeta.transport.flow-control-window`       | `262144`  | `>= 65535`. Per-stream HTTP/2 flow-control window size (default 256 KiB). The lower bound is the protocol default connection window, which a stream window cannot shrink below.                                                                                                                                                  |
+| `zeta.transport.keep-alive-time`           | `30s`     | `>= 10s`. Idle connection ping interval. **Must match on both sides**: Workers reject client pings faster than 3/4 of their own interval, triggering `GOAWAY too_many_pings`.                                                                                                                                                    |
+| `zeta.transport.keep-alive-timeout`        | `10s`     | `>= 10ms`. Time to wait for a ping acknowledgment before closing and reconnecting. Smaller values would be clamped to 10 ms by `grpc-netty`, so they are rejected at startup.                                                                                                                                                    |
+| `zeta.transport.keep-alive-without-calls`  | `true`    | Continues sending pings when no calls are active, allowing prompt detection of half-open connections after network partitions.                                                                                                                                                                                                   |
+| `zeta.transport.discovery`                 | `dns`     | App endpoint discovery mechanism: `dns` (Headless Service SRV records) or `static` (reads `workers[]`).                                                                                                                                                                                                                          |
+| `zeta.transport.workers[]`                 | `[]`      | Active only on the App side in `static` mode. Each entry has `node-id` (must match the Worker's `zeta.worker.node-id`) and `address` (`host:port`; wrap IPv6 in brackets, e.g., `[::1]:9090`). An empty list under `discovery: static` fails startup since topology is defined exclusively here.                                 |
+| `zeta.transport.dns.service`               | `""`      | Required under `discovery: dns`: FQDN of the Headless Service (e.g., `zeta-worker.<ns>.svc.cluster.local`). Missing value fails startup.                                                                                                                                                                                         |
+| `zeta.transport.dns.port-name`             | `stream`  | Service port name matching the SRV record in the Kubernetes Service definition.                                                                                                                                                                                                                                                  |
+| `zeta.transport.dns.refresh-interval`      | `30s`     | `>= 1ms`. SRV polling interval. Existing active connections are preserved if resolution fails or returns empty. Before any Worker is discovered, retries back off exponentially starting at 1 s up to this interval for fast cold-start convergence.                                                                             |
 
 ---
 
-## 8. Worker listener, heartbeat and the hash ring
+## 8. Worker Listener, Heartbeat, and Hash Ring
 
-The App receives `HOT`/`COOL` decisions, heartbeats, relayed sync frames and `HOT` snapshots on the downlink, and aggregates the heartbeats into `HealthView`, which decides report routing and whether cluster heat leases are trustworthy. The Worker checks the App's tenant in `startCall` on both RPCs, and the App checks the `appName` of every decision and heartbeat it receives, so Workers belonging to another `app-name` never enter this instance's hash ring.
+On the downlink stream, the App receives Worker `HOT`/`COOL` decisions, heartbeats, relayed sync frames, and `HOT` snapshots, aggregating heartbeats into `HealthView` to select report routing targets and assess whether cluster heat leases are trustworthy. Workers validate the App's tenant on both RPCs during `startCall`, and Apps validate `appName` on every incoming decision and heartbeat frame, ensuring Workers belonging to another `app-name` never enter the local hash ring.
 
 ```yaml
 zeta:
@@ -343,40 +367,40 @@ zeta:
     max-pending-units: 200000
 ```
 
-### Decision listener
+### Decision Listener
 
-| Property                                   | Default  | Validation and notes                                                                                                                                                    |
-| ------------------------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.worker-listener.enabled`             | `false`  | Enables `HOT`/`COOL` decision listening and `HOT` snapshot consumption. Heartbeats and `HealthView` are wired independently of this flag, so it only gates decision-driven prewarm/keep-warm. |
-| `zeta.worker-listener.jitter-ms`           | `50`     | `>= 0`. Maximum random delay before a HOT broadcast is applied (spreads cold prewarms); `0` applies immediately. COOL is a control message and is not jittered.         |
-| `zeta.worker-listener.scheduler-pool-size` | `4`      | `>= 1`. Size of the scheduled pool that runs the jittered tasks.                                                                                                        |
-| `zeta.worker-listener.max-pending-units`   | `200000` | `>= 1`. Global weighted budget of pending tasks in the ordered decision dispatcher; beyond it a task is dropped and converges through a hard TTL or a later transition. |
+| Property                                   | Default  | Validation & Description                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.worker-listener.enabled`             | `false`  | Enables `HOT`/`COOL` decision listening and `HOT` snapshot consumption. Heartbeats and `HealthView` are wired independently; this switch only gates decision-driven prewarming/keep-warm.                                                                                                                                                                                                                                                            |
+| `zeta.worker-listener.jitter-ms`           | `50`     | `>= 0`. Maximum random delay before applying a `HOT` broadcast (staggering cluster-wide cold prewarming). `0` applies immediately. `COOL` is a control message and is never jittered.                                                                                                                                                                                                                                                                |
+| `zeta.worker-listener.scheduler-pool-size` | `4`      | `>= 1`. Thread pool size for scheduling jittered delay tasks.                                                                                                                                                                                                                                                                                                                                                                                        |
+| `zeta.worker-listener.max-pending-units`   | `200000` | `>= 1`. Global pending cap for the ordered decision dispatcher. Live `HOT` decisions use flat weight `1` (not ~1 KB payload units); `COOL` decisions, connect-time `HOT` snapshots, and snapshot revocations use `submitControl` and bypass this global budget. Refused live `HOT` and snapshot `HOT` entries drop, whereas refused `COOL` and snapshot revocations execute inline in `HeatDirectory` and cancel keep-warm (without user callbacks). |
 
-### Heartbeat and liveness
+### Heartbeat and Liveness Detection
 
-| Property                                 | Default | Validation and notes                                                                                                                                                                                        |
-| ---------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.heartbeat.timeout-ms`        | `10000` | `>= 1`. Heartbeat timeout; with adaptive liveness on, it becomes the warm-up value and the ceiling.                                                                                                         |
-| `zeta.local.heartbeat.adaptive-timeout`  | `true`  | Derives each Worker's timeout from its heartbeat inter-arrival with a Jacobson/Karels estimate (`SRTT + 4×RTTVAR`) clamped into `[adaptive-floor-ms, timeout-ms]`; `false` restores the fixed timeout.      |
-| `zeta.local.heartbeat.adaptive-floor-ms` | `3000`  | `>= 1`, and `<= timeout-ms` when adaptive liveness is on. Keep it above a few heartbeat intervals (the Worker's default cadence is 1 s) so one lost beat or a short GC pause does not flap the Worker dead. |
-| `zeta.local.heartbeat.min-alive-workers` | `0`     | `>= 0`. Minimum alive Workers for cluster health. `0` derives `max(1, ceil(observed / 3))` (3 Workers → 1, 5 → 2, 9 → 3); a positive value is an absolute threshold.                                        |
+| Property                                 | Default | Validation & Description                                                                                                                                                                                       |
+| ---------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.heartbeat.timeout-ms`        | `10000` | `>= 1`. Heartbeat timeout threshold; serves as both the warm-up window and upper bound when adaptive timeout is enabled.                                                                                       |
+| `zeta.local.heartbeat.adaptive-timeout`  | `true`  | Computes a per-Worker Jacobson/Karels estimate (`SRTT + 4×RTTVAR`) from heartbeat intervals, clamped to `[adaptive-floor-ms, timeout-ms]`. `false` reverts to a fixed timeout.                                 |
+| `zeta.local.heartbeat.adaptive-floor-ms` | `3000`  | `>= 1`; must be `<= timeout-ms` when adaptive timeout is enabled. Should exceed several heartbeat periods (Worker defaults to 1 s) to avoid false failure detection on single packet drops or brief GC pauses. |
+| `zeta.local.heartbeat.min-alive-workers` | `0`     | `>= 0`. Minimum alive Workers required to consider the cluster healthy. `0` derives `max(1, ceil(observedTotal / 3))` (e.g., 3→1, 5→2, 9→3); positive values act as an absolute threshold.                     |
 
-### Consistent-hash ring
+### Consistent Hash Ring
 
-| Property                                      | Default | Validation and notes                                                                                                                                             |
-| --------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.local.consistent-hashing.enabled`       | `true`  | **Only controls whether the `/actuator/hotkeyring` inspection endpoint is registered.** Report routing always uses the ring, so `false` does not change routing. |
-| `zeta.local.consistent-hashing.virtual-nodes` | `500`   | `>= 1`. Virtual nodes per physical Worker on the ring.                                                                                                           |
+| Property                                      | Default | Validation & Description                                                                                                                                                              |
+| --------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.local.consistent-hashing.enabled`       | `true`  | **Controls only whether the `/actuator/hotkeyring` inspection endpoint is registered.** Report routing always uses the consistent hash ring; setting `false` does not affect routing. |
+| `zeta.local.consistent-hashing.virtual-nodes` | `500`   | `>= 1`. Number of virtual nodes per physical Worker on the hash ring.                                                                                                                 |
 
 ---
 
-## 9. Multi-node cache sync
+## 9. Multi-Node Cache Synchronization
 
-With `zeta.sync.enabled`, `put(..., PutPolicy.synced())`, `refresh(..., sync = true)`, `invalidate` and `clearAll` broadcast `INVALIDATE` / `REFRESH` events to the other instances of the same `app-name`.
+When `zeta.sync.enabled` is `true`, `put(..., PutPolicy.synced())`, `refresh(..., sync = true)`, `invalidate`, and `clearAll` broadcast `INVALIDATE` / `REFRESH` events to other instances sharing the same `app-name`.
 
-- **Payload-free sync works with permanent TTLs**: a sync frame never carries a business value — a synced write only tells peers to drop the old copy by version — so a **permanent hard TTL (`Long.MAX_VALUE`) is fully compatible with synced writes**. `refresh` instead tells peers to reload through their own loader.
-- **Missing-value `REFRESH` rule**: if the peer holds no entry, the reload only runs when the namespace's `prewarm` trigger admits it and a static TTL baseline exists; otherwise it degrades to a versioned `INVALIDATE`. A resident entry is simply refreshed under its existing TTL policy.
-- **Default behaviour**: `refresh(key, loader)` and `refreshAll(loaders)` update locally only; pass `sync = true` to broadcast.
+- **No-payload sync & permanent TTL compatibility**: Sync frames never carry business values—synced writes only instruct peers to delete stale copies by version, making **permanent Hard TTLs (`Long.MAX_VALUE`) fully compatible with synced writes**. `refresh` instructs peers to reload from origin using their own loaders.
+- **Missing-key `REFRESH` behavior**: If a peer does not currently hold the entry, it cold-loads only when the global master switch `zeta.local.warm.enabled=true` is enabled, the namespace's `prewarm` trigger permits it, and a static TTL baseline exists; otherwise it automatically downgrades to a versioned `INVALIDATE`. Existing resident entries refresh directly while inheriting their existing TTL policy.
+- **Default behavior note**: `refresh(key, loader)` and `refreshAll(loaders)` update only locally by default; pass `sync = true` to broadcast.
 
 ```yaml
 zeta:
@@ -390,32 +414,32 @@ zeta:
     max-pending-units: 50000
 ```
 
-| Property                         | Default | Validation and notes                                                                                                                                                                                   |
-| -------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `zeta.sync.enabled`              | `false` | Enables cross-instance cache sync (requires `zeta-transport-grpc`).                                                                                                                                    |
-| `zeta.sync.flush-delay-ms`       | `50`    | `>= 0`. Coalescing window for pending sync records, measured from the first record and not sliding: consecutive writes of one key merge, and a single record waits at most this long.                  |
-| `zeta.sync.dedup-window-seconds` | `10`    | `>= 1`. Sender-side deduplication window: a `REFRESH`/`INVALIDATE` whose version does not outrank the key's last recorded claim is skipped (an equal-version `INVALIDATE` still replaces a `REFRESH`). |
-| `zeta.sync.dedup-max-size`       | `10000` | `>= 1`. Maximum entries in the sender-side deduplication cache.                                                                                                                                        |
-| `zeta.sync.jitter-ms`            | `50`    | `>= 0`. Maximum random delay before a peer's first dispatch of a broadcast, spreading `REFRESH` reload storms (only `REFRESH` parks; the reload itself runs on the dedicated `peerRefreshExecutor`).   |
-| `zeta.sync.scheduler-pool-size`  | `6`     | `>= 1`. Size of the pool that runs the ordered sync dispatch (the O(1) `INVALIDATE`/`CLEAR` work and the jittered parking).                                                                            |
-| `zeta.sync.max-pending-units`    | `50000` | `>= 1`. Global pending budget of the sync dispatcher (roughly 1 KB of payload per unit); beyond it a task is dropped. Single-key and clear `INVALIDATE` messages are control messages and are exempt.  |
+| Property                         | Default | Validation & Description                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.sync.enabled`              | `false` | Enables cross-instance cache synchronization (requires `zeta-transport-grpc`).                                                                                                                                                                                                                                                                                                                       |
+| `zeta.sync.flush-delay-ms`       | `50`    | `>= 0`. Coalescing window for `REFRESH` hints (measured from the first record, non-sliding) to merge duplicate refreshes for the same key. The `INVALIDATE` family evicts older buffered `REFRESH` hints and dispatches immediately without waiting on this window.                                                                                                                                  |
+| `zeta.sync.dedup-window-seconds` | `10`    | `>= 1`. Sender-side deduplication window: `REFRESH`/`INVALIDATE` events whose version does not exceed the key's latest announced record are skipped (a same-version `INVALIDATE` still supersedes a `REFRESH`).                                                                                                                                                                                      |
+| `zeta.sync.dedup-max-size`       | `10000` | `>= 1`. Maximum entries in the sender-side deduplication cache.                                                                                                                                                                                                                                                                                                                                      |
+| `zeta.sync.jitter-ms`            | `50`    | `>= 0`. Maximum random delay on the receiving peer before initial dispatch, staggering origin thundering herds for `REFRESH` (only `REFRESH` parks here and actual origin loading runs on the dedicated `peerRefreshExecutor`; `INVALIDATE` does not wait).                                                                                                                                          |
+| `zeta.sync.scheduler-pool-size`  | `6`     | `>= 1`. Thread pool size for ordered sync dispatching (handles O(1) `INVALIDATE`/`CLEAR` and jitter parking).                                                                                                                                                                                                                                                                                        |
+| `zeta.sync.max-pending-units`    | `50000` | `>= 1`. Global pending cap for the sync dispatcher (~1 KB payload per unit). Refused tasks are not dropped: they execute `fallbackEvict` inline (versioned local eviction or clear watermark/sweep, without firing `SyncHook`). `INVALIDATE`, `INVALIDATE_ALL`, `INVALIDATE_PREFIX`, and decomposed `INVALIDATE_BATCH` (split into per-key `INVALIDATE` control events) are exempt from this budget. |
 
 ---
 
-## 10. Worker basics and broadcast control
+## 10. Worker Basics and Broadcast Control
 
-A Worker-only process (`zeta.worker.enabled=true`) receives App reports, maintains the sliding windows and broadcasts `HOT`/`COOL` decisions.
+A pure Worker process (`zeta.worker.enabled=true`) ingests App reports, maintains sliding windows, and broadcasts `HOT`/`COOL` decisions.
 
-**Deployment shapes**:
+**Deployment mode comparison**:
 
-| Shape       | `zeta.worker.enabled` | Components activated                                                                                               |
-| ----------- | --------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| App mode    | `false` (default)     | L1 cache, local TopK, reporter, sync plane, App Actuator endpoints                                                 |
-| Worker mode | `true`                | Only the Worker detection and broadcast plane; the App-side beans (including the `Zeta` facade) are not registered |
+| Mode        | `zeta.worker.enabled` | Active Components                                                                    |
+| ----------- | --------------------- | ------------------------------------------------------------------------------------ |
+| App mode    | `false` (default)     | L1 cache, local TopK, reporter, sync plane, App Actuator endpoints                   |
+| Worker mode | `true`                | Worker detection and broadcast plane only; App-side beans (including `Zeta`) omitted |
 
 ```yaml
 zeta:
-  app-name: order
+  app-name: order-service # Must match zeta.app-name on the App side
   worker:
     enabled: true
     node-id: worker-1
@@ -433,36 +457,36 @@ zeta:
       ping-interval-ms: 1000
 ```
 
-| Property                                             | Default                                   | Validation and notes                                                                                                                                                                                                                                          |
-| ---------------------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.worker.enabled`                                | `false`                                   | Whether this process starts in Worker mode.                                                                                                                                                                                                                   |
-| `zeta.worker.node-id`                                | `""` (auto)                               | Stable Worker node id; must match the App's `workers[].node-id`. Resolution order: this property → `INSTANCE_ID` → a value generated per start (which breaks epoch continuity).                                                                               |
-| `zeta.worker.epoch-file`                             | `${java.io.tmpdir}/zeta-epoch-<workerId>` | Restart-epoch file (one binary `long`, updated atomically with a sidecar `.lock`). Each start takes `max(previous + 1, wall clock × 1000)`, so a clock step back or a very fast restart cannot regress the epoch. **Mount persistent storage in production.** |
-| `zeta.worker.max-tracked-keys`                       | `1000000`                                 | `>= 0` (`0` disables the cap). Soft admission cap on distinct keys the window table tracks, as an OOM guard. See the memory and eviction note below.                                                                                                          |
-| `zeta.worker.report-consumer.staleness-threshold-ms` | `0` (off)                                 | `>= 0`. Consumer-side stale-report filter (a cross-host wall-clock comparison). Only positive lateness beyond the bound is dropped; a negative age (a sender whose clock leads) always passes.                                                                |
-| `zeta.worker.broadcast.hot-queue-capacity`           | `10000`                                   | `>= 1`. Pending HOT queue capacity. A drop on a full queue rolls the promotion back and returns its seat (a send failure, expiry or shutdown drop returns it too).                                                                                            |
-| `zeta.worker.broadcast.cool-queue-capacity`          | `10000`                                   | `>= 1`. Pending COOL queue capacity (a burst buffer; the seat is released before enqueue). A lost COOL converges through the App's hard TTL.                                                                                                                  |
-| `zeta.worker.broadcast.cool-burst`                   | `32`                                      | `>= 1`. Most COOL decisions sent in one drain round before yielding to HOT. The token-bucket ceiling is `max(max-cool-broadcasts-per-second, cool-burst)`.                                                                                                    |
-| `zeta.worker.broadcast.hot-burst`                    | `8`                                       | `>= 1`. Most HOT decisions sent in one drain round, so a COOL flood cannot starve HOT. The token-bucket ceiling is `max(max-hot-broadcasts-per-second, hot-burst)`.                                                                                           |
-| `zeta.worker.broadcast.max-decision-age-ms`          | `30000`                                   | `1..3600000` (1 ms–1 h). Maximum time a decision may wait in its queue; past it the decision is dropped as expired (an expired HOT returns its seat).                                                                                                         |
-| `zeta.worker.heartbeat.ping-interval-ms`             | `1000`                                    | `>= 100`. Structured heartbeat period.                                                                                                                                                                                                                        |
+| Property                                             | Default                                   | Validation & Description                                                                                                                                                                                                                                                                            |
+| ---------------------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.worker.enabled`                                | `false`                                   | Starts the process in Worker mode.                                                                                                                                                                                                                                                                  |
+| `zeta.worker.node-id`                                | `""` (auto)                               | Stable Worker node ID: must match App-side `workers[].node-id` in `static` mode, or StatefulSet Pod `metadata.name` in `dns` mode. Resolution order: this property → `INSTANCE_ID` → random per startup (breaks epoch continuity).                                                                  |
+| `zeta.worker.epoch-file`                             | `${java.io.tmpdir}/zeta-epoch-<workerId>` | Persistence file for restart epochs (8-byte binary `long`, atomically updated with a sibling `.lock` file). Each startup computes `max(prev + 1, wallClock × 1000)` to prevent epoch regression across clock rollbacks or rapid restarts. **Must be mounted on a persistent volume in production.** |
+| `zeta.worker.max-tracked-keys`                       | `1000000`                                 | `>= 0` (`0` = unlimited). Soft cap on concurrently tracked distinct keys for OOM protection. See memory and eviction details below.                                                                                                                                                                 |
+| `zeta.worker.report-consumer.staleness-threshold-ms` | `0` (disabled)                            | `>= 0`. Consumer-side stale report filter threshold (cross-host wall-clock comparison). Drops only reports with positive age exceeding the threshold; negative ages (sender clock ahead) are always accepted.                                                                                       |
+| `zeta.worker.broadcast.hot-queue-capacity`           | `10000`                                   | `>= 1`. Pending `HOT` broadcast queue capacity. Dropping on overflow automatically revokes the promotion and returns the `HOT` seat (send failures, expiration, and shutdown drops also return the seat).                                                                                           |
+| `zeta.worker.broadcast.cool-queue-capacity`          | `10000`                                   | `>= 1`. Pending `COOL` broadcast queue capacity (burst buffer; the `HOT` seat is already released before enqueue). Dropped `COOL` decisions converge via App Hard TTL.                                                                                                                              |
+| `zeta.worker.broadcast.cool-burst`                   | `32`                                      | `>= 1`. Maximum `COOL` frames sent per drain turn before yielding to `HOT`. Token bucket cap is `max(max-cool-broadcasts-per-second, cool-burst)`.                                                                                                                                                  |
+| `zeta.worker.broadcast.hot-burst`                    | `8`                                       | `>= 1`. Maximum `HOT` frames sent per drain turn, preventing `COOL` floods from starving `HOT`. Token bucket cap is `max(max-hot-broadcasts-per-second, hot-burst)`.                                                                                                                                |
+| `zeta.worker.broadcast.max-decision-age-ms`          | `30000`                                   | `1..3600000` (1 ms–1 h). Maximum time a decision may remain queued before expiring and being dropped (expired `HOT` decisions return their seat).                                                                                                                                                   |
+| `zeta.worker.heartbeat.ping-interval-ms`             | `1000`                                    | `>= 100`. Structured heartbeat emission interval.                                                                                                                                                                                                                                                   |
 
 > [!TIP]
-> **`max-tracked-keys`: memory estimate and admission**:
+> **`max-tracked-keys` memory sizing and admission mechanism**:
 >
-> - **Memory**: the startup estimate assumes the worst case, one ring window per key: `2 × alignedSlices × 8 B + 96 B` (the 96 B covers the window object, the map node and the key string). At the default 16 slices that is **352 B per key**, so the `1,000,000` cap projects roughly **336 MiB** for the window table alone; a projection above half the max heap logs a WARN. A key that only appears in one slice holds a single count, so the real table is smaller.
-> - **Soft cap**: the cap is compared against the window table's own size. At the cap one admission samples the table (up to 32 entries) to reclaim a window idle for more than a full window; if the pass finds nothing reclaimable, a **50 ms saturation window** rejects new keys without another pass. Every other admission at the cap is refused too — the pass's own key and the ones that lose the sampler lock to it — so a flood cannot grow the table one entry per report thread while it lasts. A refusal is temporary: the key's next report retries, and a pass that reclaimed entries has already made room.
+> - **Memory footprint**: Startup estimation assumes a worst-case full ring window per key: `2 × alignedSlices × 8 B + 96 B` (96 B covers the window object, map entry, and key string). At the default 16 slices, this is **352 B/key**, so a `1,000,000` cap consumes roughly **336 MiB** for the window table alone; a WARN is logged if the estimate exceeds half of max heap. Keys hitting only a single slice allocate just a single counter, so real-world memory usage is lower.
+> - **Soft cap**: The cap is checked directly against the window table size. When full, a single sample (up to 32 entries) reclaims idle windows untouched for more than a full window duration. If that sample finds nothing reclaimable, the Worker enters a **50 ms saturation window** during which newly arriving keys are rejected immediately without sampling. Both the admission that triggered the unsuccessful sample and admissions that lose lock contention are rejected as well; otherwise, during a sustained flood, the table would grow by one entry per reporting thread per sample, defeating the cap. Rejection is transient—the key retries on its next report, while admissions pass immediately once sampling frees space.
 
 ---
 
-## 11. Worker detection rules and cool-down
+## 11. Worker Hotspot Detection Rules and Cooling
 
-The Worker's detection configuration is validated once and frozen at startup. Every threshold is declared in **QPS** and converted to a window count against the **window actually in force** (`alignedSlices × sliceMs`). For example, `1s / 16` is `16 × 62 ms = 992 ms`, and `hot-qps: 100` converts to `ceil(100 × 992 / 1000) = 100`.
+Worker detection configuration is validated and frozen once at startup. All thresholds are declared in **QPS** and converted at startup to window-count thresholds using the **effective window** (`alignedSlices × sliceMs`). For example, `1s / 16` resolves to `16 × 62 ms = 992 ms`, converting `hot-qps: 100` to `ceil(100 × 992 / 1000) = 100`.
 
-- **Promotion and cool-down**: a window sum reaching `hotCount` promotes on a single observation. Two cool-down strategies exist:
-  - `COOL_FOR_LOW_QPS`: cools once the window sum stays strictly below `cool-qps` for `low-qps-for`; a key inside the hysteresis band (`[coolCount, hotCount)`) keeps its seat.
-  - `COOL_FOR_EXPIRE`: cools after a fixed `cool-after` lifetime, independent of traffic; a key that is still hot re-promotes on the next reports (the "drop the HOT and self-heal" style).
-- **Rule precedence**: `priority` descending → match specificity (`exact` > `namespace` > `prefix` > `regex`) → pattern length descending → declaration order. A promoted key binds the rule that promoted it, and a key that matches no rule falls back to `defaults`.
+- **Promotion and cooling strategies**: A key promotes immediately on any observation where `windowSum >= hotCount`. Two cooling strategies are supported:
+  - `COOL_FOR_LOW_QPS`: Cools after the window sum remains strictly below `cool-qps` for `low-qps-for`. Keys in the hysteresis band (`[coolCount, hotCount)`) keep their `HOT` seat.
+  - `COOL_FOR_EXPIRE`: Cools automatically after a fixed `cool-after` duration regardless of traffic. If still hot, the key re-promotes on the next report batch (useful when self-healing from dropped `HOT` messages is desired).
+- **Rule matching precedence**: Descending `priority` → match-type specificity (`exact > namespace > prefix > regex`) → descending pattern length → declaration order. A key binds to the matched rule upon promotion; unmatched keys fall back to `defaults`.
 
 ```yaml
 zeta:
@@ -498,42 +522,43 @@ zeta:
         max-cool-broadcasts-per-second: 500
 ```
 
-> **The default rule is not packaged in `application.yml`.** Spring merges configuration sources per leaf key, so a shipped `cool-qps`/`low-qps-for` would survive an operator's switch to `COOL_FOR_EXPIRE` and fail startup, and a container driven only by environment variables has no way to unset them. `WorkerDetectionDefaults` therefore injects `hot-qps: 1000` / `COOL_FOR_LOW_QPS` (`cool-qps: 100`, `low-qps-for: 30s`) as the lowest-precedence source **only when the deployment configures no `zeta.worker.detection.defaults.*` at all**. As soon as any of those keys is written — the complete rule, or a `COOL_FOR_EXPIRE` switch — the block is the operator's own and is validated exactly as written.
+> [!NOTE]
+> **Built-in default rules are not hardcoded in `application.yml`.** Spring merges property sources at the leaf-key level, meaning built-in `cool-qps`/`low-qps-for` keys would remain active and fail startup when operators switch to `COOL_FOR_EXPIRE`, with no way to unset them via environment variables alone. Instead, `WorkerDetectionDefaults` injects `hot-qps: 1000` / `COOL_FOR_LOW_QPS` (`cool-qps: 100`, `low-qps-for: 30s`) at lowest precedence **only when no `zeta.worker.detection.defaults.*` key is configured at all**. As soon as any key in that block is provided—whether a full rule or a switch to `COOL_FOR_EXPIRE`—the entire block is operator-owned and validated as-is.
 
-| Property                                                      | Default                                        | Validation and notes                                                                                                                                                                                                         |
-| ------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.worker.detection.enabled`                               | `true`                                         | `false` keeps the report listener but skips every evaluation and counts the dropped reports in `zeta.worker.detection.disabled.dropped`; `defaults` is not required then.                                                    |
-| `zeta.worker.detection.window.duration`                       | `1s`                                           | Target sliding-window length; a WARN is logged when the aligned slice count cannot divide it evenly.                                                                                                                         |
-| `zeta.worker.detection.window.slices`                         | `16`                                           | `>= 1`. Slice count, aligned up to a power of two at startup.                                                                                                                                                                |
-| `zeta.worker.detection.window.retention`                      | `15s`                                          | Idle-window reclamation threshold (memory bound); must be `>=` the effective window (`alignedSlices × sliceMs`). Keep it near the sweep interval: a window that has summed to zero for a whole window length is dead weight. |
-| `zeta.worker.detection.defaults.hot-qps`                      | required                                       | HOT threshold of the default rule. With detection on, a missing value fails startup.                                                                                                                                         |
-| `zeta.worker.detection.defaults.cool.strategy`                | required                                       | `COOL_FOR_LOW_QPS` or `COOL_FOR_EXPIRE`.                                                                                                                                                                                     |
-| `zeta.worker.detection.defaults.cool.cool-qps`                | required (`LOW_QPS`)                           | Upper bound of the cool band; the converted `coolCount` must be strictly below `hotCount`. Setting it under `EXPIRE` fails startup.                                                                                          |
-| `zeta.worker.detection.defaults.cool.low-qps-for`             | required (`LOW_QPS`)                           | How long the window must stay below the cool band; must be `>=` the effective window (992 ms for the default 1s/16).                                                                                                         |
-| `zeta.worker.detection.defaults.cool.cool-after`              | required (`EXPIRE`)                            | Fixed HOT lifetime, at least `1s`. Setting it under `LOW_QPS` fails startup.                                                                                                                                                 |
-| `zeta.worker.detection.rules[].id`                            | `rule-<1-based-index>` (`rule-1`, `rule-2`, …) | Stable rule identifier (metric tag); must be unique and may not use the reserved id `defaults`.                                                                                                                              |
-| `zeta.worker.detection.rules[].match.type`                    | required                                       | `exact`, `namespace` (a bare cache name, matching keys followed by `:` or `U+0000`), `prefix`, or `regex` (whole-key match). `exact` and leading `namespace` rules use a direct index and no match cache.                    |
-| `zeta.worker.detection.rules[].match.key`                     | required                                       | The match pattern; an empty string or an invalid regex fails startup.                                                                                                                                                        |
-| `zeta.worker.detection.rules[].priority`                      | `0`                                            | Rule priority; higher wins.                                                                                                                                                                                                  |
-| `zeta.worker.detection.rules[].hot-qps` / `.cool.*`           | required                                       | Every rule must be complete; **nothing is inherited from `defaults`**.                                                                                                                                                       |
-| `zeta.worker.detection.cooling.low-qps-check-interval`        | `1s`                                           | `LOW_QPS` re-check period; must sit between one slice and the configured window. Ignored by an `EXPIRE`-only configuration.                                                                                                  |
-| `zeta.worker.detection.cooling.sweep-interval`                | `15s`                                          | `>= 1s`. Period of the timer-repair scan that reclaims idle windows and re-links overdue cool-down checks.                                                                                                                   |
-| `zeta.worker.detection.cooling.threads`                       | `2`                                            | `1..128`. Striped cool-down wheels (one advancing thread each); a non-power-of-two value is aligned up at startup with a WARN (e.g. `3 → 4`).                                                                                |
-| `zeta.worker.detection.limits.max-active-hot-keys`            | `10000`                                        | `>= 1`. HOT seat capacity; new promotions are refused when full (`zeta.worker.hot.rejected`) and an existing hot key is never evicted.                                                                                       |
-| `zeta.worker.detection.limits.max-hot-broadcasts-per-second`  | `500`                                          | `>= 1`. Token-bucket rate for HOT broadcasts per second.                                                                                                                                                                     |
-| `zeta.worker.detection.limits.max-cool-broadcasts-per-second` | `500`                                          | `>= 1`. Token-bucket rate for COOL broadcasts per second.                                                                                                                                                                    |
+| Property                                                      | Default                                            | Validation & Description                                                                                                                                                                                                                         |
+| ------------------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `zeta.worker.detection.enabled`                               | `true`                                             | When `false`, keeps report listeners active but skips evaluation and increments `zeta.worker.detection.disabled.dropped`; `defaults` is not required when disabled.                                                                              |
+| `zeta.worker.detection.window.duration`                       | `1s`                                               | Target sliding-window duration; logs a WARN at startup if not evenly divisible by the aligned slice count.                                                                                                                                       |
+| `zeta.worker.detection.window.slices`                         | `16`                                               | `1..65536`. Number of window slices; rounded up to a power of 2 at startup.                                                                                                                                                                      |
+| `zeta.worker.detection.window.retention`                      | `15s`                                              | Idle-window reclamation threshold (memory bound); must be `>=` the effective window (`alignedSlices × sliceMs`).                                                                                                                                 |
+| `zeta.worker.detection.defaults.hot-qps`                      | Built-in `1000` (required when overriding block)   | Default rule `HOT` threshold. Uses built-in fallback when `defaults.*` is completely omitted; required when any child key is configured, failing startup if missing.                                                                             |
+| `zeta.worker.detection.defaults.cool.strategy`                | Built-in `COOL_FOR_LOW_QPS` (required on override) | `COOL_FOR_LOW_QPS` or `COOL_FOR_EXPIRE`. Uses built-in fallback when omitted entirely; required when overriding `defaults`.                                                                                                                      |
+| `zeta.worker.detection.defaults.cool.cool-qps`                | Built-in `100` (required on `LOW_QPS` override)    | Cooling-band ceiling; converted `coolCount` must be strictly less than `hotCount`. Configuring this under `EXPIRE` fails startup.                                                                                                                |
+| `zeta.worker.detection.defaults.cool.low-qps-for`             | Built-in `30s` (required on `LOW_QPS` override)    | Sustained duration below the cooling band; must be `>=` the effective window (992 ms for default 1 s / 16 slices). Configuring this under `EXPIRE` fails startup.                                                                                |
+| `zeta.worker.detection.defaults.cool.cool-after`              | Required for `EXPIRE`                              | Fixed hot lifetime, at least `1s`. Configuring this under `LOW_QPS` fails startup.                                                                                                                                                               |
+| `zeta.worker.detection.rules[].id`                            | `rule-<1-based-index>` (`rule-1`, `rule-2`, …)     | Stable rule identifier (used as a metric tag); must be unique and cannot use the reserved name `defaults`.                                                                                                                                       |
+| `zeta.worker.detection.rules[].match.type`                    | Required                                           | `exact`, `namespace` (bare cache name, automatically matches keys followed by `:` or `U+0000`), `prefix`, or `regex` (full-string match). `exact` and leading `namespace` rules use direct lookup indexes without consuming match-cache entries. |
+| `zeta.worker.detection.rules[].match.key`                     | Required                                           | Match pattern; empty strings or invalid regexes fail startup.                                                                                                                                                                                    |
+| `zeta.worker.detection.rules[].priority`                      | `0`                                                | Rule priority; higher values take precedence.                                                                                                                                                                                                    |
+| `zeta.worker.detection.rules[].hot-qps` / `.cool.*`           | Required                                           | Every rule must be fully specified and **does not inherit from `defaults`**.                                                                                                                                                                     |
+| `zeta.worker.detection.cooling.low-qps-check-interval`        | `1s`                                               | `LOW_QPS` re-check interval; must lie between one slice duration and the configured window duration. Ignored in pure `EXPIRE` configurations.                                                                                                    |
+| `zeta.worker.detection.cooling.sweep-interval`                | `15s`                                              | `>= 1s`. Scan interval for reclaiming idle windows and repairing overdue cooling timers.                                                                                                                                                         |
+| `zeta.worker.detection.cooling.threads`                       | `2`                                                | `1..128`. Number of sharded cooling timing wheels (each driven by a single thread); non-powers of 2 are rounded up at startup with a WARN (e.g., `3 → 4`).                                                                                       |
+| `zeta.worker.detection.limits.max-active-hot-keys`            | `10000`                                            | `>= 1`. Cap on active `HOT` seats; when full, new promotions are rejected (`zeta.worker.hot.rejected`) without evicting existing hot keys.                                                                                                       |
+| `zeta.worker.detection.limits.max-hot-broadcasts-per-second`  | `500`                                              | `>= 1`. Token-bucket rate limit for `HOT` broadcasts per second.                                                                                                                                                                                 |
+| `zeta.worker.detection.limits.max-cool-broadcasts-per-second` | `500`                                              | `>= 1`. Token-bucket rate limit for `COOL` broadcasts per second.                                                                                                                                                                                |
 
 > [!WARNING]
 > **Startup validation summary**:
 >
-> - **Fails startup (Error)**: invalid timing or window geometry (`duration < aligned slices`, `retention < effective window`), `hot-qps < 1` or a converted `hotCount < 1`, `coolCount >= hotCount`, `low-qps-for < effective window`, `low-qps-check-interval` outside `[one slice, configured window]`, a strategy/field mismatch (`EXPIRE` with `cool-qps`/`low-qps-for`, or `LOW_QPS` with `cool-after`), `cool-after < 1s`, incomplete `defaults` or rules while detection is on, a duplicate rule id or one that reuses `defaults`, a blank `match.key` or invalid regex, a `namespace` pattern containing `:`/`U+0000`, or `sweep-interval < 1s`.
-> - **Startup warnings (Warn)**: `max-active-hot-keys > max-tracked-keys`, a window-table projection above half the max heap, fewer than 4 slices after alignment, a `LOW_QPS` re-check rate above `200,000 × threads`/s, a rule's effective promotion threshold below 10 QPS (Poisson noise dominates), a cool band within 10% of `hot-qps`, an `EXPIRE` refresh rate above `min(max-hot-broadcasts-per-second, max-cool-broadcasts-per-second)`, a `duration` not divisible by the aligned slice count, and a non-power-of-two `threads`.
+> - **Fail-fast errors (blocks startup)**: Invalid window geometry (`duration < alignedSlices`, `retention < effectiveWindow`, or `slices` outside `1..65536`), `hot-qps < 1` or converted `hotCount < 1`, `coolCount >= hotCount`, `low-qps-for < effectiveWindow`, `low-qps-check-interval` outside `[sliceDuration, configuredDuration]`, strategy/field mismatch (`EXPIRE` with `cool-qps`/`low-qps-for`, or `LOW_QPS` with `cool-after`), `cool-after < 1s`, incomplete `defaults` when `detection.enabled=true` (`detection.defaults` is waived when `detection.enabled=false`), incomplete or invalid `detection.rules[]` entries (always strictly validated at startup even when `detection.enabled=false`), duplicate rule IDs or use of `defaults`, empty `match.key` or invalid regex, `:` or `U+0000` in a `namespace` pattern, `sweep-interval < 1s`.
+> - **Startup risk warnings (WARN)**: `max-active-hot-keys > max-tracked-keys`, estimated window table exceeding half of max heap, aligned `slices < 4`, `LOW_QPS` re-check rate exceeding `200,000 × threads`/s, effective promotion threshold below 10 QPS (vulnerable to Poisson noise), cooling band within 10% of `hot-qps`, `EXPIRE` churn rate exceeding `min(max-hot-broadcasts-per-second, max-cool-broadcasts-per-second)`, `duration` not evenly divisible by aligned slices, non-power-of-2 `threads`.
 
 ---
 
-## 12. Shared scheduler pool
+## 12. Shared Scheduling Thread Pool
 
-On the App side Zeta uses one shared scheduled pool for periodic maintenance (sketch decay, expelled-queue cleanup, retention scans). Tasks of the same kind never overlap, and an exception is reported through `ZetaExceptionHandler` without cancelling later runs. When keep-warm is off, no scheduler slot is spent on it.
+On the App side, Zeta runs periodic maintenance tasks (Sketch decay, expelled-queue cleanup, and the 5 s `cleanUpMaintenance` tick running `l1Cache.cleanUp()`, `heatDirectory.cleanUp()`, and `keepWarm.cleanUp()`) on a single shared scheduling thread pool. Same-type tasks never overlap, and individual exceptions are reported through `ZetaExceptionHandler` without halting subsequent runs. When background keep-warm is disabled, it occupies no scheduling slots.
 
 ```yaml
 zeta:
@@ -543,7 +568,7 @@ zeta:
     scheduler-pool-size: 8
 ```
 
-| Property                         | Default | Validation and notes                                                                                                                                                                                                                                                 |
-| -------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.scheduling.enabled`        | `true`  | Enables `ZetaSchedulingConfiguration`'s periodic maintenance tasks (HeavyKeeper decay, expelled-queue drain, L1 `cleanUp`). `false` disables those three tasks; the shared `hotKeyScheduler` bean (`AccessCounter` / `KeepWarm`) is still created unless overridden. |
-| `zeta.local.scheduler-pool-size` | `8`     | `>= 1`. Size of the App-side shared scheduled pool. The Worker control plane uses its own single-thread scheduler.                                                                                                                                                   |
+| Property                         | Default | Validation & Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `zeta.scheduling.enabled`        | `true`  | Enables the three periodic maintenance tasks registered by `ZetaSchedulingConfiguration` (which also requires `@ConditionalOnBean(TopK.class)`): Sketch decay (`cleanHotKeys`, 20 s), expelled-queue cleanup (`drainExpelled`, 10 s), and the 5 s `cleanUpMaintenance` tick (`l1Cache.cleanUp()`, `heatDirectory.cleanUp()`, `keepWarm.cleanUp()`). Setting `false` disables only these three tasks; the shared `hotKeyScheduler` pool (used by `AccessCounter` and `KeepWarm`) is still created unless overridden by a custom bean. |
+| `zeta.local.scheduler-pool-size` | `8`     | `>= 1`. Size of the App-side shared scheduling thread pool. The Worker uses two independent single-threaded schedulers (`workerControlScheduler` for heartbeats and `workerSweepScheduler` for repair sweeps) and is unaffected.                                                                                                                                                                                                                                                                                                     |

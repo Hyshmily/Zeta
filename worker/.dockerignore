@@ -17,6 +17,7 @@ src/
 pom.xml
 Dockerfile
 docker-compose.yml
+kubernetes.yaml
 *.iml
 *.log
 .env

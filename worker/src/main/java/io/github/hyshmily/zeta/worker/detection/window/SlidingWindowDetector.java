@@ -417,7 +417,7 @@ public class SlidingWindowDetector {
    * @throws NullPointerException if {@code key} is {@code null}
    */
   public long addCountAtSlice(String key, long count, long nowSlice) {
-    return recordCount((int) Math.min(count, Integer.MAX_VALUE), key, nowSlice, true);
+    return recordCount(count, key, nowSlice, true);
   }
 
   /**
@@ -437,11 +437,12 @@ public class SlidingWindowDetector {
    * @throws NullPointerException if {@code key} is {@code null}
    */
   public void recordCountAtSlice(String key, long count, long nowSlice) {
-    recordCount((int) Math.min(count, Integer.MAX_VALUE), key, nowSlice, false);
+    recordCount(count, key, nowSlice, false);
   }
 
   /**
-   * Writes {@code delta} into the key's window and returns the sliding-window sum when requested.
+   * Writes the reported count into the key's window and returns the sliding-window sum when
+   * requested.
    *
    * <p>A null mapping and a tombstone both need a window. The tombstone is already dead, so it
    * cannot be advanced and both cases enter the admission path.
@@ -455,14 +456,18 @@ public class SlidingWindowDetector {
    * whole window is dropped by the span test, while one still inside the span keeps its honest slice
    * tag.
    *
-   * @param delta    the positive count to add
+   * @param count    the reported access count, positive; a value above {@link Integer#MAX_VALUE}
+   *                 saturates to it
    * @param key      the cache key
    * @param nowSlice the caller's absolute slice number
    * @param needSum  whether the caller needs the sliding-window sum
    * @return the sum over the last {@code windowSize} slices, or {@code 0} when the admission was
    *         refused or {@code needSum} is {@code false}
    */
-  private long recordCount(int delta, String key, long nowSlice, boolean needSum) {
+  private long recordCount(long count, String key, long nowSlice, boolean needSum) {
+    // A slot holds a 32-bit saturating count, so the batch's long count is clamped once here and
+    // every add below takes the int.
+    int delta = (int) Math.min(count, Integer.MAX_VALUE);
     KeyWindow window = windows.get(key);
     if (window == null) {
       Gate gate = singleHitGate;

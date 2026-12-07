@@ -22,10 +22,9 @@ import io.github.hyshmily.zeta.counter.TideSnapshot;
  * the cadence; a consumer must only read the snapshot and must not retain it.
  *
  * <p><b>One delivery per tide, off the read thread.</b> There is deliberately no per-read entry
- * point: a read that was excluded from reporting used to notify the observer on the caller's
- * thread, which put a task-map walk, a policy lookup and a heat probe inside every cache hit of a
- * deployment that keeps only a few namespaces warm. The excluded keys are buffered and delivered
- * as their own tide batch instead.
+ * point: notifying on the read thread would place a task-map walk, a policy lookup, and a heat
+ * probe inside cache hits for deployments that keep only a few namespaces warm. Excluded keys are
+ * buffered and delivered as their own tide batch instead.
  */
 @FunctionalInterface
 public interface ReadObserver {

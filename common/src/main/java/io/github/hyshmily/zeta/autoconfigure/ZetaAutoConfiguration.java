@@ -511,7 +511,9 @@ public class ZetaAutoConfiguration {
   @Bean(name = "peerRefreshExecutor", destroyMethod = "shutdownNow")
   @ConditionalOnMissingBean(name = "peerRefreshExecutor")
   public Executor peerRefreshExecutor(ZetaProperties properties) {
-    int concurrency = Math.max(1, properties.effectiveRefreshMaxPools());
+    // effectiveRefreshMaxPools() is contractually >= 1 (clamped to the load-pool maximum), so no
+    // second floor is applied here.
+    int concurrency = properties.effectiveRefreshMaxPools();
     return newPool(
       properties,
       PREFIX_PEER_REFRESH,

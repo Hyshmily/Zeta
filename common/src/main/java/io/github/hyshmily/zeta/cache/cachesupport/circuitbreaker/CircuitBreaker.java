@@ -160,8 +160,7 @@ public class CircuitBreaker {
    *
    * @param config circuit breaker configuration (buckets, thresholds, and exception filters); read
    *               live on every decision so runtime toggles take effect immediately
-   * @throws IllegalArgumentException if {@code config} is {@code null} or its window parameters
-   *                                  violate the 24-bit ring invariants
+   * @throws IllegalArgumentException if the window parameters violate the 24-bit ring invariants
    */
   public CircuitBreaker(ZetaProperties.CircuitBreaker config) {
     this(config, new Spec(config));
@@ -347,7 +346,8 @@ public class CircuitBreaker {
    *         not elapsed, or {@link #CAS_RETRY} if another thread updated the epoch concurrently
    */
   private long tryStartHalfOpen(Epoch current, long now, boolean reset) {
-    if (now - current.lastActivityMs < config.getSingleTestIntervalMs()) {
+    long intervalMs = config.getSingleTestIntervalMs();
+    if (now - current.lastActivityMs < intervalMs) {
       return STAMP_REJECTED;
     }
     Epoch next = current.startNew(now);
@@ -356,7 +356,7 @@ public class CircuitBreaker {
     }
     if (config.isLogEnabled()) {
       if (reset) {
-        log.info("CB HALF_OPEN episode reset (no probe activity within {} ms)", config.getSingleTestIntervalMs());
+        log.info("CB HALF_OPEN episode reset (no probe activity within {} ms)", intervalMs);
       } else {
         log.info("CB HALF_OPEN probe");
       }
@@ -417,7 +417,7 @@ public class CircuitBreaker {
    * @param success    {@code true} if the probe succeeded, {@code false} if it failed
    */
   private void probe(long generation, boolean success) {
-    int threshold = Math.max(1, config.getConsecutiveSuccessThreshold());
+    int threshold = config.getConsecutiveSuccessThreshold();
     for (;;) {
       Epoch current = currentEpoch();
       if (current.state != CircuitBreakerState.HALF_OPEN || current.generation != generation || current.inflight <= 0) {

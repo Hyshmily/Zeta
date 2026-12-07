@@ -601,12 +601,11 @@ public class SingleFlight {
     try {
       value = executeLeaderTask(flight, reader);
     } catch (Throwable t) {
-      CompletionException wrapped = t instanceof CompletionException ce ? ce : new CompletionException(t);
-      if (causeOf(wrapped) instanceof InterruptedException) {
+      if (causeOf(t) instanceof InterruptedException) {
         Thread.currentThread().interrupt();
       }
-      finishFlight(key, flight, null, wrapped, commit);
-      return failureOutcome(wrapped);
+      finishFlight(key, flight, null, t, commit);
+      return failureOutcome(t);
     }
     @Nullable
     Throwable commitError = finishFlight(key, flight, value, null, commit);

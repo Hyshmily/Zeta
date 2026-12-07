@@ -205,7 +205,7 @@ public final class HeatDirectory {
         boolean sameOwner = existing != null && sameIncarnation(existing.stamp(), incoming);
         boolean aliveHot = existing != null && existing.isHot() && (sameOwner || isIncarnationAlive(existing.stamp()));
         DecisionStamp resident = existing != null && (existing.isCool() || aliveHot) ? existing.stamp() : null;
-        if (resident != null && VersionGuard.shouldSkipForWorker(resident, incoming)) {
+        if (VersionGuard.shouldSkipForWorker(resident, incoming)) {
           result[0] = LeaseOutcome.SKIPPED_STALE;
           return existing;
         }
@@ -221,8 +221,9 @@ public final class HeatDirectory {
         return granted;
       });
     LeaseOutcome outcome = result[0];
-    if (outcome != null && outcome.grantedLease() != null) {
-      trackEpoch(outcome.grantedLease().stamp());
+    HeatLease grantedLease = outcome.grantedLease();
+    if (grantedLease != null) {
+      trackEpoch(grantedLease.stamp());
     }
     return outcome;
   }

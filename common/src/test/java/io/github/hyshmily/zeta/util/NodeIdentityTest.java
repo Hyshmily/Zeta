@@ -96,7 +96,7 @@ class NodeIdentityTest {
 
   @Test
   void rejectsABlankInstanceId() {
-    assertThatThrownBy(() -> new NodeIdentity(" ", 1L)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> new NodeIdentity(" ", 1L, null)).isInstanceOf(IllegalArgumentException.class);
   }
 
   private static long expected(String instanceId) {

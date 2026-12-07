@@ -27,7 +27,7 @@
     {
       "name": "zeta.transport.sync-targets",
       "type": "java.lang.Integer",
-      "description": "Workers a sync frame is offered to before the send is declared failed.",
+      "description": "Target number of accepting Worker connections (Math.min(targets, size)) for a single sync frame; GrpcSyncSink scans up to all connections failing over past refusals and declares failure only when 0 accept.",
       "defaultValue": 1
     },
     {

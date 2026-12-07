@@ -91,7 +91,7 @@ public class ZetaFacadeAutoConfiguration {
   @ConditionalOnMissingBean
   @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   public NodeIdentity nodeIdentity(ZetaProperties properties) {
-    return NodeIdentity.resolve(properties.getInstanceId(), properties.getNodeId());
+    return NodeIdentity.resolve(properties.getInstanceId(), properties.getNodeId(), properties.getStateDir());
   }
 
   /**
@@ -154,27 +154,13 @@ public class ZetaFacadeAutoConfiguration {
   @ConditionalOnMissingBean
   @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   public HealthView clusterHealthView() {
-    ClusterHealth view = defaultHealthView(properties);
-    if (properties.getHeartbeat().getMinAliveWorkers() <= 0) {
+    ZetaProperties.Heartbeat heartbeat = properties.getHeartbeat();
+    if (heartbeat.getMinAliveWorkers() <= 0) {
       log.warn(
         "zeta.local.heartbeat.min-alive-workers is not configured; cluster health threshold defaults to one third of " +
           "observed Workers (minimum 1). A single surviving Worker is treated as a healthy cluster — see design decisions: heartbeat and health."
       );
     }
-    return view;
-  }
-
-  /**
-   * The default {@link ClusterHealth} from the heartbeat properties — the one
-   * assembly behind the shared bean, so a new heartbeat setting is threaded in
-   * once and every consumer observes the same policy. The configured
-   * {@code min-alive-workers} threshold is part of the assembly.
-   *
-   * @param properties the HotKey configuration properties (default source)
-   * @return a new {@link ClusterHealth}
-   */
-  private static ClusterHealth defaultHealthView(ZetaProperties properties) {
-    ZetaProperties.Heartbeat heartbeat = properties.getHeartbeat();
     return new ClusterHealth(
       heartbeat.getTimeoutMs(),
       ClusterHealth.DEFAULT_HEALTH_CACHE_TTL_MS,

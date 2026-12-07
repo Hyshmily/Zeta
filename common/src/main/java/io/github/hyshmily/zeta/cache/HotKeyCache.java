@@ -75,6 +75,9 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public class HotKeyCache {
 
+  /** Maximum entries per wire-bound batch sharing one contiguous stamp block. */
+  private static final int STAMP_BLOCK_SIZE = Math.min(SyncEntry.MAX_BATCH_ENTRIES, StampClock.MAX_ATOMIC_RANGE);
+
   /** Underlying L1 Caffeine table storing {@link CacheEntry} values. */
   private final Cache<String, CacheEntry> caffeineCache;
 
@@ -239,8 +242,7 @@ public class HotKeyCache {
       return null;
     }
 
-    requestHits.increment();
-    accessCounter.record(cacheKey, true);
+    recordHit(cacheKey, true);
     return value;
   }
 
@@ -315,8 +317,7 @@ public class HotKeyCache {
         if (!(softExpired && stalePolicy == StalePolicy.REVALIDATE)) {
           T value = unwrap(live);
           if (value != null) {
-            requestHits.increment();
-            accessCounter.record(key, options.report());
+            recordHit(key, options.report());
             if (
               softExpired &&
               stalePolicy == StalePolicy.SOFT_REFRESH &&
@@ -391,11 +392,7 @@ public class HotKeyCache {
     // may join this flight as a follower, and a value the loader declines to cache must still be
     // served to it — folding that refusal into a null reader result would hand every waiter null
     // and charge an isCacheable failure to the data source on the breaker.
-    Supplier<VersionedValue> reader = () -> {
-      long stamp = nextStamp();
-      Object loaded = loader.reload(key);
-      return loaded == null ? null : new VersionedValue(loaded, stamp);
-    };
+    Supplier<VersionedValue> reader = VersionedValue.stampedReload(key, loader, stampClock);
     boolean[] declined = { false };
     boolean[] stored = { false };
     CompletableFuture<LoaderOutcome<VersionedValue>> flight;
@@ -513,6 +510,9 @@ public class HotKeyCache {
    * @param sync      {@code true} to announce every applied entry to peers
    */
   public void putAll(Map<String, ?> entries, long hardTtlMs, long softTtlMs, boolean sync) {
+    if (entries.isEmpty()) {
+      return;
+    }
     // A deferred write must not observe later mutations of the caller's map, but the snapshot has to
     // keep the caller's insertion order: Map.copyOf returns an ImmutableCollections.MapN whose salt
     // hash order reshuffles a batch the facade built as an ordered map on purpose.
@@ -667,14 +667,12 @@ public class HotKeyCache {
       CacheEntry live = entryLifecycle.evictIfExpired(key, entry, now);
       if (live != null) {
         boolean softExpired = ttlPolicy.isSoftExpired(live, now);
-        StalePolicy policy = StalePolicy.orDefault(options.stalePolicy());
-        if (!(softExpired && policy == StalePolicy.REVALIDATE)) {
+        StalePolicy policy = softExpired ? StalePolicy.orDefault(options.stalePolicy()) : null;
+        if (policy != StalePolicy.REVALIDATE) {
           T value = unwrap(live);
           if (value != null) {
-            requestHits.increment();
-            accessCounter.record(key, options.report());
+            recordHit(key, options.report());
             if (
-              softExpired &&
               policy == StalePolicy.SOFT_REFRESH &&
               (reader != null || loader != null) &&
               !backgroundRefresher.isRefreshing(key)
@@ -983,11 +981,7 @@ public class HotKeyCache {
     if (stale == null) {
       return null;
     }
-    CacheEntry resident = entryLifecycle.evictIfExpired(key, stale, TimeSource.monotonicMillis());
-    if (resident == null) {
-      return null;
-    }
-    T value = unwrap(resident);
+    T value = unwrap(entryLifecycle.evictIfExpired(key, stale, TimeSource.monotonicMillis()));
     if (value == null) {
       return null;
     }
@@ -1032,7 +1026,7 @@ public class HotKeyCache {
     while (iterator.hasNext()) {
       // Same chunk as every other wire-bound batch: one stamp block never exceeds what a single
       // frame may carry, so the sender does not have to split the list again downstream.
-      int blockSize = Math.min(Math.max(1, remaining), Math.min(SyncEntry.MAX_BATCH_ENTRIES, StampClock.MAX_ATOMIC_RANGE));
+      int blockSize = Math.min(Math.max(1, remaining), STAMP_BLOCK_SIZE);
       long base = stampClock.nextStamps(blockSize);
       // One control frame per block replaces a value broadcast per key.
       List<SyncEntry> invalidations = sync ? new ArrayList<>(blockSize) : null;
@@ -1463,13 +1457,18 @@ public class HotKeyCache {
    * @param sink consumer receiving each chunk's keys and base stamp
    */
   private void forEachStampBlock(List<String> keys, BlockSink sink) {
-    int blockSize = Math.min(SyncEntry.MAX_BATCH_ENTRIES, StampClock.MAX_ATOMIC_RANGE);
-    for (int start = 0; start < keys.size(); start += blockSize) {
-      int end = Math.min(keys.size(), start + blockSize);
+    for (int start = 0; start < keys.size(); start += STAMP_BLOCK_SIZE) {
+      int end = Math.min(keys.size(), start + STAMP_BLOCK_SIZE);
       List<String> blockKeys = keys.subList(start, end);
       long base = stampClock.nextStamps(blockKeys.size());
       sink.accept(blockKeys, base);
     }
+  }
+
+  /** Records one served cache hit in request stats and access detection. */
+  private void recordHit(String key, boolean report) {
+    requestHits.increment();
+    accessCounter.record(key, report);
   }
 
   /**

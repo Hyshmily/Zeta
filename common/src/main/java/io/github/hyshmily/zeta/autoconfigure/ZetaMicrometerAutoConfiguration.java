@@ -261,6 +261,17 @@ public class ZetaMicrometerAutoConfiguration {
     Gauge.builder(name, target, t -> (double) value.applyAsLong(t)).register(registry);
   }
 
+  private static <T> void gauge(
+    MeterRegistry registry,
+    String name,
+    T target,
+    ToLongFunction<T> value,
+    String tagKey,
+    String tagValue
+  ) {
+    Gauge.builder(name, target, t -> (double) value.applyAsLong(t)).tag(tagKey, tagValue).register(registry);
+  }
+
   /**
    * Register one monotonic counter reading a {@code long}.
    *
@@ -302,6 +313,9 @@ public class ZetaMicrometerAutoConfiguration {
   ) {
     return () -> {
       List<MeterRegistry> registries = registriesProvider.orderedStream().toList();
+      if (registries.isEmpty()) {
+        return;
+      }
       Set<MeterRegistry> compositeChildren = new HashSet<>();
       for (MeterRegistry registry : registries) {
         if (registry instanceof CompositeMeterRegistry composite) {
@@ -327,14 +341,10 @@ public class ZetaMicrometerAutoConfiguration {
    * @param registry the Micrometer meter registry
    */
   private static void registerLocalTopKMeters(TopK detector, MeterRegistry registry) {
-    Gauge.builder("zeta.topk.size", detector, t -> (double) t.estimatedSize())
-      .tag("type", "local")
-      .register(registry);
+    gauge(registry, "zeta.topk.size", detector, TopK::estimatedSize, "type", "local");
     // Not ".total": Prometheus Client 1.x strips a reserved suffix from a gauge name, which would
     // silently rename the series to zeta_topk.
-    Gauge.builder("zeta.topk.count", detector, t -> (double) t.total())
-      .tag("type", "local")
-      .register(registry);
+    gauge(registry, "zeta.topk.count", detector, TopK::total, "type", "local");
     gauge(registry, "zeta.expelled.queue.size", detector, t -> t.expelled().size());
   }
 
@@ -349,23 +359,25 @@ public class ZetaMicrometerAutoConfiguration {
    * @param registry the Micrometer meter registry
    */
   private static void registerReporterMeters(KeyReporter reporter, MeterRegistry registry) {
-    Gauge.builder("zeta.reporter.queue.depth", reporter, r ->
-      dispatcherStat(r, -1d, KeyReporter.DispatcherStats::depth)
-    ).register(registry);
-    FunctionCounter.builder("zeta.reporter.queue.dropped.total", reporter, r ->
-      dispatcherStat(r, 0d, KeyReporter.DispatcherStats::dropped)
-    ).register(registry);
-    FunctionCounter.builder("zeta.reporter.publish.failed.total", reporter, r ->
-      dispatcherStat(r, 0d, KeyReporter.DispatcherStats::publishFailed)
-    ).register(registry);
+    gauge(registry, "zeta.reporter.queue.depth", reporter, r ->
+      dispatcherStat(r, -1L, KeyReporter.DispatcherStats::depth)
+    );
+    reporterCounter("zeta.reporter.queue.dropped.total", reporter, registry, KeyReporter.DispatcherStats::dropped);
+    reporterCounter("zeta.reporter.publish.failed.total", reporter, registry, KeyReporter.DispatcherStats::publishFailed);
     // The two expiry causes select different actions: a dead target means topology/health,
     // a stale batch means backpressure. Their sum is not exposed — it can never disagree.
-    FunctionCounter.builder("zeta.reporter.queue.expired.dead.total", reporter, r ->
-      dispatcherStat(r, 0d, KeyReporter.DispatcherStats::expiredDeadTarget)
-    ).register(registry);
-    FunctionCounter.builder("zeta.reporter.queue.expired.stale.total", reporter, r ->
-      dispatcherStat(r, 0d, KeyReporter.DispatcherStats::expiredStale)
-    ).register(registry);
+    reporterCounter(
+      "zeta.reporter.queue.expired.dead.total",
+      reporter,
+      registry,
+      KeyReporter.DispatcherStats::expiredDeadTarget
+    );
+    reporterCounter(
+      "zeta.reporter.queue.expired.stale.total",
+      reporter,
+      registry,
+      KeyReporter.DispatcherStats::expiredStale
+    );
     // zeta.reporter.pending.keys is registered from the shared access counter: the reporter
     // owns no counting reservoir (design decisions: access counting).
     // Feed-loop meters exist only when the tuner is configured: in shadow mode the interval
@@ -378,18 +390,27 @@ public class ZetaMicrometerAutoConfiguration {
     }
   }
 
+  private static void reporterCounter(
+    String name,
+    KeyReporter reporter,
+    MeterRegistry registry,
+    ToLongFunction<KeyReporter.DispatcherStats> extractor
+  ) {
+    counter(registry, name, reporter, r -> dispatcherStat(r, 0L, extractor));
+  }
+
   /**
    * One dispatcher value, or the fallback when the dispatcher has not started. A gauge reads
    * {@code -1} as "unknown"; a monotonic counter reads {@code 0}, because a counter must never
    * report a negative total.
    */
-  private static double dispatcherStat(
+  private static long dispatcherStat(
     KeyReporter reporter,
-    double fallbackWhenStopped,
+    long fallbackWhenStopped,
     ToLongFunction<KeyReporter.DispatcherStats> extractor
   ) {
     KeyReporter.DispatcherStats stats = reporter.dispatcherStats();
-    return stats == null ? fallbackWhenStopped : (double) extractor.applyAsLong(stats);
+    return stats == null ? fallbackWhenStopped : extractor.applyAsLong(stats);
   }
 
   /**

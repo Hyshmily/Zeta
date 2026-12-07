@@ -237,9 +237,8 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    * @return the saturated monotonic-millisecond deadline
    */
   private long expireAtFromNow(long ttlMs) {
-    long now = TimeSource.monotonicMillis();
     long delta = Math.max(1L, ttlMs + jitterOffset(ttlMs));
-    return now > Long.MAX_VALUE - delta ? Long.MAX_VALUE : now + delta;
+    return EntryDraft.ExpiryArithmetic.saturatingFromNow(delta);
   }
 
   /**

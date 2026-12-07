@@ -24,7 +24,9 @@ import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.PeriodicScheduler;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
+import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.Map;
@@ -377,18 +379,19 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   /**
    * Hard cap on concurrently REGISTERED writer maps ({@link #hotRegistry}),
    * i.e. on the number of live threads that may own a private hot map at
-   * once (~7KB each ≈ 28MB at the cap).
+   * once (~12.8 KB each ≈ 50 MB at the cap).
    *
    * <p>
    * The registry is reaped once per tide and the pool is capped at
    * {@link #CEIL_POOL_CAP}, which is enough for pooled-writer deployments
-   * (a bounded thread pool reuses its maps) but NOT for per-request or
-   * virtual-thread deployments, where a single tide interval can create
-   * tens of thousands of carriers: past the pool, every new thread would
-   * allocate a map and register itself, and the whole wave stays resident
-   * until the next tide — hundreds of MB of maps plus an O(threads) walk on
-   * every tide. Past this cap a new writer gets no local map and counts
-   * straight into the shared table (see {@link #acquireLocal()}).
+   * (a bounded thread pool reuses its maps) but NOT for thread-per-request
+   * deployments, where one tide interval creates more writers than the pool
+   * can recycle: the registry then fills to this cap within that interval
+   * and stays resident until the next tide — {@code 4096 * 12.8 KB ≈ 50 MB}
+   * plus an O(threads) walk on every tide. Past this cap a new writer gets
+   * no local map and counts straight into the shared table (see
+   * {@link #acquireLocal()}). A virtual thread never registers at all:
+   * {@link #acquireLocal()} refuses it before this cap is consulted.
    *
    * <p>
    * 4096 keeps every realistic platform thread pool (a Tomcat executor is
@@ -396,6 +399,46 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * cold-path fallback.
    */
   private static final int MAX_HOT_WRITERS = 4096;
+
+  /**
+   * {@code Thread.isVirtual()} when the runtime provides it (Java 21+), {@code null} when it does
+   * not (Java 17). Resolved once: the method is absent from the Java 17 API the artifact targets,
+   * so the lookup is reflective and the result is a capability flag, not a per-call dispatch.
+   */
+  private static final @Nullable MethodHandle IS_VIRTUAL = isVirtualHandle();
+
+  /** Resolve {@code Thread.isVirtual}, or {@code null} on a runtime that has no virtual threads. */
+  private static @Nullable MethodHandle isVirtualHandle() {
+    try {
+      return MethodHandles.lookup().findVirtual(Thread.class, "isVirtual", MethodType.methodType(boolean.class));
+    } catch (ReflectiveOperationException absentBeforeJava21) {
+      return null;
+    }
+  }
+
+  /**
+   * Whether {@code thread} is a virtual thread.
+   *
+   * <p>A virtual thread never owns a private hot map: it is a per-request writer, so it can never
+   * accumulate the batch that justifies one, and the map it would allocate would stay registered
+   * until the next tide reaps it. Its counts take the cold path instead, which is where a writer
+   * that adds a handful of times belonged all along.
+   *
+   * @param thread the calling thread
+   * @return {@code true} when the runtime reports a virtual thread
+   */
+  private static boolean isVirtualThread(Thread thread) {
+    MethodHandle probe = IS_VIRTUAL;
+    if (probe == null) {
+      return false;
+    }
+    try {
+      return (boolean) probe.invokeExact(thread);
+    } catch (Throwable unexpected) {
+      // A capability probe must not fail a count: treat an unresolvable probe as a platform thread.
+      return false;
+    }
+  }
 
   /**
    * Log2-bucket add for the promotion boundary LOCATION table (see the
@@ -581,7 +624,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   /**
    * Ceils recycling pool: a dead writer's fully drained map is reset and returned here
    * by the tide; the first hot add of a new writer claims it instead of allocating a
-   * ~7 KB map that dies with its thread. Only the deliverer pushes (dead writers'
+   * ~12.8 KB map that dies with its thread. Only the deliverer pushes (dead writers'
    * maps), any writer claims, and the size is capped at {@link #CEIL_POOL_CAP}.
    */
   private final ConcurrentLinkedQueue<Ceils> ceilPool = new ConcurrentLinkedQueue<>();
@@ -1232,16 +1275,16 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * <p>
    * The map is taken from the dead-writer pool when available (see
    * {@link #ceilPool}) instead of allocated — per-request-thread deployments
-   * would otherwise allocate a ~7KB map per request.
+   * would otherwise allocate a ~12.8 KB map per request.
    *
    * <p>
    * <b>Registry cap.</b> The pool is bounded at {@link #CEIL_POOL_CAP} and
    * dead writers are only reaped once per tide, so a deployment that churns
-   * writers at request rate (per-request threads, and above all virtual
-   * threads — Java 17 has no {@code Thread.isVirtual()} to test for one)
-   * would register tens of thousands of live {@code Thread} keys and ~7KB
-   * maps inside a single tide interval, none of which can ever reach the
-   * batch that justifies a private map. Past {@link #MAX_HOT_WRITERS} the
+   * platform writers at request rate would register tens of thousands of
+   * live {@code Thread} keys and 12.8 KB maps inside a single tide
+   * interval, none of which can ever reach the batch that justifies a
+   * private map. A virtual thread is refused before it registers
+   * ({@link #isVirtualThread(Thread)}). Past {@link #MAX_HOT_WRITERS} the
    * new writer gets nothing and its counts go straight down the cold path:
    * a thread that is about to die would have had its local data flushed by
    * the tide anyway, so the lost aggregation is nil while the memory bound
@@ -1251,6 +1294,12 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    *         its cap (the caller then takes the cold path)
    */
   private @Nullable Ceils acquireLocal() {
+    // A virtual thread is refused before the registry is touched: it would claim a map, count into
+    // it a handful of times and die, and the map plus its Thread key would stay resident until the
+    // next tide. The cold path it falls back to is exact for its traffic.
+    if (isVirtualThread(Thread.currentThread())) {
+      return null;
+    }
     // Check the registry cap before polling: a pooled map must not let the registry exceed
     // MAX_HOT_WRITERS by the pool's capacity. The count is approximate at the boundary by
     // design (two writers may both pass it); it exists to bound memory, not to be exact.
@@ -3119,7 +3168,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         // the registry's {@code Thread} keys and the pooled maps are pure
         // ballast — and a destroyed counter that is still referenced (a bean
         // registry, a leaked context) would otherwise keep dead threads and up
-        // to {@link #CEIL_POOL_CAP} ~7KB maps alive until the process ends.
+        // to {@link #CEIL_POOL_CAP} ~12.8 KB maps alive until the process ends.
         // {@code Ceils} is static and holds no back-reference, so live writers'
         // ThreadLocal entries are reclaimed by GC once this counter is itself
         // unreachable — this only releases what THIS object owns.

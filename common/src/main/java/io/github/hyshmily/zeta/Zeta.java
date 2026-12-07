@@ -26,7 +26,6 @@ import io.github.hyshmily.zeta.heat.HeatLease;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.model.ZetaCacheStats;
 import io.github.hyshmily.zeta.policy.ResolvedNamespacePolicy;
-import io.github.hyshmily.zeta.util.CollectionSizing;
 import java.util.*;
 import java.util.function.Function;
 import java.util.function.Supplier;

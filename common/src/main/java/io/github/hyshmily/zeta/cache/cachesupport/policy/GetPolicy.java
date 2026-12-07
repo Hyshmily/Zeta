@@ -80,7 +80,6 @@ public record GetPolicy(
   boolean report,
   boolean callerRunsLoader
 ) {
-  /** Shared zero supplier for "no TTL override". */
   /** The shared "no override" supplier: a value type, so two policies built alike compare equal. */
   static final LongSupplier ZERO = new FixedTtl(0L);
   /** Singleton carrying all-default semantics. */

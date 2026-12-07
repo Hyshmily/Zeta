@@ -463,9 +463,8 @@ public class WorkerBroadcaster {
 
   /**
    * Sends one decision and records its outcome. A send at least one session accepted makes the
-   * accepted record the new wire state. A send no session accepted — or a publish that throws —
-   * keeps the last confirmed version and wire type as the ordering watermark, clears the
-   * confirmation and debounce anchor, and is counted as undelivered or dropped.
+   * accepted record the new wire state; a send no session accepted, and a publish that throws,
+   * settle through {@link #keepWatermarkOnly} and are counted as undelivered or dropped.
    *
    * <p>Once the publish returns, the record update and the outcome meter are in-memory bookkeeping
    * and are not guarded: they cannot fail for a valid key/value, and a guard could only turn a
@@ -493,9 +492,7 @@ public class WorkerBroadcaster {
         )
       );
     } catch (RuntimeException e) {
-      if (prev != null) {
-        accepted.put(key, prev.unconfirmed(sentAtMs), sentAtMs);
-      }
+      keepWatermarkOnly(key, prev, sentAtMs);
       metrics.countDroppedDecision(kind);
       if (log.isDebugEnabled()) {
         log.debug("Failed to broadcast {} decision for key={}: {}", kind, key, e.toString());
@@ -505,10 +502,7 @@ public class WorkerBroadcaster {
 
     if (receivers == 0) {
       // The frame left the Worker but no App accepted it, so the cluster's wire state did not change.
-      // The record keeps only the ordering watermark, exactly as a failed send does.
-      if (prev != null) {
-        accepted.put(key, prev.unconfirmed(sentAtMs), sentAtMs);
-      }
+      keepWatermarkOnly(key, prev, sentAtMs);
       metrics.countUndeliveredDecision(kind);
       return Delivery.UNDELIVERED;
     }
@@ -516,6 +510,22 @@ public class WorkerBroadcaster {
     accepted.put(key, AcceptedDecision.confirmed(version, kind == DecisionKind.HOT, sentAtMs), sentAtMs);
     metrics.countSentDecision(kind);
     return Delivery.SENT;
+  }
+
+  /**
+   * The record rule a frame that changed no App's state follows, whether the publish threw or no
+   * session accepted the frame: the last confirmed version and wire type stay as the ordering
+   * watermark, and the confirmation and debounce anchor are cleared (see
+   * {@link AcceptedDecision#unconfirmed}).
+   *
+   * @param key    the decision's cache key
+   * @param prev   the accepted record the send was classified against, or {@code null}
+   * @param nowMs  the monotonic send instant
+   */
+  private void keepWatermarkOnly(String key, @Nullable AcceptedDecision prev, long nowMs) {
+    if (prev != null) {
+      accepted.put(key, prev.unconfirmed(nowMs), nowMs);
+    }
   }
 
   /**

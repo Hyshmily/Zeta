@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.annotation.support;
 
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
+import java.util.Objects;
 import lombok.Getter;
 import org.jspecify.annotations.Nullable;
 import org.springframework.core.convert.TypeDescriptor;
@@ -283,11 +284,10 @@ public final class CompiledExpression {
    * @return the zero-based parameter slot, or {@code -1}
    */
   public int directArgumentSlot(Method method, ParameterBindings bindings, boolean eachKey) {
-    int slot = singleVariable == null ? -1 : bindings.slotOf(singleVariable);
-    if (slot < 0 && !eachKey && absent() && method.getParameterCount() == 1 && !method.isVarArgs()) {
-      return 0;
+    if (singleVariable != null) {
+      return nonVarargsSlot(method, bindings, singleVariable);
     }
-    return slot >= 0 && method.isVarArgs() && slot == method.getParameterCount() - 1 ? -1 : slot;
+    return !eachKey && absent() && method.getParameterCount() == 1 && !method.isVarArgs() ? 0 : -1;
   }
 
   /**
@@ -389,14 +389,9 @@ public final class CompiledExpression {
   }
 
   private EvaluationContext resolveContext(@Nullable EvaluationContext context) {
-    if (context != null) {
-      return context;
-    }
-    EvaluationContext fallback = emptyContext;
-    if (fallback == null) {
-      throw new IllegalStateException("no evaluation context is available for this expression");
-    }
-    return fallback;
+    return context != null
+      ? context
+      : Objects.requireNonNull(emptyContext, "no evaluation context is available for this expression");
   }
 
   /**
@@ -507,16 +502,16 @@ public final class CompiledExpression {
     if (reference == null) {
       return -1;
     }
-    return directSlot(method, bindings, reference);
+    return nonVarargsSlot(method, bindings, variableName(reference));
   }
 
   /**
-   * Returns the parameter slot a variable reference addresses when the proxy reports that argument
-   * as one position. Varargs tail parameters return {@code -1} so the expanded array flows through
-   * SpEL instead of being read directly.
+   * Returns the parameter slot a variable name addresses when it is not a varargs tail. Varargs
+   * tail parameters return {@code -1} so the expanded array flows through SpEL instead of being
+   * read directly.
    */
-  private static int directSlot(Method method, ParameterBindings bindings, VariableReference reference) {
-    int slot = bindings.slotOf(variableName(reference));
+  private static int nonVarargsSlot(Method method, ParameterBindings bindings, String variable) {
+    int slot = bindings.slotOf(variable);
     return slot >= 0 && (!method.isVarArgs() || slot != method.getParameterCount() - 1) ? slot : -1;
   }
 
@@ -532,7 +527,7 @@ public final class CompiledExpression {
     ParameterBindings bindings,
     VariableReference reference
   ) {
-    int slot = directSlot(method, bindings, reference);
+    int slot = nonVarargsSlot(method, bindings, variableName(reference));
     if (slot < 0) {
       return -1;
     }
@@ -614,18 +609,10 @@ public final class CompiledExpression {
         return;
       }
       if (node instanceof FunctionReference) {
-        if (malformed == null) {
-          malformed = new IllegalStateException(
-            role + " '" + text + "' on " + method + " cannot call a SpEL function: no functions are registered"
-          );
-        }
+        recordMalformed(" cannot call a SpEL function: no functions are registered");
       } else if (node instanceof Assign || node instanceof OpInc || node instanceof OpDec) {
         // Every context this layer evaluates with reports isAssignmentEnabled() == false.
-        if (malformed == null) {
-          malformed = new IllegalStateException(
-            role + " '" + text + "' on " + method + " cannot mutate state: cache expressions are read-only"
-          );
-        }
+        recordMalformed(" cannot mutate state: cache expressions are read-only");
       } else if (node instanceof VariableReference reference) {
         inspectVariable(reference, inElement);
       } else if (node instanceof BeanReference) {
@@ -660,11 +647,7 @@ public final class CompiledExpression {
       String variable = variableName(reference);
       if ("result".equals(variable)) {
         if (!resultAllowed) {
-          if (malformed == null) {
-            malformed = new IllegalStateException(
-              role + " '" + text + "' on " + method + " cannot use #result: this phase does not bind a method result"
-            );
-          }
+          recordMalformed(" cannot use #result: this phase does not bind a method result");
           return;
         }
         referencesResult = true;
@@ -678,6 +661,12 @@ public final class CompiledExpression {
         if (bindings.slotOf(variable) < 0 && unresolvedVariable == null) {
           unresolvedVariable = variable;
         }
+      }
+    }
+
+    private void recordMalformed(String detail) {
+      if (malformed == null) {
+        malformed = new IllegalStateException(role + " '" + text + "' on " + method + detail);
       }
     }
 

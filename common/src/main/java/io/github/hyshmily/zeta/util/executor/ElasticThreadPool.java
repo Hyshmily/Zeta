@@ -105,9 +105,10 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
    * @param maxThreads     the maximum number of threads
    * @param keepAliveTime  the time to keep idle threads alive
    * @param unit           the time unit for {@code keepAliveTime}
-   * @param queueCapacity  the capacity of the task queue
+   * @param queueCapacity  the capacity of the task queue; must be {@code >= 0}
    * @param threadFactory  the factory to create new threads
    * @param handler        the handler to use when execution is rejected
+   * @throws IllegalArgumentException when {@code queueCapacity} is negative
    */
   public ElasticThreadPool(
     int coreThreads,
@@ -119,6 +120,12 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
     RejectedExecutionHandler handler
   ) {
     super(coreThreads, maxThreads, keepAliveTime, unit, new ElasticTaskQueue(), threadFactory, handler);
+    // Reject a negative capacity here, at the constructor boundary that owns the parameter: the
+    // value is final thereafter, so re-validating it on every setMaximumPoolSize call would be a
+    // check that can never fire.
+    if (queueCapacity < 0) {
+      throw new IllegalArgumentException("queueCapacity must be >= 0, but got: " + queueCapacity);
+    }
     ((ElasticTaskQueue) getQueue()).attach(this);
     this.userHandler = handler;
     this.queueCapacity = queueCapacity;
@@ -175,14 +182,12 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
    * {@code queueCapacity} (up to {@link Integer#MAX_VALUE}) overflowing into a
    * negative ceiling would reject every submission.
    *
-   * @param queueCapacity the configured queue capacity
+   * @param queueCapacity the configured queue capacity, non-negative (guaranteed by the
+   *                      constructor, which is the only place it is set)
    * @param maxThreads    the maximum pool size
    * @return {@code queueCapacity + maxThreads}, capped at {@link Integer#MAX_VALUE}
    */
   private static int computeMaxSubmitted(int queueCapacity, int maxThreads) {
-    if (queueCapacity < 0) {
-      throw new IllegalArgumentException("queueCapacity must be >= 0, but got: " + queueCapacity);
-    }
     return (int) Math.min((long) queueCapacity + maxThreads, Integer.MAX_VALUE);
   }
 

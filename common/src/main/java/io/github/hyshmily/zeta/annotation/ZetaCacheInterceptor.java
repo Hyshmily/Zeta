@@ -140,20 +140,20 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
         // ignored. Every other JDK proxy delegates to a body that already implements the view:
         // scanning the generated class there would resolve the interface without the implementation
         // and fail at runtime.
-        Class<?> specificView = Proxy.isProxyClass(proxyClass)
-          ? ProxySupport.mostSpecificInterface(proxyClass.getInterfaces(), declaring)
-          : null;
-        boolean overriddenView = specificView != null && specificView != declaring;
-        if (Proxy.isProxyClass(proxyClass) && (overriddenView || !declaring.isInstance(target))) {
-          CachePlan plan = resolver.lookupPlanForMethod(method, proxyClass);
-          if (plan != null) {
-            return dispatch(
-              invocation,
-              plan,
-              proxy,
-              ProxySupport.viewClass(proxyClass, declaring),
-              arguments(invocation)
-            );
+        if (Proxy.isProxyClass(proxyClass)) {
+          Class<?> specificView = ProxySupport.mostSpecificInterface(proxyClass.getInterfaces(), declaring);
+          boolean overriddenView = specificView != null && specificView != declaring;
+          if (overriddenView || !declaring.isInstance(target)) {
+            CachePlan plan = resolver.lookupPlanForMethod(method, proxyClass);
+            if (plan != null) {
+              return dispatch(
+                invocation,
+                plan,
+                proxy,
+                specificView != null ? specificView : declaring,
+                arguments(invocation)
+              );
+            }
           }
         }
       }
@@ -226,15 +226,16 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * one the interface lookup returns and the refresh bypass keeps its identity check.
    */
   private ResolvedInvocation resolveProxyPlan(MethodInvocation invocation, Method method, @Nullable Object target) {
+    Class<?> declaring = method.getDeclaringClass();
     Object proxy = invocation instanceof ProxyMethodInvocation pm ? pm.getProxy() : null;
 
     Object unwrapped = ProxySupport.unwrap(target, method);
-    if (!method.getDeclaringClass().isInstance(unwrapped) && method.getDeclaringClass().isInstance(proxy)) {
+    if (!declaring.isInstance(unwrapped) && declaring.isInstance(proxy)) {
       // Only the proxy exposes the declaring view; keep it as the reflective refresh target.
       unwrapped = proxy;
     }
 
-    Class<?> targetClass = ProxySupport.targetClass(unwrapped, method.getDeclaringClass());
+    Class<?> targetClass = ProxySupport.targetClass(unwrapped, declaring);
     CachePlan plan = resolver.lookupPlanForMethod(
       method,
       unwrapped != null && targetClass.isInterface() && Proxy.isProxyClass(unwrapped.getClass())
@@ -244,7 +245,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     if (plan == null && proxy != null) {
       plan = resolver.lookupPlanForMethod(method, proxy.getClass());
       if (plan != null && proxy instanceof Advised advised) {
-        Class<?> view = ProxySupport.mostSpecificInterface(advised.getProxiedInterfaces(), method.getDeclaringClass());
+        Class<?> view = ProxySupport.mostSpecificInterface(advised.getProxiedInterfaces(), declaring);
         if (view != null) {
           targetClass = view;
           // The plan came from the proxy's table, so the view it describes is the receiver the

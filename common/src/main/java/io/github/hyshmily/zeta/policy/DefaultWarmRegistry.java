@@ -156,11 +156,6 @@ public final class DefaultWarmRegistry implements WarmRegistry {
       if (loader == null && prewarm == null && keepWarm == null) {
         throw new IllegalStateException("namespace '" + name + "' declares neither a loader nor a trigger");
       }
-      if (!raw && loader != null) {
-        // A typed loader is reverse-decoded through its single argument's scalar type; rejecting an
-        // unsupported key type here names the declaration instead of failing on the first warm key.
-        KeyEncoding.ScalarType.require(keyType);
-      }
       KeyEncoding encoding = keys.encodingOf(name);
       CacheLoader<String, Object> adapted =
         loader == null

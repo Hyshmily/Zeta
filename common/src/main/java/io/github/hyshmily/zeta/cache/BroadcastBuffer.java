@@ -499,13 +499,11 @@ public class BroadcastBuffer implements DisposableBean {
       if (pendingSizeApprox.get() == 0L) {
         return;
       }
-      ScheduledFuture<?> current = scheduledFlush;
-      if (keepsArmedFlush(current, immediate)) {
+      if (keepsArmedFlush(scheduledFlush, immediate)) {
         return;
       }
-      if (current != null && !current.isDone()) {
-        cancelScheduledFlush();
-      }
+      // Clears the field even for a fired task, where cancel(false) is a no-op.
+      cancelScheduledFlush();
       scheduledFlush = scheduler.schedule(this::flush, immediate ? 0L : flushDelayMs, TimeUnit.MILLISECONDS);
     }
   }

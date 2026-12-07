@@ -1,44 +1,56 @@
-[← Back to Home](../README.md) · [← Configuration reference](CONFIG.md)
+[← Back to Home](../README.md) · [← Configuration Reference](CONFIG.md)
 
-# Monitoring
+# Zeta Monitoring Guide
 
-Zeta offers two complementary observability surfaces:
+Zeta provides two complementary observability capabilities:
 
-- **Spring Boot Actuator diagnostic endpoints**: for live troubleshooting — the Top-K ranking, cluster health, hash-ring routing and a Worker's per-rule hit details.
-- **Micrometer meters**: for Prometheus / Grafana dashboards and alerting rules.
+- **Spring Boot Actuator Diagnostic Endpoints**: Ideal for real-time troubleshooting of Top-K keys, cluster health, hash ring routing, and Worker rule hit details.
+- **Micrometer Metrics**: Ideal for integrating with Prometheus / Grafana to build dashboards and alerting rules.
+
+## Table of Contents
+
+- [1. Endpoint Exposure and Health Probes](#1-endpoint-exposure-and-health-probes)
+- [2. Application Runtime Diagnostics: `/actuator/hotkey`](#2-application-runtime-diagnostics-actuatorhotkey)
+- [3. Hash Ring Inspection: `/actuator/hotkeyring`](#3-hash-ring-inspection-actuatorhotkeyring)
+- [4. Worker Detection Diagnostics: `/actuator/hotkey-worker`](#4-worker-detection-diagnostics-actuatorhotkey-worker)
+- [5. Micrometer Metrics Reference](#5-micrometer-metrics-reference)
 
 ---
 
-## 1. Endpoint exposure and health probes
+## 1. Endpoint Exposure and Health Probes
 
 ### Prerequisites
 
-- **Endpoints**: add `spring-boot-starter-actuator`.
-- **Meters**: add `micrometer-core` plus the registry for your backend (e.g. `micrometer-registry-prometheus`). Without a `MeterRegistry` the Worker silently runs in meter-less mode instead of failing to start. The Worker image already ships `micrometer-registry-prometheus`, but its packaged configuration exposes `health` only — add `prometheus` to `management.endpoints.web.exposure.include` to scrape it (the bundled `worker/kubernetes.yaml` does).
+- **Endpoints**: Add `spring-boot-starter-actuator`.
+- **Metrics**: Add `micrometer-core` and a monitoring backend registry (such as `micrometer-registry-prometheus`). If no `MeterRegistry` is present in the environment, the Worker silently runs in metrics-free mode without affecting startup. The Worker image bundles `micrometer-registry-prometheus`, but its default packaged configuration only exposes `health`; add `prometheus` to `management.endpoints.web.exposure.include` to enable scraping (`worker/kubernetes.yaml` is already configured this way).
 
-Zeta's diagnostic endpoints are ordinary Actuator `@Endpoint` / `@WebEndpoint` beans, so they obey the whole `management.*` system (port, exposure whitelist, Spring Security roles).
+All Zeta diagnostic endpoints are standard Actuator `@Endpoint` / `@WebEndpoint` beans, uniformly governed by the `management.*` hierarchy (management port, exposure allowlist, and Spring Security access control).
 
-### Example exposure configuration
+### Exposure Configuration Examples
+
+**App Process Configuration**:
 
 ```yaml
-# App process
 management:
+  server:
+    port: 8081 # Isolate the management port from the business port and expose it only to internal networks
   endpoints:
     web:
       exposure:
         include: health,hotkey,hotkeyring
-  endpoint:
-    hotkey:
-      roles: ADMIN                # only effective with Spring Security on the classpath
-    hotkeyring:
-      roles: ADMIN
+```
 
-# Worker process (the distribution exposes health only by default)
+**Worker Process Configuration** (the official distribution exposes only `health` by default):
+
+```yaml
 management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: health # Append prometheus,hotkeyworker as needed to scrape metrics or enable the detection view
+      # Optional: defaults to /actuator/hotkeyworker when unset; maps to /actuator/hotkey-worker when configured
+      # path-mapping:
+      #   hotkeyworker: hotkey-worker
   endpoint:
     health:
       probes:
@@ -48,58 +60,45 @@ management:
           include: livenessState,ping
         readiness:
           include: readinessState
-
-# To enable the read-only Worker detection view, change the include above to health,hotkeyworker
-# and add the mapping and roles below:
-# management:
-#   endpoints:
-#     web:
-#       path-mapping:
-#         hotkeyworker: hotkey-worker
-#   endpoint:
-#     hotkeyworker:
-#       roles: ADMIN
 ```
 
 > [!NOTE]
-> The endpoints return real business keys, traffic figures and topology addresses. Set
-> `zeta.monitor.redact-keys=true` to render keys as process-local tokens (`k#9f2c1ab7d4e0(len=13)`)
-> instead, and keep the endpoints on a separate management port or behind Spring Security
-> (`management.endpoint.hotkey.roles=ADMIN`).
+> By default, endpoints return actual business keys, traffic counts, and topology addresses. To conceal keys, set `zeta.monitor.redact-keys=true`, which renders keys as per-process HMAC tokens (e.g., `k#9f2c1ab7d4e0(len=13)`). Regardless of redaction, always protect these endpoints in production using a dedicated management port (`management.server.port` + internal network / NetworkPolicy isolation) or Spring Security (restricting roles via `EndpointRequest.to("hotkey", "hotkeyring", "hotkeyworker")` inside `SecurityFilterChain`). Note that Spring Boot Actuator does not support the `management.endpoint.<id>.roles` syntax.
 
-### The Worker's two probes
+### Worker Dual-Probe Design
 
-The Worker splits health checking into two clearly separated probes:
+The Worker splits health checks into two probes with distinct responsibilities:
 
-- **Liveness (`/actuator/health/liveness`)**: only `livenessState,ping`, deliberately with no external network dependency. A brief transport hiccup must not restart the container (a restart discards the in-memory sliding windows and raises the epoch). The official Docker image's `HEALTHCHECK` probes this path.
-- **Readiness (`/actuator/health/readiness`)**: reflects Spring context readiness. The gRPC stream port binds during context refresh, and a failed bind aborts startup, so a ready Worker can always accept streams. Kubernetes and load balancers should probe this path, not the aggregated `/actuator/health`.
+- **Liveness (`/actuator/health/liveness`)**: Includes only `livenessState,ping` and intentionally avoids checking external network dependencies, preventing transient transport jitter from triggering container restarts (which clear in-memory sliding windows and bump the Epoch). The official Docker image's `HEALTHCHECK` probes this path by default.
+- **Readiness (`/actuator/health/readiness`)**: Reflects Spring application context readiness. The gRPC stream port binds during context refresh and terminates startup if binding fails, so a ready Worker is guaranteed to be able to accept streams. Kubernetes orchestrators and load balancers should probe this path instead of the aggregated `/actuator/health`.
 
-### Endpoint overview
+### Endpoint Overview
 
-| Path                      | Method | Process | Registration condition                                              | Purpose                                                          | Related configuration                                                |
-| ------------------------- | ------ | ------- | ------------------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `/actuator/hotkey`        | `GET`  | App     | Actuator present (each sub-section appears per available component) | Live snapshot of detection, L1 cache, reporting, health and sync | [CONFIG §6](CONFIG.md#6-report-cadence-and-queues)                   |
-| `/actuator/hotkeyring`    | `GET`  | App     | `zeta.local.consistent-hashing.enabled=true` (default) + Actuator   | Hash-ring topology and single-key ownership                      | [CONFIG §8](CONFIG.md#8-worker-listener-heartbeat-and-the-hash-ring) |
-| `/actuator/hotkey-worker` | `GET`  | Worker  | Worker mode + Actuator + `hotkeyworker` exposed and path-mapped     | Rule summary, seat state and per-key window diagnostics          | [CONFIG §11](CONFIG.md#11-worker-detection-rules-and-cool-down)      |
+| Endpoint Path                                                     | Method | Process | Registration Condition                                                                                           | Core Purpose                                                        | Related Config                                                        |
+| ----------------------------------------------------------------- | ------ | ------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `/actuator/hotkey`                                                | `GET`  | App     | `zeta.worker.enabled=false` (default) + Actuator (sub-sections appear dynamically based on assembled components) | Real-time snapshot of detection, L1 cache, reporting, health, sync  | [CONFIG §6](CONFIG.md#6-reporting-cadence-and-queues)                 |
+| `/actuator/hotkeyring`                                            | `GET`  | App     | `zeta.worker.enabled=false` (default) + `zeta.local.consistent-hashing.enabled=true` (default) + Actuator        | Consistent hash ring topology query and per-key routing lookup      | [CONFIG §8](CONFIG.md#8-worker-listener-heartbeat-and-hash-ring)      |
+| `/actuator/hotkeyworker` (or mapped to `/actuator/hotkey-worker`) | `GET`  | Worker  | Worker mode + Actuator + explicit exposure of `hotkeyworker` (`path-mapping` optional)                           | Detection rule summary, seat status, and per-key window diagnostics | [CONFIG §11](CONFIG.md#11-worker-hotspot-detection-rules-and-cooling) |
 
 ---
 
-## 2. Application runtime diagnostics: `/actuator/hotkey`
+## 2. Application Runtime Diagnostics: `/actuator/hotkey`
 
-Call this endpoint first when a production key turns unexpectedly hot or cold, reports back up, or reads return stale data.
+Start here when troubleshooting unexpected hot/cool key transitions, reporting backlogs, or stale cache reads in production.
 
-### 2.1 Common queries
+### 2.1 Common Query Commands
 
 ```bash
+# Replace with the actual App management port (avoid colliding with Worker's 8080 during co-located debugging)
 APP=http://localhost:8080
 
-# full diagnostic snapshot (topK returns at most 100 entries by default)
+# Fetch full diagnostic snapshot (topK returns up to 100 entries by default)
 curl -s "$APP/actuator/hotkey" | jq
 
-# limit the TopK entries (valid range 1..1000; below 1 returns 400 Bad Request)
+# Specify the number of TopK entries to return (default 100, cap 1000; values > 1000 are silently clamped to 1000, values < 1 return 400 Bad Request)
 curl -s "$APP/actuator/hotkey?limit=20" | jq
 
-# extract the fields worth alerting on
+# Extract only core alerting fields
 curl -s "$APP/actuator/hotkey" | jq '{
   health: .worker.health,
   heartbeatAgeMs: .worker.msSinceLastAnyHeartbeat,
@@ -109,136 +108,138 @@ curl -s "$APP/actuator/hotkey" | jq '{
 }'
 ```
 
-### 2.2 Example response
+### 2.2 Response Example
 
-The structure below assumes every plane is enabled; a disabled component's section or field is omitted (see §2.4).
+The following shows the complete response structure when all planes are enabled. Sections or fields belonging to disabled components are automatically omitted (see §2.4).
 
 ```jsonc
 {
-  "instanceId": "a1b2c3d4", // zeta.local.instance-id (or its derived value)
-  "nodeId": 412, // 10-bit dataVersion node id (0..1023)
-  "jvmId": 7263819201938475, // process-wide random JVM identifier
+  "instanceId": "a1b2c3d4", // zeta.local.instance-id (or its auto-derived value)
+  "nodeId": 412, // 10-bit dataVersion node ID (0..1023)
+  "jvmId": 7263819201938475, // Process-level random JVM identifier
   "local": {
-    "topK": [{ "key": "cache:shop:17", "count": 1523 }], // local HeavyKeeper ranking; a token when zeta.monitor.redact-keys=true
+    "topK": [{ "key": "cache:shop:17", "count": 1523 }], // Local HeavyKeeper ranking; redacted token when redact-keys=true
     "totalRequests": 158392,
-    "cacheSize": 87, // estimated L1 entry count
-    "inFlightSize": 3, // loads currently executing
+    "cacheSize": 87, // Estimated L1 cache entry count
+    "inFlightSize": 3, // Number of origin loaders currently in flight
     "reportQueueDepth": 0,
     "reportQueueFullCount": 0,
     "reportPublishFailedCount": 0,
-    "reportPendingKeys": 0, // keys buffered in the shared access counter
+    "reportPendingKeys": 0, // Keys buffered in the shared access counter awaiting reporting
     "refreshPoolAvailable": 16,
     "versionClockSkewMillis": 12,
   },
   "worker": {
     "health": "healthy",
-    "msSinceLastAnyHeartbeat": 1234, // -1 means no heartbeat since startup
+    "msSinceLastAnyHeartbeat": 420, // -1 indicates no heartbeat has been received since startup
     "foreignAppDrops": 0,
-    "lastForeignApp": "appB", // present only after a cross-tenant drop
+    "lastForeignApp": "appB", // Appears only after a cross-tenant drop occurs
     "coolDispatchRejections": 0,
   },
   "sync": {
     "foreignAppDrops": 0,
-    "lastForeignApp": "appB", // present only after a cross-tenant drop
+    "lastForeignApp": "appB", // Appears only after a cross-tenant drop occurs
     "dispatchRejections": 0,
     "nodeIdCollisions": 0,
   },
 }
 ```
 
-### 2.3 Field reference
+### 2.3 Field Reference
 
-**Instance identity**
+**Instance Identity**
 
-| Field        | Meaning                                                                                                   | Related configuration                            |
-| ------------ | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `instanceId` | Instance identity used for session naming and version-stamp derivation; follows `zeta.local.instance-id`. | [§1](CONFIG.md#1-deployment-and-tenant-identity) |
-| `nodeId`     | 10-bit `dataVersion` node identifier (`0..1023`), explicit or CRC32-derived from `instanceId`.            | [§1](CONFIG.md#1-deployment-and-tenant-identity) |
-| `jvmId`      | Process-wide random identifier, regenerated on every restart.                                             | —                                                |
+| Field        | Description                                                                                                  | Related Config                                   |
+| ------------ | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------ |
+| `instanceId` | Instance identifier used for session naming and version-stamp derivation; reflects `zeta.local.instance-id`. | [§1](CONFIG.md#1-deployment-and-tenant-identity) |
+| `nodeId`     | 10-bit `dataVersion` node identifier (`0..1023`), explicitly configured or derived from `instanceId`.        | [§1](CONFIG.md#1-deployment-and-tenant-identity) |
+| `jvmId`      | Process-level random identifier, regenerated on every restart.                                               | —                                                |
 
-**`local`: local detection, cache and loading**
+**`local`: Local Detection, Cache, and Origin Loading**
 
-| Field           | Meaning                                                                                                            | Related configuration                                      |
-| --------------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
-| `topK[]`        | Current local hot-key ranking (descending by count), each entry `{"key": ..., "count": ...}`, bounded by `?limit`. | [§2](CONFIG.md#2-local-hot-key-detection-heavykeeper-topk) |
-| `totalRequests` | Decay-adjusted local tracked access volume; it falls as traffic falls, so it is **not** a monotonic total.         | [§2](CONFIG.md#2-local-hot-key-detection-heavykeeper-topk) |
-| `cacheSize`     | Estimated entry count of the single L1 Caffeine table.                                                             | [§3](CONFIG.md#3-l1-cache-ttl-and-background-warming)      |
-| `inFlightSize`  | Number of loaders currently executing (not the SingleFlight table's capacity).                                     | [§4](CONFIG.md#4-source-loading-executors-and-refresh)     |
+| Field           | Description                                                                                                                    | Related Config                                             |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| `topK[]`        | Current local hotspot ranking (sorted descending by frequency); each item is `{"key": ..., "count": ...}`, capped by `?limit`. | [§2](CONFIG.md#2-local-hotspot-detection-heavykeeper-topk) |
+| `totalRequests` | Decay-adjusted local tracked access count; decreases as traffic subsides and is **not** a monotonic cumulative counter.        | [§2](CONFIG.md#2-local-hotspot-detection-heavykeeper-topk) |
+| `cacheSize`     | Estimated entry count in the single L1 Caffeine table.                                                                         | [§3](CONFIG.md#3-l1-cache-ttl-and-background-warming)      |
+| `inFlightSize`  | Number of origin loaders currently executing (note: not the total capacity of the SingleFlight deduplication table).           | [§4](CONFIG.md#4-origin-loading-thread-pools-and-refresh)  |
 
-**`local`: reporting pipeline**
+**`local`: Reporting Pipeline**
 
-| Field                      | Meaning                                                                                                                                          | Related configuration                       |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------- |
-| `reportQueueDepth`         | Batches waiting to be sent in the report dispatch queue; a steady climb means production outpaces sending.                                       | [§6](CONFIG.md#6-report-cadence-and-queues) |
-| `reportQueueFullCount`     | Cumulative batches the dispatcher did not accept (enqueue timeout, persistent fullness, shutdown withdrawal, or a failed health probe).          | [§6](CONFIG.md#6-report-cadence-and-queues) |
-| `reportPublishFailedCount` | Cumulative batches whose transport send threw (network error, timeout). If the queue has room but this climbs, the bottleneck is the connection. | [§6](CONFIG.md#6-report-cadence-and-queues) |
-| `reportPendingKeys`        | Keys currently buffered in the shared access counter, waiting for the next tide.                                                                 | [§6](CONFIG.md#6-report-cadence-and-queues) |
+| Field                      | Description                                                                                                                                                                                                                                                                                                                                                           | Related Config                                 |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `reportQueueDepth`         | Number of batches waiting to be sent in the report dispatch queue; steady growth indicates sending is falling behind production.                                                                                                                                                                                                                                      | [§6](CONFIG.md#6-reporting-cadence-and-queues) |
+| `reportQueueFullCount`     | Cumulative batches not accepted by the dispatcher (including enqueue timeouts, sustained queue saturation, shutdown withdrawals, or failed health probes).                                                                                                                                                                                                            | [§6](CONFIG.md#6-reporting-cadence-and-queues) |
+| `reportPublishFailedCount` | Cumulative batches where `ReportSink.publish(...)` returned `false` (disconnected or missing link, closed flow-control/backpressure window, oversized frame, or transport-caught runtime failure), rather than thrown exceptions in `KeyReporterImpl`. Rising counts with queue headroom point to link/backpressure or frame-size issues rather than the local queue. | [§6](CONFIG.md#6-reporting-cadence-and-queues) |
+| `reportPendingKeys`        | Number of keys currently buffered in the shared access counter waiting for the next periodic flush.                                                                                                                                                                                                                                                                   | [§6](CONFIG.md#6-reporting-cadence-and-queues) |
 
-**`local`: refresh and clock skew**
+**`local`: Refresh and Clock Skew**
 
-| Field                    | Meaning                                                                                                                                                                                      | Related configuration                                  |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `refreshPoolAvailable`   | Permits currently available to the background refresh limiter; `0` means soft-expiry refreshes are queueing.                                                                                 | [§4](CONFIG.md#4-source-loading-executors-and-refresh) |
-| `versionClockSkewMillis` | How far the latest known version stamp (the local clock, or an observed peer stamp including a refused outlier) leads local physical time; sustained growth means clock drift between nodes. | [§1](CONFIG.md#1-deployment-and-tenant-identity)       |
+| Field                    | Description                                                                                                                                                                                                                                                                     | Related Config                                            |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `refreshPoolAvailable`   | Currently available permits in the background refresh rate limiter; dropping to `0` means soft-expiry refreshes are queuing.                                                                                                                                                    | [§4](CONFIG.md#4-origin-loading-thread-pools-and-refresh) |
+| `versionClockSkewMillis` | Milliseconds by which the latest known version stamp (local clock or observed peer stamp, including out-of-bounds rejected outliers retained for a 60 s window via `REFUSED_PEER_RETENTION_MS`) leads local physical time; sustained growth indicates clock drift across nodes. | [§1](CONFIG.md#1-deployment-and-tenant-identity)          |
 
-**`worker`: cluster health and decision isolation**
+**`worker`: Cluster Health and Decision Isolation**
 
-| Field                     | Meaning                                                                                                                                                                                                         | Related configuration                                         |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `health`                  | `healthy` when the heartbeat view meets `min-alive-workers`, otherwise `unhealthy`.                                                                                                                             | [§8](CONFIG.md#8-worker-listener-heartbeat-and-the-hash-ring) |
-| `msSinceLastAnyHeartbeat` | Milliseconds since the last heartbeat from any Worker; `-1` when none has ever arrived.                                                                                                                         | [§8](CONFIG.md#8-worker-listener-heartbeat-and-the-hash-ring) |
-| `foreignAppDrops`         | Cumulative `TAG_DECISION` and `TAG_HOT_SNAPSHOT` frames dropped because the `appName` carried inside the binary frame did not match this application's tenant.                                                    | [§8](CONFIG.md#8-worker-listener-heartbeat-and-the-hash-ring) |
-| `lastForeignApp`          | The most recently blocked foreign `appName` (only present after a drop).                                                                                                                                        | [§8](CONFIG.md#8-worker-listener-heartbeat-and-the-hash-ring) |
-| `coolDispatchRejections`  | COOL decisions refused by the ordered dispatcher (per-key queue full or closed). A refused COOL runs inline on the consumer thread, so nothing is lost, but sustained growth means the dispatcher is saturated. | [§8](CONFIG.md#8-worker-listener-heartbeat-and-the-hash-ring) |
+| Field                     | Description                                                                                                                                                                                                                                                                                                                                   | Related Config                                            |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `health`                  | `healthy` when the heartbeat view meets the `min-alive-workers` threshold; otherwise `unhealthy`.                                                                                                                                                                                                                                             | [§8](CONFIG.md#8-worker-listener-heartbeat-and-hash-ring) |
+| `msSinceLastAnyHeartbeat` | Milliseconds elapsed since the most recent heartbeat from any Worker; `-1` if none has ever been received.                                                                                                                                                                                                                                    | [§8](CONFIG.md#8-worker-listener-heartbeat-and-hash-ring) |
+| `foreignAppDrops`         | Cumulative count of hotspot decision (`TAG_DECISION`) and `HOT` snapshot (`TAG_HOT_SNAPSHOT`) frames dropped because the binary frame's `appName` did not match this tenant.                                                                                                                                                                  | [§8](CONFIG.md#8-worker-listener-heartbeat-and-hash-ring) |
+| `lastForeignApp`          | Most recently intercepted foreign `appName` (returned only if at least one drop has occurred).                                                                                                                                                                                                                                                | [§8](CONFIG.md#8-worker-listener-heartbeat-and-hash-ring) |
+| `coolDispatchRejections`  | COOL decisions rejected by the ordered dispatcher (per-key queue full or closed). Rejected COOLs fall back inline on the consumer thread to revoke the lease and cancel keep-warm without invoking `HotKeyHandler.onCool` or `HotKeyListener.onCool`, while refused `HOT` decisions are dropped; steady growth signals dispatcher saturation. | [§8](CONFIG.md#8-worker-listener-heartbeat-and-hash-ring) |
 
-**`sync`: multi-node sync diagnostics**
+**`sync`: Multi-Node Sync Diagnostics**
 
-| Field                | Meaning                                                                                                                                                     | Related configuration                   |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
-| `foreignAppDrops`    | Cumulative sync messages dropped because `appName` did not match.                                                                                           | [§9](CONFIG.md#9-multi-node-cache-sync) |
-| `lastForeignApp`     | The most recent foreign sync sender's `appName` (only present after a drop).                                                                                | [§9](CONFIG.md#9-multi-node-cache-sync) |
-| `dispatchRejections` | Sync messages the ordered dispatcher refused and the consumer thread settled without hooks; sustained growth means the sync dispatcher is saturated.        | [§9](CONFIG.md#9-multi-node-cache-sync) |
-| `nodeIdCollisions`   | Inbound messages from a peer that shares this instance's `dataVersion` node id; sustained growth means `zeta.local.node-id` needs an explicit unique value. | [§9](CONFIG.md#9-multi-node-cache-sync) |
+| Field                | Description                                                                                                                                                                                                                                                                                                                                                             | Related Config                                                                                        |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `foreignAppDrops`    | Cumulative count of sync messages dropped due to `appName` mismatch.                                                                                                                                                                                                                                                                                                    | [§9](CONFIG.md#9-multi-node-cache-synchronization)                                                    |
+| `lastForeignApp`     | Most recent foreign sync sender's `appName` (returned only if at least one drop has occurred).                                                                                                                                                                                                                                                                          | [§9](CONFIG.md#9-multi-node-cache-synchronization)                                                    |
+| `dispatchRejections` | Sync messages rejected by the ordered dispatcher and executed as an inline local invalidation/clear fallback without firing `SyncHook` on the consumer thread; steady growth indicates sync dispatcher saturation.                                                                                                                                                      | [§9](CONFIG.md#9-multi-node-cache-synchronization)                                                    |
+| `nodeIdCollisions`   | Inbound peer messages sharing the same `dataVersion` node ID as this instance. In-memory self-heal runs unconditionally on collision (even when `zeta.local.node-id` is pinned, re-colliding across restarts); persistence to `state-dir` engages only when `node-id` is unset AND `instance-id` is explicitly configured (auto-detected `instance-id` never persists). | [§1](CONFIG.md#1-deployment-and-tenant-identity) / [§9](CONFIG.md#9-multi-node-cache-synchronization) |
 
-### 2.4 When each field appears
+### 2.4 Conditional Visibility
 
-| Field / section                                                              | Present when                                                                              |
-| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `local`                                                                      | At least one App-side component exists (a Worker-only process never returns it)           |
-| `local.topK`, `local.totalRequests`                                          | The App-side HeavyKeeper is enabled (`zeta.worker.enabled=false`)                         |
-| `local.cacheSize` / `local.inFlightSize`                                     | The L1 cache / SingleFlight is wired                                                      |
-| `local.reportQueueDepth`, `reportQueueFullCount`, `reportPublishFailedCount` | The reporter is wired (`zeta.report.enabled=true` + the gRPC transport + not Worker mode) |
-| `local.reportPendingKeys`                                                    | A shared access counter exists (otherwise the reporter's own count is read)               |
-| `local.refreshPoolAvailable`                                                 | The background refresher is wired                                                         |
-| `worker.health`, `worker.msSinceLastAnyHeartbeat`                            | `HealthView` exists (always on the App side)                                              |
-| `worker.foreignAppDrops`, `lastForeignApp`, `coolDispatchRejections`         | `zeta.worker-listener.enabled=true`                                                       |
-| `sync.*`                                                                     | `zeta.sync.enabled=true` and the sync listener is wired                                   |
+| Field / Section                                                              | Visibility Condition                                                                                                                |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `local`                                                                      | At least one App-side component producing a `local.*` field is present (endpoint is not registered when `zeta.worker.enabled=true`) |
+| `local.topK`, `local.totalRequests`                                          | App-side HeavyKeeper is enabled (`zeta.worker.enabled=false`)                                                                       |
+| `local.cacheSize` / `local.inFlightSize`                                     | L1 cache / SingleFlight is assembled                                                                                                |
+| `local.reportQueueDepth`, `reportQueueFullCount`, `reportPublishFailedCount` | Reporter is assembled (`zeta.report.enabled=true` + gRPC transport module + non-Worker mode) and its dispatcher has started         |
+| `local.reportPendingKeys`                                                    | Shared access counter is present (falls back to the reporter's own count when absent)                                               |
+| `local.refreshPoolAvailable`                                                 | Background refresher is assembled                                                                                                   |
+| `local.versionClockSkewMillis`                                               | `StampClock` is assembled (present by default in non-Worker facade contexts)                                                        |
+| `worker.health`, `worker.msSinceLastAnyHeartbeat`                            | `HealthView` is present (always present on the App side)                                                                            |
+| `worker.foreignAppDrops`, `lastForeignApp`, `coolDispatchRejections`         | `zeta.worker-listener.enabled=true`                                                                                                 |
+| `sync.*`                                                                     | `zeta.sync.enabled=true` and sync listener is assembled                                                                             |
 
 ---
 
-## 3. Hash-ring inspection: `/actuator/hotkeyring`
+## 3. Hash Ring Inspection: `/actuator/hotkeyring`
 
-Use this endpoint when you suspect a key is being reported to the wrong Worker, routing did not refresh after a Worker restart, or the `min-alive-workers` degradation fired.
+Use this endpoint to inspect the live hash ring whenever you suspect a key is being reported to the wrong Worker, routing did not refresh after a Worker restart, or `min-alive-workers` degradation was triggered.
 
-Before answering, the endpoint reconciles the ring against `HealthView`, so the effect of removing a failed node is visible without generating traffic.
+Before responding, the endpoint proactively rebuilds the hash ring from `HealthView`, allowing you to observe failover eviction directly without generating synthetic traffic.
 
-- **Switch**: controlled by `zeta.local.consistent-hashing.enabled` (default `true`), which affects only the endpoint, never actual routing.
-- **Error statuses**:
-  - When the report plane (and therefore the ring) is not wired, the endpoint returns **HTTP 503 Service Unavailable** with an empty body object `{}`.
-  - A single-key lookup whose path segment is empty or blank returns **HTTP 400 Bad Request**.
+- **Toggle Behavior**: Controlled by `zeta.local.consistent-hashing.enabled` (default `true`). Affects only the endpoint itself, not actual routing.
+- **Redacted Keys**: When `zeta.monitor.redact-keys=true` is enabled, `/actuator/hotkeyring/{key}` redacts the echoed `key` field in the response as an HMAC token while still routing on the raw key from the request path.
+- **Error Status Codes**:
+  - Returns **HTTP 503 Service Unavailable** (with an empty JSON object `{}`) if the reporting plane (and hash ring) is not assembled.
+  - Returns **HTTP 400 Bad Request** if the key path segment in a per-key routing query is empty or blank.
 
-### Request and response examples
+### Request and Response Examples
 
 ```bash
 APP=http://localhost:8080
 
-# 1. list the active Worker topology
+# 1. View the current active Worker topology list
 curl -s "$APP/actuator/hotkeyring" | jq
 
-# 2. ask which Worker owns a key
+# 2. Query the Worker node owning a specific key
 curl -s "$APP/actuator/hotkeyring/cache:shop:17" | jq
 
-# 3. a key containing '/' is simply appended as further path segments
+# 3. Keys containing '/' can be appended directly as subsequent path segments
 curl -s "$APP/actuator/hotkeyring/api/v1/product:42" | jq
 ```
 
@@ -250,7 +251,7 @@ Topology response:
 }
 ```
 
-Single-key response (`nodeId` is `null` when no Worker is alive):
+Per-key routing response (`nodeId` is `null` when no live Workers are available):
 
 ```json
 {
@@ -261,14 +262,15 @@ Single-key response (`nodeId` is `null` when no Worker is alive):
 
 ---
 
-## 4. Worker detection diagnostics: `/actuator/hotkey-worker`
+## 4. Worker Detection Diagnostics: `/actuator/hotkey-worker`
 
-This endpoint is a **read-only view**. In a Worker it only answers after `hotkeyworker` is added to the exposure include and a `path-mapping` is configured.
+This endpoint is a **read-only view**. Add `hotkeyworker` to `management.endpoints.web.exposure.include` in the Worker process to enable it (accessible at `/actuator/hotkeyworker` by default, or `/actuator/hotkey-worker` when `path-mapping` is configured per §1).
 
-### 4.1 Global detection summary
+### 4.1 Global Detection Summary
 
 ```bash
 WORKER=http://worker:8080
+# Use /actuator/hotkeyworker if path-mapping is not configured
 curl -s "$WORKER/actuator/hotkey-worker" | jq
 ```
 
@@ -299,17 +301,18 @@ curl -s "$WORKER/actuator/hotkey-worker" | jq
 }
 ```
 
-| Field                     | Diagnostic meaning                                                                                                                     |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `detection.window`        | The window actually in force and the aligned slice count, not the raw configured values.                                               |
-| `detection.rulesHash`     | Fingerprint of the effective rule text; compare it across Workers to confirm they judge traffic identically.                           |
-| `detection.minHotCount`   | Promotion floor for the default and non-`exact` rules (an `exact` rule uses its own direct index and is checked before the floor).     |
-| `hot.active` / `rejected` | Current HOT seats and the refusals at capacity; `active` near the limit with `rejected` climbing means raising `max-active-hot-keys`.  |
-| `cooling.scheduled`       | Checks currently linked in the cool-down wheels; normally close to `hot.active`, and far above it means cooling consumption lags.      |
-| `rules[].effectiveHotQps` | The effective QPS derived back from the window count against the window in force (rounding may differ from the configured value by 1). |
-| `rules[].matches`         | Reports whose window sum reached this rule's `hotCount`.                                                                               |
+| Field                                     | Diagnostic Meaning                                                                                                                                  |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `detection.window`                        | Actual effective window duration and aligned bucket count (rather than raw configured values).                                                      |
+| `detection.rulesHash`                     | Fingerprint of the active rule definitions; useful for quickly verifying rule consistency across multiple Workers.                                  |
+| `detection.minHotCount`                   | Lower promotion bound for default and non-`exact` rules (`exact` rules use an independent direct-lookup index evaluated before this bound).         |
+| `hot.active` / `rejected`                 | Current active HOT seats and rejections due to full capacity; if `active` hovers near the cap while `rejected` climbs, raise `max-active-hot-keys`. |
+| `cooling.scheduled`                       | Check tasks currently scheduled in the cooling timing wheel; normally tracks close to `hot.active`—a noticeably higher value signals cooling lag.   |
+| `rules[].effectiveHotQps`                 | Effective QPS back-calculated from the window count threshold and effective window (may differ from the configured value by 1 due to rounding).     |
+| `rules[].matches`                         | Cumulative report evaluations whose window sum met this rule's `hotCount`.                                                                          |
+| `rules[].promotions` / `aborts` / `cools` | Cumulative HOT promotions, aborted promotions whose seat was returned because no App received the decision, and completed cools for this rule.      |
 
-### 4.2 Single-key window state
+### 4.2 Per-Key Window State
 
 ```bash
 curl -s "$WORKER/actuator/hotkey-worker?key=user:42" | jq
@@ -328,36 +331,35 @@ curl -s "$WORKER/actuator/hotkey-worker?key=user:42" | jq
 }
 ```
 
-- **Redacted key**: with `zeta.monitor.redact-keys=true` the echoed `key` is a token; the lookup
-  still uses the key from the request.
-- **Non-hot key**: when `hot` is `false`, `promotedForMs`, `belowForMs`, `nextCheckInMs` and `promotedVersion` are all `null`.
-- **Why two time fields**: `promotedForMs` means "hot for this long" under either strategy; `belowForMs` is set only under `COOL_FOR_LOW_QPS` while the window is actually below the cool band, and is always `null` under `COOL_FOR_EXPIRE`.
-- **A negative `nextCheckInMs`**: the check is due but not yet consumed by a wheel (or is waiting for the repair sweep). It reads as "overdue by this much" and is not an error.
+- **Redacted Keys**: When `zeta.monitor.redact-keys=true` is enabled, the echoed `key` in the response is a redacted token, while the lookup still uses the raw key supplied in the query parameter.
+- **Non-Hot Keys**: When `hot` is `false`, `promotedForMs`, `belowForMs`, `nextCheckInMs`, and `promotedVersion` are all `null`.
+- **Dual Time Fields**: `promotedForMs` indicates "milliseconds spent continuously HOT" under both cooling policies; `belowForMs` is populated only under `COOL_FOR_LOW_QPS` when the current window is below the cooling band, and is always `null` under `COOL_FOR_EXPIRE`.
+- **Negative `nextCheckInMs`**: Indicates the cooling check is past due and awaiting timing-wheel consumption (or repair-scan takeover). It represents an intuitive "overdue duration" rather than an error.
 
 ---
 
-## 5. Micrometer meter reference
+## 5. Micrometer Metrics Reference
 
-Meters are registered per module:
+Metrics are registered per module:
 
-- **common module (`ZetaMicrometerAutoConfiguration`)**: in non-Worker mode it registers the App-side meters, the L1 Caffeine meters and the decision-listener counters.
-- **worker module (`WorkerAutoConfiguration`)**: registers every Worker detection meter.
-- **Exception**: `zeta.worker.alive` is registered by the common module from `HealthView`, so cluster liveness is readable from the App side.
+- **`common` module (`ZetaMicrometerAutoConfiguration`)**: Registers App-side metrics, L1 Caffeine metrics, and decision listener counters in non-Worker mode.
+- **`worker` module (`WorkerAutoConfiguration`)**: Registers Worker detection, broadcast, and transport session (`zeta.worker.sessions.*`) metrics.
+- **Special Case**: `zeta.worker.alive` is registered by the `common` module from `HealthView`, making cluster liveness directly readable on the App side.
 
-Each meter is registered only when its component is wired, so a missing meter means that plane is not enabled in this process.
+Each metric is conditionally registered based on whether its backing component is assembled; a missing metric in scrape output indicates that the corresponding plane is not enabled in that process.
 
-### 5.1 Common queries and Prometheus mapping
+### 5.1 Common Queries and Prometheus Mapping
 
 ```bash
 APP=http://localhost:8080
 
-# list every zeta.* meter in the process
+# List all zeta.* metrics in the process
 curl -s "$APP/actuator/metrics" | jq -r '.names[] | select(startswith("zeta."))'
 
-# inspect one meter
+# Inspect a single metric
 curl -s "$APP/actuator/metrics/zeta.reporter.queue.depth" | jq '{name, measurements}'
 
-# inspect a tagged Caffeine L1 meter (note the cache.* prefix)
+# Inspect tagged Caffeine L1 metrics (note the cache.* prefix)
 curl -s "$APP/actuator/metrics/cache.gets?tag=cache:zeta.l1&tag=result:hit" | jq '.measurements'
 
 # Prometheus scrape format (requires micrometer-registry-prometheus)
@@ -365,87 +367,90 @@ curl -s "$APP/actuator/prometheus" | grep -E '^(zeta_|cache_)'
 ```
 
 > [!TIP]
-> In the Prometheus exposition format a dot `.` becomes an underscore `_`, and a Counter gets a `_total` suffix (e.g. `zeta.worker.decisions.hot` → `zeta_worker_decisions_hot_total`).
+> In Prometheus export format, dots `.` are automatically converted to underscores `_`; `Counter` / `FunctionCounter` metrics automatically receive a `_total` suffix (e.g., `zeta.worker.decisions.hot` → `zeta_worker_decisions_hot_total`), while **metrics whose names already end with `.total` do not get a duplicate suffix**; `Timer` metrics export as three series: `_seconds_count`, `_seconds_sum`, and `_seconds_max`.
 
-### 5.2 L1 cache (`cache.*`, tag `cache=zeta.l1`)
+### 5.2 L1 Cache (`cache.*`, Tag `cache=zeta.l1`)
 
-Zeta uses Micrometer's standard `cache.*` namespace rather than `zeta.l1.*`. Because L1 is a plain `Cache` loaded through SingleFlight, the `LoadingCache`-only `cache.load` and `cache.load.duration` meters are not registered. Zeta enables `recordStats()` by default; a custom `Cache` bean that replaces it without statistics exposes only `cache.size`.
+Follows Micrometer's standard `cache.*` namespace rather than `zeta.l1.*`. Because L1 is backed by a plain `Cache` (loaded via SingleFlight), `LoadingCache`-specific metrics `cache.load` and `cache.load.duration` are not registered. Zeta enables `recordStats()` by default; if you supply a custom Cache bean without stats enabled, only `cache.size` is exposed.
 
-| Meter                   | Type            | Tags                                 | Meaning                                                                             |
-| ----------------------- | --------------- | ------------------------------------ | ----------------------------------------------------------------------------------- |
-| `cache.gets`            | FunctionCounter | `cache=zeta.l1`, `result=hit`/`miss` | Reads by hit result                                                                 |
-| `cache.puts`            | FunctionCounter | `cache=zeta.l1`                      | Entries written                                                                     |
-| `cache.evictions`       | FunctionCounter | `cache=zeta.l1`                      | Evictions from capacity, expiry or reference collection (not explicit invalidation) |
-| `cache.eviction.weight` | FunctionCounter | `cache=zeta.l1`                      | Weight of evicted entries                                                           |
-| `cache.size`            | Gauge           | `cache=zeta.l1`                      | Current estimated entry count                                                       |
+| Metric Name             | Type            | Tags                                 | Description                                                                                                                                                                                                                        |
+| ----------------------- | --------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cache.gets`            | FunctionCounter | `cache=zeta.l1`, `result=hit`/`miss` | Read count partitioned by hit/miss result                                                                                                                                                                                          |
+| `cache.puts`            | FunctionCounter | `cache=zeta.l1`                      | Micrometer binds `cache.puts` to Caffeine's `CacheStats.loadCount()`, which stays `0` on `zeta.l1` because all writes enter via `asMap().compute(...)` (`SingleFlight`/`EntryMutations`) rather than Caffeine's `get(key, loader)` |
+| `cache.evictions`       | FunctionCounter | `cache=zeta.l1`                      | Evictions triggered by size, expiry, or reference collection (excludes explicit invalidation)                                                                                                                                      |
+| `cache.eviction.weight` | FunctionCounter | `cache=zeta.l1`                      | Total weight of evicted entries                                                                                                                                                                                                    |
+| `cache.size`            | Gauge           | `cache=zeta.l1`                      | Current estimated entry count                                                                                                                                                                                                      |
 
-### 5.3 Local detection, deduplication and the breaker
+### 5.3 Local Detection, Deduplication, and Circuit Breaking
 
-| Meter                                       | Type            | Tags         | Meaning                                                                 |
-| ------------------------------------------- | --------------- | ------------ | ----------------------------------------------------------------------- |
-| `zeta.topk.size`                            | Gauge           | `type=local` | Current local Top-K entry count                                         |
-| `zeta.topk.count`                           | Gauge           | `type=local` | Decay-adjusted local tracked volume (falls as traffic falls)            |
-| `zeta.expelled.queue.size`                  | Gauge           | —            | Backlog of keys expelled from the Top-K                                 |
-| `zeta.singleflight.inflight`                | Gauge           | —            | Loaders currently executing                                             |
-| `zeta.stall.source.degraded.stopped`        | Gauge           | —            | `1` while the breaker is open (loads fail fast, stale values preferred) |
-| `zeta.stall.source.degraded.timeouts.total` | FunctionCounter | —            | Leader loads that hit the per-load timeout                              |
+| Metric Name                                 | Type            | Tags         | Description                                                                                                                                     |
+| ------------------------------------------- | --------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.topk.size`                            | Gauge           | `type=local` | Current number of local Top-K entries                                                                                                           |
+| `zeta.topk.count`                           | Gauge           | `type=local` | Decay-adjusted local tracked access count (decreases as traffic subsides)                                                                       |
+| `zeta.expelled.queue.size`                  | Gauge           | —            | Backlog in the staging queue for keys evicted from Top-K                                                                                        |
+| `zeta.singleflight.inflight`                | Gauge           | —            | Current number of executing origin loaders                                                                                                      |
+| `zeta.stall.source.degraded.stopped`        | Gauge           | —            | `1` when **any per-prefix circuit breaker shard** is `OPEN` or `HALF_OPEN` (origin loads fail fast or throttle probes, preferring stale values) |
+| `zeta.stall.source.degraded.timeouts.total` | FunctionCounter | —            | Cumulative leader origin loads that triggered a single-load timeout                                                                             |
 
-### 5.4 Reporting and adaptive tuning
+### 5.4 Reporting and Adaptive Tuning
 
-| Meter                                      | Type            | Meaning                                                                                                                              |
-| ------------------------------------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `zeta.reporter.queue.depth`                | Gauge           | Batches waiting in the report dispatch queue (`-1` when the dispatcher is not started)                                               |
-| `zeta.reporter.queue.dropped.total`        | FunctionCounter | Cumulative batches dropped by a full queue, shutdown withdrawal or a failed health probe                                             |
-| `zeta.reporter.publish.failed.total`       | FunctionCounter | Cumulative batches whose transport publish threw                                                                                     |
-| `zeta.reporter.queue.expired.dead.total`   | FunctionCounter | Cumulative batches expired because their target Worker was gone                                                                      |
-| `zeta.reporter.queue.expired.stale.total`  | FunctionCounter | Cumulative batches expired after waiting more than 5 s in the queue                                                                  |
-| `zeta.reporter.pending.keys`               | Gauge           | Keys buffered in the shared access counter                                                                                           |
-| `zeta.reporter.feedloop.interval`          | Gauge           | Tuned base interval (ms); in `shadow` mode the suggested value (registered only when `tuning != off`)                                |
-| `zeta.reporter.feedloop.score`             | Gauge           | Tuner score in basis points (`10000` means exactly on the target batch size)                                                         |
-| `zeta.reporter.feedloop.batch`             | Gauge           | Projected keys per batch at the current interval                                                                                     |
-| `zeta.stall.broadcast.storm.stopped.total` | FunctionCounter | Refresh broadcasts lost to buffer saturation, a refusing send pool or a transport error                                              |
-| `zeta.sync.invalidate.dropped.total`       | FunctionCounter | `INVALIDATE`-family messages whose publisher failed or returned `false` (a refusing send pool falls back inline; messages, not keys) |
+| Metric Name                               | Type            | Description                                                                                                                                                                                                                                           |
+| ----------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.reporter.queue.depth`               | Gauge           | Batches currently waiting in the report dispatch queue (`-1` when not started)                                                                                                                                                                        |
+| `zeta.reporter.queue.dropped.total`       | FunctionCounter | Cumulative batches dropped due to full queue, shutdown withdrawal, or failed health probe                                                                                                                                                             |
+| `zeta.reporter.publish.failed.total`      | FunctionCounter | Cumulative batches where `ReportSink.publish(...)` returned `false` (disconnected or missing link, closed flow-control/backpressure window, oversized frame, or transport-caught runtime failure), rather than thrown exceptions in `KeyReporterImpl` |
+| `zeta.reporter.queue.expired.dead.total`  | FunctionCounter | Batches expired because the target Worker was dead                                                                                                                                                                                                    |
+| `zeta.reporter.queue.expired.stale.total` | FunctionCounter | Batches expired after lingering in the queue for more than 5 seconds                                                                                                                                                                                  |
+| `zeta.reporter.pending.keys`              | Gauge           | Keys buffered in the shared access counter awaiting reporting                                                                                                                                                                                         |
+| `zeta.reporter.feedloop.interval`         | Gauge           | Adaptive tuning base interval (ms); displays the recommended value in `shadow` mode (registered only when `tuning != off`)                                                                                                                            |
+| `zeta.reporter.feedloop.score`            | Gauge           | Tuning score in basis points (bp; `10000` means exact match to target batch size; registered only when `tuning != off`, reports `-1` before the first flush sample)                                                                                   |
+| `zeta.reporter.feedloop.batch`            | Gauge           | Projected key count per batch at the currently evaluated interval (registered only when `tuning != off`, reports `-1` before the first flush sample)                                                                                                  |
 
-### 5.5 Refresh, clock skew and multi-node sync
+### 5.5 Refresh, Clock Skew, Multi-Node Sync, and Decision Listener
 
-| Meter                                           | Type            | Meaning                                                                                                         |
-| ----------------------------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------- |
-| `zeta.expire.refresh.available`                 | Gauge           | Permits currently available to the background refresh limiter                                                   |
-| `zeta.version.clock.skew`                       | Gauge           | How far the latest known version stamp (including a refused peer outlier within 60 s) leads local physical time |
-| `zeta.sync.send.failed.total`                   | FunctionCounter | Cumulative sync-plane transport publish failures (monitor together with `zeta.sync.invalidate.dropped.total`)   |
-| `zeta.sync.dispatch.rejected.total`             | FunctionCounter | Messages the ordered sync dispatcher refused and the consumer thread settled                                    |
-| `zeta.sync.nodeid.collision.total`              | FunctionCounter | Inbound messages whose `dataVersion` node id collides with this node's                                          |
-| `zeta.worker.decision.cool.rejected.total`      | FunctionCounter | COOL decisions refused by the App dispatcher and run inline (registered when a `WorkerListener` exists)         |
-| `zeta.worker.decision.epoch.regress.skip.total` | FunctionCounter | Decisions skipped because the same `nodeId` reported a lower epoch (registered when a `WorkerListener` exists)  |
+| Metric Name                                     | Type            | Description                                                                                                                                                                              |
+| ----------------------------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.expire.refresh.available`                 | Gauge           | Currently available permits in the background refresh rate limiter                                                                                                                       |
+| `zeta.version.clock.skew`                       | Gauge           | Milliseconds by which the latest known version stamp (including out-of-bounds rejected peer stamps retained for a 60 s window via `REFUSED_PEER_RETENTION_MS`) leads local physical time |
+| `zeta.stall.broadcast.storm.stopped.total`      | FunctionCounter | `REFRESH` broadcasts lost due to pending-area saturation, sender thread-pool rejection, or transport errors                                                                              |
+| `zeta.sync.invalidate.dropped.total`            | FunctionCounter | `INVALIDATE`-family messages whose publish failed or returned `false` (sender pool rejections fall back to the calling thread; counted per message, not per key)                         |
+| `zeta.sync.send.failed.total`                   | FunctionCounter | Cumulative transport publish failures on the sync plane (monitor alongside `zeta.sync.invalidate.dropped.total`)                                                                         |
+| `zeta.sync.dispatch.rejected.total`             | FunctionCounter | Messages rejected by the ordered sync dispatcher and executed via consumer-thread fallback                                                                                               |
+| `zeta.sync.nodeid.collision.total`              | FunctionCounter | Inbound peer messages whose `dataVersion` node ID collided with this node                                                                                                                |
+| `zeta.worker.decision.cool.rejected.total`      | FunctionCounter | COOL decisions rejected by the App ordered dispatcher and revoked inline without hooks (registered when `WorkerListener` is present)                                                     |
+| `zeta.worker.decision.epoch.regress.skip.total` | FunctionCounter | Decisions skipped due to Epoch regression for the same `nodeId` (registered when `WorkerListener` is present)                                                                            |
 
-### 5.6 Worker detection and broadcast plane
+### 5.6 Worker Detection and Broadcast Plane
 
-| Meter                                                 | Type                         | Meaning                                                                                                                                                                                                     |
-| ----------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.worker.alive`                                   | Gauge                        | `1` when cluster heartbeats are healthy (read from the App side)                                                                                                                                            |
-| `zeta.worker.detector.keys`                           | Gauge                        | Keys currently holding a live sliding window                                                                                                                                                                |
-| `zeta.worker.detector.capacity.evictions`             | FunctionCounter              | Idle windows actually reclaimed by sampling at the `max-tracked-keys` cap                                                                                                                                   |
-| `zeta.worker.detector.capacity.rejections`            | FunctionCounter              | New-key admissions refused at the `max-tracked-keys` cap (open 50 ms saturation window, contended sampling pass, or empty pass)                                                                             |
-| `zeta.worker.hot.active`                              | Gauge                        | Keys currently holding a HOT seat                                                                                                                                                                           |
-| `zeta.worker.hot.capacity`                            | Gauge                        | HOT seat capacity (`detection.limits.max-active-hot-keys`)                                                                                                                                                  |
-| `zeta.worker.hot.rejected`                            | FunctionCounter              | Promotions refused because every seat was taken                                                                                                                                                             |
-| `zeta.worker.hot.aborted`                             | Counter                      | Promotions withdrawn because the HOT decision never reached an App (publish failure, no receiving session, queue saturation, expiry, shutdown; the seat was returned). A superseded HOT is not counted here |
-| `zeta.worker.decisions.hot` / `.cool`                 | Counter                      | HOT / COOL decisions at least one App session accepted                                                                                                                                                      |
-| `zeta.worker.decisions.undelivered`                   | Counter (tag `type`)         | Decisions the transport accepted for no session (no connected App, or every session queue full); the cluster's state did not change                                                                         |
-| `zeta.worker.decisions.dropped`                       | Counter (tag `type`)         | Decisions that entered delivery but never reached the transport (publish failure, full queue, drain error, shutdown)                                                                                        |
-| `zeta.worker.decisions.elided`                        | Counter (tag `type`)         | Decisions elided in memory because nothing would change (a 100 ms same-kind debounce or an accepted-version replay; a new COOL is never elided)                                                             |
-| `zeta.worker.decisions.superseded`                    | Counter (tag `type`)         | Older decisions displaced by a newer version, or dropped because the registry no longer holds that HOT promotion                                                                                            |
-| `zeta.worker.decisions.expired`                       | Counter (tag `type`)         | Decisions queued longer than `max-decision-age-ms` and dropped as expired                                                                                                                                   |
-| `zeta.worker.broadcast.hot.depth` / `.cool.depth`     | Gauge                        | Current depth of the pending HOT / COOL queues                                                                                                                                                              |
-| `zeta.worker.cooling.scheduled`                       | Gauge                        | Checks currently linked in the cool-down wheels                                                                                                                                                             |
-| `zeta.worker.cooling.lateness`                        | Timer                        | Processing delay of a wheel-fired due cool-down check                                                                                                                                                       |
-| `zeta.worker.cooling.recheck`                         | Counter                      | `LOW_QPS` re-checks whose window was still at or above the cool band (not counted for `EXPIRE`)                                                                                                             |
-| `zeta.worker.cooling.reason`                          | Counter (tag `reason`)       | Cool-downs by trigger, with two pre-registered series: `low_qps` and `expire`                                                                                                                               |
-| `zeta.worker.rule.matches` / `.promotions` / `.cools` | FunctionCounter (tag `rule`) | Per-rule matched reports, promotions and cool-downs (pre-registered once at startup from the immutable rule set)                                                                                            |
-| `zeta.worker.reports.epoch.dropped`                   | Counter                      | Report batches dropped by the incarnation fence                                                                                                                                                             |
-| `zeta.worker.reports.stale.dropped`                   | Counter                      | Report batches dropped by the optional staleness filter                                                                                                                                                     |
-| `zeta.worker.detection.disabled.dropped`              | Counter                      | Reports skipped while `detection.enabled=false`                                                                                                                                                             |
-| `zeta.worker.report.eval`                             | Timer                        | Per-batch evaluation latency (monotonic-nanosecond precision; an all-malformed batch never enters the pipeline and is not sampled)                                                                          |
-| `zeta.worker.sessions.active`                         | Gauge                        | App instances currently holding a live downlink session on this Worker                                                                                                                                      |
-| `zeta.worker.sessions.opened.total`                   | FunctionCounter              | Downlink sessions opened since this Worker started, including reconnects that displaced a predecessor                                                                                                        |
-| `zeta.worker.sessions.dropped.total`                  | FunctionCounter              | Frames dropped because a session's control or sync outbound queue was full or already closed                                                                                                                |
+> [!NOTE]
+> Except for `zeta.worker.alive` (registered on the **App side**), all other metrics in this section are exposed by the **Worker process**.
+
+| Metric Name                                           | Type                            | Description                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.worker.alive`                                   | Gauge                           | **(App-side metric)** `1` when cluster heartbeats are healthy; exposed by App-side `HealthView`                                                                                                                                                                                                          |
+| `zeta.worker.detector.keys`                           | Gauge                           | Number of keys currently holding active sliding windows                                                                                                                                                                                                                                                  |
+| `zeta.worker.detector.capacity.evictions`             | FunctionCounter                 | Idle windows actually reclaimed during sampling triggered at the `max-tracked-keys` limit                                                                                                                                                                                                                |
+| `zeta.worker.detector.capacity.rejections`            | FunctionCounter                 | New key admissions rejected at the `max-tracked-keys` limit (including rejections during the 50ms saturation window, failed sampling-lock contention, or sampling with no idle window reclaimed)                                                                                                         |
+| `zeta.worker.hot.active`                              | Gauge                           | Number of keys currently holding HOT seats                                                                                                                                                                                                                                                               |
+| `zeta.worker.hot.capacity`                            | Gauge                           | Total HOT seat capacity (`detection.limits.max-active-hot-keys`)                                                                                                                                                                                                                                         |
+| `zeta.worker.hot.rejected`                            | FunctionCounter                 | Promotions rejected because HOT seat capacity was full                                                                                                                                                                                                                                                   |
+| `zeta.worker.hot.aborted`                             | Counter                         | Promotions aborted because the HOT decision never reached any App (publish failure, no receiving sessions, full queue, expiry, shutdown; seat returned). Does not increment when superseded by a newer version                                                                                           |
+| `zeta.worker.decisions.hot` / `.cool`                 | Counter                         | HOT / COOL decisions received by at least one App session                                                                                                                                                                                                                                                |
+| `zeta.worker.decisions.undelivered`                   | Counter (tag `type=hot`/`cool`) | Decisions that reached the transport layer but were delivered to zero sessions (no connected Apps or all session queues full); cluster state unchanged                                                                                                                                                   |
+| `zeta.worker.decisions.dropped`                       | Counter (tag `type=hot`/`cool`) | Decisions submitted for delivery that failed to reach the transport layer (publish failure, full queue, drain error, or shutdown)                                                                                                                                                                        |
+| `zeta.worker.decisions.elided`                        | Counter (tag `type=hot`/`cool`) | No-op decisions elided in memory (equal-version pending dedup, replay of an already accepted version, or 100ms same-type debounce applying to **both** `HOT` and `COOL`; a new `COOL` is never elided outside the 100ms debounce window solely because the last confirmed wire state was already `COOL`) |
+| `zeta.worker.decisions.superseded`                    | Counter (tag `type=hot`/`cool`) | Stale decisions discarded because a newer version superseded them or the registry no longer holds the HOT promotion                                                                                                                                                                                      |
+| `zeta.worker.decisions.expired`                       | Counter (tag `type=hot`/`cool`) | Decisions expired and discarded after queuing longer than `max-decision-age-ms`                                                                                                                                                                                                                          |
+| `zeta.worker.broadcast.hot.depth` / `.cool.depth`     | Gauge                           | Current depth of the outbound HOT / COOL broadcast queues                                                                                                                                                                                                                                                |
+| `zeta.worker.cooling.scheduled`                       | Gauge                           | Check tasks currently scheduled in the cooling timing wheel                                                                                                                                                                                                                                              |
+| `zeta.worker.cooling.lateness`                        | Timer                           | Processing delay for expired cooling checks fired by the timing wheel                                                                                                                                                                                                                                    |
+| `zeta.worker.cooling.recheck`                         | Counter                         | Times a `LOW_QPS` recheck found the window still at or above the cooling band (not incremented under `EXPIRE`)                                                                                                                                                                                           |
+| `zeta.worker.cooling.reason`                          | Counter (tag `reason`)          | Cooling count by trigger reason; pre-registers two series: `low_qps` and `expire`                                                                                                                                                                                                                        |
+| `zeta.worker.rule.matches` / `.promotions` / `.cools` | FunctionCounter (tag `rule`)    | Per-rule threshold matches, promotions, and cools (pre-registered once at startup from the immutable rule set)                                                                                                                                                                                           |
+| `zeta.worker.reports.epoch.dropped`                   | Counter                         | Report batches dropped by the epoch fence                                                                                                                                                                                                                                                                |
+| `zeta.worker.reports.stale.dropped`                   | Counter                         | Report batches dropped by the optional stale filter                                                                                                                                                                                                                                                      |
+| `zeta.worker.detection.disabled.dropped`              | Counter                         | Report entries skipped while `detection.enabled=false`                                                                                                                                                                                                                                                   |
+| `zeta.worker.report.eval`                             | Timer                           | Per-batch report evaluation duration (monotonic nanosecond precision; completely malformed batches that never enter the pipeline are not sampled)                                                                                                                                                        |
+| `zeta.worker.sessions.active`                         | Gauge                           | Number of App instances currently holding an active downstream session on this Worker                                                                                                                                                                                                                    |
+| `zeta.worker.sessions.opened.total`                   | FunctionCounter                 | Total downstream sessions established since Worker startup (including reconnections that replace older sessions)                                                                                                                                                                                         |
+| `zeta.worker.sessions.dropped.total`                  | FunctionCounter                 | Frames dropped because a session's control queue or sync queue was full or closed                                                                                                                                                                                                                        |

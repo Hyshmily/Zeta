@@ -278,6 +278,11 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     return armed != null && armed.state == WarmTask.State.ARMED;
   }
 
+  /** Shut down or warming disabled — the state every entry gate shares before any policy read. */
+  private boolean stoppedOrDisabled() {
+    return closed || !config.isEnabled();
+  }
+
   /**
    * Whether every entry point can answer without touching its key: shut down, disabled, or no
    * namespace in the application keeps warm or prewarms locally. The last check is the frozen
@@ -285,7 +290,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    * instead of one policy lookup and heat probe per read key.
    */
   private boolean inactive() {
-    return (closed || !config.isEnabled() || (!policies.hasActiveKeepWarm() && !policies.hasActiveLocalPrewarm()));
+    return stoppedOrDisabled() || (!policies.hasActiveKeepWarm() && !policies.hasActiveLocalPrewarm());
   }
 
   /**
@@ -297,7 +302,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    * gate; renewal does not.
    */
   private boolean keepWarmInactive() {
-    return closed || !config.isEnabled() || !policies.hasActiveKeepWarm();
+    return stoppedOrDisabled() || !policies.hasActiveKeepWarm();
   }
 
   /**
@@ -519,8 +524,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       }
       // Removal is identity-compared under the bin lock and the counter is decremented by the same
       // single owner that flips the state, so a concurrent cancel of the same entry cannot
-      // double-decrement — the removeIf predicate used to run before the map's own removal and
-      // every racing remover decremented again.
+      // double-decrement.
       tasks.computeIfPresent(entry.getKey(), (k, existing) -> {
         if (existing != candidate) {
           return existing;
@@ -541,7 +545,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
   private void fire(WarmTask task) {
     boolean handedOff = false;
     try {
-      if (task.state != WarmTask.State.ARMED || closed || !config.isEnabled()) {
+      if (task.state != WarmTask.State.ARMED || stoppedOrDisabled()) {
         return;
       }
       ResolvedNamespacePolicy policy = policies.resolve(task.key);

@@ -86,8 +86,8 @@ public class ConsistentHashRing {
   private final AtomicReference<RingState> currentState = new AtomicReference<>(EMPTY_STATE);
 
   /**
-   * The published snapshot. The reference starts at {@link #EMPTY_STATE} and only ever publishes
-   * non-null snapshots, so this never answers {@code null}.
+   * The published snapshot. The reference starts at {@link #EMPTY_STATE} and is only ever set to a
+   * non-null snapshot, so this never answers {@code null}.
    */
   private RingState state() {
     RingState ring = currentState.get();

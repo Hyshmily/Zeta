@@ -34,10 +34,10 @@ public final class DecisionPlaneSupport {
 
   /**
    * Runs one hook callback per registered hook; a broken hook never breaks the decision
-   * apply. The caller checks for an empty list first, so no capturing callback is
-   * allocated in the default no-hook deployment.
+   * apply. The caller guarantees {@code hooks} is non-empty and checks that before building
+   * the callback, so no capturing callback is allocated in the default no-hook deployment.
    *
-   * @param hooks    the registered hooks
+   * @param hooks    the registered hooks; non-empty, checked by the caller
    * @param hookType the hook interface name used in the WARN line
    * @param hookName the callback name used in the WARN line
    * @param key      the key the decision touched
@@ -53,9 +53,6 @@ public final class DecisionPlaneSupport {
     Consumer<H> callback,
     Logger log
   ) {
-    if (hooks.isEmpty()) {
-      return;
-    }
     for (H hook : hooks) {
       try {
         callback.accept(hook);

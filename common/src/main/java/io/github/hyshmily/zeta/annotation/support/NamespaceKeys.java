@@ -75,11 +75,11 @@ public final class NamespaceKeys {
    * @return the encoder for this namespace
    */
   public KeyEncoding encodingOf(String namespace) {
-    validateName(namespace);
     KeyEncoding cached = encodings.get(namespace);
     if (cached != null) {
       return cached;
     }
+    validateName(namespace);
     KeyEncoding created = new KeyEncoding(namespace, formatOf(namespace));
     KeyEncoding existing = encodings.putIfAbsent(namespace, created);
     return existing != null ? existing : created;

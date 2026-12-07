@@ -559,6 +559,8 @@ public final class KeyEncoding {
      * @return the cursor immediately after the character value, or {@code -1} if malformed
      */
     private static int readChar(String key, int cursor, Object[] values, int index) {
+      // cursor + 4 < key.length() keeps both the character at cursor + 3 and the delimiter the
+      // caller expects after it inside the key; a part cut short as "c1:" would read past the end.
       if (!key.startsWith("c1:", cursor) || cursor + 4 >= key.length()) {
         return -1;
       }

@@ -37,7 +37,7 @@ class CacheSyncPublisherTest {
   void setUp() {
     sink = new RecordingSyncSink();
     CacheSyncProperties properties = new CacheSyncProperties();
-    publisher = new CacheSyncPublisher(sink, properties, null, new NodeIdentity("test", 1L));
+    publisher = new CacheSyncPublisher(sink, properties, null, NodeIdentity.resolve("test", 1));
   }
 
   @Test

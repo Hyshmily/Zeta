@@ -437,11 +437,24 @@ public final class NamespacePolicyRegistry {
    * @return the resolved TTL, triggers, sources and loader
    */
   public ResolvedNamespacePolicy resolve(String cacheKey) {
-    String prefix = CacheKeysPolicy.physicalPrefixOf(cacheKey);
     FrozenSnapshot snapshot = frozen;
     if (snapshot == null) {
-      return computePolicy(prefix);
+      return computePolicy(CacheKeysPolicy.physicalPrefixOf(cacheKey));
     }
+    return policyAt(snapshot, cacheKey);
+  }
+
+  /**
+   * A frozen snapshot's policy for a physical key: the namespace's entry, else the default policy a
+   * key with no (known) namespace resolves against. One place so the plain resolve path and the
+   * keep-warm slow path cannot diverge.
+   *
+   * @param snapshot the published snapshot
+   * @param cacheKey the physical key
+   * @return the resolved policy, never {@code null}
+   */
+  private static ResolvedNamespacePolicy policyAt(FrozenSnapshot snapshot, String cacheKey) {
+    String prefix = CacheKeysPolicy.physicalPrefixOf(cacheKey);
     ResolvedNamespacePolicy policy = prefix == null ? null : snapshot.policies().get(prefix);
     return policy != null ? policy : snapshot.defaultPolicy();
   }
@@ -453,8 +466,8 @@ public final class NamespacePolicyRegistry {
    * <p><b>Zero allocation on the common miss.</b> A deployment with a few keep-warm namespaces and
    * a default that keeps nothing warm answers with at most eight {@link String#startsWith} calls
    * against pre-split prefixes: no {@code substring} for the key's own prefix, no map lookup, no
-   * policy object. That matters on the read tide, where every read key of every namespace that
-   * never opted in used to pay that split and lookup just to be told "no".
+   * policy object. That matters on the read tide, where a read key of a namespace that never opted
+   * in costs only those prefix tests instead of a split, a lookup and a policy object.
    *
    * @param cacheKey the physical key
    * @return the resolved policy when the key can be kept warm, or {@code null}
@@ -482,11 +495,7 @@ public final class NamespacePolicyRegistry {
       }
       return null;
     }
-    String prefix = CacheKeysPolicy.physicalPrefixOf(cacheKey);
-    ResolvedNamespacePolicy policy = prefix == null ? null : snapshot.policies().get(prefix);
-    if (policy == null) {
-      policy = snapshot.defaultPolicy();
-    }
+    ResolvedNamespacePolicy policy = policyAt(snapshot, cacheKey);
     return isKeepWarmActive(policy) ? policy : null;
   }
 
@@ -540,8 +549,10 @@ public final class NamespacePolicyRegistry {
 
     // A registered namespace owns its loader decision. Falling back to a deployment-wide loader
     // for a namespace that deliberately has none would let a global bean warm another
-    // namespace's key format. Only a key with no namespace at all reaches the fallback.
-    boolean known = namespace != null && (annotation != null || programmatic != null || yaml != null);
+    // namespace's key format. Only a key with no namespace at all reaches the fallback: with
+    // {@code namespace == null} all three lookups above are already null, so their union alone is
+    // the test.
+    boolean known = annotation != null || programmatic != null || yaml != null;
     @SuppressWarnings("unchecked")
     CacheLoader<String, Object> loader =
       programmatic != null && programmatic.loader() != null

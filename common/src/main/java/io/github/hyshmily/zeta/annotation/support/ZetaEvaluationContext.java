@@ -258,16 +258,18 @@ public final class ZetaEvaluationContext implements EvaluationContext {
   }
 
   /**
-   * Resolves {@code #result} (when bound) or a declared invocation parameter by name or positional
-   * alias.
+   * Resolves {@code #result} first, then a declared invocation parameter by name or positional
+   * alias. {@code #result} answers {@code null} while unbound; it never falls through to the
+   * parameter table, which reserves {@code result}/{@code root}/{@code this} and never enters them
+   * (see {@link ParameterBindings}).
    *
    * @param name the variable name without the leading {@code '#'}
    * @return the resolved value, or {@code null} if unbound or if the bound value is {@code null}
    */
   @Override
   public @Nullable Object lookupVariable(@NonNull String name) {
-    if (result != NO_RESULT && "result".equals(name)) {
-      return result;
+    if ("result".equals(name)) {
+      return result == NO_RESULT ? null : result;
     }
     return bindings != null ? bindings.resolve(name, args) : null;
   }

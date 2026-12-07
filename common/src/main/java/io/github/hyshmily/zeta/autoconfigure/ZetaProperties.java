@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.policy.KeyFormat;
 import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -54,6 +55,9 @@ public class ZetaProperties {
    * this value; {@link Long#MAX_VALUE} is the permanent opt-in.
    */
   public static final long DEFAULT_HARD_TTL_MS = 300_000L;
+
+  /** Default state directory name under {@code user.home} for a persisted node id. */
+  private static final String DEFAULT_STATE_DIR_NAME = ".zeta";
 
   private static final int CACHED_PROCESSORS = Runtime.getRuntime().availableProcessors();
 
@@ -512,7 +516,7 @@ public class ZetaProperties {
    * @return the effective number of consumer threads
    */
   public int effectiveConsumerCount() {
-    return consumerCount > 0 ? consumerCount : Math.max(4, CACHED_PROCESSORS / 2);
+    return fallback(consumerCount, Math.max(4, CACHED_PROCESSORS / 2));
   }
 
   /** L1 cache sizing configuration. */
@@ -589,6 +593,39 @@ public class ZetaProperties {
   @Min(0)
   @Max(1023)
   private @Nullable Integer nodeId;
+
+  /**
+   * Directory that makes a self-healed node id durable across restarts.
+   *
+   * <p>On a collision the sync plane moves this instance to an unoccupied id; with a state
+   * directory the new id is written there and restored on the next boot, so a fleet does not heal
+   * the same pair again on every restart. Defaults to {@code <user.home>/.zeta}; set
+   * {@code zeta.local.state-dir=} (empty) to turn persistence off.
+   *
+   * <p>Persistence is keyed by {@link #instanceId}, so it only engages when that id is configured:
+   * the auto-detected id carries a fresh random suffix per process, and a record keyed by it would
+   * never be read again. Explicit {@link #nodeId} wins over the record and disables it.
+   *
+   * <p>One file per instance inside the directory ({@code node-id-<crc32 of the instance id>}), so a
+   * shared default directory holds every instance on the host. The record names its instance id and
+   * a foreign one is ignored. Writes are best-effort: a read-only filesystem warns once and keeps
+   * the id in memory instead of failing startup.
+   */
+  private @Nullable Path stateDir;
+
+  /**
+   * The configured state directory, or the default {@code <user.home>/.zeta} when it is unset.
+   *
+   * @return the directory to persist a healed node id in, or {@code null} when persistence is off
+   *         (an empty configured value) or the JVM reports no home directory
+   */
+  public @Nullable Path getStateDir() {
+    if (stateDir != null) {
+      return stateDir;
+    }
+    String home = System.getProperty("user.home");
+    return home == null || home.isBlank() ? null : Path.of(home, DEFAULT_STATE_DIR_NAME);
+  }
 
   /**
    * Largest forward distance (ms) an observed peer stamp may lead local

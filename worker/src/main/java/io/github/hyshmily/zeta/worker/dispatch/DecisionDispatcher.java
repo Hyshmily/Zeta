@@ -530,13 +530,13 @@ public class DecisionDispatcher implements SmartLifecycle {
    * The one submission path. The offer and the per-key publication are a single step under the map's
    * bin lock, so the drain never observes a half-published item and a refused offer leaves the
    * previous record untouched.
+   *
+   * <p>Every exit that does not queue the decision settles through {@link #refuse}: it is counted as
+   * dropped and a HOT returns its seat before this call completes.
    */
   private void submit(String key, DecisionKind kind, long version) {
     if (!running) {
-      drop(kind);
-      if (kind == DecisionKind.HOT) {
-        abort(key, version);
-      }
+      refuse(key, kind, version);
       return;
     }
 
@@ -552,20 +552,14 @@ public class DecisionDispatcher implements SmartLifecycle {
       return;
     }
     if (current.refused()) {
-      drop(kind);
-      if (kind == DecisionKind.HOT) {
-        abort(key, version);
-      }
+      refuse(key, kind, version);
       return;
     }
     // Shutdown may have flipped running while this thread waited for the bin lock. Claiming the item
     // here keeps the final drain from settling it twice; the drain skips an owned head in O(1).
     if (!running && current.tryClaim()) {
       forget(current);
-      drop(kind);
-      if (kind == DecisionKind.HOT) {
-        abort(key, version);
-      }
+      refuse(key, kind, version);
       return;
     }
 
@@ -1111,6 +1105,22 @@ public class DecisionDispatcher implements SmartLifecycle {
 
   private void abort(String key, long version) {
     rollback.abort(key, version);
+  }
+
+  /**
+   * Settles one submission that never enters a lane: counted as dropped, and a HOT returns the seat
+   * the registry allocated for it. Every refused or shutdown-withdrawn submission in
+   * {@link #submit} settles here, so the caller owns no rollback.
+   *
+   * @param key     the decision's cache key
+   * @param kind    the decision kind
+   * @param version the version of the decision that never reached the wire
+   */
+  private void refuse(String key, DecisionKind kind, long version) {
+    drop(kind);
+    if (kind == DecisionKind.HOT) {
+      abort(key, version);
+    }
   }
 
   /**

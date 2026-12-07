@@ -39,6 +39,7 @@ import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
@@ -192,24 +193,19 @@ public class DefaultZeta implements Zeta {
 
   @Override
   public <V> @Nullable V get(String cacheKey, CacheLoader<String, V> loader, @Nullable GetPolicy options) {
-    requireKey(cacheKey);
-    Objects.requireNonNull(loader, "loader must not be null");
-    GetPolicy opts = orDefault(options, GetPolicy.defaults());
-    return requireAppCache("get").get(cacheKey, loader, opts);
+    return requireAppCache("get", cacheKey, loader, "loader")
+      .get(cacheKey, loader, orDefault(options, GetPolicy.defaults()));
   }
 
   @Override
   public <V> @Nullable V get(String cacheKey, Supplier<V> reader, @Nullable GetPolicy options) {
-    requireKey(cacheKey);
-    Objects.requireNonNull(reader, "reader must not be null");
-    GetPolicy opts = orDefault(options, GetPolicy.defaults());
-    return requireAppCache("get").get(cacheKey, reader, opts);
+    return requireAppCache("get", cacheKey, reader, "reader")
+      .get(cacheKey, reader, orDefault(options, GetPolicy.defaults()));
   }
 
   @Override
   public <T> @Nullable T peek(String cacheKey) {
-    requireKey(cacheKey);
-    return requireAppCache("peek").peek(cacheKey);
+    return requireAppCache("peek", cacheKey).peek(cacheKey);
   }
 
   @Override
@@ -258,9 +254,7 @@ public class DefaultZeta implements Zeta {
 
   @Override
   public void invalidate(String cacheKey, @Nullable InvalidatePolicy options) {
-    requireKey(cacheKey);
-    InvalidatePolicy opts = orDefault(options, InvalidatePolicy.defaults());
-    requireAppCache("invalidate").invalidate(cacheKey, opts);
+    requireAppCache("invalidate", cacheKey).invalidate(cacheKey, orDefault(options, InvalidatePolicy.defaults()));
   }
 
   @Override
@@ -324,21 +318,15 @@ public class DefaultZeta implements Zeta {
 
   @Override
   public <V> void refresh(String cacheKey, Supplier<V> reader, boolean sync) {
-    requireKey(cacheKey);
-    Objects.requireNonNull(reader, "reader must not be null");
-    HotKeyCache cache = requireAppCache("refresh");
     // Bump-before-load ordering lives in HotKeyCache#refresh: a concurrent
     // synced put during the load holds the newer version and the stale apply
     // is skipped instead of regressing it.
-    cache.refresh(cacheKey, reader, sync);
+    requireAppCache("refresh", cacheKey, reader, "reader").refresh(cacheKey, reader, sync);
   }
 
   @Override
   public <V> void refresh(String cacheKey, CacheLoader<String, V> loader, boolean sync) {
-    requireKey(cacheKey);
-    Objects.requireNonNull(loader, "loader must not be null");
-    HotKeyCache cache = requireAppCache("refresh");
-    cache.refresh(cacheKey, loader, sync);
+    requireAppCache("refresh", cacheKey, loader, "loader").refresh(cacheKey, loader, sync);
   }
 
   @Override
@@ -518,6 +506,17 @@ public class DefaultZeta implements Zeta {
     return hotKeyCache;
   }
 
+  private HotKeyCache requireAppCache(String operation, String cacheKey) {
+    requireKey(cacheKey);
+    return requireAppCache(operation);
+  }
+
+  private HotKeyCache requireAppCache(String operation, String cacheKey, Object source, String sourceName) {
+    requireKey(cacheKey);
+    Objects.requireNonNull(source, sourceName + " must not be null");
+    return requireAppCache(operation);
+  }
+
   /**
    * The facade's single-key contract: every public data-plane method rejects a
    * null/blank key here, and the engine below assumes validity instead of
@@ -602,30 +601,23 @@ public class DefaultZeta implements Zeta {
 
     @Override
     public boolean isLocalHotKey(String cacheKey) {
-      requireKey(cacheKey);
-      requireAppCache("isLocalHotKey");
-      return heatView != null && heatView.isLocalHot(cacheKey);
+      return queryHeat("isLocalHotKey", cacheKey, HeatView::isLocalHot);
     }
 
     @Override
     public boolean isClusterHotKey(String cacheKey) {
-      requireKey(cacheKey);
-      requireAppCache("isClusterHotKey");
-      return heatView != null && heatView.isClusterHot(cacheKey);
+      return queryHeat("isClusterHotKey", cacheKey, HeatView::isClusterHot);
     }
 
     @Override
     public boolean isHotKey(String cacheKey) {
-      requireKey(cacheKey);
-      requireAppCache("isHotKey");
-      return heatView != null && heatView.isHot(cacheKey);
+      return queryHeat("isHotKey", cacheKey, HeatView::isHot);
     }
 
     @Override
     public @Nullable HeatLease clusterLease(String cacheKey) {
-      requireKey(cacheKey);
-      requireAppCache("clusterLease");
-      return heatView != null ? heatView.clusterLease(cacheKey) : null;
+      HeatView view = requireHeatView("clusterLease", cacheKey);
+      return view != null ? view.clusterLease(cacheKey) : null;
     }
 
     @Override
@@ -634,6 +626,16 @@ public class DefaultZeta implements Zeta {
       // reject the same arguments.
       Assert.isTrue(limit >= 0, () -> "limit must be non-negative, but got: " + limit);
       return limit == 0 || appTopK == null ? List.of() : appTopK.listTopN(limit);
+    }
+
+    private @Nullable HeatView requireHeatView(String operation, String cacheKey) {
+      requireAppCache(operation, cacheKey);
+      return heatView;
+    }
+
+    private boolean queryHeat(String operation, String cacheKey, BiPredicate<HeatView, String> predicate) {
+      HeatView view = requireHeatView(operation, cacheKey);
+      return view != null && predicate.test(view, cacheKey);
     }
   }
 
@@ -649,8 +651,7 @@ public class DefaultZeta implements Zeta {
      */
     @Override
     public ResolvedNamespacePolicy resolve(String cacheKey) {
-      requireKey(cacheKey);
-      requireAppCache("resolve");
+      requireAppCache("resolve", cacheKey);
       NamespacePolicyRegistry registry = Objects.requireNonNull(
         policies,
         "warmPolicies() is only exposed when the namespace policy registry is wired"

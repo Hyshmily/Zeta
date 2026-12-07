@@ -26,6 +26,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.ToLongFunction;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -381,7 +382,10 @@ public class EntryLifecycle {
       if (existing != null && existing.stamp() >= clearStamp) {
         continue;
       }
-      if (isCoveredByWiderPrefix(target, prefix, clearStamp) || isCoveredByWiderIncoming(clears, prefix, clearStamp)) {
+      if (
+        isCoveredByWider(target, prefix, clearStamp, PrefixMark::stamp) ||
+        isCoveredByWider(clears, prefix, clearStamp, Long::longValue)
+      ) {
         continue;
       }
       changed |= target.entrySet().removeIf(
@@ -398,24 +402,22 @@ public class EntryLifecycle {
   }
 
   /**
-   * Whether a wider recorded prefix already covers {@code prefix} at {@code stamp}. The exact
-   * prefix is the caller's own concern: an advancing stamp for the same prefix is not covered.
+   * Whether a wider prefix already present in {@code marks} covers {@code prefix} at {@code stamp}.
+   * The exact prefix is the caller's own concern: an advancing stamp for the same prefix is not covered.
    */
-  private static boolean isCoveredByWiderPrefix(Map<String, PrefixMark> recorded, String prefix, long stamp) {
-    for (Map.Entry<String, PrefixMark> mark : recorded.entrySet()) {
-      String wider = mark.getKey();
-      if (wider.length() < prefix.length() && mark.getValue().stamp() >= stamp && prefix.startsWith(wider)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** Whether a wider prefix of the same incoming batch covers {@code prefix} at {@code stamp}. */
-  private static boolean isCoveredByWiderIncoming(Map<String, Long> clears, String prefix, long stamp) {
-    for (Map.Entry<String, Long> clear : clears.entrySet()) {
-      String wider = clear.getKey();
-      if (wider.length() < prefix.length() && clear.getValue() >= stamp && prefix.startsWith(wider)) {
+  private static <V> boolean isCoveredByWider(
+    Map<String, V> marks,
+    String prefix,
+    long stamp,
+    ToLongFunction<V> stampOf
+  ) {
+    for (Map.Entry<String, V> entry : marks.entrySet()) {
+      String wider = entry.getKey();
+      if (
+        wider.length() < prefix.length() &&
+        stampOf.applyAsLong(entry.getValue()) >= stamp &&
+        prefix.startsWith(wider)
+      ) {
         return true;
       }
     }

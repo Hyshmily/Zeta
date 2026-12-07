@@ -74,13 +74,11 @@ public record WindowGeometry(int alignedSlices, long sliceMs, long windowMs, lon
    * Converts a QPS threshold to the number of accesses in one effective window. The single home of
    * the conversion: the detector and the startup validator never repeat the rounding.
    *
-   * @param qps accesses per second
+   * @param qps accesses per second; positive, guaranteed by the startup validator that refuses a
+   *            rule below one QPS before it converts
    * @return the window count, rounded up so a threshold is never stricter than its author wrote
    */
   public long toWindowCount(long qps) {
-    if (qps <= 0L) {
-      return 0L;
-    }
     // A valid-looking qps and window can still overflow the product; saturate instead of returning
     // a negative threshold that would reject every report.
     if (qps > (Long.MAX_VALUE - 999L) / windowMs) {

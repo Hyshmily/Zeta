@@ -113,7 +113,7 @@ class ZetaActuatorAutoConfigurationTest {
       healthViewProvider,
       syncListenerProvider,
       workerListenerProvider,
-      new NodeIdentity("test", 1L),
+      NodeIdentity.resolve("test", 1),
       false
     );
 
@@ -156,7 +156,7 @@ class ZetaActuatorAutoConfigurationTest {
       healthViewProvider,
       syncListenerProvider,
       workerListenerProvider,
-      new NodeIdentity("test", 1L),
+      NodeIdentity.resolve("test", 1),
       false
     );
 
@@ -226,7 +226,7 @@ class ZetaActuatorAutoConfigurationTest {
       healthViewProvider,
       syncListenerProvider,
       workerListenerProvider,
-      new NodeIdentity("test", 1L),
+      NodeIdentity.resolve("test", 1),
       false
     );
 

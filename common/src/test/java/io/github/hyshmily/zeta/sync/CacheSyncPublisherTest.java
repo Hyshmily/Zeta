@@ -38,7 +38,7 @@ class CacheSyncPublisherTest {
   private RecordingSyncSink sink;
   private CacheSyncProperties properties;
   private CacheSyncPublisher publisher;
-  private final NodeIdentity identity = new NodeIdentity("test", 1L);
+  private final NodeIdentity identity = NodeIdentity.resolve("test", 1);
 
   @BeforeEach
   void setUp() {

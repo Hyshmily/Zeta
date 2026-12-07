@@ -65,30 +65,33 @@ public final class EntryDraft {
      * @return absolute monotonic-ms soft expiry, or {@link Long#MAX_VALUE} when disabled
      */
     long softExpireAt(long softTtlMs);
+
+    /**
+     * Adds a positive duration to the current monotonic clock sample, saturating at
+     * {@link Long#MAX_VALUE} on overflow. Saturation checks {@code now} rather than the sum because
+     * a negative monotonic base (such as a test clock) still yields a valid future deadline.
+     *
+     * @param durationMs the positive duration in milliseconds
+     * @return the saturated monotonic-millisecond deadline
+     */
+    static long saturatingFromNow(long durationMs) {
+      long now = TimeSource.monotonicMillis();
+      return now > Long.MAX_VALUE - durationMs ? Long.MAX_VALUE : now + durationMs;
+    }
   }
 
   /** Plain {@code now + ttl}, no jitter, saturating at {@link Long#MAX_VALUE}. */
   public static final ExpiryArithmetic SYSTEM = new ExpiryArithmetic() {
     @Override
     public long hardExpireAt(long hardTtlMs) {
-      return hardTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : fromNow(hardTtlMs);
+      return hardTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : ExpiryArithmetic.saturatingFromNow(hardTtlMs);
     }
 
     @Override
     public long softExpireAt(long softTtlMs) {
-      return softTtlMs <= 0L || softTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : fromNow(softTtlMs);
-    }
-
-    /**
-     * Adds a resolved TTL to the current monotonic clock sample, saturating at
-     * {@link Long#MAX_VALUE} so an entry reads as permanent rather than as an instant in the past.
-     * The saturation is decided on the {@code now} side of the addition: the clock sample itself may
-     * be negative (a negative-offset base, a test clock), and a sum that stays negative is a valid
-     * future deadline, not an overflow.
-     */
-    private long fromNow(long ttlMs) {
-      long now = TimeSource.monotonicMillis();
-      return now > Long.MAX_VALUE - ttlMs ? Long.MAX_VALUE : now + ttlMs;
+      return softTtlMs <= 0L || softTtlMs == Long.MAX_VALUE
+        ? Long.MAX_VALUE
+        : ExpiryArithmetic.saturatingFromNow(softTtlMs);
     }
   };
 

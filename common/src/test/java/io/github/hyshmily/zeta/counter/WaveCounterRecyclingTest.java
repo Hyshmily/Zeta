@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.counter;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -28,6 +29,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -831,5 +834,64 @@ class WaveCounterRecyclingTest {
     h *= 0x31848bab;
     h ^= h >>> 14;
     return h;
+  }
+
+  /**
+   * The registry cap alone cannot bound a virtual-thread deployment: a per-request virtual thread
+   * would claim a 12.8 KB map, add a handful of counts and die, and the map plus its {@code Thread}
+   * key would stay resident until the next tide. The probe refuses it before it registers, so the
+   * registry stays empty and the counts take the cold path.
+   */
+  @Test
+  void virtualThreadGetsNoLocalMap() throws Exception {
+    assumeTrue(virtualThreadsAvailable(), "runtime has no Thread.startVirtualThread (Java 21+)");
+
+    AtomicReference<Object> acquired = new AtomicReference<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Thread writer = startVirtualThread(() -> {
+      try {
+        acquired.set(invokeAcquireLocal(counter));
+      } catch (Throwable t) {
+        failure.set(t);
+      }
+    });
+    writer.join();
+
+    assertThat(failure.get()).isNull();
+    assertThat(acquired.get()).as("virtual writer must take the cold path").isNull();
+    assertThat(hotWriterCount()).as("no registry entry for a virtual writer").isZero();
+  }
+
+  /** The same claim on a platform thread must still succeed, so the probe is not a blanket refusal. */
+  @Test
+  void platformThreadStillGetsALocalMap() throws Exception {
+    assertThat(invokeAcquireLocal(counter)).isNotNull();
+    assertThat(hotWriterCount()).isEqualTo(1);
+  }
+
+  private static boolean virtualThreadsAvailable() {
+    try {
+      Thread.class.getMethod("startVirtualThread", Runnable.class);
+      return true;
+    } catch (NoSuchMethodException absentOn17) {
+      return false;
+    }
+  }
+
+  private static Thread startVirtualThread(Runnable task) throws ReflectiveOperationException {
+    Method start = Thread.class.getMethod("startVirtualThread", Runnable.class);
+    return (Thread) start.invoke(null, task);
+  }
+
+  private static Object invokeAcquireLocal(WaveCounter c) throws ReflectiveOperationException {
+    Method m = WaveCounter.class.getDeclaredMethod("acquireLocal");
+    m.setAccessible(true);
+    return m.invoke(c);
+  }
+
+  private int hotWriterCount() throws ReflectiveOperationException {
+    Field f = declaredField(WaveCounter.class, "hotWriterCount");
+    f.setAccessible(true);
+    return ((AtomicInteger) f.get(counter)).get();
   }
 }

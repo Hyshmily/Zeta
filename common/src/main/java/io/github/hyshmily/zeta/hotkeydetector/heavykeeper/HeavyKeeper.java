@@ -293,7 +293,7 @@ public class HeavyKeeper implements TopK {
    * @param keyCounts map from key to positive access count, or {@code null}
    */
   public void ingestBatch(@Nullable Map<String, Long> keyCounts) {
-    if (keyCounts == null || keyCounts.isEmpty()) {
+    if (keyCounts == null) {
       return;
     }
     long batchTotal = 0L;
@@ -317,14 +317,14 @@ public class HeavyKeeper implements TopK {
    * in a hash table. Null keys and non-positive deltas are skipped; the batch sum is folded into
    * one {@link #total} update.
    *
+   * <p>The arrays belong to the caller's snapshot and are never {@code null}; an empty batch is a
+   * no-op.
+   *
    * @param keys   the batch's keys, valid over {@code [0, size)}
    * @param counts the parallel counts, valid over {@code [0, size)}
    * @param size   the number of valid entries
    */
   public void ingestBatch(String[] keys, long[] counts, int size) {
-    if (keys == null || counts == null || size <= 0) {
-      return;
-    }
     long batchTotal = 0L;
     for (int i = 0; i < size; i++) {
       String key = keys[i];

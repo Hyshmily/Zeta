@@ -25,8 +25,9 @@
     <jmh.version>1.37</jmh.version>
     <!-- Never published: same convention as the worker module. -->
     <maven.deploy.skip>true</maven.deploy.skip>
-    <!-- No tests here; keep `mvn verify` from failing the coverage check on a benchmark-only module. -->
+    <!-- No tests here; skip Surefire and JaCoCo so `mvn test` / `mvn verify` do not fail on a benchmark-only module. -->
     <jacoco.skip>true</jacoco.skip>
+    <skipTests>true</skipTests>
   </properties>
 
   <dependencies>

@@ -61,11 +61,13 @@ jobs:
           tags: ghcr.io/hyshmily/zeta-worker:${{ steps.worker-image.outputs.tag }}
 
       - name: Publish parent POM & starter to GitHub Packages
-        run: mvn deploy -pl .,common,transport-grpc -P github-packages -DskipTests --no-transfer-progress
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: mvn deploy -pl .,common,transport-grpc -P artifacts,github-packages -DskipTests --no-transfer-progress
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Package release assets
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           VER=${{ github.ref_name }}
           VERSION="${VER#v}"
@@ -74,10 +76,11 @@ jobs:
           mkdir -p "${PKDIR}/worker/target"
           cp worker/target/zeta-worker-*.jar "${PKDIR}/lib/"
           # Keep the repository layout: the shipped Dockerfile copies target/..., and every README
-          # command addresses worker/. .env is generated because it is gitignored, so the archive
-          # still ships the file the README tells operators to edit.
+          # command addresses worker/. .env is regenerated so the shipped tag always equals the
+          # release version; the checked-in copy carries the development tag and must not be
+          # trusted as the release's image tag.
           cp worker/target/zeta-worker-*.jar "${PKDIR}/worker/target/"
-          cp worker/Dockerfile worker/docker-compose.yml worker/kubernetes.yaml "${PKDIR}/worker/"
+          cp worker/Dockerfile worker/docker-compose.yml worker/kubernetes.yaml worker/.dockerignore "${PKDIR}/worker/"
           printf '# Worker image tag and tenant name; see docker-compose.yml.\nZETA_WORKER_TAG=%s\nZETA_APP_NAME=default\n' \
             "${VERSION}" > "${PKDIR}/worker/.env"
           cp -r docs "${PKDIR}/"
@@ -86,6 +89,7 @@ jobs:
           (cd packaging && tar czf "../zeta-worker-${VER}.tar.gz" "zeta-worker-${VER}")
 
       - name: Create Release and upload assets
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: Zeta ${{ github.ref_name }}

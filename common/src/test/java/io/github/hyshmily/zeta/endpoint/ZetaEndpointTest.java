@@ -77,7 +77,7 @@ class ZetaEndpointTest {
 
   private ZetaEndpoint endpointWithAll() {
     return ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .keyRedactor(KeyRedactor.of(true))
       .hotKeyDetector(hotKeyDetector)
       .caffeineCache(caffeineCache)
@@ -104,7 +104,7 @@ class ZetaEndpointTest {
   void defaultEndpointReturnsTheBusinessKey() {
     mockTopK(hotKeyDetector, List.of(new Item("13800000000", 3)), 3L);
     ZetaEndpoint endpoint = ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .hotKeyDetector(hotKeyDetector)
       .build();
 
@@ -122,7 +122,7 @@ class ZetaEndpointTest {
   void redactingEndpointRendersTopKKeysAsTokens() {
     mockTopK(hotKeyDetector, List.of(new Item("13800000000", 3)), 3L);
     ZetaEndpoint endpoint = ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .keyRedactor(KeyRedactor.of(false))
       .hotKeyDetector(hotKeyDetector)
       .build();
@@ -224,7 +224,7 @@ class ZetaEndpointTest {
     HeavyKeeper hk = new HeavyKeeper(10, 500, 4, 0.9, 5, 10_000, 3, false);
     hk.addDirect("k1", 20);
     ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .hotKeyDetector(hk)
       .caffeineCache(caffeineCache)
       .singleFlight(singleFlight)
@@ -257,7 +257,7 @@ class ZetaEndpointTest {
   @Test
   void hotKeyInfo_shouldOmitSectionWhenAllComponentsNull() {
     ZetaEndpoint minimal = ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .build();
     Map<String, Object> info = minimal.hotKeyInfo(100);
     assertThat(info).doesNotContainKeys("local", "worker", "sync");
@@ -294,7 +294,7 @@ class ZetaEndpointTest {
     when(hotKeyDetector.total()).thenReturn(0L);
     when(caffeineCache.estimatedSize()).thenReturn(5L);
     ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .hotKeyDetector(hotKeyDetector)
       .caffeineCache(caffeineCache)
       .build();
@@ -313,7 +313,7 @@ class ZetaEndpointTest {
   void hotKeyInfo_shouldIncludeSyncWhenOnlySyncComponents() {
     when(syncListener.foreignAppDrops()).thenReturn(3L);
     ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .syncListener(syncListener)
       .build();
 
@@ -331,7 +331,7 @@ class ZetaEndpointTest {
   @Test
   void workerSection_shouldListWorkerHealth() {
     ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .healthView(healthView)
       .build();
 
@@ -368,7 +368,7 @@ class ZetaEndpointTest {
     when(customTopK.total()).thenReturn(10L);
     when(caffeineCache.estimatedSize()).thenReturn(0L);
     ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1))
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
       .hotKeyDetector(customTopK)
       .caffeineCache(caffeineCache)
       .healthView(healthView)
@@ -388,7 +388,9 @@ class ZetaEndpointTest {
    */
   @Test
   void workerSection_shouldBeOmittedWhenNoWorkerComponentExists() {
-    ZetaEndpoint ep = ZetaEndpoint.builder().identity(new io.github.hyshmily.zeta.util.NodeIdentity("test", 1)).build();
+    ZetaEndpoint ep = ZetaEndpoint.builder()
+      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
+      .build();
 
     Map<String, Object> info = ep.hotKeyInfo(100);
     assertThat(info).doesNotContainKey("worker");

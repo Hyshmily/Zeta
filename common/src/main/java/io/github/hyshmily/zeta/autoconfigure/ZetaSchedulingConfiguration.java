@@ -199,7 +199,9 @@ public class ZetaSchedulingConfiguration {
     for (TopK topK : topKInstances) {
       var queue = topK.expelled();
       totalDrained += queue.size();
-      queue.drainTo(sampleItems, SAMPLE_LIMIT - sampleItems.size());
+      if (sampleItems.size() < SAMPLE_LIMIT) {
+        queue.drainTo(sampleItems, SAMPLE_LIMIT - sampleItems.size());
+      }
       queue.clear();
     }
     if (totalDrained > 0) {
@@ -217,6 +219,9 @@ public class ZetaSchedulingConfiguration {
   /**
    * Runs the periodic maintenance of every self-bounding structure this configuration owns.
    *
+   * <p>L1's Caffeine maintenance physically reclaims expired entries on idle caches (Segcache-style
+   * eager expiration at {@link #L1_CLEANUP_INTERVAL_SECONDS} cadence).
+   *
    * <p>A HOT cluster lease never expires on its own, so without this pass the leases of a dead or
    * restarted Worker outlive the Worker: they keep occupying {@code maxClusterLeases} until some key
    * happens to be queried again, and the table finally evicts a healthy Worker's live lease to make
@@ -227,7 +232,7 @@ public class ZetaSchedulingConfiguration {
   void maintain() {
     Cache<String, CacheEntry> cache = l1Cache;
     if (cache != null) {
-      cleanUpExpiredEntries(cache);
+      cache.cleanUp();
     }
     HeatDirectory leases = heatDirectory;
     if (leases != null) {
@@ -237,23 +242,5 @@ public class ZetaSchedulingConfiguration {
     if (scheduler != null) {
       scheduler.cleanUp();
     }
-  }
-
-  /**
-   * Periodically run the L1 Caffeine maintenance to physically reclaim
-   * expired entries.
-   *
-   * <p>Reads are served from a logical hard-expire check, so expired entries
-   * are never returned; but without a background maintenance trigger the
-   * Caffeine timing wheel only reclaims them on cache operations (writes,
-   * reads, forced eviction). Under low traffic, entries that expire and are
-   * never read again would otherwise linger in memory until the next
-   * operation. This task bounds the reclamation delay at
-   * {@link #L1_CLEANUP_INTERVAL_SECONDS} — the Segcache-style eager
-   * expiration idea — at the cost of an incremental maintenance pass every
-   * interval (Caffeine maintenance is amortized O(1) per entry).
-   */
-  void cleanUpExpiredEntries(Cache<String, CacheEntry> cache) {
-    cache.cleanUp();
   }
 }

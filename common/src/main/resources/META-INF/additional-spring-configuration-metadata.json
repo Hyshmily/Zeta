@@ -87,19 +87,19 @@
     {
       "name": "zeta.local.executor-core-pool-size",
       "type": "java.lang.Integer",
-      "description": "Core pool size for the async cache-loading executor.",
+      "description": "Core pool size for hotKeyExecutor (refresh fan-out pool); also serves as the shared default inherited by interruptibleLoadExecutor and zetaSendExecutor.",
       "defaultValue": 8
     },
     {
       "name": "zeta.local.executor-max-pool-size",
       "type": "java.lang.Integer",
-      "description": "Maximum pool size for the async cache-loading executor; must be >= executor-core-pool-size.",
+      "description": "Maximum pool size for hotKeyExecutor (refresh fan-out pool); also serves as the shared default inherited by interruptibleLoadExecutor and zetaSendExecutor. Must be >= executor-core-pool-size.",
       "defaultValue": 32
     },
     {
       "name": "zeta.local.executor-queue-capacity",
       "type": "java.lang.Integer",
-      "description": "Queue capacity for the async cache-loading executor.",
+      "description": "Queue capacity for hotKeyExecutor (refresh fan-out pool); also serves as the shared default inherited by interruptibleLoadExecutor (and peerRefreshExecutor) and zetaSendExecutor.",
       "defaultValue": 2000
     },
     {
@@ -153,7 +153,7 @@
     {
       "name": "zeta.scheduling.enabled",
       "type": "java.lang.Boolean",
-      "description": "Enable ZetaSchedulingConfiguration's three periodic maintenance tasks (HeavyKeeper decay, expelled-queue drain, L1 cleanUp). Disabling it turns off those maintenance tasks; the shared hotKeyScheduler bean itself is still created unless overridden.",
+      "description": "Enable ZetaSchedulingConfiguration's three periodic maintenance tasks (HeavyKeeper decay, expelled-queue drain, and the 5 s cleanUpMaintenance tick running l1Cache.cleanUp(), heatDirectory.cleanUp(), and keepWarm.cleanUp()); requires @ConditionalOnBean(TopK.class). Disabling it turns off those maintenance tasks; the shared hotKeyScheduler bean itself is still created unless overridden.",
       "defaultValue": true
     },
     {
@@ -241,19 +241,19 @@
     },
     {
       "name": "zeta.local.warm.overrides",
-      "type": "java.util.Map<java.lang.String, io.github.hyshmily.zeta.autoconfigure.ZetaProperties$Warm$TriggerOverride>",
+      "type": "java.util.Map<java.lang.String,io.github.hyshmily.zeta.autoconfigure.ZetaProperties$Warm$TriggerOverride>",
       "description": "Operator trigger overrides keyed by bare namespace (an annotation cache name or a programmatic key prefix). Only a trigger can be overridden, never a TTL or a loader. Naming a namespace that is not registered fails startup."
     },
     {
       "name": "zeta.local.refresh-max-pools",
       "type": "java.lang.Integer",
-      "description": "Maximum number of concurrent background refreshes for soft-expired cache entries. 0 (default) derives half of the effective load-pool max size; refreshes share that pool with read-miss loads, so a value above the pool size is clamped to it.",
+      "description": "Maximum concurrency for background reloads: sets the shared semaphore in DefaultBackgroundRefresher (soft-TTL background refreshes, keep-warm proactive renewals, and prewarm permits) and the core/max pool size of peerRefreshExecutor. 0 (default) derives half of the effective load-pool max size (at least 1); values above the load-pool ceiling are clamped to it.",
       "defaultValue": 0
     },
     {
       "name": "zeta.local.refresh-timeout-ms",
       "type": "java.lang.Long",
-      "description": "Execution budget of one background reload: a soft refresh, a hard renewal or a peer REFRESH. The load is interrupted at that budget and degrades to a local invalidation. The refresh permit and the key's dedup slot stay reserved for the whole budget, so keep it below the shortest hard TTL the application declares.",
+      "description": "Execution budget (ms) of one background reload: a soft-TTL background refresh, a keep-warm proactive renewal, or a peer REFRESH. The load is interrupted at that budget; only peer REFRESH degrades to local invalidation, whereas soft-TTL background refresh closes its retry window (resident stays servable until the hard deadline) and keep-warm marks the cycle EXHAUSTED without touching the resident or its deadlines. The refresh permit and the key's dedup slot stay reserved for the whole budget, so keep it below the shortest declared hard TTL.",
       "defaultValue": 30000
     },
     {
@@ -307,7 +307,7 @@
     {
       "name": "zeta.local.queue-offer-timeout-ms",
       "type": "java.lang.Integer",
-      "description": "Timeout in milliseconds for offering a batch to the report queue.",
+      "description": "Shared whole-flush timeout budget in milliseconds for offering sharded batches to the report queue; once the deadline expires, remaining batches fall back to non-blocking offer (enqueuing if space opened up and dropping only if full).",
       "defaultValue": 100
     },
     {
@@ -340,6 +340,11 @@
       "description": "Explicit 10-bit dataVersion node id (0..1023), embedded in every stamp the stamp clock mints. When unset it is derived from the instance id."
     },
     {
+      "name": "zeta.local.state-dir",
+      "type": "java.nio.file.Path",
+      "description": "Directory holding the per-instance node-id record that makes a self-healed node id durable across restarts (<user.home>/.zeta by default; set empty to disable). Only used when instance-id is configured and node-id is not; a failed write warns once and keeps the id in memory."
+    },
+    {
       "name": "zeta.local.clock-max-forward-drift-ms",
       "type": "java.lang.Long",
       "description": "Largest forward distance (ms) an observed peer stamp may lead local physical time before the stamp clock refuses to raise its floor. Rejects broken clocks, not ordinary NTP skew; the message itself is still applied.",
@@ -360,13 +365,13 @@
     {
       "name": "zeta.sync.flush-delay-ms",
       "type": "java.lang.Long",
-      "description": "Delay in ms before pending sync records are flushed.",
+      "description": "Coalescing delay in ms before buffered REFRESH hints are flushed (measured from the first buffered record); INVALIDATE-family operations cancel superseded buffered REFRESH hints and send immediately.",
       "defaultValue": 50
     },
     {
       "name": "zeta.sync.max-pending-units",
       "type": "java.lang.Integer",
-      "description": "Global cap (weighted units, ~1 KB each) on tasks pending in the per-key sync dispatcher; new tasks are dropped when exhausted.",
+      "description": "Global cap (weighted units, ~1 KB each) on tasks pending in the per-key sync dispatcher. Refused tasks are not dropped: they execute fallbackEvict inline (versioned local eviction or clear watermark/sweep, without firing SyncHook). INVALIDATE, INVALIDATE_ALL, INVALIDATE_PREFIX, and decomposed INVALIDATE_BATCH control events are exempt from this budget.",
       "defaultValue": 50000
     },
     {
@@ -378,13 +383,13 @@
     {
       "name": "zeta.local.circuit-breaker.window-time-ms",
       "type": "java.lang.Long",
-      "description": "Sliding window duration in ms.",
+      "description": "Sliding window duration in ms; must be >= window-buckets and <= 1099511758848 (Long.MAX_VALUE / 8388607).",
       "defaultValue": 10000
     },
     {
       "name": "zeta.local.circuit-breaker.window-buckets",
       "type": "java.lang.Integer",
-      "description": "Number of buckets dividing the sliding window; must not exceed window-time-ms (each bucket spans at least 1 ms).",
+      "description": "Number of buckets dividing the sliding window (1..8388607, i.e., 2^23 - 1); must not exceed window-time-ms so each bucket spans at least 1 ms.",
       "defaultValue": 10
     },
     {
@@ -462,13 +467,13 @@
     {
       "name": "zeta.sync.jitter-ms",
       "type": "java.lang.Integer",
-      "description": "Maximum random jitter in ms parked before a key's first sync cache-update cycle (one draw per key-dispatch burst).",
+      "description": "Maximum random jitter in ms parked before a key's first sync cache-update cycle (one draw per key-dispatch burst). Applies only to REFRESH; INVALIDATE-family messages do not wait.",
       "defaultValue": 50
     },
     {
       "name": "zeta.sync.scheduler-pool-size",
       "type": "java.lang.Integer",
-      "description": "Pool size of the jittered follow-up scheduler. One thread per task the plane can park concurrently, so a delayed follow-up never starves the next one.",
+      "description": "Pool size of the jittered follow-up scheduler (hotKeySyncScheduler). Delayed tasks park in the scheduler's DelayQueue without occupying threads, and pool threads run granted dispatch cycles (O(1) ordering/invalidations and offloading REFRESH to peerRefreshExecutor).",
       "defaultValue": 6
     },
     {
@@ -492,7 +497,7 @@
     {
       "name": "zeta.worker-listener.max-pending-units",
       "type": "java.lang.Integer",
-      "description": "Global cap (weighted units, ~1 KB each) on tasks pending in the per-key Worker-decision dispatcher.",
+      "description": "Global cap on tasks pending in the per-key Worker-decision dispatcher. Live HOT decisions use flat weight 1; COOL decisions, connect-time HOT snapshots, and snapshot revocations use submitControl and bypass this global budget. Refused HOT entries drop, whereas refused COOL and snapshot revocations execute inline in HeatDirectory and cancel keep-warm.",
       "defaultValue": 200000
     },
     {

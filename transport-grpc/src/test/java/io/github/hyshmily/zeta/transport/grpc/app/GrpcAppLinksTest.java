@@ -126,7 +126,7 @@ class GrpcAppLinksTest {
   }
 
   private static NodeIdentity identity() {
-    return new NodeIdentity("instance-1", 1L);
+    return NodeIdentity.resolve("instance-1", 1);
   }
 
   private static void await(BooleanSupplier condition) {

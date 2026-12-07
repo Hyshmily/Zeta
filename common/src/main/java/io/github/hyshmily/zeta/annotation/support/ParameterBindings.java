@@ -117,14 +117,9 @@ public final class ParameterBindings {
         mayContainArray = true;
         break;
       }
-      if (type == Object.class || type == Cloneable.class || type == Serializable.class) {
+      if (isArraySupertype(type)) {
         Class<?> resolved = ResolvableType.forMethodParameter(method, i, beanClass).resolve(type);
-        if (
-          resolved.isArray() ||
-          resolved == Object.class ||
-          resolved == Cloneable.class ||
-          resolved == Serializable.class
-        ) {
+        if (resolved.isArray() || isArraySupertype(resolved)) {
           mayContainArray = true;
           break;
         }
@@ -290,8 +285,9 @@ public final class ParameterBindings {
         continue;
       }
       arrayPresent = true;
-      if (!nested && hasArrayElement(argument)) {
+      if (hasArrayElement(argument)) {
         nested = true;
+        break;
       }
     }
     if (!arrayPresent) {
@@ -312,6 +308,10 @@ public final class ParameterBindings {
           : argument instanceof Object[] values ? values.clone() : clonePrimitiveArray(argument);
     }
     return copy;
+  }
+
+  private static boolean isArraySupertype(Class<?> type) {
+    return type == Object.class || type == Cloneable.class || type == Serializable.class;
   }
 
   private static boolean isNonEmptyArray(Object argument) {

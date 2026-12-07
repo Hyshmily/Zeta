@@ -33,7 +33,7 @@
     {
       "name": "zeta.worker.heartbeat.ping-interval-ms",
       "type": "java.lang.Integer",
-      "description": "Interval between Worker heartbeats.",
+      "description": "Interval in ms between Worker heartbeats; minimum 100.",
       "defaultValue": 1000
     },
     {
@@ -81,7 +81,7 @@
     {
       "name": "zeta.worker.detection.window.slices",
       "type": "java.lang.Integer",
-      "description": "Slice count; rounded up to a power of two.",
+      "description": "Slice count (enforced range 1..65536); rounded up to a power of two at startup.",
       "defaultValue": 16
     },
     {
@@ -93,12 +93,12 @@
     {
       "name": "zeta.worker.detection.defaults.hot-qps",
       "type": "java.lang.Integer",
-      "description": "HOT threshold for keys no rule matches. Required when detection is enabled."
+      "description": "HOT threshold for keys no rule matches. In standalone Worker, WorkerDetectionDefaults injects defaults (hot-qps=1000, COOL_FOR_LOW_QPS, cool-qps=100, low-qps-for=30s) when the entire defaults block is omitted; required when overriding any key under defaults or embedding without WorkerDetectionDefaults (waived when detection.enabled=false)."
     },
     {
       "name": "zeta.worker.detection.defaults.cool.strategy",
       "type": "io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy",
-      "description": "COOL_FOR_LOW_QPS or COOL_FOR_EXPIRE. Required when detection is enabled."
+      "description": "COOL_FOR_LOW_QPS or COOL_FOR_EXPIRE. In standalone Worker, WorkerDetectionDefaults injects defaults (hot-qps=1000, COOL_FOR_LOW_QPS, cool-qps=100, low-qps-for=30s) when the entire defaults block is omitted; required when overriding any key under defaults or embedding without WorkerDetectionDefaults (waived when detection.enabled=false)."
     },
     {
       "name": "zeta.worker.detection.defaults.cool.cool-qps",
@@ -118,7 +118,8 @@
     {
       "name": "zeta.worker.detection.rules",
       "type": "java.util.List<io.github.hyshmily.zeta.worker.config.WorkerProperties$Rule>",
-      "description": "Ordered rules; each one must be complete (match + hot-qps + cool). match.type accepts exact, prefix, namespace or regex: namespace matches `name:...` and `name\\u0000...` (the bare cache name, never the full key) and ranks between exact and prefix."
+      "description": "Ordered rules; each one must be complete (match + hot-qps + cool). match.type accepts exact, prefix, namespace or regex: namespace matches `name:...` and `name\\u0000...` (the bare cache name, never the full key) and ranks between exact and prefix.",
+      "defaultValue": []
     },
     {
       "name": "zeta.worker.detection.cooling.low-qps-check-interval",
@@ -135,7 +136,7 @@
     {
       "name": "zeta.worker.detection.cooling.threads",
       "type": "java.lang.Integer",
-      "description": "Striped cool-down wheels, one advancing thread each.",
+      "description": "Striped cool-down wheels, one advancing thread each (validated range 1..128; aligned upward to a power of two at startup).",
       "defaultValue": 2
     },
     {

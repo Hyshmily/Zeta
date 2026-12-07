@@ -141,8 +141,8 @@ public record DetectionSettings(
         errors.add("detection.rules must not be null; use an empty list");
         configuredRules = List.of();
       }
-      // The bounds this block used to re-check (cooling.threads 1..128, every limit >= 1) are the
-      // bean-validation constraints on WorkerProperties, so binding already rejected them.
+      // cooling.threads (1..128) and every limit (>= 1) are the bean-validation constraints on
+      // WorkerProperties, so binding rejects them before this class reads the value.
       int coolingThreads = CoolingWheels.alignPowerOfTwo(cooling.getThreads());
       if (coolingThreads != cooling.getThreads()) {
         log.warn(

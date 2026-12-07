@@ -59,7 +59,6 @@ replay_pid*
 HELP.md
 
 # Environment / transient files
-worker/.env
 common/cp.txt
 
 # k6 test results

@@ -166,7 +166,6 @@ public class HotHitBenchmark {
   }
 
   ScheduledExecutorService scheduler;
-  HotKeyDetector detector;
   KeyReporter reporter;
   HotKeyCache cachePlain;
   String[] keys;
@@ -203,7 +202,7 @@ public class HotHitBenchmark {
       zetaProps.getSketchWindowCount(),
       true
     );
-    this.detector = new HotKeyDetector(sketch);
+    HotKeyDetector detector = new HotKeyDetector(sketch);
     EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, zetaProps);
     BackgroundRefresher refresher = new DefaultBackgroundRefresher(
       caffeine,

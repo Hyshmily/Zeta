@@ -318,19 +318,18 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       return;
     }
     long now = TimeSource.monotonicMillis();
-    if (!reported.isEmpty()) {
-      try {
-        observer.onReads(reported, now);
-      } catch (RuntimeException e) {
-        log.debug("Read observer failed for a tide of {} keys", reported.size(), e);
-      }
+    notifyBatch(observer, reported, now, "keys");
+    notifyBatch(observer, localOnly, now, "unreported keys");
+  }
+
+  private void notifyBatch(ReadObserver observer, TideSnapshot batch, long now, String label) {
+    if (batch.isEmpty()) {
+      return;
     }
-    if (!localOnly.isEmpty()) {
-      try {
-        observer.onReads(localOnly, now);
-      } catch (RuntimeException e) {
-        log.debug("Read observer failed for a tide of {} unreported keys", localOnly.size(), e);
-      }
+    try {
+      observer.onReads(batch, now);
+    } catch (RuntimeException e) {
+      log.debug("Read observer failed for a tide of {} {}", batch.size(), label, e);
     }
   }
 
@@ -477,10 +476,10 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   @GuardedBy("this")
   private void flushBatch() {
     DetectorAccumulator batch = detectorAccumulator;
-    if (batch.size() == 0) {
+    int size = batch.size();
+    if (size == 0) {
       return;
     }
-    int size = batch.size();
     ingestSafely(batch.keys(), batch.counts(), size);
     if (size > ACCUMULATOR_SHRINK_THRESHOLD) {
       detectorAccumulator = new DetectorAccumulator(ACCUMULATOR_INITIAL_CAPACITY);
@@ -562,6 +561,23 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       detector.ingest(keys, counts, size);
     } catch (RuntimeException e) {
       log.debug("Detector ingest failed for a batch of {} keys", size, e);
+    }
+  }
+
+  /**
+   * Passes a non-empty caller-supplied batch to {@link HotKeyDetector#ingest(Map)}, isolating
+   * runtime failures so the tide loop is never disrupted.
+   *
+   * @param batch the batch of key counts to ingest
+   */
+  private void ingestSafely(Map<String, Long> batch) {
+    if (batch.isEmpty()) {
+      return;
+    }
+    try {
+      detector.ingest(batch);
+    } catch (RuntimeException e) {
+      log.debug("Detector ingest failed for a batch of {} keys", batch.size(), e);
     }
   }
 
@@ -655,23 +671,6 @@ public class AccessCounter implements InitializingBean, DisposableBean {
 
     private static int spread(int hash) {
       return hash ^ (hash >>> 16);
-    }
-  }
-
-  /**
-   * Passes a non-empty caller-supplied batch to {@link HotKeyDetector#ingest(Map)}, isolating
-   * runtime failures so the tide loop is never disrupted.
-   *
-   * @param batch the batch of key counts to ingest
-   */
-  private void ingestSafely(Map<String, Long> batch) {
-    if (batch.isEmpty()) {
-      return;
-    }
-    try {
-      detector.ingest(batch);
-    } catch (RuntimeException e) {
-      log.debug("Detector ingest failed for a batch of {} keys", batch.size(), e);
     }
   }
 }

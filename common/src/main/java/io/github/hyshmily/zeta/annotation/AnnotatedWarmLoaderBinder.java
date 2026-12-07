@@ -40,7 +40,6 @@ import org.springframework.aop.framework.Advised;
 import org.springframework.aop.framework.AopProxyUtils;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
-import org.springframework.core.ResolvableType;
 
 /**
  * Collects, validates, and binds every {@code @ZetaCached(selfWarmLoader = true)} method as its
@@ -291,7 +290,7 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
     }
     List<String> names = new ArrayList<>(2);
     for (String name : configurable.getSingletonNames()) {
-      if (!isUninstantiatedLazy(name) && expected.isInstance(beanFactory.getBean(name))) {
+      if (expected.isInstance(beanFactory.getBean(name))) {
         names.add(name);
       }
     }
@@ -428,7 +427,7 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
       if (!plan.condition().absent()) {
         throw new IllegalStateException(SELF_WARM_ANNOTATION + " on " + specific + " cannot combine with condition");
       }
-      if (plan.hasUnless() && plan.unless().referencesInvocationContext()) {
+      if (plan.unless().referencesInvocationContext()) {
         throw new IllegalStateException(SELF_WARM_ANNOTATION + " on " + specific + " only allows #result in unless");
       }
 
@@ -482,15 +481,11 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
                 " requires the key to cover all method parameters; use a ZetaWarmConfigurer loader instead"
             );
           }
-          Class<?> resolved = resolveParameterType(0, method, beanClass, method.getParameterTypes()[0]);
+          Class<?> resolved = PlanResolver.resolveParameterType(method, 0, beanClass, method.getParameterTypes()[0]);
           return encoding.singleDecoder(resolved);
         }
         case ARGUMENTS -> {
-          Class<?>[] declared = method.getParameterTypes();
-          Class<?>[] resolved = new Class<?>[declared.length];
-          for (int i = 0; i < declared.length; i++) {
-            resolved[i] = resolveParameterType(i, method, beanClass, declared[i]);
-          }
+          Class<?>[] resolved = PlanResolver.resolveParameterTypes(method, beanClass, method.getParameterTypes());
           return encoding.argumentsDecoder(resolved);
         }
         default -> throw new IllegalStateException(
@@ -501,20 +496,6 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
             "ZetaWarmConfigurer loader"
         );
       }
-    }
-
-    /**
-     * Resolves a potentially generic parameter type in the context of {@code beanClass}, falling
-     * back to the erased declared type when resolution is indeterminate.
-     *
-     * @param index        the zero-based parameter index
-     * @param method       the annotated method
-     * @param beanClass    the concrete bean class providing type variable bindings
-     * @param declaredType the erased declared parameter type
-     * @return the resolved parameter class
-     */
-    private static Class<?> resolveParameterType(int index, Method method, Class<?> beanClass, Class<?> declaredType) {
-      return ResolvableType.forMethodParameter(method, index, beanClass).resolve(declaredType);
     }
   }
 
@@ -548,7 +529,6 @@ public final class AnnotatedWarmLoaderBinder implements WarmLoaderBinder {
      */
     @Override
     public @Nullable Object load(String key) {
-      Objects.requireNonNull(key, "key must not be null");
       Object[] args = spec.decoder().decode(key);
       if (args == null) {
         return null;

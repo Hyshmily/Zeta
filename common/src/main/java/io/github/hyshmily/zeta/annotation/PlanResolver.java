@@ -678,7 +678,10 @@ public final class PlanResolver {
           continue;
         }
         String prefix = read.prefix();
-        Method warmOwner = stagedPlainWarm.containsKey(prefix) ? stagedPlainWarm.get(prefix) : plainWarmOwners.get(prefix);
+        Method warmOwner = stagedPlainWarm.get(prefix);
+        if (warmOwner == null) {
+          warmOwner = plainWarmOwners.get(prefix);
+        }
         // Both maps are consulted so a batch that scans the same namespace twice cannot hide its
         // own conflict behind the other map's empty slot.
         Method conflict = null;
@@ -1010,8 +1013,8 @@ public final class PlanResolver {
    * Resolves {@code ${...}} placeholders in an annotation attribute and fails fast if resolution
    * errors or leaves any unresolved placeholder token behind.
    */
-  private @Nullable String resolvePlaceholders(String role, @Nullable String raw, @Nullable Method method) {
-    if (raw == null || !raw.contains("${")) {
+  private @Nullable String resolvePlaceholders(String role, String raw, Method method) {
+    if (!raw.contains("${")) {
       return raw;
     }
     String resolved = raw;
@@ -1019,7 +1022,7 @@ public final class PlanResolver {
       try {
         resolved = beanFactory.resolveEmbeddedValue(raw);
       } catch (RuntimeException e) {
-        throw new IllegalStateException(role + " placeholder '" + raw + "' could not be resolved" + at(method), e);
+        throw new IllegalStateException(role + " placeholder '" + raw + "' could not be resolved for " + method, e);
       }
     }
     if (resolved != null && resolved.contains("${")) {
@@ -1027,8 +1030,8 @@ public final class PlanResolver {
         role +
           " placeholder was not resolved ('" +
           resolved +
-          "')" +
-          at(method) +
+          "') for " +
+          method +
           "; register a placeholder resolver or replace the placeholder"
       );
     }
@@ -1141,13 +1144,21 @@ public final class PlanResolver {
   }
 
   /**
+   * Resolves a potentially generic parameter type in the context of {@code contextType}, falling
+   * back to the erased declared type when resolution is indeterminate.
+   */
+  static Class<?> resolveParameterType(Method method, int index, Class<?> contextType, Class<?> declaredType) {
+    return ResolvableType.forMethodParameter(method, index, contextType).resolve(declaredType);
+  }
+
+  /**
    * Resolves each declared parameter type of {@code method} in the type-argument context of
    * {@code contextType}, falling back to the erased type when resolution is indeterminate.
    */
-  private static Class<?>[] resolveParameterTypes(Method method, Class<?> contextType, Class<?>[] erased) {
+  static Class<?>[] resolveParameterTypes(Method method, Class<?> contextType, Class<?>[] erased) {
     Class<?>[] resolved = new Class<?>[erased.length];
     for (int i = 0; i < erased.length; i++) {
-      resolved[i] = ResolvableType.forMethodParameter(method, i, contextType).resolve(erased[i]);
+      resolved[i] = resolveParameterType(method, i, contextType, erased[i]);
     }
     return resolved;
   }
@@ -1359,13 +1370,6 @@ public final class PlanResolver {
 
   private static boolean returnsOptional(Class<?> beanClass, Method method) {
     return resolvedReturnType(beanClass, method) == Optional.class;
-  }
-
-  /**
-   * Formats the optional {@code " for <method>"} suffix for diagnostic error messages.
-   */
-  private static String at(@Nullable Method method) {
-    return method == null ? "" : " for " + method;
   }
 
   /**
@@ -1585,11 +1589,7 @@ public final class PlanResolver {
      * @return the prebuilt read policy
      */
     GetPolicy readPolicy() {
-      return CachePlan.readPolicy(
-        Objects.requireNonNull(hard.staticSupplier(), "a static hard TTL has a supplier"),
-        Objects.requireNonNull(soft.staticSupplier(), "a static soft TTL has a supplier"),
-        soft.isDisabled()
-      );
+      return CachePlan.readPolicy(hard, soft, soft.isDisabled());
     }
 
     /**
@@ -1623,30 +1623,36 @@ public final class PlanResolver {
      * @throws IllegalStateException if the attribute combination is contradictory
      */
     static TargetShape classify(ZetaInvalidate invalidate, Method method) {
-      if (invalidate.allEntries() && invalidate.eachKey()) {
-        throw new IllegalStateException(
-          ZETA_INVALIDATE + " on " + method + " cannot combine allEntries = true with eachKey = true"
-        );
-      }
-      if (invalidate.allEntries() && !invalidate.key().isBlank()) {
-        throw new IllegalStateException(
-          ZETA_INVALIDATE +
-            " on " +
-            method +
-            " cannot combine allEntries = true with key = \"" +
-            invalidate.key() +
-            "\""
-        );
-      }
-      if (invalidate.eachKey() && invalidate.key().isBlank()) {
-        throw new IllegalStateException(
-          ZETA_INVALIDATE + " on " + method + " requires an explicit key when eachKey = true"
-        );
-      }
-      if (invalidate.allEntries()) {
+      boolean eachKey = invalidate.eachKey();
+      boolean blankKey = invalidate.key().isBlank();
+      boolean allEntries = invalidate.allEntries();
+      if (allEntries) {
+        if (eachKey) {
+          throw new IllegalStateException(
+            ZETA_INVALIDATE + " on " + method + " cannot combine allEntries = true with eachKey = true"
+          );
+        }
+        if (!blankKey) {
+          throw new IllegalStateException(
+            ZETA_INVALIDATE +
+              " on " +
+              method +
+              " cannot combine allEntries = true with key = \"" +
+              invalidate.key() +
+              "\""
+          );
+        }
         return ALL;
       }
-      return invalidate.eachKey() ? EACH_KEY : SINGLE;
+      if (eachKey) {
+        if (blankKey) {
+          throw new IllegalStateException(
+            ZETA_INVALIDATE + " on " + method + " requires an explicit key when eachKey = true"
+          );
+        }
+        return EACH_KEY;
+      }
+      return SINGLE;
     }
   }
 
@@ -1667,18 +1673,17 @@ public final class PlanResolver {
     }
 
     /**
-     * Rejects {@code void}/{@code Void} methods for cache verbs that must produce a value.
+     * Rejects {@code void}/{@code Void} methods for cache verbs that must produce a value and
+     * returns whether the resolved return type is {@link Optional}.
      */
-    private void requireValueReturn(String annotation) {
-      if (!returnsValue(beanClass, specific)) {
+    private boolean requireValueReturn(String annotation) {
+      Class<?> returnType = resolvedReturnType(beanClass, specific);
+      if (returnType == void.class || returnType == Void.class) {
         throw new IllegalStateException(
-          annotation +
-            " needs a value to cache, but " +
-            specific +
-            " returns " +
-            resolvedReturnType(beanClass, specific)
+          annotation + " needs a value to cache, but " + specific + " returns " + returnType
         );
       }
+      return returnType == Optional.class;
     }
 
     /**
@@ -1691,7 +1696,7 @@ public final class PlanResolver {
       List<ReadDeclaration> reads,
       List<PendingContract> contracts
     ) {
-      requireValueReturn(ZETA_CACHED);
+      boolean optional = requireValueReturn(ZETA_CACHED);
 
       NamespaceRef ns = namespace(read.cache());
       TtlPair ttls = ttls(read.hardTtl(), read.softTtl(), false);
@@ -1704,15 +1709,16 @@ public final class PlanResolver {
         ttls.hard(),
         ttls.soft(),
         ttls.bothContextFree() ? ttls.readPolicy() : null,
-        returnsOptional(beanClass, specific)
+        optional
       );
 
-      if (read.selfWarmLoader()) {
+      boolean selfWarm = read.selfWarmLoader();
+      if (selfWarm) {
         warmed.add(WarmSpec.of(beanClass, plan, ns.encoding()));
       }
       String prefix = ns.encoding().physicalPrefix();
       reads.add(
-        new ReadDeclaration(prefix, specific, beanClass, read.selfWarmLoader(), ns.encoding().format() == KeyFormat.PLAIN)
+        new ReadDeclaration(prefix, specific, beanClass, selfWarm, ns.encoding().format() == KeyFormat.PLAIN)
       );
 
       contracts.add(
@@ -1735,10 +1741,11 @@ public final class PlanResolver {
      * write's TTL mark a read namespace dynamic and refuse its prewarm.
      */
     private CachePlan.Write writePlan(ZetaPut write) {
-      requireValueReturn(ZETA_PUT);
+      boolean optional = requireValueReturn(ZETA_PUT);
 
       NamespaceRef ns = namespace(write.cache());
       TtlPair ttls = ttls(write.hardTtl(), write.softTtl(), true);
+      boolean sync = write.sync();
 
       return CachePlan.Write.of(
         specific,
@@ -1749,22 +1756,28 @@ public final class PlanResolver {
         compiled(write.unless(), "unless", true),
         ttls.hard(),
         ttls.soft(),
-        write.sync(),
-        ttls.bothConstant() ? ttls.writePolicy(write.sync()) : null,
-        returnsOptional(beanClass, specific)
+        sync,
+        ttls.bothConstant() ? ttls.writePolicy(sync) : null,
+        optional
       );
     }
 
     private CachePlan.Invalidate.Operation invalidateOperation(ZetaInvalidate invalidate) {
       TargetShape shape = TargetShape.classify(invalidate, specific);
       NamespaceRef ns = namespace(invalidate.cache());
-      boolean resultAllowed = !invalidate.beforeInvocation() && returnsValue(beanClass, specific);
-      InvalidatePolicy policy = new InvalidatePolicy(invalidate.scope(), invalidate.beforeInvocation());
+      boolean beforeInvocation = invalidate.beforeInvocation();
+      boolean resultAllowed = !beforeInvocation && returnsValue(beanClass, specific);
+      InvalidatePolicy policy = new InvalidatePolicy(invalidate.scope(), beforeInvocation);
       CompiledExpression condition = compiled(invalidate.condition(), "condition", resultAllowed);
       return switch (shape) {
         case ALL -> CachePlan.Invalidate.Operation.all(ns.cache(), policy, condition);
         case EACH_KEY -> eachKeyOperation(ns, resultAllowed, policy, invalidate, condition);
-        case SINGLE -> singleOperation(ns, resultAllowed, policy, invalidate, condition);
+        case SINGLE -> CachePlan.Invalidate.Operation.single(
+          ns.cache(),
+          key(ns, invalidate.key(), resultAllowed),
+          policy,
+          condition
+        );
       };
     }
 
@@ -1784,34 +1797,22 @@ public final class PlanResolver {
       return CachePlan.Invalidate.Operation.eachKey(ns.cache(), ns.encoding(), expression, slot, policy, condition);
     }
 
-    private CachePlan.Invalidate.Operation singleOperation(
-      NamespaceRef ns,
-      boolean resultAllowed,
-      InvalidatePolicy policy,
-      ZetaInvalidate invalidate,
-      CompiledExpression condition
-    ) {
-      return CachePlan.Invalidate.Operation.single(
-        ns.cache(),
-        key(ns, invalidate.key(), resultAllowed),
-        policy,
-        condition
-      );
-    }
-
     /**
-     * Resolves the cache namespace name and its configured key encoding.
+     * Resolves and validates the cache namespace name and its configured key encoding.
      */
-    private NamespaceRef namespace(@Nullable String rawCache) {
-      String cache = cacheName(rawCache);
-      return new NamespaceRef(cache, encoding(cache));
+    private NamespaceRef namespace(String rawCache) {
+      String cache = resolvePlaceholders("cache name", rawCache, specific);
+      if (cache == null || cache.isBlank()) {
+        throw new IllegalStateException("cache name must not be blank: set cache on " + specific);
+      }
+      return new NamespaceRef(cache, keys().encodingOf(cache));
     }
 
-    private CachePlan.Key key(NamespaceRef ns, @Nullable String raw, boolean resultAllowed) {
+    private CachePlan.Key key(NamespaceRef ns, String raw, boolean resultAllowed) {
       return CachePlan.Key.of(ns.encoding(), specific, compiled(raw, "cache key", resultAllowed), bindings);
     }
 
-    private CompiledExpression compiled(@Nullable String raw, String role, boolean resultAllowed) {
+    private CompiledExpression compiled(String raw, String role, boolean resultAllowed) {
       return CompiledExpression.of(
         raw,
         parser,
@@ -1826,12 +1827,12 @@ public final class PlanResolver {
     /**
      * Resolves and classifies both hard and soft TTL attributes declared on the method.
      */
-    private TtlPair ttls(@Nullable String rawHard, @Nullable String rawSoft, boolean resultAllowed) {
+    private TtlPair ttls(String rawHard, String rawSoft, boolean resultAllowed) {
       return new TtlPair(ttl("hardTtl", rawHard, resultAllowed, false), ttl("softTtl", rawSoft, resultAllowed, true));
     }
 
-    private CachePlan.Ttl ttl(String role, @Nullable String raw, boolean resultAllowed, boolean disableAllowed) {
-      if (raw != null && raw.contains("${")) {
+    private CachePlan.Ttl ttl(String role, String raw, boolean resultAllowed, boolean disableAllowed) {
+      if (raw.contains("${")) {
         // A resolved placeholder is data: the attribute author wrote a property key, not SpEL, so
         // the value must already be an integer literal and is never compiled as expression source.
         return CachePlan.Ttl.ofLiteral(role, resolvePlaceholders(role, raw, specific), specific, disableAllowed);
@@ -1846,25 +1847,6 @@ public final class PlanResolver {
         resultAllowed,
         disableAllowed
       );
-    }
-
-    /**
-     * Resolves and validates the logical cache name declared on the method.
-     */
-    private String cacheName(@Nullable String raw) {
-      String cache = resolvePlaceholders("cache name", raw, specific);
-      if (cache == null || cache.isBlank()) {
-        throw new IllegalStateException("cache name must not be blank: set cache on " + specific);
-      }
-      NamespaceKeys.validateName(cache);
-      return cache;
-    }
-
-    /**
-     * Returns the namespace's configured encoder.
-     */
-    private KeyEncoding encoding(String cache) {
-      return keys().encodingOf(cache);
     }
   }
 }
