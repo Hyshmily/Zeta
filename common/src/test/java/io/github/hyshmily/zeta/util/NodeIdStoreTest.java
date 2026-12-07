@@ -123,6 +123,8 @@ class NodeIdStoreTest {
 
   @Test
   void unwritableDirectoryKeepsTheIdInMemory() throws IOException {
+    // A regular file where the state directory belongs fails every write by construction, on every
+    // platform and for root too — unlike a permission bit, which Windows ignores entirely.
     Path occupied = stateDir.resolve("occupied");
     Files.writeString(occupied, "not a directory");
 
@@ -131,6 +133,13 @@ class NodeIdStoreTest {
 
     assertThatCode(() -> identity.reassignNodeId(517)).doesNotThrowAnyException();
     assertThat(identity.nodeId()).isEqualTo(517);
-    assertThat(new NodeIdStore(occupied, "inst-a").file()).doesNotExist();
+
+    // Read the failure back through the store rather than asserting the path doesNotExist(): on POSIX
+    // a path whose parent is a regular file answers ENOTDIR, and doesNotExist() is false for every
+    // unreadable path, not only for a missing one — it would fail only off Windows.
+    assertThat(new NodeIdStore(occupied, "inst-a").load())
+      .as("a failed write must leave no record the next boot could read")
+      .isEmpty();
+    assertThat(occupied).as("the planted file must survive intact").hasContent("not a directory");
   }
 }
