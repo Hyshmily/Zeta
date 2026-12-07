@@ -91,7 +91,7 @@ public class ZetaFacadeAutoConfiguration {
   @ConditionalOnMissingBean
   @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   public NodeIdentity nodeIdentity(ZetaProperties properties) {
-    return NodeIdentity.resolve(properties.getInstanceId(), properties.getNodeId(), properties.getStateDir());
+    return NodeIdentity.resolve(properties.getInstanceId(), properties.getNodeId());
   }
 
   /**

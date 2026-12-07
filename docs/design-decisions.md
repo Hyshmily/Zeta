@@ -4838,39 +4838,23 @@ frame and heals again.
 _Known boundary:_ the 10-bit birthday bound makes a colliding pair the normal state above ~38
 instances (50% chance of one pair at 38), and widening the field is not the fix: the threshold
 scales as √N, so two extra node bits move it to 54 and cost half the 4096/ms sequence window. The
-heal is also not free — it costs one frame of divergence plus a WARN — so a fleet that restarts
-often must not re-heal the same pair on every boot. That is what the state directory below is for.
+heal is also not free — it costs one frame of divergence plus a WARN, and it dies with the process,
+so a fleet that restarts often re-heals the same pair on every boot. The answer is a unique id per
+instance (`zeta.local.node-id`), which removes the collision instead of compensating for it.
 
-**A healed node id is durable only where the instance id is stable.** `zeta.local.state-dir`
-(default `~/.zeta`) holds one record per instance, named `node-id-<crc32 of the instance id>`;
-`NodeIdentity.resolve` reads it before falling back to the CRC32 derivation, and `reassignNodeId`
-writes it after the sync plane heals a collision. Persistence is gated on two conditions, and both
-gates are load-bearing. It is keyed by the instance id, so it is consulted only when
-`zeta.local.instance-id` is configured — the auto-detected id carries a fresh random suffix per
-process (`autoInstanceId`), so a file written under the previous process's id would never be read
-again, and only the litter would survive. It is disabled when `zeta.local.node-id` is configured —
-the operator's pin wins the next boot regardless, so persisting a heal under it would store a value
-that is ignored on load, which reads as a working mechanism that never takes effect.
-Owners: `NodeIdentity`, `NodeIdStore`, `ZetaProperties.stateDir`.
-
-_Ruled out:_ keying the file by `host:port` or by the auto instance id. `host:port` is stable across
-restarts but not per context: two Spring contexts in one JVM would share one record and therefore
-one node id, reintroducing the exact collision the file exists to prevent. The auto instance id is
-the mirror image — unique per context but rotated per process, so a record keyed by it is never found
-again. The configured instance id is the one key that is both stable and per context.
-
-**A state record describes one instance or is ignored.** The file name is a CRC32 of the instance id
-rather than a fixed `node-id`, because the default directory is shared: a fixed name would let the
-last healer erase the record of the instance that healed first, and the erased instance would come
-back on its derived id and re-collide. The instance id recorded <em>inside</em> the file is still the
-authority — a directory copied to another deployment, or restored from a backup onto a
-differently-named instance, carries the right file name only by accident and is ignored, because
-applying it would hand that instance a stranger's id and mint stamps that collide with a live peer:
-silent, and exactly the failure the heal exists to end. Every other failure mode degrades to
-derivation instead of failing startup: a missing file, an unparseable one, an id outside `0..1023`,
-or an unwritable directory (one WARN, then the id stays in memory for the process and is re-derived
-on the next boot). The write is a temp-file rename so a record is never read half-written. Owner:
-`NodeIdStore`.
+_Ruled out:_ persisting a healed id to disk (`zeta.local.state-dir`, one
+`node-id-<crc32 of the instance id>` record read by `NodeIdentity.resolve` and written by
+`reassignNodeId`), so a restart resumed the healed id instead of re-deriving the colliding one. It
+traded a bounded, self-closing window for hidden host-local state, and every cost landed on the
+deployment rather than on the collision: the id stopped being a function of the configuration, so
+two replicas started from identical settings could hold different ids and support could no longer
+name the node behind a stamp from the configuration alone; the write ran inside the heal lock on the
+decode thread, so a home directory on NFS put a blocking filesystem call in front of every
+subsequent frame; and a persisted heal silenced the very signal (`nodeIdCollisions`, the startup
+WARN) that a static id conflict is still configured. The window it closed is the one an active peer
+closes by itself within a frame — a peer that is down is not minting conflicting stamps — while
+above the birthday bound, where re-heals actually recur, the prescribed answer is a pinned
+`node-id`. The mechanism never shipped, so no compatibility path survives it.
 
 **The clock merges observed stamps, within a forward-drift bound — and reports acceptance.**
 `observe(stamp)` raises a local floor to the highest accepted stamp and returns whether the stamp

@@ -16,8 +16,6 @@
 package io.github.hyshmily.zeta.util;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.zip.CRC32;
 import lombok.extern.slf4j.Slf4j;
@@ -34,15 +32,16 @@ import org.jspecify.annotations.Nullable;
  * <ul>
  *   <li>{@code instanceId}: {@code zeta.local.instance-id} when non-blank; otherwise
  *       {@code <server.port|SERVER_PORT|instance>-<HOSTNAME|local>-<8-char hex>}.</li>
- *   <li>{@code nodeId}: {@code zeta.local.node-id} ({@code 0..1023}) when set; otherwise the id
- *       persisted by a previous heal in {@code zeta.local.state-dir} for this instance id;
- *       otherwise a stable CRC32 hash of {@code instanceId} masked to 10 bits.</li>
+ *   <li>{@code nodeId}: {@code zeta.local.node-id} ({@code 0..1023}) when set; otherwise a stable
+ *       CRC32 hash of {@code instanceId} masked to 10 bits.</li>
  * </ul>
  *
  * <p>Two instances sharing a {@code nodeId} can mint identical stamps within the same millisecond,
  * causing equal-version guards to skip updates in both directions. The {@code nodeId} is therefore
  * mutable: {@link #reassignNodeId(long)} lets the sync plane move this instance to an unoccupied id
- * when a collision is observed, without replacing the bean every collaborator holds.
+ * when a collision is observed, without replacing the bean every collaborator holds. A heal is
+ * process-local — it is re-derived on the next boot, and a pinned {@code zeta.local.node-id} is the
+ * only way to keep a fleet off a colliding pair across restarts.
  */
 @Internal
 @Slf4j
@@ -69,26 +68,21 @@ public final class NodeIdentity {
   /** Written only by {@link #reassignNodeId(long)}; readers on every plane see one volatile read. */
   private volatile long nodeId;
 
-  /** Durable home for a healed id, or {@code null} when the deployment configured no state directory. */
-  private final @Nullable NodeIdStore store;
-
   /**
    * Creates an identity. Use {@link #resolve} — it owns the configuration contract; this
    * constructor takes values the caller has already validated and resolved.
    *
    * @param instanceId unique non-blank instance identifier
    * @param nodeId     10-bit {@code dataVersion} node identifier in {@code [0, MAX_NODE_ID]}
-   * @param store      durable home for a later heal, or {@code null} to keep the id in memory only
    * @throws IllegalArgumentException when the instance id is blank or the node id is out of range
    */
-  NodeIdentity(String instanceId, long nodeId, @Nullable NodeIdStore store) {
+  NodeIdentity(String instanceId, long nodeId) {
     if (instanceId.isBlank()) {
       throw new IllegalArgumentException("instanceId must not be blank");
     }
     requireNodeId(nodeId);
     this.instanceId = instanceId;
     this.nodeId = nodeId;
-    this.store = store;
   }
 
   /**
@@ -110,8 +104,7 @@ public final class NodeIdentity {
   }
 
   /**
-   * Moves this instance to another node id after a collision was observed, persisting it when a
-   * state directory is configured.
+   * Moves this instance to another node id after a collision was observed.
    *
    * <p>The stamp clock that embeds this id must be reassigned in the same step; the sync listener
    * owns that pairing.
@@ -122,9 +115,6 @@ public final class NodeIdentity {
   public void reassignNodeId(long nodeId) {
     requireNodeId(nodeId);
     this.nodeId = nodeId;
-    if (store != null) {
-      store.save(nodeId);
-    }
   }
 
   private static void requireNodeId(long nodeId) {
@@ -142,48 +132,20 @@ public final class NodeIdentity {
    * Resolves a {@link NodeIdentity} from optional configuration overrides, falling back to
    * auto-detection for {@code instanceId} and CRC32 derivation for {@code nodeId}.
    *
+   * <p>The id is a pure function of the configuration, so two replicas started from the same
+   * settings hold the same id — and a restart reproduces the id the previous process booted on,
+   * including one the sync plane healed away from. That is the point of a pin: above the 10-bit
+   * birthday bound (~38 instances) a derived collision is the normal state, and only
+   * {@code zeta.local.node-id} keeps a fleet off it.
+   *
    * @param configuredInstanceId configured {@code zeta.local.instance-id}, or {@code null}/blank
    * @param configuredNodeId     configured {@code zeta.local.node-id}, or {@code null} to derive
    * @return the resolved {@link NodeIdentity}
    * @throws IllegalArgumentException if {@code configuredNodeId} is outside {@code [0, MAX_NODE_ID]}
    */
   public static NodeIdentity resolve(@Nullable String configuredInstanceId, @Nullable Integer configuredNodeId) {
-    return resolve(configuredInstanceId, configuredNodeId, null);
-  }
-
-  /**
-   * Resolves a {@link NodeIdentity} from optional configuration overrides, preferring the node id a
-   * previous heal persisted in {@code stateDir}.
-   *
-   * <p>The state file is keyed by the instance id, so it is consulted only when that id is
-   * configured: an auto-detected instance id carries a fresh random suffix per process, and a file
-   * written under the previous process's id would never be read again. An explicit
-   * {@code zeta.local.node-id} pins the id already and needs no store, so a heal under it stays in
-   * memory — the operator's value wins on the next boot.
-   *
-   * @param configuredInstanceId configured {@code zeta.local.instance-id}, or {@code null}/blank
-   * @param configuredNodeId     configured {@code zeta.local.node-id}, or {@code null} to derive
-   * @param stateDir             configured {@code zeta.local.state-dir}, or {@code null} to keep the
-   *                             id in memory only
-   * @return the resolved {@link NodeIdentity}
-   * @throws IllegalArgumentException if {@code configuredNodeId} is outside {@code [0, MAX_NODE_ID]}
-   */
-  public static NodeIdentity resolve(
-    @Nullable String configuredInstanceId,
-    @Nullable Integer configuredNodeId,
-    @Nullable Path stateDir
-  ) {
-    String resolvedInstance;
-    boolean configuredInstance;
-    if (configuredInstanceId != null && !configuredInstanceId.isBlank()) {
-      resolvedInstance = configuredInstanceId;
-      configuredInstance = true;
-    } else {
-      resolvedInstance = autoInstanceId();
-      configuredInstance = false;
-    }
-    NodeIdStore store =
-      configuredNodeId == null && configuredInstance ? NodeIdStore.open(stateDir, resolvedInstance) : null;
+    String resolvedInstance =
+      configuredInstanceId != null && !configuredInstanceId.isBlank() ? configuredInstanceId : autoInstanceId();
 
     String source;
     long resolvedNode;
@@ -191,19 +153,13 @@ public final class NodeIdentity {
       resolvedNode = configuredNodeId;
       source = " from zeta.local.node-id";
     } else {
-      OptionalLong persisted = store == null ? OptionalLong.empty() : store.load();
-      if (persisted.isPresent()) {
-        resolvedNode = persisted.getAsLong();
-        source = " restored from zeta.local.state-dir";
-      } else {
-        resolvedNode = deriveNodeId(resolvedInstance);
-        source =
-          " derived from the instance id; set zeta.local.node-id explicitly for clusters above ~30 " +
-          "instances (10-bit collision risk)";
-      }
+      resolvedNode = deriveNodeId(resolvedInstance);
+      source =
+        " derived from the instance id; set zeta.local.node-id explicitly for clusters above ~30 " +
+        "instances (10-bit collision risk)";
     }
 
-    NodeIdentity identity = new NodeIdentity(resolvedInstance, resolvedNode, store);
+    NodeIdentity identity = new NodeIdentity(resolvedInstance, resolvedNode);
     log.info(
       "Node identity: instanceId='{}', dataVersion node id {} (10 bits){}",
       resolvedInstance,

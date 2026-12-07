@@ -22,7 +22,6 @@ import io.github.hyshmily.zeta.policy.HeatTrigger;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
-import java.nio.file.Path;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
@@ -261,20 +260,6 @@ class ZetaPropertiesTest {
     assertThat(violationMessages(p)).contains(
       "zeta.local.heartbeat.adaptive-floor-ms must be <= zeta.local.heartbeat.timeout-ms"
     );
-  }
-
-  @Test
-  void stateDirDefaultsToUserHomeAndBlankTurnsItOff() {
-    ZetaProperties p = props();
-
-    assertThat(p.getStateDir()).isEqualTo(Path.of(System.getProperty("user.home"), ".zeta"));
-
-    p.setStateDir(Path.of(""));
-    assertThat(p.getStateDir()).as("an empty value is the off switch").isEqualTo(Path.of(""));
-
-    Path configured = Path.of("build", "zeta-state");
-    p.setStateDir(configured);
-    assertThat(p.getStateDir()).isEqualTo(configured);
   }
 
   private static Set<String> violationMessages(ZetaProperties properties) {

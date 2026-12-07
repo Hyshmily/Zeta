@@ -340,11 +340,6 @@
       "description": "Explicit 10-bit dataVersion node id (0..1023), embedded in every stamp the stamp clock mints. When unset it is derived from the instance id."
     },
     {
-      "name": "zeta.local.state-dir",
-      "type": "java.nio.file.Path",
-      "description": "Directory holding the per-instance node-id record that makes a self-healed node id durable across restarts (<user.home>/.zeta by default; set empty to disable). Only used when instance-id is configured and node-id is not; a failed write warns once and keeps the id in memory."
-    },
-    {
       "name": "zeta.local.clock-max-forward-drift-ms",
       "type": "java.lang.Long",
       "description": "Largest forward distance (ms) an observed peer stamp may lead local physical time before the stamp clock refuses to raise its floor. Rejects broken clocks, not ordinary NTP skew; the message itself is still applied.",
