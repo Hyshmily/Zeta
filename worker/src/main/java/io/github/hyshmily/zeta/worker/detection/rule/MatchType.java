@@ -22,26 +22,16 @@ import org.jspecify.annotations.Nullable;
 /**
  * How a rule's pattern selects keys.
  *
- * <p>
- * Specificity is also the second sort key of a {@link RuleSet} (after
- * {@code priority}):
- * an exact rule outranks a namespace rule, which outranks a prefix rule, which
- * outranks a regex rule at the same priority.
+ * <p>Specificity is the second sort key of a {@link RuleSet} (after {@code priority}): an exact
+ * rule outranks a prefix rule, which outranks a regex rule at the same priority.
  */
 public enum MatchType {
   /** {@code key.equals(pattern)}. */
   EXACT(0),
-  /**
-   * Keys inside the annotation namespace: {@code pattern} followed by a
-   * {@code ':'} or the U+0000 namespace delimiter. A key that merely starts
-   * with the same characters — the sibling {@code users_profile:42} for the
-   * pattern {@code users} — does not match.
-   */
-  NAMESPACE(1),
   /** {@code key.startsWith(pattern)}. */
-  PREFIX(2),
+  PREFIX(1),
   /** {@code pattern.matcher(key).matches()} — a whole-key match. */
-  REGEX(3);
+  REGEX(2);
 
   private final int specificity;
 
@@ -49,10 +39,7 @@ public enum MatchType {
     this.specificity = specificity;
   }
 
-  /**
-   * Lower is more specific; used only as a deterministic tiebreak inside one
-   * priority.
-   */
+  /** Lower is more specific; used as a deterministic tiebreak inside one priority. */
   public int specificity() {
     return specificity;
   }
@@ -61,24 +48,16 @@ public enum MatchType {
    * Tests one key against this rule's pattern.
    *
    * @param pattern the configured pattern; never {@code null}
-   * @param regex   the compiled pattern for {@link #REGEX}, {@code null} for the
-   *                other types
+   * @param regex   the compiled pattern (must be non-null for {@link #REGEX}; {@code null} for
+   *                other types)
    * @param key     the cache key
    * @return {@code true} when the rule selects the key
    */
   public boolean matches(String pattern, @Nullable Pattern regex, String key) {
     return switch (this) {
       case EXACT -> key.equals(pattern);
-      case NAMESPACE -> {
-        int len = pattern.length();
-        if (key.length() <= len || !key.startsWith(pattern)) {
-          yield false;
-        }
-        char sep = key.charAt(len);
-        yield sep == ':' || sep == '\u0000';
-      }
       case PREFIX -> key.startsWith(pattern);
-      case REGEX -> Objects.requireNonNull(regex, "regex").matcher(key).matches();
+      case REGEX -> Objects.requireNonNull(regex, "regex must not be null for REGEX").matcher(key).matches();
     };
   }
 }

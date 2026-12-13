@@ -68,7 +68,7 @@ class HotKeyCacheWarmTest {
         5,
         5,
         flightExecutor,
-        new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 64)
+        new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 64, null)
       ),
       lifecycle,
       new DefaultBackgroundRefresher(
@@ -95,7 +95,10 @@ class HotKeyCacheWarmTest {
     cache.setWarmScheduler(warmScheduler);
     CacheLoader<String, Object> loader = key -> "warm";
 
-    WarmOutcome outcome = cache.warmAsync("warm-key", loader, 60_000L, 0L).toCompletableFuture().get(5, TimeUnit.SECONDS);
+    WarmOutcome outcome = cache
+      .warmAsync("warm-key", loader, 60_000L, 0L)
+      .toCompletableFuture()
+      .get(5, TimeUnit.SECONDS);
 
     assertThat(outcome).isEqualTo(WarmOutcome.STORED);
     assertThat(table.getIfPresent("warm-key")).isNotNull();

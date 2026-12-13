@@ -197,7 +197,7 @@ class WireCodecTest {
       SyncType.INVALIDATE_ALL,
       SyncType.INVALIDATE_PREFIX
     )) {
-      String key = type == SyncType.INVALIDATE_ALL ? null : "users\u0000u-1";
+      String key = type == SyncType.INVALIDATE_ALL ? null : "users:u-1";
       WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, type, 11L, 5L, key);
 
       WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
@@ -263,15 +263,47 @@ class WireCodecTest {
 
   @Test
   void anUnknownSyncTypeIsDropped() {
-    ByteWriter writer = new ByteWriter(24);
-    writer.writeByte(WireFrame.TAG_SYNC);
-    writer.writeNullableString("order");
-    writer.writeNullableString("inst-1");
-    writer.writeVarLong(7L);
-    writer.writeByte(9);
-    writer.writeLong(1L);
+    for (byte badCode : new byte[] { 0, 9, -1 }) {
+      ByteWriter writer = new ByteWriter(24);
+      writer.writeByte(WireFrame.TAG_SYNC);
+      writer.writeNullableString("order");
+      writer.writeNullableString("inst-1");
+      writer.writeVarLong(7L);
+      writer.writeByte(badCode);
+      writer.writeLong(1L);
 
-    assertThat(WireCodec.decodeSync(new WireFrame(writer.toByteArray()), ACCEPT_ALL, "inst-2")).isNull();
+      assertThat(WireCodec.decodeSync(new WireFrame(writer.toByteArray()), ACCEPT_ALL, "inst-2"))
+        .as("unknown wire code %d", badCode)
+        .isNull();
+    }
+  }
+
+  /** Wire operation bytes are explicit and independent of enum declaration order. */
+  @Test
+  void syncWireCodesAreExplicitAndStable() {
+    assertThat(syncWireCode(WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k"))).isEqualTo(
+      (byte) 1
+    );
+    assertThat(syncWireCode(WireCodec.encodeSync("order", "inst-1", 7L, SyncType.REFRESH, 1L, 5L, "k"))).isEqualTo(
+      (byte) 2
+    );
+    assertThat(
+      syncWireCode(WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE_ALL, 1L, 5L, null))
+    ).isEqualTo((byte) 3);
+    assertThat(
+      syncWireCode(WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE_PREFIX, 1L, 5L, "u:"))
+    ).isEqualTo((byte) 4);
+    assertThat(
+      syncWireCode(WireCodec.encodeSyncBatch("order", "inst-1", 7L, 1L, List.of(new SyncEntry("k", 5L))))
+    ).isEqualTo((byte) 5);
+  }
+
+  private static byte syncWireCode(WireFrame frame) {
+    ByteReader reader = new ByteReader(frame.bytes(), 1);
+    reader.readNullableString();
+    reader.readNullableString();
+    reader.readVarLong();
+    return reader.readByte();
   }
 
   @Test

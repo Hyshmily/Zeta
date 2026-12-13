@@ -49,8 +49,7 @@ import org.openjdk.jmh.annotations.*;
 
 /**
  * Cost of a full L1-hit {@code get} — the single hottest read path in the
- * library: Caffeine lookup → unwrap →
- * detector add + buffered report → local-promotion check.
+ * library: Caffeine lookup → unwrap → shared access counter record.
  *
  * <p>Wiring mirrors production ({@code ZetaAutoConfiguration} shapes: real
  * {@link HeavyKeeper}, {@link HotKeyDetector}, {@link KeyReporter} with
@@ -112,7 +111,7 @@ public class HotHitBenchmark {
     }
 
     private static CircuitBreakerRegistry outOfProcessBreakers() {
-      return new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 1);
+      return new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 1, null);
     }
 
     @Override
@@ -166,10 +165,11 @@ public class HotHitBenchmark {
   }
 
   ScheduledExecutorService scheduler;
-  KeyReporter reporter;
+  AccessCounter accessCounter;
   HotKeyCache cachePlain;
-  String[] keys;
+  KeyReporter reporter;
   String[] bigKeys;
+  String[] keys;
 
   /** Per-thread cursor so multi-thread variants never share a mutable index. */
   final ThreadLocal<int[]> cursor = ThreadLocal.withInitial(() -> new int[1]);
@@ -217,7 +217,7 @@ public class HotHitBenchmark {
     this.reporter = reporter;
     // design decisions: access counting: one shared access counter feeds detection AND reporting; the
     // per-hit cost under test is exactly one buffered append.
-    AccessCounter accessCounter = new AccessCounter(detector, reporter, scheduler, 50L, 500L);
+    accessCounter = new AccessCounter(detector, reporter, scheduler, 50L, 500L);
     accessCounter.afterPropertiesSet();
     SingleFlight flight = new PassThroughFlight();
     cachePlain = new HotKeyCache(caffeine, flight, entryLifecycle, refresher, accessCounter, broadcast, stampClock);
@@ -246,9 +246,12 @@ public class HotHitBenchmark {
 
   @TearDown(Level.Trial)
   public void tearDown() {
-    // Orderly first: stop the tide loop before killing the shared
+    // Orderly first: stop the tide loop and reporter before killing the shared
     // scheduler, otherwise an in-flight reschedule logs a shutdown-race
     // ERROR (harmless, but noisy).
+    if (accessCounter != null) {
+      accessCounter.destroy();
+    }
     reporter.stop();
     scheduler.shutdownNow();
   }

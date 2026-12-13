@@ -19,7 +19,6 @@ import static org.mockito.Mockito.*;
 
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
-
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -142,7 +141,7 @@ class BroadcastBufferMergeTest {
     verifyNoMoreInteractions(publisher);
   }
 
-  /** A prefix clear cancels matching old records and leaves other namespaces alone. */
+  /** A prefix clear cancels matching old records and leaves other prefixes alone. */
   @Test
   void invalidatePrefix_removesOnlyMatchingOldRecords() {
     BroadcastBuffer buf = buffer();
@@ -159,7 +158,7 @@ class BroadcastBufferMergeTest {
     verifyNoMoreInteractions(publisher);
   }
 
-  /** A full clear cancels every old record, including other namespaces. */
+  /** A full clear cancels every old record, across all prefixes. */
   @Test
   void invalidateAll_cancelsEveryOldRecord() {
     BroadcastBuffer buf = buffer();

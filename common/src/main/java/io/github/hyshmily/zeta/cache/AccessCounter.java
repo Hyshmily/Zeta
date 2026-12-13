@@ -62,7 +62,7 @@ import org.springframework.beans.factory.InitializingBean;
  * <p><b>Non-reporting reads stay off the read thread's sketch locks.</b> A read whose
  * {@code GetPolicy.report} is {@code false} is batched into the detector leg and drained on the
  * next tide, where it is delivered to the {@link ReadObserver} as its own batch — the read thread
- * itself never resolves a namespace policy or probes heat.
+ * itself never resolves a key policy or probes heat.
  *
  * <p><b>Thread safety.</b> {@link #record(String, boolean)} is lock-free via {@link WaveCounter}.
  * Detector accumulation and scheduled flushes serialize on {@code this} so shutdown draining never
@@ -111,14 +111,6 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   private volatile ReadObserver readObserver = ReadObserver.NONE;
 
   /**
-   * Accumulator batching every tide until {@link #detectorIntervalMs} elapses. It is the bridge
-   * between the tide pacer (which can compress a burst toward 50 ms) and the sketch's 500 ms
-   * ingest, so it exists with or without a reporter.
-   */
-  @GuardedBy("this")
-  private DetectorAccumulator detectorAccumulator;
-
-  /**
    * Reads excluded from worker reporting, batched until the next tide drains them into the
    * detector leg. Swapped wholesale on drain so the map never grows with the process's key space.
    */
@@ -127,6 +119,14 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   /** Armed one-shot task flushing {@link #detectorAccumulator} even when traffic goes idle. */
   @GuardedBy("this")
   private @Nullable ScheduledFuture<?> pendingDetectorFlush;
+
+  /**
+   * Accumulator batching every tide until {@link #detectorIntervalMs} elapses. It is the bridge
+   * between the tide pacer (which can compress a burst toward 50 ms) and the sketch's 500 ms
+   * ingest, so it exists with or without a reporter.
+   */
+  @GuardedBy("this")
+  private DetectorAccumulator detectorAccumulator;
 
   /** Monotonic timestamp in milliseconds of the most recent sketch ingest. */
   @GuardedBy("this")
@@ -201,7 +201,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * warm scheduler: a cache hit pays one map increment, never a task-map walk, a policy lookup and
    * a heat probe.
    *
-   * @param cacheKey the accessed physical key
+   * @param cacheKey the accessed business key
    * @param report   {@code true} to include this read in the worker reporting pipeline
    */
   void record(String cacheKey, boolean report) {
@@ -226,7 +226,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   /**
    * Records {@code count} accesses for one key according to an explicit {@link Zeta.TagMode}.
    *
-   * @param cacheKey the accessed physical key
+   * @param cacheKey the accessed business key
    * @param count    the positive number of accesses to record
    * @param mode     the pipeline routing mode, as validated by the facade
    */
@@ -244,10 +244,13 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   /**
    * Records weighted accesses for a batch of keys under one shared {@link Zeta.TagMode}.
    *
-   * @param keyCounts validated map from physical key to positive access count
+   * @param keyCounts validated map from business key to positive access count
    * @param mode      the pipeline routing mode, as validated by the facade
    */
   public void recordAll(Map<String, Long> keyCounts, Zeta.TagMode mode) {
+    if (keyCounts.isEmpty()) {
+      return;
+    }
     switch (mode) {
       case RECORD -> keyCounts.forEach(counter::count);
       case DETECT_ONLY -> ingestSafely(keyCounts);
@@ -337,7 +340,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * Publishes a single report-only access directly to {@link #reporter} without updating the local
    * detector sketch.
    *
-   * @param cacheKey the accessed physical key
+   * @param cacheKey the accessed business key
    * @param count    the positive access count
    */
   private void addReportOnly(String cacheKey, long count) {
@@ -354,7 +357,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * @param keyCounts validated map of key counts
    */
   private void addReportOnlyBatch(Map<String, Long> keyCounts) {
-    if (reporter == null || keyCounts.isEmpty()) {
+    if (reporter == null) {
       return;
     }
     reporter.publishDirect(Collections.unmodifiableMap(keyCounts));
@@ -571,9 +574,6 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * @param batch the batch of key counts to ingest
    */
   private void ingestSafely(Map<String, Long> batch) {
-    if (batch.isEmpty()) {
-      return;
-    }
     try {
       detector.ingest(batch);
     } catch (RuntimeException e) {

@@ -31,13 +31,19 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
+import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -48,7 +54,7 @@ import org.junit.jupiter.api.Test;
  */
 class DefaultBackgroundRefresherTest {
 
-  private static final String KEY = "users\u0000[J:42]";
+  private static final String KEY = "users:42";
   private static final java.util.function.Predicate<Object> ACCEPT_ALL = value -> true;
 
   private Cache<String, CacheEntry> cache;
@@ -189,9 +195,13 @@ class DefaultBackgroundRefresherTest {
 
   @Test
   void renewHard_shouldReportTheLoaderFailureUnwrapped() {
-    var renewal = refresher.renewHard(KEY, () -> {
-      throw new IllegalStateException("boom");
-    }, ACCEPT_ALL);
+    var renewal = refresher.renewHard(
+      KEY,
+      () -> {
+        throw new IllegalStateException("boom");
+      },
+      ACCEPT_ALL
+    );
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
     task.run();
@@ -205,11 +215,9 @@ class DefaultBackgroundRefresherTest {
   }
 
   /**
-   * A peer REFRESH that degraded to a soft close leaves the resident in place while recording a
-   * tombstone <em>above</em> the resident's own version. A version comparison made the retry-window
-   * close a no-op forever: the soft deadline stayed in the past, every read launched another soft
-   * refresh, and every one of them hit the failing source again. Identity settles it — the ticket
-   * still owns the exact entry, so the window closes.
+   * Entry identity settles retry-window closure even when an invalidation tombstone sits above the
+   * resident's version (e.g. a peer REFRESH soft-close): as long as the exact sampled entry is
+   * still resident, a failed soft refresh closes its retry window to the hard deadline.
    */
   @Test
   void aFailedSoftRefresh_shouldCloseTheRetryWindowUnderAHigherTombstone() {
@@ -348,6 +356,202 @@ class DefaultBackgroundRefresherTest {
     assertThat(cache.getIfPresent(KEY)).isNull();
   }
 
+  @Test
+  void triggerBackgroundRefreshBatch_batchesAllKeysInOneShardBehindOnePermit() {
+    String k1 = "users:1";
+    String k2 = "users:2";
+    cache.put(k1, EntryDraft.blank(ttlPolicy).value("old1").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
+    AtomicInteger calls = new AtomicInteger();
+
+    Map<String, Long> softTtls = new LinkedHashMap<>();
+    softTtls.put(k1, 30_000L);
+    softTtls.put(k2, 30_000L);
+    refresher.triggerBackgroundRefreshBatch(
+      softTtls,
+      keys -> {
+        calls.incrementAndGet();
+        return Map.of(k1, new VersionedValue("fresh1", 2L), k2, new VersionedValue("fresh2", 2L));
+      },
+      (k, v) -> true
+    );
+
+    assertThat(submitted).as("one shard produces one background task, not N").hasSize(1);
+    assertThat(refresher.availablePermits()).as("one shard spends one permit").isZero();
+    assertThat(refresher.isRefreshing(k1)).isTrue();
+    assertThat(refresher.isRefreshing(k2)).isTrue();
+
+    runSubmitted();
+
+    assertThat(calls).hasValue(1);
+    assertThat(cache.getIfPresent(k1).getValue()).isEqualTo("fresh1");
+    assertThat(cache.getIfPresent(k2).getValue()).isEqualTo("fresh2");
+    assertThat(refresher.availablePermits()).isEqualTo(1);
+    assertThat(refresher.isRefreshing(k1)).isFalse();
+    assertThat(refresher.isRefreshing(k2)).isFalse();
+  }
+
+  @Test
+  void triggerBackgroundRefreshBatch_isolatesShardFailuresAndClosesRetryWindows() {
+    ZetaProperties properties = new ZetaProperties();
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
+    warm.pattern("users:*").disableWarm().register();
+    warm.pattern("orders:*").disableWarm().register();
+    policies.validateAndFreeze();
+    CircuitBreakerRegistry sharded = new CircuitBreakerRegistry(properties.getCircuitBreaker(), 100, policies);
+    DefaultBackgroundRefresher shardedRefresher = new DefaultBackgroundRefresher(
+      cache,
+      new BackgroundReloader(submitted::add, Runnable::run, properties.getRefreshTimeoutMs(), sharded),
+      lifecycle,
+      2
+    );
+
+    cache.put("users:1", EntryDraft.blank(ttlPolicy).value("u1").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put("users:2", EntryDraft.blank(ttlPolicy).value("u2").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put("orders:1", EntryDraft.blank(ttlPolicy).value("o1").version(1L).ttl(60_000L, 30_000L).build());
+
+    Map<String, Long> softTtls = new LinkedHashMap<>();
+    softTtls.put("users:1", 30_000L);
+    softTtls.put("users:2", 30_000L);
+    softTtls.put("orders:1", 30_000L);
+    shardedRefresher.triggerBackgroundRefreshBatch(
+      softTtls,
+      keys -> {
+        if (keys.iterator().next().startsWith("users:")) {
+          throw new IllegalStateException("users down");
+        }
+        return Map.of("orders:1", new VersionedValue("o1-fresh", 2L));
+      },
+      (k, v) -> true
+    );
+
+    assertThat(submitted).hasSize(2);
+    while (!submitted.isEmpty()) {
+      submitted.poll().run();
+    }
+
+    assertThat(cache.getIfPresent("orders:1").getValue()).isEqualTo("o1-fresh");
+    assertThat(cache.getIfPresent("users:1").getSoftExpireAtMs()).isEqualTo(
+      cache.getIfPresent("users:1").getHardExpireAtMs()
+    );
+    assertThat(cache.getIfPresent("users:2").getSoftExpireAtMs()).isEqualTo(
+      cache.getIfPresent("users:2").getHardExpireAtMs()
+    );
+    assertThat(shardedRefresher.availablePermits()).isEqualTo(2);
+  }
+
+  @Test
+  void triggerBackgroundRefreshBatch_supportsPerKeyRenewHardUpgradeAndSuperseded() {
+    String k1 = "users:1";
+    String k2 = "users:2";
+    long oldHardDeadline = TimeSource.monotonicMillis() + 1_000L;
+    cache.put(
+      k1,
+      EntryDraft.blank(ttlPolicy).value("old1").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(oldHardDeadline).build()
+    );
+    cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
+
+    Map<String, Long> softTtls = new LinkedHashMap<>();
+    softTtls.put(k1, 30_000L);
+    softTtls.put(k2, 30_000L);
+    refresher.triggerBackgroundRefreshBatch(
+      softTtls,
+      keys -> Map.of(k1, new VersionedValue("fresh1", 2L), k2, new VersionedValue("fresh2", 2L)),
+      (k, v) -> true
+    );
+
+    var renewal = refresher.renewHard(k1, () -> new VersionedValue("unused", 9L), ACCEPT_ALL);
+    refresher.markSuperseded(k2);
+    cache.put(k2, EntryDraft.blank(ttlPolicy).value("newer2").version(5L).ttl(60_000L, 30_000L).build());
+
+    runSubmitted();
+
+    assertThat(renewal.join()).isInstanceOf(BackgroundRefresher.RenewOutcome.Applied.class);
+    assertThat(cache.getIfPresent(k1).getValue()).isEqualTo("fresh1");
+    assertThat(cache.getIfPresent(k1).getHardExpireAtMs()).isGreaterThan(oldHardDeadline);
+    assertThat(cache.getIfPresent(k2).getValue()).isEqualTo("newer2");
+    assertThat(refresher.availablePermits()).isEqualTo(1);
+  }
+
+  @Test
+  void triggerBackgroundRefreshBatch_openBreakerClosesRetryWindowsAndReleasesPermit() {
+    BackgroundReloader guarded = new BackgroundReloader(submitted::add, Runnable::run, 30_000L, denyAllBreakers());
+    DefaultBackgroundRefresher gated = new DefaultBackgroundRefresher(cache, guarded, lifecycle, 1);
+    String k2 = "users:other";
+    cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
+
+    Map<String, Long> softTtls = new LinkedHashMap<>();
+    softTtls.put(KEY, 30_000L);
+    softTtls.put(k2, 30_000L);
+    gated.triggerBackgroundRefreshBatch(softTtls, keys -> Map.of(), (k, v) -> true);
+
+    assertThat(submitted).isEmpty();
+    assertThat(cache.getIfPresent(KEY).getSoftExpireAtMs()).isEqualTo(cache.getIfPresent(KEY).getHardExpireAtMs());
+    assertThat(cache.getIfPresent(k2).getSoftExpireAtMs()).isEqualTo(cache.getIfPresent(k2).getHardExpireAtMs());
+    assertThat(gated.availablePermits()).isEqualTo(1);
+  }
+
+  @Test
+  void triggerBackgroundRefreshBatch_executorRejectionRetiresAllTicketsAndReleasesPermit() {
+    BackgroundReloader rejecting = new BackgroundReloader(
+      task -> {
+        throw new RejectedExecutionException("saturated");
+      },
+      Runnable::run,
+      30_000L,
+      null
+    );
+    DefaultBackgroundRefresher saturated = new DefaultBackgroundRefresher(cache, rejecting, lifecycle, 1);
+    String k2 = "users:other";
+    cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
+
+    Map<String, Long> softTtls = new LinkedHashMap<>();
+    softTtls.put(KEY, 30_000L);
+    softTtls.put(k2, 30_000L);
+    saturated.triggerBackgroundRefreshBatch(softTtls, keys -> Map.of(), (k, v) -> true);
+
+    assertThat(saturated.isRefreshing(KEY)).isFalse();
+    assertThat(saturated.isRefreshing(k2)).isFalse();
+    assertThat(saturated.availablePermits()).isEqualTo(1);
+  }
+
+  @Test
+  void triggerBackgroundRefreshBatch_handlesPartialEmptyAndDeclinedValuesWithoutLeakingPermit() {
+    String appliedKey = "users:applied";
+    String emptyKey = "users:empty";
+    String declinedKey = "users:declined";
+    cache.put(appliedKey, EntryDraft.blank(ttlPolicy).value("old-a").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(emptyKey, EntryDraft.blank(ttlPolicy).value("old-e").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(declinedKey, EntryDraft.blank(ttlPolicy).value("old-d").version(1L).ttl(60_000L, 30_000L).build());
+
+    Map<String, Long> softTtls = new LinkedHashMap<>();
+    softTtls.put(appliedKey, 30_000L);
+    softTtls.put(emptyKey, 30_000L);
+    softTtls.put(declinedKey, 30_000L);
+    refresher.triggerBackgroundRefreshBatch(
+      softTtls,
+      keys -> Map.of(appliedKey, new VersionedValue("fresh-a", 2L), declinedKey, new VersionedValue("bad", 2L)),
+      (k, v) -> !declinedKey.equals(k)
+    );
+
+    runSubmitted();
+
+    assertThat(cache.getIfPresent(appliedKey).getValue()).isEqualTo("fresh-a");
+    assertThat(cache.getIfPresent(emptyKey).getValue()).isEqualTo("old-e");
+    assertThat(cache.getIfPresent(emptyKey).getSoftExpireAtMs()).isEqualTo(
+      cache.getIfPresent(emptyKey).getHardExpireAtMs()
+    );
+    assertThat(cache.getIfPresent(declinedKey).getValue()).isEqualTo("old-d");
+    assertThat(cache.getIfPresent(declinedKey).getSoftExpireAtMs()).isEqualTo(
+      cache.getIfPresent(declinedKey).getHardExpireAtMs()
+    );
+    assertThat(refresher.isRefreshing(appliedKey)).isFalse();
+    assertThat(refresher.isRefreshing(emptyKey)).isFalse();
+    assertThat(refresher.isRefreshing(declinedKey)).isFalse();
+    assertThat(refresher.availablePermits()).isEqualTo(1);
+  }
+
   /** Mirrors the production {@code Expiry}: the remaining duration on the monotonic clock axis. */
   private static long remainingHardTtlNanos(CacheEntry entry) {
     long hardExpireAtMs = entry.getHardExpireAtMs();
@@ -363,6 +567,8 @@ class DefaultBackgroundRefresherTest {
     when(open.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_REJECTED);
     CircuitBreakerRegistry registry = mock(CircuitBreakerRegistry.class);
     when(registry.breakerFor(anyString())).thenReturn(open);
+    when(registry.shardOf(anyString())).thenReturn(CircuitBreakerRegistry.DEFAULT_BUCKET);
+    when(registry.breakerForShard(anyString())).thenReturn(open);
     return registry;
   }
 

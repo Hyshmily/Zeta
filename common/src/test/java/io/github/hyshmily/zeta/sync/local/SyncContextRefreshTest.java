@@ -39,32 +39,42 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPattern;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyView;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
-import io.github.hyshmily.zeta.sync.local.SyncEvent;
+import io.github.hyshmily.zeta.sync.local.SyncHook.DegradeEffect;
+import io.github.hyshmily.zeta.sync.local.SyncHook.DegradeReason;
+import io.github.hyshmily.zeta.sync.local.SyncHook.SkipReason;
+import io.github.hyshmily.zeta.sync.local.SyncPolicy.Admission;
+import io.github.hyshmily.zeta.sync.local.SyncPolicy.ValueAction;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** Pins the peer-REFRESH isolation, cold-key gate, reload choice, dynamic-TTL refusal and
- * the admission actions that must not leave a stale entry behind. */
+/**
+ * Pins peer-REFRESH isolation, the cold-key gate, reload choice, clear runs, and the admission
+ * actions that must not leave a stale entry behind.
+ */
 class SyncContextRefreshTest {
 
-  private static final String NAMESPACE = "users\u0000";
-  private static final String KEY = NAMESPACE + "u-1";
+  private static final KeyPattern PATTERN = KeyPattern.parse("users:*");
+  private static final String KEY = "users:u-1";
 
   private Cache<String, CacheEntry> table;
   private EntryLifecycle lifecycle;
-  private NamespacePolicyRegistry policies;
+  private KeyPolicyRegistry policies;
   private ZetaProperties properties;
   private HeatView heatView;
   private HotKeyDetector detector;
-  private List<SyncSkipReason> skips;
+  private List<SkipReason> skips;
+  private List<DegradeReason> degraded;
 
   @BeforeEach
   void setUp() {
@@ -72,23 +82,24 @@ class SyncContextRefreshTest {
     properties = new ZetaProperties();
     table = Caffeine.newBuilder().build();
     lifecycle = new EntryLifecycle(table, properties);
-    policies = new NamespacePolicyRegistry(properties, null);
+    policies = new KeyPolicyRegistry(properties, null);
     detector = mock(HotKeyDetector.class);
     heatView = new HeatView(null, detector);
     skips = new ArrayList<>();
+    degraded = new ArrayList<>();
   }
 
   @Test
   void aColdRefreshOutsideThePrewarmTrigger_shouldNotTouchTheLoader() {
     CacheLoader<String, Object> loader = mock(CacheLoader.class);
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     SyncContext context = context(Runnable::run);
 
     context.apply(refresh(1L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
     verifyNoInteractions(loader);
-    assertThat(skips).containsExactly(SyncSkipReason.ABSENT_NOT_PREWARMABLE);
+    assertThat(degraded).containsExactly(DegradeReason.ABSENT_NOT_PREWARMABLE);
   }
 
   @Test
@@ -96,21 +107,21 @@ class SyncContextRefreshTest {
     properties.getWarm().setEnabled(false);
     when(detector.contains(KEY)).thenReturn(true);
     CacheLoader<String, Object> loader = mock(CacheLoader.class);
-    policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, loader, null);
     SyncContext context = context(Runnable::run);
 
     context.apply(refresh(1L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
     verifyNoInteractions(loader);
-    assertThat(skips).containsExactly(SyncSkipReason.ABSENT_NOT_PREWARMABLE);
+    assertThat(degraded).containsExactly(DegradeReason.ABSENT_NOT_PREWARMABLE);
   }
 
   @Test
   void aColdRefreshInsideThePrewarmTrigger_shouldReloadOnce() {
     when(detector.contains(KEY)).thenReturn(true);
     CountingLoader loader = new CountingLoader("fresh");
-    policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, loader, null);
     SyncContext context = context(Runnable::run);
 
     context.apply(refresh(1L), new SyncPolicy() {});
@@ -125,7 +136,7 @@ class SyncContextRefreshTest {
   void aRefreshOfAResident_shouldUseReload() {
     resident("old");
     CountingLoader loader = new CountingLoader("new");
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     SyncContext context = context(Runnable::run);
 
     context.apply(refresh(2L), new SyncPolicy() {});
@@ -141,25 +152,25 @@ class SyncContextRefreshTest {
     CacheLoader<String, Object> loader = key -> {
       throw new IllegalStateException("source down");
     };
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     SyncContext context = context(Runnable::run);
 
     context.apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(skips).containsExactly(SyncSkipReason.REFRESH_FAILED);
+    assertThat(degraded).containsExactly(DegradeReason.REFRESH_FAILED);
   }
 
   @Test
   void aRefreshLoaderMiss_shouldReportValueNotFound() {
     resident("old");
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, key -> null);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> null, null);
     SyncContext context = context(Runnable::run);
 
     context.apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(skips).containsExactly(SyncSkipReason.VALUE_NOT_FOUND);
+    assertThat(degraded).containsExactly(DegradeReason.VALUE_NOT_FOUND);
   }
 
   @Test
@@ -172,17 +183,17 @@ class SyncContextRefreshTest {
       }
 
       @Override
-      public boolean isCacheable(Object value) {
+      public boolean isCacheable(String key, Object value) {
         throw new IllegalStateException("predicate down");
       }
     };
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     SyncContext context = context(Runnable::run);
 
     context.apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(skips).containsExactly(SyncSkipReason.VALUE_DECLINED_BY_LOADER);
+    assertThat(degraded).containsExactly(DegradeReason.VALUE_DECLINED_BY_LOADER);
   }
 
   @Test
@@ -194,8 +205,8 @@ class SyncContextRefreshTest {
       invalidate(2L),
       new SyncPolicy() {
         @Override
-        public SyncAdmission admit(SyncEvent event, EntryView current) {
-          return SyncAdmission.INVALIDATE_LOCAL;
+        public Admission admit(Context context) {
+          return Admission.INVALIDATE_LOCAL;
         }
       }
     );
@@ -208,7 +219,7 @@ class SyncContextRefreshTest {
   void aRejectedRefreshExecutor_shouldDegradeToVersionedInvalidation() {
     when(detector.contains(KEY)).thenReturn(true);
     CountingLoader loader = new CountingLoader("fresh");
-    policies.registerProgrammaticNamespace(NAMESPACE, HeatTrigger.LOCAL, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, loader, null);
     Executor rejecting = command -> {
       throw new RejectedExecutionException("saturated");
     };
@@ -218,14 +229,14 @@ class SyncContextRefreshTest {
 
     assertThat(loader.loads.get()).isZero();
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(skips).containsExactly(SyncSkipReason.REFRESH_REJECTED);
+    assertThat(degraded).containsExactly(DegradeReason.REFRESH_REJECTED);
   }
 
   @Test
   void aWarmSchedulerFailureAfterAPeerWrite_shouldNotDegradeTheAppliedValue() {
     resident("old");
     CountingLoader loader = new CountingLoader("new");
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
     doThrow(new IllegalStateException("scheduler down"))
       .when(scheduler)
@@ -238,22 +249,10 @@ class SyncContextRefreshTest {
   }
 
   @Test
-  void aColdRefreshIntoADynamicTtlNamespace_shouldRefuseToInventTheDefaultTtl() {
-    policies.registerAnnotatedNamespace(NAMESPACE, 0L, 0L, true, null, null);
-    SyncContext context = context(Runnable::run);
-    SyncEvent message = new SyncEvent(0L, KEY, SyncType.REFRESH, 1L);
-
-    context.apply(new Batch.Value(message, List.of(), null), new SyncPolicy() {});
-
-    assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(skips).containsExactly(SyncSkipReason.TTL_NOT_PREWARMABLE);
-  }
-
-  @Test
   void aRefreshQueuedWhileResident_shouldRecheckColdAdmissionWhenTheEntryIsGone() {
     resident("old");
     CountingLoader loader = new CountingLoader("new");
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     List<Runnable> queued = new ArrayList<>();
     SyncContext context = context(queued::add);
 
@@ -266,14 +265,13 @@ class SyncContextRefreshTest {
 
     assertThat(loader.loads.get()).isZero();
     assertThat(loader.reloads.get()).isZero();
-    assertThat(skips).containsExactly(SyncSkipReason.ABSENT_NOT_PREWARMABLE);
+    assertThat(degraded).containsExactly(DegradeReason.ABSENT_NOT_PREWARMABLE);
   }
 
   /**
-   * The soft-expire degradation leaves the resident serving, so an INVALIDATE the slot absorbed
-   * while the refresh was settling cannot ride on that task's own eviction: it has to be applied
-   * when the slot closes with no replacement left. Losing it left deleted data in L1 until the hard
-   * TTL expired.
+   * The soft-expire degradation leaves the resident serving, so an INVALIDATE the slot absorbs
+   * while the refresh is settling cannot ride on that task's own eviction: it must apply when the
+   * slot closes with no replacement left so deleted data is never left in L1 until hard expiry.
    */
   @Test
   void aCoveredInvalidateAbsorbedWhileTheRefreshSettlesStillHardRemovesTheResident() {
@@ -294,7 +292,7 @@ class SyncContextRefreshTest {
         return null;
       }
     };
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     SyncContext context = context(queued::add);
     holder[0] = context;
 
@@ -318,15 +316,15 @@ class SyncContextRefreshTest {
     lifecycle.recordInvalidation(KEY, 12L);
     SyncContext context = context(Runnable::run);
 
-    context.apply(refreshWithCoveredInvalidate(11L, 10L), new SyncPolicy() {});
+    context.apply(refresh(11L, 10L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(skips).containsExactly(SyncSkipReason.COVERED_BY_NEWER_EVENT, SyncSkipReason.INVALIDATION_TOMBSTONE);
+    assertThat(skips).containsExactly(SkipReason.COVERED_BY_NEWER_EVENT, SkipReason.INVALIDATION_TOMBSTONE);
   }
 
   /**
    * A refresh the policy declines while a newer one is parked must not evict the resident: its
-   * replacement would then be a cold load, refused outright for a namespace that forbids one.
+   * replacement would then be a cold load, refused outright for a pattern that forbids one.
    */
   @Test
   void aSupersededRefreshDeclinedByThePolicyMustNotEvictTheResident() {
@@ -345,7 +343,7 @@ class SyncContextRefreshTest {
         return reloads.incrementAndGet() == 1 ? "v25" : "v30";
       }
     };
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     SyncContext context = context(queued::add);
     holder[0] = context;
 
@@ -353,10 +351,10 @@ class SyncContextRefreshTest {
       refresh(25L),
       new SyncPolicy() {
         @Override
-        public SyncValueAction settle(SyncEvent event, Object resolvedValue, EntryView current) {
+        public ValueAction settle(Context context, Object resolvedValue) {
           // A newer REFRESH for the same key arrives while this value is being settled.
           holder[0].apply(refresh(30L), new SyncPolicy() {});
-          return SyncValueAction.INVALIDATE;
+          return ValueAction.INVALIDATE;
         }
       }
     );
@@ -368,26 +366,25 @@ class SyncContextRefreshTest {
   }
 
   /**
-   * A peer REFRESH used to call the loader directly, so it kept querying a source that the local
-   * read path had already stopped calling. The reload path admits through the same breaker: a denied
-   * load reaches no source and is reported as a skip, not as another source failure.
+   * A peer REFRESH shares the breaker-gated reload path with local reads: a denied load reaches no
+   * source and degrades with {@link DegradeReason#REFRESH_SUPPRESSED_BREAKER}.
    */
   @Test
   void aRefreshSuppressedByTheBreaker_shouldNotCallTheLoader() {
     resident("old");
     CountingLoader loader = new CountingLoader("fresh");
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
 
     context(Runnable::run, openBreakerReloader()).apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(loader.reloads.get()).isZero();
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(skips).containsExactly(SyncSkipReason.REFRESH_SUPPRESSED_BREAKER);
+    assertThat(degraded).containsExactly(DegradeReason.REFRESH_SUPPRESSED_BREAKER);
   }
 
   /**
-   * Without a budget a wedged source owned the refresh worker thread and the key's slot for good.
-   * The reload path bounds the load, and a load past its budget degrades like any other failure.
+   * The reload path bounds a slow source to its budget so a wedged origin cannot pin the refresh
+   * worker thread and the key's slot indefinitely; a timeout degrades like any other load failure.
    */
   @Test
   void aRefreshThatOutlivesItsBudget_shouldReportTimeoutAndDegrade() {
@@ -409,13 +406,70 @@ class SyncContextRefreshTest {
         return "late";
       }
     };
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     BackgroundReloader bounded = new BackgroundReloader(Runnable::run, Runnable::run, 30L, null);
 
     context(Runnable::run, bounded).apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(skips).containsExactly(SyncSkipReason.REFRESH_TIMEOUT);
+    assertThat(degraded).containsExactly(DegradeReason.REFRESH_TIMEOUT);
+  }
+
+  @Test
+  void thePolicyContextExposesHeatThePrefixAndThePatternPolicy() {
+    String typedKey = "users:vip:42";
+    when(detector.contains(typedKey)).thenReturn(true);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.CLUSTER, key -> "v", null);
+    SyncContext context = context(Runnable::run);
+    AtomicReference<SyncPolicy.Context> seen = new AtomicReference<>();
+
+    context.apply(
+      new Batch.Value(new SyncEvent(1L, typedKey, SyncType.INVALIDATE, 2L), List.of(), null),
+      new SyncPolicy() {
+        @Override
+        public Admission admit(Context ctx) {
+          seen.set(ctx);
+          return Admission.PROCEED;
+        }
+      }
+    );
+
+    SyncPolicy.Context ctx = seen.get();
+    assertThat(ctx).as("the policy was consulted").isNotNull();
+    assertThat(ctx.event().key()).isEqualTo(typedKey);
+    // The key is the caller's own text: a policy reads it and tests prefixes, it never decodes.
+    assertThat(ctx.event().affectsPrefix("users:")).isTrue();
+    assertThat(ctx.event().affectsPrefix("orders:")).isFalse();
+    assertThat(ctx.isLocalHot()).isTrue();
+    assertThat(ctx.isClusterHot()).isFalse();
+    assertThat(ctx.policy()).isNotNull();
+    // The nearest declared pattern governs a narrower key.
+    assertThat(ctx.policy().prewarm()).isEqualTo(HeatTrigger.LOCAL);
+    assertThat(ctx.policy().prewarmSource()).isEqualTo(KeyPolicyView.Source.PROGRAMMATIC);
+    assertThat(ctx.policy().hasLoader()).isTrue();
+  }
+
+  @Test
+  void aClearPolicyContextNamesNoKeyAndNoPolicy() {
+    SyncContext context = context(Runnable::run);
+    AtomicReference<SyncPolicy.Context> seen = new AtomicReference<>();
+
+    context.apply(
+      new Batch.Clear(List.of(new SyncEvent(1L, null, SyncType.INVALIDATE_ALL, 2L))),
+      new SyncPolicy() {
+        @Override
+        public Admission admit(Context ctx) {
+          seen.set(ctx);
+          return Admission.PROCEED;
+        }
+      }
+    );
+
+    SyncPolicy.Context ctx = seen.get();
+    assertThat(ctx).as("the policy was consulted").isNotNull();
+    assertThat(ctx.entry()).isNull();
+    assertThat(ctx.isHot()).isFalse();
+    assertThat(ctx.policy()).as("a table-wide clear names no pattern").isNull();
   }
 
   private void resident(Object value) {
@@ -466,7 +520,7 @@ class SyncContextRefreshTest {
         return attempt == 1 ? "v25" : "v30";
       }
     };
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     SyncContext context = context(queued::add);
     holder[0] = context;
 
@@ -482,18 +536,20 @@ class SyncContextRefreshTest {
 
   /**
    * A removal whose stamp an earlier removal already covered cannot condemn anything: the entry is
-   * gone, and killing the key's flight would drop a load that started after that removal.
+   * gone, and touching SingleFlight or WarmScheduler would disturb post-invalidation loads or
+   * renewals.
    */
   @Test
   void anEvictionForAnAlreadyCoveredStampMustNotDropTheFlight() {
     lifecycle.recordInvalidation(KEY, 100L);
     SingleFlight singleFlight = mock(SingleFlight.class);
-    SyncContext context = context(Runnable::run, null, singleFlight);
+    WarmScheduler scheduler = mock(WarmScheduler.class);
+    SyncContext context = context(Runnable::run, scheduler, singleFlight);
 
     context.fallbackEvict(new SyncEvent(0L, KEY, SyncType.INVALIDATE, 90L));
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    verifyNoInteractions(singleFlight);
+    verifyNoInteractions(singleFlight, scheduler);
   }
 
   /** A late invalidate for a stamp a clear already covered settles as a skip, not as a removal. */
@@ -504,28 +560,26 @@ class SyncContextRefreshTest {
 
     context.apply(invalidate(90L), new SyncPolicy() {});
 
-    assertThat(skips).containsExactly(SyncSkipReason.INVALIDATION_TOMBSTONE);
+    assertThat(skips).containsExactly(SkipReason.INVALIDATION_TOMBSTONE);
   }
 
   /**
-   * A batch whose covered INVALIDATE outranks its own value — the drift inversion a clock-ahead
-   * peer produces when the removal is re-stamped above the winner — must not reach the loader. The
-   * old order loaded the source, wrote L1, fired {@code afterValueApplied} and then deleted the
-   * entry it had just announced.
+   * A batch whose covered INVALIDATE outranks its own value (after drift re-stamping) must settle
+   * before reaching the loader: the removal lands directly and no value load or announcement runs.
    */
   @Test
   void aValueOlderThanItsOwnCoveredRemovalNeverRunsTheLoader() {
     resident("old");
     CountingLoader loader = new CountingLoader("new");
-    policies.registerProgrammaticNamespace(NAMESPACE, null, null, loader);
+    policies.registerProgrammaticPattern(PATTERN, null, null, loader, null);
     SyncContext context = context(Runnable::run);
 
-    context.apply(refreshWithCoveredInvalidate(2L, 5L), new SyncPolicy() {});
+    context.apply(refresh(2L, 5L), new SyncPolicy() {});
 
     assertThat(loader.reloads.get()).as("the value is older than the removal it arrived with").isZero();
     assertThat(loader.loads.get()).isZero();
     assertThat(table.getIfPresent(KEY)).as("the removal still lands").isNull();
-    assertThat(skips).contains(SyncSkipReason.COVERED_BY_NEWER_EVENT);
+    assertThat(skips).contains(SkipReason.COVERED_BY_NEWER_EVENT);
   }
 
   /**
@@ -540,9 +594,9 @@ class SyncContextRefreshTest {
     AtomicInteger clears = new AtomicInteger();
     SyncPolicy policy = new SyncPolicy() {
       @Override
-      public SyncAdmission admit(SyncEvent event, EntryView current) {
+      public Admission admit(Context context) {
         admits.incrementAndGet();
-        return SyncAdmission.PROCEED;
+        return Admission.PROCEED;
       }
     };
     SyncHook hook = new SyncHook() {
@@ -552,7 +606,7 @@ class SyncContextRefreshTest {
       }
 
       @Override
-      public void onSkipped(SyncEvent event, SyncSkipReason reason) {
+      public void onSkipped(SyncEvent event, SkipReason reason) {
         skips.add(reason);
       }
     };
@@ -576,8 +630,189 @@ class SyncContextRefreshTest {
 
     assertThat(admits.get()).as("the duplicate is recognized before the policy").isEqualTo(1);
     assertThat(clears.get()).isEqualTo(1);
-    assertThat(skips).containsExactly(SyncSkipReason.INVALIDATION_TOMBSTONE);
+    assertThat(skips).containsExactly(SkipReason.INVALIDATION_TOMBSTONE);
     assertThat(table.getIfPresent(KEY)).isNull();
+  }
+
+  @Test
+  void aRefreshWithNoDeclaredLoader_shouldReportNoLoader() {
+    resident("old");
+    SyncContext context = context(Runnable::run);
+
+    context.apply(refresh(2L), new SyncPolicy() {});
+
+    assertThat(table.getIfPresent(KEY)).isNull();
+    assertThat(degraded).containsExactly(DegradeReason.NO_LOADER);
+  }
+
+  @Test
+  void aPrefixClearPolicyContext_shouldReportFalseHeatWhileResolvingThePrefixPolicy() {
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.CLUSTER, key -> "v", null);
+    when(detector.contains("users:")).thenReturn(true);
+    AtomicReference<SyncPolicy.Context> observed = new AtomicReference<>();
+    SyncPolicy policy = new SyncPolicy() {
+      @Override
+      public Admission admit(Context context) {
+        observed.set(context);
+        return Admission.PROCEED;
+      }
+    };
+
+    context(Runnable::run).apply(
+      new Batch.Clear(List.of(new SyncEvent(1L, "users:", SyncType.INVALIDATE_PREFIX, 10L))),
+      policy
+    );
+
+    SyncPolicy.Context ctx = observed.get();
+    assertThat(ctx).isNotNull();
+    assertThat(ctx.isLocalHot()).isFalse();
+    assertThat(ctx.isClusterHot()).isFalse();
+    assertThat(ctx.isHot()).isFalse();
+    assertThat(ctx.policy()).isNotNull();
+    assertThat(ctx.policy().prewarm()).isEqualTo(HeatTrigger.LOCAL);
+  }
+
+  @Test
+  void aClearRunSubsumedByWiderPrefix_shouldReportCoveringStampWithoutRegressingToFullClear() {
+    List<SyncEvent> cleared = new ArrayList<>();
+    SyncHook hook = new SyncHook() {
+      @Override
+      public void afterClear(List<SyncEvent> events, int affectedEntries) {
+        cleared.addAll(events);
+      }
+
+      @Override
+      public void onSkipped(SyncEvent event, SkipReason reason) {
+        skips.add(reason);
+      }
+    };
+    SyncContext context = new SyncContext(
+      table,
+      lifecycle,
+      List.of(hook),
+      null,
+      Runnable::run,
+      Runnable::run,
+      defaultReloader(),
+      null,
+      null,
+      heatView,
+      null,
+      policies
+    );
+
+    context.apply(
+      new Batch.Clear(
+        List.of(
+          new SyncEvent(1L, null, SyncType.INVALIDATE_ALL, 5L),
+          new SyncEvent(2L, "users:vip:", SyncType.INVALIDATE_PREFIX, 9L),
+          new SyncEvent(3L, "users:", SyncType.INVALIDATE_PREFIX, 10L)
+        )
+      ),
+      new SyncPolicy() {}
+    );
+
+    assertThat(skips).isEmpty();
+    assertThat(cleared).extracting(SyncEvent::version).containsExactly(5L, 10L, 10L);
+  }
+
+  @Test
+  void aClearRunWithConcurrentlyCoveredPrefix_shouldSkipThatPrefixInsteadOfReportingFullStamp() {
+    List<SyncEvent> cleared = new ArrayList<>();
+    SyncHook hook = new SyncHook() {
+      @Override
+      public void afterClear(List<SyncEvent> events, int affectedEntries) {
+        cleared.addAll(events);
+      }
+
+      @Override
+      public void onSkipped(SyncEvent event, SkipReason reason) {
+        skips.add(reason);
+      }
+    };
+    SyncPolicy racingPolicy = new SyncPolicy() {
+      @Override
+      public Admission admit(Context ctx) {
+        if (ctx.event().type() == SyncType.INVALIDATE_PREFIX) {
+          // Simulate a concurrent local prefix clear landing between admission and watermark record.
+          lifecycle.recordPrefixClear("users:", 12L);
+        }
+        return Admission.PROCEED;
+      }
+    };
+    SyncContext context = new SyncContext(
+      table,
+      lifecycle,
+      List.of(hook),
+      null,
+      Runnable::run,
+      Runnable::run,
+      defaultReloader(),
+      null,
+      null,
+      heatView,
+      null,
+      policies
+    );
+
+    context.apply(
+      new Batch.Clear(
+        List.of(
+          new SyncEvent(1L, null, SyncType.INVALIDATE_ALL, 5L),
+          new SyncEvent(2L, "users:", SyncType.INVALIDATE_PREFIX, 10L)
+        )
+      ),
+      racingPolicy
+    );
+
+    assertThat(cleared).extracting(SyncEvent::type).containsExactly(SyncType.INVALIDATE_ALL);
+    assertThat(cleared).extracting(SyncEvent::version).containsExactly(5L);
+    assertThat(skips).containsExactly(SkipReason.INVALIDATION_TOMBSTONE);
+  }
+
+  @Test
+  void aCoveredRemovalInBatch_shouldFoldIntoStrictlyNewerInFlightRefreshWithoutEvicting() {
+    resident("old");
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, null, new CountingLoader("fresh"), null);
+    List<Runnable> queued = new ArrayList<>();
+    SyncContext context = context(queued::add);
+
+    // Park a v20 refresh in flight while the resident is still live.
+    context.apply(refresh(20L), new SyncPolicy() {});
+    assertThat(queued).hasSize(1);
+
+    // A stale batch whose covered removal (10) outranks its value (5) is strictly below v20.
+    context.apply(refresh(5L, 10L), new SyncPolicy() {});
+
+    assertThat(table.getIfPresent(KEY)).as("must not evict the live resident under v20").isNotNull();
+    assertThat(skips).contains(SkipReason.COVERED_BY_NEWER_EVENT);
+
+    queued.get(0).run();
+    assertThat(table.getIfPresent(KEY).getValue()).isEqualTo("fresh");
+    assertThat(table.getIfPresent(KEY).getDataVersion()).isEqualTo(20L);
+  }
+
+  @Test
+  void policyContext_isKeepWarmArmed_reportsLiveKeyAndFalseForClears() {
+    resident("old");
+    WarmScheduler scheduler = mock(WarmScheduler.class);
+    when(scheduler.isArmed(KEY)).thenReturn(true);
+    when(scheduler.isArmed("users:")).thenReturn(true);
+    SyncContext context = context(Runnable::run, scheduler);
+    List<Boolean> observed = new ArrayList<>();
+    SyncPolicy observer = new SyncPolicy() {
+      @Override
+      public Admission admit(Context ctx) {
+        observed.add(ctx.isKeepWarmArmed());
+        return Admission.SKIP;
+      }
+    };
+
+    context.apply(invalidate(10L), observer);
+    context.apply(new Batch.Clear(List.of(new SyncEvent(2L, "users:", SyncType.INVALIDATE_PREFIX, 11L))), observer);
+    context.apply(new Batch.Clear(List.of(new SyncEvent(3L, null, SyncType.INVALIDATE_ALL, 12L))), observer);
+
+    assertThat(observed).containsExactly(true, false, false);
   }
 
   private SyncContext context(Executor refreshExecutor) {
@@ -616,12 +851,12 @@ class SyncContextRefreshTest {
       public void afterValueApplied(SyncEvent event, EntryView entry) {}
 
       @Override
-      public void afterValueDegraded(SyncEvent event, SyncSkipReason reason) {
-        skips.add(reason);
+      public void afterValueDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {
+        degraded.add(reason);
       }
 
       @Override
-      public void onSkipped(SyncEvent event, SyncSkipReason reason) {
+      public void onSkipped(SyncEvent event, SkipReason reason) {
         skips.add(reason);
       }
     };
@@ -660,12 +895,6 @@ class SyncContextRefreshTest {
   private static Batch.Value invalidate(long version) {
     SyncEvent message = new SyncEvent(0L, KEY, SyncType.INVALIDATE, version);
     return new Batch.Value(message, List.of(), null);
-  }
-
-  private static Batch.Value refreshWithCoveredInvalidate(long version, long coveredInvalidateVersion) {
-    SyncEvent winner = new SyncEvent(0L, KEY, SyncType.REFRESH, version);
-    SyncEvent covered = new SyncEvent(0L, KEY, SyncType.INVALIDATE, coveredInvalidateVersion);
-    return new Batch.Value(winner, List.of(covered), covered);
   }
 
   private static final class CountingLoader implements CacheLoader<String, Object> {

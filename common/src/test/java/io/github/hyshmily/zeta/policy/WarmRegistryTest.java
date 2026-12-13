@@ -18,164 +18,145 @@ package io.github.hyshmily.zeta.policy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import java.util.Map;
+import java.time.Duration;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+/** Pins the startup declaration surface: one pattern, one syntax, one publication. */
 @DisplayName("WarmRegistry")
 class WarmRegistryTest {
 
-  private static NamespacePolicyRegistry policies() {
-    return new NamespacePolicyRegistry(new ZetaProperties(), null);
-  }
-
-  @SuppressWarnings("unused")
-  private Long sample(Long id) {
-    return id;
+  private static KeyPolicyRegistry policies() {
+    return new KeyPolicyRegistry(new ZetaProperties(), null);
   }
 
   @Test
-  @DisplayName("a typed loader receives the decoded key and serves the namespace prefix")
-  void typedLoader() {
-    NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies);
-
+  @DisplayName("a prefix declaration hands its loader the business key exactly as written")
+  void prefixLoaderReceivesTheBusinessKey() {
+    KeyPolicyRegistry policies = policies();
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
     registry
-      .namespace("users", Long.class)
-      .loader(id -> "v-" + id)
-      .prewarm(HeatTrigger.CLUSTER)
-      .keepWarm(HeatTrigger.ANY)
+      .pattern("users:*")
+      .ttl(Duration.ofSeconds(30))
+      .warm(HeatTrigger.ANY)
+      .loader(key -> "v:" + key)
       .register();
-
-    ResolvedNamespacePolicy policy = policies.resolve("users\u0000[J:42]");
-    assertThat(policy.prewarm()).isEqualTo(HeatTrigger.CLUSTER);
-    assertThat(policy.keepWarm()).isEqualTo(HeatTrigger.ANY);
-    assertThat(policy.loader()).isNotNull();
-    assertThat(policy.loader().load("users\u0000[J:42]")).isEqualTo("v-42");
-    assertThat(policy.loader().load("other\u0000[J:42]")).isNull();
-  }
-
-  @Test
-  @DisplayName("a primitive key type is boxed before the loader decodes a physical key")
-  void primitiveKeyType() {
-    NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies);
-
-    registry
-      .namespace("users", long.class)
-      .loader(id -> "v-" + id)
-      .register();
-
-    CacheLoader<String, Object> loader = policies.resolve("users\u0000[J:42]").loader();
-    assertThat(loader).isNotNull();
-    assertThat(loader.load("users\u0000[J:42]")).isEqualTo("v-42");
-    assertThat(loader.reload("users\u0000[J:42]")).isEqualTo("v-42");
-  }
-
-  @Test
-  @DisplayName("a PLAIN loader decodes namespace:value")
-  void plainLoader() {
-    NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(
-      new NamespaceKeys(KeyFormat.TYPED, Map.of("users", KeyFormat.PLAIN)),
-      policies
-    );
-
-    registry.namespace("users", Long.class).loader(id -> "v-" + id).register();
-
-    CacheLoader<String, Object> loader = policies.resolve("users:42").loader();
-    assertThat(loader).isNotNull();
-    assertThat(loader.load("users:42")).isEqualTo("v-42");
-    assertThat(loader.load("users:nope")).isNull();
-  }
-
-  @Test
-  @DisplayName("a programmatic registration uses the configured format")
-  void registrationUsesTheConfiguredFormat() {
-    NamespacePolicyRegistry policies = policies();
-    NamespaceKeys keys = new NamespaceKeys(KeyFormat.TYPED, Map.of("users", KeyFormat.PLAIN));
-    WarmRegistry registry = DefaultWarmRegistry.create(keys, policies);
-
-    registry.namespace("users", Long.class).loader(id -> "v-" + id).register();
-
-    assertThat(policies.resolve("users:42").loader().load("users:42")).isEqualTo("v-42");
-  }
-
-  @Test
-  @DisplayName("a raw loader owns the physical key and works with a PLAIN format and no scalar type")
-  void rawLoader() {
-    NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(
-      new NamespaceKeys(KeyFormat.TYPED, Map.of("orders", KeyFormat.PLAIN)),
-      policies
-    );
-
-    registry.namespaceRaw("raw").loader((String key) -> "raw-" + key).register();
-    registry.namespaceRaw("orders").loader((String key) -> "order-" + key).register();
-
-    assertThat(policies.resolve("raw\u0000anything").loader().load("raw\u0000anything")).isEqualTo(
-      "raw-raw\u0000anything"
-    );
-    assertThat(policies.resolve("orders:1").loader().load("orders:1")).isEqualTo("order-orders:1");
-  }
-
-  @Test
-  @DisplayName("a builder with neither a loader nor a trigger fails registration")
-  void emptyDeclaration() {
-    WarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies());
-
-    assertThatThrownBy(() -> registry.namespace("users", Long.class).register())
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("declares neither a loader nor a trigger");
-  }
-
-  @Test
-  @DisplayName("a triggers-only registration keeps the loader another declaration bound")
-  void triggersOnlyRegistration() {
-    NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies);
-    registry
-      .namespace("users", Long.class)
-      .loader(id -> "v-" + id)
-      .register();
-
-    registry.namespace("users", Long.class).keepWarm(HeatTrigger.ANY).register();
-
-    ResolvedNamespacePolicy policy = policies.resolve("users\u0000[J:42]");
-    assertThat(policy.keepWarm()).isEqualTo(HeatTrigger.ANY);
-    assertThat(policy.loader()).isNotNull();
-    assertThat(policy.loader().load("users\u0000[J:42]")).isEqualTo("v-42");
+    registry.assertFullyRegistered();
     policies.validateAndFreeze();
+
+    ResolvedKeyPolicy policy = policies.resolve("users:42");
+    assertThat(policy.prewarm()).isEqualTo(HeatTrigger.ANY);
+    assertThat(policy.keepWarm()).isEqualTo(HeatTrigger.ANY);
+    assertThat(policy.ttl().hardTtlMs()).isEqualTo(30_000L);
+    assertThat(policy.loader()).isNotNull();
+    // No envelope, no decode: the loader sees "users:42", not 42.
+    assertThat(policy.loader().load("users:42")).isEqualTo("v:users:42");
+    assertThat(policy.loader().load("users:sku-1")).isEqualTo("v:users:sku-1");
+  }
+
+  @Test
+  @DisplayName("an exact-key declaration governs that key alone")
+  void exactKeyDeclaration() {
+    KeyPolicyRegistry policies = policies();
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
+    registry
+      .pattern("home_banner")
+      .warm(HeatTrigger.CLUSTER)
+      .loader(key -> "banner")
+      .register();
+    registry.assertFullyRegistered();
+    policies.validateAndFreeze();
+
+    ResolvedKeyPolicy policy = policies.resolve("home_banner");
+    assertThat(policy.prewarm()).isEqualTo(HeatTrigger.CLUSTER);
+    assertThat(policy.keepWarm()).isEqualTo(HeatTrigger.CLUSTER);
+    assertThat(policy.loader()).isNotNull();
+    assertThat(policy.loader().load("home_banner")).isEqualTo("banner");
+
+    assertThat(policies.resolve("home_banner2").prewarm())
+      .as("another key is not this rule")
+      .isEqualTo(HeatTrigger.OFF);
+  }
+
+  @Test
+  @DisplayName("a typed CacheLoader variable is accepted without a cast")
+  void typedCacheLoaderVariable() {
+    KeyPolicyRegistry policies = policies();
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
+    CacheLoader<String, Long> typed = key -> 42L;
+
+    registry.pattern("flags:*").warm(HeatTrigger.LOCAL).loader(typed).register();
+    registry.fallbackLoader(typed);
+    policies.validateAndFreeze();
+
+    assertThat(policies.resolve("flags:app").loader().load("flags:app")).isEqualTo(42L);
+    assertThat(policies.resolve("other:app").loader().load("other:app")).isEqualTo(42L);
+  }
+
+  @Test
+  @DisplayName("a fallback loader serves only keys no pattern covers")
+  void fallbackLoader() {
+    KeyPolicyRegistry policies = policies();
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
+    registry
+      .pattern("users:*")
+      .warm(HeatTrigger.ANY)
+      .loader(key -> "own:" + key)
+      .register();
+    registry.fallbackLoader(key -> "fallback:" + key);
+    registry.assertFullyRegistered();
+    policies.validateAndFreeze();
+
+    assertThat(policies.resolve("users:42").loader().load("users:42")).as("the pattern wins").isEqualTo("own:users:42");
+    assertThat(policies.resolve("orders:9").loader().load("orders:9")).isEqualTo("fallback:orders:9");
+  }
+
+  @Test
+  @DisplayName("a key-pattern declaration of an illegal shape fails at pattern()")
+  void illegalPatternRejected() {
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies());
+
+    assertThatThrownBy(() -> registry.pattern("users:*:profile")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> registry.pattern("*")).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  @DisplayName("a builder with neither a loader, a trigger nor a TTL fails registration")
+  void emptyDeclaration() {
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies());
+
+    assertThatThrownBy(() -> registry.pattern("flash:*").register())
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("declares no loader, no trigger and no TTL");
   }
 
   @Test
   @DisplayName("a builder that was never registered fails the startup check")
   void unregisteredBuilder() {
-    DefaultWarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies());
-    registry.namespace("users", Long.class).keepWarm(HeatTrigger.ANY);
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies());
+    registry.pattern("users:*").warm(HeatTrigger.ANY);
 
     assertThatThrownBy(registry::assertFullyRegistered)
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("'users'");
+      .hasMessageContaining("'users:*'");
   }
 
   @Test
-  @DisplayName("a second loader for one namespace fails instead of overwriting")
+  @DisplayName("a second loader for one pattern fails instead of overwriting")
   void duplicateLoader() {
-    NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies);
+    KeyPolicyRegistry policies = policies();
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
     registry
-      .namespace("users", Long.class)
-      .loader(id -> "first")
+      .pattern("users:*")
+      .loader(key -> "first")
       .register();
 
     assertThatThrownBy(() ->
       registry
-        .namespace("users", Long.class)
-        .loader(id -> "second")
+        .pattern("users:*")
+        .loader(key -> "second")
         .register()
     )
       .isInstanceOf(IllegalStateException.class)
@@ -183,12 +164,121 @@ class WarmRegistryTest {
   }
 
   @Test
-  @DisplayName("a fallback loader serves a key with no registered namespace")
-  void fallbackLoader() {
-    NamespacePolicyRegistry policies = policies();
-    WarmRegistry registry = DefaultWarmRegistry.create(new NamespaceKeys(KeyFormat.TYPED), policies);
-    registry.fallbackLoader(key -> "fallback");
+  @DisplayName("a second register or setter call on one builder fails instead of mutating after publish")
+  void duplicateRegister() {
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies());
+    WarmRegistry.KeyRegistration builder = registry.pattern("users:*").warm(HeatTrigger.ANY);
+    builder.register();
 
-    assertThat(policies.resolve("unregistered\u0000k").loader().load("unregistered\u0000k")).isEqualTo("fallback");
+    assertThatThrownBy(builder::register)
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already registered");
+    assertThatThrownBy(() -> builder.prewarm(HeatTrigger.LOCAL))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already registered");
+    assertThatThrownBy(() -> builder.keepWarm(HeatTrigger.LOCAL))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already registered");
+    assertThatThrownBy(() -> builder.ttl(Duration.ofSeconds(10)))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already registered");
+    assertThatThrownBy(() -> builder.loader(key -> "v"))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already registered");
+  }
+
+  @Test
+  @DisplayName("a second TTL declaration for one pattern fails instead of overwriting")
+  void duplicateTtl() {
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies());
+    WarmRegistry.KeyRegistration builder = registry.pattern("flash:*");
+    builder.ttl(Duration.ofSeconds(30));
+
+    assertThatThrownBy(() -> builder.ttl(Duration.ofMinutes(5)))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already declared");
+  }
+
+  @Test
+  @DisplayName("a sub-millisecond TTL is rejected instead of rounding into the inherit sentinel")
+  void ttlBelowOneMillisecondRejected() {
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies());
+
+    assertThatThrownBy(() -> registry.pattern("flash:*").ttl(Duration.ofNanos(500)))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("at least 1ms");
+  }
+
+  @Test
+  @DisplayName("warm sets both triggers and disableWarm turns both off")
+  void warmAndDisableWarm() {
+    KeyPolicyRegistry policies = policies();
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
+
+    registry
+      .pattern("a:*")
+      .warm(HeatTrigger.ANY)
+      .loader(key -> "v")
+      .register();
+    registry
+      .pattern("b:*")
+      .warm(HeatTrigger.ANY)
+      .disableWarm()
+      .loader(key -> "v")
+      .register();
+    policies.validateAndFreeze();
+
+    assertThat(policies.resolve("a:1").prewarm()).isEqualTo(HeatTrigger.ANY);
+    assertThat(policies.resolve("a:1").keepWarm()).isEqualTo(HeatTrigger.ANY);
+    assertThat(policies.resolve("b:1").prewarm()).isEqualTo(HeatTrigger.OFF);
+    assertThat(policies.resolve("b:1").keepWarm()).isEqualTo(HeatTrigger.OFF);
+  }
+
+  @Test
+  @DisplayName("ttl(hard, null) pins the hard lifetime and switches the soft window off")
+  void ttlWithNullSoftDisablesSoftWindow() {
+    ZetaProperties properties = new ZetaProperties();
+    properties.setSoftTtlMs(10_000L);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
+
+    registry.pattern("flash:*").ttl(Duration.ofSeconds(30), null).register();
+    policies.validateAndFreeze();
+
+    ResolvedKeyPolicy policy = policies.resolve("flash:7");
+    assertThat(policy.ttl().hardTtlMs()).isEqualTo(30_000L);
+    assertThat(policy.ttl().softTtlMs()).isZero();
+  }
+
+  @Test
+  @DisplayName("ttlPermanent declares the engine's never-expire sentinel with optional soft window")
+  void ttlPermanent() {
+    ZetaProperties properties = new ZetaProperties();
+    properties.setSoftTtlMs(15_000L);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
+
+    registry.pattern("flags:*").ttlPermanent().register();
+    registry.pattern("static:*").ttlPermanent(null).register();
+    registry.pattern("refreshable:*").ttlPermanent(Duration.ofSeconds(5)).register();
+    policies.validateAndFreeze();
+
+    assertThat(policies.resolve("flags:app").ttl().hardTtlMs()).isEqualTo(Long.MAX_VALUE);
+    assertThat(policies.resolve("flags:app").ttl().softTtlMs()).isEqualTo(15_000L);
+    assertThat(policies.resolve("static:logo").ttl().hardTtlMs()).isEqualTo(Long.MAX_VALUE);
+    assertThat(policies.resolve("static:logo").ttl().softTtlMs()).isZero();
+    assertThat(policies.resolve("refreshable:cfg").ttl().hardTtlMs()).isEqualTo(Long.MAX_VALUE);
+    assertThat(policies.resolve("refreshable:cfg").ttl().softTtlMs()).isEqualTo(5_000L);
+  }
+
+  @Test
+  @DisplayName("the registry reads the live warm switch, not a frozen copy")
+  void warmSwitchIsLive() {
+    ZetaProperties properties = new ZetaProperties();
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+
+    assertThat(policies.isWarmEnabled()).isTrue();
+    properties.getWarm().setEnabled(false);
+    assertThat(policies.isWarmEnabled()).isFalse();
   }
 }

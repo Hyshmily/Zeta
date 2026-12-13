@@ -200,7 +200,8 @@ class HeavyKeeperTest {
    * Verifies that keys added with a add below the minimum threshold are not promoted to hot.
    */
   @Test
-  void add_Direct_keysBelowMinCountShouldNotBeHot() {    keeper = new HeavyKeeper(TOP_K, WIDTH, DEPTH, DECAY, 100, 10_000, 3, false);
+  void add_Direct_keysBelowMinCountShouldNotBeHot() {
+    keeper = new HeavyKeeper(TOP_K, WIDTH, DEPTH, DECAY, 100, 10_000, 3, false);
     AddResult result = keeper.addDirect("lowFreqKey", 1);
     assertThat(result.isHotKey()).isFalse();
     assertThat(result.expelledKey()).isNull();

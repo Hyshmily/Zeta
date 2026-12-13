@@ -18,22 +18,25 @@ package io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
-import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Per-key-prefix circuit-breaker shard map.
+ * Per-key-pattern circuit-breaker shard map.
  *
  * <p>A single global breaker lets one sick data source silence every key:
- * {@code user:} rows timing out on the DB open the breaker, and the healthy
- * {@code product:} path degrades with them. This registry shards the breaker
- * by the key prefix: an annotation key uses the cache namespace before the
- * {@linkplain CacheKeysPolicy#NAMESPACE_DELIMITER namespace delimiter}, a
- * programmatic key the segment before the first {@code ':'}, and a key with
- * neither shares the {@value #DEFAULT_BUCKET} bucket. A failure domain
- * therefore trips only its own breaker.
+ * {@code user} entries timing out on the DB open the breaker, and the healthy
+ * {@code product} path degrades with them. This registry shards the breaker by the same rule the
+ * key policy resolves by — one exact key, else the longest matching key pattern, else the
+ * {@value #DEFAULT_BUCKET} bucket — so a failure domain trips only its own breaker and the shard a
+ * key lands in can never disagree with the policy that governs it.
+ *
+ * <p><b>Why not the first delimiter.</b> Splitting {@code app:v1:users:1} at its first colon would
+ * put every key of an application under one {@code app} bucket, and a per-tenant key scheme would
+ * collapse entirely. The policy's longest-prefix rule groups keys the way the operator declared the
+ * grouping, which is the only definition that stays right as a key scheme evolves.
  *
  * <p>Bounds: at most {@code maxPrefixes} live breakers (Caffeine size
  * eviction under its Window TinyLFU policy) plus 30-minute access expiry, so
@@ -48,27 +51,33 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public final class CircuitBreakerRegistry implements AutoCloseable {
 
-  /**
-   * Bucket for keys without a {@code prefix:} namespace.
-   */
-  public static final String DEFAULT_BUCKET = "_default";
+  /** Bucket for keys no policy pattern governs: the policy registry's own default shard. */
+  public static final String DEFAULT_BUCKET = KeyPolicyRegistry.DEFAULT_SHARD;
 
-  private final Cache<String, CircuitBreaker> breakers;
-  private final ZetaProperties.CircuitBreaker config;
   private final CircuitBreaker.Spec spec;
+  private final ZetaProperties.CircuitBreaker config;
+  private final @Nullable KeyPolicyRegistry policies;
+  private final Cache<String, CircuitBreaker> breakers;
 
   /**
-   * Sharded registry: one breaker per key prefix, up to {@code maxPrefixes}.
+   * Sharded registry: one breaker per policy pattern, up to {@code maxPrefixes}.
    *
    * <p>The window validation and the exception-filter class resolution run once here, so a bad
-   * window fails the context at startup and a prefix churn allocates shards without repeating
+   * window fails the context at startup and a pattern churn allocates shards without repeating
    * either.
    *
-   * @param config       breaker configuration shared by every shard (never {@code null})
-   * @param maxPrefixes  live-breaker cap (positive; Caffeine size eviction past it)
+   * @param config      breaker configuration shared by every shard (never {@code null})
+   * @param maxPrefixes live-breaker cap (positive; Caffeine size eviction past it)
+   * @param policies    the key policy registry whose longest-prefix rule decides the shard, or
+   *                    {@code null} to put every key in the default bucket
    */
-  public CircuitBreakerRegistry(ZetaProperties.CircuitBreaker config, int maxPrefixes) {
+  public CircuitBreakerRegistry(
+    ZetaProperties.CircuitBreaker config,
+    int maxPrefixes,
+    @Nullable KeyPolicyRegistry policies
+  ) {
     this.config = config;
+    this.policies = policies;
     this.spec = new CircuitBreaker.Spec(config);
     this.breakers = Caffeine.newBuilder()
       .maximumSize(Math.max(1, maxPrefixes))
@@ -77,13 +86,39 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
   }
 
   /**
-   * The breaker owning {@code cacheKey}'s prefix (created on first use).
+   * The breaker owning {@code cacheKey}'s shard (created on first use).
    *
    * @param cacheKey the cache key (may be {@code null} → default bucket)
    * @return the responsible breaker (never {@code null})
    */
   public CircuitBreaker breakerFor(@Nullable String cacheKey) {
-    return breakers.get(CacheKeysPolicy.prefixOf(cacheKey, DEFAULT_BUCKET), prefix -> new CircuitBreaker(config, spec));
+    return breakerForShard(shardOf(cacheKey));
+  }
+
+  /**
+   * The shard a key's breaker belongs to — the policy's own longest-prefix rule, so a caller that
+   * must group keys by failure domain (a batch read dispatching one source call per shard) never
+   * re-derives it and lets the two copies drift.
+   *
+   * @param cacheKey the cache key (may be {@code null} → {@link #DEFAULT_BUCKET})
+   * @return the shard name (never {@code null})
+   */
+  public String shardOf(@Nullable String cacheKey) {
+    if (cacheKey == null || policies == null) {
+      return DEFAULT_BUCKET;
+    }
+    return policies.shardOf(cacheKey);
+  }
+
+  /**
+   * The breaker owning one shard (created on first use). A caller that has already computed
+   * {@link #shardOf(String)} for a group of keys asks once instead of once per key.
+   *
+   * @param shard the shard name from {@link #shardOf(String)}
+   * @return the responsible breaker (never {@code null})
+   */
+  public CircuitBreaker breakerForShard(String shard) {
+    return breakers.get(shard, prefix -> new CircuitBreaker(config, spec));
   }
 
   /**
@@ -112,7 +147,7 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
   }
 
   private @Nullable CircuitBreaker find(String cacheKey) {
-    return breakers.getIfPresent(CacheKeysPolicy.prefixOf(cacheKey, DEFAULT_BUCKET));
+    return breakers.getIfPresent(shardOf(cacheKey));
   }
 
   /**

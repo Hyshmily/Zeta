@@ -37,8 +37,24 @@ import java.util.Objects;
  * By default an invalidation inside an active transaction defers to
  * {@code afterCommit} (registration order becomes version order, a rollback
  * leaks no removal — design decisions: invalidation). {@code immediate = true} bypasses that
- * deferral. This exists for the
- * {@code @ZetaInvalidate(beforeInvocation = true)} semantics.
+ * deferral. This exists for {@code @ZetaInvalidate(beforeInvocation = true)} and for callers that
+ * must evict before a transaction finishes.
+ *
+ * <h2>Usage</h2>
+ * <pre>{@code
+ * // Default: evict locally and broadcast to peers (deferred to afterCommit in a transaction)
+ * zeta.invalidate("users:42");
+ *
+ * // Single-instance / local-only eviction
+ * zeta.invalidate("users:42", InvalidatePolicy.localOnly());
+ *
+ * // Notify peers only (this node already refreshed its own entry)
+ * zeta.invalidate("users:42", InvalidatePolicy.remoteOnly());
+ *
+ * // Execute immediately on the calling thread even inside an active transaction
+ * zeta.invalidate("users:42", InvalidatePolicy.bothImmediate());
+ * zeta.clearPrefix("users:", InvalidatePolicy.localOnly().withImmediate(true));
+ * }</pre>
  *
  * @param scope     where the invalidation applies (never {@code null})
  * @param immediate whether the removal bypasses the active-transaction
@@ -77,10 +93,14 @@ public record InvalidatePolicy(Scope scope, boolean immediate) {
     }
   }
 
-  /** Singleton carrying local-only semantics. */
-  private static final InvalidatePolicy LOCAL_ONLY = new InvalidatePolicy(Scope.LOCAL, false);
   /** Singleton carrying all-default semantics (both sides, transactional deferral). */
   private static final InvalidatePolicy DEFAULTS = new InvalidatePolicy(Scope.BOTH, false);
+  /** Singleton carrying immediate cluster-wide invalidation semantics. */
+  private static final InvalidatePolicy IMMEDIATE = new InvalidatePolicy(Scope.BOTH, true);
+  /** Singleton carrying local-only semantics. */
+  private static final InvalidatePolicy LOCAL_ONLY = new InvalidatePolicy(Scope.LOCAL, false);
+  /** Singleton carrying peer-only semantics. */
+  private static final InvalidatePolicy REMOTE_ONLY = new InvalidatePolicy(Scope.REMOTE, false);
 
   /**
    * Returns the shared all-defaults options: removed locally and synchronized
@@ -103,14 +123,44 @@ public record InvalidatePolicy(Scope scope, boolean immediate) {
   }
 
   /**
-   * Returns options with {@code immediate} semantics, mapping {@code sync} to
-   * {@link Scope#BOTH} or {@link Scope#LOCAL}.
+   * Returns the shared peer-only options: the local entry is left untouched and every peer is told
+   * to drop its copy.
    *
-   * @param sync whether cross-instance sync messages are sent
-   * @return immediate invalidation options
+   * <p>The form for a writer that already refreshed its own entry by another route — a binlog
+   * replay, a bulk import, an operator script — so the removal must travel outward only. The
+   * counterpart of {@link #localOnly()}: together the two named scopes cover every single-sided
+   * policy, and neither of them has to spell a {@link Scope} value.
+   *
+   * @return the peer-only options singleton
    */
-  public static InvalidatePolicy immediate(boolean sync) {
-    return new InvalidatePolicy(sync ? Scope.BOTH : Scope.LOCAL, true);
+  public static InvalidatePolicy remoteOnly() {
+    return REMOTE_ONLY;
+  }
+
+  /**
+   * Returns the shared immediate cluster-wide options ({@link Scope#BOTH}, {@code immediate = true}):
+   * removes locally and broadcasts immediately on the calling thread, bypassing any active
+   * transaction's {@code afterCommit} deferral.
+   *
+   * <p>Named for the pair it spells — both sides, no deferral — because the plain
+   * {@code immediate} name is the {@link #immediate()} component accessor.
+   *
+   * @return the immediate cluster-wide options singleton
+   */
+  public static InvalidatePolicy bothImmediate() {
+    return IMMEDIATE;
+  }
+
+  /**
+   * Returns options with {@code immediate} semantics for an explicit scope: the removal bypasses
+   * the active-transaction after-commit deferral and executes on the calling thread.
+   *
+   * @param scope where the invalidation applies (never {@code null})
+   * @return immediate invalidation options for {@code scope}
+   * @throws NullPointerException when {@code scope} is {@code null}
+   */
+  public static InvalidatePolicy immediate(Scope scope) {
+    return of(scope, true);
   }
 
   /**
@@ -130,8 +180,8 @@ public record InvalidatePolicy(Scope scope, boolean immediate) {
    * @return a new policy carrying the timing flag unchanged
    * @throws NullPointerException when {@code scope} is {@code null}
    */
-  public InvalidatePolicy setScope(Scope scope) {
-    return new InvalidatePolicy(scope, immediate);
+  public InvalidatePolicy withScope(Scope scope) {
+    return of(scope, immediate);
   }
 
   /**
@@ -140,7 +190,19 @@ public record InvalidatePolicy(Scope scope, boolean immediate) {
    * @param immediate whether the removal bypasses the active-transaction after-commit deferral
    * @return a new policy carrying the scope unchanged
    */
-  public InvalidatePolicy setImmediate(boolean immediate) {
-    return new InvalidatePolicy(scope, immediate);
+  public InvalidatePolicy withImmediate(boolean immediate) {
+    return of(scope, immediate);
+  }
+
+  private static InvalidatePolicy of(Scope scope, boolean immediate) {
+    Objects.requireNonNull(scope, "scope must not be null");
+    if (immediate) {
+      return scope == Scope.BOTH ? IMMEDIATE : new InvalidatePolicy(scope, true);
+    }
+    return switch (scope) {
+      case BOTH -> DEFAULTS;
+      case LOCAL -> LOCAL_ONLY;
+      case REMOTE -> REMOTE_ONLY;
+    };
   }
 }

@@ -16,6 +16,8 @@
 package io.github.hyshmily.zeta.heat;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -36,7 +38,7 @@ import org.junit.jupiter.api.Test;
  */
 class HeatDirectoryTest {
 
-  private static final String KEY = "quotes\u0000q-1";
+  private static final String KEY = "quotes:q-1";
   private static final String NODE = "worker-1";
 
   private static HeatDirectory directory(Executor executor) {
@@ -110,9 +112,9 @@ class HeatDirectoryTest {
     assertThat(result.applied()).isTrue();
     assertThat(result.endReason()).isEqualTo(HeatLease.EndReason.COOL);
     assertThat(result.endedLease()).isNotNull();
-    assertThat(result.endedLease().isHot()).isTrue();
+    assertThat(result.endedLease().stamp().isHot()).isTrue();
     assertThat(heat.isClusterHot(KEY)).isFalse();
-    assertThat(heat.liveStampOf(KEY).isCool()).isTrue();
+    assertThat(heat.liveStampOf(KEY).isCool()).as("a COOL tombstone is the table's own record").isTrue();
   }
 
   @Test
@@ -280,5 +282,60 @@ class HeatDirectoryTest {
 
     assertThat(heat.grant(hot(5L, 1L)).newlyHot()).isTrue();
     assertThat(heat.isClusterHot(KEY)).isTrue();
+  }
+
+  @Test
+  void cleanUp_shouldReclaimDeadIncarnationLeases() {
+    List<String> ended = new ArrayList<>();
+    HealthView health = mock(HealthView.class);
+    when(health.isCurrentIncarnation(NODE, 1L)).thenReturn(true);
+    when(health.isCurrentIncarnation(eq(NODE), eq(1L), anyLong())).thenReturn(true);
+    HeatDirectory heat = new HeatDirectory(1_000, 60_000L, Runnable::run, health, null);
+    heat.setPassiveEndSink((lease, reason) -> ended.add(reason + ":" + lease.key()));
+    heat.grant(hot(1L, 1L));
+
+    when(health.isCurrentIncarnation(NODE, 1L)).thenReturn(false);
+    when(health.isCurrentIncarnation(eq(NODE), eq(1L), anyLong())).thenReturn(false);
+    heat.cleanUp();
+
+    assertThat(ended).containsExactly("INCARNATION_DEAD:" + KEY);
+    assertThat(heat.leaseOf(KEY)).isNull();
+  }
+
+  /**
+   * A newer-epoch grant arriving while cleanUp() is sweeping the old epoch must keep the Worker
+   * tracked, so if the newer incarnation also dies later a subsequent cleanUp() still reclaims it.
+   */
+  @Test
+  void cleanUp_shouldKeepWorkerTrackedWhenNewerEpochGrantRacesSweep() {
+    List<Long> endedEpochs = new ArrayList<>();
+    HealthView health = mock(HealthView.class);
+    when(health.isCurrentIncarnation(NODE, 1L)).thenReturn(true);
+    when(health.isCurrentIncarnation(eq(NODE), eq(1L), anyLong())).thenReturn(true);
+    HeatDirectory heat = new HeatDirectory(1_000, 60_000L, Runnable::run, health, null);
+    heat.setPassiveEndSink((lease, reason) -> {
+      endedEpochs.add(lease.stamp().decisionEpoch());
+      if (lease.stamp().decisionEpoch() == 1L) {
+        // Re-grant the same key under epoch 2 after the sweep iterator already passed this entry.
+        heat.grant(hot(1L, 2L));
+      }
+    });
+    heat.grant(hot(1L, 1L));
+
+    when(health.isCurrentIncarnation(NODE, 1L)).thenReturn(false);
+    when(health.isCurrentIncarnation(eq(NODE), eq(1L), anyLong())).thenReturn(false);
+    when(health.isCurrentIncarnation(NODE, 2L)).thenReturn(true);
+    when(health.isCurrentIncarnation(eq(NODE), eq(2L), anyLong())).thenReturn(true);
+    heat.cleanUp();
+
+    assertThat(heat.isClusterHot(KEY)).isTrue();
+    assertThat(endedEpochs).containsExactly(1L);
+
+    when(health.isCurrentIncarnation(NODE, 2L)).thenReturn(false);
+    when(health.isCurrentIncarnation(eq(NODE), eq(2L), anyLong())).thenReturn(false);
+    heat.cleanUp();
+
+    assertThat(endedEpochs).containsExactly(1L, 2L);
+    assertThat(heat.leaseOf(KEY)).isNull();
   }
 }

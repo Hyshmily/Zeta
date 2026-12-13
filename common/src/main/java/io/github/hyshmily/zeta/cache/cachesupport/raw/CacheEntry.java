@@ -54,8 +54,8 @@ public class CacheEntry {
    * {@link #TTL_ENCODE_INFINITE} is the permanent sentinel.
    */
   private static final int TTL_UNIT_SECONDS = 0x8000_0000;
-  private static final long TTL_MAGNITUDE_MAX = Integer.MAX_VALUE;
   private static final int TTL_ENCODE_INFINITE = Integer.MIN_VALUE;
+  private static final long TTL_MAGNITUDE_MAX = Integer.MAX_VALUE;
   private static final long TTL_MAX_MS = TTL_MAGNITUDE_MAX * 1_000L;
 
   /**
@@ -88,24 +88,18 @@ public class CacheEntry {
   private final long softExpireAtMs;
 
   /**
-   * Creates a new entry, packing both durations into compact fields and re-checking every
-   * invariant once at the storage boundary.
+   * Creates a new entry, packing both already-validated durations into compact fields.
    *
-   * <p>Package-private on purpose: {@link EntryDraft} is the only construction and modification
-   * API, and it calls this constructor directly with zero extra allocation.
-   *
-   * <p>{@code dataVersion > 0} is a real stamp allocated by the node-local stamp clock; {@code 0}
-   * means unknown and carries the weakest claim. A hard duration is positive (or the permanent
-   * sentinel); a soft duration is {@code 0} (disabled) or positive. Negative, unresolved and
-   * unencodable values fail here rather than inside an L1 compute or an after-commit hook.
+   * <p>Package-private on purpose: {@link EntryDraft} is the sole caller and validates every hard
+   * and soft duration ({@link #requireResolvedHardTtl}, {@link #requireEncodableTtl}) before
+   * invoking this constructor.
    *
    * @param value           the cached value
    * @param dataVersion     the data stamp ({@code > 0} real, {@code 0} unknown)
-   * @param hardTtlMs       the resolved hard TTL (positive or {@link Long#MAX_VALUE})
+   * @param hardTtlMs       the validated, resolved hard TTL (positive or {@link Long#MAX_VALUE})
    * @param hardExpireAtMs  the absolute monotonic hard deadline
-   * @param softTtlMs       the resolved soft TTL ({@code 0} = disabled)
+   * @param softTtlMs       the validated, resolved soft TTL ({@code 0} = disabled)
    * @param softExpireAtMs  the absolute monotonic soft deadline
-   * @throws IllegalArgumentException when a duration is unresolved, negative or unencodable
    */
   CacheEntry(
     @Nullable Object value,
@@ -115,8 +109,6 @@ public class CacheEntry {
     long softTtlMs,
     long softExpireAtMs
   ) {
-    requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
-    requireEncodableTtl(softTtlMs, "softTtlMs");
     this.value = value;
     this.dataVersion = dataVersion;
     this.hardTtlMs = encodeTtl(hardTtlMs);
@@ -152,18 +144,32 @@ public class CacheEntry {
   }
 
   /**
-   * Validates a declared TTL at a public boundary. The declaration vocabulary is shared by every
-   * layer: {@code -1} disables a soft window (for a hard TTL it inherits, because a hard bound has
-   * no "off" state), {@code 0} inherits, and every positive duration is used exactly as written,
-   * including {@link Long#MAX_VALUE}. Any other negative value is a typo and fails where it was
+   * Validates a declared hard TTL at a public boundary: {@code 0} inherits the configured default,
+   * every positive duration is used exactly as written (including {@link Long#MAX_VALUE}), and any
+   * negative value — {@code -1} included — is rejected. A hard bound has no "off" state, so a
+   * disable sentinel here is a mistyped inherit rather than a second spelling of it.
+   *
+   * @param ttlMs     the declared hard TTL in milliseconds
+   * @param fieldName the field name for an error message
+   * @throws IllegalArgumentException when the value is negative or above the packed maximum other
+   *                                  than {@link Long#MAX_VALUE}
+   */
+  public static void requireDeclaredHardTtl(long ttlMs, String fieldName) {
+    requireEncodableTtl(ttlMs, fieldName);
+  }
+
+  /**
+   * Validates a declared soft TTL at a public boundary: {@code -1} disables the window, {@code 0}
+   * inherits the configured default, and every positive duration is used exactly as written
+   * (including {@link Long#MAX_VALUE}). Any other negative value is a typo and fails where it was
    * written.
    *
-   * @param ttlMs     the declared TTL in milliseconds
+   * @param ttlMs     the declared soft TTL in milliseconds
    * @param fieldName the field name for an error message
    * @throws IllegalArgumentException when the value is negative other than {@code -1}, or above
    *                                  the packed maximum other than {@link Long#MAX_VALUE}
    */
-  public static void requireDeclaredTtl(long ttlMs, String fieldName) {
+  public static void requireDeclaredSoftTtl(long ttlMs, String fieldName) {
     if (ttlMs == -1L) {
       return;
     }

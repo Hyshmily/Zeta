@@ -17,13 +17,12 @@ package io.github.hyshmily.zeta.autoconfigure;
 
 import io.github.hyshmily.zeta.DefaultZeta;
 import io.github.hyshmily.zeta.Zeta;
-import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.endpoint.ZetaEndpoint;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.HealthView;
@@ -48,20 +47,21 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 
 /**
- * Always-active auto-configuration that creates a single {@link Zeta} facade bean and, on an App, the
- * context's {@link NodeIdentity}, {@link StampClock} and shared scheduler.
+ * Always-active auto-configuration that owns the JVM-wide {@link TimeSource} lifecycle and, on an
+ * App, creates the single {@link Zeta} facade bean along with the context's {@link NodeIdentity},
+ * {@link StampClock}, {@link HealthView} and shared scheduler.
  *
- * <p>The facade's collaborators are injected via {@link ObjectProvider}: a context without an L1
- * table or an app-side {@link TopK} sketch still gets the bean, and a data-plane call on it fails
- * with {@code ZetaModeException} instead of dereferencing a missing engine.
+ * <p>The facade's collaborators are injected via {@link ObjectProvider}: an app context without an
+ * L1 table or an app-side {@link TopK} sketch still gets the bean, and a data-plane call on it
+ * fails with {@code ZetaModeException} instead of dereferencing a missing engine.
  *
- * <p>Always active: the {@link Zeta} facade singleton is context-wide, and the Worker's own planes
- * still share the JVM-wide {@link TimeSource} lifecycle this class registers.
- * {@link ZetaActuatorAutoConfiguration} is ordered after this class, so its actuator-only identity
- * fallback never displaces the configured one.
+ * <p>This configuration class stays active in Worker mode solely so the Worker's own planes share
+ * the reference-counted {@link TimeSource} lifecycle. {@link ZetaActuatorAutoConfiguration} is
+ * ordered after this class, so its actuator-only identity fallback never displaces the configured
+ * one.
  *
- * <p>The App-side beans ({@link NodeIdentity}, {@link StampClock}, {@link HealthView}, the
- * {@link Zeta} facade and the shared scheduler) are skipped when {@code zeta.worker.enabled=true}:
+ * <p>Every App-side bean ({@link NodeIdentity}, {@link StampClock}, {@link HealthView}, the
+ * {@link Zeta} facade and the shared scheduler) is skipped when {@code zeta.worker.enabled=true}:
  * a Worker stamps no data versions, publishes no reports, consumes no peer health view, and runs
  * its repair sweep on its own thread (design decisions: scheduling, review hardening).
  */
@@ -116,8 +116,7 @@ public class ZetaFacadeAutoConfiguration {
   }
 
   /**
-   * Starts the cached {@link TimeSource} clock used by every TTL/monotonic
-   * read. The identity overrides are already applied by the constructor.
+   * Starts the cached {@link TimeSource} clock used by every TTL/monotonic read.
    */
   @PostConstruct
   void registerTimeSourceUser() {
@@ -209,6 +208,8 @@ public class ZetaFacadeAutoConfiguration {
    * @param refreshExecutorProvider provider for the dedicated refresh pool used by the
    *                                bulk refresh fan-out (absent in minimal contexts); the
    *                                pool is shared and never shut down here
+   * @param policyProvider          provider for the key policy registry (absent in minimal contexts)
+   * @param heatViewProvider        provider for the cluster heat view (absent in minimal contexts)
    * @return a new {@link Zeta} facade instance
    */
   @Bean
@@ -220,8 +221,7 @@ public class ZetaFacadeAutoConfiguration {
     ObjectProvider<TopK> appTopKProvider,
     @Qualifier("heavyKeeper") ObjectProvider<TopK> defaultTopKProvider,
     @Qualifier("hotKeyExecutor") ObjectProvider<Executor> refreshExecutorProvider,
-    ObjectProvider<NamespacePolicyRegistry> policyProvider,
-    ObjectProvider<NamespaceKeys> namespaceKeysProvider,
+    ObjectProvider<KeyPolicyRegistry> policyProvider,
     ObjectProvider<HeatView> heatViewProvider
   ) {
     return new DefaultZeta(
@@ -229,7 +229,6 @@ public class ZetaFacadeAutoConfiguration {
       appTopKProvider.getIfUnique(defaultTopKProvider::getIfAvailable),
       refreshExecutorProvider.getIfAvailable(),
       policyProvider.getIfAvailable(),
-      namespaceKeysProvider.getIfAvailable(),
       heatViewProvider.getIfAvailable()
     );
   }

@@ -61,11 +61,10 @@ public class HotKeyEndpoint {
   private final RuleResolver rules;
   private final WindowGeometry window;
   private final HotKeyRegistry registry;
-  private final CoolingScheduler cooling;
-  private final SlidingWindowDetector detector;
-
   /** Renders the queried key under the configured exposure policy. */
   private final KeyRedactor keyRedactor;
+  private final CoolingScheduler cooling;
+  private final SlidingWindowDetector detector;
 
   /**
    * Creates the endpoint.
@@ -116,8 +115,6 @@ public class HotKeyEndpoint {
    */
   private Map<String, Object> summary() {
     Map<String, Object> info = new LinkedHashMap<>();
-    // One volatile read backs the floor, the fingerprint and every rule's counters, so a
-    // concurrent rule publication cannot produce a mixed scrape.
     RuleResolver.Snapshot snapshot = rules.snapshot();
 
     Map<String, Object> detection = new LinkedHashMap<>();

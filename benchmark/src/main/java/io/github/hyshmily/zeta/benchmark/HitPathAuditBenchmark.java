@@ -28,7 +28,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlig
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
-import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
@@ -131,8 +130,8 @@ public class HitPathAuditBenchmark {
     FRESH,
   }
 
-  private static final long HARD_TTL_MS = 600_000L;
   private static final long SOFT_TTL_MS = 1_000L;
+  private static final long HARD_TTL_MS = 600_000L;
   /** How long the background-refresh source blocks (SOFT_EXPIRED only). */
   private static final long SLOW_READER_PARK_MS = 500L;
 
@@ -150,7 +149,7 @@ public class HitPathAuditBenchmark {
   /** The shared engine under test. */
   HotKeyCache cache;
 
-  /** The seeded key instances (physical keys, exactly as L1 holds them). */
+  /** The seeded business key instances, stored verbatim in L1. */
   String[] keys;
 
   /** The value source: never invoked on a hit; blocks for SOFT_EXPIRED's refresher. */
@@ -245,7 +244,7 @@ public class HitPathAuditBenchmark {
       // Already stale: the soft window is the state under test.
       return draft.expiryAt(now + HARD_TTL_MS, now - 60_000L).build();
     }
-    return draft.expiryAt(now + HARD_TTL_MS, 0L).build();
+    return draft.expiryAt(now + HARD_TTL_MS, Long.MAX_VALUE).build();
   }
 
   /**

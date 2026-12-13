@@ -15,8 +15,6 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport;
 
-import static org.springframework.transaction.support.TransactionSynchronization.STATUS_COMMITTED;
-
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.util.Internal;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -67,7 +65,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * from {@code afterCompletion(STATUS_COMMITTED)} instead (see
  * {@code SpringTxBridge#registerAfterCommit}); one registered from inside {@code afterCompletion}
  * is never visited at all, so such a hook must run the operation immediately
- * ({@code InvalidatePolicy.immediate(true)} for an invalidation) or after the
+ * ({@code InvalidatePolicy.immediate(Scope.BOTH)} for an invalidation) or after the
  * transaction has fully completed.
  *
  * <p><b>spring-tx is optional.</b> This class is on the L1 write path of every deployment, while

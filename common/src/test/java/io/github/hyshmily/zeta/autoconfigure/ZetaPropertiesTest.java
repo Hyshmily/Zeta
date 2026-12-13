@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.autoconfigure;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
@@ -104,6 +103,30 @@ class ZetaPropertiesTest {
     );
   }
 
+  /** The 24-bit ring bounds both bucket count and window duration at binding time. */
+  @Test
+  void circuitBreakerWindowUpperBoundsAreValidated() {
+    ZetaProperties p = props();
+    p.getCircuitBreaker().setWindowBuckets(8_388_608);
+    p.getCircuitBreaker().setWindowTimeMs(1_099_511_758_849L);
+
+    assertThat(violationPropertyPaths(p)).contains("circuitBreaker.windowBuckets", "circuitBreaker.windowTimeMs");
+  }
+
+  /** Packed entry TTL bounds fail at binding rather than on the first cache write. */
+  @Test
+  void ttlEncodabilityBoundsAreValidated() {
+    ZetaProperties validPermanent = props();
+    validPermanent.setHardTtlMs(Long.MAX_VALUE);
+    validPermanent.setSoftTtlMs(Long.MAX_VALUE);
+    assertThat(violationMessages(validPermanent)).isEmpty();
+
+    ZetaProperties outOfRange = props();
+    outOfRange.setHardTtlMs(3_000_000_000_000L);
+    outOfRange.setSoftTtlMs(3_000_000_000_000L);
+    assertThat(violationPropertyPaths(outOfRange)).contains("hardTtlEncodable", "softTtlEncodable");
+  }
+
   /**
    * The TTL fields carry both the default and the configured value: Spring's
    * binder overlays a property onto the initialized field, so a second
@@ -117,7 +140,6 @@ class ZetaPropertiesTest {
     assertThat(p.getSoftTtlMs()).isZero();
     assertThat(p.getWarm().getPrewarm().getTrigger()).isEqualTo(HeatTrigger.OFF);
     assertThat(p.getWarm().getKeepWarm().getTrigger()).isEqualTo(HeatTrigger.OFF);
-    assertThat(p.getKeyFormat()).isEqualTo(io.github.hyshmily.zeta.policy.KeyFormat.TYPED);
   }
 
   /**

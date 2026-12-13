@@ -15,11 +15,15 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.lifecycle;
 
+import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.cache.EntryView;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jspecify.annotations.Nullable;
 
@@ -125,6 +129,41 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
   }
 
   /**
+   * Snapshots one entry against a single clock sample — the one factory behind every
+   * {@link EntryView} the framework hands out, so the value, both deadlines and both expiry
+   * judgments come from the same {@code now}.
+   *
+   * @param entry the resident entry, or {@code null}
+   * @param now   the monotonic-millisecond sample shared by both judgments
+   * @return the snapshot, or {@code null} when {@code entry} is {@code null}
+   */
+  public @Nullable EntryView view(@Nullable CacheEntry entry, long now) {
+    if (entry == null) {
+      return null;
+    }
+    return new EntryView(
+      entry.getValue(),
+      entry.getDataVersion(),
+      entry.getSoftExpireAtMs(),
+      entry.getHardExpireAtMs(),
+      isSoftExpired(entry, now),
+      isLogicallyExpired(entry, now)
+    );
+  }
+
+  /**
+   * Quietly snapshots a resident key: no access is recorded, and a resident past its hard deadline
+   * is returned with {@code logicallyExpired} set instead of being evicted.
+   *
+   * @param table the L1 table
+   * @param key   the business key
+   * @return the snapshot, or {@code null} when the key is absent
+   */
+  public @Nullable EntryView snapshot(Cache<String, CacheEntry> table, String key) {
+    return view(table.policy().getIfPresentQuietly(key), TimeSource.monotonicMillis());
+  }
+
+  /**
    * Returns the configured default hard TTL in milliseconds.
    *
    * @return the positive default hard TTL in milliseconds
@@ -136,8 +175,11 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
   /**
    * Resolves a per-call hard TTL override against this policy's configured default.
    *
-   * @param hardTtlMs the declared hard TTL in milliseconds ({@code <= 0} inherits the default)
+   * @param hardTtlMs the declared hard TTL in milliseconds ({@code 0} inherits the default)
    * @return the resolved hard TTL in milliseconds
+   * @throws IllegalArgumentException when {@code hardTtlMs} is negative: a hard TTL has no disabled
+   *                                  state, so the soft window's {@code -1} sentinel is not a value
+   *                                  this role can carry
    */
   public long resolveHardTtl(long hardTtlMs) {
     return resolveHardTtl(hardTtlMs, effectiveHardTtlMs());
@@ -146,11 +188,22 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
   /**
    * Resolves a declared hard TTL against an explicit configured default.
    *
-   * @param declared   the declared hard TTL in milliseconds ({@code <= 0} inherits {@code configured})
+   * <p>Only {@code 0} inherits. A negative declaration is refused rather than read as "inherit":
+   * the two sentinels mean different things (inherit vs disable), and a hard TTL has nothing to
+   * disable, so accepting {@code -1} here would turn a caller's explicit "off" into an unstated
+   * lifetime. The refusal happens once, at the boundary that accepted the number.
+   *
+   * @param declared   the declared hard TTL in milliseconds ({@code 0} inherits {@code configured})
    * @param configured the fallback default hard TTL in milliseconds
    * @return the resolved hard TTL in milliseconds
+   * @throws IllegalArgumentException when {@code declared} is negative
    */
   public static long resolveHardTtl(long declared, long configured) {
+    if (declared < 0L) {
+      throw new IllegalArgumentException(
+        "hardTtl must not be negative, but got: " + declared + "; use 0 to inherit the configured default"
+      );
+    }
     return declared > 0L ? declared : configured;
   }
 
@@ -187,6 +240,42 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
       return 0L;
     }
     return declared > 0L ? declared : configured;
+  }
+
+  /**
+   * Validates and converts a {@link Duration}-shaped argument into the resolved millisecond form —
+   * the one rule every {@code Duration} entry point shares.
+   *
+   * <p>A duration is not a sentinel: {@code 0} and {@code -1} already mean "inherit" and "disabled"
+   * in the declaration vocabulary, so a caller that passes a duration is held to it. Truncation is
+   * the failure worth refusing — {@code ofNanos(500)} becomes {@code 0ms}, which those sentinels read
+   * as "inherit the configured default", and a caller asking for a 500µs lifetime would silently get
+   * the five-minute one. An unrepresentable duration fails here, at the boundary that accepted it,
+   * rather than during an L1 compute or an after-commit hook.
+   *
+   * @param ttl  the duration
+   * @param role the component name for the error message
+   * @return the duration in milliseconds, at least 1 and within the encodable range
+   * @throws IllegalArgumentException when the duration is below 1ms, above the packed maximum other
+   *                                  than {@link Long#MAX_VALUE}, or not a {@code long} millisecond
+   *                                  count
+   * @throws NullPointerException     when {@code ttl} is {@code null}
+   */
+  public static long requireDurationMs(Duration ttl, String role) {
+    Objects.requireNonNull(ttl, role);
+    long millis;
+    try {
+      millis = ttl.toMillis();
+    } catch (ArithmeticException overflow) {
+      throw new IllegalArgumentException(role + " '" + ttl + "' exceeds the long range of milliseconds", overflow);
+    }
+    if (millis < 1L) {
+      throw new IllegalArgumentException(
+        role + " must be at least 1ms, but got: " + ttl + "; it carries a duration, not the inherit/disabled sentinel"
+      );
+    }
+    CacheEntry.requireEncodableTtl(millis, role);
+    return millis;
   }
 
   /**

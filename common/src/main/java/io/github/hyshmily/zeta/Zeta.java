@@ -16,6 +16,8 @@
 package io.github.hyshmily.zeta;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import io.github.hyshmily.zeta.cache.EntryView;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
@@ -23,11 +25,13 @@ import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.exception.ZetaModeException;
 import io.github.hyshmily.zeta.heat.HeatLease;
+import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.model.ZetaCacheStats;
-import io.github.hyshmily.zeta.policy.ResolvedNamespacePolicy;
+import io.github.hyshmily.zeta.policy.KeyPolicyView;
+import java.time.Duration;
 import java.util.*;
-import java.util.function.Function;
+import java.util.concurrent.CompletionStage;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
@@ -47,18 +51,26 @@ import org.jspecify.annotations.Nullable;
  *       {@code null} result is <b>never cached</b> (no entry is written, the
  *       next read re-invokes the loader). A {@code null} options argument
  *       selects the same policy as the verb's no-options overload. Batch reads
- *       omit keys with no value (missing key = miss). A refresh renews a value
- *       without touching the entry's lifecycle policy; a TTL change is a
- *       {@code put}.</li>
+ *       ({@link #getAll(Collection, BatchCacheLoader, GetPolicy)}) load misses and
+ *       refresh soft-expired entries in one source call per circuit-breaker shard,
+ *       omitting keys with no value (missing key = miss). A refresh renews a value without
+ *       touching the entry's lifecycle policy; a TTL change is a {@code put}.</li>
+ *   <li><b>Key addressing</b>: a key is the business {@code String} the caller wrote — there is no
+ *       envelope and nothing to encode. An annotated method's {@code key} expression produces that
+ *       same string, so {@code zeta.invalidate("users:42")} addresses exactly the entry a
+ *       {@code @ZetaCached(key = "'users:' + #id")} read wrote, and every observer — a
+ *       {@code CacheLoader}, a {@code SyncEvent}, a heat lease, a Worker decision — receives the
+ *       same text. A key scheme that sweeps or groups by prefix must therefore separate its
+ *       segments itself ({@code "users:"}, not {@code "users"}).</li>
  *   <li><b>Raw escape hatch</b>: {@link #unsafe()} exposes the single L1
  *       table (Caffeine {@code Cache<String, CacheEntry>}) for callers whose
  *       needs do not fit the verbs — eviction introspection, bulk scans,
  *       diagnostic reads. One-off loaders and readers travel with the call;
  *       there is no second cache API to learn.</li>
- *   <li><b>Administrative plane</b> ({@link #stats()}, {@link #detector()},
- *       {@link #unsafe()}): L1 statistics and local-TopK detection queries
- *       behind small views that can be replaced independently (Caffeine's
- *       {@code Cache.policy()} pattern).</li>
+ *   <li><b>Sub-planes</b> ({@link #warm()}, {@link #detector()}, {@link #stats()},
+ *       {@link #unsafe()}): proactive async warming/renewal and warming policy inspection,
+ *       local/cluster heat queries, L1 statistics, and the raw Caffeine escape hatch behind
+ *       zero-allocation views (Caffeine's {@code Cache.policy()} pattern).</li>
  * </ul>
  *
  * <p>
@@ -93,6 +105,22 @@ import org.jspecify.annotations.Nullable;
  * The default implementation is {@link DefaultZeta} (wired by
  * {@code ZetaFacadeAutoConfiguration}); the engine behind it is
  * {@code HotKeyCache} over one Caffeine {@code Cache<String, CacheEntry>}.
+ *
+ * <h2>Quick start</h2>
+ * <pre>{@code
+ * // Read-through (single key and batch — one source call per circuit-breaker shard)
+ * User user = zeta.get("users:42", () -> repo.findById(42L));
+ * Map<String, User> users = zeta.getAll(keys, repo::findAllByKeys, GetPolicy.ofTtl(Duration.ofMinutes(5)));
+ *
+ * // Cache write and invalidation
+ * zeta.put("users:42", updated, PutPolicy.synced(Duration.ofMinutes(5)));
+ * zeta.invalidate("users:42");
+ * zeta.clearPrefix("users:");
+ *
+ * // Value-only refresh and proactive async warming
+ * zeta.refreshAll(keys, repo::findAllByKeys, true);
+ * zeta.warm().prewarmAll(keys, repo::findAllByKeys);
+ * }</pre>
  */
 @SuppressWarnings("unused")
 public interface Zeta {
@@ -197,11 +225,7 @@ public interface Zeta {
 
   /**
    * Batch tag a collection of keys once each under one shared mode. Duplicate keys are summed into
-   * one count, and the whole batch is validated before any count is recorded.
-   *
-   * <p>Abstract rather than a default that folds into a map and calls
-   * {@link #tagAll(Map, TagMode)}: that shape allocated two ordered maps and walked the batch
-   * twice for one operation. An implementation counts in one pass.
+   * one count in a single pass, and the whole batch is validated before any count is recorded.
    *
    * @param cacheKeys the keys to tag; every element must be non-blank (never {@code null})
    * @param mode      how much of the pipeline to run (never {@code null})
@@ -222,9 +246,78 @@ public interface Zeta {
    * @param cacheKey the key to look up
    * @param <T>      the value type
    * @return the resident value, or {@code null} when none is servable
-   * @throws ZetaModeException when no cache is available (Worker-only mode)
+   * @throws ZetaModeException        when no cache is available (Worker-only mode)
+   * @throws IllegalArgumentException when {@code cacheKey} is null or blank
    */
   <T> @Nullable T peek(String cacheKey);
+
+  /**
+   * Inspect the resident entry without loading, refreshing, counting a request or feeding detection —
+   * the diagnostic counterpart of {@link #peek(String)}.
+   *
+   * <p>The same quiet probe, answered as a snapshot: the value, the {@code dataVersion} the entry was
+   * stamped with, both remaining lifetimes and the two expiry judgments as of this call. It exists so
+   * a dashboard or an audit can read an entry without reaching through {@link #unsafe()} into the raw
+   * {@link CacheEntry} and re-deriving the arithmetic against the monotonic clock itself.
+   *
+   * <p>The snapshot is advisory: the entry may change before the caller looks at it. A resident past
+   * its hard deadline is evicted and answers {@code null}, exactly as {@link #peek(String)} does.
+   *
+   * <pre>{@code
+   * EntryView view = zeta.peekEntry("users:42");
+   * if (EntryView.isLive(view) && view.isFresh()) {
+   *   User user = view.valueAs(User.class);
+   * }
+   * }</pre>
+   *
+   * @param cacheKey the key to inspect
+   * @return the entry snapshot, or {@code null} when none is servable
+   * @throws ZetaModeException        when no cache is available (Worker-only mode)
+   * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+   */
+  @Nullable
+  EntryView peekEntry(String cacheKey);
+
+  /**
+   * Batch form of {@link #peek(String)}: quietly inspects each distinct valid key against one
+   * monotonic clock sample without loading, refreshing, counting requests or feeding hot-key
+   * detection.
+   *
+   * <p>Null and blank keys are skipped and duplicates collapse in first-seen order. Hard-expired
+   * entries are evicted and omitted from the result map; soft-expired entries are returned as-is
+   * without triggering a refresh.
+   *
+   * <pre>{@code
+   * Map<String, User> cached = zeta.peekAll(List.of("users:1", "users:2"));
+   * }</pre>
+   *
+   * @param cacheKeys the keys to inspect; null and blank elements are skipped
+   * @param <T>       the value type
+   * @return an insertion-ordered map of key → resident value; absent or hard-expired keys are omitted
+   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @throws NullPointerException when {@code cacheKeys} is {@code null}
+   */
+  <T> Map<String, T> peekAll(Collection<String> cacheKeys);
+
+  /**
+   * Batch form of {@link #peekEntry(String)}: quietly snapshots each distinct valid key against one
+   * monotonic clock sample without loading, refreshing, counting requests or feeding detection.
+   *
+   * <p>Null and blank keys are skipped and duplicates collapse in first-seen order. Hard-expired
+   * entries are evicted and omitted from the result map; soft-expired entries are returned with
+   * {@link EntryView#isStale()} set.
+   *
+   * <pre>{@code
+   * Map<String, EntryView> views = zeta.peekEntries(keys);
+   * views.forEach((k, view) -> log.debug("{} fresh={} remainingMs={}", k, view.isFresh(), view.remainingHardMs()));
+   * }</pre>
+   *
+   * @param cacheKeys the keys to inspect; null and blank elements are skipped
+   * @return an insertion-ordered map of key → {@link EntryView}; absent or hard-expired keys are omitted
+   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @throws NullPointerException when {@code cacheKeys} is {@code null}
+   */
+  Map<String, EntryView> peekEntries(Collection<String> cacheKeys);
 
   /**
    * One-off get with a typed loader: the loader (including its
@@ -255,6 +348,14 @@ public interface Zeta {
    * <p>The options' TTL suppliers are lazy: a plain cache hit never evaluates
    * them, and a negative result is rejected with
    * {@link IllegalArgumentException} when the read first needs that TTL.
+   *
+   * <pre>{@code
+   * CacheLoader<String, User> loader = CacheLoader.admitting(
+   *     key -> repo.findByKey(key),
+   *     (key, user) -> !user.isDraft()
+   * );
+   * User user = zeta.get("users:42", loader, GetPolicy.ofTtl(Duration.ofMinutes(5), Duration.ofSeconds(30)));
+   * }</pre>
    *
    * @param cacheKey the key to retrieve
    * @param loader   the value loader for cache misses / refreshes
@@ -309,52 +410,94 @@ public interface Zeta {
   }
 
   /**
-   * Batch get with a reader — the full-control form. All keys share the same
-   * options; the options' TTLs are evaluated and validated once for the whole
-   * batch — before any key is read, even when {@code cacheKeys} is empty — and
-   * the positional reader governs loading. Null and blank keys are skipped and —
-   * like a miss — omitted from the result. No admission filter is applied —
-   * every non-{@code null} value is stored.
+   * Batch get through a {@link BatchCacheLoader}: misses are resolved by <b>one source call per
+   * circuit-breaker shard</b> ({@link BatchCacheLoader#loadBatch}), soft-expired hits under
+   * {@link io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy#SOFT_REFRESH} are
+   * refreshed in the background by one call per shard ({@link BatchCacheLoader#reloadBatch}), and
+   * L1 storage admission is consulted per key ({@link BatchCacheLoader#isCacheable}).
    *
-   * <p>With {@link GetPolicy#callerRunsLoader()} every miss is loaded on the
-   * calling thread, one key at a time, so the reader keeps the caller's
-   * transaction, security context and MDC; same-key deduplication still applies.
-   * Inside an active read-write transaction such a load is isolated instead:
-   * it is neither shared with a concurrent reader nor stored in L1.
+   * <p>Because {@link BatchCacheLoader} is a {@link FunctionalInterface}, plain lambdas and method
+   * references ({@code zeta.getAll(keys, repo::findAllByIds)}) work directly with default
+   * admit-all semantics; use {@link BatchCacheLoader#admitting} or
+   * {@link BatchCacheLoader#reloading} when custom admission or a separate reload seam is needed.
    *
-   * @param cacheKeys the keys to retrieve
-   * @param reader    the value function for cache misses
+   * <p>All keys share one read context whose TTL suppliers remain lazy — a batch of pure fresh hits
+   * evaluates no TTL supplier. Null and blank keys are skipped and omitted from the result. A key
+   * omitted from (or mapped to {@code null} in) the returned map is an empty read (neither stored
+   * nor returned); unrequested keys in the returned map are ignored, and a {@code null} map is
+   * treated as empty.
+   *
+   * <p><b>One call per shard.</b> Keys are grouped by the pattern owning their circuit breaker
+   * (their failure domain). Each miss still elects its own SingleFlight entry so concurrent
+   * {@link #get} and {@code getAll} calls coalesce in both directions. Writes into L1 apply per key
+   * through the version and invalidation guards.
+   *
+   * <p><b>Failure scope.</b> Within one shard, misses share one source outcome (exception, timeout
+   * or breaker denial) across that shard's keys and any concurrent callers that joined them. Across
+   * shards, and for keys joined from another flight, failures remain isolated — healthy shards are
+   * still stored and returned. The first failure is rethrown with remaining distinct failures
+   * attached as suppressed (deduplicated by identity and by suppression status). A key holding a
+   * hard-valid stale entry degrades to it individually.
+   *
+   * <p><b>Threading.</b> With {@link GetPolicy#callerRunsLoader()} each shard runs sequentially on
+   * the calling thread (preserving transaction, security context and MDC); inside an active
+   * read-write transaction the batch runs isolated — neither shared with followers nor stored in
+   * L1. A shard carrying an {@link Error} stops dispatching further shards after settling itself.
+   * Without caller-runs every shard is submitted before any is joined.
+   *
+   * <p><b>No self-re-entry.</b> Calling {@code get} or {@code getAll} for a key already being
+   * loaded by the current thread is rejected with {@link IllegalStateException}.
+   *
+   * <pre>{@code
+   * // Plain lambda / method reference: misses and soft refreshes batch by circuit-breaker shard
+   * Map<String, User> users = zeta.getAll(
+   *     List.of("users:1", "users:2", "users:3"),
+   *     repo::findAllByKeys,
+   *     GetPolicy.ofTtl(Duration.ofMinutes(5), Duration.ofSeconds(30))
+   * );
+   *
+   * // Custom per-key admission and separate stateless reload seam
+   * BatchCacheLoader<String, User> loader = BatchCacheLoader.reloading(
+   *     keys -> repo.findAllInTx(keys),
+   *     repo::findAllReadOnly,
+   *     (key, user) -> !user.isDraft()
+   * );
+   * Map<String, User> admitted = zeta.getAll(keys, loader, GetPolicy.defaults().callerRuns());
+   * }</pre>
+   *
+   * @param cacheKeys the keys to retrieve; null and blank elements are skipped and duplicates
+   *                  collapsed in first-seen order
+   * @param loader    the batch loader for misses, admission and background refreshes
    * @param options   the shared per-invocation read options ({@code null} =
    *                  {@link GetPolicy#defaults()})
    * @param <V>       the value type
-   * @return a map of key → loaded or cached value; keys with no value are
-   *         omitted
+   * @return a map of key → loaded or cached value; keys with no value are omitted
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
-   * @throws IllegalArgumentException when a TTL in {@code options} is negative
-   * @throws RuntimeException         the first reader failure cause; the remaining keys
-   *                                  are still processed and their failures suppressed
+   * @throws NullPointerException     when {@code cacheKeys} or {@code loader} is {@code null}
+   * @throws IllegalArgumentException when a TTL in {@code options} is negative, rejected when the
+   *                                  read first needs that TTL
+   * @throws RuntimeException         the first failure; remaining keys and healthy shards are still
+   *                                  processed and distinct secondary failures attached as
+   *                                  suppressed
    */
   <V> Map<String, V> getAll(
     Collection<String> cacheKeys,
-    Function<? super String, ? extends V> reader,
+    BatchCacheLoader<String, V> loader,
     @Nullable GetPolicy options
   );
 
   /**
    * Batch get with the default read options — see
-   * {@link #getAll(Collection, Function, GetPolicy)}.
+   * {@link #getAll(Collection, BatchCacheLoader, GetPolicy)}.
    *
-   * @param cacheKeys the keys to retrieve
-   * @param reader    the value function for cache misses
+   * @param cacheKeys the keys to retrieve; null and blank elements are skipped
+   * @param loader    the batch loader for misses, admission and background refreshes
    * @param <V>       the value type
-   * @return a map of key → loaded or cached value; keys with no value are
-   *         omitted
+   * @return a map of key → loaded or cached value; keys with no value are omitted
    * @throws ZetaModeException when no cache is available (Worker-only mode)
-   * @throws RuntimeException  the first reader failure cause; the remaining keys
-   *                           are still processed and their failures suppressed
    */
-  default <V> Map<String, V> getAll(Collection<String> cacheKeys, Function<? super String, ? extends V> reader) {
-    return getAll(cacheKeys, reader, GetPolicy.defaults());
+  default <V> Map<String, V> getAll(Collection<String> cacheKeys, BatchCacheLoader<String, V> loader) {
+    return getAll(cacheKeys, loader, GetPolicy.defaults());
   }
 
   /**
@@ -370,9 +513,17 @@ public interface Zeta {
    *
    * <p>
    * {@code put(key, null)} throws {@link NullPointerException} — null is
-   * never cached. A put re-declares the lifetime; the entry's previously stored
+   * never cached. A put re-declares the lifetime; the entry's existing
    * durations are replaced by this call's TTLs, and heat has no vote. Values are
    * stored as-is (no value codec).
+   *
+   * <pre>{@code
+   * // Local-only write with configured defaults
+   * zeta.put("users:42", user);
+   *
+   * // Cluster-synced write with explicit hard and soft TTLs (peers drop their copy)
+   * zeta.put("users:42", user, PutPolicy.synced(Duration.ofMinutes(5), Duration.ofSeconds(30)));
+   * }</pre>
    *
    * @param cacheKey the key to write
    * @param value    the value to cache (never {@code null})
@@ -406,8 +557,8 @@ public interface Zeta {
    * <p><b>Validation is all-or-nothing.</b> The map, every key and every value
    * are checked before any cache work; a null/blank key or null value rejects
    * the whole call, so a caller error never writes a prefix of the batch. An
-   * empty map is a no-op after the shared options are validated: an invalid TTL
-   * or an unsyncable permanent write still fails.
+   * empty map is a no-op after the shared options and deployment mode are
+   * validated: an invalid TTL still fails.
    *
    * <p><b>Not atomic.</b> A failure after some keys were applied leaves those
    * keys written. The guarantee is version ordering, not all-or-nothing: a
@@ -453,13 +604,24 @@ public interface Zeta {
    * <p><b>Peer convergence is best-effort and bounded by TTL, not by latency.</b>
    * Outside an active transaction this node's entry is removed synchronously; inside one,
    * the default {@code immediate=false} defers the removal to {@code afterCommit} (pass
-   * {@link InvalidatePolicy#immediate(boolean)} to bypass the deferral). The deferral also
+   * {@link InvalidatePolicy#bothImmediate()} to bypass the deferral). The deferral also
    * covers {@link InvalidatePolicy.Scope#REMOTE}: a rollback sends no peer invalidation at
    * all. Peers are told through a fire-and-forget broadcast with no publisher confirms.
    * A peer that misses the message stays stale until
-   * the entry's remaining hard TTL expires — default 5min, 1h while a Worker holds the
-   * key HOT. A read already in flight when the removal runs may still return the value it
+   * the entry's remaining hard TTL expires (default 5min; heat never alters entry TTLs). A read
+   * already in flight when the removal runs may still return the value it
    * loaded, but that value is not stored.
+   *
+   * <pre>{@code
+   * // Default: evict locally and broadcast to peers (deferred to afterCommit in a transaction)
+   * zeta.invalidate("users:42");
+   *
+   * // Bypass transaction deferral and evict immediately
+   * zeta.invalidate("users:42", InvalidatePolicy.bothImmediate());
+   *
+   * // Local-only eviction (single-instance deployment)
+   * zeta.invalidate("users:42", InvalidatePolicy.localOnly());
+   * }</pre>
    *
    * @param cacheKey the key to invalidate
    * @param options  the invalidation options ({@code null} =
@@ -481,8 +643,9 @@ public interface Zeta {
   /**
    * Invalidate a collection of keys from L1 — see
    * {@link #invalidate(String, InvalidatePolicy)}. Null and blank elements are
-   * skipped, not rejected (an all-invalid collection is a no-op), so a batch
-   * built from a query result needs no pre-filtering.
+   * skipped and duplicate keys are collapsed in first-seen order (an all-invalid
+   * collection is a no-op), so a batch built from a query result needs no
+   * pre-filtering or deduplication.
    *
    * @param cacheKeys the keys to invalidate
    * @param options   the invalidation options ({@code null} =
@@ -506,12 +669,10 @@ public interface Zeta {
    * send exactly one {@code INVALIDATE_ALL} message, independent of how many
    * keys this instance holds.
    *
-   * <p>This is the table-wide flush. It is deliberately <b>not</b> a namespace clear:
-   * the annotation verbs keep every operation scoped to its cache namespace, and
-   * {@link #clearPrefix(String, InvalidatePolicy)} /
-   * {@link #clearNamespace(String, InvalidatePolicy)} sweep one namespace
-   * without touching the others. Use this method only when every namespace must
-   * go.
+   * <p>This is the table-wide flush. It is deliberately <b>not</b> a prefix clear:
+   * the annotation verbs keep every operation scoped to the keys they address, and
+   * {@link #clearPrefix(String, InvalidatePolicy)} sweeps one key family without touching the
+   * others. Use this method only when every key must go.
    *
    * <p>Scope selects the blast radius: {@link InvalidatePolicy.Scope#LOCAL}
    * sweeps this JVM only and never broadcasts;
@@ -541,15 +702,14 @@ public interface Zeta {
   }
 
   /**
-   * Clear every local entry whose physical key starts with {@code prefix}, and
+   * Clear every local entry whose business key starts with {@code prefix}, and
    * optionally broadcast one {@code INVALIDATE_PREFIX} to peers.
    *
    * <p>This is the scoped counterpart of {@link #clearAll(InvalidatePolicy)}:
-   * it sweeps one key namespace without evicting unrelated namespaces. The
-   * prefix is a <b>physical key prefix</b>; programmatic keys are stored exactly
-   * as passed, while annotation keys are {@code cache + NUL + encodedKey}, where
-   * the encoding is the canonical default-key form (see
-   * {@link #clearNamespace(String, InvalidatePolicy)} for the annotation form).
+   * it sweeps one key family without evicting unrelated families. The prefix is matched against
+   * the key exactly as the caller wrote it — programmatic keys and annotation keys alike — so a
+   * scheme must end its segments with a separator. {@code "user"} also collects {@code users:1} and
+   * {@code user_auth:1}; {@code "users:"} collects only the users family.
    *
    * <p>{@link InvalidatePolicy.Scope#LOCAL} sweeps locally without broadcasting;
    * {@link InvalidatePolicy.Scope#BOTH} sweeps locally and broadcasts;
@@ -564,7 +724,20 @@ public interface Zeta {
    * {@link InvalidatePolicy.Scope#REMOTE} clear applies the same kill on the
    * receiving peer).
    *
-   * @param prefix  the physical key prefix; must not be null or blank
+   * <p><b>Prefixes overlap.</b> A watermark recorded for {@code users:} also covers
+   * {@code users:vip:}, which is what makes one clear of a wide family safe while a narrower
+   * family keeps its own entries; the reverse is not true, so clearing {@code users:vip:} leaves
+   * the rest of {@code users:} untouched.
+   *
+   * <pre>{@code
+   * // Sweep all keys under "users:" locally and across peers
+   * zeta.clearPrefix("users:");
+   *
+   * // Sweep locally and immediately without broadcasting
+   * zeta.clearPrefix("users:", InvalidatePolicy.localOnly().withImmediate(true));
+   * }</pre>
+   *
+   * @param prefix  the business key prefix; must not be null or blank
    * @param options the invalidation options ({@code null} = defaults)
    * @throws IllegalArgumentException when {@code prefix} is null or blank
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
@@ -575,38 +748,10 @@ public interface Zeta {
    * Clear every local entry under {@code prefix}, including peers, with the
    * default invalidation options.
    *
-   * @param prefix the physical key prefix; must not be null or blank
+   * @param prefix the business key prefix; must not be null or blank
    */
   default void clearPrefix(String prefix) {
     clearPrefix(prefix, InvalidatePolicy.defaults());
-  }
-
-  /**
-   * Clear one annotation namespace: equivalent to {@code clearPrefix(prefix, options)} where
-   * {@code prefix} is the namespace's own physical prefix.
-   *
-   * <p>The delimiter is an implementation detail owned by the namespace's key format — {@code cache
-   * + NUL} under {@code TYPED}, {@code cache + ':'} under {@code PLAIN} — so callers address the
-   * same {@code cache} value they used on {@code @ZetaCached}, {@code @ZetaPut} or
-   * {@code @ZetaInvalidate} and let the implementation resolve the prefix. This is deliberately
-   * abstract: a default body here would hard-code the TYPED delimiter and silently clear nothing
-   * for a PLAIN namespace in any decorator or test double that did not override it.
-   *
-   * @param cache   the annotation namespace; must not be null or blank
-   * @param options the invalidation options ({@code null} = defaults)
-   * @throws IllegalArgumentException when {@code cache} is null or blank
-   * @throws ZetaModeException        when no cache is available (Worker-only mode)
-   */
-  void clearNamespace(String cache, @Nullable InvalidatePolicy options);
-
-  /**
-   * Clear one annotation namespace, including peers, with the default
-   * invalidation options.
-   *
-   * @param cache the annotation namespace; must not be null or blank
-   */
-  default void clearNamespace(String cache) {
-    clearNamespace(cache, InvalidatePolicy.defaults());
   }
 
   /**
@@ -614,12 +759,10 @@ public interface Zeta {
    * guard: the version is allocated <i>before</i> the load, then the loaded
    * value is applied with a fire-and-forget broadcast when {@code sync} is set.
    *
-   * <p><b>Value-only renewal.</b> A resident entry keeps its lifecycle policy:
-   * a {@code HOT}/{@code COOL} entry keeps its state, Worker decision lease and
-   * hard deadline (only the value, version and soft window move), and a
-   * {@code NORMAL} entry keeps its stored normal hard/soft TTL baseline. Only
-   * an absent or hard-expired key is rebuilt from the configured default TTLs.
-   * Changing a TTL is a {@code put} (or invalidate + get), never a refresh.
+   * <p><b>Value-only renewal.</b> A resident entry keeps its declared hard and soft TTL durations
+   * (heat never alters entry TTLs). Only an absent or hard-expired key is rebuilt under its
+   * pattern's declared {@code TtlContract} (falling back to the global default TTLs when none is
+   * declared). Changing a TTL is a {@code put} (or invalidate + get), never a refresh.
    *
    * <p><b>Ordering note:</b> the version is allocated before the load, so a
    * concurrent synced {@code put} landing during the load holds the newer
@@ -688,11 +831,40 @@ public interface Zeta {
   }
 
   /**
+   * Reload the given key through its pattern's registered background loader and apply it under the
+   * value-only contract of {@link #refresh(String, CacheLoader, boolean)}.
+   *
+   * <p>The form for a caller that owns no loader of its own — an admin endpoint, a scheduled task, a
+   * message handler — and only knows the key. The loader is the one the key's pattern declared in a
+   * {@code ZetaWarmConfigurer} registration; a key no pattern covers falls back to the
+   * deployment-wide loader, and a pattern that declared none is a wiring error rather than a silent
+   * no-op. The pattern's
+   * {@link io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader#isCacheable admission}
+   * still applies, so a declined value leaves the resident entry untouched.
+   *
+   * @param cacheKey the key to refresh
+   * @param sync     whether to broadcast a REFRESH hint so peers reload the key
+   * @throws ZetaModeException        when no cache is available (Worker-only mode)
+   * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+   * @throws IllegalStateException    when the key's pattern declares no background loader
+   */
+  void refresh(String cacheKey, boolean sync);
+
+  /**
+   * Refresh the given key locally through its pattern's registered background loader.
+   * Equivalent to {@code refresh(cacheKey, false)}.
+   *
+   * @param cacheKey the key to refresh
+   * @throws ZetaModeException     when no cache is available (Worker-only mode)
+   * @throws IllegalStateException when the key's pattern declares no background loader
+   */
+  default void refresh(String cacheKey) {
+    refresh(cacheKey, false);
+  }
+
+  /**
    * Batch variant of {@link #refresh(String, Supplier, boolean)}: refreshes
-   * all entries with the same sync flag. A {@code CacheLoader} batch form is not
-   * offered because two {@code Map}-shaped overloads erase to the same
-   * signature; call {@link #refresh(String, CacheLoader, boolean)} per key for
-   * loader-based renewal.
+   * heterogeneous keys whose sources are per-key closures, all under one sync flag.
    *
    * <p>Per-key isolation: one failing loader does not abort the batch — a failed
    * key is collected and the fan-out keeps submitting while the executor
@@ -703,8 +875,8 @@ public interface Zeta {
    * <p>Argument validation (blank key, null loader) runs before any task is
    * submitted, so a caller error never enters the fan-out. The validated entries
    * are snapshotted before submission: a concurrent map mutation cannot inject
-   * an unvalidated key or loader between validation and dispatch. The mode and
-   * sync checks run even for an empty map.
+   * an unvalidated key or loader between validation and dispatch. The mode check
+   * runs even for an empty map.
    *
    * <p>The fan-out runs on the injected refresh executor, whose admission
    * policy owns back-pressure; a rejected submission stops the fan-out and is
@@ -712,10 +884,9 @@ public interface Zeta {
    * inline on the calling thread.
    *
    * @param loaders a map of key → value supplier
-   * @param sync    whether to broadcast each applied value to peers
+   * @param sync    whether to broadcast a REFRESH hint per applied key
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
-   * @throws IllegalArgumentException when a key is null/blank, or a synced
-   *                                  refresh resolves to a permanent hard TTL
+   * @throws IllegalArgumentException when a key is null or blank
    * @throws NullPointerException     when the map or a loader is null
    */
   void refreshAll(Map<String, ? extends Supplier<?>> loaders, boolean sync);
@@ -728,6 +899,82 @@ public interface Zeta {
    */
   default void refreshAll(Map<String, ? extends Supplier<?>> loaders) {
     refreshAll(loaders, false);
+  }
+
+  /**
+   * Batch refresh through one {@link BatchCacheLoader}: reloads all distinct valid keys in a single
+   * {@link BatchCacheLoader#reloadBatch} call under one transaction boundary and one pre-read
+   * version stamp, avoiding N+1 source queries.
+   *
+   * <p>Matches {@link #getAll(Collection, BatchCacheLoader, GetPolicy)} so batch reads and batch
+   * refreshes share one functional SPI. Keys omitted from (or mapped to {@code null} in) the
+   * returned map, or declined by {@link BatchCacheLoader#isCacheable}, leave their resident entries
+   * untouched. Null and blank elements in {@code cacheKeys} are skipped and duplicates collapsed.
+   *
+   * <pre>{@code
+   * // Reload a batch in one query and broadcast REFRESH hints to peers
+   * zeta.refreshAll(List.of("users:1", "users:2"), repo::findAllByKeys, true);
+   * }</pre>
+   *
+   * @param cacheKeys the keys to refresh; null and blank elements are skipped
+   * @param loader    the batch loader whose {@code reloadBatch} produces refreshed values
+   * @param sync      whether to broadcast a REFRESH hint per applied key
+   * @param <V>       the value type
+   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @throws NullPointerException when {@code cacheKeys} or {@code loader} is {@code null}
+   */
+  <V> void refreshAll(Collection<String> cacheKeys, BatchCacheLoader<String, V> loader, boolean sync);
+
+  /**
+   * Batch refresh through one {@link BatchCacheLoader}, local-only.
+   * Equivalent to {@code refreshAll(cacheKeys, loader, false)}.
+   *
+   * @param cacheKeys the keys to refresh; null and blank elements are skipped
+   * @param loader    the batch loader whose {@code reloadBatch} produces refreshed values
+   * @param <V>       the value type
+   */
+  default <V> void refreshAll(Collection<String> cacheKeys, BatchCacheLoader<String, V> loader) {
+    refreshAll(cacheKeys, loader, false);
+  }
+
+  /**
+   * Batch refresh through each key's own pattern-registered loader — the batch form of
+   * {@link #refresh(String, boolean)}.
+   *
+   * <p>The shape a message handler or a binlog replay actually has: a list of keys and nothing else,
+   * with the loader already bound by a {@code ZetaWarmConfigurer} pattern registration. Building one
+   * closure per key just to fit
+   * {@link #refreshAll(Map, boolean)} is the work this overload removes, and looping
+   * {@code refresh(key)} serially loses the fan-out.
+   *
+   * <p><b>All-or-nothing wiring validation.</b> Every key is validated and its pattern loader
+   * resolved <em>before</em> any task is submitted; a key whose pattern declares no loader rejects
+   * the whole call with {@link IllegalStateException}. A half-submitted batch would leave the caller
+   * unable to tell which keys were refreshed. An <em>invalid</em> key (null or blank) is skipped
+   * instead, exactly as in the other batch forms: it has no entry to renew, and a batch built from a
+   * query result legitimately contains no-key rows.
+   *
+   * <p>Isolation and failure semantics are the other {@code refreshAll} forms': one failing key does
+   * not abort the batch, the first failure is rethrown with the rest attached as suppressed, and the
+   * batch runs on the refresh executor (a single key runs inline).
+   *
+   * @param cacheKeys the keys to refresh; null and blank elements are skipped
+   * @param sync      whether to broadcast a REFRESH hint per applied key
+   * @throws ZetaModeException     when no cache or policy registry is available
+   * @throws IllegalStateException when any key's pattern declares no background loader
+   * @throws NullPointerException  when {@code cacheKeys} is {@code null}
+   */
+  void refreshAll(Collection<String> cacheKeys, boolean sync);
+
+  /**
+   * Batch refresh through each key's pattern loader, local-only.
+   * Equivalent to {@code refreshAll(cacheKeys, false)}.
+   *
+   * @param cacheKeys the keys to refresh; null and blank elements are skipped
+   * @throws IllegalStateException when any key's pattern declares no background loader
+   */
+  default void refreshAll(Collection<String> cacheKeys) {
+    refreshAll(cacheKeys, false);
   }
 
   /**
@@ -744,26 +991,324 @@ public interface Zeta {
   boolean isCacheAvailable();
 
   /**
-   * Background warming policy inspection: the effective policy for a physical key.
+   * Proactive async warming and renewal plane: non-blocking cold prewarming, async resident
+   * renewal, keep-warm state queries, and read-only pattern policy inspection.
    *
-   * <p>All registration is startup-only and goes through {@link io.github.hyshmily.zeta.policy.ZetaWarmConfigurer};
-   * this view is read-only so a runtime caller cannot overwrite a loader or trigger after the
-   * registry froze.
+   * <p>Every action on this view is asynchronous, local-only, respects
+   * {@code zeta.local.warm.enabled} and the shared background budget, records no access, and reports
+   * refusals or failures as {@link WarmOutcome} values rather than throwing — separating it cleanly
+   * from synchronous {@link #refresh}. Registration remains startup-only through
+   * {@link io.github.hyshmily.zeta.policy.ZetaWarmConfigurer}.
    *
-   * @return the warming policy view
-   * @throws ZetaModeException when no app-side cache is available
+   * <pre>{@code
+   * // Prewarm cold keys in batch (one reloadBatch call and one permit per circuit-breaker shard)
+   * Map<String, WarmOutcome> outcomes = zeta.warm()
+   *     .prewarmAll(productKeys, repo::findAllByKeys)
+   *     .toCompletableFuture()
+   *     .join();
+   *
+   * // Renew a single live resident asynchronously under its registered pattern loader
+   * zeta.warm().renew("users:42").thenAccept(outcome -> log.debug("renew -> {}", outcome));
+   * }</pre>
+   *
+   * @return the warming plane view
+   * @throws ZetaModeException when no app-side cache or policy registry is available
    */
-  WarmPolicies warmPolicies();
+  Warm warm();
 
-  /** Read-only warming policy view. */
-  interface WarmPolicies {
+  /** Proactive async warming, renewal, and warming-policy view. */
+  interface Warm {
     /**
-     * Resolve the effective policy for a physical key.
+     * Load a cold key through its pattern's registered loader and store it under the pattern's
+     * declared lifetime, without blocking the caller.
      *
-     * @param cacheKey the physical key
-     * @return the resolved TTL, triggers, sources and loader
+     * <p>The pattern's prewarm trigger is not consulted because the caller explicitly named the
+     * key; the global warm switch ({@code zeta.local.warm.enabled}), loader presence, and residency
+     * still gate the request, returning {@link WarmOutcome#DISABLED}, {@link WarmOutcome#NO_LOADER},
+     * or {@link WarmOutcome#ALREADY_RESIDENT} immediately without touching the source.
+     *
+     * @param cacheKey the business key to warm
+     * @return a stage completing with the terminal outcome; a refusal completes immediately
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
      */
-    ResolvedNamespacePolicy resolve(String cacheKey);
+    CompletionStage<WarmOutcome> prewarm(String cacheKey);
+
+    /**
+     * Load a cold key through a caller-supplied loader and store it under the key's resolved
+     * pattern lifetime, without blocking the caller.
+     *
+     * @param cacheKey the business key to warm
+     * @param loader   the background loader; receives the business key
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+     * @throws NullPointerException     when {@code loader} is {@code null}
+     */
+    CompletionStage<WarmOutcome> prewarm(String cacheKey, CacheLoader<String, ?> loader);
+
+    /**
+     * Key-free form of {@link #prewarm(String, CacheLoader)} for a caller that already captured the
+     * lookup argument in a closure.
+     *
+     * @param cacheKey the business key to warm
+     * @param loader   the background value supplier
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+     * @throws NullPointerException     when {@code loader} is {@code null}
+     */
+    default CompletionStage<WarmOutcome> prewarm(String cacheKey, Supplier<?> loader) {
+      Objects.requireNonNull(loader, "loader must not be null");
+      return prewarm(cacheKey, ignored -> loader.get());
+    }
+
+    /**
+     * Load a cold key through a caller-supplied loader and store it under explicit durations,
+     * without blocking the caller.
+     *
+     * @param cacheKey the business key to warm
+     * @param loader   the background loader; receives the business key
+     * @param hardTtl  the hard lifetime (at least 1 millisecond)
+     * @param softTtl  the soft window, or {@code null} to disable it
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null/blank or a duration is invalid
+     * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
+     */
+    CompletionStage<WarmOutcome> prewarm(
+      String cacheKey,
+      CacheLoader<String, ?> loader,
+      Duration hardTtl,
+      @Nullable Duration softTtl
+    );
+
+    /**
+     * Key-free form of {@link #prewarm(String, CacheLoader, Duration, Duration)}.
+     *
+     * @param cacheKey the business key to warm
+     * @param loader   the background value supplier
+     * @param hardTtl  the hard lifetime (at least 1 millisecond)
+     * @param softTtl  the soft window, or {@code null} to disable it
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null/blank or a duration is invalid
+     * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
+     */
+    default CompletionStage<WarmOutcome> prewarm(
+      String cacheKey,
+      Supplier<?> loader,
+      Duration hardTtl,
+      @Nullable Duration softTtl
+    ) {
+      Objects.requireNonNull(loader, "loader must not be null");
+      return prewarm(cacheKey, ignored -> loader.get(), hardTtl, softTtl);
+    }
+
+    /**
+     * Batch form of {@link #prewarm(String)} for startup warm-up or pre-promotion warming through
+     * each key's registered pattern loader. Null and blank keys are skipped and duplicates are
+     * coalesced in input order.
+     *
+     * @param cacheKeys the business keys to warm
+     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
+     * @throws NullPointerException when {@code cacheKeys} is {@code null}
+     */
+    CompletionStage<Map<String, WarmOutcome>> prewarmAll(Collection<String> cacheKeys);
+
+    /**
+     * Batch cold prewarm through one {@link BatchCacheLoader}: loads cold keys in <b>one
+     * {@link BatchCacheLoader#reloadBatch} call and one background permit per circuit-breaker
+     * shard</b>, storing each admitted value under its key's resolved pattern lifetime without
+     * blocking the caller or arming keep-warm.
+     *
+     * <p>Keys already holding a live L1 entry immediately answer {@link WarmOutcome#ALREADY_RESIDENT}
+     * without spending a permit or querying the source. Concurrent foreground {@link Zeta#get} and
+     * {@link Zeta#getAll} calls coalesce with the in-flight prewarm through SingleFlight. Null and
+     * blank keys are skipped and duplicates are collapsed in first-seen order.
+     *
+     * <pre>{@code
+     * zeta.warm().prewarmAll(flashSaleKeys, productRepo::findAllByKeys);
+     * }</pre>
+     *
+     * @param cacheKeys the business keys to warm; null and blank elements are skipped
+     * @param loader    the batch background loader
+     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
+     * @throws NullPointerException when {@code cacheKeys} or {@code loader} is {@code null}
+     */
+    CompletionStage<Map<String, WarmOutcome>> prewarmAll(
+      Collection<String> cacheKeys,
+      BatchCacheLoader<String, ?> loader
+    );
+
+    /**
+     * Batch cold prewarm through one {@link BatchCacheLoader} under explicit lifetimes — the batch
+     * counterpart of {@link #prewarm(String, CacheLoader, Duration, Duration)}. Both durations are
+     * validated upfront regardless of whether warming is enabled or {@code cacheKeys} is empty.
+     *
+     * <pre>{@code
+     * zeta.warm().prewarmAll(
+     *     flashSaleKeys,
+     *     productRepo::findAllByKeys,
+     *     Duration.ofMinutes(10),
+     *     Duration.ofMinutes(1)
+     * );
+     * }</pre>
+     *
+     * @param cacheKeys the business keys to warm; null and blank elements are skipped
+     * @param loader    the batch background loader
+     * @param hardTtl   the hard lifetime (at least 1 millisecond)
+     * @param softTtl   the soft window, or {@code null} to disable it
+     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
+     * @throws IllegalArgumentException when a duration is invalid
+     * @throws NullPointerException     when {@code cacheKeys}, {@code loader} or {@code hardTtl} is
+     *                                  {@code null}
+     */
+    CompletionStage<Map<String, WarmOutcome>> prewarmAll(
+      Collection<String> cacheKeys,
+      BatchCacheLoader<String, ?> loader,
+      Duration hardTtl,
+      @Nullable Duration softTtl
+    );
+
+    /**
+     * Asynchronously reload a live resident entry through its pattern's registered loader and
+     * re-arm both of its declared lifetimes, deduplicated against any in-flight soft refresh or
+     * keep-warm renewal. Absent or hard-expired keys complete immediately with
+     * {@link WarmOutcome#ABSENT_OR_EXPIRED} without touching the data source.
+     *
+     * @param cacheKey the business key to renew
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+     */
+    CompletionStage<WarmOutcome> renew(String cacheKey);
+
+    /**
+     * Asynchronously reload a live resident entry through a caller-supplied loader and re-arm both
+     * of its declared lifetimes.
+     *
+     * @param cacheKey the business key to renew
+     * @param loader   the background loader; receives the business key
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+     * @throws NullPointerException     when {@code loader} is {@code null}
+     */
+    CompletionStage<WarmOutcome> renew(String cacheKey, CacheLoader<String, ?> loader);
+
+    /**
+     * Key-free form of {@link #renew(String, CacheLoader)}.
+     *
+     * @param cacheKey the business key to renew
+     * @param loader   the background value supplier
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+     * @throws NullPointerException     when {@code loader} is {@code null}
+     */
+    default CompletionStage<WarmOutcome> renew(String cacheKey, Supplier<?> loader) {
+      Objects.requireNonNull(loader, "loader must not be null");
+      return renew(cacheKey, ignored -> loader.get());
+    }
+
+    /**
+     * Batch form of {@link #renew(String)}: asynchronously renews only resident keys through their
+     * registered pattern loaders, answering {@link WarmOutcome#ABSENT_OR_EXPIRED} immediately for
+     * absent keys without loading them.
+     *
+     * @param cacheKeys the business keys to renew
+     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
+     * @throws NullPointerException when {@code cacheKeys} is {@code null}
+     */
+    CompletionStage<Map<String, WarmOutcome>> renewAll(Collection<String> cacheKeys);
+
+    /**
+     * Batch form of {@link #renew(String, CacheLoader)} using one caller-supplied loader across all
+     * distinct valid keys.
+     *
+     * @param cacheKeys the business keys to renew
+     * @param loader    the shared background loader
+     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
+     * @throws NullPointerException when {@code cacheKeys} or {@code loader} is {@code null}
+     */
+    CompletionStage<Map<String, WarmOutcome>> renewAll(Collection<String> cacheKeys, CacheLoader<String, ?> loader);
+
+    /**
+     * Batch renewal through one {@link BatchCacheLoader}: renews every resident key among
+     * {@code cacheKeys} in <b>one {@link BatchCacheLoader#reloadBatch} call and one background
+     * permit per circuit-breaker shard</b>, re-arming each entry's own declared hard and soft
+     * lifetimes — the batch counterpart of {@link #renew(String, CacheLoader)}.
+     *
+     * <p>Absent, hard-expired and invalidated keys answer {@link WarmOutcome#ABSENT_OR_EXPIRED}
+     * without being requested from the source: a renewal replaces residents, it never resurrects a
+     * key. Null and blank keys are skipped and duplicates are collapsed in first-seen order.
+     *
+     * <pre>{@code
+     * zeta.warm().renewAll(flashSaleKeys, productRepo::findAllByKeys);
+     * }</pre>
+     *
+     * <p>The two loader shapes are both one-argument functional interfaces, so an
+     * <b>implicitly typed lambda</b> is ambiguous here: write
+     * {@code (BatchCacheLoader<String, ?>) keys -> ...} or pass a method reference / typed
+     * variable.
+     *
+     * @param cacheKeys the business keys to renew; null and blank elements are skipped
+     * @param loader    the batch background loader
+     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
+     * @throws NullPointerException when {@code cacheKeys} or {@code loader} is {@code null}
+     */
+    CompletionStage<Map<String, WarmOutcome>> renewAll(
+      Collection<String> cacheKeys,
+      BatchCacheLoader<String, ?> loader
+    );
+
+    /**
+     * Resolve the effective policy for a business key: exact pattern, else longest declared prefix,
+     * else {@link #defaultPolicy()}. The answer is the loader-free {@link KeyPolicyView}: a resolved
+     * policy names its loader, and handing that loader out would let a caller bypass SingleFlight,
+     * the background permit limiter, the circuit breaker and the version guard. Load through the
+     * warming verbs instead.
+     *
+     * <pre>{@code
+     * KeyPolicyView policy = zeta.warm().resolve("users:vip:42");
+     * if (policy.hasLoader() && policy.prewarm() != HeatTrigger.OFF) {
+     *   zeta.warm().prewarm("users:vip:42");
+     * }
+     * }</pre>
+     *
+     * @param cacheKey the business key
+     * @return the resolved TTL, triggers, sources and loader presence
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+     */
+    KeyPolicyView resolve(String cacheKey);
+
+    /**
+     * Resolve what one declared pattern says, including everything it inherited from its nearest
+     * wider prefix. An undeclared pattern answers {@link #defaultPolicy()}.
+     *
+     * @param pattern the pattern as registered ({@code "users:*"} or an exact key)
+     * @return the resolved TTL, triggers, sources and loader presence
+     * @throws IllegalArgumentException when {@code pattern} is blank, {@code "*"}, or has a
+     *                                  non-trailing {@code '*'}
+     */
+    KeyPolicyView resolvePattern(String pattern);
+
+    /**
+     * The global default policy applied to keys matching no declared pattern.
+     *
+     * @return the global default policy
+     */
+    KeyPolicyView defaultPolicy();
+
+    /**
+     * Whether the global warm switch ({@code zeta.local.warm.enabled}) is currently on.
+     *
+     * @return whether proactive warming and keep-warm are enabled
+     */
+    boolean isEnabled();
+
+    /**
+     * Whether a local keep-warm renewal task is currently armed for the business key. A state
+     * query, not a policy judgment: it never arms, re-arms or probes anything.
+     *
+     * @param cacheKey the business key
+     * @return whether a renewal cycle is waiting for the key
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+     */
+    boolean isKeepWarmArmed(String cacheKey);
   }
 
   /**
@@ -778,7 +1323,7 @@ public interface Zeta {
    *
    * @return the raw-table view
    */
-  UnsafeAdmin unsafe();
+  Unsafe unsafe();
 
   /**
    * L1 statistics snapshot: request hit/miss counters, eviction count and
@@ -789,12 +1334,12 @@ public interface Zeta {
   ZetaCacheStats stats();
 
   /**
-   * Detection-observation view: local-TopK queries. Feeds do not go through
+   * Detection-observation view: local-TopK and cluster-lease heat queries. Feeds do not go through
    * this view — they go through {@link #tag(String, long, TagMode)}. In Worker-only
-   * mode {@code isLocalHotKey} throws {@link ZetaModeException} while pure
-   * queries answer with empty defaults.
+   * mode key heat queries throw {@link ZetaModeException} while {@code localTopKeys}
+   * answers with an empty list.
    */
-  DetectorAdmin detector();
+  Detector detector();
 
   /**
    * Raw access to the single L1 Caffeine table. The raw handle protects
@@ -807,9 +1352,9 @@ public interface Zeta {
    * plane, so a raw write can diverge from peers until the entry's hard TTL
    * expires. Do not build a second caching layer on top.
    */
-  interface UnsafeAdmin {
+  interface Unsafe {
     /**
-     * The live L1 table: physical keys — exactly what the facade verbs were
+     * The live L1 table: business keys — exactly what the facade verbs were
      * given — and {@link CacheEntry} wrappers rather than user values.
      *
      * @return the live table (never {@code null})
@@ -833,44 +1378,43 @@ public interface Zeta {
   }
 
   /**
-   * Detection-observation view: local-TopK queries. This is a pure query
+   * Detection-observation view: local-TopK and cluster-lease queries. This is a pure query
    * surface — feeds go through {@link #tag(String, long, TagMode)}, never through
    * this view.
-   *
-   * <p>In Worker-only mode {@code isLocalHotKey} throws
-   * {@link ZetaModeException}; a valid pure query answers with an empty
-   * default.
    */
-  interface DetectorAdmin {
+  interface Detector {
     /**
      * Check whether the local TopK currently tracks the key.
      *
      * @param cacheKey the key to inspect
      * @return {@code true} if the local detector holds the key
-     * @throws ZetaModeException when no cache is available (Worker-only mode)
+     * @throws ZetaModeException        when no cache is available (Worker-only mode)
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
      */
-    boolean isLocalHotKey(String cacheKey);
+    boolean isLocalHot(String cacheKey);
 
     /**
      * Check whether a valid Worker lease currently holds the key.
      *
      * @param cacheKey the key to inspect
      * @return {@code true} for a live cluster lease
-     * @throws ZetaModeException when no cache is available (Worker-only mode)
+     * @throws ZetaModeException        when no cache is available (Worker-only mode)
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
      */
-    boolean isClusterHotKey(String cacheKey);
+    boolean isClusterHot(String cacheKey);
 
     /**
      * Check whether either heat source holds the key.
      *
      * @param cacheKey the key to inspect
      * @return {@code true} for a live cluster lease or local TopK membership
-     * @throws ZetaModeException when no cache is available (Worker-only mode)
+     * @throws ZetaModeException        when no cache is available (Worker-only mode)
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
      */
-    boolean isHotKey(String cacheKey);
+    boolean isHot(String cacheKey);
 
     /**
-     * The live cluster lease governing {@code key}: its owner, epoch, decision version and the
+     * The live cluster lease governing {@code cacheKey}: its owner, epoch, decision version and the
      * instant this node observed the grant — or {@code null} when the key is cold here, holds only a
      * COOL tombstone, or this deployment has no Worker plane.
      *
@@ -880,7 +1424,8 @@ public interface Zeta {
      *
      * @param cacheKey the key to inspect
      * @return the live HOT lease, or {@code null}
-     * @throws ZetaModeException when no cache is available (Worker-only mode)
+     * @throws ZetaModeException        when no cache is available (Worker-only mode)
+     * @throws IllegalArgumentException when {@code cacheKey} is null or blank
      */
     @Nullable
     HeatLease clusterLease(String cacheKey);

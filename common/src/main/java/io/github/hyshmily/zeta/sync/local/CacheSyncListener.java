@@ -68,8 +68,8 @@ public class CacheSyncListener {
   private static final int KB_SHIFT = 10;
 
   private final SyncPolicy policy;
-  private final NodeIdentity identity;
   private final SyncContext context;
+  private final NodeIdentity identity;
   private final AppIsolationFilter isolation;
   private final @Nullable StampClock stampClock;
   private final KeyDispatcher<SyncEvent> dispatcher;
@@ -150,8 +150,8 @@ public class CacheSyncListener {
     detectNodeIdCollision(decoded.originNodeId(), decoded.originInstance());
     if (decoded instanceof WireCodec.BatchSync batch) {
       processBatchInvalidate(batch);
-    } else if (decoded instanceof WireCodec.SingleSync single) {
-      SyncEvent event = single.event();
+    } else {
+      SyncEvent event = ((WireCodec.SingleSync) decoded).event();
       // Merge the peer stamp on the consumer thread; a stamp rejected by anti-drift is
       // re-allocated later on the ordered dispatcher instead of here.
       if (stampClock != null) {
@@ -188,14 +188,14 @@ public class CacheSyncListener {
    * @param batch the decoded batch, never {@code null}
    */
   private void processBatchInvalidate(WireCodec.BatchSync batch) {
-    if (stampClock != null && !stampClock.observe(batch.maxVersion())) {
-      // Frame max was rejected by anti-drift and does not cover individual entries; probe each one.
-      for (SyncEvent entry : batch.entries()) {
-        stampClock.observe(entry.version());
-      }
-    }
+    StampClock clock = this.stampClock;
+    boolean observeEach = clock != null && !clock.observe(batch.maxVersion());
     // Each entry carries only key + version, so its dispatcher budget weight stays at the 1 floor.
     for (SyncEvent entry : batch.entries()) {
+      if (observeEach && clock != null) {
+        // Frame max was rejected by anti-drift and does not cover individual entries; probe each one.
+        clock.observe(entry.version());
+      }
       submit(entry, 0);
     }
   }
@@ -211,9 +211,11 @@ public class CacheSyncListener {
     // Clears share CLEAR_DISPATCH_KEY; anti-resurrection against per-key work is enforced by
     // EntryLifecycle watermarks rather than dispatcher serialization.
     Object key = event.isClear() ? CLEAR_DISPATCH_KEY : Objects.requireNonNull(event.key());
-    boolean accepted = event.type().isControl()
+    // Control operations (INVALIDATE and clears) bypass the global budget; REFRESH values carry a
+    // budget weight and start-jitter park to spread peer source reloads.
+    boolean accepted = !event.isValue()
       ? dispatcher.submitControl(key, event)
-      : dispatcher.submit(key, event, 1 + (frameSize >> KB_SHIFT), event.type().needsJitter());
+      : dispatcher.submit(key, event, 1 + (frameSize >> KB_SHIFT), true);
     if (!accepted) {
       onDispatchRejected(event);
     }
@@ -225,19 +227,7 @@ public class CacheSyncListener {
    * @param events non-empty batch in submission order
    */
   private void dispatchBatch(List<SyncEvent> events) {
-    try {
-      context.apply(Batch.reduce(events), policy);
-    } catch (Exception e) {
-      SyncEvent first = events.get(0);
-      log.error(
-        "Sync batch failed: type={}, key={}, version={}, batchSize={}",
-        first.type(),
-        first.key(),
-        first.version(),
-        events.size(),
-        e
-      );
-    }
+    context.apply(Batch.reduce(events), policy);
   }
 
   /**
@@ -337,6 +327,11 @@ public class CacheSyncListener {
         return candidate;
       }
     }
-    return (current + 1L) & NodeIdentity.MAX_NODE_ID;
+    // Both bitmaps can be saturated on a long-lived cluster (they are never cleared), and a
+    // deterministic step would make every colliding instance advance in lockstep — the collision the
+    // random scan exists to break would simply repeat one id later. Stay off `current`, but pick the
+    // offset at random.
+    int offset = 1 + ThreadLocalRandom.current().nextInt(total - 1);
+    return (current + offset) & NodeIdentity.MAX_NODE_ID;
   }
 }

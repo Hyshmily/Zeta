@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.cache;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.anyIterable;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -38,8 +37,11 @@ import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
@@ -100,40 +102,39 @@ final class StampTestSupport implements AutoCloseable {
       Supplier<Object> supplier = inv.getArgument(1);
       @SuppressWarnings("unchecked")
       Consumer<Object> commit = inv.getArgument(3);
-      Object value = supplier.get();
-      if (value != null) {
-        commit.accept(value);
-        return LoaderOutcome.loaded(value);
-      }
-      return LoaderOutcome.sourceEmpty();
+      return answer(supplier.get(), commit);
     });
     when(singleFlight.loadIsolated(anyString(), any(), any())).thenAnswer(inv -> {
       @SuppressWarnings("unchecked")
       Supplier<Object> supplier = inv.getArgument(1);
       @SuppressWarnings("unchecked")
       Consumer<Object> commit = inv.getArgument(2);
-      Object value = supplier.get();
-      if (value != null) {
-        commit.accept(value);
-        return LoaderOutcome.loaded(value);
-      }
-      return LoaderOutcome.sourceEmpty();
+      return answer(supplier.get(), commit);
     });
-    when(singleFlight.load(anyIterable(), any(), any())).thenAnswer(inv -> {
+    when(singleFlight.loadBatch(any(), any(), anyBoolean(), any())).thenAnswer(inv -> {
       Iterable<String> keys = inv.getArgument(0);
       @SuppressWarnings("unchecked")
-      Function<String, Object> fn = inv.getArgument(1);
+      Function<java.util.Set<String>, Map<String, Object>> source = inv.getArgument(1);
+      @SuppressWarnings("unchecked")
+      BiConsumer<String, Object> commit = inv.getArgument(3);
+      return commitBatch(keys, source, commit);
+    });
+    when(singleFlight.loadBatchAsync(any(), any(), any())).thenAnswer(inv -> {
+      Iterable<String> keys = inv.getArgument(0);
+      @SuppressWarnings("unchecked")
+      Function<java.util.Set<String>, Map<String, Object>> source = inv.getArgument(1);
       @SuppressWarnings("unchecked")
       BiConsumer<String, Object> commit = inv.getArgument(2);
-      Map<String, LoaderOutcome<Object>> out = new LinkedHashMap<>();
-      for (String key : keys) {
-        Object value = fn.apply(key);
-        if (value != null) {
-          commit.accept(key, value);
-        }
-        out.put(key, value == null ? LoaderOutcome.sourceEmpty() : LoaderOutcome.loaded(value));
-      }
-      return out;
+      Map<String, LoaderOutcome<Object>> outcomes = commitBatch(keys, source, commit);
+      Map<String, CompletableFuture<LoaderOutcome<Object>>> futures = new LinkedHashMap<>();
+      outcomes.forEach((k, outcome) -> futures.put(k, CompletableFuture.completedFuture(outcome)));
+      return futures;
+    });
+    when(singleFlight.loadBatchIsolated(any(), any())).thenAnswer(inv -> {
+      Iterable<String> keys = inv.getArgument(0);
+      @SuppressWarnings("unchecked")
+      Function<java.util.Set<String>, Map<String, Object>> source = inv.getArgument(1);
+      return commitBatch(keys, source, null);
     });
     scheduler = Executors.newSingleThreadScheduledExecutor();
     HotKeyDetector detector = mock(HotKeyDetector.class);
@@ -189,7 +190,51 @@ final class StampTestSupport implements AutoCloseable {
   }
 
   /**
-   * A NORMAL entry with the given value and stamp.
+   * Answers one elected load the way the real leader does: commit a non-null value, classify an
+   * absent one as an empty source.
+   *
+   * @param value  the reader's answer, possibly {@code null}
+   * @param commit the leader commit sink
+   * @return the classified outcome
+   */
+  private static LoaderOutcome<Object> answer(@Nullable Object value, Consumer<Object> commit) {
+    if (value == null) {
+      return LoaderOutcome.sourceEmpty();
+    }
+    commit.accept(value);
+    return LoaderOutcome.loaded(value);
+  }
+
+  /**
+   * Answers a batch stub the way the real coordinator does: one source call for the whole key set,
+   * one commit per loaded value, first-seen order preserved.
+   *
+   * @param keys   the keys the cache asked for
+   * @param source the already-stamped batch source
+   * @param commit the per-key commit sink, or {@code null} for an isolated read
+   * @return one outcome per requested key
+   */
+  private static Map<String, LoaderOutcome<Object>> commitBatch(
+    Iterable<String> keys,
+    Function<Set<String>, Map<String, Object>> source,
+    @Nullable BiConsumer<String, Object> commit
+  ) {
+    Set<String> requested = new LinkedHashSet<>();
+    keys.forEach(requested::add);
+    Map<String, Object> loaded = source.apply(requested);
+    Map<String, LoaderOutcome<Object>> out = new LinkedHashMap<>();
+    for (String key : requested) {
+      Object value = loaded == null ? null : loaded.get(key);
+      if (value != null && commit != null) {
+        commit.accept(key, value);
+      }
+      out.put(key, value == null ? LoaderOutcome.sourceEmpty() : LoaderOutcome.loaded(value));
+    }
+    return out;
+  }
+
+  /**
+   * A live cache entry with the given value and stamp.
    *
    * @param value       the stored value
    * @param dataVersion the stamp ({@code 0} = unknown)

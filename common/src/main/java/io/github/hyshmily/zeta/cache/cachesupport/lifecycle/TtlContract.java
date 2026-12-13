@@ -16,29 +16,20 @@
 package io.github.hyshmily.zeta.cache.cachesupport.lifecycle;
 
 /**
- * The TTL contract one namespace declares.
+ * The lifetime baseline one pattern declares for its cold path.
  *
- * <p>A contract is a property of a namespace, not of a value: every entry of {@code quotes}
- * shares one hard and soft baseline. The registry records declarations and resolves them against
- * the live global configuration, so a cold prewarm path can construct an entry under the same
- * lifetime the application declared.
+ * <p>A contract is a property of a pattern, not of a value: every entry of {@code quotes} shares one
+ * hard and soft baseline. The registry records declarations and resolves them against the live
+ * global configuration, so a prewarm, a renewal and a peer value write can construct an entry under
+ * the lifetime the application declared instead of the deployment default.
  *
- * <p>{@code dynamicTtl} marks a namespace whose baseline is not knowable without the original
- * invocation (a SpEL TTL, or two methods whose declarations disagree). Such a namespace can still
- * renew a resident entry from that entry's own stored durations, but it must not be prewarmed:
- * guessing the global default would create a value under a lifetime its owner never declared.
+ * <p><b>The cold path, not the call path.</b> An entry created by a call takes the annotation's own
+ * {@code hardTtl}/{@code softTtl}, which may be a per-call expression the registry cannot see. This
+ * contract is what the paths without an invocation store under; a pattern whose two declarations
+ * disagree makes one key live differently depending on who wrote it, so declare one value when that
+ * matters.
  *
- * @param hardTtlMs   the resolved normal hard TTL (positive, or {@link Long#MAX_VALUE})
- * @param softTtlMs   the resolved normal soft TTL ({@code 0} = disabled)
- * @param dynamicTtl  whether the baseline is unknowable at prewarm time
+ * @param hardTtlMs the resolved normal hard TTL (positive, or {@link Long#MAX_VALUE})
+ * @param softTtlMs the resolved normal soft TTL ({@code 0} = disabled)
  */
-public record TtlContract(long hardTtlMs, long softTtlMs, boolean dynamicTtl) {
-  /**
-   * Whether a cold node may load this namespace without an invocation.
-   *
-   * @return {@code true} when the declared TTL is static and unambiguous
-   */
-  public boolean prewarmable() {
-    return !dynamicTtl;
-  }
-}
+public record TtlContract(long hardTtlMs, long softTtlMs) {}

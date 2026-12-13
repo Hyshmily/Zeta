@@ -25,12 +25,27 @@ import java.lang.annotation.Target;
 
 /**
  * Declares "this call makes that key wrong" — the declarative form of
- * {@link io.github.hyshmily.zeta.Zeta#invalidate(String, InvalidatePolicy)}.
+ * {@link io.github.hyshmily.zeta.Zeta#invalidate(String, InvalidatePolicy)} or
+ * {@link io.github.hyshmily.zeta.Zeta#clearPrefix(String, InvalidatePolicy)}.
  *
  * <p>
  * Nothing is stored and nothing is loaded: the entry is removed locally
  * and/or broadcast to peers according to {@link #scope()} — both by default.
  * Peer convergence is best-effort and bounded by TTL, not by latency.
+ *
+ * <p>
+ * <b>Exactly one target.</b> A declaration removes one key ({@link #key()}), one key per element of
+ * an array or {@code Iterable} ({@link #key()} with {@link #eachKey()}), or every key under a prefix
+ * ({@link #prefix()}). The three are mutually exclusive, and a declaration that names none of them
+ * fails startup: "remove nothing" is never what an author meant, and letting it pass would leave a
+ * permanently stale entry behind a declaration that looks correct.
+ *
+ * <p>
+ * <b>Key or prefix, never both.</b> A key is one entry's exact text ({@code "'users:' + #id"}), and
+ * a prefix is the family it belongs to ({@code "'users:'"}). The prefix form is the annotation's
+ * spelling of {@code clearPrefix}: it sweeps every key of the family, which is why it cannot also
+ * name one key. A prefix that stops short of a separator sweeps more than the author may expect —
+ * {@code "user"} collects {@code users:1} as well — so a family prefix should end with one.
  *
  * <p>
  * <b>Ordering.</b> By default the removal runs after the body returns, so a
@@ -68,32 +83,44 @@ import java.lang.annotation.Target;
  *
  * <p>
  * <b>Repeatable.</b> A method may declare several invalidations, each with its
- * own namespace, key and policy — a write that must drop both an id key and a
+ * own target and policy — a write that must drop both an id key and a
  * secondary index key. Removals are independent, so their execution order is
  * not a contract; two unrelated views must still declare the same list in the
- * same order to be recognized as one declaration. A read or write verb may not
- * share the method with an invalidation.
- *
- * <p>
- * <b>{@code eachKey} and {@code allEntries}.</b> {@code eachKey = true} expands
- * an array or {@link Iterable} key into one physical key per non-null element,
- * so a batch delete invalidates every id. {@code allEntries = true} clears the
- * whole namespace instead of one key; the two are mutually exclusive with each
- * other, and {@code allEntries} forbids a {@code key}.
+ * same order to be recognized as one declaration. A read verb ({@link ZetaCached}) may not share
+ * the method with an invalidation; a {@link ZetaPut} may.
  *
  * <p>
  * <b>One read or write verb per method</b> — see {@link ZetaCached}.
  *
  * <pre>{@code
- * @ZetaInvalidate(cache = "users", key = "#id")
+ * @ZetaInvalidate(key = "'users:' + #id")
  * void rename(String id, String name) {
  *   repository.rename(id, name);
  * }
  *
- * @ZetaInvalidate(cache = "users", key = "#ids", eachKey = true)
- * @ZetaInvalidate(cache = "user_email", key = "#result?.emails", eachKey = true)
- * void deleteAll(List<Long> ids) {
- *   repository.deleteAll(ids);
+ * @ZetaInvalidate(prefix = "'users:'")
+ * void importAll(List<User> users) {
+ *   repository.insertAll(users);
+ * }
+ *
+ * @ZetaInvalidate(key = "'users:' + #id")
+ * @ZetaInvalidate(key = "#emailKeys", eachKey = true)
+ * void delete(String id, List<String> emailKeys) {
+ *   repository.delete(id);
+ * }
+ *
+ * @ZetaInvalidate(
+ *   key = "'orders:' + #result.id",
+ *   condition = "#result != null && #result.cancelled()",
+ *   scope = InvalidatePolicy.Scope.BOTH
+ * )
+ * Order cancelOrder(Long orderId) {
+ *   return repository.cancel(orderId);
+ * }
+ *
+ * @ZetaInvalidate(key = "'config:' + #key", beforeInvocation = true)
+ * void reloadConfig(String key) {
+ *   repository.refresh(key);
  * }
  * }</pre>
  */
@@ -103,14 +130,7 @@ import java.lang.annotation.Target;
 @Repeatable(ZetaInvalidates.class)
 public @interface ZetaInvalidate {
   /**
-   * The cache namespace (same encoding as {@link ZetaCached#cache()}).
-   *
-   * @return the namespace
-   */
-  String cache() default "";
-
-  /**
-   * SpEL expression resolving the logical key to remove. The arguments are
+   * SpEL expression resolving the key to remove. The arguments are
    * bound as {@code #p0}/{@code #a0} and by parameter name; {@code #root.*} is
    * always bound, and {@code #result} is bound for the default
    * after-the-body form (never for {@link #beforeInvocation()}). A key that
@@ -119,11 +139,31 @@ public @interface ZetaInvalidate {
    * effect; a present condition gates key resolution and, in the after-the-body
    * form, is itself evaluated after the body. Once a condition defers resolution
    * past the body, a null key is a no-op removal rather than a pre-body failure.
-   * Empty means the default key — see {@link ZetaCached#key()}.
    *
-   * @return the key expression, or empty for the default key
+   * <p>Empty means "this declaration does not target one key", which is only legal beside a
+   * non-empty {@link #prefix()}. A blank resolved key is a configuration error, exactly as on
+   * {@link ZetaCached#key()}.
+   *
+   * @return the key expression, or empty when the declaration targets a prefix
    */
   String key() default "";
+
+  /**
+   * SpEL expression resolving the prefix whose whole family is removed — the declarative form of
+   * {@link io.github.hyshmily.zeta.Zeta#clearPrefix(String, InvalidatePolicy)}.
+   *
+   * <p>The expression is evaluated in the same phase as a key of the same declaration and may read
+   * {@code #result} under the same rules. It is mutually exclusive with {@link #key()} and
+   * {@link #eachKey()}.
+   *
+   * <p><b>Overlapping prefixes.</b> A flat key space has no delimiter discipline, so
+   * {@code "'users:'"} also collects {@code users:vip:1} — which is what makes one clear of a wide
+   * family safe. The reverse does not hold: clearing {@code "'users:vip:'"} leaves the rest of the
+   * users family alone.
+   *
+   * @return the prefix expression, or empty when the declaration targets a key
+   */
+  String prefix() default "";
 
   /**
    * SpEL expression deciding whether this removal runs, evaluated in the same
@@ -144,8 +184,8 @@ public @interface ZetaInvalidate {
 
   /**
    * Whether the removal runs before the body instead of after it. A
-   * pre-invocation removal resolves its key and condition before the body runs,
-   * so neither may depend on {@code #result}; declaring it is rejected at
+   * pre-invocation removal resolves its key, prefix and condition before the body runs,
+   * so none of them may depend on {@code #result}; declaring one is rejected at
    * resolution.
    *
    * @return {@code true} to invalidate before invoking the method
@@ -165,26 +205,17 @@ public @interface ZetaInvalidate {
   /**
    * Whether the key expression selects many keys. When {@code true}, the
    * expression must resolve to an array or an {@link Iterable}; every non-null
-   * element is encoded as one default-key value and removed in one engine batch
+   * element is converted to one key and removed in one engine batch
    * call. An empty collection is a no-op; more than 1024 distinct keys fails the
    * call instead of building an unbounded key list. A top-level {@code null} is
    * a configuration error when resolved before the body and a no-op when
    * resolved after it.
    *
    * <p>
-   * Requires an explicit {@link #key()}; the default argument-list key is one
-   * key, not an element list. Mutually exclusive with {@link #allEntries()}.
+   * Requires {@link #key()}, and is mutually exclusive with {@link #prefix()}: a prefix sweep has
+   * its own shape and cannot expand element keys.
    *
    * @return {@code true} to invalidate one key per resolved element
    */
   boolean eachKey() default false;
-
-  /**
-   * Whether every entry of the namespace is removed instead of one key. The
-   * removal is scoped to {@code cache}: it never flushes unrelated namespaces.
-   * Mutually exclusive with {@link #key()} and {@link #eachKey()}.
-   *
-   * @return {@code true} to clear the namespace
-   */
-  boolean allEntries() default false;
 }

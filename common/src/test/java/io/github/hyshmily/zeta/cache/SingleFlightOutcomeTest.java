@@ -39,10 +39,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests for the explicit {@link LoaderOutcome} load paths: every terminal
- * state of the dedup execution maps to exactly one {@link LoadStatus}, and
- * the legacy {@code Optional} bridges preserve the historical
- * throw-on-failure behavior.
+ * Tests for the explicit {@link LoaderOutcome} load paths: every terminal state of the dedup
+ * execution maps to exactly one {@link LoadStatus}.
  */
 class SingleFlightOutcomeTest {
 

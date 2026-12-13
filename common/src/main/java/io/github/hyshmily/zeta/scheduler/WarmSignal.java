@@ -15,12 +15,14 @@
  */
 package io.github.hyshmily.zeta.scheduler;
 
+import io.github.hyshmily.zeta.util.Internal;
 import lombok.Getter;
 
 /**
  * Why a warm task was scheduled. Only {@link #READ} and {@link #LOCAL_ADMISSION} prove that this
  * instance is actually serving the key; a write, a cluster grant or a previous renewal does not.
  */
+@Internal
 @Getter
 public enum WarmSignal {
   /** A caller read loaded or served the key. */

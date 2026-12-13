@@ -20,110 +20,128 @@ import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 
 /**
- * One sync event as seen by {@link SyncPolicy} and {@link SyncHook}. It carries no payload and no
- * batch structure; a key operation holds the physical key, a table-wide clear holds {@code null},
- * and a prefix clear holds its prefix. {@link #key()} is therefore the one field whose meaning the
- * operation determines.
+ * One peer cache-sync event as seen by {@link SyncPolicy} and {@link SyncHook}.
  *
- * @param id      the publishing message's trace id; orders nothing
- * @param key     the affected key, the clear prefix, or {@code null} for a table-wide clear
- * @param type    the wire operation
- * @param version the positive data stamp of the operation
+ * <p>Keys are flat business strings with no namespace envelope or encoding. The meaning of
+ * {@link #key()} depends on {@link #type()}:
+ * <ul>
+ *   <li>{@link SyncType#INVALIDATE} / {@link SyncType#REFRESH} — the affected business key (e.g.
+ *       {@code "users:42"}); {@link #prefix()} is {@code null}.</li>
+ *   <li>{@link SyncType#INVALIDATE_PREFIX} — the swept prefix (e.g. {@code "users:"});
+ *       {@link #prefix()} returns the same value.</li>
+ *   <li>{@link SyncType#INVALIDATE_ALL} — {@code null}; {@link #prefix()} is also {@code null}.</li>
+ * </ul>
+ *
+ * <p>When a policy or hook filters by key family, prefer {@link #affectsPrefix(String)} over
+ * {@code event.key().startsWith(...)}: it handles single keys, overlapping prefix clears, and
+ * table-wide clears uniformly without null checks:
+ *
+ * <pre>{@code
+ * // True for key "users:42", prefix clears "users:" or "users" or "users:vip:", and INVALIDATE_ALL.
+ * if (event.affectsPrefix("users:")) {
+ *   meterRegistry.counter("users.sync.events", "type", event.type().name()).increment();
+ * }
+ * }</pre>
+ *
+ * @param id      the publishing message's trace id (wall-clock ms, or {@code 0L} when omitted);
+ *                orders nothing
+ * @param key     the affected business key, the clear prefix, or {@code null} for
+ *                {@link SyncType#INVALIDATE_ALL}
+ * @param type    the sync operation; never {@code null}
+ * @param version the positive data-version stamp of the operation
  */
 public record SyncEvent(long id, @Nullable String key, SyncType type, long version) {
+  /**
+   * Validates the event boundary invariants: {@code type} is non-null, {@code version} is strictly
+   * positive, {@link SyncType#INVALIDATE_ALL} carries a {@code null} key, and every other operation
+   * carries a non-blank key or prefix.
+   *
+   * @throws NullPointerException     when {@code type} is {@code null}
+   * @throws IllegalArgumentException when {@code version <= 0}, an {@code INVALIDATE_ALL} event
+   *                                  carries a key, or any other event carries a null/blank key
+   */
   public SyncEvent {
     Objects.requireNonNull(type, "type must not be null");
+    if (version <= 0L) {
+      throw new IllegalArgumentException("version must be positive, got " + version);
+    }
     if (type == SyncType.INVALIDATE_ALL) {
       if (key != null) {
         throw new IllegalArgumentException("a table-wide clear must not carry a key");
       }
-    } else if (key == null) {
-      throw new IllegalArgumentException(type + " requires a key");
+    } else if (key == null || key.isBlank()) {
+      throw new IllegalArgumentException(type + " requires a non-blank key");
     }
   }
 
-  /** Whether this event belongs to the clear family. */
+  /**
+   * Returns {@code true} when this event sweeps the whole table ({@link SyncType#INVALIDATE_ALL})
+   * or a prefix family ({@link SyncType#INVALIDATE_PREFIX}).
+   *
+   * @return {@code true} for clear operations
+   */
   public boolean isClear() {
     return type.isClear();
   }
 
-  /** Whether this event carries a value path: a peer REFRESH reload. */
+  /**
+   * Returns {@code true} when this event carries a value reload path ({@link SyncType#REFRESH}).
+   *
+   * @return {@code true} for {@link SyncType#REFRESH}
+   */
   public boolean isValue() {
     return type.isValue();
   }
 
-  /** The prefix of a prefix clear, or {@code null} for every other operation. */
+  /**
+   * Returns the target prefix for {@link SyncType#INVALIDATE_PREFIX}, or {@code null} for every
+   * other operation (including {@link SyncType#INVALIDATE_ALL}).
+   *
+   * @return the cleared prefix, or {@code null}
+   */
   public @Nullable String prefix() {
     return type == SyncType.INVALIDATE_PREFIX ? key : null;
   }
 
   /**
-   * The logical namespace this event names, or {@code null} when it names none. A key event answers
-   * with its key's namespace; a prefix clear answers only when the prefix starts with a complete
-   * namespace (a prefix shorter than a name spans several, and a table-wide clear holds no key at
-   * all). Inside one namespace a TYPED key and a PLAIN key answer with the same bare name.
+   * Returns {@code true} when this event can affect any key starting with {@code prefix}.
    *
-   * @return the namespace name, or {@code null}
-   */
-  public @Nullable String namespace() {
-    return key == null ? null : CacheKeysPolicy.logicalNamespaceOf(key);
-  }
-
-  /**
-   * Whether this event can affect {@code namespace}: a key event inside it, a table-wide clear, or
-   * a prefix clear that overlaps it. The comparison is by logical name, so a trailing delimiter is
-   * accepted and ignored.
+   * <p>Because business keys are flat strings, containment is pure string-prefix matching:
+   * <ul>
+   *   <li>{@link SyncType#INVALIDATE_ALL} — always {@code true} (sweeps every key).</li>
+   *   <li>{@link SyncType#INVALIDATE_PREFIX} — two-way {@code startsWith} overlap: {@code true}
+   *       both when the clear narrows into {@code prefix} ({@code "users:vip:"} inside
+   *       {@code "users:"}) and when the clear is wider and sweeps {@code prefix} from its start
+   *       ({@code "users"} sweeps {@code "users:42"}).</li>
+   *   <li>{@link SyncType#INVALIDATE} / {@link SyncType#REFRESH} — {@code key.startsWith(prefix)}.</li>
+   * </ul>
    *
-   * @param namespace the namespace name (non-null, non-blank)
-   * @return {@code true} when the event may touch the namespace
-   * @throws IllegalArgumentException when {@code namespace} is blank
+   * <p>Include the delimiter in {@code prefix} (e.g. {@code "users:"} rather than {@code "users"})
+   * when sibling families such as {@code "users_audit:"} must not match.
+   *
+   * @param prefix the key prefix to test (non-null, non-blank)
+   * @return {@code true} when the event may touch a key under {@code prefix}
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
    */
-  public boolean affectsNamespace(String namespace) {
-    Objects.requireNonNull(namespace, "namespace must not be null");
-    // Strip first: a bare delimiter or blank-plus-delimiter is not a namespace name, and comparing
-    // one would let a table-wide or prefix clear match every input.
-    String name = CacheKeysPolicy.hasTrailingDelimiter(namespace)
-      ? namespace.substring(0, namespace.length() - 1)
-      : namespace;
-    if (name.isBlank()) {
-      throw new IllegalArgumentException("namespace must not be blank");
-    }
-    if (isClear()) {
-      String prefix = prefix();
-      return prefix == null || prefixAffects(prefix, name);
-    }
-    return name.equals(
-      CacheKeysPolicy.logicalNamespaceOf(Objects.requireNonNull(key, "a non-clear event carries a key"))
-    );
-  }
-
-  /**
-   * Whether a prefix clear can reach any key of {@code namespace}. The prefix either sits inside
-   * the namespace (it starts with the name and the next character is a delimiter, so it cannot
-   * reach a sibling such as {@code users} from {@code user}) or is a raw prefix of the name, in
-   * which case it matches every key of the namespace.
-   */
-  private static boolean prefixAffects(String prefix, String namespace) {
-    if (namespace.startsWith(prefix)) {
+  public boolean affectsPrefix(String prefix) {
+    CacheKeysPolicy.requireValidPrefix(prefix);
+    if (type == SyncType.INVALIDATE_ALL) {
       return true;
     }
-    if (!prefix.startsWith(namespace)) {
-      return false;
-    }
-    return prefix.length() == namespace.length() || CacheKeysPolicy.isDelimiter(prefix.charAt(namespace.length()));
+    String target = Objects.requireNonNull(key, "a non-table-wide sync event carries a key");
+    return type == SyncType.INVALIDATE_PREFIX
+      ? target.startsWith(prefix) || prefix.startsWith(target)
+      : target.startsWith(prefix);
   }
 
   /**
-   * Returns the same event stamped at the version actually applied.
+   * Returns this event stamped at {@code effectiveVersion}, used internally for clock-drift repair
+   * when a peer's version exceeds the local stamp clock's forward-drift allowance.
    *
-   * <p>A clock-ahead peer's stamp is re-allocated locally on drift; on every steady-state path the
-   * effective version is the peer version itself, so this returns {@code this} and the caller
-   * allocates nothing extra for the common case.
-   *
-   * @param effectiveVersion the version the mutation is applied at
-   * @return this event when the stamp is unchanged, otherwise a copy carrying the new stamp
+   * @param effectiveVersion the positive version actually applied
+   * @return this instance when unchanged, otherwise a copy carrying {@code effectiveVersion}
    */
-  public SyncEvent withVersion(long effectiveVersion) {
+  SyncEvent withVersion(long effectiveVersion) {
     return effectiveVersion == version ? this : new SyncEvent(id, key, type, effectiveVersion);
   }
 }

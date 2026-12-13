@@ -23,7 +23,7 @@ import io.github.hyshmily.zeta.counter.TideSnapshot;
  *
  * <p><b>One delivery per tide, off the read thread.</b> There is deliberately no per-read entry
  * point: notifying on the read thread would place a task-map walk, a policy lookup, and a heat
- * probe inside cache hits for deployments that keep only a few namespaces warm. Excluded keys are
+ * probe inside cache hits for deployments that keep only a few key families warm. Excluded keys are
  * buffered and delivered as their own tide batch instead.
  */
 @FunctionalInterface

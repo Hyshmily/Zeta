@@ -25,7 +25,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
  * cannot write an entry or a deadline. What it may do is spend a background load
  * ({@link HotKeyContext#prewarm()}, {@link HotKeyContext#prewarm(CacheLoader)},
  * {@link HotKeyContext#renew()}), arm a local renewal ({@link HotKeyContext#armKeepWarm()}) or drop
- * one the namespace no longer authorizes ({@link HotKeyContext#cancelKeepWarmIfCold()}).
+ * one the key's policy no longer authorizes ({@link HotKeyContext#cancelKeepWarmIfCold()}).
  *
  * <p>Both callbacks receive the applied decision's context, which carries the event facts
  * ({@link HotKeyContext#decision()}, {@link HotKeyContext#newlyHot()},
@@ -38,13 +38,40 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
  *
  * <p>Expose an implementation as a Spring {@code @Bean} to replace the default; autoconfiguration
  * backs off with {@code @ConditionalOnMissingBean}, so the first bean wins.
+ *
+ * <pre>{@code
+ * @Bean
+ * HotKeyHandler hotKeyHandler(ProductRepository products) {
+ *   return new HotKeyHandler() {
+ *     @Override
+ *     public void onHot(HotKeyContext ctx) {
+ *       if (!ctx.newlyHot()) {
+ *         return; // ignore repeat broadcasts over an already-live lease
+ *       }
+ *       if (ctx.hasLiveEntry()) {
+ *         ctx.armKeepWarm();
+ *       } else if (!ctx.fromSnapshot() && ctx.inPrefix("products:")) {
+ *         ctx.prewarm(
+ *             () -> products.findById(ctx.key().substring("products:".length())),
+ *             Duration.ofMinutes(5),
+ *             Duration.ofMinutes(1));
+ *       }
+ *     }
+ *
+ *     @Override
+ *     public void onCool(HotKeyContext ctx) {
+ *       ctx.cancelKeepWarmIfCold();
+ *     }
+ *   };
+ * }
+ * }</pre>
  */
 public interface HotKeyHandler {
   /**
    * Called after a valid HOT lease is granted, on the ordered decision dispatcher thread.
    *
    * <p>The default separates the two situations the decision can describe: an absent key is
-   * prewarmed through the namespace policy, while a live resident has a renewal armed for it. A
+   * prewarmed through the key's own policy, while a live resident has a renewal armed for it. A
    * repeated HOT over the same lease is not a new heat event and does nothing at all.
    *
    * <p>A connect-time snapshot still arms the renewal of a live resident: the key may have been read

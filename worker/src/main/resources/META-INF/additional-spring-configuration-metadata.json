@@ -118,7 +118,7 @@
     {
       "name": "zeta.worker.detection.rules",
       "type": "java.util.List<io.github.hyshmily.zeta.worker.config.WorkerProperties$Rule>",
-      "description": "Ordered rules; each one must be complete (match + hot-qps + cool). match.type accepts exact, prefix, namespace or regex: namespace matches `name:...` and `name\\u0000...` (the bare cache name, never the full key) and ranks between exact and prefix.",
+      "description": "Ordered rules; each one must be complete (match + hot-qps + cool). match.type accepts exact, prefix or regex. A prefix rule may write one trailing '*' (key `users:*` is the prefix `users:`) and no other '*' is accepted. At one priority an exact rule outranks every prefix and the longest matching prefix outranks the shorter ones, which outrank regex.",
       "defaultValue": []
     },
     {

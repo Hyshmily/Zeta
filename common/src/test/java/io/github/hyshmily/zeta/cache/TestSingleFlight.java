@@ -18,7 +18,10 @@ package io.github.hyshmily.zeta.cache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -51,7 +54,7 @@ final class TestSingleFlight extends SingleFlight {
   }
 
   <T> Map<String, LoaderOutcome<T>> loadOutcome(Iterable<String> cacheKeys, Function<String, T> reader) {
-    return load(cacheKeys, reader, (key, value) -> {});
+    return loadOutcome(cacheKeys, reader, (key, value) -> {});
   }
 
   <T> Map<String, LoaderOutcome<T>> loadOutcome(
@@ -59,6 +62,20 @@ final class TestSingleFlight extends SingleFlight {
     Function<String, T> reader,
     Map<String, T> commitTarget
   ) {
-    return load(cacheKeys, reader, commitTarget::put);
+    return loadOutcome(cacheKeys, reader, commitTarget::put);
+  }
+
+  private <T> Map<String, LoaderOutcome<T>> loadOutcome(
+    Iterable<String> cacheKeys,
+    Function<String, T> reader,
+    BiConsumer<String, T> commit
+  ) {
+    Map<String, CompletableFuture<LoaderOutcome<T>>> futures = new LinkedHashMap<>();
+    for (String key : cacheKeys) {
+      futures.computeIfAbsent(key, k -> loadAsync(k, () -> reader.apply(k), v -> commit.accept(k, v)));
+    }
+    Map<String, LoaderOutcome<T>> out = new LinkedHashMap<>();
+    futures.forEach((k, f) -> out.put(k, f.join()));
+    return out;
   }
 }

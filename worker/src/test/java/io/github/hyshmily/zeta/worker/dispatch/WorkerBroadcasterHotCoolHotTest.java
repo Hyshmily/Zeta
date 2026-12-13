@@ -82,8 +82,9 @@ class WorkerBroadcasterHotCoolHotTest {
 
       // Still inside the 100 ms window of the first HOT, so k's re-promotion is elided but re-arms
       // the long retention. The claim succeeds; a shutdown withdrawal would report no outcome.
-      assertThat(broadcaster.settleIfTerminal("k", DecisionKind.HOT, 3L, Long.MAX_VALUE, () -> true))
-        .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
+      assertThat(broadcaster.settleIfTerminal("k", DecisionKind.HOT, 3L, Long.MAX_VALUE, () -> true)).isEqualTo(
+        WorkerBroadcaster.Delivery.ELIDED
+      );
       assertThat(broadcaster.acceptedVersion("k")).isEqualTo(3L);
 
       // Past 2 * maxDecisionAgeMs: the untouched COOL-state record expires, k's restored HOT one lives.

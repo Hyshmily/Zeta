@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.sync;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sync.local.Batch;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
@@ -31,7 +30,7 @@ class BatchTest {
   @Test
   @DisplayName("a clear batch keeps every clear and carries no winner")
   void clearBatchKeepsEveryClear() {
-    SyncEvent prefix = new SyncEvent(1L, "users\u0000", SyncType.INVALIDATE_PREFIX, 9L);
+    SyncEvent prefix = new SyncEvent(1L, "users:", SyncType.INVALIDATE_PREFIX, 9L);
     SyncEvent all = new SyncEvent(2L, null, SyncType.INVALIDATE_ALL, 5L);
 
     Batch.Clear batch = (Batch.Clear) Batch.reduce(List.of(prefix, all));
@@ -49,7 +48,6 @@ class BatchTest {
 
     assertThat(batch.winner().type()).isEqualTo(SyncType.REFRESH);
     assertThat(batch.coveredInvalidate()).isSameAs(invalidate);
-    assertThat(batch.coveredInvalidate()).isNotNull();
   }
 
   @Test

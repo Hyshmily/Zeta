@@ -231,8 +231,14 @@ public class WorkerProperties {
   @Data
   public static class Match {
 
+    /** {@code EXACT}, {@code PREFIX} or {@code REGEX}; required. */
     private @Nullable MatchType type;
 
+    /**
+     * Exact business key, key prefix, or regex source. A {@code PREFIX} rule may end with a single
+     * {@code '*'} — {@code users:*} configures the prefix {@code users:} — and no other {@code '*'}
+     * is accepted, because prefix matching is a literal {@code startsWith}.
+     */
     private @Nullable String key;
   }
 

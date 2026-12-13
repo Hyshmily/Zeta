@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.autoconfigure;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
-import io.github.hyshmily.zeta.policy.KeyFormat;
 import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -32,7 +31,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
 /**
- * Configuration properties bound from the {@code zeta.*} prefix.
+ * Configuration properties bound from the {@code zeta.local.*} prefix.
  *
  * <p>Groups: TopK algorithm parameters (capacity, sketch width/depth,
  * decay, minimum count), L1 Caffeine cache limits, SingleFlight
@@ -56,22 +55,6 @@ public class ZetaProperties {
   public static final long DEFAULT_HARD_TTL_MS = 300_000L;
 
   private static final int CACHED_PROCESSORS = Runtime.getRuntime().availableProcessors();
-
-  /**
-   * Physical key format for every namespace that has no per-namespace override. {@code TYPED} keeps
-   * the type-tagged, collision-safe encoding; {@code PLAIN} produces {@code namespace:value} and is
-   * available only to single-scalar namespaces.
-   */
-  @NotNull
-  private KeyFormat keyFormat = KeyFormat.TYPED;
-
-  /**
-   * Per-namespace physical key format overrides, keyed by logical cache name
-   * ({@code zeta.local.key-formats.users=PLAIN}). This is the only place a namespace's format is
-   * declared: annotations and {@code ZetaWarmConfigurer} registrations read it, never write it.
-   */
-  @NotNull
-  private Map<String, KeyFormat> keyFormats = new LinkedHashMap<>();
 
   /** Number of top hot keys to track. */
   @Min(1)
@@ -279,20 +262,20 @@ public class ZetaProperties {
   private int sketchWindowCount = 4;
 
   /**
-   * Hard TTL (ms) for normal keys: {@code 0} and {@code -1} mean "the built-in default"
-   * ({@link #DEFAULT_HARD_TTL_MS}), and {@link Long#MAX_VALUE} means permanent (no hard expiry).
-   * A hard TTL has no "off" state, so neither {@code 0} nor {@code -1} can disable it.
+   * Hard TTL (ms) for normal keys: {@code 0} means "the built-in default"
+   * ({@link #DEFAULT_HARD_TTL_MS}), every positive value is used exactly as written, and
+   * {@link Long#MAX_VALUE} means permanent (no hard expiry).
    *
-   * <p>One TTL vocabulary everywhere: {@code 0}/{@code -1} inherit, every positive value is used
-   * exactly as written, {@link Long#MAX_VALUE} never expires.
+   * <p>A hard TTL has no "off" state, so a negative value fails binding instead of being read as
+   * "inherit": {@code -1} belongs to the soft window, where it disables the window.
    */
-  @Min(-1)
+  @Min(0)
   private long hardTtlMs = DEFAULT_HARD_TTL_MS;
 
   /**
-   * Soft TTL (ms) for normal keys: {@code 0} and {@code -1} mean "no background refresh", which is
-   * the built-in default; a positive value is the soft window, and {@link Long#MAX_VALUE} means an
-   * entry never becomes stale.
+   * Soft TTL (ms) for normal keys: {@code 0} (default) or {@code -1} disables the soft window, a
+   * positive value is the soft window, and {@link Long#MAX_VALUE} means an entry never becomes
+   * stale.
    *
    * <p>Off by default because a background refresh runs the loader outside the caller's context —
    * for an annotated read that is a reflective call without the transaction, security or MDC of
@@ -335,39 +318,33 @@ public class ZetaProperties {
   /**
    * {@code zeta.local.hard-ttl-ms} must be a duration the packed entry model can store.
    *
-   * <p>The four TTL properties are bound at startup but only reach
+   * <p>The two TTL properties are bound at startup but only reach
    * {@link io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry} on the first write, so an
    * out-of-range value would otherwise start cleanly and fail on a request thread with an
    * {@link IllegalArgumentException}. Validating here fails the context instead.
    *
-   * @return whether the value is {@code -1} (inherit), in {@code [0, TTL_MAX_MS]}, or
-   *         {@link Long#MAX_VALUE} (permanent)
+   * @return whether the value is in {@code [0, TTL_MAX_MS]} or {@link Long#MAX_VALUE} (permanent)
    */
   @JsonIgnore
   @AssertTrue(
-    message = "zeta.local.hard-ttl-ms must be -1 or 0 (inherit), a duration up to 2147483647000 ms, or Long.MAX_VALUE (permanent)"
+    message = "zeta.local.hard-ttl-ms must be 0 (inherit), a duration up to 2147483647000 ms, or Long.MAX_VALUE (permanent)"
   )
   public boolean isHardTtlEncodable() {
-    return isDeclaredTtlEncodable(hardTtlMs);
+    return CacheEntry.isEncodableTtl(hardTtlMs);
   }
 
   /**
    * {@code zeta.local.soft-ttl-ms} must be a duration the packed entry model can store.
    *
-   * @return whether the value is {@code -1} (inherit), in {@code [0, TTL_MAX_MS]}, or
+   * @return whether the value is {@code -1} (disabled), in {@code [0, TTL_MAX_MS]}, or
    *         {@link Long#MAX_VALUE} (never stale)
    */
   @JsonIgnore
   @AssertTrue(
-    message = "zeta.local.soft-ttl-ms must be -1 or 0 (inherit), a duration up to 2147483647000 ms, or Long.MAX_VALUE (never stale)"
+    message = "zeta.local.soft-ttl-ms must be -1 (disabled) or 0 (inherit), a duration up to 2147483647000 ms, or Long.MAX_VALUE (never stale)"
   )
   public boolean isSoftTtlEncodable() {
-    return isDeclaredTtlEncodable(softTtlMs);
-  }
-
-  /** One TTL property against the entry model's range, with {@code -1} = inherit allowed. */
-  private static boolean isDeclaredTtlEncodable(long ttlMs) {
-    return ttlMs == -1L || CacheEntry.isEncodableTtl(ttlMs);
+    return softTtlMs == -1L || CacheEntry.isEncodableTtl(softTtlMs);
   }
 
   /**
@@ -400,11 +377,13 @@ public class ZetaProperties {
   }
 
   /**
-   * Execution budget of one background reload: a soft refresh, a hard renewal or a peer
-   * {@code REFRESH}. The load is interrupted when the budget elapses and degrades to a local
-   * invalidation; the refresh permit and the key's dedup slot are held for the whole budget, so a
-   * stuck source blocks that key's next refresh for this long. Keep it below the shortest hard TTL
-   * the application declares.
+   * Execution budget of one background reload: a soft-TTL background refresh, a keep-warm proactive
+   * renewal, or a peer {@code REFRESH}. The load is interrupted when the budget elapses; only peer
+   * {@code REFRESH} degrades to a local invalidation, whereas a soft-TTL refresh closes its retry
+   * window (leaving the resident servable until hard expiry) and keep-warm marks the cycle
+   * exhausted without touching the resident or its deadlines. The refresh permit and the key's
+   * dedup slot are held for the whole budget, so a stuck source blocks that key's next refresh for
+   * this long. Keep it below the shortest hard TTL the application declares.
    */
   @Min(1)
   private long refreshTimeoutMs = 30_000L;
@@ -424,7 +403,7 @@ public class ZetaProperties {
   private long detectIntervalMs = 500;
 
   /**
-   * design decisions: reporting feed-loop tuning of the reporter flush cadence (kernel
+   * Feed-loop tuning of the reporter flush cadence (design decisions: reporting; kernel
    * {@code damon_feed_loop_next_input} port). {@code off} disables the tuner;
    * {@code shadow} (default) computes and exposes the interval trajectory via
    * the {@code zeta.reporter.feedloop.*} gauges without applying it;
@@ -681,12 +660,17 @@ public class ZetaProperties {
     /** Whether circuit breaker is enabled. Default {@code false}. */
     private boolean enabled = false;
 
-    /** Sliding window duration in milliseconds. */
+    /**
+     * Sliding window duration in milliseconds ({@code 1..1099511758848}, bounded by
+     * {@code Long.MAX_VALUE / 8388607} for the 24-bit ring window).
+     */
     @Min(1)
+    @Max(1_099_511_758_848L)
     private long windowTimeMs = 10_000;
 
-    /** Number of buckets in the sliding window. */
+    /** Number of buckets dividing the sliding window ({@code 1..8388607}, i.e. {@code 2^23 - 1}). */
     @Min(1)
+    @Max(8_388_607)
     private int windowBuckets = 10;
 
     /**
@@ -739,12 +723,11 @@ public class ZetaProperties {
     private int consecutiveSuccessThreshold = 3;
 
     /**
-     * Maximum live per-prefix breaker shards. An annotated key uses the cache
-     * namespace before {@code CacheKeysPolicy.NAMESPACE_DELIMITER} ({@code U+0000});
-     * a programmatic key uses the segment before the first {@code ':'}; a key with
-     * neither shares one bucket. Bounds memory when the key space is unbounded
-     * (Caffeine Window TinyLFU eviction past the cap, 30-minute access expiry). One
-     * sick datasource trips only its own shard instead of silencing every key.
+     * Maximum live per-pattern breaker shards. A key shards under the pattern its policy resolves
+     * to — the exact key, else the longest matching prefix; a key no pattern governs shares one
+     * bucket. Bounds memory when the key space is unbounded (Caffeine Window TinyLFU
+     * eviction past the cap, 30-minute access expiry). One sick datasource trips only
+     * its own shard instead of silencing every key.
      */
     @Min(1)
     private int maxPrefixes = 64;
@@ -804,8 +787,15 @@ public class ZetaProperties {
     private KeepWarm keepWarm = new KeepWarm();
 
     /**
-     * Operator trigger overrides keyed by namespace (an annotation cache name or a programmatic
-     * key prefix). Both forms resolve to the same physical prefix, so one map is enough.
+     * Operator trigger overrides keyed by key pattern — the same {@code "users:*"} or exact key a
+     * {@code ZetaWarmConfigurer} registers.
+     *
+     * <p>An override owns the two triggers only: it may narrow a declared pattern (an emergency
+     * {@code "users:vip:*": prewarm: OFF} inherits the wider rule's loader and TTL) or introduce a
+     * pattern under one, but it never carries a loader or a lifetime — a second owner of either
+     * would leave one declaration silently inert. An entry that names no declared pattern and sits
+     * under no declared prefix fails startup unless a fallback or deployment-wide loader could still
+     * serve it, because such an override can never take effect.
      */
     @Valid
     private Map<String, TriggerOverride> overrides = new LinkedHashMap<>();
@@ -814,7 +804,7 @@ public class ZetaProperties {
     @Data
     public static class Prewarm {
 
-      /** Which signal may prewarm. {@code OFF}: a namespace must opt in explicitly. */
+      /** Which signal may prewarm. {@code OFF}: a pattern must opt in explicitly. */
       @NotNull
       private HeatTrigger trigger = HeatTrigger.OFF;
     }
@@ -825,7 +815,7 @@ public class ZetaProperties {
 
       /**
        * Which signal may renew a resident entry. {@code OFF}: registering a loader does not opt a
-       * namespace into spending background loads; the namespace must set the trigger explicitly.
+       * pattern into spending background loads; the pattern must set the trigger explicitly.
        */
       @NotNull
       private HeatTrigger trigger = HeatTrigger.OFF;
@@ -843,7 +833,7 @@ public class ZetaProperties {
       private long leadMaxMs = 30_000;
     }
 
-    /** One namespace's trigger override; a null field leaves the declared value in place. */
+    /** One pattern's trigger override; a null field leaves the declared value in place. */
     @Data
     public static class TriggerOverride {
 

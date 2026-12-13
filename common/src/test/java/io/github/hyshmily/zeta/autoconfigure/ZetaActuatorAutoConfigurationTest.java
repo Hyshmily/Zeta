@@ -35,9 +35,6 @@ import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.clock.StampClock;
-import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -45,7 +42,6 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
 import org.springframework.boot.actuate.endpoint.annotation.Selector;
-import org.springframework.boot.actuate.endpoint.annotation.WriteOperation;
 import org.springframework.boot.actuate.endpoint.web.annotation.WebEndpoint;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -247,10 +243,10 @@ class ZetaActuatorAutoConfigurationTest {
   }
 
   /**
-   * Pins the management-plane migration: the diagnostics endpoints stay Actuator endpoints (port,
-   * exposure, and roles honored via {@code management.*}) — never plain MVC controllers on the
-   * application port — with stable ids and operation shapes. The ring endpoint is web-only because
-   * it reports HTTP status codes without referencing {@code spring-web}.
+   * Pins the management-plane contract: the diagnostics endpoints are Actuator endpoints (port and
+   * exposure honored via {@code management.*}, access control via Spring Security) — never plain
+   * MVC controllers on the application port — with stable ids and operation shapes. The ring
+   * endpoint is web-only because it reports HTTP status codes without referencing {@code spring-web}.
    */
   @Test
   void endpointsAreActuatorEndpointsWithStableIdsAndOperations() throws Exception {

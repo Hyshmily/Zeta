@@ -25,6 +25,7 @@ import io.github.hyshmily.zeta.sync.dispatcher.KeyDispatcher;
 import io.github.hyshmily.zeta.transport.AppIsolationFilter;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
@@ -89,9 +90,9 @@ public class WorkerListener {
 
   /**
    * Snapshot sequences being reassembled, keyed by the Worker <b>and</b> the sequence: two downlinks
-   * of one Worker overlap while a DNS record switches Pods, and a shared per-Worker slot let the
-   * older session's chunks land in the newer sequence (or replace it mid-walk) and corrupt the key
-   * set the difference check is computed from.
+   * of one Worker overlap while a DNS record switches Pods, and a shared per-Worker slot would let
+   * the older session's chunks land in the newer sequence (or replace it mid-walk) and corrupt the
+   * key set the difference check is computed from.
    */
   private final ConcurrentHashMap<SnapshotKey, SnapshotAssembly> snapshots = new ConcurrentHashMap<>();
 
@@ -136,7 +137,9 @@ public class WorkerListener {
     heatDirectory.setPassiveEndSink((lease, reason) -> {
       if (!closed) {
         cancelColdRenewal(lease.key());
-        notifyCool(lease, reason);
+        // A passive end (an eviction, a dead incarnation) is never a snapshot reconciliation: it is
+        // this node observing the lease stop, so it reports as a live end.
+        notifyCool(lease, reason, false);
       }
     });
   }
@@ -195,8 +198,8 @@ public class WorkerListener {
    * leases that the snapshot did not list <em>plus</em> the keys that still hold queued work: a
    * HOT of this incarnation that was submitted before the snapshot but has not been applied yet
    * (a start-jitter park, a busy key) is invisible in the lease table, and revoking only what the
-   * table already holds let that older HOT land afterwards and resurrect a key the snapshot proved
-   * cold — permanently, because a HOT lease never expires. Both come back as one ordered
+   * table already holds would let that older HOT land afterwards and resurrect a key the snapshot
+   * proved cold — permanently, because a HOT lease never expires. Both come back as one ordered
    * {@link SnapshotRevoke} per key, so the queued HOT applies first and the revoke then ends it at
    * its own version.
    *
@@ -215,25 +218,21 @@ public class WorkerListener {
     }
 
     SnapshotKey sequence = new SnapshotKey(chunk.workerId(), chunk.snapshotId());
-    SnapshotAssembly assembly =
-      chunk.chunkIndex() == 0
-        ? snapshots.compute(sequence, (id, previous) -> new SnapshotAssembly(chunk))
-        : snapshots.get(sequence);
-
-    if (assembly == null) {
-      applySnapshotEntries(chunk);
-      pruneSnapshotAssemblies();
-      return;
-    }
-
-    boolean complete = assembly.append(chunk);
     applySnapshotEntries(chunk);
-
-    if (complete) {
-      snapshots.remove(sequence, assembly);
-      reconcileAbsent(chunk.workerId(), chunk.epoch(), assembly.fenceVersion(), assembly.seenKeys());
-    } else if (assembly.broken()) {
-      snapshots.remove(sequence, assembly);
+    if (chunk.chunkIndex() == 0 && chunk.lastChunk()) {
+      snapshots.remove(sequence);
+      reconcileAbsent(chunk.workerId(), chunk.epoch(), chunk.fenceVersion(), keysOf(chunk));
+    } else {
+      SnapshotAssembly assembly =
+        chunk.chunkIndex() == 0
+          ? snapshots.compute(sequence, (id, previous) -> new SnapshotAssembly(chunk))
+          : snapshots.get(sequence);
+      if (assembly != null && assembly.append(chunk)) {
+        snapshots.remove(sequence, assembly);
+        reconcileAbsent(chunk.workerId(), chunk.epoch(), assembly.fenceVersion(), assembly.seenKeys());
+      } else if (assembly != null && assembly.broken()) {
+        snapshots.remove(sequence, assembly);
+      }
     }
     pruneSnapshotAssemblies();
   }
@@ -268,7 +267,7 @@ public class WorkerListener {
       if (task instanceof SnapshotRevoke revoke) {
         applyDecisions(run);
         run.clear();
-        applyTask(revoke);
+        applySnapshotRevoke(revoke);
       } else {
         run.add((LiveDecision) task);
       }
@@ -291,21 +290,29 @@ public class WorkerListener {
       return;
     }
     if (batch.size() == 1) {
-      applyTask(batch.get(0));
+      LiveDecision only = batch.get(0);
+      applyDecision(only.decision(), only.fromSnapshot());
       return;
     }
     if (!isSameIncarnationBatch(batch)) {
-      for (LiveDecision decision : batch) {
-        applyTask(decision);
-      }
+      applyDecisionsVerbatim(batch);
       return;
     }
 
     // Fold against the same liveness rule grant() applies so a dead incarnation's stamp cannot
     // suppress decisions from the replacement incarnation.
+    DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).decision().cacheKey());
+    if (effective != null && !sameIncarnation(effective, batch.get(0).decision().stamp())) {
+      // A cross-node takeover. The resident lease still belongs to the prior owner, and the ring
+      // may still route the key there, so folding `[HOT(newOwner), COOL(newOwner)]` into the COOL
+      // alone would have that COOL rejected as a ghost — the prior owner's lease would survive, and
+      // the key would stay hot on a node that is not the current owner. Applied in order, the HOT
+      // moves ownership first and the COOL then revokes it as an ordinary same-node cool.
+      applyDecisionsVerbatim(batch);
+      return;
+    }
     LiveDecision hot = null;
     LiveDecision cool = null;
-    DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).decision().cacheKey());
     for (LiveDecision candidate : batch) {
       if (VersionGuard.shouldSkipForWorker(effective, candidate.decision().stamp())) {
         notifySkipped(candidate.decision(), DecisionSkipReason.VERSION_STALE);
@@ -330,10 +337,17 @@ public class WorkerListener {
       effective = candidate.decision().stamp();
     }
     if (cool != null) {
-      applyTask(cool);
+      applyDecision(cool.decision(), cool.fromSnapshot());
     }
     if (hot != null) {
-      applyTask(hot);
+      applyDecision(hot.decision(), hot.fromSnapshot());
+    }
+  }
+
+  /** Applies every live decision in {@code batch} verbatim in arrival order without folding. */
+  private void applyDecisionsVerbatim(List<LiveDecision> batch) {
+    for (LiveDecision decision : batch) {
+      applyDecision(decision.decision(), decision.fromSnapshot());
     }
   }
 
@@ -358,35 +372,36 @@ public class WorkerListener {
    * @param decision the decision to apply
    */
   private void applyDecision(WorkerDecision decision, boolean fromSnapshot) {
-    try {
-      HeatDirectory.LeaseOutcome result = decision.isHot()
-        ? heatDirectory.grant(decision)
-        : heatDirectory.revoke(decision);
-      if (!result.applied()) {
-        notifySkipped(decision, result.skipReason());
-        return;
+    HeatDirectory.LeaseOutcome result = decision.isHot()
+      ? heatDirectory.grant(decision)
+      : heatDirectory.revoke(decision);
+    if (!result.applied()) {
+      notifySkipped(decision, result.skipReason());
+      return;
+    }
+
+    HeatLease endedLease = result.endedLease();
+    HeatLease.EndReason endReason = result.endReason();
+    if (decision.isHot()) {
+      // End any replaced dead lease first so its onCool never wipes state created by onHot.
+      if (endedLease != null && endReason != null) {
+        notifyCool(endedLease, endReason, fromSnapshot);
       }
 
-      HeatLease endedLease = result.endedLease();
-      HeatLease.EndReason endReason = result.endReason();
-      if (decision.isHot()) {
-        // End any replaced dead lease first so its onCool never wipes state created by onHot.
-        if (endedLease != null && endReason != null) {
-          notifyCool(endedLease, endReason);
-        }
-
-        invokeHandler(decision, result.newlyHot(), result.grantedLease(), endedLease, endReason, fromSnapshot);
-        if (!listeners.isEmpty()) {
-          fireListeners("onHot", decision.cacheKey(), listener -> listener.onHot(decision, result.newlyHot()));
-        }
-      } else {
-        invokeHandler(decision, false, null, endedLease, endReason, fromSnapshot);
-        if (endedLease != null && endReason != null) {
-          notifyCool(endedLease, endReason);
-        }
+      invokeHandler(decision, result.newlyHot(), result.grantedLease(), endedLease, endReason, fromSnapshot);
+      HeatLease grantedLease = result.grantedLease();
+      if (!listeners.isEmpty() && grantedLease != null) {
+        // An applied HOT always carries its lease; the guard is what proves that to the compiler
+        // instead of a dereference that would only fail on a broken invariant.
+        fireListeners("onHot", decision.cacheKey(), listener ->
+          listener.onHot(grantedLease, result.newlyHot(), fromSnapshot)
+        );
       }
-    } catch (Exception e) {
-      log.warn("Error processing WorkerDecision: {}", decision, e);
+    } else {
+      invokeHandler(decision, false, null, endedLease, endReason, fromSnapshot);
+      if (endedLease != null && endReason != null) {
+        notifyCool(endedLease, endReason, fromSnapshot);
+      }
     }
   }
 
@@ -401,29 +416,25 @@ public class WorkerListener {
    * @param revoke the queued revocation
    */
   private void applySnapshotRevoke(SnapshotRevoke revoke) {
-    try {
-      HeatLease lease = heatDirectory.revokeAbsent(
-        revoke.cacheKey(),
-        revoke.workerId(),
-        revoke.epoch(),
-        revoke.fenceVersion()
-      );
-      if (lease == null) {
-        return;
-      }
-      WorkerDecision cool = new WorkerDecision(
-        0L,
-        lease.key(),
-        new DecisionStamp(lease.stamp().decisionVersion(), revoke.workerId(), revoke.epoch(), DecisionKind.COOL)
-      );
-      // A snapshot reconciliation is exactly the "this did not happen just now" case: the lease was
-      // granted while this instance was disconnected, so a handler must not treat the revoke as a
-      // live transition.
-      invokeHandler(cool, false, null, lease, HeatLease.EndReason.COOL, true);
-      notifyCool(lease, HeatLease.EndReason.COOL);
-    } catch (Exception e) {
-      log.warn("Error reconciling a snapshot-absent lease: {}", revoke, e);
+    HeatLease lease = heatDirectory.revokeAbsent(
+      revoke.cacheKey(),
+      revoke.workerId(),
+      revoke.epoch(),
+      revoke.fenceVersion()
+    );
+    if (lease == null) {
+      return;
     }
+    WorkerDecision cool = new WorkerDecision(
+      0L,
+      lease.key(),
+      new DecisionStamp(lease.stamp().decisionVersion(), revoke.workerId(), revoke.epoch(), DecisionKind.COOL)
+    );
+    // A snapshot reconciliation is exactly the "this did not happen just now" case: the lease was
+    // granted while this instance was disconnected, so a handler must not treat the revoke as a
+    // live transition.
+    invokeHandler(cool, false, null, lease, HeatLease.EndReason.COOL, true);
+    notifyCool(lease, HeatLease.EndReason.COOL, true);
   }
 
   /**
@@ -443,7 +454,7 @@ public class WorkerListener {
     }
   }
 
-  /** Cancels the key's renewal when the namespace policy no longer accepts it as cold. */
+  /** Cancels the key's renewal when the key policy does not accept any live heat signal for it. */
   private void cancelColdRenewal(String key) {
     if (warmScheduler != null) {
       warmScheduler.cancelIfCold(key);
@@ -474,6 +485,23 @@ public class WorkerListener {
   }
 
   /**
+   * Whether two stamps come from the same Worker incarnation, the comparison the fold relies on.
+   *
+   * @param first  the resident lease's stamp
+   * @param second the incoming decision's stamp
+   * @return {@code true} when both name one node and one epoch
+   */
+  private static boolean sameIncarnation(DecisionStamp first, DecisionStamp second) {
+    String nodeId = first.decisionNodeId();
+    return (
+      nodeId != null &&
+      !nodeId.isBlank() &&
+      nodeId.equals(second.decisionNodeId()) &&
+      first.decisionEpoch() == second.decisionEpoch()
+    );
+  }
+
+  /**
    * Invokes {@link #handler} after the lease transition, containing failures so registered
    * listeners still run. The context is built from the post-transition lease, so a handler always
    * observes the HOT or COOL state that the decision just established; a throwing handler is
@@ -494,7 +522,7 @@ public class WorkerListener {
       } else {
         handler.onCool(context);
       }
-    } catch (RuntimeException e) {
+    } catch (Exception e) {
       log.warn("HotKeyHandler.{} failed: {}", decision.isHot() ? "onHot" : "onCool", decision, e);
     }
   }
@@ -512,11 +540,11 @@ public class WorkerListener {
   }
 
   /** Notifies registered listeners that a heat lease ended. */
-  private void notifyCool(HeatLease lease, HeatLease.EndReason reason) {
+  private void notifyCool(HeatLease lease, HeatLease.EndReason reason, boolean fromSnapshot) {
     if (listeners.isEmpty()) {
       return;
     }
-    fireListeners("onCool", lease.key(), listener -> listener.onCool(lease, reason));
+    fireListeners("onCool", lease.key(), listener -> listener.onCool(lease, reason, fromSnapshot));
   }
 
   /** Dispatches a listener callback safely through {@link DecisionPlaneSupport#fireHooks}. */
@@ -550,6 +578,19 @@ public class WorkerListener {
         );
       }
     }
+  }
+
+  /** Extracts the distinct keys listed in one single-chunk snapshot. */
+  private static Set<String> keysOf(HotSnapshot chunk) {
+    List<HotSnapshot.Entry> entries = chunk.entries();
+    if (entries.isEmpty()) {
+      return Set.of();
+    }
+    Set<String> keys = new HashSet<>(CollectionSizing.capacity(entries.size()));
+    for (HotSnapshot.Entry entry : entries) {
+      keys.add(entry.key());
+    }
+    return keys;
   }
 
   /**
@@ -694,14 +735,15 @@ public class WorkerListener {
      */
     synchronized boolean append(HotSnapshot chunk) {
       lastActivityMonoMs = TimeSource.monotonicMillis();
-      if (chunk.epoch() != epoch || chunk.chunkIndex() != nextChunk) {
+      if (broken || chunk.epoch() != epoch || chunk.fenceVersion() != fenceVersion || chunk.chunkIndex() != nextChunk) {
         broken = true;
+        return false;
       }
       nextChunk++;
       for (HotSnapshot.Entry entry : chunk.entries()) {
         seenKeys.add(entry.key());
       }
-      return chunk.lastChunk() && !broken;
+      return chunk.lastChunk();
     }
 
     long fenceVersion() {

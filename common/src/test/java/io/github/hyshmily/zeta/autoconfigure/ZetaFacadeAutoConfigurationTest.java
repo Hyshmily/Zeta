@@ -36,7 +36,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -117,12 +116,11 @@ class ZetaFacadeAutoConfigurationTest {
   }
 
   /**
-   * P2 guard for the refreshAll fan-out: the auto-configuration must wire the
-   * dedicated {@code hotKeyExecutor} refresh pool into the facade, so a bulk
-   * refresh never parks blocking IO on the JVM-global {@code commonPool} nor
-   * contends with read-miss loads on {@code interruptibleLoadExecutor}.
-   * A capturing executor proves the fan-out tasks were submitted to the
-   * injected pool (a fan-out on the JVM common pool would never touch it).
+   * Verifies that the auto-configuration wires the dedicated {@code hotKeyExecutor} refresh pool
+   * into the facade for {@code refreshAll} fan-out, so a bulk refresh never parks blocking IO on
+   * the JVM-global {@code commonPool} nor contends with read-miss loads on
+   * {@code interruptibleLoadExecutor}. A capturing executor proves the fan-out tasks are submitted
+   * to the injected pool (a fan-out on the JVM common pool would never touch it).
    */
   @Test
   void refreshAll_fansOutThroughTheInjectedRefreshExecutor_neverCommonPool() {
@@ -150,8 +148,8 @@ class ZetaFacadeAutoConfigurationTest {
         // Fan-out went through the injected executor — one task per key,
         // executed inline by the capturing pool (never the commonPool).
         assertThat(submitted).hasSize(2);
-        verify(cache).refresh(eq("k1"), any(Supplier.class), eq(false));
-        verify(cache).refresh(eq("k2"), any(Supplier.class), eq(false));
+        verify(cache).refresh(eq("k1"), any(Supplier.class), eq(false), any());
+        verify(cache).refresh(eq("k2"), any(Supplier.class), eq(false), any());
       });
   }
 

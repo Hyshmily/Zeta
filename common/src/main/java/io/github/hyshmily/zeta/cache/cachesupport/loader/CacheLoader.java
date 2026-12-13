@@ -15,6 +15,9 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.loader;
 
+import java.util.Objects;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -25,16 +28,17 @@ import org.jspecify.annotations.Nullable;
  *   <li>{@link #reload} answers the same question for a background refresh —
  *       invoked outside the caller's original call stack, possibly on another
  *       thread; defaults to {@link #load}.</li>
- *   <li>{@link #isCacheable} answers "may this value be stored" — the
+ *   <li>{@link #isCacheable} answers "may this key's value be stored" — the
  *       admission decision consulted before the engine writes a non-{@code null}
  *       value to L1 on the loader's behalf. The read path derives the admission
  *       filter from it, so a caller cannot smuggle an admission decision through
- *       the read options.</li>
+ *       the read options. It receives both the key and the value, so a
+ *       key-specific rule needs no second data-source call.</li>
  * </ul>
  *
  * <p><b>Cluster sync plane:</b> the cluster loader is supplied by the
  * application and may be absent. When present, the same SPI fetches
- * authoritative values for a namespace's prewarm/keep-warm and a peer REFRESH;
+ * authoritative values for a pattern's prewarm/keep-warm and a peer REFRESH;
  * when absent, prewarm is skipped and a peer REFRESH degrades to a local
  * invalidation (a soft-close for a cluster-hot entry).
  *
@@ -54,18 +58,34 @@ import org.jspecify.annotations.Nullable;
  *       guard orders it.</li>
  * </ul>
  *
- * <p>Typical use:
+ * <h2>Usage</h2>
  * <pre>{@code
- * User user = zeta.get("user:" + id, key -> repo.findById(id), GetPolicy.defaults());
- * // plain lambda loader: isCacheable defaults to true
+ * // Plain lambda loader: isCacheable defaults to true and reload delegates to load
+ * User user = zeta.get("users:" + id, key -> repo.findById(id));
+ *
+ * // Selective admission: serve draft objects to the caller without storing them in L1
+ * CacheLoader<String, User> loader = CacheLoader.admitting(
+ *     key -> repo.findByKey(key),
+ *     (key, value) -> !value.isDraft()
+ * );
+ * User current = zeta.get("users:42", loader, GetPolicy.ofTtl(Duration.ofMinutes(5)));
+ *
+ * // Separate foreground load (with caller context) and background reload (stateless)
+ * CacheLoader<String, Quote> quoteLoader = CacheLoader.reloading(
+ *     key -> quoteService.fetchInTx(key),
+ *     quoteService::fetchReadOnly
+ * );
+ * zeta.refresh("quotes:AAPL", quoteLoader, true);
  * }</pre>
  *
  * @param <K> the key type accepted by this loader ({@code String} on the
  *            facade plane)
  * @param <V> the value type produced by this loader
+ * @see BatchCacheLoader
  * @see io.github.hyshmily.zeta.Zeta
  */
 @FunctionalInterface
+@SuppressWarnings("unused")
 public interface CacheLoader<K, V> {
   /**
    * Load the value for the given key from the application data source — the
@@ -135,9 +155,11 @@ public interface CacheLoader<K, V> {
    * renewal, which consults it exactly like a foreground miss: a refusal there
    * abandons the renewal and leaves the resident value in place.
    *
-   * <p><b>Value-only.</b> The key is not passed, so a per-key rule cannot be
-   * expressed here. On the annotation path {@code unless} can inspect the
-   * arguments and the result instead.
+   * <p><b>Key and value.</b> The key is the one this loader was invoked with, so
+   * a per-key rule — "never store a page-size-one result", "only the tenant
+   * partition this node owns" — is expressible here. Every call site already
+   * holds that key: the read path passes the key it loaded, the warm path the
+   * key it warmed, the sync dispatcher the key its event named.
    *
    * <p><b>Threading and cost.</b> Runs on whichever thread is about to store
    * the value: the read path's load thread, a decision listener thread, or a
@@ -149,10 +171,98 @@ public interface CacheLoader<K, V> {
    * <p>Defaults to {@code true} (admit every value), so a loader implemented
    * as a lambda or method reference need not override it.
    *
+   * @param key   the key the value was loaded for; never {@code null}
    * @param value the non-{@code null} value about to be stored
    * @return whether the engine may store it in L1
    */
-  default boolean isCacheable(V value) {
+  default boolean isCacheable(K key, V value) {
     return true;
+  }
+
+  /**
+   * A loader that loads through {@code load} and admits through {@code isCacheable} — the
+   * one-expression form of the anonymous class a caller otherwise writes to combine the two seams.
+   *
+   * <p>{@link #reload} stays the default (it delegates to {@code load}), because a caller that
+   * supplies no reload seam has not distinguished the two.
+   *
+   * @param load        the foreground loader
+   * @param isCacheable the admission predicate, receiving the key and the value
+   * @param <K>         the key type
+   * @param <V>         the value type
+   * @return a loader combining both seams
+   * @throws NullPointerException when either argument is {@code null}
+   */
+  static <K, V> CacheLoader<K, V> admitting(
+    Function<? super K, ? extends @Nullable V> load,
+    BiPredicate<? super K, ? super V> isCacheable
+  ) {
+    return reloading(load, load, isCacheable);
+  }
+
+  /**
+   * A loader whose background refresh goes through {@code reload} while a foreground miss goes
+   * through {@code load} — the two-seam form for a loader that must not replay the caller's
+   * context on a refresh, and admits every value.
+   *
+   * @param load   the foreground loader
+   * @param reload the background-refresh loader
+   * @param <K>    the key type
+   * @param <V>    the value type
+   * @return a loader combining both seams and admitting every value
+   * @throws NullPointerException when either argument is {@code null}
+   */
+  static <K, V> CacheLoader<K, V> reloading(
+    Function<? super K, ? extends @Nullable V> load,
+    Function<? super K, ? extends @Nullable V> reload
+  ) {
+    // The admit-all predicate is a constant, not a null the anonymous class has to test: one
+    // factory shape means one place where the three seams are wired, and a caller that supplies no
+    // admission rule holds no nullable field.
+    return reloading(load, reload, (key, value) -> true);
+  }
+
+  /**
+   * A loader combining all three seams: foreground load, background reload and admission.
+   *
+   * <p><b>Three names, not one overloaded factory.</b> A single {@code of(load, second)} shape would
+   * be ambiguous for an implicit lambda: {@code v -> true} is assignable both to a
+   * {@code Function<K, V>} (with {@code V} inferred as {@code Boolean}) and to a
+   * {@code BiPredicate<K, V>}, so javac would pick one seam for the caller. The name states which
+   * seam was chosen.
+   *
+   * @param load        the foreground loader
+   * @param reload      the background-refresh loader
+   * @param isCacheable the admission predicate, receiving the key and the value (never
+   *                    {@code null}: the two-seam form is {@link #reloading(Function, Function)})
+   * @param <K>         the key type
+   * @param <V>         the value type
+   * @return a loader combining the three seams
+   * @throws NullPointerException when any argument is {@code null}
+   */
+  static <K, V> CacheLoader<K, V> reloading(
+    Function<? super K, ? extends @Nullable V> load,
+    Function<? super K, ? extends @Nullable V> reload,
+    BiPredicate<? super K, ? super V> isCacheable
+  ) {
+    Objects.requireNonNull(load, "load");
+    Objects.requireNonNull(reload, "reload");
+    Objects.requireNonNull(isCacheable, "isCacheable");
+    return new CacheLoader<>() {
+      @Override
+      public @Nullable V load(K key) {
+        return load.apply(key);
+      }
+
+      @Override
+      public @Nullable V reload(K key) {
+        return reload.apply(key);
+      }
+
+      @Override
+      public boolean isCacheable(K key, V value) {
+        return isCacheable.test(key, value);
+      }
+    };
   }
 }

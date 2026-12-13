@@ -15,13 +15,17 @@
  */
 package io.github.hyshmily.zeta;
 
-import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.validKeys;
+import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.distinctValidKeys;
+import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.requireValidKey;
+import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.requireValidPrefix;
 
 import com.github.benmanes.caffeine.cache.Cache;
-import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
+import io.github.hyshmily.zeta.cache.EntryView;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.TransactionSupport;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
@@ -30,13 +34,18 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.exception.ZetaModeException;
 import io.github.hyshmily.zeta.heat.HeatLease;
 import io.github.hyshmily.zeta.heat.HeatView;
+import io.github.hyshmily.zeta.heat.WarmGate;
+import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
 import io.github.hyshmily.zeta.model.ZetaCacheStats;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
-import io.github.hyshmily.zeta.policy.ResolvedNamespacePolicy;
+import io.github.hyshmily.zeta.policy.KeyPattern;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyView;
+import io.github.hyshmily.zeta.policy.ResolvedKeyPolicy;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.BiPredicate;
@@ -48,12 +57,12 @@ import org.springframework.util.Assert;
 /**
  * Default implementation of the {@link Zeta} facade — the sole public API
  * entry point. Reads/writes/invalidations and value-only refreshes go to
- * {@link HotKeyCache}, and the administrative views
- * ({@link Zeta.DetectorAdmin detector()}, {@link Zeta.UnsafeAdmin unsafe()})
- * are projected from the same components. The facade adds only orchestration
- * that has no better home: argument validation, option normalization,
- * deployment-mode gating, the bulk-refresh fan-out, and the projections
- * themselves.
+ * {@link HotKeyCache}, and the sub-plane views
+ * ({@link Zeta.Warm warm()}, {@link Zeta.Detector detector()},
+ * {@link Zeta.Unsafe unsafe()}) are projected from the same
+ * components. The facade adds only orchestration that has no better home:
+ * argument validation, option normalization, deployment-mode gating, the
+ * bulk-refresh fan-out, and the projections themselves.
  *
  * <p>
  * A {@code null} options argument selects the same policy as the verb's
@@ -71,16 +80,11 @@ public class DefaultZeta implements Zeta {
   /** Label used when the facade runs without an app-side cache. */
   private static final String WORKER_ONLY_MODE = "Worker-only mode (no app-side cache)";
 
-  /** Core cache engine. {@code null} in Worker-only deployments. */
-  private final @Nullable HotKeyCache hotKeyCache;
   /** App-side TopK sketch (read side). {@code null} when the detector is not wired. */
   private final @Nullable TopK appTopK;
-
-  /** Shared administrative views; all are stateless projections. */
-  private final Zeta.WarmPolicies warmPoliciesView = new WarmPoliciesView();
-  private final Zeta.DetectorAdmin detectorAdmin = new DetectorView();
-  private final Zeta.UnsafeAdmin unsafeAdmin = new UnsafeView();
-
+  private final @Nullable HeatView heatView;
+  /** Core cache engine. {@code null} in Worker-only deployments. */
+  private final @Nullable HotKeyCache hotKeyCache;
   /**
    * Executor for fan-out bulk operations ({@link #refreshAll}). Wired from the
    * dedicated refresh pool ({@code hotKeyExecutor}) by the auto-configuration;
@@ -88,19 +92,20 @@ public class DefaultZeta implements Zeta {
    * the common pool. The pool is shared and never shut down here.
    */
   private final @Nullable Executor refreshExecutor;
+  private final @Nullable KeyPolicyRegistry policies;
 
-  private final @Nullable NamespacePolicyRegistry policies;
-  private final @Nullable NamespaceKeys namespaceKeys;
-  private final @Nullable HeatView heatView;
+  /** Shared sub-plane views; all are stateless projections. */
+  private final Zeta.@Nullable Warm warmView;
+  private final Zeta.Unsafe unsafeView = new UnsafeView();
+  private final Zeta.Detector detectorView = new DetectorView();
 
   /**
-   * Creates the facade with the plan-time namespace format registry.
+   * Creates the facade over the wired engine, policy registry and heat view.
    *
    * @param hotKeyCache     the cache engine, or {@code null} in Worker-only mode
    * @param appTopK         the app-side detector, or {@code null} when not wired
    * @param refreshExecutor the dedicated bulk-refresh pool, or {@code null}
    * @param policies        the warming policy registry, or {@code null}
-   * @param namespaceKeys   the plan-time key-format registry, or {@code null}
    * @param heatView        the heat query, or {@code null}
    */
   @Internal
@@ -108,35 +113,37 @@ public class DefaultZeta implements Zeta {
     @Nullable HotKeyCache hotKeyCache,
     @Nullable TopK appTopK,
     @Nullable Executor refreshExecutor,
-    @Nullable NamespacePolicyRegistry policies,
-    @Nullable NamespaceKeys namespaceKeys,
+    @Nullable KeyPolicyRegistry policies,
     @Nullable HeatView heatView
   ) {
     this.appTopK = appTopK;
     this.hotKeyCache = hotKeyCache;
     this.refreshExecutor = refreshExecutor;
     this.policies = policies;
-    this.namespaceKeys = namespaceKeys;
     this.heatView = heatView;
+    this.warmView = hotKeyCache != null && policies != null ? new WarmView(hotKeyCache, policies) : null;
   }
 
   /**
-   * Returns the warming-policy view over the namespace registry.
+   * Returns the warming-policy view over the pattern registry.
    *
    * @return the warming policy view
    * @throws ZetaModeException when no app-side cache/policy registry is available
    */
   @Override
-  public Zeta.WarmPolicies warmPolicies() {
-    if (policies == null || hotKeyCache == null) {
-      throw new ZetaModeException("warmPolicies", WORKER_ONLY_MODE, "an app-side cache");
+  public Zeta.Warm warm() {
+    // Both collaborators are verified before the view is handed out so Worker-only or unwired
+    // deployments fail fast at entry and WarmView holds strictly non-null collaborators.
+    if (warmView == null) {
+      requireAppCache("warm");
+      requirePolicies("warm");
     }
-    return warmPoliciesView;
+    return Objects.requireNonNull(warmView);
   }
 
   @Override
   public void tag(String cacheKey, long count, TagMode mode) {
-    requireKey(cacheKey);
+    requireValidKey(cacheKey);
     Assert.isTrue(count > 0, () -> "count must be positive, but got: " + count);
     Objects.requireNonNull(mode, "mode must not be null");
     HotKeyCache cache = requireAppCache("tag");
@@ -155,15 +162,17 @@ public class DefaultZeta implements Zeta {
       return;
     }
     // One pass, one ordered map: merge duplicates and validate in the same walk, then record.
-    Map<String, Long> counts = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
+    Map<String, Long> counts =
+      mode == TagMode.SILENT ? null : new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
     for (String cacheKey : cacheKeys) {
-      requireKey(cacheKey);
-      counts.merge(cacheKey, 1L, Long::sum);
+      requireValidKey(cacheKey);
+      if (counts != null) {
+        counts.merge(cacheKey, 1L, Long::sum);
+      }
     }
-    if (mode == TagMode.SILENT) {
-      return;
+    if (counts != null) {
+      cache.recordAccess(counts, mode);
     }
-    cache.recordAccess(counts, mode);
   }
 
   @Override
@@ -176,31 +185,42 @@ public class DefaultZeta implements Zeta {
     }
     // Snapshot while validating: prevents concurrent caller mutation from
     // injecting unchecked keys or non-positive counts into the engine.
-    Map<String, Long> snapshot = new LinkedHashMap<>(CollectionSizing.capacity(keyCounts.size()));
+    Map<String, Long> snapshot =
+      mode == TagMode.SILENT ? null : new LinkedHashMap<>(CollectionSizing.capacity(keyCounts.size()));
     for (Map.Entry<String, Long> entry : keyCounts.entrySet()) {
       String key = entry.getKey();
       Long count = entry.getValue();
-      requireKey(key);
+      requireValidKey(key);
       Objects.requireNonNull(count, "count must not be null");
-      Assert.isTrue(count > 0, () -> "count must be positive for key '" + key + "', but got: " + count);
-      snapshot.put(key, count);
+      Assert.isTrue(
+        count > 0,
+        () -> "count must be positive for key '" + CacheKeysPolicy.formatForLog(key) + "', but got: " + count
+      );
+      if (snapshot != null) {
+        snapshot.put(key, count);
+      }
     }
-    if (mode == TagMode.SILENT) {
-      return;
+    if (snapshot != null) {
+      cache.recordAccess(snapshot, mode);
     }
-    cache.recordAccess(snapshot, mode);
   }
 
   @Override
   public <V> @Nullable V get(String cacheKey, CacheLoader<String, V> loader, @Nullable GetPolicy options) {
-    return requireAppCache("get", cacheKey, loader, "loader")
-      .get(cacheKey, loader, orDefault(options, GetPolicy.defaults()));
+    return requireAppCache("get", cacheKey, loader, "loader").get(
+      cacheKey,
+      loader,
+      orDefault(options, GetPolicy.defaults())
+    );
   }
 
   @Override
   public <V> @Nullable V get(String cacheKey, Supplier<V> reader, @Nullable GetPolicy options) {
-    return requireAppCache("get", cacheKey, reader, "reader")
-      .get(cacheKey, reader, orDefault(options, GetPolicy.defaults()));
+    return requireAppCache("get", cacheKey, reader, "reader").get(
+      cacheKey,
+      reader,
+      orDefault(options, GetPolicy.defaults())
+    );
   }
 
   @Override
@@ -209,8 +229,25 @@ public class DefaultZeta implements Zeta {
   }
 
   @Override
+  public @Nullable EntryView peekEntry(String cacheKey) {
+    return requireAppCache("peekEntry", cacheKey).peekEntry(cacheKey);
+  }
+
+  @Override
+  public <T> Map<String, T> peekAll(Collection<String> cacheKeys) {
+    Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+    return requireAppCache("peekAll").peekAll(distinctValidKeys(cacheKeys));
+  }
+
+  @Override
+  public Map<String, EntryView> peekEntries(Collection<String> cacheKeys) {
+    Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+    return requireAppCache("peekEntries").peekEntries(distinctValidKeys(cacheKeys));
+  }
+
+  @Override
   public void put(String cacheKey, Object value, @Nullable PutPolicy options) {
-    requireKey(cacheKey);
+    requireValidKey(cacheKey);
     // Null is never cached: a null put is a caller error.
     Objects.requireNonNull(value, "value must not be null: put(key, null) is rejected (null is never cached)");
     PutPolicy opts = orDefault(options, PutPolicy.defaults());
@@ -245,7 +282,7 @@ public class DefaultZeta implements Zeta {
     for (Map.Entry<String, ?> entry : entries.entrySet()) {
       String key = entry.getKey();
       Object value = entry.getValue();
-      requireKey(key);
+      requireValidKey(key);
       Objects.requireNonNull(value, "value must not be null: putAll rejects a null value (null is never cached)");
       batch.put(key, value);
     }
@@ -262,9 +299,9 @@ public class DefaultZeta implements Zeta {
     Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
     InvalidatePolicy opts = orDefault(options, InvalidatePolicy.defaults());
     HotKeyCache cache = requireAppCache("invalidate");
-    // An invalid key has no local or peer copy to invalidate. Dropped here —
-    // the only gate — so the engine's batch paths assume valid keys.
-    List<String> keys = validKeys(cacheKeys);
+    // Drop invalid elements and collapse duplicates once at the boundary so the engine neither
+    // re-validates keys nor allocates duplicate stamps or wire entries.
+    List<String> keys = distinctValidKeys(cacheKeys);
     if (!keys.isEmpty()) {
       cache.invalidate(keys, opts);
     }
@@ -278,42 +315,24 @@ public class DefaultZeta implements Zeta {
 
   @Override
   public void clearPrefix(String prefix, @Nullable InvalidatePolicy options) {
-    Assert.hasText(prefix, "prefix must not be blank");
+    requireValidPrefix(prefix);
     InvalidatePolicy opts = orDefault(options, InvalidatePolicy.defaults());
     requireAppCache("clearPrefix").clearPrefix(prefix, opts);
   }
 
   @Override
-  public void clearNamespace(String cache, @Nullable InvalidatePolicy options) {
-    Assert.hasText(cache, "cache must not be blank");
-    String prefix =
-      namespaceKeys == null ? CacheKeysPolicy.namespacePrefix(cache) : namespaceKeys.physicalPrefixOf(cache);
-    clearPrefix(prefix, options);
-  }
-
-  @Override
   public <V> Map<String, V> getAll(
     Collection<String> cacheKeys,
-    Function<? super String, ? extends V> reader,
+    BatchCacheLoader<String, V> loader,
     @Nullable GetPolicy options
   ) {
     Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
-    Objects.requireNonNull(reader, "reader must not be null");
-    GetPolicy opts = orDefault(options, GetPolicy.defaults());
-    // The batch contract resolves the TTL overrides once for the whole batch;
-    // doing it here validates them even for an empty collection and keeps the
-    // engine from evaluating the caller's suppliers a second time. The loader-thread requirement
-    // travels with the rebuild: dropping it would silently move a caller-affine reader onto the
-    // load executor.
-    ResolvedTtls ttls = ResolvedTtls.of(opts);
-    GetPolicy batch =
-      opts == GetPolicy.defaults()
-        ? opts
-        : GetPolicy.create(ttls.hardMs(), ttls.softMs(), opts.report(), opts.stalePolicy(), opts.callerRunsLoader());
+    Objects.requireNonNull(loader, "loader must not be null");
+    GetPolicy batch = orDefault(options, GetPolicy.defaults());
     HotKeyCache cache = requireAppCache("getAll");
-    // An invalid key cannot be a map key and is a miss by definition: dropped
-    // here, so the engine's batch read assumes valid keys.
-    return cache.get(validKeys(cacheKeys), reader, batch);
+    // Filter invalid elements and collapse duplicates once at the boundary so the engine assumes
+    // validated, distinct keys.
+    return cache.getAll(distinctValidKeys(cacheKeys), loader, batch);
   }
 
   @Override
@@ -321,16 +340,40 @@ public class DefaultZeta implements Zeta {
     // Bump-before-load ordering lives in HotKeyCache#refresh: a concurrent
     // synced put during the load holds the newer version and the stale apply
     // is skipped instead of regressing it.
-    requireAppCache("refresh", cacheKey, reader, "reader").refresh(cacheKey, reader, sync);
+    HotKeyCache cache = requireAppCache("refresh", cacheKey, reader, "reader");
+    cache.refresh(cacheKey, reader, sync, contractOf(cacheKey));
   }
 
   @Override
   public <V> void refresh(String cacheKey, CacheLoader<String, V> loader, boolean sync) {
-    requireAppCache("refresh", cacheKey, loader, "loader").refresh(cacheKey, loader, sync);
+    HotKeyCache cache = requireAppCache("refresh", cacheKey, loader, "loader");
+    cache.refresh(cacheKey, loader, sync, contractOf(cacheKey));
   }
 
   @Override
-  @SuppressWarnings("all")
+  public void refresh(String cacheKey, boolean sync) {
+    requireValidKey(cacheKey);
+    HotKeyCache cache = requireAppCache("refresh");
+    ResolvedKeyPolicy policy = requirePolicies("refresh").resolve(cacheKey);
+    cache.refresh(cacheKey, requireBackgroundLoader(cacheKey, policy), sync, policy.ttl());
+  }
+
+  /**
+   * A pattern's declared lifetime for a key, or {@code null} when this deployment wired no
+   * policy registry (direct construction, mostly tests).
+   *
+   * <p>A refresh of an absent key has no resident lifetime to inherit, so it stores under this
+   * contract; {@code null} is the documented "no declaration to honor" answer, which leaves the
+   * global defaults as the only lifetime available.
+   *
+   * @param cacheKey the business key
+   * @return the pattern's TTL contract, or {@code null}
+   */
+  private @Nullable TtlContract contractOf(String cacheKey) {
+    return policies == null ? null : policies.resolve(cacheKey).ttl();
+  }
+
+  @Override
   public void refreshAll(Map<String, ? extends Supplier<?>> loaders, boolean sync) {
     Objects.requireNonNull(loaders, "loaders must not be null");
     // The mode check precedes the empty short-circuit: Worker-only deployments throw for every
@@ -342,20 +385,73 @@ public class DefaultZeta implements Zeta {
     // Validate and snapshot every entry before submitting anything: argument errors are caller
     // errors, not per-key loader failures. The snapshot also closes the race where a concurrent
     // map insertion between validation and submission could bypass the checks.
-    List<Map.Entry<String, ? extends Supplier<?>>> validated = new ArrayList<>(loaders.size());
+    List<Runnable> tasks = new ArrayList<>(loaders.size());
     for (Map.Entry<String, ? extends Supplier<?>> entry : loaders.entrySet()) {
       String key = entry.getKey();
-      Supplier<?> loader = entry.getValue();
-      requireKey(key);
-      Objects.requireNonNull(loader, "loader must not be null");
-      validated.add(Map.entry(key, loader));
+      Supplier<?> reader = entry.getValue();
+      requireValidKey(key);
+      Objects.requireNonNull(reader, "loader must not be null");
+      // Resolved here, not inside the task: the fan-out thread should only load and apply.
+      TtlContract contract = contractOf(key);
+      tasks.add(() -> cache.refresh(key, reader, sync, contract));
     }
+    refreshBatch(tasks);
+  }
+
+  @Override
+  public <V> void refreshAll(Collection<String> cacheKeys, BatchCacheLoader<String, V> loader, boolean sync) {
+    Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+    Objects.requireNonNull(loader, "loader must not be null");
+    HotKeyCache cache = requireAppCache("refreshAll");
+    List<String> keys = distinctValidKeys(cacheKeys);
+    if (keys.isEmpty()) {
+      return;
+    }
+    cache.refreshAll(keys, loader, sync, this::contractOf);
+  }
+
+  @Override
+  public void refreshAll(Collection<String> cacheKeys, boolean sync) {
+    Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+    // Both collaborators are checked before the loop, so Worker-only deployments and a missing
+    // policy registry reject the call even when it carries no keys.
+    HotKeyCache cache = requireAppCache("refreshAll");
+    KeyPolicyRegistry registry = requirePolicies("refreshAll");
+    List<String> keys = distinctValidKeys(cacheKeys);
+    if (keys.isEmpty()) {
+      return;
+    }
+    List<Runnable> tasks = new ArrayList<>(keys.size());
+    for (String key : keys) {
+      // Resolve before submitting anything: a key whose pattern declares no loader is a wiring
+      // error, and half-submitting the batch would leave the caller unable to tell which keys were
+      // refreshed. The contract is captured with the loader, so the task resolves nothing.
+      ResolvedKeyPolicy policy = registry.resolve(key);
+      CacheLoader<String, Object> loader = requireBackgroundLoader(key, policy);
+      TtlContract contract = policy.ttl();
+      tasks.add(() -> cache.refresh(key, loader, sync, contract));
+    }
+    refreshBatch(tasks);
+  }
+
+  /**
+   * Runs one refresh task per key: a single key on the calling thread, a larger batch on the refresh
+   * executor. Both {@code refreshAll} shapes go through here, so their transaction isolation,
+   * admission and failure semantics cannot drift.
+   *
+   * <p>Per-key isolation: one failing task does not abort the batch — a failed key is collected and
+   * the fan-out keeps submitting while the executor accepts. The first failure is rethrown after the
+   * fan-out settles, with the rest attached as suppressed. A submission failure stops further
+   * submission but still waits for every task already accepted.
+   *
+   * @param tasks the built tasks, one per validated key
+   */
+  private void refreshBatch(List<Runnable> tasks) {
     // One entry: run on the calling thread. A fan-out task would add a queue
     // allocation, a thread switch and a future to wait on for no parallelism.
-    if (validated.size() == 1) {
-      Map.Entry<String, ? extends Supplier<?>> single = validated.get(0);
+    if (tasks.size() == 1) {
       try {
-        cache.refresh(single.getKey(), single.getValue(), sync);
+        tasks.get(0).run();
       } catch (Throwable failure) {
         rethrow(failure);
       }
@@ -365,32 +461,30 @@ public class DefaultZeta implements Zeta {
     // rollback cannot publish or broadcast values the transaction never committed. Outside a
     // transaction this runs inline, and the afterCommit-depth guard keeps the per-key refresh from
     // deferring a second time.
-    TransactionSupport.run(false, () -> refreshAllFanOut(cache, validated, sync));
+    TransactionSupport.run(false, () -> submitBatch(tasks));
   }
 
   /**
-   * Fans one validated refresh batch out on the refresh executor and rethrows the first failure
-   * after joining every accepted task.
+   * Fans one built batch out on the refresh executor and rethrows the first failure after joining
+   * every accepted task.
    *
-   * @param cache     the L1 engine
-   * @param validated the validated key-to-loader snapshot
-   * @param sync      {@code true} to broadcast each refreshed value
+   * @param tasks the built tasks
    */
-  private void refreshAllFanOut(HotKeyCache cache, List<Map.Entry<String, ? extends Supplier<?>>> validated, boolean sync) {
+  private void submitBatch(List<Runnable> tasks) {
     // Independent per key: fan out so one slow loader cannot head-block the rest, and rethrow
     // the first failure after the fan-out settles. The injected refresh pool keeps this off the
     // JVM-global common pool; its admission policy owns back-pressure.
     Executor executor = refreshExecutor != null ? refreshExecutor : ForkJoinPool.commonPool();
-    List<CompletableFuture<Void>> futures = new ArrayList<>(validated.size());
+    List<CompletableFuture<Void>> futures = new ArrayList<>(tasks.size());
     Queue<Throwable> failures = new ConcurrentLinkedQueue<>();
     try {
-      for (Map.Entry<String, ? extends Supplier<?>> entry : validated) {
+      for (Runnable task : tasks) {
         try {
           futures.add(
             CompletableFuture.runAsync(
               () -> {
                 try {
-                  cache.refresh(entry.getKey(), entry.getValue(), sync);
+                  task.run();
                 } catch (Throwable ex) {
                   // Throwable, not RuntimeException: an Error escaping the task
                   // would complete the future exceptionally and every other key's
@@ -429,21 +523,34 @@ public class DefaultZeta implements Zeta {
       }
     }
     // All tasks have settled, so the queue is quiescent: poll the first and build
-    // the identity set only when a second failure actually needs it.
-    Throwable first = failures.poll();
-    if (first == null) {
+    // the identity set only when a second failure actually needs it. Promote the
+    // first fatal Error so it is never buried under a RuntimeException.
+    Throwable primary = failures.poll();
+    if (primary == null) {
       return;
     }
     if (!failures.isEmpty()) {
+      Throwable first = primary;
+      if (!(primary instanceof Error)) {
+        for (Throwable candidate : failures) {
+          if (candidate instanceof Error) {
+            primary = candidate;
+            break;
+          }
+        }
+      }
       Set<Throwable> attached = Collections.newSetFromMap(new IdentityHashMap<>());
-      attached.add(first);
+      attached.add(primary);
+      if (attached.add(first)) {
+        attachSuppressed(primary, first);
+      }
       for (Throwable next : failures) {
         if (attached.add(next)) {
-          attachSuppressed(first, next);
+          attachSuppressed(primary, next);
         }
       }
     }
-    rethrow(first);
+    rethrow(primary);
   }
 
   /**
@@ -485,13 +592,13 @@ public class DefaultZeta implements Zeta {
   }
 
   @Override
-  public Zeta.DetectorAdmin detector() {
-    return detectorAdmin;
+  public Zeta.Detector detector() {
+    return detectorView;
   }
 
   @Override
-  public Zeta.UnsafeAdmin unsafe() {
-    return unsafeAdmin;
+  public Zeta.Unsafe unsafe() {
+    return unsafeView;
   }
 
   @Override
@@ -507,32 +614,48 @@ public class DefaultZeta implements Zeta {
   }
 
   private HotKeyCache requireAppCache(String operation, String cacheKey) {
-    requireKey(cacheKey);
+    requireValidKey(cacheKey);
     return requireAppCache(operation);
   }
 
   private HotKeyCache requireAppCache(String operation, String cacheKey, Object source, String sourceName) {
-    requireKey(cacheKey);
+    requireValidKey(cacheKey);
     Objects.requireNonNull(source, sourceName + " must not be null");
     return requireAppCache(operation);
   }
 
   /**
-   * The facade's single-key contract: every public data-plane method rejects a
-   * null/blank key here, and the engine below assumes validity instead of
-   * re-checking it. The batch read and invalidate paths filter elements through
-   * {@link io.github.hyshmily.zeta.cache.CacheKeysPolicy#validKeys validKeys}
-   * instead, because a batch built from a query result legitimately contains
-   * no-key rows; a raw dedup mutation validates every element with this method.
+   * The key policy registry, or a mode exception when the deployment wired no warming plane.
    *
-   * @param key the key to validate
+   * @param operation the facade verb for the error message
+   * @return the registry
+   * @throws ZetaModeException when no registry is available
    */
-  private static void requireKey(@Nullable String key) {
-    Assert.hasText(key, "cacheKey must not be null or blank");
+  private KeyPolicyRegistry requirePolicies(String operation) {
+    if (policies == null) {
+      throw new ZetaModeException(operation, "the key policy registry is not wired", "an app-side cache");
+    }
+    return policies;
   }
 
   private static <T> T orDefault(@Nullable T value, T fallback) {
     return value == null ? fallback : value;
+  }
+
+  /**
+   * Returns the policy's declared background loader, failing fast when none was registered so a
+   * missing loader is surfaced as a wiring error rather than a miss.
+   */
+  private static CacheLoader<String, Object> requireBackgroundLoader(String cacheKey, ResolvedKeyPolicy policy) {
+    CacheLoader<String, Object> loader = policy.loader();
+    if (loader == null) {
+      throw new IllegalStateException(
+        "no pattern declares a background loader for key '" +
+          CacheKeysPolicy.formatForLog(cacheKey) +
+          "'; register one, or refresh with an explicit loader"
+      );
+    }
+    return loader;
   }
 
   /**
@@ -549,15 +672,9 @@ public class DefaultZeta implements Zeta {
       return of(options.hardTtlMs().getAsLong(), options.softTtlMs().getAsLong());
     }
 
-    static ResolvedTtls of(GetPolicy options) {
-      return options == GetPolicy.defaults()
-        ? DEFAULT
-        : of(options.hardTtlMs().getAsLong(), options.softTtlMs().getAsLong());
-    }
-
     private static ResolvedTtls of(long hardMs, long softMs) {
-      CacheEntry.requireDeclaredTtl(hardMs, "hardTtlMs");
-      CacheEntry.requireDeclaredTtl(softMs, "softTtlMs");
+      CacheEntry.requireDeclaredHardTtl(hardMs, "hardTtlMs");
+      CacheEntry.requireDeclaredSoftTtl(softMs, "softTtlMs");
       return new ResolvedTtls(hardMs, softMs);
     }
   }
@@ -567,7 +684,7 @@ public class DefaultZeta implements Zeta {
    * callers cannot cast through to the full facade — the same pattern as
    * {@link DetectorView}.
    */
-  private final class UnsafeView implements Zeta.UnsafeAdmin {
+  private final class UnsafeView implements Zeta.Unsafe {
 
     @Override
     public Cache<String, CacheEntry> raw() {
@@ -583,7 +700,7 @@ public class DefaultZeta implements Zeta {
       // Fail-fast per element, as on every single-key verb: the engine's dedup
       // loop assumes valid keys.
       for (String cacheKey : keys) {
-        requireKey(cacheKey);
+        requireValidKey(cacheKey);
       }
       HotKeyCache cache = requireAppCache("forgetDedup");
       if (keys.length > 0) {
@@ -597,21 +714,21 @@ public class DefaultZeta implements Zeta {
    * Non-static inner class for direct access to the facade's guards and
    * collaborators.
    */
-  private final class DetectorView implements Zeta.DetectorAdmin {
+  private final class DetectorView implements Zeta.Detector {
 
     @Override
-    public boolean isLocalHotKey(String cacheKey) {
-      return queryHeat("isLocalHotKey", cacheKey, HeatView::isLocalHot);
+    public boolean isLocalHot(String cacheKey) {
+      return queryHeat("isLocalHot", cacheKey, HeatView::isLocalHot);
     }
 
     @Override
-    public boolean isClusterHotKey(String cacheKey) {
-      return queryHeat("isClusterHotKey", cacheKey, HeatView::isClusterHot);
+    public boolean isClusterHot(String cacheKey) {
+      return queryHeat("isClusterHot", cacheKey, HeatView::isClusterHot);
     }
 
     @Override
-    public boolean isHotKey(String cacheKey) {
-      return queryHeat("isHotKey", cacheKey, HeatView::isHot);
+    public boolean isHot(String cacheKey) {
+      return queryHeat("isHot", cacheKey, HeatView::isHot);
     }
 
     @Override
@@ -639,24 +756,189 @@ public class DefaultZeta implements Zeta {
     }
   }
 
-  /** Read-only warming policy view over the namespace registry. */
-  private final class WarmPoliciesView implements Zeta.WarmPolicies {
+  /** Proactive async warming, renewal, and warming-policy view over the engine and registry. */
+  private static final class WarmView implements Zeta.Warm {
+
+    private final KeyPolicyRegistry policies;
+    private final HotKeyCache cache;
+
+    private WarmView(HotKeyCache cache, KeyPolicyRegistry policies) {
+      this.policies = policies;
+      this.cache = cache;
+    }
+
+    @Override
+    public CompletionStage<WarmOutcome> prewarm(String cacheKey) {
+      requireValidKey(cacheKey);
+      return WarmGate.prewarm(cacheKey, policies, cache, null);
+    }
+
+    @Override
+    public CompletionStage<WarmOutcome> prewarm(String cacheKey, CacheLoader<String, ?> loader) {
+      requireValidKey(cacheKey);
+      Objects.requireNonNull(loader, "loader must not be null");
+      return WarmGate.prewarm(cacheKey, loader, policies, cache);
+    }
+
+    @Override
+    public CompletionStage<WarmOutcome> prewarm(
+      String cacheKey,
+      CacheLoader<String, ?> loader,
+      Duration hardTtl,
+      @Nullable Duration softTtl
+    ) {
+      requireValidKey(cacheKey);
+      Objects.requireNonNull(loader, "loader must not be null");
+      return WarmGate.prewarm(cacheKey, loader, hardTtl, softTtl, policies, cache);
+    }
+
+    @Override
+    public CompletionStage<Map<String, WarmOutcome>> prewarmAll(Collection<String> cacheKeys) {
+      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+      return warmAll(cacheKeys, key -> WarmGate.prewarm(key, policies, cache, null));
+    }
+
+    @Override
+    public CompletionStage<Map<String, WarmOutcome>> prewarmAll(
+      Collection<String> cacheKeys,
+      BatchCacheLoader<String, ?> loader
+    ) {
+      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+      Objects.requireNonNull(loader, "loader must not be null");
+      return runBatch(cacheKeys, keys -> cache.warmBatchAsync(keys, loader, policies::resolveTtl));
+    }
+
+    @Override
+    public CompletionStage<Map<String, WarmOutcome>> prewarmAll(
+      Collection<String> cacheKeys,
+      BatchCacheLoader<String, ?> loader,
+      Duration hardTtl,
+      @Nullable Duration softTtl
+    ) {
+      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+      Objects.requireNonNull(loader, "loader must not be null");
+      TtlContract fixed = WarmGate.resolveTtl(hardTtl, softTtl);
+      return runBatch(cacheKeys, keys -> cache.warmBatchAsync(keys, loader, ignored -> fixed));
+    }
+
+    @Override
+    public CompletionStage<WarmOutcome> renew(String cacheKey) {
+      requireValidKey(cacheKey);
+      return WarmGate.renew(cacheKey, policies, cache);
+    }
+
+    @Override
+    public CompletionStage<WarmOutcome> renew(String cacheKey, CacheLoader<String, ?> loader) {
+      requireValidKey(cacheKey);
+      Objects.requireNonNull(loader, "loader must not be null");
+      return WarmGate.renew(cacheKey, loader, policies, cache);
+    }
+
+    @Override
+    public CompletionStage<Map<String, WarmOutcome>> renewAll(Collection<String> cacheKeys) {
+      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+      return warmAll(cacheKeys, key -> WarmGate.renew(key, policies, cache));
+    }
+
+    @Override
+    public CompletionStage<Map<String, WarmOutcome>> renewAll(
+      Collection<String> cacheKeys,
+      CacheLoader<String, ?> loader
+    ) {
+      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+      Objects.requireNonNull(loader, "loader must not be null");
+      return warmAll(cacheKeys, key -> WarmGate.renew(key, loader, policies, cache));
+    }
+
+    @Override
+    public CompletionStage<Map<String, WarmOutcome>> renewAll(
+      Collection<String> cacheKeys,
+      BatchCacheLoader<String, ?> loader
+    ) {
+      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+      Objects.requireNonNull(loader, "loader must not be null");
+      return runBatch(cacheKeys, keys -> cache.renewBatchAsync(keys, loader));
+    }
+
+    @Override
+    public KeyPolicyView resolve(String cacheKey) {
+      requireValidKey(cacheKey);
+      return policies.view(cacheKey);
+    }
+
+    @Override
+    public KeyPolicyView resolvePattern(String pattern) {
+      return KeyPolicyView.of(policies.resolvePattern(KeyPattern.parse(pattern)), policies.isWarmEnabled());
+    }
+
+    @Override
+    public KeyPolicyView defaultPolicy() {
+      return KeyPolicyView.of(policies.defaultPolicy(), policies.isWarmEnabled());
+    }
+
+    @Override
+    public boolean isEnabled() {
+      return policies.isWarmEnabled();
+    }
+
+    @Override
+    public boolean isKeepWarmArmed(String cacheKey) {
+      requireValidKey(cacheKey);
+      return cache.isKeepWarmArmed(cacheKey);
+    }
 
     /**
-     * Resolves the effective policy for a physical key.
-     *
-     * @param cacheKey the physical key
-     * @return the resolved policy
-     * @throws ZetaModeException when no app-side cache is available
+     * Submits one async warming/renewal action per distinct valid key, delegating empty-batch and
+     * disabled-switch checks to {@link #runBatch}.
      */
-    @Override
-    public ResolvedNamespacePolicy resolve(String cacheKey) {
-      requireAppCache("resolve", cacheKey);
-      NamespacePolicyRegistry registry = Objects.requireNonNull(
-        policies,
-        "warmPolicies() is only exposed when the namespace policy registry is wired"
-      );
-      return registry.resolve(cacheKey);
+    private CompletionStage<Map<String, WarmOutcome>> warmAll(
+      Collection<String> cacheKeys,
+      Function<String, CompletionStage<WarmOutcome>> action
+    ) {
+      return runBatch(cacheKeys, keys -> {
+        if (keys.size() == 1) {
+          String only = keys.get(0);
+          return action.apply(only).thenApply(outcome -> Map.of(only, outcome));
+        }
+        int size = keys.size();
+        List<CompletableFuture<WarmOutcome>> futures = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+          futures.add(action.apply(keys.get(i)).toCompletableFuture());
+        }
+        return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).thenApply(ignored -> {
+          Map<String, WarmOutcome> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(size));
+          for (int i = 0; i < size; i++) {
+            outcomes.put(keys.get(i), futures.get(i).join());
+          }
+          return Collections.unmodifiableMap(outcomes);
+        });
+      });
+    }
+
+    /**
+     * Filters keys once at the boundary, fast-pathing empty collections and a closed warm switch
+     * before dispatching to a single-key fan-out or a sharded batch runner.
+     */
+    private CompletionStage<Map<String, WarmOutcome>> runBatch(
+      Collection<String> cacheKeys,
+      Function<List<String>, CompletionStage<Map<String, WarmOutcome>>> runner
+    ) {
+      List<String> keys = distinctValidKeys(cacheKeys);
+      if (keys.isEmpty()) {
+        return CompletableFuture.completedStage(Map.of());
+      }
+      if (!policies.isWarmEnabled()) {
+        return disabledOutcomes(keys);
+      }
+      return runner.apply(keys);
+    }
+
+    private static CompletionStage<Map<String, WarmOutcome>> disabledOutcomes(List<String> keys) {
+      Map<String, WarmOutcome> disabled = new LinkedHashMap<>(CollectionSizing.capacity(keys.size()));
+      for (String key : keys) {
+        disabled.put(key, WarmOutcome.DISABLED);
+      }
+      return CompletableFuture.completedStage(Collections.unmodifiableMap(disabled));
     }
   }
 }

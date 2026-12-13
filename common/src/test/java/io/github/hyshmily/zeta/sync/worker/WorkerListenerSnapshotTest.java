@@ -129,10 +129,30 @@ class WorkerListenerSnapshotTest {
       .containsExactlyInAnyOrder("hot:fresh", "hot:later");
   }
 
+  @Test
+  void aMismatchedFenceVersionBreaksTheSequenceAndReconcilesNothing() {
+    seededLease("missed-cool");
+
+    listener.onSnapshot(
+      WireCodec.encodeHotSnapshot(
+        new HotSnapshot(1L, NODE, EPOCH, 9L, 0, false, List.of(new HotSnapshot.Entry("fresh", 3L)), APP)
+      )
+    );
+    listener.onSnapshot(
+      WireCodec.encodeHotSnapshot(
+        new HotSnapshot(1L, NODE, EPOCH, 10L, 1, true, List.of(new HotSnapshot.Entry("later", 4L)), APP)
+      )
+    );
+
+    await(() -> events.contains("hot:fresh") && events.contains("hot:later"));
+    assertThat(heat.isClusterHot("missed-cool")).isTrue();
+    assertThat(events).containsExactlyInAnyOrder("hot:fresh", "hot:later");
+  }
+
   /**
    * A HOT of this incarnation parked on start jitter is queued, not leased: a difference check that
-   * only asked the lease table found nothing to end, and the parked grant then resurrected a key the
-   * snapshot had proved cold — permanently, because a HOT lease never expires. The revocation
+   * only asks the lease table would find nothing to end, and the parked grant would resurrect a key
+   * the snapshot proves cold — permanently, because a HOT lease never expires. The revocation
    * therefore covers the dispatcher's pending keys and runs after the grant it ends.
    */
   @Test

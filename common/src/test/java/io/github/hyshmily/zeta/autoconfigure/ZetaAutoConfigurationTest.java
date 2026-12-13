@@ -38,6 +38,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.assertj.AssertableApplicationContext;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -71,6 +72,8 @@ class ZetaAutoConfigurationTest {
       assertThat(ctx.getBean("hotKeyExecutor")).isInstanceOf(Executor.class);
       assertThat(ctx).hasSingleBean(HotKeyCache.class);
       assertThat(ctx).hasSingleBean(Zeta.class);
+      assertThat(ctx).hasBean("warmRegistryFinalizer");
+      assertThat(ctx.getBean("warmRegistryFinalizer")).isInstanceOf(SmartInitializingSingleton.class);
     });
   }
 
@@ -214,17 +217,6 @@ class ZetaAutoConfigurationTest {
   }
 
   /**
-   * Verifies that a non-Redis HotKeyCache is created when RedisTemplate is not on the test classpath.
-   */
-  @Test
-  void hotKeyCacheRespectsRedisTemplateCondition() {
-    runner.run(ctx -> {
-      // RedisTemplate is not on the test classpath, so non-Redis HotKeyCache is created
-      assertThat(ctx).hasSingleBean(HotKeyCache.class);
-    });
-  }
-
-  /**
    * Verifies that the HotKey facade bean is created when a HotKeyCache exists.
    */
   @Test
@@ -232,6 +224,8 @@ class ZetaAutoConfigurationTest {
     runner.run(ctx -> {
       assertThat(ctx).hasSingleBean(HotKeyCache.class);
       assertThat(ctx).hasSingleBean(Zeta.class);
+      assertThat(ctx).hasBean("warmRegistryFinalizer");
+      assertThat(ctx.getBean("warmRegistryFinalizer")).isInstanceOf(SmartInitializingSingleton.class);
     });
   }
 
@@ -295,8 +289,7 @@ class ZetaAutoConfigurationTest {
       .run(ctx -> {
         assertThat(ctx).hasSingleBean(Cache.class);
         Cache<String, CacheEntry> cache = ctx.getBean(Cache.class);
-        // Put an entry; capacity is entry-add based (maximumSize) — the
-        // weight-based eviction path and DefaultWeigher were removed.
+        // Capacity is entry-count based (maximumSize).
         cache.put("test", plainEntry("value"));
         cache.cleanUp();
         assertThat(cache.estimatedSize()).isOne();

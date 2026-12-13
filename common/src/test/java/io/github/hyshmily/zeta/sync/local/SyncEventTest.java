@@ -21,8 +21,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-/** Pins the namespace a {@link SyncPolicy} sees: both encodings answer one name, prefixes range. */
-@DisplayName("sync event namespace")
+/** Pins the prefix a {@link SyncPolicy} sees: flat keys, so reachability is textual containment. */
+@DisplayName("sync event prefix")
 class SyncEventTest {
 
   private static SyncEvent keyEvent(String key) {
@@ -34,83 +34,74 @@ class SyncEventTest {
   }
 
   @Test
-  void namespace_shouldAnswerOneBareNameForBothEncodings() {
-    assertThat(keyEvent("users\u0000u-1").namespace()).isEqualTo("users");
-    assertThat(keyEvent("users:u-1").namespace()).isEqualTo("users");
-    assertThat(keyEvent("plain").namespace()).isNull();
-  }
-
-  @Test
-  void namespace_shouldNameAPrefixOnlyWhenItStartsWithACompleteName() {
-    assertThat(prefixClear("users\u0000u-").namespace()).isEqualTo("users");
-    assertThat(prefixClear("users\u0000").namespace()).isEqualTo("users");
-    assertThat(prefixClear("use").namespace()).isNull();
-    assertThat(new SyncEvent(3L, null, SyncType.INVALIDATE_ALL, 3L).namespace()).isNull();
+  void key_shouldCarryTheBusinessKeyVerbatim() {
+    assertThat(keyEvent("users:42").key()).isEqualTo("users:42");
+    assertThat(prefixClear("users:").key()).isEqualTo("users:");
+    assertThat(prefixClear("users:").prefix()).isEqualTo("users:");
+    assertThat(keyEvent("users:42").prefix()).isNull();
   }
 
   @Test
   void isValue_shouldCoverRefreshOnly() {
-    assertThat(keyEvent("users\u0000u-1").isValue()).isTrue();
-    assertThat(new SyncEvent(1L, "users\u0000u-1", SyncType.INVALIDATE, 1L).isValue()).isFalse();
+    assertThat(keyEvent("users:42").isValue()).isTrue();
+    assertThat(new SyncEvent(1L, "users:42", SyncType.INVALIDATE, 1L).isValue()).isFalse();
   }
 
   @Test
-  void affectsNamespace_shouldMatchAKeyOfThatNamespaceOnly() {
-    assertThat(keyEvent("users\u0000u-1").affectsNamespace("users")).isTrue();
-    assertThat(keyEvent("users:u-1").affectsNamespace("users")).isTrue();
-    assertThat(keyEvent("orders\u0000o-1").affectsNamespace("users")).isFalse();
-    assertThat(keyEvent("plain").affectsNamespace("users")).isFalse();
+  void affectsPrefix_shouldMatchAKeyUnderThatPrefixOnly() {
+    assertThat(keyEvent("users:42").affectsPrefix("users:")).isTrue();
+    assertThat(keyEvent("orders:1").affectsPrefix("users:")).isFalse();
+    // No boundary is invented: the caller owns the separator.
+    assertThat(keyEvent("users:42").affectsPrefix("user")).isTrue();
+    assertThat(new SyncEvent(1L, "users_audit:1", SyncType.REFRESH, 1L).affectsPrefix("users:")).isFalse();
   }
 
   @Test
-  void affectsNamespace_shouldAcceptATrailingDelimiter() {
-    assertThat(keyEvent("users\u0000u-1").affectsNamespace("users\u0000")).isTrue();
-    assertThat(keyEvent("users:u-1").affectsNamespace("users:")).isTrue();
-  }
-
-  @Test
-  void affectsNamespace_shouldTreatATableWideClearAsAffectingEveryNamespace() {
+  void affectsPrefix_shouldTreatATableWideClearAsAffectingEveryPrefix() {
     SyncEvent clear = new SyncEvent(3L, null, SyncType.INVALIDATE_ALL, 3L);
 
-    assertThat(clear.affectsNamespace("users")).isTrue();
-    assertThat(clear.affectsNamespace("orders")).isTrue();
+    assertThat(clear.affectsPrefix("users:")).isTrue();
+    assertThat(clear.affectsPrefix("orders:")).isTrue();
   }
 
   @Test
-  void affectsNamespace_shouldRangeOverAPrefixClear() {
-    assertThat(prefixClear("users\u0000").affectsNamespace("users")).isTrue();
-    assertThat(prefixClear("users\u0000u-").affectsNamespace("users")).isTrue();
-    // A raw prefix shorter than the name matches every key of that namespace.
-    assertThat(prefixClear("use").affectsNamespace("users")).isTrue();
-    assertThat(prefixClear("user").affectsNamespace("users")).isTrue();
-    assertThat(prefixClear("orders\u0000").affectsNamespace("users")).isFalse();
+  void affectsPrefix_shouldRangeOverAPrefixClearInBothDirections() {
+    // The clear reaches into the queried family...
+    assertThat(prefixClear("users:").affectsPrefix("users:42")).isTrue();
+    // ...and stops short of it, sweeping the family from its start.
+    assertThat(prefixClear("users").affectsPrefix("users:42")).isTrue();
+    assertThat(prefixClear("orders:").affectsPrefix("users:")).isFalse();
   }
 
   @Test
-  void affectsNamespace_shouldNotLeakIntoASiblingWithTheSameStem() {
-    // "users\u0000u-" lies inside "users"; it must not be read as reaching "user".
-    assertThat(prefixClear("users\u0000u-").affectsNamespace("user")).isFalse();
-    assertThat(prefixClear("users2:").affectsNamespace("users")).isFalse();
+  void affectsPrefix_shouldOverlapTwoPrefixesInEitherDirection() {
+    // Flat keys have no mutually exclusive prefixes, so "users:" and "users:vip:" overlap both ways.
+    assertThat(prefixClear("users:").affectsPrefix("users:vip:")).isTrue();
+    assertThat(prefixClear("users:vip:").affectsPrefix("users:")).isTrue();
+    // A sibling family with the same stem is outside both.
+    assertThat(prefixClear("users:").affectsPrefix("users2:")).isFalse();
+    assertThat(prefixClear("users2:").affectsPrefix("users:")).isFalse();
   }
 
   @Test
-  void affectsNamespace_shouldRejectADelimiterOnlyNamespace() {
-    SyncEvent clear = new SyncEvent(3L, null, SyncType.INVALIDATE_ALL, 3L);
-
-    // Stripping the trailing delimiter leaves nothing to compare, and a table-wide clear would
-    // otherwise answer "affects" for every input.
-    assertThatThrownBy(() -> clear.affectsNamespace(":")).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> clear.affectsNamespace("\u0000")).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> clear.affectsNamespace(" :")).isInstanceOf(IllegalArgumentException.class);
+  void affectsPrefix_shouldRejectAnAbsentOrBlankPrefix() {
+    assertThatThrownBy(() -> keyEvent("users:42").affectsPrefix(" ")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> keyEvent("users:42").affectsPrefix(null)).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
-  void affectsNamespace_shouldRejectABlankNamespace() {
-    assertThatThrownBy(() -> keyEvent("users\u0000u-1").affectsNamespace(" ")).isInstanceOf(
+  void constructor_shouldEnforceKeyAndVersionBoundaryInvariants() {
+    assertThatThrownBy(() -> new SyncEvent(1L, "users:42", SyncType.REFRESH, 0L)).isInstanceOf(
       IllegalArgumentException.class
     );
-    assertThatThrownBy(() -> keyEvent("users\u0000u-1").affectsNamespace(null)).isInstanceOf(
-      NullPointerException.class
+    assertThatThrownBy(() -> new SyncEvent(1L, "   ", SyncType.INVALIDATE_PREFIX, 1L)).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> new SyncEvent(1L, "", SyncType.INVALIDATE, 1L)).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> new SyncEvent(1L, "users:", SyncType.INVALIDATE_ALL, 1L)).isInstanceOf(
+      IllegalArgumentException.class
     );
   }
 }

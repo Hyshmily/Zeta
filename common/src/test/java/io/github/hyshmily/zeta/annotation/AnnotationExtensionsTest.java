@@ -31,7 +31,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
-import io.github.hyshmily.zeta.annotation.support.DefaultKey;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
@@ -58,8 +57,6 @@ import org.springframework.core.annotation.AliasFor;
 @DisplayName("annotation extensions")
 class AnnotationExtensionsTest {
 
-  private static final String NS = "\u0000";
-
   private Zeta zeta;
   private PlanResolver resolver;
   private ZetaCacheInterceptor interceptor;
@@ -75,8 +72,9 @@ class AnnotationExtensionsTest {
     });
   }
 
-  private static String key(String cache, Object value) {
-    return cache + NS + DefaultKey.encode(new Object[] { value });
+  /** The flat key an attribute such as {@code "'users:' + #id"} produces. */
+  private static String key(String family, Object value) {
+    return family + ":" + value;
   }
 
   @SuppressWarnings("unchecked")
@@ -101,7 +99,7 @@ class AnnotationExtensionsTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0", condition = "#p0 != null")
+    @ZetaCached(key = "'users:' + (#p0)", condition = "#p0 != null")
     public String load(String id) {
       calls.incrementAndGet();
       return id == null ? null : "v-" + id;
@@ -124,7 +122,7 @@ class AnnotationExtensionsTest {
 
   static class ConditionalWrite {
 
-    @ZetaPut(cache = "users", key = "#p0", condition = "#p0 != null")
+    @ZetaPut(key = "'users:' + (#p0)", condition = "#p0 != null")
     public String save(String id) {
       return id == null ? null : "s-" + id;
     }
@@ -146,7 +144,7 @@ class AnnotationExtensionsTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0", condition = "#p0.charAt(99) == 'x'")
+    @ZetaCached(key = "'users:' + (#p0)", condition = "#p0.charAt(99) == 'x'")
     public String load(String id) {
       calls.incrementAndGet();
       return "v-" + id;
@@ -164,7 +162,7 @@ class AnnotationExtensionsTest {
 
   static class ConstantConditionReader {
 
-    @ZetaCached(cache = "users", key = "#p0", condition = "true")
+    @ZetaCached(key = "'users:' + (#p0)", condition = "true")
     public String load(String id) {
       return "v-" + id;
     }
@@ -178,27 +176,11 @@ class AnnotationExtensionsTest {
     verify(zeta).get(eq(key("users", "42")), any(CacheLoader.class), any(GetPolicy.class));
   }
 
-  static class StringConstantConditionReader {
-
-    @ZetaCached(cache = "users", condition = "'true'")
-    public String load(String id) {
-      return id;
-    }
-  }
-
-  static class NumberConstantUnlessReader {
-
-    @ZetaCached(cache = "users", unless = "1")
-    public String load(String id) {
-      return id;
-    }
-  }
-
   record Saved(String id, String status) {}
 
   static class ResultConditionInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result.id", condition = "#result.status == 'ACTIVE'")
+    @ZetaInvalidate(key = "'users:' + (#result.id)", condition = "#result.status == 'ACTIVE'")
     public Saved rename() {
       return new Saved("u1", "ACTIVE");
     }
@@ -206,7 +188,7 @@ class AnnotationExtensionsTest {
 
   static class InactiveResultConditionInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result.id", condition = "#result.status == 'ACTIVE'")
+    @ZetaInvalidate(key = "'users:' + (#result.id)", condition = "#result.status == 'ACTIVE'")
     public Saved rename() {
       return new Saved("u1", "DELETED");
     }
@@ -224,7 +206,7 @@ class AnnotationExtensionsTest {
 
   static class PreBodyResultConditionInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#p0", condition = "#result != null", beforeInvocation = true)
+    @ZetaInvalidate(key = "'users:' + (#p0)", condition = "#result != null", beforeInvocation = true)
     public String rename(String id) {
       return id;
     }
@@ -255,7 +237,7 @@ class AnnotationExtensionsTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public Optional<String> load(String id) {
       calls.incrementAndGet();
       return Optional.of("v-" + id);
@@ -273,7 +255,7 @@ class AnnotationExtensionsTest {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       Object value = loader.load(invocation.getArgument(0));
       stored.set(value);
-      cacheable.set(loader.isCacheable(value));
+      cacheable.set(loader.isCacheable(invocation.getArgument(0), value));
       return value;
     });
 
@@ -287,7 +269,7 @@ class AnnotationExtensionsTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public Optional<String> load(String id) {
       calls.incrementAndGet();
       return Optional.empty();
@@ -303,7 +285,7 @@ class AnnotationExtensionsTest {
     when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       Object value = loader.load(invocation.getArgument(0));
-      cacheable.set(loader.isCacheable(value));
+      cacheable.set(loader.isCacheable(invocation.getArgument(0), value));
       return value;
     });
 
@@ -323,7 +305,7 @@ class AnnotationExtensionsTest {
 
   static class OptionalWriter {
 
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + (#p0)")
     public Optional<String> save(String id) {
       return Optional.of("saved-" + id);
     }
@@ -331,7 +313,7 @@ class AnnotationExtensionsTest {
 
   static class EmptyOptionalWriter {
 
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + (#p0)")
     public Optional<String> save(String id) {
       return Optional.empty();
     }
@@ -348,13 +330,13 @@ class AnnotationExtensionsTest {
   }
 
   // ---------------------------------------------------------------------
-  // repeatable invalidations / eachKey / allEntries
+  // repeatable invalidations / eachKey / prefix
   // ---------------------------------------------------------------------
 
   static class RepeatableInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#p0")
-    @ZetaInvalidate(cache = "emails", key = "#p0")
+    @ZetaInvalidate(key = "'users:' + (#p0)")
+    @ZetaInvalidate(key = "'emails:' + (#p0)")
     public String update(String id) {
       return id;
     }
@@ -371,7 +353,7 @@ class AnnotationExtensionsTest {
 
   static class DeferredInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#p0")
+    @ZetaInvalidate(key = "'users:' + (#p0)")
     public String rename(String id) {
       return id;
     }
@@ -392,10 +374,10 @@ class AnnotationExtensionsTest {
 
     final AtomicInteger body = new AtomicInteger();
 
-    @ZetaInvalidate(cache = "before", key = "#p0", beforeInvocation = true)
-    @ZetaInvalidate(cache = "pre", key = "#p0")
-    @ZetaInvalidate(cache = "result", key = "#result.id", condition = "#result.status == 'ACTIVE'")
-    @ZetaInvalidate(cache = "skipped", key = "#p0", condition = "#p0 == null")
+    @ZetaInvalidate(key = "'before:' + (#p0)", beforeInvocation = true)
+    @ZetaInvalidate(key = "'pre:' + (#p0)")
+    @ZetaInvalidate(key = "'result:' + (#result.id)", condition = "#result.status == 'ACTIVE'")
+    @ZetaInvalidate(key = "'skipped:' + (#p0)", condition = "#p0 == null")
     public Saved rename(String id) {
       body.incrementAndGet();
       return new Saved("u1", "ACTIVE");
@@ -408,8 +390,7 @@ class AnnotationExtensionsTest {
     MixedStateInvalidator target = new MixedStateInvalidator();
     List<String> events = new ArrayList<>();
     doAnswer(invocation -> {
-      String physical = invocation.getArgument(0);
-      events.add(physical.substring(0, physical.indexOf(NS)));
+      events.add(invocation.getArgument(0));
       return null;
     })
       .when(zeta)
@@ -419,7 +400,7 @@ class AnnotationExtensionsTest {
     assertThat(target.body).hasValue(1);
     assertThat(events)
       .as("the pre-invocation removal runs first, then the body, then the deferred removals")
-      .containsExactly("before", "pre", "result");
+      .containsExactly("before:42", "pre:42", "result:u1");
     verify(zeta).invalidate(eq(key("before", "42")), any(InvalidatePolicy.class));
     verify(zeta).invalidate(eq(key("pre", "42")), any(InvalidatePolicy.class));
     verify(zeta).invalidate(eq(key("result", "u1")), any(InvalidatePolicy.class));
@@ -430,8 +411,8 @@ class AnnotationExtensionsTest {
 
     final AtomicInteger body = new AtomicInteger();
 
-    @ZetaInvalidate(cache = "early", key = "#p0", beforeInvocation = true)
-    @ZetaInvalidate(cache = "late")
+    @ZetaInvalidate(key = "'early:' + (#p0)", beforeInvocation = true)
+    @ZetaInvalidate(key = "#p1")
     public void rename(String id, String unused) {
       body.incrementAndGet();
     }
@@ -445,7 +426,7 @@ class AnnotationExtensionsTest {
 
     assertThatThrownBy(() -> service.rename("42", null))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("null argument 1");
+      .hasMessageContaining("resolved to null");
     assertThat(target.body).hasValue(0);
     verify(zeta, never()).invalidate(anyString(), any(InvalidatePolicy.class));
   }
@@ -454,7 +435,7 @@ class AnnotationExtensionsTest {
 
     private boolean committed;
 
-    @ZetaInvalidate(cache = "users", key = "#p0", condition = "#root.target.committed")
+    @ZetaInvalidate(key = "'users:' + (#p0)", condition = "#root.target.committed")
     public String rename(String id) {
       committed = true;
       return id;
@@ -475,7 +456,8 @@ class AnnotationExtensionsTest {
 
   static class NullPostKeyInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#p0", condition = "#result != null")
+    /** A bare parameter key keeps a null argument a null key instead of the text "null". */
+    @ZetaInvalidate(key = "#p0", condition = "#result != null")
     public Saved rename(String id) {
       return new Saved("u1", "ACTIVE");
     }
@@ -491,7 +473,7 @@ class AnnotationExtensionsTest {
 
   static class ParentInvalidator {
 
-    @ZetaInvalidate(cache = "parent", key = "#p0")
+    @ZetaInvalidate(key = "'parent:' + (#p0)")
     public String update(String id) {
       return id;
     }
@@ -500,7 +482,7 @@ class AnnotationExtensionsTest {
   static class ChildInvalidator extends ParentInvalidator {
 
     @Override
-    @ZetaInvalidate(cache = "child", key = "#p0")
+    @ZetaInvalidate(key = "'child:' + (#p0)")
     public String update(String id) {
       return id;
     }
@@ -519,7 +501,8 @@ class AnnotationExtensionsTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaInvalidate(cache = "users", key = "#p0", eachKey = true)
+    /** {@code eachKey} element values are keys as they are: an id list is not a family. */
+    @ZetaInvalidate(key = "#p0", eachKey = true)
     public void delete(long[] ids) {
       calls.incrementAndGet();
     }
@@ -532,7 +515,7 @@ class AnnotationExtensionsTest {
     BatchInvalidator service = proxy(target);
 
     service.delete(new long[] { 1L, 2L, 2L });
-    verify(zeta).invalidate(eq(List.of(key("users", 1L), key("users", 2L))), any(InvalidatePolicy.class));
+    verify(zeta).invalidate(eq(List.of("1", "2")), any(InvalidatePolicy.class));
 
     service.delete(new long[0]);
     verify(zeta, times(1)).invalidate(anyList(), any(InvalidatePolicy.class));
@@ -554,7 +537,7 @@ class AnnotationExtensionsTest {
 
   static class ConstantBatchInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "{'a','b'}", eachKey = true)
+    @ZetaInvalidate(key = "{'users:a','users:b'}", eachKey = true)
     public void delete() {}
   }
 
@@ -566,24 +549,24 @@ class AnnotationExtensionsTest {
     verify(zeta).invalidate(eq(List.of(key("users", "a"), key("users", "b"))), any(InvalidatePolicy.class));
   }
 
-  static class NamespaceClear {
+  static class PrefixSweep {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaInvalidate(cache = "dict", allEntries = true)
+    @ZetaInvalidate(prefix = "'dict:'")
     public void reload() {
       calls.incrementAndGet();
     }
   }
 
   @Test
-  @DisplayName("allEntries clears the namespace instead of removing one key")
-  void allEntriesClearsNamespace() {
-    NamespaceClear target = new NamespaceClear();
+  @DisplayName("a prefix declaration sweeps the family through clearPrefix instead of removing one key")
+  void prefixDeclarationClearsTheFamily() {
+    PrefixSweep target = new PrefixSweep();
     proxy(target).reload();
 
     assertThat(target.calls).hasValue(1);
-    verify(zeta).clearNamespace(eq("dict"), any(InvalidatePolicy.class));
+    verify(zeta).clearPrefix(eq("dict:"), any(InvalidatePolicy.class));
     verify(zeta, never()).invalidate(anyString(), any(InvalidatePolicy.class));
   }
 
@@ -593,10 +576,19 @@ class AnnotationExtensionsTest {
 
   @Target(ElementType.METHOD)
   @Retention(RetentionPolicy.RUNTIME)
-  @ZetaCached(cache = "users", hardTtl = "60000", key = "'fixed'")
+  @ZetaCached(key = "'users:' + #id", hardTtl = "60000")
   @interface UserCache {
     @AliasFor(annotation = ZetaCached.class, attribute = "key")
-    String key() default "#p0";
+    String key() default "'users:' + #id";
+  }
+
+  @Target(ElementType.METHOD)
+  @Retention(RetentionPolicy.RUNTIME)
+  @ZetaCached(key = "'users:' + #id")
+  @interface KeylessCache {
+    /** Blanking the meta-annotation's key leaves the plan with no expression at all. */
+    @AliasFor(annotation = ZetaCached.class, attribute = "key")
+    String key() default "";
   }
 
   static class ComposedConfigService {
@@ -605,11 +597,24 @@ class AnnotationExtensionsTest {
     public String load(String id) {
       return "v-" + id;
     }
+
+    @UserCache(key = "'users:fixed'")
+    public String loadFixed(String id) {
+      return "v-" + id;
+    }
+  }
+
+  static class KeylessCacheService {
+
+    @KeylessCache
+    public String load(String id) {
+      return "v-" + id;
+    }
   }
 
   @Test
-  @DisplayName("a composed annotation is discovered and carries the cache and TTL")
-  void composedAnnotationCarriesCacheAndTtl() {
+  @DisplayName("a composed annotation is discovered and carries the key and TTL")
+  void composedAnnotationCarriesKeyAndTtl() {
     ArgumentCaptor<GetPolicy> options = ArgumentCaptor.forClass(GetPolicy.class);
     proxy(new ComposedConfigService()).load("42");
 
@@ -617,9 +622,26 @@ class AnnotationExtensionsTest {
     assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(60_000L);
   }
 
+  @Test
+  @DisplayName("an @AliasFor key on a composed annotation overrides the meta-annotation's key")
+  void composedAliasOverridesTheKey() {
+    proxy(new ComposedConfigService()).loadFixed("42");
+
+    verify(zeta).get(eq("users:fixed"), any(CacheLoader.class), any(GetPolicy.class));
+  }
+
+  @Test
+  @DisplayName("a composed annotation that blanks the key fails startup with \"no key expression\"")
+  void composedBlankKeyFailsStartup() {
+    Throwable thrown = catchThrowable(() -> proxy(new KeylessCacheService()));
+
+    assertThat(thrown).isNotNull();
+    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("no key expression");
+  }
+
   static class MethodOverrideService {
 
-    @ZetaCached(cache = "method-cache", hardTtl = "0")
+    @ZetaCached(key = "'method-cache:' + #p0", hardTtl = "0")
     public String load(String id) {
       return "v-" + id;
     }
@@ -636,7 +658,7 @@ class AnnotationExtensionsTest {
   }
 
   interface ConfigParentView {
-    @ZetaCached(cache = "view-cache", key = "#p0")
+    @ZetaCached(key = "'view-cache:' + (#p0)")
     default String load(String id) {
       return "v-" + id;
     }
@@ -663,40 +685,32 @@ class AnnotationExtensionsTest {
     assertThat(resolver.matches(method, ConfigChildView.class)).isTrue();
   }
 
-  static class NoCacheService {
+  static class BlankConstantKeyService {
 
-    @ZetaCached
+    @ZetaCached(key = "'   '")
     public String load(String id) {
       return id;
     }
   }
 
   @Test
-  @DisplayName("a blank cache name fails startup")
-  void blankCacheFailsStartup() {
-    Throwable thrown = catchThrowable(() -> proxy(new NoCacheService()));
+  @DisplayName("a constant key that folds to blank fails startup instead of every call")
+  void blankConstantKeyFailsStartup() {
+    Throwable thrown = catchThrowable(() -> proxy(new BlankConstantKeyService()));
 
     assertThat(thrown).isNotNull();
-    assertThat(rootCause(thrown))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("cache name must not be blank");
+    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("blank string");
   }
 
-  static class BadAllEntriesInvalidator {
+  static class BadEachKeyWithoutKeyInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#p0", allEntries = true)
+    @ZetaInvalidate(prefix = "'users:'", eachKey = true)
     public void delete(String id) {}
-  }
-
-  static class BadEachKeyInvalidator {
-
-    @ZetaInvalidate(cache = "users", key = "#p0", eachKey = true)
-    public void delete(Long id) {}
   }
 
   static class ErasableEachKeyInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#keys", eachKey = true)
+    @ZetaInvalidate(key = "#keys", eachKey = true)
     public void delete(Object keys) {}
   }
 
@@ -707,19 +721,19 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("an allEntries declaration cannot combine with a key")
-  void invalidInvalidationShapeFailsStartup() {
-    Throwable allEntries = catchThrowable(() -> proxy(new BadAllEntriesInvalidator()));
-    assertThat(allEntries).isNotNull();
-    assertThat(rootCause(allEntries))
+  @DisplayName("an eachKey declaration requires a key")
+  void eachKeyWithoutKeyFailsStartup() {
+    Throwable thrown = catchThrowable(() -> proxy(new BadEachKeyWithoutKeyInvalidator()));
+    assertThat(thrown).isNotNull();
+    assertThat(rootCause(thrown))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("allEntries = true");
+      .hasMessageContaining("requires key when eachKey = true");
   }
 
   static class BrokenThenGoodInvalidator {
 
-    @ZetaInvalidate(cache = "broken", key = "#result.id")
-    @ZetaInvalidate(cache = "good", key = "'k'")
+    @ZetaInvalidate(key = "'broken:' + (#result.id)")
+    @ZetaInvalidate(key = "'good:' + ('k')")
     public String delete() {
       return null;
     }
@@ -736,13 +750,31 @@ class AnnotationExtensionsTest {
     verify(zeta).invalidate(eq(key("good", "k")), any(InvalidatePolicy.class));
   }
 
+  static class CachedAndPutService {
+
+    @ZetaCached(key = "'users:' + #p0")
+    @ZetaPut(key = "'users:' + #p0")
+    public String load(String id) {
+      return id;
+    }
+  }
+
+  @Test
+  @DisplayName("a read and a write verb on one method are still rejected")
+  void readAndWriteVerbsAreMutuallyExclusive() {
+    Throwable thrown = catchThrowable(() -> proxy(new CachedAndPutService()));
+
+    assertThat(thrown).isNotNull();
+    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("mutually exclusive");
+  }
+
   // ---------------------------------------------------------------------
   // failure policy
   // ---------------------------------------------------------------------
 
   static class PutFailureService {
 
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + (#p0)")
     public String save(String id) {
       return "saved-" + id;
     }
@@ -752,16 +784,42 @@ class AnnotationExtensionsTest {
   @DisplayName("a put failure after the body is logged and the value is returned")
   void putFailureDoesNotFailTheCaller() {
     doThrow(new IllegalStateException("cache down")).when(zeta).put(anyString(), any(), any(PutPolicy.class));
-    PutFailureService service = proxy(new PutFailureService(), new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver));
+    PutFailureService service = proxy(
+      new PutFailureService(),
+      new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver)
+    );
 
     assertThat(service.save("42")).isEqualTo("saved-42");
+  }
+
+  static class PutStoreFailureWithPostInvalidateService {
+
+    @ZetaPut(key = "'users:' + (#p0)")
+    @ZetaInvalidate(key = "'index:' + (#p0)")
+    public String save(String id) {
+      return "saved-" + id;
+    }
+  }
+
+  @Test
+  @DisplayName("a propagating store failure still runs post-body invalidations before rethrowing")
+  void storeFailureStillRunsPostBodyInvalidations() {
+    doThrow(new ZetaModeException("put", "Worker-only mode", "App-mode cache"))
+      .when(zeta)
+      .put(anyString(), any(), any(PutPolicy.class));
+    PutStoreFailureWithPostInvalidateService service = proxy(new PutStoreFailureWithPostInvalidateService());
+
+    assertThatThrownBy(() -> service.save("42"))
+      .isInstanceOf(ZetaModeException.class)
+      .hasMessageContaining("put");
+    verify(zeta).invalidate(eq(key("index", "42")), any(InvalidatePolicy.class));
   }
 
   static class BeforeInvalidateFailureService {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaInvalidate(cache = "users", key = "#p0", beforeInvocation = true)
+    @ZetaInvalidate(key = "'users:' + (#p0)", beforeInvocation = true)
     public String rename(String id) {
       calls.incrementAndGet();
       return "renamed-" + id;
@@ -779,5 +837,54 @@ class AnnotationExtensionsTest {
       .isInstanceOf(IllegalStateException.class)
       .hasMessage("cache down");
     assertThat(target.calls).hasValue(0);
+  }
+
+  static class PutWithInvalidateGateService {
+
+    @ZetaPut(key = "'users:' + #p0", condition = "#p0 != null", unless = "'draft'.equals(#result)")
+    @ZetaInvalidate(key = "'list:' + #p0")
+    public String save(String id, String value) {
+      return value;
+    }
+  }
+
+  @Test
+  @DisplayName("put condition skips co-declared invalidations, whereas unless and null return still invalidate")
+  void putConditionGatesAllWhileUnlessAndNullStillInvalidate() {
+    PutWithInvalidateGateService service = proxy(new PutWithInvalidateGateService());
+
+    assertThat(service.save(null, "ok")).isEqualTo("ok");
+    verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
+    verify(zeta, never()).invalidate(anyString(), any(InvalidatePolicy.class));
+
+    assertThat(service.save("1", "draft")).isEqualTo("draft");
+    verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
+    verify(zeta).invalidate(eq(key("list", "1")), any(InvalidatePolicy.class));
+
+    assertThat(service.save("2", null)).isNull();
+    verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
+    verify(zeta).invalidate(eq(key("list", "2")), any(InvalidatePolicy.class));
+
+    assertThat(service.save("3", "live")).isEqualTo("live");
+    verify(zeta).put(eq(key("users", "3")), eq("live"), any(PutPolicy.class));
+    verify(zeta).invalidate(eq(key("list", "3")), any(InvalidatePolicy.class));
+  }
+
+  static class BlankPrefixInvalidator {
+
+    @ZetaInvalidate(prefix = "'   '")
+    public void clear() {}
+  }
+
+  @Test
+  @DisplayName("a blank prefix diagnostic names cache prefix rather than cache key")
+  void blankPrefixReportsCachePrefixRole() {
+    Throwable thrown = catchThrowable(() -> proxy(new BlankPrefixInvalidator()));
+
+    assertThat(thrown).isNotNull();
+    assertThat(rootCause(thrown))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("cache prefix")
+      .hasMessageContaining("blank");
   }
 }

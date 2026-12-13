@@ -153,15 +153,7 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
     long period,
     @NonNull TimeUnit unit
   ) {
-    // Matches JDK validation. A non-positive period would otherwise produce a busy
-    // self-rescheduling loop inside the chain.
-    Assert.isTrue(period > 0, "period must be greater than zero");
-    if (closing || isShutdown()) {
-      // A chain created after shutdown has no one to run it; the JDK contract is to refuse it here
-      // rather than hand back a future that is already done.
-      throw new RejectedExecutionException("PeriodicScheduler is shut down");
-    }
-    return new PeriodicChain(command, unit.toNanos(period)).start(initialDelay, unit);
+    return startPeriodic(command, initialDelay, period, unit, true, "period");
   }
 
   @Override
@@ -172,14 +164,28 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
     long delay,
     @NonNull TimeUnit unit
   ) {
-    // Matches JDK validation. A non-positive delay would otherwise produce a busy
+    return startPeriodic(command, initialDelay, delay, unit, false, "delay");
+  }
+
+  private ScheduledFuture<?> startPeriodic(
+    Runnable command,
+    long initialDelay,
+    long interval,
+    TimeUnit unit,
+    boolean fixedRate,
+    String intervalName
+  ) {
+    // Matches JDK validation. A non-positive interval would otherwise produce a busy
     // self-rescheduling loop inside the chain.
-    Assert.isTrue(delay > 0, "delay must be greater than zero");
+    Assert.isTrue(interval > 0, intervalName + " must be greater than zero");
     if (closing || isShutdown()) {
+      // A chain created after shutdown has no one to run it; the JDK contract is to refuse it here
+      // rather than hand back a future that is already done.
       throw new RejectedExecutionException("PeriodicScheduler is shut down");
     }
-    // Negative gap = completion-relative delay; positive = phase-anchored rate.
-    return new PeriodicChain(command, -unit.toNanos(delay)).start(initialDelay, unit);
+    // Positive = phase-anchored rate; negative = completion-relative delay.
+    long gapNanos = unit.toNanos(interval);
+    return new PeriodicChain(command, fixedRate ? gapNanos : -gapNanos).start(initialDelay, unit);
   }
 
   /**
@@ -286,14 +292,14 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
   @SuppressWarnings({ "java:S3077", "java:S3078" })
   private final class PeriodicChain implements ScheduledFuture<Void>, Runnable {
 
+    /** Positive = phase-anchored rate; negative = completion-relative delay. */
+    private final long gapNanos;
+    private final Runnable command;
     /**
      * Released once the chain reaches a terminal state. {@link #get()} waits on it, so
      * {@code get()} and {@link #isDone()} report the same condition.
      */
     private final CountDownLatch terminal = new CountDownLatch(1);
-    private final Runnable command;
-    /** Positive = phase-anchored rate; negative = completion-relative delay. */
-    private final long gapNanos;
 
     /**
      * The newest link. {@link PeriodicScheduler#decorateTask} installs it before the

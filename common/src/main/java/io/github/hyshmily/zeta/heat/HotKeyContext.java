@@ -15,12 +15,16 @@
  */
 package io.github.hyshmily.zeta.heat;
 
+import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.EntryView;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.policy.HeatTrigger;
+import io.github.hyshmily.zeta.policy.KeyPolicyView;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -34,8 +38,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p><b>What it cannot do.</b> The context has no write handle: it cannot put, evict or rewrite a
  * TTL, and no operation records an access, so a background load or a renewal never manufactures
- * heat on the node that spent it. Every action re-checks the namespace policy itself; a caller
- * cannot bypass a {@code keepWarm = OFF} declaration through this interface. It also exposes no raw
+ * heat on the node that spent it. Every action re-checks the key's policy itself; a caller cannot
+ * bypass a {@code keepWarm = OFF} declaration through this interface. It also exposes no raw
  * {@link CacheLoader} for the same reason it exposes no write: a handler that called
  * {@code loader.reload} directly would block the ordered dispatcher for every other key behind it
  * and bypass SingleFlight, the limiter, the breaker and the version guard.
@@ -46,27 +50,47 @@ import org.jspecify.annotations.Nullable;
  * caller branches on the outcome instead of re-deriving the framework's gates and drifting from
  * them.
  *
- * <p><b>Threading.</b> Every method runs on the decision dispatcher thread (or on the thread that
- * performs the cancellation, for {@link #cancelKeepWarmIfCold()}). The loads are asynchronous and
- * return a future; a handler must not block on I/O here.
+ * <p><b>Threading.</b> Every method is called on the decision dispatcher thread (or on the thread
+ * that performs the cancellation, for {@link #cancelKeepWarmIfCold()}). The loads are asynchronous
+ * and return a {@link CompletionStage}; a handler must not block on I/O here. A stage completes on
+ * whichever thread finished the load, so a callback chained onto it runs there —
+ * {@link #armKeepWarm()} is safe from any thread, which is what makes
+ * {@link #prewarmAndArmKeepWarm()} a correct one-liner — and its {@link WarmArmOutcome} reports the
+ * arming beside the load, because the two can disagree.
+ *
+ * <pre>{@code
+ * @Bean
+ * HotKeyHandler customHandler() {
+ *   return new HotKeyHandler() {
+ *     @Override
+ *     public void onHot(HotKeyContext ctx) {
+ *       if (!ctx.newlyHot()) {
+ *         return;
+ *       }
+ *       if (ctx.inPrefix("users:") && !ctx.fromSnapshot()) {
+ *         ctx.prewarmAndArmKeepWarm().thenAccept(res ->
+ *           log.debug("key={} outcome={} armed={}", ctx.key(), res.outcome(), res.keepWarmArmed())
+ *         );
+ *       } else if (ctx.hasLiveEntry()) {
+ *         ctx.armKeepWarm();
+ *       }
+ *     }
+ *   };
+ * }
+ * }</pre>
  */
 public interface HotKeyContext {
   /**
-   * The physical key this decision is about: namespace, delimiter, logical key. Use
-   * {@link #namespace()} and {@link #rawKey()} instead of parsing this string.
+   * The business key this decision is about, exactly as the caller wrote it: {@code users:42},
+   * {@code home_banner}, whatever string the intercepted call produced.
    *
-   * @return the physical key
+   * <p>There is no envelope to unwrap and no codec to reverse: the key is the caller's own text, so
+   * a handler passes it to its repository unchanged and {@link #inPrefix(String)} is the only
+   * structural question it can answer.
+   *
+   * @return the business key
    */
   String key();
-
-  /**
-   * The key body with the namespace and its delimiter stripped: {@code sku-1} for
-   * {@code flash:sku-1}, {@code [J:42]} for {@code users\u0000[J:42]}, and the key itself when it
-   * carries no namespace.
-   *
-   * @return the key body, never {@code null}
-   */
-  String rawKey();
 
   /**
    * The decision that produced this context, as applied: its kind, decision version, epoch and
@@ -125,25 +149,19 @@ public interface HotKeyContext {
   HeatLease.@Nullable EndReason endReason();
 
   /**
-   * The logical name of the key's namespace with its encoding delimiter removed, so a TYPED key
-   * ({@code users\u0000u-1}) and a PLAIN key ({@code users:u-1}) both answer {@code users}. The
-   * name is compared as a plain string; a caller never has to know which layer produced the key.
+   * Whether this key sits under {@code prefix}.
    *
-   * @return the namespace name, or {@code null} when the key carries none
-   */
-  @Nullable
-  String namespace();
-
-  /**
-   * Whether this key belongs to {@code namespace}, as {@link #namespace()} reports it. The
-   * null-safe form of {@code namespace.equals(...)}: a key without a namespace answers
-   * {@code false} instead of throwing, and a blank name can never match a real namespace.
+   * <p>The only structural test a flat key supports, and the reason it is a prefix rather than an
+   * equality: a caller groups keys by writing them that way ({@code users:42} under {@code users:}),
+   * so reachability is {@code startsWith} and nothing else. The caller owns the separator — pass
+   * {@code users:} when a {@code users_audit} key must not match.
    *
-   * @param namespace the logical namespace name, exactly as {@link #namespace()} returns it
-   * @return whether the key's namespace equals {@code namespace}
+   * @param prefix the key prefix to test, non-null and non-blank
+   * @return whether {@link #key()} starts with {@code prefix}
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
    */
-  default boolean inNamespace(String namespace) {
-    return namespace.equals(namespace());
+  default boolean inPrefix(String prefix) {
+    return CacheKeysPolicy.startsWith(prefix, key());
   }
 
   /**
@@ -205,88 +223,153 @@ public interface HotKeyContext {
   boolean isKeepWarmArmed();
 
   /**
-   * The key's effective namespace policy as a read-only projection: the TTL contract, both
-   * triggers, whether a loader exists and whether the global switch is on. One resolution, no
-   * internal type, and no handle to the loader itself.
+   * The key's effective policy as a read-only projection: the TTL contract, both triggers and the
+   * layer that decided each, whether a loader exists and whether the global switch is on. One
+   * resolution, no internal type, and no handle to the loader itself.
    *
    * @return the effective policy projection
    */
-  Policy policy();
+  KeyPolicyView policy();
 
   /**
-   * Load a missing entry through the namespace's declared loader and static TTL, and store it. The
+   * Load a missing entry through the key's declared loader and static TTL, and store it. The
    * framework allocates the pre-read stamp, applies the invalidation and version guards, spends the
    * shared background budget, and never records an access for the load.
    *
    * <p>A refusal names its gate in the returned outcome: {@link WarmOutcome#ALREADY_RESIDENT} for a
-   * live resident, {@link WarmOutcome#NO_LOADER} when the namespace declares none,
-   * {@link WarmOutcome#DYNAMIC_TTL} when there is no static lifetime to store under,
+   * live resident, {@link WarmOutcome#NO_LOADER} when the key resolves to no loader,
    * {@link WarmOutcome#TRIGGER_REJECTED} when the prewarm trigger does not accept the key, and
    * {@link WarmOutcome#DISABLED} when the global warm switch is off. It never arms keep-warm: a
    * resident key that should be renewed is {@link #armKeepWarm()}'s job.
    *
-   * @return a completed-stage carrying the terminal outcome
+   * @return a {@link CompletionStage} carrying the terminal outcome; synchronous refusals return an
+   *         already-completed stage
    */
   CompletionStage<WarmOutcome> prewarm();
 
   /**
-   * Load a missing entry through a caller-supplied loader and store it under the namespace's static
-   * TTL. The namespace's prewarm trigger is deliberately not consulted: a handler that reaches this
-   * method has already decided to spend the load.
+   * Load a missing entry through a caller-supplied loader and store it under the key's static TTL.
+   * The prewarm trigger is deliberately not consulted: a handler that reaches this method has
+   * already decided to spend the load.
    *
    * <p>The loader must be safe to call without the original invocation (no request-scoped state)
-   * and must not block the dispatcher thread. It receives the <b>physical</b> key — namespace,
-   * delimiter and logical key ({@code users\u0000u-1}) — not the decoded argument of the original
-   * call; {@link #rawKey()} is the decoded form when the loader needs it.
+   * and must not block the dispatcher thread. It receives the <b>business</b> key, exactly as
+   * {@link #key()} reports it; a handler that already holds the argument it built the key from
+   * should prefer {@link #prewarm(Supplier)}.
    *
    * <p>Like {@link #prewarm()}, it never arms keep-warm: the store is a prewarm, not a renewal.
    *
-   * @param loader the warmable loader; it is invoked with the physical key
-   * @return a completed-stage carrying the terminal outcome
+   * @param loader the warmable loader; it is invoked with the business key
+   * @return a {@link CompletionStage} carrying the terminal outcome
+   * @throws NullPointerException when {@code loader} is {@code null}
    */
   CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader);
 
   /**
-   * Load a missing entry through a caller-supplied loader and store it under explicit TTLs. This is
-   * the form a dynamic-TTL namespace needs: its namespace contract has no static lifetime, so the
-   * caller supplies the one it knows from the invocation that produced the value.
+   * Load a missing entry through a caller-supplied supplier and store it under the key's static TTL
+   * — the key-free form of {@link #prewarm(CacheLoader)}.
    *
-   * <p>The durations use the resolved vocabulary, not the declaration one: the hard TTL must be
-   * positive (or {@link Long#MAX_VALUE} for permanent) and the soft TTL is {@code 0} (disabled) or
-   * positive. Both are validated before the load is submitted, so an invalid argument fails without
-   * querying the source.
+   * <p>A loader is handed the business key and a supplier is not, which is the whole difference: a
+   * handler that closed over the argument it already had does not need the key again, and the lambda
+   * it writes should not carry an argument it never reads.
    *
-   * <p>Like {@link #prewarm()}, it never arms keep-warm: the store is a prewarm, not a renewal.
+   * <p>The supplier must be safe to call without the original invocation (no request-scoped state)
+   * and must not block the dispatcher thread. Like every prewarm it never arms keep-warm.
    *
-   * @param loader    the warmable loader; it is invoked with the physical key
-   * @param hardTtlMs the hard lifetime to store the prewarmed value with (positive)
-   * @param softTtlMs the soft lifetime to store it with ({@code 0} disables the soft window)
-   * @return a completed-stage carrying the terminal outcome
-   * @throws IllegalArgumentException when {@code hardTtlMs} is not a resolved hard duration or
-   *                                  {@code softTtlMs} is negative or unencodable
+   * @param loader the warmable supplier, invoked with no argument
+   * @return a {@link CompletionStage} carrying the terminal outcome
+   * @throws NullPointerException when {@code loader} is {@code null}
    */
-  CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, long hardTtlMs, long softTtlMs);
+  default CompletionStage<WarmOutcome> prewarm(Supplier<?> loader) {
+    Objects.requireNonNull(loader, "loader");
+    return prewarm(ignored -> loader.get());
+  }
 
   /**
-   * Reload the resident entry through the namespace's loader and re-arm both of its declared
-   * lifetimes, immediately instead of waiting for the renewal scheduler.
+   * Load a missing entry through a caller-supplied supplier and store it under explicit durations —
+   * the key-free form of {@link #prewarm(CacheLoader, Duration, Duration)}.
    *
-   * @return a completed-stage carrying the terminal outcome ({@link WarmOutcome#ABSENT_OR_EXPIRED}
+   * <p>The form a handler uses when the value's lifetime comes from the call rather than a prefix
+   * rule, and the supplier has no argument to read.
+   *
+   * @param loader  the warmable supplier, invoked with no argument
+   * @param hardTtl the hard lifetime to store the prewarmed value with, at least 1 millisecond
+   * @param softTtl the soft window, or {@code null} to disable it
+   * @return a {@link CompletionStage} carrying the terminal outcome
+   * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
+   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond or above the
+   *                                  encodable maximum, or {@code softTtl} is non-null and
+   *                                  below 1 millisecond
+   */
+  default CompletionStage<WarmOutcome> prewarm(Supplier<?> loader, Duration hardTtl, @Nullable Duration softTtl) {
+    Objects.requireNonNull(loader, "loader");
+    return prewarm(ignored -> loader.get(), hardTtl, softTtl);
+  }
+
+  /**
+   * Load a missing entry through a caller-supplied loader and store it under explicit durations.
+   *
+   * <p>The form a handler uses when the value's lifetime comes from the call rather than a prefix
+   * rule.
+   *
+   * <p><b>Durations, not millisecond sentinels.</b> This is the only explicit-lifetime prewarm, and
+   * it speaks one vocabulary: a {@link Duration} for each window, {@code null} for "no soft window",
+   * and no argument for "inherit" — never a resolved millisecond sentinel, which reads as a
+   * declaration in the option records ({@code -1} = disabled) and as a duration elsewhere
+   * ({@code 0} = disabled).
+   *
+   * <p>Both durations are validated before the load is submitted, so an invalid argument fails
+   * without querying the source. Like {@link #prewarm()}, it never arms keep-warm: the store is a
+   * prewarm, not a renewal.
+   *
+   * @param loader  the warmable loader; it is invoked with the business key
+   * @param hardTtl the hard lifetime to store the prewarmed value with, at least 1 millisecond
+   * @param softTtl the soft window, or {@code null} to disable it
+   * @return a {@link CompletionStage} carrying the terminal outcome
+   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond or above the
+   *                                  encodable maximum, or {@code softTtl} is non-null and below
+   *                                  1 millisecond
+   * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
+   */
+  CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, Duration hardTtl, @Nullable Duration softTtl);
+
+  /**
+   * Reload the resident entry through the key's loader and re-arm both of its declared lifetimes,
+   * immediately instead of waiting for the renewal scheduler.
+   *
+   * @return a {@link CompletionStage} carrying the terminal outcome ({@link WarmOutcome#ABSENT_OR_EXPIRED}
    *         when nothing is resident)
    */
   CompletionStage<WarmOutcome> renew();
 
   /**
    * Reload the resident entry through {@code loader} and re-arm both of its declared lifetimes. The
-   * loader receives the physical key, exactly as {@link #prewarm(CacheLoader)} documents.
+   * loader receives the business key, exactly as {@link #prewarm(CacheLoader)} documents.
    *
    * @param loader the loader to reload through
-   * @return a completed-stage carrying the terminal outcome
+   * @return a {@link CompletionStage} carrying the terminal outcome
+   * @throws NullPointerException when {@code loader} is {@code null}
    */
   CompletionStage<WarmOutcome> renew(CacheLoader<String, ?> loader);
 
   /**
-   * Arm this key's local renewal when it is resident, the namespace has a loader, and its
+   * Reload the resident entry through a caller-supplied supplier and re-arm both of its declared
+   * lifetimes — the key-free form of {@link #renew(CacheLoader)}.
+   *
+   * <p>The supplier must be safe to call without the original invocation and must not block the
+   * dispatcher thread.
+   *
+   * @param loader the loader to reload through, invoked with no argument
+   * @return a {@link CompletionStage} carrying the terminal outcome
+   * @throws NullPointerException when {@code loader} is {@code null}
+   */
+  default CompletionStage<WarmOutcome> renew(Supplier<?> loader) {
+    Objects.requireNonNull(loader, "loader");
+    return renew(ignored -> loader.get());
+  }
+
+  /**
+   * Arm this key's local renewal when it is resident, the key resolves to a loader, and its
    * keep-warm trigger accepts the key. Arming spends no load and records no access: it only
    * schedules the renewal that will later reload the value before its deadline.
    *
@@ -295,32 +378,79 @@ public interface HotKeyContext {
    * call returns {@code true} without resetting the renewal deadline.
    *
    * @return {@code true} when a renewal task is armed for the key after the call; {@code false} when
-   *         the key is not resident, the namespace declares no loader, its keep-warm trigger is
-   *         absent or does not accept the key at this moment, the global warming switch is off, or
-   *         the task budget is exhausted
+   *         the key is not resident, resolves to no loader, its keep-warm trigger does not accept the
+   *         key at this moment, the global warming switch is off, or the task budget is exhausted
    */
   boolean armKeepWarm();
 
   /**
-   * Drop this key's scheduled renewal when the namespace's keep-warm trigger no longer accepts it.
-   * A key that is still locally hot, or still covered by a live cluster lease the trigger accepts,
-   * keeps its task.
+   * Make the key resident — loading it when absent — and arm its local renewal, as one action.
    *
-   * <p>The judgment is the framework's, not the caller's: it resolves the namespace policy and
-   * re-probes only the heat sources that policy opted into. The cancellation is one-shot — the next
-   * read, write or admission that satisfies the trigger arms a fresh task — so this is not a way to
+   * <p><b>Not what the default handler does.</b> {@link HotKeyHandler#onHot} keeps the two apart on
+   * purpose: a prewarm never arms a renewal, because arming a key nobody reads spends the renewal
+   * budget on it, and the read path arms the entry when it is actually read. This combinator is for
+   * a handler that has already decided a loaded key must stay warm, not a replacement for the
+   * default's split.
+   *
+   * <p><b>A resident key is armed without a prewarm attempt.</b> Residency is checked first, so a
+   * live entry answers {@link WarmOutcome#ALREADY_RESIDENT} and is armed on the spot. Composing the
+   * two calls the other way round — always {@code prewarm()} first — is not equivalent: the prewarm
+   * gates run <em>before</em> its residency probe, so a key whose policy declares
+   * {@code prewarm = OFF} answers {@code TRIGGER_REJECTED} even though it is already resident and
+   * its renewal is exactly what the caller wants. "Do not cold-warm, but keep what is hot alive" is
+   * a supported declaration ({@code prewarm = OFF, keepWarm = ANY}), and the resident branch must
+   * honor it.
+   *
+   * <p>Arming is skipped only when the key is still absent after the attempt: every outcome that is
+   * not {@link WarmOutcome#isResident()} left the table as it was, so there is nothing to renew and
+   * the caller does not have to re-derive the framework's gates.
+   *
+   * <p><b>The outcome describes the key, not the warm switch.</b> A resident key answers
+   * {@code ALREADY_RESIDENT} even when {@code zeta.local.warm.enabled} is false: nothing was loaded
+   * because nothing needed loading, and the refused arming is {@link #armKeepWarm()}'s own
+   * {@code false}, not a load outcome. A handler that must distinguish "warming is off" calls
+   * {@link #prewarm()} itself.
+   *
+   * <p>The resident branch runs entirely on the calling thread; the load branch arms on whichever
+   * thread completed the load, where {@link #armKeepWarm()} is safe.
+   *
+   * @return a {@link CompletionStage} carrying the warm outcome and whether a renewal is armed afterwards
+   */
+  default CompletionStage<WarmArmOutcome> prewarmAndArmKeepWarm() {
+    if (hasLiveEntry()) {
+      return CompletableFuture.completedStage(new WarmArmOutcome(WarmOutcome.ALREADY_RESIDENT, armKeepWarm()));
+    }
+    return prewarm().thenApply(outcome -> new WarmArmOutcome(outcome, outcome.isResident() && armKeepWarm()));
+  }
+
+  /**
+   * Drop this key's scheduled renewal when its keep-warm trigger no longer accepts it. A key that is
+   * still locally hot, or still covered by a live cluster lease the trigger accepts, keeps its task.
+   *
+   * <p>The judgment is the framework's, not the caller's: it resolves the key's policy and re-probes
+   * only the heat sources that policy opted into. The cancellation is one-shot — the next read,
+   * write or admission that satisfies the trigger arms a fresh task — so this is not a way to
    * disable renewal for a key; that is {@code keepWarm = OFF} or the runtime warm switch.
    */
   void cancelKeepWarmIfCold();
 
   /**
-   * A key's effective warming policy, projected for a handler.
+   * Combined result of {@link #prewarmAndArmKeepWarm()}: the warm outcome plus whether a renewal
+   * cycle is armed for the key afterwards.
    *
-   * @param ttl         the resolved TTL contract (static values, possibly marked dynamic)
-   * @param prewarm     the effective prewarm trigger
-   * @param keepWarm    the effective keep-warm trigger
-   * @param hasLoader   whether the namespace declares a background loader
-   * @param warmEnabled whether the global warm switch is on
+   * <p><b>Why two facts.</b> Loading a key and arming its renewal are separate policy decisions: the
+   * load can succeed (or find an existing resident) while arming is refused because {@code keepWarm}
+   * does not accept the key, {@code zeta.local.warm.enabled} is false, the renewal budget is full,
+   * or no scheduler is wired. Reporting both fields keeps {@code ALREADY_RESIDENT} with an armed
+   * renewal distinct from {@code ALREADY_RESIDENT} with nothing armed.
+   *
+   * @param outcome       the warm attempt's terminal outcome (never {@code null})
+   * @param keepWarmArmed whether a renewal task is armed for the key after the call
    */
-  record Policy(TtlContract ttl, HeatTrigger prewarm, HeatTrigger keepWarm, boolean hasLoader, boolean warmEnabled) {}
+  record WarmArmOutcome(WarmOutcome outcome, boolean keepWarmArmed) {
+    /** Validates that {@code outcome} is non-null. */
+    public WarmArmOutcome {
+      Objects.requireNonNull(outcome, "outcome");
+    }
+  }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 Hyshmily. All Rights Reserved.
+ * Copyright 2026 Hy. All RReserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -30,9 +30,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests for the {@link Zeta.DetectorAdmin} view (pure queries) and the
+ * Tests for the {@link Zeta.Detector} view (pure queries) and the
  * {@link Zeta#tag} feed family: app-mode parity and Worker-only-mode
- * degradation (tag/isLocalHotKey throw, pure queries answer empty).
+ * degradation (tag/isLocalHot throw, pure queries answer empty).
  */
 class DetectorAdminTest {
 
@@ -46,13 +46,13 @@ class DetectorAdminTest {
     hotKeyCache = mock(HotKeyCache.class);
     appDetector = mock(TopK.class);
     heatView = mock(HeatView.class);
-    zeta = new DefaultZeta(hotKeyCache, appDetector, null, null, null, heatView);
+    zeta = new DefaultZeta(hotKeyCache, appDetector, null, null, heatView);
   }
 
   @Test
-  void detector_isLocalHotKey_shouldDelegateToHeatView() {
+  void detector_isLocalHot_shouldDelegateToHeatView() {
     when(heatView.isLocalHot("key1")).thenReturn(true);
-    assertThat(zeta.detector().isLocalHotKey("key1")).isTrue();
+    assertThat(zeta.detector().isLocalHot("key1")).isTrue();
     verify(heatView).isLocalHot("key1");
   }
 
@@ -70,7 +70,7 @@ class DetectorAdminTest {
 
   @Test
   void detector_localTopKeys_shouldRejectANegativeLimitInEveryMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
 
     assertThatThrownBy(() -> workerOnly.detector().localTopKeys(-1)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> zeta.detector().localTopKeys(-1)).isInstanceOf(IllegalArgumentException.class);
@@ -79,7 +79,7 @@ class DetectorAdminTest {
 
   @Test
   void detector_localTopKeys_zero_shouldAnswerEmptyInEveryMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
 
     assertThat(zeta.detector().localTopKeys(0)).isEmpty();
     assertThat(workerOnly.detector().localTopKeys(0)).isEmpty();
@@ -88,14 +88,14 @@ class DetectorAdminTest {
 
   @Test
   void workerOnly_detectorFeeds_shouldThrow() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.tag("k", Zeta.TagMode.DETECT_ONLY)).isInstanceOf(ZetaModeException.class);
-    assertThatThrownBy(() -> workerOnly.detector().isLocalHotKey("k")).isInstanceOf(ZetaModeException.class);
+    assertThatThrownBy(() -> workerOnly.detector().isLocalHot("k")).isInstanceOf(ZetaModeException.class);
   }
 
   @Test
   void workerOnly_detectorQueries_shouldAnswerEmpty() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThat(workerOnly.detector().localTopKeys(5)).isEmpty();
   }
 }

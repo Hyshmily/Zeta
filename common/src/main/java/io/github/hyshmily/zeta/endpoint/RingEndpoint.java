@@ -42,8 +42,8 @@ import org.springframework.util.StringUtils;
  * on {@code spring-web}. A JMX-only application therefore loads this class without
  * {@code NoClassDefFoundError} and simply does not expose it over JMX.
  *
- * <p>Runs on the management plane (port, exposure, and roles honored via the
- * standard {@code management.*} configuration), unlike a plain MVC controller.
+ * <p>Runs on the management plane (port and exposure configured via {@code management.*}; access
+ * control configured via Spring Security), unlike a plain MVC controller.
  *
  * <p>Both operations reconcile the ring from the wired health view before answering;
  * without one they report the current published snapshot (design decisions: topology).
@@ -53,8 +53,9 @@ import org.springframework.util.StringUtils;
  *
  * <p><b>Security:</b> This endpoint exposes cluster topology (live node addresses)
  * and per-key routing information. Protect it via Spring Security
- * (e.g. {@code management.endpoint.hotkeyring.roles=ADMIN}) to prevent
- * internal infrastructure discovery in production environments.
+ * ({@code SecurityFilterChain} with {@code EndpointRequest.to("hotkeyring")}) or a separate
+ * management port ({@code management.server.port}) to prevent internal infrastructure discovery in
+ * production environments.
  */
 @Internal
 @WebEndpoint(id = "hotkeyring")

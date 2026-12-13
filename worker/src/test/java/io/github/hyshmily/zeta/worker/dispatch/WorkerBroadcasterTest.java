@@ -525,9 +525,9 @@ class WorkerBroadcasterTest {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(4L);
 
-    assertThat(
-      broadcaster.settleIfTerminal("k", DecisionKind.COOL, 5L, Long.MAX_VALUE, () -> true)
-    ).isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
+    assertThat(broadcaster.settleIfTerminal("k", DecisionKind.COOL, 5L, Long.MAX_VALUE, () -> true)).isEqualTo(
+      WorkerBroadcaster.Delivery.ELIDED
+    );
 
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(5L);
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
@@ -545,9 +545,7 @@ class WorkerBroadcasterTest {
   void aLostClaimSettlesNothing() {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
-    assertThat(
-      broadcaster.settleIfTerminal("k", DecisionKind.COOL, 5L, Long.MAX_VALUE, () -> false)
-    ).isNull();
+    assertThat(broadcaster.settleIfTerminal("k", DecisionKind.COOL, 5L, Long.MAX_VALUE, () -> false)).isNull();
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(4L);
     assertThat(sink.sent()).hasSize(1);
   }
@@ -561,8 +559,9 @@ class WorkerBroadcasterTest {
       broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", counted, 30_000L, 65_536L);
 
       assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, 0L)).isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
-      assertThat(broadcaster.settleIfTerminal("j", DecisionKind.COOL, 1L, 0L, () -> true))
-        .isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
+      assertThat(broadcaster.settleIfTerminal("j", DecisionKind.COOL, 1L, 0L, () -> true)).isEqualTo(
+        WorkerBroadcaster.Delivery.EXPIRED
+      );
 
       assertThat(
         registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED).tag("type", "hot").counter().count()

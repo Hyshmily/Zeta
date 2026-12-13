@@ -15,15 +15,13 @@
  */
 package io.github.hyshmily.zeta.annotation;
 
-import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.github.hyshmily.zeta.annotation.AnnotatedWarmLoaderBinder.WarmSpec;
 import io.github.hyshmily.zeta.annotation.support.*;
+import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
-import io.github.hyshmily.zeta.policy.HeatTrigger;
-import io.github.hyshmily.zeta.policy.KeyFormat;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
+import io.github.hyshmily.zeta.policy.KeyPattern;
 import io.github.hyshmily.zeta.util.Merge;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.GenericArrayType;
@@ -34,7 +32,6 @@ import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Supplier;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.springframework.aop.support.AopUtils;
@@ -55,8 +52,9 @@ import org.springframework.util.ReflectionUtils;
  * Resolves an annotated method group into the single {@link CachePlan} executed by the cache
  * interceptor.
  *
- * <p>Resolution serves as the fail-fast boundary: a blank namespace, a {@code void}/{@code Void}
- * return type, conflicting verbs, an unparsable SpEL expression, an unknown variable, or a pre-body
+ * <p>Resolution serves as the fail-fast boundary: a missing or blank key expression, a {@code
+ * void}/{@code Void} return type, conflicting verbs, an invalidate declaration that names both a key
+ * and a prefix (or neither), an unparsable SpEL expression, an unknown variable, or a pre-body
  * {@code #result} reference fails bean creation rather than waiting for the first request.
  * Annotation lookup reads each method's or type's own {@code DIRECT} declarations through Spring's
  * {@link MergedAnnotations}, so composed annotations and {@code @AliasFor} overrides resolve
@@ -65,14 +63,15 @@ import org.springframework.util.ReflectionUtils;
  * <p>The first query against a class resolves every candidate method once; subsequent lookups are
  * served from an immutable per-class table.
  *
- * <p><b>Two-phase initialization.</b> This resolver is constructed while the auto-proxy advisor is
- * built, before {@code BeanPostProcessor} registration completes. It therefore accepts the
- * namespace contract registry and key-format registry as lazy suppliers to avoid eagerly
- * instantiating the cache engine or user beans ahead of post-processing.
+ * <p><b>Warming policy lives outside the plan.</b> A plan describes foreground caching, and a
+ * {@link ZetaCached#warmPattern()} declaration records the method as a self-warming loader for
+ * {@link AnnotatedWarmLoader}. Prewarm triggers, renewal and static pattern TTLs belong to
+ * {@code ZetaWarmConfigurer} and the YAML overrides, because a SpEL key such as {@code "'u:' + #id"}
+ * has no pattern the annotation layer can infer on its own.
  *
- * <p><b>Warm specs.</b> A method declaring {@code selfWarmLoader = true} contributes a
- * {@link WarmSpec} keyed by physical namespace. Two distinct methods claiming the same namespace
- * fail resolution so no ambiguous loader is ever published.
+ * <p><b>Two-phase initialization.</b> This resolver is constructed while the auto-proxy advisor is
+ * built, before {@code BeanPostProcessor} registration completes, so it takes nothing but the bean
+ * factory: no registry and no engine is instantiated ahead of post-processing.
  */
 public final class PlanResolver {
 
@@ -85,34 +84,17 @@ public final class PlanResolver {
     ZetaInvalidates.class
   );
 
-  /** Embedded-value resolution for {@code ${...}} in {@code cache} and TTL attributes. */
-  private final @Nullable ConfigurableBeanFactory beanFactory;
-
-  /** Late-bound plan-time key-format registry consulted by the first resolved plan. */
-  private final Supplier<@Nullable NamespaceKeys> keysSupplier;
-
-  /** Late-bound namespace contract registry consulted by the first plan publishing a contract. */
-  private final Supplier<@Nullable NamespacePolicyRegistry> contractsSupplier;
-
-  /** Whether {@link #contracts} has been resolved; written under {@code this}. */
-  private volatile boolean contractsResolved;
-
-  /** Resolved key-format registry, falling back to a TYPED-only instance when absent. */
-  private volatile @Nullable NamespaceKeys keys;
-
-  /** Resolved contract registry, or {@code null} if the supplier yielded none. */
-  private volatile @Nullable NamespacePolicyRegistry contracts;
-
   /**
    * SpEL parser in {@link SpelCompilerMode#MIXED} mode, bound to the bean factory's class loader
    * (or the default class loader when none is configured).
    */
   private final SpelExpressionParser parser;
 
+  /** Embedded-value resolution for {@code ${...}} in TTL attributes and {@code warmPattern}. */
+  private final @Nullable ConfigurableBeanFactory beanFactory;
+
   /** Reflection caches shared across evaluation phases and scoped to this resolver's lifecycle. */
   private final ZetaEvaluationContext.ExpressionSupport expressionSupport;
-
-  private final ParameterNameDiscoverer parameterNameDiscoverer = new DefaultParameterNameDiscoverer();
 
   /**
    * Single-flight locks, one per receiver class currently being scanned. An entry exists only while
@@ -121,10 +103,20 @@ public final class PlanResolver {
   private final Map<Class<?>, Object> scanLocks = new ConcurrentHashMap<>();
 
   /**
+   * Self-warming read declarations keyed by pattern, collected while beans are proxied and bound by
+   * {@code AnnotatedWarmLoader} once every singleton exists. A {@link ConcurrentHashMap} because two
+   * beans may be proxied concurrently; keying by the pattern is what makes "one loader per pattern"
+   * a data-structure fact rather than a rule someone has to remember.
+   */
+  private final Map<String, WarmSpec> warmSpecs = new ConcurrentHashMap<>();
+
+  /**
    * Per-target-class plan tables. Scoped to this resolver rather than a static {@link ClassValue}
    * so cached plans and compiled SpEL do not pin application class loaders across restarts.
    */
   private final Map<Class<?>, PlanTable> classPlans = new ConcurrentHashMap<>();
+
+  private final ParameterNameDiscoverer parameterNameDiscoverer = new DefaultParameterNameDiscoverer();
 
   /**
    * Reflective target methods keyed by {@code (plan method, target class)}. A proxy or repository
@@ -133,54 +125,14 @@ public final class PlanResolver {
    */
   private final Map<MethodTargetKey, Optional<InvocableMethod>> invocableMethods = new ConcurrentHashMap<>();
 
-  /** Warmed methods keyed by physical namespace prefix, also acting as the warm-state monitor. */
-  private final Map<String, WarmSpec> warmSpecs = new LinkedHashMap<>();
-
   /**
-   * Every read method seen in each PLAIN namespace, used to reject a self-warming loader that would
-   * decode keys produced by a sibling method.
-   *
-   * <p>A set, not one representative: keeping only the first method of a namespace made the check
-   * asymmetric — a later subclass override that binds a loader was compared against that one
-   * method and released, silently hiding a second, genuinely conflicting reader.
-   */
-  @GuardedBy("warmSpecs")
-  private final Map<String, Set<Method>> plainReads = new HashMap<>();
-
-  /** The self-warming method of each PLAIN namespace. */
-  @GuardedBy("warmSpecs")
-  private final Map<String, Method> plainWarmOwners = new HashMap<>();
-
-  /**
-   * Creates a standalone resolver with no namespace registries: plans are built and validated, no
-   * contracts are published, and every namespace uses {@link KeyFormat#TYPED}.
+   * Creates a resolver over the bean factory that backs {@code ${...}} placeholders.
    *
    * @param beanFactory the bean factory backing {@code ${...}} placeholders when it is a
    *                    {@link ConfigurableBeanFactory}; may be {@code null} to disable them
    * @throws IllegalStateException if no class loader is available for SpEL
    */
   public PlanResolver(@Nullable BeanFactory beanFactory) {
-    this(beanFactory, () -> null, () -> null);
-  }
-
-  /**
-   * Creates a plan resolver with lazy namespace registries.
-   *
-   * @param beanFactory the bean factory backing {@code ${...}} placeholders when it is a
-   *                    {@link ConfigurableBeanFactory}; may be {@code null} to disable them
-   * @param contracts   supplier returning the registry for namespace TTL and warming contracts, or
-   *                    supplying {@code null} to disable contract publication
-   * @param keys        supplier returning the plan-time key-format registry, or supplying
-   *                    {@code null} for a {@link KeyFormat#TYPED}-only resolver
-   * @throws IllegalStateException if no class loader is available for SpEL
-   */
-  public PlanResolver(
-    @Nullable BeanFactory beanFactory,
-    Supplier<@Nullable NamespacePolicyRegistry> contracts,
-    Supplier<@Nullable NamespaceKeys> keys
-  ) {
-    this.contractsSupplier = contracts;
-    this.keysSupplier = keys;
     this.beanFactory = beanFactory instanceof ConfigurableBeanFactory configurable ? configurable : null;
     ClassLoader classLoader = resolveClassLoader(this.beanFactory);
     this.parser = new SpelExpressionParser(new SpelParserConfiguration(SpelCompilerMode.MIXED, classLoader));
@@ -280,14 +232,12 @@ public final class PlanResolver {
   }
 
   /**
-   * Returns an immutable snapshot of all {@link WarmSpec} entries collected during plan resolution.
+   * Every self-warming read declaration collected so far, one per pattern.
    *
-   * @return an immutable collection of collected warm specifications
+   * @return the validated warm specifications
    */
-  Collection<WarmSpec> warmSpecs() {
-    synchronized (warmSpecs) {
-      return List.copyOf(warmSpecs.values());
-    }
+  List<WarmSpec> warmSpecs() {
+    return List.copyOf(warmSpecs.values());
   }
 
   /**
@@ -370,8 +320,8 @@ public final class PlanResolver {
    * lock.
    *
    * <p>Two threads that miss the table at the same time would otherwise both walk the interface
-   * graph, both compile every expression and both publish the same warm specs and key-format
-   * declarations — duplicated startup work, and a second scan racing the first one's publication.
+   * graph and both compile every expression — duplicated startup work, and a second scan racing the
+   * first one's publication.
    * The lock is dropped as soon as the table is published, so it lives only as long as the scan it
    * guards.
    */
@@ -382,7 +332,7 @@ public final class PlanResolver {
         if (scanLocks.get(receiverClass) != lock) {
           // Another scan finished and dropped this lock while this thread was waiting for it, so a
           // second lock now owns the class. Publishing here would scan the same class twice and
-          // race the first scan's warm-spec and key-format publication.
+          // race the first scan's publication.
           PlanTable existing = classPlans.get(receiverClass);
           if (existing != null) {
             return existing;
@@ -420,8 +370,8 @@ public final class PlanResolver {
    * interfaces are excluded by {@link ProxySupport#isInfrastructure(Class)}; a business interface
    * that another business interface already extends is excluded too, because
    * {@link #collectScanClasses} reaches it through the interface graph — Spring Data publishes
-   * {@code UserRepository} next to the {@code Repository} marker it extends, and counting both left
-   * the proxy with no single view.
+   * {@code UserRepository} next to the {@code Repository} marker it extends, and counting both
+   * would leave the proxy with no single view.
    *
    * <p>One root reuses that interface's table, so the proxy lookup and the interface lookup answer
    * with one plan instance and every expression is compiled once. Only a proxy that genuinely
@@ -470,11 +420,8 @@ public final class PlanResolver {
 
   /**
    * Scans one or more root types together, building one {@link CachePlan} per logical method
-   * signature group and publishing any validated {@link WarmSpec} declarations.
-   *
-   * <p>Orchestration delegates to {@link #collectScanClasses}, {@link #groupViewsBySignature},
-   * {@link #buildPlansForGroups} and {@link #commitScanState}, which publishes the warm specs and
-   * the namespace contracts together.
+   * signature group and recording any validated {@code warmPattern} specifications atomically once
+   * the whole scan succeeds.
    */
   private Map<Method, CachePlan> scanRoots(Set<Class<?>> roots) {
     Set<Class<?>> classes = collectScanClasses(roots);
@@ -484,11 +431,7 @@ public final class PlanResolver {
       return Map.of();
     }
     ViewGroups groups = groupViewsBySignature(classes, roots);
-    BuiltPlans built = buildPlansForGroups(roots, groups);
-    // Nothing is published until every group in this scan has validated: when a later method fails,
-    // an earlier method's TTL or trigger declaration must not survive in the registry.
-    commitScanState(built.warmed(), built.reads(), built.contracts());
-    return Map.copyOf(built.resolved());
+    return buildPlansForGroups(roots, groups);
   }
 
   /**
@@ -570,11 +513,9 @@ public final class PlanResolver {
    * <p>The verb is resolved before any expression is compiled: most scanned methods carry no cache
    * annotation, and a hierarchy scan per unannotated method would otherwise dominate startup.
    */
-  private BuiltPlans buildPlansForGroups(Set<Class<?>> roots, ViewGroups groups) {
-    List<WarmSpec> warmed = new ArrayList<>();
-    List<ReadDeclaration> reads = new ArrayList<>();
+  private Map<Method, CachePlan> buildPlansForGroups(Set<Class<?>> roots, ViewGroups groups) {
     Map<Method, CachePlan> resolved = new HashMap<>();
-    List<PendingContract> contracts = new ArrayList<>();
+    List<WarmSpec> collectedWarm = new ArrayList<>();
     for (Map.Entry<MethodSignature, Set<Method>> entry : groups.viewsBySignature().entrySet()) {
       Method specific = Objects.requireNonNull(
         groups.specificBySignature().get(entry.getKey()),
@@ -587,13 +528,93 @@ public final class PlanResolver {
       }
 
       Class<?> beanClass = selectBeanClass(roots, specific);
-      CachePlan plan = buildPlan(verb, specific, views, beanClass, warmed, reads, contracts);
+      CachePlan plan = buildPlan(verb, specific, views, beanClass, collectedWarm);
       resolved.put(specific, plan);
       for (Method view : views) {
         resolved.put(view, plan);
       }
     }
-    return new BuiltPlans(resolved, warmed, contracts, reads);
+    publishWarmSpecs(collectedWarm);
+    return Map.copyOf(resolved);
+  }
+
+  /**
+   * Publishes every validated warm specification of one scanned class atomically, upgrading an
+   * abstract/interface view when its concrete implementation is scanned and rolling back every
+   * change if a later pattern collides with another declaration.
+   */
+  private void publishWarmSpecs(List<WarmSpec> collected) {
+    if (collected.isEmpty()) {
+      return;
+    }
+    List<WarmRollback> rollback = new ArrayList<>(collected.size());
+    try {
+      for (WarmSpec candidate : collected) {
+        String key = candidate.pattern().raw();
+        warmSpecs.compute(key, (ignored, existing) -> {
+          if (existing == null) {
+            rollback.add(new WarmRollback(key, null, candidate));
+            return candidate;
+          }
+          if (!sameWarmDeclaration(existing, candidate)) {
+            throw new IllegalStateException(
+              "@ZetaCached(warmPattern = \"" +
+                key +
+                "\") is declared by both " +
+                existing.plan().specific() +
+                " and " +
+                candidate.plan().specific() +
+                "; keep one loader per pattern"
+            );
+          }
+          if (
+            existing.beanClass() != candidate.beanClass() &&
+            existing.beanClass().isAssignableFrom(candidate.beanClass())
+          ) {
+            rollback.add(new WarmRollback(key, existing, candidate));
+            return candidate;
+          }
+          return existing;
+        });
+      }
+    } catch (RuntimeException failure) {
+      for (int i = rollback.size() - 1; i >= 0; i--) {
+        WarmRollback entry = rollback.get(i);
+        WarmSpec previous = entry.previous();
+        if (previous == null) {
+          warmSpecs.remove(entry.key(), entry.applied());
+        } else {
+          warmSpecs.replace(entry.key(), entry.applied(), previous);
+        }
+      }
+      throw failure;
+    }
+  }
+
+  /**
+   * Whether two warm specifications describe the same logical method on one bean (for example, an
+   * interface or abstract supertype view and its implementing bean class scanned separately). Two
+   * distinct concrete classes — including a concrete parent and its concrete subclass — answer
+   * {@code false} so two beans cannot silently claim one pattern regardless of scan order.
+   */
+  private static boolean sameWarmDeclaration(WarmSpec first, WarmSpec second) {
+    Class<?> firstBean = first.beanClass();
+    Class<?> secondBean = second.beanClass();
+    if (firstBean == secondBean) {
+      return first.plan().specific().equals(second.plan().specific());
+    }
+    boolean bothConcrete =
+      !Modifier.isAbstract(firstBean.getModifiers()) && !Modifier.isAbstract(secondBean.getModifiers());
+    if (bothConcrete) {
+      return false;
+    }
+    if (firstBean.isAssignableFrom(secondBean)) {
+      return sameMethod(first.plan().specific(), second.plan().specific(), secondBean);
+    }
+    if (secondBean.isAssignableFrom(firstBean)) {
+      return sameMethod(first.plan().specific(), second.plan().specific(), firstBean);
+    }
+    return false;
   }
 
   private CachePlan buildPlan(
@@ -601,159 +622,26 @@ public final class PlanResolver {
     Method specific,
     Set<Method> views,
     Class<?> beanClass,
-    List<WarmSpec> warmed,
-    List<ReadDeclaration> reads,
-    List<PendingContract> contracts
+    List<WarmSpec> collectedWarm
   ) {
     String[] parameterNames = parameterNames(verb.view(), specific, views);
     ParameterBindings bindings = ParameterBindings.of(beanClass, specific, parameterNames);
     MethodResolution resolution = new MethodResolution(specific, beanClass, bindings);
 
-    Object declaration = verb.declaration();
-    if (declaration instanceof ZetaCached read) {
-      return resolution.readPlan(read, warmed, reads, contracts);
+    ZetaCached read = verb.read();
+    if (read != null) {
+      return resolution.readPlan(read, collectedWarm);
     }
-    if (declaration instanceof ZetaPut write) {
-      return resolution.writePlan(write);
+    ZetaPut write = verb.write();
+    if (write != null) {
+      return resolution.writePlan(write, verb.invalidates());
     }
-    @SuppressWarnings("unchecked")
-    List<ZetaInvalidate> annotations = (List<ZetaInvalidate>) declaration;
-    List<CachePlan.Invalidate.Operation> operations = new ArrayList<>(annotations.size());
-    for (ZetaInvalidate annotation : annotations) {
-      operations.add(resolution.invalidateOperation(annotation));
-    }
-
-    return CachePlan.Invalidate.of(specific, bindings, operations, returnsOptional(beanClass, specific));
-  }
-
-  /**
-   * Publishes one scan's warm specifications and namespace contracts as one step: the batch is
-   * first validated against itself and the loaders already published, then the contracts are
-   * published under the warm-spec monitor, and only then are the warm specs merged. A commit
-   * failure therefore leaves neither a warm loader nor a contract behind, which is the publication
-   * contract the scan guard promises. The lock order is {@code warmSpecs} →
-   * {@code NamespacePolicyRegistry}; no path takes them in the other order, and the registry lookup
-   * itself runs before any of them.
-   */
-  private void commitScanState(List<WarmSpec> warmed, List<ReadDeclaration> reads, List<PendingContract> contracts) {
-    // Resolved before any monitor is taken: the supplier can ask the bean factory for the engine,
-    // and Spring holds its singleton lock while creating that bean. Taking the PlanResolver or
-    // warm-spec monitor first and then waiting for the factory is the AB-BA pair that stalls
-    // startup, so the registry is looked up on the caller's plain stack.
-    NamespacePolicyRegistry registry = contracts.isEmpty() ? null : contracts();
-    synchronized (warmSpecs) {
-      Map<String, WarmSpec> batch = warmed.isEmpty() ? Map.of() : new LinkedHashMap<>(warmed.size());
-      for (WarmSpec spec : warmed) {
-        String prefix = spec.encoding().physicalPrefix();
-        WarmSpec existing = batch.get(prefix);
-        if (existing == null) {
-          existing = warmSpecs.get(prefix);
-        }
-        if (existing != null && !sameLoader(existing, spec)) {
-          throw new IllegalStateException(
-            "namespace '" +
-              spec.encoding().namespace() +
-              "' declares more than one selfWarmLoader method: " +
-              existing.beanClass().getName() +
-              " (" +
-              existing.specific() +
-              ") and " +
-              spec.beanClass().getName() +
-              " (" +
-              spec.specific() +
-              ")"
-          );
-        }
-        batch.merge(prefix, spec, PlanResolver::moreSpecificWarmSpec);
-      }
-      // PLAIN declarations are validated into staging maps and published only after every check and
-      // the contract registry have succeeded. Writing them inside the validation loop left the
-      // resolver with half a namespace when a later declaration failed, so a follow-up scan (for
-      // example after a failed bean) saw state from a scan that never completed and reported
-      // conflicts against declarations the application never got.
-      Map<String, Method> stagedPlainWarm = new LinkedHashMap<>();
-      Map<String, Set<Method>> stagedPlainReads = new LinkedHashMap<>();
-      for (ReadDeclaration read : reads) {
-        if (!read.plain()) {
-          continue;
-        }
-        String prefix = read.prefix();
-        Method warmOwner = stagedPlainWarm.get(prefix);
-        if (warmOwner == null) {
-          warmOwner = plainWarmOwners.get(prefix);
-        }
-        // Both maps are consulted so a batch that scans the same namespace twice cannot hide its
-        // own conflict behind the other map's empty slot.
-        Method conflict = null;
-        if (read.warm()) {
-          conflict = firstConflictingRead(plainReads.get(prefix), read.specific(), read.beanClass());
-          if (conflict == null) {
-            conflict = firstConflictingRead(stagedPlainReads.get(prefix), read.specific(), read.beanClass());
-          }
-        } else if (warmOwner != null && !sameMethod(warmOwner, read.specific(), read.beanClass())) {
-          conflict = warmOwner;
-        }
-        if (conflict != null) {
-          throw new IllegalStateException(
-            "PLAIN namespace '" +
-              prefix +
-              "' cannot bind a selfWarmLoader while another @ZetaCached method addresses the same keys: " +
-              conflict +
-              " and " +
-              read.specific() +
-              "; use one warmed read method, TYPED, or a ZetaWarmConfigurer loader"
-          );
-        }
-        if (read.warm()) {
-          stagedPlainWarm.put(prefix, read.specific());
-        }
-        stagedPlainReads.computeIfAbsent(prefix, unused -> new LinkedHashSet<>(2)).add(read.specific());
-      }
-      if (registry != null) {
-        registry.registerAnnotatedNamespaces(toDeclarations(contracts));
-      }
-      plainWarmOwners.putAll(stagedPlainWarm);
-      stagedPlainReads.forEach((prefix, methods) ->
-        plainReads.computeIfAbsent(prefix, unused -> new LinkedHashSet<>(2)).addAll(methods)
-      );
-      batch.forEach((prefix, spec) -> warmSpecs.merge(prefix, spec, PlanResolver::moreSpecificWarmSpec));
-    }
-  }
-
-  /**
-   * The first read method of {@code existing} that is not the same logical method as
-   * {@code specific} when dispatched through {@code beanClass}, or {@code null} when they all are.
-   *
-   * <p>The bean class is what makes an inherited body and an interface view one method; comparing
-   * with an unknown target class rejects a perfectly legal {@code interface Api -> class Impl
-   * extends Base} inheritance as two readers and blocks startup.
-   */
-  private static @Nullable Method firstConflictingRead(
-    @Nullable Set<Method> existing,
-    Method specific,
-    Class<?> beanClass
-  ) {
-    if (existing == null) {
-      return null;
-    }
-    for (Method candidate : existing) {
-      if (!sameMethod(candidate, specific, beanClass)) {
-        return candidate;
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Upgrades a published warm spec to the concrete implementation class when the same namespace is
-   * first seen through an interface view and later through the bean. The loader identity is already
-   * validated by {@link #sameLoader}; only the scanned bean class (used to locate the bean) is
-   * refined.
-   */
-  private static WarmSpec moreSpecificWarmSpec(WarmSpec current, WarmSpec candidate) {
-    return current.beanClass() != candidate.beanClass() && current.beanClass().isAssignableFrom(candidate.beanClass())
-      ? candidate
-      : current;
+    return CachePlan.Invalidate.of(
+      specific,
+      bindings,
+      resolution.invalidateOperations(verb.invalidates()),
+      returnsOptional(beanClass, specific)
+    );
   }
 
   /**
@@ -775,16 +663,21 @@ public final class PlanResolver {
       return null;
     }
 
-    String role = declarations.get(0).role();
+    // One verb family per logical method. A read cannot be combined with a write or a removal, and
+    // a write cannot be combined with a removal-only view — but a write may carry removals, so
+    // "@ZetaPut + @ZetaInvalidate" is one family, not two.
+    Verb.Kind kind = declarations.get(0).kind();
     for (Verb verb : declarations) {
-      if (!verb.role().equals(role)) {
+      if (verb.kind() != kind) {
         throw new IllegalStateException(
           ZETA_CACHED +
-            ", " +
-            ZETA_PUT +
             " and " +
+            ZETA_PUT +
+            " / " +
             ZETA_INVALIDATE +
-            " are mutually exclusive, but " +
+            " are mutually exclusive, and a " +
+            ZETA_PUT +
+            " view cannot be combined with a removal-only view, but " +
             specific +
             " declares conflicting verbs: " +
             declarations.stream().map(Verb::role).distinct().toList()
@@ -830,9 +723,9 @@ public final class PlanResolver {
             " declarations for " +
             specific +
             ": " +
-            winner.declaration() +
+            winner.describe() +
             " vs " +
-            candidate.declaration() +
+            candidate.describe() +
             "; declare one on the implementation method"
         );
       }
@@ -849,10 +742,10 @@ public final class PlanResolver {
       // declared here, and the merged view below can only add to declared annotations.
       return null;
     }
-    MergedAnnotations annotations = directAnnotations(method);
     ZetaPut put = null;
     ZetaCached cached = null;
     List<ZetaInvalidate> invalidates = null;
+    MergedAnnotations annotations = directAnnotations(method);
 
     for (MergedAnnotation<Annotation> merged : annotations) {
       Class<? extends Annotation> type = merged.getType();
@@ -868,22 +761,25 @@ public final class PlanResolver {
       }
     }
 
-    int kindCount = (cached != null ? 1 : 0) + (put != null ? 1 : 0) + (invalidates != null ? 1 : 0);
-    if (kindCount == 0) {
+    List<ZetaInvalidate> removals = invalidates == null ? List.of() : List.copyOf(new LinkedHashSet<>(invalidates));
+    if (cached == null && put == null && removals.isEmpty()) {
       return null;
     }
-    if (kindCount > 1) {
+    if (cached != null && (put != null || !removals.isEmpty())) {
+      // A read produces and stores a value; a write stores a value; a removal deletes one. Storing
+      // and removing under one key expression is not one action, so the read verb stays exclusive.
       throw new IllegalStateException(
-        ZETA_CACHED + ", " + ZETA_PUT + " and " + ZETA_INVALIDATE + " are mutually exclusive on " + method
+        ZETA_CACHED +
+          " and " +
+          ZETA_PUT +
+          " / " +
+          ZETA_INVALIDATE +
+          " are mutually exclusive on " +
+          method +
+          "; declare the read and the write/removal on separate methods"
       );
     }
-    if (cached != null) {
-      return new Verb(method, cached);
-    }
-    if (put != null) {
-      return new Verb(method, put);
-    }
-    return new Verb(method, List.copyOf(new LinkedHashSet<>(invalidates)));
+    return new Verb(method, cached, put, removals);
   }
 
   private static MergedAnnotations directAnnotations(Method method) {
@@ -937,76 +833,6 @@ public final class PlanResolver {
       }
     }
     return null;
-  }
-
-  /**
-   * Lazily resolves the namespace contract registry at most once.
-   *
-   * <p>The supplier runs on the caller's plain stack, never under this resolver's monitor: it asks
-   * the bean factory for the engine, and Spring holds its singleton lock while creating that bean.
-   * Holding the {@link PlanResolver} monitor across that call is one half of the AB-BA pair that
-   * stalls startup, because a scan running inside bean creation takes the same monitor. Only the
-   * publication of the answer is synchronized, so a racing first caller may ask the factory twice
-   * and receives the same singleton.
-   */
-  private @Nullable NamespacePolicyRegistry contracts() {
-    if (contractsResolved) {
-      return contracts;
-    }
-    NamespacePolicyRegistry supplied = contractsSupplier.get();
-    synchronized (this) {
-      if (!contractsResolved) {
-        contracts = supplied;
-        contractsResolved = true;
-      }
-      return contracts;
-    }
-  }
-
-  /**
-   * Lazily resolves the plan-time key-format registry, defaulting to a {@link KeyFormat#TYPED}-only
-   * instance when the supplier returns {@code null}. The supplier runs outside the monitor for the
-   * same reason as {@link #contracts()}; the fallback is published under it, so every scan stages
-   * its declarations into the one registry.
-   */
-  private NamespaceKeys keys() {
-    NamespaceKeys resolved = keys;
-    if (resolved != null) {
-      return resolved;
-    }
-    NamespaceKeys supplied = keysSupplier.get();
-    NamespaceKeys candidate = supplied != null ? supplied : new NamespaceKeys(KeyFormat.TYPED);
-    synchronized (this) {
-      if (keys == null) {
-        keys = candidate;
-      }
-      return Objects.requireNonNull(keys, "the key registry was published under this monitor");
-    }
-  }
-
-  /**
-   * Converts one scan's pending contracts to the registry's declaration shape.
-   *
-   * <p>A contract is constant only when both TTL attributes folded to a constant; a dynamic one has
-   * no static baseline to publish and is marked dynamic so a cold prewarm is refused instead of
-   * guessed.
-   */
-  private static List<NamespacePolicyRegistry.AnnotatedDeclaration> toDeclarations(List<PendingContract> contracts) {
-    List<NamespacePolicyRegistry.AnnotatedDeclaration> declarations = new ArrayList<>(contracts.size());
-    for (PendingContract contract : contracts) {
-      boolean constant = contract.hard().isConstant() && contract.soft().isConstant();
-      declarations.add(
-        new NamespacePolicyRegistry.AnnotatedDeclaration(
-          contract.prefix(),
-          constant ? contract.hard().evaluate(null) : 0L,
-          constant ? contract.soft().evaluate(null) : 0L,
-          !constant,
-          contract.prewarm(),
-          contract.keepWarm()
-        )
-      );
-    }
-    return declarations;
   }
 
   /**
@@ -1207,34 +1033,6 @@ public final class PlanResolver {
     Class<?> candidateClass = candidate.getDeclaringClass();
     Class<?> otherClass = other.getDeclaringClass();
     return candidateClass != otherClass && otherClass.isAssignableFrom(candidateClass);
-  }
-
-  /**
-   * Returns whether two warmed specifications describe one logical loader: the same bean viewed
-   * through an interface and its implementation, or one inherited body reached from two views.
-   *
-   * <p>A bean class here is either a scanned user class or a business interface (a JDK proxy scan
-   * yields the interface); CGLIB proxies are stripped before the scan, so a non-interface bean class
-   * is always the concrete bean class. Only an interface and its implementation are two views of
-   * one bean; a parent and a child concrete class are two beans competing for one loader slot, even
-   * though both may inherit the same annotated method, because the loader invokes one of the two
-   * instances. The methods are compared in the context of the narrower bean class — see
-   * {@link #sameMethod} — because a body inherited from a superclass that implements no view only
-   * resolves there.
-   */
-  private static boolean sameLoader(WarmSpec first, WarmSpec second) {
-    Class<?> firstBean = first.beanClass();
-    Class<?> secondBean = second.beanClass();
-    if (firstBean != secondBean && !firstBean.isInterface() && !secondBean.isInterface()) {
-      return false;
-    }
-    if (!firstBean.isAssignableFrom(secondBean) && !secondBean.isAssignableFrom(firstBean)) {
-      return false;
-    }
-    // The narrower bean class is the type both scans describe, so it is the only context in which
-    // an interface view and an inherited body compare as one method.
-    Class<?> beanClass = firstBean.isAssignableFrom(secondBean) ? secondBean : firstBean;
-    return sameMethod(first.specific(), second.specific(), beanClass);
   }
 
   /**
@@ -1463,52 +1261,18 @@ public final class PlanResolver {
   ) {}
 
   /**
-   * Output of plan construction for one scan: resolved method plans, collected warm specs, the
-   * namespace contracts waiting to be published, and the read methods that PLAIN-namespace
-   * self-warming validation needs.
+   * One validated self-warming read: the pattern it loads for, the argument type a key reproduces,
+   * and the plan whose method performs the load.
    *
-   * @param resolved  map from every view of each cached group to its {@link CachePlan}
-   * @param warmed    list of {@link WarmSpec} entries declared by self-warming read plans
-   * @param contracts list of namespace contracts declared by read plans
-   * @param reads     list of read declarations collected by this scan
+   * @param beanClass    the class the plan table was scanned for, used to locate the unique bean
+   * @param pattern      the pattern this method loads for
+   * @param argumentType the single argument type a key reproduces, or {@code null} for an exact key
+   * @param plan         the resolved read plan
    */
-  private record BuiltPlans(
-    Map<Method, CachePlan> resolved,
-    List<WarmSpec> warmed,
-    List<PendingContract> contracts,
-    List<ReadDeclaration> reads
-  ) {}
+  record WarmSpec(Class<?> beanClass, KeyPattern pattern, @Nullable Class<?> argumentType, CachePlan.Read plan) {}
 
-  /**
-   * One {@code @ZetaCached} method seen by a scan, reduced to the facts the PLAIN-namespace
-   * ambiguity check needs.
-   *
-   * @param prefix    the physical namespace prefix
-   * @param specific  the plan's most-specific method
-   * @param beanClass the bean class that dispatches {@code specific}, the only context in which an
-   *                  inherited body and its interface view compare as one method
-   * @param warm      whether the method binds itself as the namespace loader
-   * @param plain     whether the namespace uses the PLAIN format
-   */
-  private record ReadDeclaration(String prefix, Method specific, Class<?> beanClass, boolean warm, boolean plain) {}
-
-  /**
-   * A namespace contract resolved during one scan, published only after every method in that scan
-   * has validated.
-   *
-   * @param prefix   the physical namespace prefix
-   * @param hard     the resolved hard TTL
-   * @param soft     the resolved soft TTL
-   * @param prewarm  the effective prewarm trigger, or {@code null}
-   * @param keepWarm the effective keep-warm trigger, or {@code null}
-   */
-  private record PendingContract(
-    String prefix,
-    CachePlan.Ttl hard,
-    CachePlan.Ttl soft,
-    @Nullable HeatTrigger prewarm,
-    @Nullable HeatTrigger keepWarm
-  ) {}
+  /** Undo record for {@link #publishWarmSpecs(List)} when a later declaration collides. */
+  private record WarmRollback(String key, @Nullable WarmSpec previous, WarmSpec applied) {}
 
   /**
    * Erased method signature used to fold sibling interface and class declarations into one group.
@@ -1529,31 +1293,79 @@ public final class PlanResolver {
 
   /**
    * A resolved cache verb declaration: the method view that declares it and its annotation
-   * payload — one {@link ZetaCached}, one {@link ZetaPut}, or the deduplicated repeatable
-   * {@link ZetaInvalidate} list.
+   * payload — at most one {@link ZetaCached}, at most one {@link ZetaPut}, and the deduplicated
+   * repeatable {@link ZetaInvalidate} list, which a {@code @ZetaPut} may carry.
+   *
+   * @param view        the method view that declares the verb
+   * @param read        the read declaration, or {@code null}
+   * @param write       the write declaration, or {@code null}
+   * @param invalidates the removals declared on this view; empty when none, and never non-empty
+   *                    beside a {@code read}
    */
-  private record Verb(Method view, Object declaration) {
+  private record Verb(
+    Method view,
+    @Nullable ZetaCached read,
+    @Nullable ZetaPut write,
+    List<ZetaInvalidate> invalidates
+  ) {
+    /** The verb family a view declares. Two views of one method must agree on it. */
+    enum Kind {
+      /** {@code @ZetaCached}: produce and store a value. */
+      READ,
+      /** {@code @ZetaPut}, with or without removals: store a value, then drop what depends on it. */
+      WRITE,
+      /** {@code @ZetaInvalidate} alone: drop entries, store nothing. */
+      REMOVE,
+    }
+
+    Verb {
+      invalidates = List.copyOf(invalidates);
+    }
+
+    Kind kind() {
+      if (read != null) {
+        return Kind.READ;
+      }
+      return write != null ? Kind.WRITE : Kind.REMOVE;
+    }
+
     /** The human-readable annotation role used in diagnostics. */
     String role() {
-      if (declaration instanceof ZetaCached) {
-        return ZETA_CACHED;
-      }
-      return declaration instanceof ZetaPut ? ZETA_PUT : ZETA_INVALIDATE;
+      return switch (kind()) {
+        case READ -> ZETA_CACHED;
+        case WRITE -> invalidates.isEmpty() ? ZETA_PUT : ZETA_PUT + " + " + ZETA_INVALIDATE;
+        case REMOVE -> ZETA_INVALIDATE;
+      };
     }
 
-    /** Whether another verb carries the same role and equal declaration attributes. */
+    /**
+     * The declared annotations of this view, for a conflict message.
+     *
+     * @return the declaration payloads, in a stable order
+     */
+    String describe() {
+      if (read != null) {
+        return read.toString();
+      }
+      if (write != null) {
+        return invalidates.isEmpty() ? write.toString() : write + " + " + invalidates;
+      }
+      return invalidates.toString();
+    }
+
+    /** Whether another verb carries the same family and equal declaration attributes. */
     boolean sameDeclaration(Verb other) {
-      return role().equals(other.role()) && declaration.equals(other.declaration());
+      return (
+        kind() == other.kind() &&
+        Objects.equals(read, other.read) &&
+        Objects.equals(write, other.write) &&
+        // Declaration order is part of the declaration: two views that list the same removals in a
+        // different order are reported as a conflict, because the order the removals run in is a
+        // decision the author made once and a second view cannot silently re-make it.
+        invalidates.equals(other.invalidates)
+      );
     }
   }
-
-  /**
-   * Resolved cache namespace name and its configured key encoding.
-   *
-   * @param cache    the validated logical namespace name
-   * @param encoding the namespace's {@link KeyEncoding}
-   */
-  private record NamespaceRef(String cache, KeyEncoding encoding) {}
 
   /**
    * Pair of resolved hard and soft TTLs for a single read or write verb.
@@ -1586,10 +1398,12 @@ public final class PlanResolver {
      * Builds the precomputed {@link GetPolicy} for context-free read TTLs. The suppliers stay lazy:
      * a dynamic expression is re-evaluated on each miss that actually creates an entry.
      *
+     * @param stalePolicy the declared stale-entry policy
+     * @param report      whether reads feed the Worker detection plane
      * @return the prebuilt read policy
      */
-    GetPolicy readPolicy() {
-      return CachePlan.readPolicy(hard, soft, soft.isDisabled());
+    GetPolicy readPolicy(StalePolicy stalePolicy, boolean report) {
+      return CachePlan.readPolicy(hard, soft, soft.isDisabled(), stalePolicy, report);
     }
 
     /**
@@ -1609,50 +1423,52 @@ public final class PlanResolver {
    * Structural target shape of one {@link ZetaInvalidate} declaration.
    */
   private enum TargetShape {
-    ALL,
+    PREFIX,
     EACH_KEY,
     SINGLE;
 
     /**
-     * Validates mutual-exclusion rules among {@code allEntries}, {@code eachKey}, and {@code key}
-     * and classifies the invalidation target shape.
+     * Validates the mutual-exclusion rules among {@code key}, {@code prefix} and {@code eachKey},
+     * and classifies the target shape.
+     *
+     * <p>A declaration must name exactly one target. "Remove nothing" is never what an author
+     * meant, and letting it pass would leave a permanently stale entry behind a declaration that
+     * looks correct; naming both a key and a prefix is two removals with one condition, which the
+     * plan cannot order or report.
      *
      * @param invalidate the invalidation annotation
      * @param method     the annotated method for error diagnostics
      * @return the classified {@link TargetShape}
-     * @throws IllegalStateException if the attribute combination is contradictory
+     * @throws IllegalStateException when the attribute combination is contradictory
      */
     static TargetShape classify(ZetaInvalidate invalidate, Method method) {
       boolean eachKey = invalidate.eachKey();
       boolean blankKey = invalidate.key().isBlank();
-      boolean allEntries = invalidate.allEntries();
-      if (allEntries) {
-        if (eachKey) {
-          throw new IllegalStateException(
-            ZETA_INVALIDATE + " on " + method + " cannot combine allEntries = true with eachKey = true"
-          );
-        }
-        if (!blankKey) {
-          throw new IllegalStateException(
-            ZETA_INVALIDATE +
-              " on " +
-              method +
-              " cannot combine allEntries = true with key = \"" +
-              invalidate.key() +
-              "\""
-          );
-        }
-        return ALL;
+      boolean blankPrefix = invalidate.prefix().isBlank();
+      if (!blankKey && !blankPrefix) {
+        throw new IllegalStateException(
+          ZETA_INVALIDATE +
+            " on " +
+            method +
+            " declares both key = \"" +
+            invalidate.key() +
+            "\" and prefix = \"" +
+            invalidate.prefix() +
+            "\"; declare one target"
+        );
       }
-      if (eachKey) {
-        if (blankKey) {
-          throw new IllegalStateException(
-            ZETA_INVALIDATE + " on " + method + " requires an explicit key when eachKey = true"
-          );
-        }
-        return EACH_KEY;
+      if (eachKey && blankKey) {
+        throw new IllegalStateException(ZETA_INVALIDATE + " on " + method + " requires key when eachKey = true");
       }
-      return SINGLE;
+      if (blankKey && blankPrefix) {
+        throw new IllegalStateException(
+          ZETA_INVALIDATE + " on " + method + " declares neither key nor prefix; declare one target"
+        );
+      }
+      if (!blankPrefix) {
+        return PREFIX;
+      }
+      return eachKey ? EACH_KEY : SINGLE;
     }
   }
 
@@ -1687,94 +1503,264 @@ public final class PlanResolver {
     }
 
     /**
-     * Resolves a {@link ZetaCached} annotation into a {@link CachePlan.Read}, collecting any
-     * {@link WarmSpec} and deferring the namespace contract to the enclosing scan.
+     * Resolves a {@link ZetaCached} annotation into a {@link CachePlan.Read}.
      */
-    private CachePlan.Read readPlan(
-      ZetaCached read,
-      List<WarmSpec> warmed,
-      List<ReadDeclaration> reads,
-      List<PendingContract> contracts
-    ) {
+    private CachePlan.Read readPlan(ZetaCached read, List<WarmSpec> collectedWarm) {
       boolean optional = requireValueReturn(ZETA_CACHED);
 
-      NamespaceRef ns = namespace(read.cache());
+      String rawWarmPattern = read.warmPattern();
+      String warmPattern = null;
+      if (!rawWarmPattern.isBlank()) {
+        warmPattern = resolvePlaceholders("warmPattern", rawWarmPattern, specific);
+        if (warmPattern == null || warmPattern.isBlank()) {
+          throw new IllegalStateException(
+            "@ZetaCached on " + specific + " resolves warmPattern to blank; the placeholder must name a pattern"
+          );
+        }
+      }
       TtlPair ttls = ttls(read.hardTtl(), read.softTtl(), false);
       CachePlan.Read plan = CachePlan.Read.of(
         specific,
         bindings,
-        key(ns, read.key(), false),
+        key(read.key(), false),
         compiled(read.condition(), "condition", false),
         compiled(read.unless(), "unless", true),
         ttls.hard(),
         ttls.soft(),
-        ttls.bothContextFree() ? ttls.readPolicy() : null,
+        read.stalePolicy(),
+        read.report(),
+        ttls.bothContextFree() ? ttls.readPolicy(read.stalePolicy(), read.report()) : null,
         optional
       );
-
-      boolean selfWarm = read.selfWarmLoader();
-      if (selfWarm) {
-        warmed.add(WarmSpec.of(beanClass, plan, ns.encoding()));
+      if (warmPattern != null) {
+        collectedWarm.add(validateWarmLoader(plan, warmPattern));
       }
-      String prefix = ns.encoding().physicalPrefix();
-      reads.add(
-        new ReadDeclaration(prefix, specific, beanClass, selfWarm, ns.encoding().format() == KeyFormat.PLAIN)
-      );
-
-      contracts.add(
-        new PendingContract(
-          prefix,
-          ttls.hard(),
-          ttls.soft(),
-          read.prewarm().toTrigger(),
-          read.keepWarm().toTrigger()
-        )
-      );
       return plan;
+    }
+
+    /**
+     * Validates one self-warming declaration and returns its {@link WarmSpec} for class-level
+     * atomic publication.
+     *
+     * <p><b>Everything is checked here, not on the first load.</b> The method must be callable from a
+     * key alone — an arity, a reversible argument type and a key that is exactly
+     * {@code pattern literal + argument text} — and it must not depend on caller state. The check
+     * runs the key expression against every probe argument ({@link AnnotatedWarmLoader#probeValues})
+     * and verifies round-trip decoding so a constant key, a suffix/case/trim/sign transform, a
+     * {@code #root} expression, or a Spring bean reference is refused at startup instead of producing
+     * a load that silently mismatches at runtime.
+     *
+     * @param plan        the resolved read plan
+     * @param warmPattern the declared pattern, with placeholders resolved
+     * @return the validated warm specification
+     * @throws IllegalStateException when the method cannot be a loader for that pattern
+     */
+    private WarmSpec validateWarmLoader(CachePlan.Read plan, String warmPattern) {
+      KeyPattern pattern;
+      try {
+        pattern = KeyPattern.parse(warmPattern);
+      } catch (IllegalArgumentException invalid) {
+        throw new IllegalStateException(
+          "@ZetaCached(warmPattern = \"" + warmPattern + "\") on " + specific + " is not a valid pattern",
+          invalid
+        );
+      }
+      if (!plan.condition().absent()) {
+        throw new IllegalStateException(
+          "@ZetaCached(warmPattern = \"" + warmPattern + "\") on " + specific + " cannot combine with condition"
+        );
+      }
+      if (plan.unless().referencesInvocationContext()) {
+        throw new IllegalStateException(
+          "@ZetaCached(warmPattern = \"" + warmPattern + "\") on " + specific + " only allows #result in unless"
+        );
+      }
+      if (plan.key().referencesRoot() || plan.key().referencesBean()) {
+        throw new IllegalStateException(
+          "@ZetaCached(warmPattern = \"" +
+            warmPattern +
+            "\") on " +
+            specific +
+            " cannot reference #root or Spring beans in key; bind the loader with a ZetaWarmConfigurer instead"
+        );
+      }
+      Class<?> argumentType = null;
+      if (pattern.prefix()) {
+        if (specific.getParameterCount() != 1 || specific.isVarArgs()) {
+          throw new IllegalStateException(
+            "@ZetaCached(warmPattern = \"" +
+              warmPattern +
+              "\") on " +
+              specific +
+              " requires exactly one non-varargs parameter; bind the loader with a ZetaWarmConfigurer instead"
+          );
+        }
+        argumentType = resolveParameterType(specific, 0, beanClass, specific.getParameterTypes()[0]);
+        Object[] probes = AnnotatedWarmLoader.probeValues(argumentType);
+        if (probes == null) {
+          throw new IllegalStateException(
+            "@ZetaCached(warmPattern = \"" +
+              warmPattern +
+              "\") on " +
+              specific +
+              " declares a parameter type (" +
+              argumentType.getName() +
+              ") that a key cannot reproduce; bind the loader with a ZetaWarmConfigurer instead"
+          );
+        }
+        for (Object probe : probes) {
+          requireInvertibleKey(plan, pattern, argumentType, new Object[] { probe }, warmPattern);
+        }
+      } else {
+        if (specific.getParameterCount() != 0) {
+          throw new IllegalStateException(
+            "@ZetaCached(warmPattern = \"" +
+              warmPattern +
+              "\") on " +
+              specific +
+              " declares an exact key, so the method must take no argument"
+          );
+        }
+        requireInvertibleKey(plan, pattern, null, ParameterBindings.EMPTY_ARGS, warmPattern);
+      }
+      return new WarmSpec(beanClass, pattern, argumentType, plan);
+    }
+
+    /**
+     * Proves the key's text is exactly the pattern's literal followed by the one argument and that
+     * {@link AnnotatedWarmLoader#decode} reproduces the argument unchanged, which is what lets a
+     * background load strip the literal and rebuild the argument.
+     */
+    private void requireInvertibleKey(
+      CachePlan.Read plan,
+      KeyPattern pattern,
+      @Nullable Class<?> argumentType,
+      Object[] probeArgs,
+      String warmPattern
+    ) {
+      if (pattern.prefix() && plan.key().isConstant()) {
+        throw new IllegalStateException(
+          "@ZetaCached(warmPattern = \"" +
+            warmPattern +
+            "\") on " +
+            specific +
+            " must build its key as \"" +
+            pattern.literal() +
+            "\" followed by only the argument; a constant key could not rebuild the argument. Bind the loader with a ZetaWarmConfigurer instead"
+        );
+      }
+      String probeKey;
+      try {
+        ZetaEvaluationContext context = plan.key().needsContext()
+          ? ZetaEvaluationContext.create(
+              null,
+              beanClass,
+              specific,
+              probeArgs,
+              plan.bindings(),
+              expressionSupport,
+              false
+            )
+          : null;
+        probeKey = plan.key().resolve(probeArgs, context);
+      } catch (RuntimeException notInvertible) {
+        throw new IllegalStateException(
+          "@ZetaCached(warmPattern = \"" +
+            warmPattern +
+            "\") on " +
+            specific +
+            " has a key that cannot be evaluated without a caller; bind the loader with a ZetaWarmConfigurer instead",
+          notInvertible
+        );
+      }
+      String expected = pattern.prefix() ? pattern.literal() + String.valueOf(probeArgs[0]) : pattern.literal();
+      if (
+        !expected.equals(probeKey) ||
+        (pattern.prefix() &&
+          !Objects.equals(
+            probeArgs[0],
+            AnnotatedWarmLoader.decode(
+              probeKey.substring(pattern.literal().length()),
+              Objects.requireNonNull(argumentType, "a prefix pattern carries its argument type")
+            )
+          ))
+      ) {
+        throw new IllegalStateException(
+          "@ZetaCached(warmPattern = \"" +
+            warmPattern +
+            "\") on " +
+            specific +
+            " must build its key as " +
+            (pattern.prefix()
+              ? "\"" + pattern.literal() + "\" followed by only the argument"
+              : "exactly \"" + pattern.literal() + "\"") +
+            "; a probe produced '" +
+            CacheKeysPolicy.formatForLog(probeKey) +
+            "', so a background load could not rebuild the argument. Bind the loader with a ZetaWarmConfigurer instead"
+        );
+      }
     }
 
     /**
      * Resolves a {@link ZetaPut} annotation into a {@link CachePlan.Write}.
      *
-     * <p>A write declares no namespace contract: its TTLs describe entries it writes through the
-     * read path, not the baseline a cold prewarm creates. Submitting them would let an unrelated
-     * write's TTL mark a read namespace dynamic and refuse its prewarm.
+     * <p>A write declares no pattern contract: its TTLs describe entries it writes through the read
+     * path, not the baseline a cold prewarm creates, which belongs to a {@code ZetaWarmConfigurer}.
      */
-    private CachePlan.Write writePlan(ZetaPut write) {
+    private CachePlan.Write writePlan(ZetaPut write, List<ZetaInvalidate> invalidates) {
       boolean optional = requireValueReturn(ZETA_PUT);
 
-      NamespaceRef ns = namespace(write.cache());
       TtlPair ttls = ttls(write.hardTtl(), write.softTtl(), true);
       boolean sync = write.sync();
 
       return CachePlan.Write.of(
         specific,
-        ns.cache(),
         bindings,
-        key(ns, write.key(), true),
+        key(write.key(), true),
         compiled(write.condition(), "condition", false),
         compiled(write.unless(), "unless", true),
         ttls.hard(),
         ttls.soft(),
         sync,
         ttls.bothConstant() ? ttls.writePolicy(sync) : null,
+        invalidateOperations(invalidates),
         optional
       );
     }
 
+    /**
+     * Resolves every declared removal of one view: the shared step for a removal-only plan and for
+     * the removals a {@code @ZetaPut} carries.
+     *
+     * @param invalidates the declared removals, in declaration order
+     * @return one operation per declaration
+     */
+    private List<CachePlan.Invalidate.Operation> invalidateOperations(List<ZetaInvalidate> invalidates) {
+      if (invalidates.isEmpty()) {
+        return List.of();
+      }
+      List<CachePlan.Invalidate.Operation> operations = new ArrayList<>(invalidates.size());
+      for (ZetaInvalidate invalidate : invalidates) {
+        operations.add(invalidateOperation(invalidate));
+      }
+      return operations;
+    }
+
     private CachePlan.Invalidate.Operation invalidateOperation(ZetaInvalidate invalidate) {
       TargetShape shape = TargetShape.classify(invalidate, specific);
-      NamespaceRef ns = namespace(invalidate.cache());
       boolean beforeInvocation = invalidate.beforeInvocation();
       boolean resultAllowed = !beforeInvocation && returnsValue(beanClass, specific);
       InvalidatePolicy policy = new InvalidatePolicy(invalidate.scope(), beforeInvocation);
       CompiledExpression condition = compiled(invalidate.condition(), "condition", resultAllowed);
       return switch (shape) {
-        case ALL -> CachePlan.Invalidate.Operation.all(ns.cache(), policy, condition);
-        case EACH_KEY -> eachKeyOperation(ns, resultAllowed, policy, invalidate, condition);
+        case PREFIX -> CachePlan.Invalidate.Operation.prefix(
+          key(invalidate.prefix(), "cache prefix", resultAllowed),
+          policy,
+          condition
+        );
+        case EACH_KEY -> eachKeyOperation(resultAllowed, policy, invalidate, condition);
         case SINGLE -> CachePlan.Invalidate.Operation.single(
-          ns.cache(),
-          key(ns, invalidate.key(), resultAllowed),
+          key(invalidate.key(), "cache key", resultAllowed),
           policy,
           condition
         );
@@ -1783,33 +1769,25 @@ public final class PlanResolver {
 
     /**
      * Builds an {@code eachKey} invalidation operation that expands an array or iterable into
-     * individual physical keys.
+     * individual keys.
      */
     private CachePlan.Invalidate.Operation eachKeyOperation(
-      NamespaceRef ns,
       boolean resultAllowed,
       InvalidatePolicy policy,
       ZetaInvalidate invalidate,
       CompiledExpression condition
     ) {
       CompiledExpression expression = compiled(invalidate.key(), "cache key", resultAllowed);
-      int slot = expression.directArgumentSlot(specific, bindings, true);
-      return CachePlan.Invalidate.Operation.eachKey(ns.cache(), ns.encoding(), expression, slot, policy, condition);
+      int slot = expression.directArgumentSlot(specific, bindings);
+      return CachePlan.Invalidate.Operation.eachKey(expression, slot, policy, condition);
     }
 
-    /**
-     * Resolves and validates the cache namespace name and its configured key encoding.
-     */
-    private NamespaceRef namespace(String rawCache) {
-      String cache = resolvePlaceholders("cache name", rawCache, specific);
-      if (cache == null || cache.isBlank()) {
-        throw new IllegalStateException("cache name must not be blank: set cache on " + specific);
-      }
-      return new NamespaceRef(cache, keys().encodingOf(cache));
+    private CachePlan.Key key(String raw, boolean resultAllowed) {
+      return key(raw, "cache key", resultAllowed);
     }
 
-    private CachePlan.Key key(NamespaceRef ns, String raw, boolean resultAllowed) {
-      return CachePlan.Key.of(ns.encoding(), specific, compiled(raw, "cache key", resultAllowed), bindings);
+    private CachePlan.Key key(String raw, String role, boolean resultAllowed) {
+      return CachePlan.Key.of(specific, compiled(raw, role, resultAllowed), bindings, role);
     }
 
     private CompiledExpression compiled(String raw, String role, boolean resultAllowed) {

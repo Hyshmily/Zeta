@@ -22,9 +22,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
- * Pins the contract of {@link HotKeyCache#getIfFresh(String)}: the loader-free hit probe the
- * annotation read path uses, which must answer exactly what a {@code get} hit would answer and
- * count it the same way.
+ * Pins the contract of {@link HotKeyCache#getIfFresh(String, boolean)}: the loader-free hit probe
+ * the annotation read path uses, which must answer exactly what a {@code get} hit would answer and
+ * count it the same way — under the caller's own reporting flag.
  */
 @DisplayName("the loader-free fresh-hit probe")
 class GetIfFreshProbeTest {
@@ -35,7 +35,7 @@ class GetIfFreshProbeTest {
     try (StampTestSupport support = new StampTestSupport()) {
       support.cache.putLocal("k", "v", 300_000, 30_000);
 
-      assertThat(support.cache.<String>getIfFresh("k")).isEqualTo("v");
+      assertThat(support.cache.<String>getIfFresh("k", true)).isEqualTo("v");
       assertThat(support.cache.stats().hitCount()).isEqualTo(1);
       assertThat(support.cache.stats().missCount()).isZero();
     }
@@ -45,7 +45,7 @@ class GetIfFreshProbeTest {
   @DisplayName("an absent key answers null without touching the request counters")
   void absentKeyAnswersNull() {
     try (StampTestSupport support = new StampTestSupport()) {
-      assertThat(support.cache.<Object>getIfFresh("k")).isNull();
+      assertThat(support.cache.<Object>getIfFresh("k", true)).isNull();
       assertThat(support.cache.stats().hitCount()).isZero();
       assertThat(support.cache.stats().missCount()).isZero();
     }
@@ -59,7 +59,7 @@ class GetIfFreshProbeTest {
       try {
         TimeSource.setTimeOffsetForTest(0L, 60_000L);
 
-        assertThat(support.cache.<Object>getIfFresh("k")).isNull();
+        assertThat(support.cache.<Object>getIfFresh("k", true)).isNull();
         assertThat(support.cache.stats().hitCount()).isZero();
       } finally {
         TimeSource.setTimeOffsetForTest(0L, 0L);
@@ -75,7 +75,7 @@ class GetIfFreshProbeTest {
       try {
         TimeSource.setTimeOffsetForTest(0L, 60_000L);
 
-        assertThat(support.cache.<Object>getIfFresh("k")).isNull();
+        assertThat(support.cache.<Object>getIfFresh("k", true)).isNull();
         assertThat(support.cache.<Object>peek("k")).isNull();
         assertThat(support.cache.stats().hitCount()).isZero();
       } finally {

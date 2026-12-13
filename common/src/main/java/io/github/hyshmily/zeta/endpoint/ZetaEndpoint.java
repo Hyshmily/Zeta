@@ -48,14 +48,15 @@ import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
  * identity, and cluster-health/isolation counters. Each section is produced only
  * when the corresponding service is available in the current deployment mode.
  *
- * <p>Runs on the management plane (port, exposure, and roles honored via the
- * standard {@code management.*} configuration), unlike a plain MVC controller.
+ * <p>Runs on the management plane (port and exposure configured via {@code management.*}; access
+ * control configured via Spring Security), unlike a plain MVC controller.
  *
  * <p><b>Key names.</b> Business keys are returned verbatim by default. Set
  * {@code zeta.monitor.redact-keys=true} to render them through {@link KeyRedactor} as process-local
  * tokens instead — for a management plane that must not carry the keys themselves. Access control
- * through {@code management.endpoint.hotkey.roles} or a separate management port still applies to
- * the topology and traffic figures.
+ * via Spring Security ({@code SecurityFilterChain} with {@code EndpointRequest.to("hotkey")}) or a
+ * separate management port ({@code management.server.port}) still governs the topology and traffic
+ * figures.
  */
 @Internal
 @Builder
@@ -66,20 +67,36 @@ public class ZetaEndpoint {
 
   private static final int MAX_TOP_K_LIMIT = 1_000;
 
-  /** L1 Caffeine cache instance. */
+  /** App-side TopK detector (HeavyKeeper) for local hot-key frequency tracking. */
   @Nullable
-  private final Cache<String, CacheEntry> caffeineCache;
+  private final TopK hotKeyDetector;
 
-  /** Background soft-expire refresh executor (limiter observability). */
+  /** Node-local data-version stamp clock (skew observability). */
   @Nullable
-  private final BackgroundRefresher backgroundRefresher;
+  private final StampClock stampClock;
+
+  /** Cluster health view (may be {@code null} in Worker-only mode). */
+  @Nullable
+  private final HealthView healthView;
+
+  /** This context's deployment identity. */
+  private final NodeIdentity identity;
+
+  /** SingleFlight deduplication guard for concurrent source loads. */
+  @Nullable
+  private final SingleFlight singleFlight;
 
   /**
-   * Sync-plane listener supplying appName-isolation counters for the "sync" section;
-   * {@code null} when the sync plane is absent.
+   * Shared read-path access counter (design decisions: access counting); {@code null} when absent.
+   * Its pending-key figure is reported as {@code reportPendingKeys}; without it the reporter's
+   * own count is the fallback.
    */
   @Nullable
-  private final CacheSyncListener syncListener;
+  private final AccessCounter accessCounter;
+
+  /** App-to-Worker report router and publisher. */
+  @Nullable
+  private final KeyReporter hotKeyReporter;
 
   /**
    * Decision-plane listener supplying appName-isolation counters for the "worker" section;
@@ -89,37 +106,19 @@ public class ZetaEndpoint {
   private final WorkerListener workerListener;
 
   /**
-   * Shared read-path access counter (design decisions: access counting); {@code null} when absent.
-   * Its pending-key figure is reported as {@code reportPendingKeys}; without it the reporter's
-   * own count is the fallback.
+   * Sync-plane listener supplying appName-isolation counters for the "sync" section;
+   * {@code null} when the sync plane is absent.
    */
   @Nullable
-  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
-  private final AccessCounter accessCounter;
+  private final CacheSyncListener syncListener;
 
-  /** App-to-Worker report router and publisher. */
+  /** Background soft-expire refresh executor (limiter observability). */
   @Nullable
-  private final KeyReporter hotKeyReporter;
+  private final BackgroundRefresher backgroundRefresher;
 
-  /** SingleFlight deduplication guard for concurrent source loads. */
+  /** L1 Caffeine cache instance. */
   @Nullable
-  private final SingleFlight singleFlight;
-
-  /** Node-local data-version stamp clock (skew observability). */
-  @Nullable
-  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
-  private final StampClock stampClock;
-
-  /** Cluster health view (may be {@code null} in Worker-only mode). */
-  @Nullable
-  private final HealthView healthView;
-
-  /** App-side TopK detector (HeavyKeeper) for local hot-key frequency tracking. */
-  @Nullable
-  private final TopK hotKeyDetector;
-
-  /** This context's deployment identity. */
-  private final NodeIdentity identity;
+  private final Cache<String, CacheEntry> caffeineCache;
 
   /** Renders business keys for this response under the configured exposure policy. */
   @Builder.Default

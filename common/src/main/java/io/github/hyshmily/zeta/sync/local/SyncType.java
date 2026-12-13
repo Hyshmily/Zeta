@@ -15,92 +15,64 @@
  */
 package io.github.hyshmily.zeta.sync.local;
 
-import org.jspecify.annotations.Nullable;
-
 /**
- * The wire operation of a {@link SyncEvent}.
+ * The business operation carried by a {@link SyncEvent}.
  *
- * <p>Every downstream decision reads a predicate instead of re-comparing a value:
- * <ul>
- *   <li>{@link #isClear()} — an O(n) table/namespace sweep, the control-plane family that shares
- *       one dispatcher channel and bypasses the global payload budget.</li>
- *   <li>{@link #isControl()} — an O(1) removal or clear that must survive a value-payload storm;
- *       it bypasses the global pending budget without leaving the per-key ordered channel.</li>
- *   <li>{@link #isValue()} — the operation carries a value path ({@link #REFRESH}), the only
- *       operation that runs a loader read.</li>
- *   <li>{@link #needsJitter()} — the operation runs a cluster-loader read and must be spread
- *       across peers.</li>
- * </ul>
+ * <p>Only the four operations visible to {@link SyncPolicy} and {@link SyncHook} appear here; wire
+ * framing details (such as multi-key invalidation batches, which the decoder unpacks into per-key
+ * {@link #INVALIDATE} events before dispatch) remain inside
+ * {@link io.github.hyshmily.zeta.transport.wire.WireCodec}.
  *
- * <p>Each constant carries its own {@link #wireCode()} so the byte on the wire is independent of
- * the declaration order; {@link #fromWire(byte)} is the one place that byte becomes an operation.
+ * <p>Prefer the semantic predicates {@link #isClear()} and {@link #isValue()} over enumerating
+ * constants when writing policies or hooks:
+ *
+ * <pre>{@code
+ * if (event.type().isClear()) {
+ *   return event.affectsPrefix("users:") ? Admission.PROCEED : Admission.SKIP;
+ * }
+ * if (event.type().isValue() && !context.isHot()) {
+ *   return Admission.INVALIDATE_LOCAL;
+ * }
+ * }</pre>
  */
 public enum SyncType {
-  INVALIDATE(1),
-  REFRESH(2),
-  INVALIDATE_ALL(3),
-  INVALIDATE_PREFIX(4),
-  INVALIDATE_BATCH(5);
+  /** Remove one cached key locally at the event's version. */
+  INVALIDATE,
 
-  private final byte wireCode;
+  /** Reload one cached key from its configured background loader at the event's version. */
+  REFRESH,
 
-  SyncType(int wireCode) {
-    this.wireCode = (byte) wireCode;
-  }
+  /** Sweep every resident entry in L1 whose version is at or below the clear stamp. */
+  INVALIDATE_ALL,
 
-  /**
-   * Returns the byte that names this operation on the wire.
-   *
-   * @return the wire code, unique within the enum
-   */
-  public byte wireCode() {
-    return wireCode;
-  }
+  /** Sweep every resident entry whose key starts with {@link SyncEvent#prefix()}. */
+  INVALIDATE_PREFIX;
 
   /**
-   * Resolves the operation a frame's type byte names.
+   * Returns {@code true} when applying this operation sweeps the table ({@link #INVALIDATE_ALL}) or
+   * a key-prefix family ({@link #INVALIDATE_PREFIX}).
    *
-   * @param code the received byte
-   * @return the operation, or {@code null} for a byte this version does not define
+   * @return {@code true} for clear operations
    */
-  public static @Nullable SyncType fromWire(byte code) {
-    return switch (code) {
-      case 1 -> INVALIDATE;
-      case 2 -> REFRESH;
-      case 3 -> INVALIDATE_ALL;
-      case 4 -> INVALIDATE_PREFIX;
-      case 5 -> INVALIDATE_BATCH;
-      default -> null;
-    };
-  }
-
-  /** Whether applying the operation sweeps the cache table or a key namespace. */
   public boolean isClear() {
     return this == INVALIDATE_ALL || this == INVALIDATE_PREFIX;
   }
 
-  /** Whether the operation is an O(1) control message exempt from the global pending budget. */
-  public boolean isControl() {
-    return this == INVALIDATE || isClear();
-  }
-
-  /** Whether the operation carries a value path: a peer REFRESH reload. */
+  /**
+   * Returns {@code true} when this operation carries a value reload path ({@link #REFRESH}).
+   *
+   * @return {@code true} for {@link #REFRESH}
+   */
   public boolean isValue() {
     return this == REFRESH;
   }
 
-  /** Whether applying the operation may run a cluster-loader read. */
-  public boolean needsJitter() {
-    return this == REFRESH;
-  }
-
   /**
-   * The receive-side tie-break rank at one data version: INVALIDATE outranks REFRESH. The publisher
-   * claim and the batch reducer share this order.
-   *
-   * @return the rank; a non-key type ranks below every key operation
+   * Tie-break rank at an equal data version shared by batch reduction and outbound deduplication:
+   * {@link #INVALIDATE} outranks {@link #REFRESH} so a removal cannot be overwritten by a reload
+   * sharing the same stamp.
    */
-  public int priority() {
+  int priority() {
     return this == INVALIDATE ? 1 : 0;
   }
 }

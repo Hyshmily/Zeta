@@ -21,7 +21,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.sync.local.SyncHook;
-
 import io.github.hyshmily.zeta.sync.local.SyncType;
 import java.util.ArrayList;
 import java.util.List;

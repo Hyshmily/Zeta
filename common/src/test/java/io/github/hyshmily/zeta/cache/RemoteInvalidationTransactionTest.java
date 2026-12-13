@@ -100,7 +100,7 @@ class RemoteInvalidationTransactionTest {
       InvalidatePolicy remote = new InvalidatePolicy(InvalidatePolicy.Scope.REMOTE, false);
       cache.invalidate(List.of("k1", "k2"), remote);
       cache.clear(remote);
-      cache.clearPrefix("ns" + CacheKeysPolicy.NAMESPACE_DELIMITER, remote);
+      cache.clearPrefix("ns:", remote);
       verifyNoInteractions(broadcastBuffer);
 
       commit();

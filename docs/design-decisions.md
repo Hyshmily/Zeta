@@ -64,15 +64,12 @@ dying (Decision Validity). Otherwise a local heuristic could silently override a
 no publisher confirms, no cross-instance dedup state. Each mechanism states its own
 inconsistency window and backstop; none of them claims more than it delivers.
 
-**Two modules, one dependency direction.** `common` (`zeta`) is the starter: facade, cache
-engine, detection sketch, sync, reporter, annotations, actuator. `worker` is a
-standalone Spring Boot app: ingest, sliding window, rule resolution, decision broadcast,
-heartbeat. `benchmark` is a JMH harness that is never published and never runs in
-CI; it still declares `spring-boot-starter-amqp` as a leftover compile-only dependency of the broker
-era, while `DropPublisher` implements `ReportSink` directly and the harness never opens a connection.
+**Four modules, one dependency direction.** `common` (`zeta`) is the starter: facade, cache
+engine, detection sketch, sync, reporter, annotations, actuator, the transport SPI (`ReportSink`/`SyncSink`/`FrameSender`) and the wire format (`WireFrame`/`WireCodec`).
+`transport-grpc` (`zeta-transport-grpc`) depends only on `common` and is the only module that imports gRPC (stream marshallers, App links, Worker server and session fan-out). `worker` (`zeta-worker`) is the standalone Spring Boot app (depends on `common` and `zeta-transport-grpc`, shipped only as a container image): ingest, sliding window, rule resolution, HOT registry, decision broadcast, heartbeat. `benchmark` (`zeta-benchmark`) is a JMH harness depending only on `common` and JMH that is never published and never runs in CI.
 `common` never
-imports `worker`. The Worker depends on `common` for the shared model
-(`CacheEntry`, `ZetaDecision`, `VersionGuard`, message types), not for the cache engine. Every
+imports `worker` or gRPC. The Worker depends on `common` for the shared contracts
+(`ZetaDecision`, `ReportMessage`, `WorkerDecision`, `WorkerHeartbeatMessage`, `VersionGuard`, `StampClock`), not for the cache engine. Every
 contract that must be visible to both sides lives in `common`; the Worker holds its implementation.
 
 **The dependency set is the product.** Caffeine, Spring, Jackson, and gRPC in the optional
@@ -145,8 +142,8 @@ receiver; without it every sync frame fell into the default debug line while the
 still reported success, so the instances diverged until their hard TTL. Owner:
 `GrpcAppTransportConfiguration.DownlinkDispatcher`.
 
-**The downlink planes are resolved and the links opened from a lifecycle callback.** `WarmRegistryFinalizer`
-freezes the namespace/warm policy registry and attaches the renewal scheduler in
+**The downlink planes are resolved and the links opened from a lifecycle callback.** `ZetaAutoConfiguration.warmRegistryFinalizer`
+freezes the key-policy registry and attaches the renewal scheduler in
 `afterSingletonsInstantiated`, and those callbacks run in bean-definition order. This configuration is
 ordered _before_ the cluster planes so the sinks it publishes gate them with `@ConditionalOnBean`,
 which put the link start ahead of the freeze: the first HOT or REFRESH frame of a freshly started App
@@ -155,7 +152,8 @@ silently skipped their work — a warm-up that never happened, with nothing in t
 links from `SmartLifecycle` puts the same two steps (resolve the dispatcher, open the streams) after
 every initializing-singleton callback by construction, and still before the first frame: nothing is
 subscribed until `start()`. Stopping only refuses new downlink callbacks and leaves the outbound channels open, because the Web server is still draining and those requests still broadcast sync frames; the links themselves close from the bean's `destroyMethod`, after the reporter, the broadcast buffer and the send executor have stopped — dependents are destroyed before the bean they depend on.
-Owner: `GrpcAppTransportConfiguration.grpcLinksBootstrap`, `WarmRegistryFinalizer`.
+Owner: `GrpcAppTransportConfiguration.grpcLinksBootstrap`,
+`ZetaAutoConfiguration.warmRegistryFinalizer`.
 
 **A session replaces the report fence.** A reconnect rebuilds both directions, and the outbound
 report buffer dies with the connection, so a pre-restart window cannot be replayed into the new
@@ -502,41 +500,59 @@ reports an incomplete rule by name instead of the listener completing it silentl
 
 ## Cache table
 
-**One table; the annotation layer encodes namespaces into the physical key.** A key is stored and
-addressed exactly as the caller wrote it on the programmatic facade, which has no notion of a
-namespace. The annotation verbs do have one — `cache` is required — and the interceptor encodes
-it: `cache + '\u0000' + key`.
+**One table; a key is stored exactly as the caller wrote it.** The cache key is the business string
+the caller passed — `users:42`, `app:v1:orders:9`, `home_banner` — and nothing rewrites it on the
+way in or out. The facade, the annotation `key` expression, a `CacheLoader`, a `SyncEvent`, a
+`HeatLease`, a `WorkerDecision` and a Worker detection rule all name that same string. `unsafe().raw()`
+prints exactly what the caller passed, and an operator can grep a log line for the key an entry is
+stored under.
 
-**Why the annotations namespace.** Two cache names may hold the same logical key without seeing
-each other's value. Sharing the raw key would make
-`@ZetaCached(cache = "users") User get(Long id)` and
-`@ZetaCached(cache = "orders") Order get(Long id)` collide on `"1"`, so one method could serve
-the other's value — a runtime type error that TTL convergence turns into a permanent flip-flop
-instead of a visible failure. Telling callers to hand-prefix
-(`key = "#name + ':' + #id"`) pushes a silent-corruption mode onto every user.
+**Why the key envelope was removed.** The shipped shape was a physical key
+`<length>:<namespace>[<body>]`: the annotation layer required a `namespace`, the interceptor
+encoded it, a programmatic caller built one through `Zeta.key`, and `decodeKey` took it apart
+again. Three costs came with it and each was observable. The encode/decode pair was glue every
+non-annotation caller had to learn and keep in step with the operator's YAML namespace names. The
+annotation layer could not reverse a key at all unless the key expression was structurally
+invertible — `selfWarmLoader` needed a per-method decoder, and a SpEL key like `"'u:' + #id"`
+failed startup because no decoder could turn the text back into `#id`. And the encoding created two
+key identities for one business fact: a `cache.get("1")` and an
+`@ZetaCached(namespace = "users") get(1L)` addressed different entries, so an invalidation written
+against one form silently missed the other until its TTL. A flat key has one identity and one
+spelling, which is the property every plane in this document now shares.
 
-**What it costs, and what it does not change.** One concatenation per annotated operation, which
-also defeats the access counter's same-key-instance fast path for that call; the programmatic
-facade pays nothing. The table stays single — one size bound, one sweep, one `INVALIDATE_ALL` —
-so `zeta.local.cache.max-size` bounds the union. `clearAll(options)` is a table flush; the
-engine's scoped clear (`HotKeyCache.clearPrefix`, reachable from `Zeta.clearPrefix` /
-`Zeta.clearNamespace` and from an `INVALIDATE_PREFIX` received on the sync plane) sweeps one
-namespace and broadcasts `INVALIDATE_PREFIX` instead of `INVALIDATE_ALL`. No annotation verb exposes an all-entries form:
-it would need a facade method the three verbs deliberately do not have, and the verb set stays
-the annotation API surface. `unsafe().raw()` shows the encoded keys.
+**What it costs.** The separator that used to be structural becomes a naming convention:
+`clearPrefix("user")` sweeps `users:1` **and** `user_auth:1`, because `"user"` is a prefix of both,
+and `EntryLifecycle` records a watermark that covers both families. A business that wants a
+boundary must write one (`users:`). Type separation is gone as well: `Long 42` and `Integer 42`
+produce the same `"42"` and therefore one entry, where the envelope's type tag used to keep them
+apart. And the annotation layer loses its implicit default key: with no namespace to keep two
+methods apart, an omitted `key` would make `find(Long id)` and `find(String id)` collide and serve
+one method's value to the other as a `ClassCastException`, so `key` is mandatory (see _Annotation
+attributes_). What it does not change is the table: it stays single — one size bound, one sweep, one
+`INVALIDATE_ALL` — so `zeta.local.cache.max-size` bounds the union. `clearAll(options)` is a
+table flush; the engine's scoped clear (`HotKeyCache.clearPrefix`, reachable from
+`Zeta.clearPrefix` and from an `INVALIDATE_PREFIX` received on the sync plane) sweeps one prefix and
+broadcasts `INVALIDATE_PREFIX` instead of `INVALIDATE_ALL`. No annotation verb exposes an
+all-entries form: it would need a facade method the three verbs deliberately do not have, and the
+verb set stays the annotation API surface; a prefix clear names its scope explicitly
+(`@ZetaInvalidate(prefix = ...)` → `clearPrefix`), so a table flush can never be reached by
+accident.
 
 **Scoped clears need a scoped watermark.** A full clear advances one table-wide stamp and every
-pre-clear write loses to it; reusing that for a namespace clear would refuse in-flight fills of
-_all_ namespaces — the over-eviction the scope exists to prevent. `EntryLifecycle` therefore also
+pre-clear write loses to it; reusing that for a prefix clear would refuse in-flight fills of
+_every_ prefix — the over-eviction the scope exists to prevent. `EntryLifecycle` therefore also
 keeps a **single immutable watermark snapshot**: the table-wide clear stamp, the copy-on-write
 `prefix -> clearStamp` map **and the highest live prefix stamp**, published by one volatile
 reference. The table stamp and the prefix map must publish together: read as two independent
 volatiles, a write could observe the new table stamp with the post-clear empty map (or the old
 table stamp with an already-pruned map) and admit a stamp both watermarks refuse — a deleted key
-re-entering L1. The max is what keeps the write path cheap once a namespace clear has aged past
+re-entering L1. The max is what keeps the write path cheap once a prefix clear has aged past
 the in-flight window: a write above it cannot match any live prefix, so one volatile read and one
 long compare replace the walk. Only a version low enough to match a live prefix pays the short
-`startsWith` walk. The map stays honest about what is live: a stamp the table-wide watermark covers
+`startsWith` walk. Flat prefixes nest — `"users:"` is a prefix of `"users:vip:"` — so this
+wider-covers-narrower merge is ordinary behaviour now, not a defensive branch: clearing `"users:"`
+after `"users:vip:"` has to protect both families, and a write under `users:vip:7` is refused by
+whichever stamp is higher. The map stays honest about what is live: a stamp the table-wide watermark covers
 is dropped on the way in and pruned when a clear advances past it (the guard tests the table-wide
 watermark first, so such an entry can never match again), at the 64-entry cap the older entries
 first shed the ones older than the tombstone TTL — except a stamp the recording call itself adds or
@@ -577,19 +593,19 @@ the sweep executor and dropped the rest of that drain cycle. Owner: `SyncContext
 
 **The prefix is validated at the facade boundary, not inside the watermark table.** `Zeta.clearPrefix`
 rejects a null, empty or blank prefix before the engine is called; the engine's own `clearPrefix`
-therefore assumes a physical prefix (the facade is the only production caller). A null one would
+therefore assumes a validated prefix (the facade is the only production caller). A null one would
 otherwise degrade into the shared table-wide clear; an empty one matches every key while the
 watermark table records nothing and the publisher drops the broadcast, so it is a full sweep with
 no anti-resurrection guarantee; a blank one is recorded locally but dropped by every peer's wire
 validation, leaving the two planes disagreeing about whether a clear happened.
 Owner: `DefaultZeta.clearPrefix`, `HotKeyCache.clearPrefix`.
 
-Ruled out: a table-wide flush for a namespace clear. It is wrong for the same reason the
-namespaces exist — clearing `users` would evict every `orders` entry and, worse, advance a
-watermark that blocks their fills. The single-table argument only ever justified one _storage_
-structure, not one eviction scope.
+Ruled out: a table-wide flush for a prefix clear. It is wrong for the same reason prefixes exist —
+clearing `users:` would evict every `orders:` entry and, worse, advance a watermark that blocks
+their fills. The single-table argument only ever justified one _storage_ structure, not one eviction
+scope.
 
-Boundary: `HotKeyCache.table()`, `HotKeyCache.clearPrefix`, the annotation namespace encoding,
+Boundary: `HotKeyCache.table()`, `HotKeyCache.clearPrefix`, `KeyPattern.parse`,
 `EntryLifecycle.recordPrefixClear`/`recordPrefixClears`.
 
 ---
@@ -606,7 +622,7 @@ need the arithmetic take it from the lifecycle once at construction (`TtlPolicy`
 instead of reaching through `entryLifecycle.ttlPolicy()` on every call.
 
 **No heat state on the entry.** A heat lease is a `HeatLease` in `HeatDirectory`, keyed by the
-physical key; it never enters the L1 value. Storing a decision next to a value would make every
+cache key; it never enters the L1 value. Storing a decision next to a value would make every
 rewrite site carry heat metadata forward, and one missed copy would silently change what HOT or
 COOL means. The separation costs one extra map lookup on the paths that need cluster heat
 (prewarm, keep-warm, the decision handler); a plain read touches none of it. The 2.0 model removed
@@ -665,11 +681,13 @@ There is no second, heat-dependent row. `hard-ttl-ms` and `soft-ttl-ms` are the 
 deployment has, and the caller's annotation/option declaration is the only per-key override. A HOT
 or COOL decision never supplies a duration.
 
-**One vocabulary, three values, every layer.** `0` inherits the configured default; `-1` disables a
-soft window (a hard TTL has no "off" state, so there it inherits like `0`); every positive
-declaration is trusted verbatim, `Long.MAX_VALUE` included, and means "never expires". Any other
-negative value is a configuration error and is rejected where it was written: an annotation literal
-at plan time, an option record at construction, a property at binding. A context-free expression is
+**One vocabulary, two sentinels, every layer.** `0` inherits the configured default; `-1` disables a
+soft window; every positive declaration is trusted verbatim, `Long.MAX_VALUE` included, and means
+"never expires". A hard TTL has no "off" state, so `-1` on a hard TTL is refused rather than folded
+into "inherit": reading it as the default turned an author's explicit "off" into a lifetime nobody
+declared, and the entry outlived the intent with no error anywhere. Every negative is rejected where
+it was written: an annotation literal at plan time, an option record at construction, a property at
+binding. A context-free expression is
 folded by the same rule, not by its numeric sign: `softTtl = "-1L"` is the sentinel, while a fold
 that clamped every negative to `0` turned it into "inherit" and silently re-armed the background
 refresh the caller had disabled — the SpEL long suffix (`-1L`) bypassed the integer-literal path and
@@ -755,7 +773,7 @@ that passed a raw declaration by mistake got the opposite of the default. Owner:
 **The caller's declaration is the only lifetime.** A load, a write and a refresh all mint the
 entry's deadlines from the declaration they were given; a HOT or COOL decision changes only a lease
 in `HeatDirectory`. Detection answers "which key is hot"; the caller owns "how stale may this data
-be", and the framework cannot price that trade for every namespace. Before 2.0 a per-namespace hot
+be", and the framework cannot price that trade for every key family. Before 2.0 a per-namespace hot
 TTL policy could extend a HOT entry's windows (the default `PRESERVE` did not, but the mechanism
 and its declaration existed), which made the hottest keys the ones most likely to outlive their
 declared bound. The 2.0 model deletes the mechanism rather than defaulting it off: a policy that
@@ -763,13 +781,19 @@ can extend a deadline is a second owner of the caller's freshness contract, and 
 that had to carry the old "normal baseline" forward was a place where that contract could be lost.
 Owner: `TtlPolicy`, `HotKeyCache`, `DefaultBackgroundRefresher`.
 
-**A namespace TTL contract exists for loads that have no invocation.** `TtlContract` holds the
-namespace's resolved hard/soft baseline and a `dynamicTtl` flag; `NamespacePolicyRegistry` records
-it at plan time. A cold prewarm has no invocation whose TTL expression it could evaluate, so a
-namespace with a dynamic TTL (a SpEL TTL, or two methods whose declarations disagree) is marked
-non-prewarmable instead of being loaded under the global default. Keep-warm does not need the
-contract: it re-arms the resident's own stored durations. Owner: `TtlContract`,
-`NamespacePolicyRegistry`, `PlanResolver`.
+**A pattern TTL contract exists for loads that have no invocation.** `TtlContract` holds a
+pattern's resolved hard/soft baseline; `KeyPolicyRegistry` records it when
+the pattern is declared through `ZetaWarmConfigurer` (or resolved against global defaults). A cold
+prewarm, absent `refresh`, or cold peer `REFRESH` has no invocation whose TTL expression it could
+evaluate, so it constructs entries under the pattern's declared or inherited contract instead of
+silently falling back to `zeta.local.hard-ttl-ms`. Keep-warm does not need the contract: it re-arms
+the resident's own stored durations. A pattern that declares no TTL inherits the nearest wider
+prefix's contract at freeze, so `"users:vip:*"` declaring only `prewarm: OFF` still warms under
+`"users:*"`'s lifetime instead of silently reverting to `zeta.local.hard-ttl-ms`. Owner:
+`TtlContract`, `KeyPolicyRegistry`, `ZetaWarmConfigurer`. The shipped shape published the contract
+from an annotation's `namespace` at plan time (`NamespacePolicyRegistry.registerAnnotatedNamespace`)
+and carried a `dynamicTtl` refusal flag for SpEL TTLs; moving ownership to the pattern table removes
+that second contract and gives every cold path one explicit baseline.
 
 **A value write re-declares the lifetime.** The caller's resolved TTLs become the entry's hard and
 soft durations, and both windows re-arm from `now`. A new value has no older declaration to
@@ -1105,7 +1129,7 @@ inside Zeta, so "mutate the source, then update the cache" is the caller's orche
 `PUT`; peers apply it under the version guard without reloading.
 
 **Transaction-aware by default.** Inside an active transaction the write or evict waits for
-commit, and a rollback drops it. `InvalidatePolicy.immediate(true)` is the escape hatch that
+commit, and a rollback drops it. `InvalidatePolicy.bothImmediate()` is the escape hatch that
 runs the removal on the calling thread (the `@ZetaInvalidate(beforeInvocation = true)` contract).
 A task that runs inside `afterCommit` must not defer again: Spring snapshots its synchronization
 list before invoking the callbacks, so a callback registered from inside one is never visited and
@@ -1162,7 +1186,7 @@ run. Owner: `TransactionSupport`, `HotKeyCache.loadAndCache`.
 A cache write issued from a _different_ synchronization's `afterCompletion(STATUS_COMMITTED)` is
 still too late: Spring snapshots the callback list before invoking it, and the synchronization
 registered there is never visited. Such a hook must run its operation immediately
-(`InvalidatePolicy.immediate(true)`) or after the transaction has fully completed. Owner:
+(`InvalidatePolicy.bothImmediate()`) or after the transaction has fully completed. Owner:
 `TransactionSupport`.
 
 **Batch writes share one policy, one transaction boundary and one version block per chunk.**
@@ -1303,7 +1327,7 @@ a read that starts _after_ the clear must not join a load that began before it: 
 serve the pre-clear value and skip the reader even though the clear already returned. A
 table-wide clear invalidates every flight; a scoped clear invalidates only the flights under its
 prefix (`SingleFlight.invalidatePrefix`), and the sync receiver applies the same kill when it
-records `INVALIDATE_ALL`/`INVALIDATE_PREFIX`. Unrelated namespaces keep their in-flight loads,
+records `INVALIDATE_ALL`/`INVALIDATE_PREFIX`. Unrelated key families keep their in-flight loads,
 which is why the scoped path is not a blanket `invalidateAll`. The kill happens **once**, before the
 sweep, not per removed key: the watermark recorded first already refuses every pre-clear fill, so a
 per-key `invalidate` inside the sweep would only drop flights created by reads that started after
@@ -1378,20 +1402,23 @@ for an hour once traffic rose. A lease keeps that contract in one table, so the 
 heat branch at all and a plain hit pays one L1 lookup. Owner: `HeatDirectory`, `HeatView`,
 `HotKeyCache`.
 
-**A dead Worker must stop costing a full table scan, and a mid-sweep restart must not hide its own
-leases.** `trackedEpochs` holds the lowest epoch this node granted under, per Worker, and
-`cleanUp` short-circuits when every tracked epoch is still current. The re-anchor comes from the
-sweep itself: it records the minimum epoch of the leases that are still hot per Worker, drops a
-Worker with none, and raises a Worker whose minimum moved up. Failure it prevents: nothing in
-production calls `HealthView.removeRecord`, so a dead or scaled-down Worker's epoch never returned
-`UNKNOWN`, the record was never removed, and after the first death the short-circuit could never
-hold again — every 5 s walked the whole lease table for the life of the process, and the dead
-Worker's HOT leases (retention `Long.MAX_VALUE`) never expired, crowding a healthy Worker's leases
-out of `max-cluster-leases`. Re-anchoring from a fresh health probe also lost a restart that landed
-between two probes: the sweep had skipped the old epoch's leases, then the probe raised the tracked
-epoch and every later pass short-circuited over them. The sweep now counts what it actually saw, so
-a lease of the old epoch is either ended in this pass or recorded as surviving. Owner:
-`HeatDirectory.cleanUp`.
+**A dead Worker must stop costing a full table scan, and a mid-sweep restart or concurrent grant
+must not hide its own leases.** `trackedEpochs` maps each Worker to a `TrackedWorker` holding its
+lowest granted epoch (`minEpoch`) and a monotonic grant counter (`grants`), and `cleanUp`
+short-circuits with zero allocation when every tracked epoch is still current. Before sweeping
+`clusterLeases`, `cleanUp` captures a `TrackedSnapshot(worker, grants)` per Worker; the re-anchor
+comes from the sweep itself, recording the minimum epoch of surviving leases per Worker, dropping a
+Worker only if its grant counter has not advanced since the snapshot, and lowering `minEpoch` if a
+concurrent grant landed during the walk. Failure it prevents: nothing in production calls
+`HealthView.removeRecord`, so a dead or scaled-down Worker's epoch never returned `UNKNOWN`, and
+after the first death the short-circuit could never hold again — every 5 s walked the whole lease
+table for the life of the process while dead HOT leases crowded out healthy ones. Re-anchoring from
+a fresh health probe also lost a restart that landed between two probes, and the earlier
+`ConcurrentHashMap<String, Long>` `merge(workerId, newEpoch, Math::min)` + `remove(workerId,
+seenEpoch)` suffered an ABA race: a newer-epoch grant arriving mid-sweep left `minEpoch` unchanged,
+so `remove(workerId, seenEpoch)` dropped the Worker from tracking while its live newer-epoch lease
+stayed in `clusterLeases` permanently. Recording the pre-sweep grant count makes sweep re-anchoring
+linearizable and ABA-free. Owner: `HeatDirectory.cleanUp`, `HeatDirectory.trackEpoch`.
 
 **A COOL from a dead incarnation is judged dead before it is judged stale.** `revoke` probes the
 sender's incarnation first and only then consults `VersionGuard`. Failure it prevents: a Worker
@@ -1477,20 +1504,20 @@ Owner: `WorkerListener.applyDecision`, `HotKeyHandler.onCool`, `HotKeyContext.ca
 **A repeated HOT is not a new heat event.** `WorkerListener` puts `newlyHot` from the lease table on
 the decision's context, and the default handler prewarms only when `newlyHot()` is true and the
 decision is not a connect-time snapshot. A repeat broadcast or a shard takeover over a live lease must
-not spend a load: with `keepWarm = OFF` it bypassed the namespace's opt-out, and for a key the source
+not spend a load: with `keepWarm = OFF` it bypassed the pattern's opt-out, and for a key the source
 returns as absent it re-ran the loader on every broadcast. A snapshot is different for a live
 resident: the key may have been read while this instance was disconnected, so the lease arrives over a
 resident that has no renewal task. The default handler therefore still calls `armKeepWarm()` for
 `fromSnapshot() && hasLiveEntry()` and skips only the prewarm; skipping the whole snapshot left that
 key without renewal until a later read tide, and a low-traffic key expired under the lease the Worker
-had just granted. The listener hook `HotKeyListener.onHot(decision, newlyHot)` still observes every
+had just granted. The listener hook `HotKeyListener.onHot(lease, newlyHot, fromSnapshot)` still observes every
 applied HOT, so business state that needs the decision itself keeps full visibility. Owner:
 `WorkerListener.invokeHandler`, `HotKeyHandler.onHot`.
 
 **Keep-warm is a local hard renewal.** `KeepWarm` schedules one task per key and, when it fires,
-reloads through the loader the namespace policy resolves at that moment and stores a fresh value
-under the entry's own declared hard/soft durations; it never extends the old value's deadline and
-never broadcasts. The task is armed from the earlier of the two deadlines, minus a lead and jitter.
+reloads through the loader `KeyPolicyRegistry.resolveForKeepWarm(key)` answers at that moment and
+stores a fresh value under the entry's own declared hard/soft durations; it never extends the old
+value's deadline and never broadcasts. The task is armed from the earlier of the two deadlines, minus a lead and jitter.
 The lead is capped at `min(lead-max-ms, window / 4)` with a floor of `min(1 s, that cap)`, so the
 lead plus its jitter consumes less than 3/8 of the window; the earlier fixed 1 s floor turned a
 one-second window into a renewal every 200 ms (the old `window - lead - jitter` went negative and
@@ -1534,7 +1561,8 @@ back as a read let a cluster-only key renew forever with no reader. The schedule
 task, and a cancelled future otherwise stays in the delay queue with its task and key until the
 original deadline. A task is also dropped when the new version declares a lifetime that must not
 be renewed (permanent, or a window below `min-window-ms`), when the resident is gone, and when the
-namespace no longer matches keep-warm; a task whose bound version merely expired is kept, because
+key's resolved pattern no longer matches keep-warm; a task whose bound version merely expired is
+kept, because
 its renewal may be in flight at that instant and `onReads` cannot tell the two apart.
 `destroy()` clears the map and then cancels unconditionally: an arm racing it may find the entry
 already cleared, so a `remove(key, task)`-guarded cancel would skip on exactly the interleaving that
@@ -1558,19 +1586,24 @@ non-blocking: the prewarm caller submits the reader and attaches to the flight's
 instead of waiting on an executor thread the reader may need. The prewarm trigger (`HeatTrigger`)
 only decides whether a load may be spent; it is not an access record. Owner:
 `HotKeyCache.warmAsync`, `SingleFlight.loadAsync`, `HotKeyContext`. This is also why the context
-exposes actions and heat queries but never the namespace loader: a caller that could call
+exposes actions and heat queries but never the pattern loader: a caller that could call
 `loader.reload` itself would run the load on the dispatcher thread, outside SingleFlight and the
 version guard.
 
-**The renewal is value-only, the loader is namespace-scoped.** `WarmRegistry` declares a prewarm
-trigger, a keep-warm trigger and an optional namespace loader; `NamespacePolicyRegistry` resolves
-them with YAML override > programmatic > annotation > global precedence. Keep-warm is independent
-of the soft TTL: a hard-only namespace can renew, and a positive soft window alone does not
-authorize spending. Coupling the two made a soft-TTL edit silently switch renewals on, so a
-namespace that wants one declares `keepWarm` (or inherits the global trigger).
+**The renewal is value-only; the loader is pattern-scoped.** `WarmRegistry.pattern(...)` declares a
+prewarm trigger, a keep-warm trigger, an optional loader and a static TTL; `KeyPolicyRegistry`
+resolves them with `YAML override > programmatic registration > nearest wider prefix > global
+default`. Keep-warm is independent of the soft TTL: a hard-only pattern can renew, and a positive
+soft window alone does not authorize spending. Coupling the two made a soft-TTL edit silently switch
+renewals on, so a pattern that wants one declares `keepWarm` (or inherits the global trigger).
 `TtlContract.dynamicTtl` blocks prewarm only: a guessed lifetime is worse than a miss, while a
-renewal can always use the resident's own stored durations. Owner: `NamespacePolicyRegistry`,
-`WarmRegistry`, `TtlContract`.
+renewal can always use the resident's own stored durations. `KeepWarm` asks
+`resolveForKeepWarm`, which runs the complete longest-prefix resolution before it judges the
+trigger — a trigger scan over only the active prefixes would let `"users:vip:*"`'s `OFF` be
+bypassed by its parent (see _Key policy resolution and background warming_). Owner:
+`KeyPolicyRegistry`, `WarmRegistry`, `TtlContract`, `KeepWarm`. The shipped shape declared the two
+triggers on `@ZetaCached` and resolved them by namespace; a flat key has no derivable namespace at
+startup, so the declaration moved to the pattern registry and the annotation kept none.
 
 **Every decision is sent once, and a same-incarnation batch is reduced.** `WorkerBroadcaster`
 publishes each HOT or COOL exactly once; the receiver's version guard makes a late duplicate
@@ -1977,13 +2010,13 @@ second failure would double-count the outage that opened the breaker. Owner: `Ba
 
 **The breaker settles before any caller sees the outcome.** `reload` returns the _dependent_ future
 produced by `whenComplete(settle)`, not the load future. JDK dependents run in LIFO order, so a
-caller that attached to the load future ran before the breaker recorded the load: a HALF_OPEN probe
+caller that attached to the load future ran before the breaker recorded the load: a HALF*OPEN probe
 that had just succeeded still held its slot, so the next request was refused as "probe in flight"
 (and a failure still admitted traffic until the callback ran). The comment claimed the opposite
 ordering because it read registration order, not stack order. Returning the chain makes the order a
 property of the returned future. `reloadNow` waits with `get()`: an interrupt cancels the execution
 and abandons the probe slot (a shutdown must not trip a breaker against the source, and the calling
-thread must not be pinned for the full 30 s refresh budget), and both entry points abandon on _any_
+thread must not be pinned for the full 30 s refresh budget), and both entry points abandon on \_any*
 submission failure, not only on `RejectedExecutionException` — a leaked probe slot is a HALF_OPEN
 episode that never closes. Owner: `BackgroundReloader.reload`, `BackgroundReloader.reloadNow`.
 
@@ -2010,10 +2043,10 @@ guard, because the flight is still in the deduplication table and not yet comple
 commit callback that read the same key would otherwise join this flight and block on it. Owner:
 `SingleFlight.finishFlight`, `commitLeaderValue`.
 
-**A stamp names the episode that admitted it.** `CircuitBreaker` stamps carry the CLOSED/HALF_OPEN
+**A stamp names the episode that admitted it.** `CircuitBreaker` stamps carry the CLOSED/HALF*OPEN
 episode generation, with one flag bit separating a probe from a plain admission. A `CLOSED` stamp used
 to be the constant `0`, so a request admitted before a trip and settled after the breaker healed was
-recorded into the _new_ window: one late failure could re-trip a just-recovered shard. The generation
+recorded into the \_new* window: one late failure could re-trip a just-recovered shard. The generation
 check drops it. Owner: `CircuitBreaker.tryAcquireStamp`, `settle`.
 
 **The breaker is per key, sliding-window, and deliberately asymmetric.** `CLOSED` trips to
@@ -2039,14 +2072,25 @@ to an empty array when configured-but-empty, and a partial resolution keeps the 
 an exception matching no resolved name is not a failure. Owner:
 `CircuitBreaker.resolveIncludeClasses`, `isIgnorableException`.
 
-**Sharding follows the annotation namespace.** `CircuitBreakerRegistry.prefixOf` reads the segment
+**Sharding follows the same longest-prefix rule as policy.** `CircuitBreakerRegistry` holds a
+`KeyPolicyRegistry` and asks it for the shard: one exact key, else the literal of the longest
+matching prefix pattern, else `_default` (`shardOf(key, DEFAULT_BUCKET)`). A slow `"users:*"`
+family therefore trips its own shard and nothing else, while every key of that family lands on the
+same breaker, so the rate that opens it is measured over the population that shares the source. The
+rule is not a second matcher: the same `startsWith` decision that picks a loader picks the shard,
+which is what makes "the family whose source is failing" and "the family whose breaker is open" the
+same set. The shipped shape instead guessed from the encoded string: `prefixOf` read the segment
 before the namespace delimiter (`U+0000`) first, then the conventional `:` datasource prefix, and
-falls back to one shared bucket. Without the delimiter check every annotated key — whose physical
-form is `cache\u0000logicalKey` — shared the default shard whenever the logical key held no colon,
+fell back to one shared bucket. Without the delimiter check every annotated key — whose physical
+form was `cache\u0000logicalKey` — shared the default shard whenever the logical key held no colon,
 so one slow `@ZetaCached` namespace tripped every other namespace with it; when the logical key did
-hold one (the default-key encoding, a composite id), the colon split inside the logical key and
+hold one (a composite id, the default-key body), the colon split inside the logical key and
 scattered one namespace's failures across high-cardinality shards, preventing the breaker from
-tripping and evicting state. Owner: `CircuitBreakerRegistry`.
+tripping and evicting state. Both readings were guesses about a string the caller never wrote.
+Injecting the registry here costs no dependency edge: `KeyPolicyRegistry` reads configuration and
+builds immutable policies, never touching the cache, `SingleFlight` or a Spring bean, so the breaker
+is one more reader of a frozen snapshot rather than a cycle to break with a lazy proxy. Owner:
+`CircuitBreakerRegistry`, `KeyPolicyRegistry.shardOf`.
 
 **Window validation and the exception filters are resolved once per configuration.** Every new
 prefix built a `CircuitBreaker`, and each construction re-ran `validateConfig` and resolved
@@ -2364,10 +2408,7 @@ selection bound is only the current tide's qualifying count, so 900 surviving in
 renewal numerator. The routing beacon is the compact 2+2 role-evidence array of `hotLimit × 32` rooms (≈16 KB
 at 1024 — no key strings retained, so cold keys stay GC-eligible), with a ~0.37% false-positive
 rate at full capacity. A false positive only routes a cold key onto the bounded hot path, whose
-counts converge in the same table. The beacon is read on every count, so its size has a
-cache-level throughput effect: 1024 (16 KB, L1/L2-resident) measured consistently fastest on a
-16-thread sweep. The "capacity starves" penalty for limits below the hot-key count did not
-materialize — the cold path carries un-promoted hot keys without measurable loss.
+counts converge in the same table. The beacon is read on every count, so its footprint stays small: `1024 × 32` rooms is ≈16 KB (L1/L2 cache sized), and keys beyond `hotLimit` fall back to the cold path (no sweep table is archived here; see [README.md benchmark block](../README.md#performance-benchmarks) for current hot-path throughput).
 
 **The promotion floor is a renew-disambiguated governor (`MoonsTidalForce`).** The absolute floor
 (10) is only a seed: the floor never filters above the histogram boundary. Every governor number is
@@ -3384,34 +3425,37 @@ counters it just retired, and a scrape allocates no view object. `WindowGeometry
 `describeCool` define the cool-down arithmetic; `RuleBinding` keeps the promoted rule and the
 counters of its id together, so the cooling check reads one entry object and never re-resolves the
 rule. No caller keeps a private `Math.round`, integer division or `instanceof` chain. A snapshot
-whose scan array is empty — the default rule alone, a default plus only `EXACT` rules, or one whose
-pattern rules are all `NAMESPACE` — allocates
-no match cache: every key resolves to the same default binding, an exact index or the namespace
-table, so the cache would only add a hash
+whose scan array is empty — the default rule alone, or a default plus only `EXACT` rules (a
+shadowed `EXACT` rule is not in the index either) — allocates
+no match cache: every key resolves to the same default binding or through the exact index, so the
+cache would only add a hash
 probe to the hot path and retain up to `4 * maxActiveHotKeys` key strings to answer a constant.
 Owner: `RuleSet`, `RuleResolver`,
 `WindowGeometry`, `HotKeyRule`, `RuleBinding`, `HotKeyEndpoint`.
 
-**A namespace rule resolves through a flat table, and each floor gates only the rules behind it.**
-A `NAMESPACE` pattern is a bare cache name — the rule constructor rejects one carrying the delimiter
-— and a key matches it only when the character after the pattern is `:` or U+0000. The namespace of a
-key is therefore the substring before its first delimiter, and at most one pattern can equal it: the
-patterns' key sets are disjoint, so a table hit is exactly the rule a precedence scan would return,
-and the leading namespace segment can be compiled into one immutable open-addressing array. The
-lookup hashes the key's name in a single pass and stops at the delimiter, so it allocates no
-substring, takes no lock and never touches the match cache. The segment stops at the first `PREFIX`
-or `REGEX` rule: such a rule outranks or shadows a namespace rule for some keys, so every namespace
-after it stays in the precedence scan. The floors are then split the same way the resolution walks —
-`globalFloor` over every rule, `nsFloor` over the namespace table and the scan, `scanFloor` over the
-scan and the default — so each comparison protects only the index behind it.
+**A rule scan is one ordered array, and each floor gates only the rules behind it.** Precedence is
+`priority` descending, then specificity (`EXACT` < `PREFIX` < `REGEX`), then pattern length
+descending, so prefix rules arrive in the scan array **longest literal first** and the first
+`startsWith` hit is the longest-prefix match — no trie, no second table, no delimiter scan. An
+`EXACT` rule that is effective for its key (no earlier rule shadows its literal) is lifted out into
+a hash index consulted before the scan, so a special key costs one probe and never allocates a
+cache slot. A `PREFIX` rule comes from the configuration sugar `users:*`, parsed once into
+`PREFIX("users:")`: the pattern is the literal prefix, and the rule matches when the key starts
+with it. The floors are then split the way the resolution walks them — `globalFloor` over every
+rule, `minHotCount` over the scan and the default — so each comparison protects only the index behind
+it.
 
-The failure this prevents is a cache avalanche, not a wrong answer. One 20-QPS `NAMESPACE` rule for a
-seckill namespace used to lower the single floor to 20 for the entire key space, so every warm key of
-every other namespace above 20 QPS was resolved through the bounded match cache: with 40k entries and
+The failure this prevents is a cache avalanche, not a wrong answer. One 20-QPS prefix rule for a
+seckill family used to lower the single floor to 20 for the entire key space, so every warm key of
+every other family above 20 QPS was resolved through the bounded match cache: with 40k entries and
 a longer warm tail than that, Caffeine thrashed and every miss paid a bin lock, a full pattern scan
-and a retained key string. With the split, those keys stop at `scanFloor` after an allocation-free
-table probe, and a deployment whose rules are all `EXACT`/`NAMESPACE` holds no cache at all. Owner:
-`RuleResolver.Snapshot`, `RuleResolver.Snapshot.NamespaceTable`.
+and a retained key string. With the split, those keys stop at `minHotCount` after a hash probe, and a
+deployment whose rules are all `EXACT` holds no cache at all. The shipped shape kept a
+`NAMESPACE` match type and a separate flat `NamespaceTable`: each pattern was a bare namespace
+name, disjoint from its siblings, so a table hit was exactly one rule. Flat keys break that
+disjointness — `"users:"` is a prefix of `"users:vip:"`, both rules match one key — which is why
+`MatchType.NAMESPACE` is gone and the ordering of the scan array is what ranks two prefixes.
+Owner: `RuleResolver.Snapshot`, `RuleSet`, `MatchType`, `HotKeyRule.compareTo`.
 
 **A window holds no ring until it spans slices.** A `KeyWindow` starts as one packed
 `volatile long` — the absolute slice's low 32 bits and the count — and the doubled `long[]` of
@@ -5114,13 +5158,13 @@ recorded watermarks' effect. Owner: `SyncContext.dispatchClearFallback`.
 
 **Five types, one meaning each.**
 
-| Message             | Carries                         | Sent when                                     | Receiver effect                                                           |
-| ------------------- | ------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------- |
-| `REFRESH`           | key, version                    | synced refresh                                | reload a resident (or prewarm-eligible cold key), else guarded invalidate |
-| `INVALIDATE`        | key, version                    | invalidation                                  | version-guarded removal                                                   |
-| `INVALIDATE_BATCH`  | up to 1000 (key, version) pairs | collection invalidation                       | per-key removal on the ordered dispatcher                                 |
-| `INVALIDATE_ALL`    | clear stamp                     | `clearAll()`                                  | sweep entries at or below the stamp + watermark                           |
-| `INVALIDATE_PREFIX` | key prefix, clear stamp         | a scoped namespace clear received from a peer | sweep entries under the prefix + scoped watermark                         |
+| Message             | Carries                         | Sent when                                  | Receiver effect                                                           |
+| ------------------- | ------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------- |
+| `REFRESH`           | key, version                    | synced refresh                             | reload a resident (or prewarm-eligible cold key), else guarded invalidate |
+| `INVALIDATE`        | key, version                    | invalidation                               | version-guarded removal                                                   |
+| `INVALIDATE_BATCH`  | up to 1000 (key, version) pairs | collection invalidation                    | per-key removal on the ordered dispatcher                                 |
+| `INVALIDATE_ALL`    | clear stamp                     | `clearAll()`                               | sweep entries at or below the stamp + watermark                           |
+| `INVALIDATE_PREFIX` | key prefix, clear stamp         | a scoped prefix clear received from a peer | sweep entries under the prefix + scoped watermark                         |
 
 **The type is decoded once into `SyncType`.** The frame's type byte becomes an enum inside
 `WireCodec`, before a listener sees the message; self-ignore, clear-family and jitter requirements
@@ -5210,9 +5254,9 @@ active one, and the version/tombstone guards are re-checked before the write. A 
 task, `nextCovered` for the parked one) and handed to whichever task settles last, which reports the
 highest stamp it satisfied — the write version, the evicted version, or zero when a replacement is
 parked. Evicting at supersede time removed the live resident before its replacement had loaded, so
-the replacement saw an absent key: a dynamic-TTL or prewarm-gated namespace refused the cold load
-(`TTL_NOT_PREWARMABLE` / `ABSENT_NOT_PREWARMABLE`) and the refresh that was meant to renew the key
-deleted it instead, while an admitted cold load took the namespace defaults
+the replacement saw an absent key: a prewarm-gated pattern refused the cold load
+(`ABSENT_NOT_PREWARMABLE`) and the refresh that was meant to renew the key
+deleted it instead, while an admitted cold load took the pattern defaults
 instead of the resident's declared TTLs. Dropping the eviction without the carry is the
 opposite failure: a replacement the policy skips, or one whose load fails, leaves a value the batched
 INVALIDATE already condemned, and a soft-expire degradation leaves it serving as stale. The carry
@@ -5249,27 +5293,33 @@ interruptible load pool, so a peer burst cannot park a local read-miss load. Own
 **A cold REFRESH is a prewarm, not a write mirror.** A peer write of a key this node never served
 previously loaded it on every instance: an N-way source amplification and an L1 pollution, because
 the key was not hot here. `applyValue` now reloads an absent (or logically expired) key only when
-the namespace's prewarm trigger accepts the heat signal (`heatView.isHot` when there is no policy
+the pattern's prewarm trigger accepts the heat signal (`heatView.isHot` when there is no policy
 table). A cold key outside the trigger records a versioned invalidation instead — zero I/O, zero
 entry, with the tombstone and dedup-flight kill preventing a concurrent old read from refilling it.
 A value-carrying PUT no longer exists: the sync plane carries version stamps and invalidation intent
 only, so every peer value is loaded through the same cold-refresh gate.
 The gate holds again inside the deferred task: a REFRESH admitted while its entry was live can reach
-the loader after that entry expired or was evicted, so `executeRefreshTask` re-runs the same refusal
-before the blocking load. Deciding once at enqueue time meant a dynamic-TTL namespace paid one
-blocking source call per queued task and then discarded the value at `writePeerValue`, while a
-static-TTL namespace with prewarm off wrote the cold value into L1 — the one outcome the gate exists
-to prevent.
-Owner: `SyncContext.canColdRefresh`, `coldRefusal`, `applyValue`, `executeRefreshTask`.
+the loader after that entry expired or was evicted, so `executeRefreshTask` re-runs `canColdRefresh`
+before the blocking load. Deciding once at enqueue time let a pattern with prewarm off write a cold
+value into L1 after the resident expired — the one outcome the gate exists to prevent. Similarly,
+when `applyValue` observes a covered removal or an invalidation tombstone while a strictly newer
+in-flight refresh (`coveredVersion + 1 <= activeVersion`) is already running for the key, it folds
+that covered stamp into the active slot instead of evicting the resident out from under the newer
+refresh; a missing loader declaration emits `SyncHook.DegradeReason.NO_LOADER` rather than conflating
+missing wiring with `VALUE_NOT_FOUND`. Owner: `SyncContext.canColdRefresh`, `applyValue`,
+`executeRefreshTask`, `SyncHook.DegradeReason.NO_LOADER`.
 
-**A dynamic-TTL namespace has no cold baseline.** `NamespacePolicyRegistry` marks a namespace with
-a per-call TTL as non-prewarmable and publishes the global default only as a placeholder.
-`writePeerValue` previously applied that default to an absent entry, silently turning a short
-runtime TTL into the long global one. Both the admission path and the atomic write now refuse a
-cold value when the resolved contract is not prewarmable (`TTL_NOT_PREWARMABLE`), degrading to the
-versioned invalidation; a resident keeps its own stored durations, which is the only correct
-lifetime for a peer value. Owner: `SyncContext.applyValue`, `writePeerValue`,
-`NamespacePolicyRegistry.registerAnnotatedNamespace`.
+**Clear runs resolve subsumption in one pass over actually recorded stamps.** A `Batch.Clear` can
+mix `INVALIDATE_ALL` and nested `INVALIDATE_PREFIX` events (`users:vip:` followed by `users:`) while
+concurrent local clears also advance watermarks. Computing `appliedClearStamp` in one pass over the
+effective full-clear stamp and the prefixes that actually advanced fixes three failure modes of the
+former two-pass `covered` + `clearEvents` shape: (1) a narrower prefix clear subsumed by a wider
+prefix in a batch that also carried an older full clear no longer reports the older full-clear stamp
+instead of the covering wider prefix stamp; (2) a prefix clear superseded by a concurrent local
+clear between admission and recording skips with `INVALIDATION_TOMBSTONE` rather than falsely
+reporting in `afterClear` at the full-clear stamp; (3) a narrower prefix clear subsumed by a wider
+prefix without a full clear is reported at the covering prefix stamp instead of falsely skipped.
+Owner: `SyncContext.applyClearRun`, `appliedClearStamp`.
 
 **Control invalidations bypass the payload budget.** `INVALIDATE`, `INVALIDATE_ALL` and
 `INVALIDATE_PREFIX` are O(1) control messages, like a COOL. They carried a payload-sized global
@@ -5638,6 +5688,72 @@ carrier and cached that; sharing the carrier also gives the follower the leader'
 stamp (the stamp is the value's lower bound, not the joiner's later allocation). Owner:
 `HotKeyCache.loadAndCache` (batch).
 
+**A batch read elects per key and settles per shard.** `getAll` turns N point reads
+into one source call per circuit-breaker shard, but the flight cannot be "one future for the batch":
+a `get(k)` that arrives while the batch is in flight has to join it, and a second batch covering the
+same keys has to join it too — otherwise two concurrent page reads send the same query twice, which
+is the failure the verb exists to prevent. So every elected key gets its own `InFlight` in the
+shared table plus one `batch` back-pointer, and the `BatchExecution` owns the shard's single breaker
+admission (one probe, one verdict, one downstream call) and one settlement bit. The single-key hot
+path pays one null field, and per-key completion falls out of the table it already had. Five edge
+guards close batch-only failures: (1) `runInlineBatch` checks `closed || settled` before calling the
+source, preventing a `callerRuns` batch racing `close()` from hitting downstream after shutdown;
+(2) `failBatchForClose` retires entries from `inFlightLoads` via `retireAndFailEntries` so flights
+elected concurrently with `close()` do not linger in the table; (3) `settleIsolatedShard` snapshots
+the returned map before calling `breaker.onSuccess`, so a map that throws on `get(key)` records a
+failure instead of a success; (4) `electShard` rejects same-thread re-entry before admitting a shard
+so re-entrant calls fail fast without spending a downstream query; (5) `ReadContext` memoizes
+throwing lazy TTL suppliers so a broken supplier runs once per batch instead of N times, and
+`loadCacheEntry` marks in-flight background renewals superseded when a foreground load stores a
+value so a slow `renewHard` cannot resurrect a pre-load value under an older TTL. Owner:
+`SingleFlight.loadBatch`, `BatchExecution`, `InFlight.batch`, `ReadContext`, `HotKeyCache.loadCacheEntry`.
+
+**One pre-read stamp per shard, never a block and never a commit-time stamp.** A contiguous block
+reserved before election gives every key a version older than an invalidation that lands while it
+waits, so the whole fill is refused; a stamp taken at commit time outranks the invalidation that
+landed during the I/O, so `staleAgainstInvalidation` and `VersionGuard.shouldSkipValueWrite` both
+pass and the old value returns for a full TTL. One stamp taken after election and immediately
+before the source call is the only shape that is both efficient and safe: the tombstones, the
+prefix watermarks and the entry version all compare per key, and a read fill carries no wire block
+that needs contiguous versions. Owner: `HotKeyCache.stampedBatchReader`.
+
+**Liveness is unconditional; the probe is gated.** Every flight's table removal and exceptional
+completion is covered by at least one unconditional path — close's per-flight trigger,
+`abandonBatch`'s sweep, or the winner's sweep — while only the `trySettle` winner records the
+breaker verdict and releases the probe. Gating the removal on the settlement bit strands exactly
+the keys an electing thread inserted after close's snapshot: close never saw them, and the elector
+returned believing close owned the batch, so every follower of those keys waited for its timeout.
+Owner: `SingleFlight.abandonBatch`, `failBatchForClose`.
+
+**A batch never settles on its reader thread.** `InterruptingAsync` publishes a timeout on the
+settlement executor and a normal completion on the worker thread, so both have to converge on one
+`finishBatch`; a task that settled inline would either double-settle — the timeout losing the bit
+after the commit it was supposed to prevent — or, on an `Error` thrown out of the reader, leave
+the shard's flights and its probe behind with nobody left to release them. Owner:
+`SingleFlight.finishBatch`.
+
+**A caller-affine multi-shard batch elects and runs one shard at a time.** Electing every shard
+before running any installs the second shard's flights with `runningThreadId == 0`; a reader of
+the first shard that reads a key of the second joins a flight only this thread can run, and the
+re-entrancy guard cannot see it because that batch has not started. Deadlock, not a slow read.
+Owner: `SingleFlight.loadBatch` (dispatch order).
+
+**A fatal `Error` drains its shard, then leaves.** Continuing after an `OutOfMemoryError` spends
+source calls whose answers the caller can never receive — `resolveFailed` rethrows an `Error` and
+the aggregation discards the partial map — while marking the remaining shards `REJECTED` forges
+`SUPPRESSED_EXECUTOR`, presenting a JVM `Error` as executor saturation. The caller-affine path
+therefore stops committing, retires and fails every remaining flight of the current shard, and
+rethrows; a non-caller-affine call has already dispatched every shard, so it reports the `Error`
+through the per-key outcome instead. Owner: `SingleFlight.runInlineBatch`, `finishBatch`.
+
+**Ruled out: admitting a whole batch on its first key's shard.** The breaker prefix exists to
+separate failure domains, and one admission for a mixed batch breaks it in both directions: a
+healthy family queued behind a sick one trips with it, and a sick family's keys queued behind
+a healthy one bypass an open breaker and keep hitting the failing source. It also spends one
+`HALF_OPEN` probe on a batch that belongs to neither domain. Grouping by
+`CircuitBreakerRegistry.shardOf` costs a grouping map only when the batch actually spans shards.
+Owner: `SingleFlight.loadBatch`, `CircuitBreakerRegistry.shardOf`.
+
 Owner: `SingleFlight`, `HotKeyCache` (`dropLocal`, `dropAndBroadcastInvalidate`,
 `putThrough`, `putLocal`, `refresh`).
 
@@ -5744,7 +5860,7 @@ returns `false` on a transport error instead of logging one WARN per message, an
 the publisher swallowed each exception and logged it with a full stack trace, while the public
 broadcast methods returned `void`; a 1,024-key chunk produced 1,024 WARNs, and
 `BroadcastBuffer.sendFailureCounter` stayed at zero because the catch around the void calls could
-never fire. The `zeta.stall.broadcast_storm.stopped.total` meter therefore missed a real transport
+never fire. The `zeta.stall.broadcast.storm.stopped.total` meter therefore missed a real transport
 outage while the log flooded. Invalidation publishes are one message each and log one WARN on
 failure; their volume counter stays in the publisher. Owner: `CacheSyncPublisher.publishSync`,
 `publishDeduped`, `BroadcastBuffer.send`.
@@ -5805,7 +5921,7 @@ granted batch.
 
 **Every clear shares one dispatch channel.** `INVALIDATE_ALL` and `INVALIDATE_PREFIX` dispatch
 under one non-String key, because their cost is the L1 table itself: concurrent sweeps of
-unrelated namespaces only competed for the same table and starved the per-key tasks. One channel
+unrelated key families only competed for the same table and starved the per-key tasks. One channel
 also makes them coalescable: the batch merges every clear's stamp into its accumulator and then
 runs a single `entrySet` pass, judging each resident from the value the iterator already holds and
 using `computeIfPresent` for the guarded removal (no separate `getIfPresent` before the bin lock, no
@@ -6204,14 +6320,14 @@ version, COOL, invalidation, `cleanUp`, shutdown, retirement after a fire — go
 `cancelTask` helper. Two failures this closes. A positive leak: a placeholder replaced by a newer
 write, retired by a `plan == null` entry, or removed by COOL never decremented, so the count stayed
 above zero forever and every maintenance tick walked up to `max-tasks` entries for nothing. A
-negative underflow: `cleanUp` decremented inside a `removeIf` predicate, which runs *before* the
+negative underflow: `cleanUp` decremented inside a `removeIf` predicate, which runs _before_ the
 map's own removal, so a concurrent `cancel` of the same entry decremented again — the counter fell
 below zero (`get() == 0` then never held), and cleanup was skipped permanently while real
 placeholders kept consuming the task budget. Owner: `KeepWarm.cleanUp`, `KeepWarm.cancelTask`,
 `WarmTask`.
 
 **A retried renewal never resurrects a cancelled cycle.** `retryAfterBackoff` installs its retry only
-when the map still holds *that* task instance; a missing entry means the cycle was ended while the
+when the map still holds _that_ task instance; a missing entry means the cycle was ended while the
 renewal was in flight (a COOL verdict, a newer write, a shutdown), and re-creating it there resumed a
 warm loop the application had already stopped. The closed check is re-run after the `compute`, the
 same way the arming path does it, so a shutdown that lands mid-compute cannot leave a retry in a
@@ -6349,8 +6465,7 @@ the advice and served the stale value. Every view of one method group already sh
 with one identity comparison; a plan from a second table — a warm spec scanned for the interface
 while the call resolved the implementation table — compares both `specific` methods through
 `PlanResolver.sameMethod`, which resolves each against the proxy's ultimate target class. Owner:
-`ZetaCacheInterceptor.invoke`, `RefreshBypass`, `PlanResolver.sameMethod`,
-`AnnotatedWarmLoaderBinder.AnnotatedWarmLoader`.
+`ZetaCacheInterceptor.invoke`, `RefreshBypass`, `PlanResolver.sameMethod`.
 
 **The bypass marker is a per-thread map entry, not a thread-local.** Every cached read has to ask
 "is this call the refresh I am running?", and a `ThreadLocal` answers that question by writing to
@@ -6365,35 +6480,30 @@ state entirely: with no refresh running, a hit never touches the map. The marker
 refresh of another method does not drop the outer bypass. Owner: `ZetaCacheInterceptor.BYPASSES`,
 `ZetaCacheInterceptor.invokeBypassingCache`, `ZetaCacheInterceptor.consumeBypass`.
 
-**A `Map` default key is encoded by its entries.** A `Map` is not an `Iterable`, so the encoder's
-fallback rendered it as `o<len>:<toString>`; `Map.of("a", 1)` and `Map.of("a", "1")` then shared
-`o5:{a=1}` — one cache entry serving an `Integer` to a caller that asked for a `String` — and the
-entry order of an immutable map is unspecified, so a synced put on one node and a cross-node
-invalidation on another could address different keys for the same map. A `Map` now takes `m[...]`
-with each entry encoded as `key=value` and the encoded entries sorted, which is order-independent,
-type-preserving and self-delimiting: a value containing `,` or `=` cannot be mistaken for another
-entry because every part carries its own tag and length. A self-referential map is rejected by the
-same ancestor walk that already guarded arrays, sets and iterables instead of expanding until the
-stack overflowed. Owner: `DefaultKey.Encoder.appendMap`.
+**A key is the caller's text: `String` verbatim, any other non-null scalar by `String.valueOf`.**
+`CachePlan.stringifyKey` is the only conversion in the annotation layer. A `String` is the key as
+written (blank fails the call), and every other scalar — `Long`, `Integer`, `UUID`, an enum, a
+`BigDecimal` — is rendered by `String.valueOf`, so `key = "#id"` on `42L` addresses `"42"` and
+nothing else. That means `Long 42` and `Integer 42` are one entry, which is the accepted price of a
+flat key space: there is nowhere to carry a type tag, and the caller can read in the log exactly
+what was stored. A caller that must keep two types apart writes the distinction into the expression
+(`"'long:' + #id"`).
 
-**A key decoder accepts only the text its encoder writes.** `ScalarType` used the JDK parsers
-directly (`Integer.valueOf`, `new BigDecimal`, `UUID.fromString`), which accept `+5`, `05`, `-0`,
-`1e3` and an uppercase UUID. The encoder never writes those, so a decoded key was a physical key no
-`@ZetaInvalidate` could reproduce: the background loader re-stored the entry under the
-non-canonical shape it had just read, the invalidation wrote the canonical one, and the entry
-survived every removal until its TTL — a ghost value served for the rest of the window. Each type
-now parses a slice with the canonical grammar its encoder emits (`CanonicalInt.parseSignedLong`,
-`isCanonicalSignedDecimal`, a lowercase UUID walk, and `BigDecimal.toString()` equality), and the
-decoder no longer copies a token before rejecting it. Owner: `KeyEncoding.ScalarType`,
-`CanonicalInt`.
+**A container is refused, because its text would be an identity hash.** An array, a `Collection`
+or a `Map` stringifies to `[I@1a2b3c` — the identity hash of one instance on one JVM — so the same
+logical argument missed on every call and after every restart, and no invalidation could name the
+entry. `stringifyKey` throws at the call and names the method, which puts the failure in front of
+the caller instead of leaving an entry nothing can reach. A batch removal expands its `eachKey`
+collection one element at a time through the same rule, so a per-id removal addresses exactly what
+a per-id read wrote.
 
-**A `PLAIN` single value that is an array keys by content.** `PLAIN` appended the value with string
-concatenation, so an array argument produced `users:[I@1b6d3586` — the identity hash of one array
-instance on one JVM. The same logical argument missed on every call and after every restart, and no
-invalidation could name the entry. An array has no scalar text form to append, so a `PLAIN` single
-value that is an array now takes `DefaultKey`'s type-locked content encoding
-(`users:[aI[I:1,I:2]]`) while every other value keeps the plain text. Owner:
-`KeyEncoding.encodeSingle`.
+The shipped shape encoded arguments as typed, self-delimiting parts (`[s5:alice]`, `aI[I:1]`,
+`m[...]` with sorted entries) and carried a decoder (`KeyEncoding.ScalarType`) that accepted only
+the canonical text its own encoder wrote. That machinery existed to make the body invertible — a
+`selfWarmLoader` had to turn a physical key back into arguments — and to keep `Map` iteration order
+and `Set` hash salt out of the key. With no decoder there is nothing to invert, so there is nothing
+to canonicalise; and an encoding could never have covered a caller who writes the key as SpEL.
+Owner: `CachePlan.stringifyKey`, `CachePlan.Key`.
 
 **A guard that only compares parameters compiles to a predicate.** `#id != null` is the most common
 `condition`/`unless` in practice, and it was evaluated by the SpEL interpreter on every call: the
@@ -6420,23 +6530,16 @@ applied for a retained refresh loader. A method whose after-body work reads no a
 copy. Owner: `CachePlan.Write`, `CachePlan.Invalidate.of`, `ZetaCacheInterceptor.write`,
 `ZetaCacheInterceptor.invalidate`.
 
-**One declaration owns a bean's defaults; sibling interfaces must agree.** Two interfaces that both
-declare `@ZetaConfig` used to compete attribute by attribute through a mask (`ConfigMask`,
-`applyMask`, `namespaceProjection`, `intersectAgreed`, ≈250 lines) that removed whatever the method
-itself declared and took `prewarm`/`keepWarm`/`keyFormat` from the sibling that owned the method's
-`cache`. The mask was derived from the winning verb, so the same type pair meant different things
-depending on which method resolved: a method that happened to declare `hardTtl` hid a genuine
-disagreement in the interfaces and the neighbouring method then failed, and the projection was
-subtle enough that `mergeConfig(base, config)` preferring its primary argument made a class-level
-`cache` shadow the interface's own, so every sibling looked like it owned the same namespace — an
-interface declaring `cache = "a", prewarm = LOCAL` either failed startup for a method that never
-used its namespace or lent that `prewarm` to a `"b"` entry. The rule is now structural and per type
-pair only: maximal sibling declarations must be equal (`nothing` is not equal to a value), a
-disagreement fails startup with both interfaces and the owner named, and no method attribute can
-mask it. An explicit `@ZetaConfig` on the implementing type ends the interface competition
-altogether — that declaration is the bean's whole default set — so an intended split has one
-declared owner instead of a per-method mask. Owner: `PlanResolver.resolveConfig`,
-`PlanResolver.resolveInterfaceConfig`.
+**The class-level default layer was removed with the namespace.** `@ZetaConfig` supplied a
+`cache` name, the two TTLs, the warming triggers and the key format, and its merge rules were the
+most intricate part of the resolver: sibling interfaces competed attribute by attribute, a method
+attribute masked the disagreement, a class-named `cache` shadowed the interface's own, and the mask
+had to be derived from whichever verb won. All four attributes are gone — a class cannot name a
+prefix, a trigger or a format it does not own — so there is no second declaration layer left to
+arbitrate: a method declares what only a method can answer, and a pattern declares the rest (see
+_Key policy resolution and background warming_). What remains is the rule the mask existed to hide,
+kept for the verbs: two unrelated maximal declarations that disagree fail startup naming both, never
+whichever the scan reached first. Owner: `PlanResolver.resolveVerb`, `PlanResolver.chooseWinner`.
 
 **One class is scanned once.** Two callers that missed the plan table at the same time both walked
 the interface graph, compiled every annotated method's SpEL, merged the same warm specs and staged
@@ -6446,27 +6549,13 @@ registry the winner had just changed. A transient per-class lock now serializes 
 is removed as soon as the table is published, so the lock lives as long as the scan, not as long as
 the class. Owner: `PlanResolver.lookupOrScanPlanTable`, `PlanResolver.scanUnderLock`.
 
-**A failed scan publishes no warm loader and no half-registered contract.** `readPlan`/`writePlan`
-collect their namespace contract into the scan's `BuiltPlans` instead of registering it, and
-`scanRoots` publishes the batch only after every group of that class has resolved: a later method's
-condition, key, TTL or permanent-sync failure used to leave an earlier method's TTLs and triggers
-in the registry, so a namespace no plan served still carried a TTL regime and prewarm trigger. The
-scan’s key-format declarations are staged the same way: `NamespaceKeys.Staging` records what each
-namespace resolved to and publishes nothing until `scanRoots` has accepted every group and every
-warm spec, so a method whose key expression fails after its namespace was registered no longer
-leaves that namespace in the registry with a format no plan uses — `MethodResolution.encoding` used
-to write `NamespaceKeys.byName` directly during the build. `commitScanState` then makes the two
-publications one step: it validates the warm batch against itself and the published loaders under
-the warm-spec lock, commits the key-format staging while still holding it, and only then merges the
-warm specs. A commit failure (a concurrent registration moved a pinned namespace’s format) leaves
-neither a loader nor a format behind, where publishing the warm specs first left the loader batch
-for a scan whose key-format commit then failed. The publication is atomic for a scan
-that fails validation, not for a registry rejection inside the contract batch:
-`registerAnnotatedNamespace` still writes contract by contract, so a conflicting trigger on the
-second of three contracts leaves the first behind. Owner:
-`PlanResolver.scanRoots`, `PlanResolver.commitScanState`, `PlanResolver.BuiltPlans`,
-`PlanResolver.PendingContract`, `NamespaceKeys.Staging`,
-`NamespacePolicyRegistry.registerAnnotatedNamespace`.
+**A failed scan publishes no plan table.** `readPlan`/`writePlan` collect their resolved groups
+into the scan's `BuiltPlans`, and `scanRoots` publishes the table only after every group of that
+class has resolved: a later method's condition, key or TTL failure used to leave an earlier method's
+plans visible to a concurrent lookup, and nothing rolled them back. No registry write is involved
+any more — `PlanResolver` publishes no policy contract, no warm loader and no key format, so the
+staged-publication ordering that used to guard those three has nothing left to order.
+Owner: `PlanResolver.scanRoots`, `PlanResolver.BuiltPlans`.
 
 **An `eachKey` single argument avoids the SpEL context.** A `key = "#ids"` invalidation with
 `eachKey = true` used to build `ZetaEvaluationContext`, its root and a `TypedValue` on every call
@@ -6478,9 +6567,9 @@ expression with a receiver or `#result` still needs a context. Expansion also re
 empty/single/set/cap sequence, kept to save the boxing `Array.get` charges the other array shapes
 already paid, and every copy had to restate the cap and the null rule — the drift the shared
 `addKey` removes on a path that runs once per declared batch removal, never per read. `Key` no longer copies an erased
-array into its declared component type: every reference array encodes as `aO`, and PLAIN forbids
-array keys, so the copy changed no output byte. Owner: `CachePlan.Invalidate.Operation`,
-`CachePlan.Key`, `DefaultKey.collection`.
+array into its declared component type: every reference array encodes as `aO`, so the copy changed
+no output byte. Owner: `CachePlan.Invalidate.Operation`,
+`CachePlan.Key`, `CachePlan.stringifyKey`.
 
 **The plan's hot-path carriers are monomorphic.** `Key`, `Ttl`, `CompiledExpression` and an
 invalidation `Operation` are final classes, not sealed hierarchies of one-field records. An L1 hit
@@ -6493,29 +6582,29 @@ record shapes, and makes the `Read` flag word unnecessary (`optional` is a field
 orthogonal states, and merging them would replace the sealed check with nullable fields. Owner:
 `CachePlan`, `CompiledExpression`.
 
-**An explicit key encodes one value exactly like one default-key argument.** An absent key over a
-single-argument method encodes the canonical `DefaultKey` form (`[s5:alice]`), while `key = "#id"`
-used to concatenate the raw value (`alice`), so a query and an invalidation written against the
-same argument addressed different entries and the removal silently missed. The same split made
-`key = "#root.args"` wrap the whole argument list in an `aO[...]` part instead of using the
-multi-argument default form. `Key` routes every explicitly selected value through
-`DefaultKey.encodeSingle(namespace, value)`; a whole `#root.args` is recognized from the
-parsed AST and uses the argument-list encoding, so it matches an absent key for the same call.
-`Key` is one final class with four exclusive kinds — a constant physical key, one argument, the
-argument list, or a SpEL expression — so a constant key with an argument index or a retained
-expression on a constant is not representable; the kind is chosen once at resolution. A
-context-free expression is folded to a constant physical key there, and a constant `null` fails
-startup instead of throwing on every call. A single final class keeps the hit-path `resolve` call
-monomorphic rather than splitting it across four record implementations.
-Arrays are still encoded by content, not by the identity hash of `Object.toString()`; a varargs
-tail stays off the single-argument fast path so the value lookup can return the whole array (or the
-expanded arguments) intact. The lookup normalizes every shape to a component-typed array: a packed
+**An explicit key and a positional key are the same text, because one rule renders both.** A read
+declaring `key = "#id"` and an invalidation declaring `key = "#p0"` on the same argument both pass
+the value through `CachePlan.stringifyKey`, so they cannot disagree and a removal cannot silently
+miss the entry the read created. The shipped shape needed an equivalence proof here — the absent key
+encoded `[s5:alice]` while `key = "#id"` concatenated `alice`, so a query and an invalidation
+written against one argument addressed different entries, and `key = "#root.args"` wrapped the list
+in an `aO[...]` part instead of the multi-argument form. One conversion rule removes the question
+rather than answering it.
+`Key` is one final class with two shapes — a constant folded at resolution, or one compiled
+expression — so a constant key carrying a retained expression is not representable, and the
+hit-path `resolve` call stays monomorphic. A context-free expression is folded to its text there; a
+constant `null`, or one that folds to a blank string, fails startup instead of throwing on every
+call.
+Arrays are no longer key material at all (a container result is refused); what remains of the old
+normalizer serves `Method.invoke`. A varargs tail stays off the single-argument fast path so the
+value lookup can return the whole array (or the expanded arguments) intact, and the lookup
+normalizes every shape to a component-typed array: a packed
 tail is returned as-is, an expanded tail is copied with `java.lang.reflect.Array` (so a
 `String...` always yields `String[]`, never an `Object[]`), one expanded value is wrapped rather
 than returned as a scalar, and zero expanded values yield an empty array instead of `null`. A
 generic interface erases `T...` to `Object[]`, so a call through that view hands the implementation
 an `Object[]` container even when it declares `String...`; that container is copied element by
-element into the declared component type before the key is evaluated or a refresh is packed. The
+element into the declared component type before a refresh is packed. The
 same normalizer adapts every non-varargs array parameter (`T[]` erases the same way), not only the
 last one, and the adaptation is recursive: a `String[][]` parameter accepts an `Object[]` of
 `Object[]` rows. Without that copy a generic `find(T[] ids)` left the first parameter as
@@ -6533,16 +6622,9 @@ throw `ArrayIndexOutOfBoundsException` before a refresh, while the missing fixed
 and a missing tail becomes an empty array. A reported tail that is not a plain `Object[]` is one
 element of the declared component type, so a single empty row of a `String[]...` parameter stays one
 row instead of collapsing to zero: the erased packed shape is exactly `Object[]`, while any other
-array class is a row that `Array.set` was about to store. `DefaultKey` sizes the builder for a single `String`
-value from its text length (the tag, the worst-case decimal length prefix and the brackets), so a
-UUID key does not grow and copy the builder on every hit; the single-argument `encode` path uses the
-same estimate, while the other scalars fit the 24-byte default (a `Long` is the widest). A
-multi-argument key is sized from the same facts — prefix, one allowance per argument and the full
-text length of every `CharSequence` — because the fixed 32-byte slack made a two-id key copy the
-prefix and the first id on the first append; an under-estimate costs one `StringBuilder` growth,
-never correctness. Owner:
-`CachePlan.Key`, `CompiledExpression.wholeRootArgs`, `ParameterBindings.pack`,
-`ParameterBindings.varargsTail`, `ParameterBindings.adaptArgument`, `DefaultKey`.
+array class is a row that `Array.set` was about to store. Owner:
+`CachePlan.Key`, `CachePlan.stringifyKey`, `ParameterBindings.pack`,
+`ParameterBindings.varargsTail`, `ParameterBindings.adaptArgument`.
 
 **The plan binds to the group's most-specific method.** A JDK proxy reports the interface
 `Method`, which may carry no parameter-name metadata and has no body, so `#root.method` and a
@@ -6638,46 +6720,15 @@ candidate that resolves back to the erased signature is skipped, so `foo(T)` and
 one interface never merge. Owner: `PlanResolver.getSpecificMethod`,
 `PlanResolver.resolveGenericInterfaceOverride`.
 
-**Class defaults are an attribute-wise fallback, and only applicable roots contribute.** `@ZetaConfig`
-supplies the namespace, the two TTLs, the warming triggers and the key format, and a method
-attribute always overrides it. A class root merges its superclass chain nearest first, and that
-chain is the whole answer as soon as one of its types declares `@ZetaConfig`: an explicit
-declaration on the implementing type owns the bean's defaults, so the interfaces it implements
-cannot fail its startup and none of their attributes applies. Only a class that declares none takes
-its defaults from the interfaces that carry the group’s views, so a class implementing two
-unrelated business interfaces still does not let the first interface’s `@ZetaConfig(cache = "a")`
-lend its namespace to a method declared on the second interface, whose own `cache = "b"` would
-otherwise be ignored. A method only the class declares has no interface view, so every implemented
-interface competes there. Within the interface graph only maximal declarations compete — a
-sub-interface dominates its parents — and either one maximal declaration answers or several that
-are equal do; two that differ in any attribute fail resolution instead of taking the first one the
-scan reaches, which is the same ambiguity rule as the verb comparison. The disagreement is a
-property of the type pair, so no method attribute hides it: the mask that used to drop the
-attributes a method declared made one pair mean different things for two methods, let a
-method-level `hardTtl` silence a conflict its neighbour then hit, and left a class-only
-`@ZetaCached(cache = "combined")` under interfaces naming `users` and `orders` to be decided by a
-namespace projection instead of by its author. When such a split is intended, `@ZetaConfig` on the
-implementing type settles it — that is the declaration the startup error asks for. Within one
-declaration the annotations merge attribute by attribute,
-nearest first: two composed annotations that carry `@ZetaConfig` at the same meta-distance merge the
-same way, and a disagreement on one attribute fails startup instead of the first annotation in
-`MergedAnnotations` order silently winning; the single-annotation case stays allocation-free. A
-subclass may set only `hardTtl` and inherit the parent’s `cache`, instead of
-`MergedAnnotations.get` returning the child’s single annotation with an empty `cache`. Starting at
-the declaring class lost a default on a subclass: an inherited `@ZetaCached(key = "#p0")` on
-`BaseService` resolved against `BaseService`, never saw `@ZetaConfig(cache = "orders")` on
-`OrderServiceImpl`, and bean creation failed with "cache name must not be blank"; a child repository
-interface extending an annotated parent lost it the same way on a JDK proxy. A blank `cache` after
-the fallback still fails startup; the method annotation’s `cache` is empty-only, so a method that
-forgot both names cannot silently address a namespace. `"0"` remains an explicit "configured
-default" and does not inherit the class TTL. A single `TYPE_HIERARCHY` scan of the bean class
-answered all of this in one lookup but could not tell which type contributed an attribute, so two
-sibling interfaces were folded into one configuration:
-`CompositeService implements UserReader, OrderReader` wrote orders into the users namespace and gave
-the user method the orders soft TTL, and the same class behind a JDK proxy answered differently.
-The resolver therefore reads each type’s `DIRECT` declaration and walks the graph itself. Owner:
-`PlanResolver.resolveConfig`, `PlanResolver.resolveInterfaceConfig`,
-`PlanResolver.readDirectConfig`.
+**The class-level default graph is gone; only the verb graph is walked.** `@ZetaConfig` used to
+merge its `cache`, TTLs, triggers and key format across the bean's superclass chain and its
+interfaces, and its failure record is why this resolver reads each type's `DIRECT` declaration
+instead of one `TYPE_HIERARCHY` search: a single hierarchy scan cannot say which type contributed an
+attribute, so `CompositeService implements UserReader, OrderReader` wrote orders into the `users`
+namespace and gave the user method the orders soft TTL. With the attributes removed there is no
+per-type default left to attribute, and the same walk answers only the question it can answer
+honestly — which view declares the verb, and whether two maximal views disagree.
+Owner: `PlanResolver.resolveVerb`.
 
 **Inheritance dominance is a partial order, so every maximal view is compared.** Grouping by the
 most-specific implementation method still leaves the superclass methods and every interface method
@@ -6693,8 +6744,8 @@ winner, is load-bearing: with `SubInterface` extending `SuperInterface` and an u
 current winner, so ignored), then `SubInterface` (which dominates the winner and replaces it),
 hiding the real conflict between `SubInterface` and `OtherInterface`. A short-circuit that let an
 annotated most-specific method win outright hid the same ambiguity for an inherited superclass
-method: a subclass that kept its parent's `@ZetaCached` and newly implemented an interface with a
-different namespace never compared the two, so the interface's declaration was silently ignored.
+method: a subclass that kept its parent's `@ZetaCached` and newly implemented an interface declaring a
+different `key` never compared the two, so the interface's declaration was silently ignored.
 The view set is also deduplicated with `Method` equality because the class-plus-interface walk
 reaches one method through several paths. Owner: `PlanResolver.resolveVerb`, `dominates`.
 
@@ -6747,10 +6798,10 @@ view, a key built from `#root.targetClass.simpleName` changed with every generat
 two calls through the same interface addressed different entries, and `#root.targetClass` exposed an
 internal generated class to the expression. The proxy path carries the unwrapped receiver used by
 `#root.target` and a reflective refresh. Every receiver goes through the same pipeline:
-`unwrapTarget` returns a plain object unchanged, and a receiver that is itself an `Advised` proxy is
+`ProxySupport.unwrap` returns a plain object unchanged, and a receiver that is itself an `Advised` proxy is
 unwrapped to the object the body should run on. When the target-class table misses, the lookup also
 tries the method's declaring-type table before giving up. Owner: `ZetaCacheInterceptor.resolveProxyPlan`,
-`PlanResolver.cachedTable`, `unwrapTarget`, `resolveTargetClass`, `lookupPlanForMethod`;
+`PlanResolver.cachedTable`, `ProxySupport.unwrap`, `ProxySupport.targetClass`, `PlanResolver.lookupPlanForMethod`;
 `ZetaCacheInterceptor.ReadLoader.invokeTarget`.
 
 **A repository hit answers from the declaring interface’s table.** A Spring Data call is the one
@@ -6760,30 +6811,25 @@ receiver, derived the authoritative class from its interfaces and allocated a
 `ResolvedInvocation`. The interceptor answers that shape from
 `cachedTable(method.getDeclaringClass())`, guarded by
 `mostSpecificInterface(proxy.getInterfaces(), declaring) == declaring`: a proxy that also exposes a
-child interface must be resolved against the child, whose `@ZetaConfig` is what the caller’s chain
-was built for, and taking the plan from the parent’s table wrote into the parent’s namespace when
-`ChildRepo extends BaseRepo` answered `baseNS` instead of `childNS`. Two layers are covered: a plain
+child interface must be resolved against the child, whose declarations are what the caller’s chain
+was built for, and taking the plan from the parent’s table addressed the parent’s keys when
+`ChildRepo extends BaseRepo` answered the parent plan instead of the child’s. Two layers are covered: a plain
 target that does not implement the view dispatches on the proxy, and an inner `Advised` JDK proxy
 dispatches on itself only when its own singleton target is plain and does not implement the view —
 otherwise the receiver is an ordinary nested bean whose chain the slow path must still unwrap.
 Owner: `ZetaCacheInterceptor.invoke`, `ZetaCacheInterceptor.repositoryPlan`.
 
-**A final method no proxy can override fails resolution.** A CGLIB proxy cannot override a
-`final` method, so `@ZetaCached`, `@ZetaPut` or `@ZetaInvalidate` on a public final method of a
-concrete class was accepted at startup and then silently ignored at runtime: the method still ran,
-just never through the cache. `PlanResolver.requireInterceptable` rejects that shape at proxy
-creation unless an interface view declares the same method; that view lets a JDK proxy intercept,
-while a CGLIB proxy still cannot. The check is tied to the interface view rather than the configured
-proxy mode because the resolver does not own that mode, and an annotation on a method no interface
-exposes is un-interceptable in either mode. When an interface view does exist, resolution logs a
-WARN naming the CGLIB risk and continues: a JDK-proxy application is valid, and the resolver cannot
-see `spring.aop.proxy-target-class` to decide for it. Owner: `PlanResolver.buildPlanForGroup`,
-`requireInterceptable`.
+**A `final` method is accepted at resolution; CGLIB limits concrete classes.** Because `PlanResolver`
+cannot observe the effective proxy mode across programmatic and JDK proxies, it does not reject or filter
+`final` methods at resolution. An interface-declared method implemented as `final` on a bean intercepts
+normally behind a JDK proxy; on a concrete class with no proxied interface view, CGLIB cannot override a
+`final` method and the annotation stays inert by Spring's proxy semantics. Owner: `PlanResolver`,
+`ZetaCacheAdvisor`.
 
 **Resolution is the fail-fast boundary.** The advisor's pointcut calls the interceptor's plan
 resolution while Spring decides whether to proxy a bean, so a configuration error surfaces at bean
 creation instead of the first request. Resolution validates the whole verb: exactly one of the three
-annotations (a second is rejected instead of silently shadowing the first), a non-blank namespace, a
+annotations (a second is rejected instead of silently shadowing the first), a non-blank key, a
 value return type (`void` and `Void` cannot produce a cacheable value), every configured expression
 parsed with its role and method in the failure message, every positional `#pN`/`#aN` reference in
 range, the slot table reserving every discovered name that spells a positional alias (so `#pN` can
@@ -6811,19 +6857,20 @@ read the invocation. Rejecting all of these at resolution keeps the key, TTL and
 evaluations pure functions of the invocation; a declared parameter name is legal unless it is
 reserved.
 `#result` is admitted exactly where the caller declares it bound — a read key/TTL, a pre-invocation
-key, and a `void`/`Void` invalidation do not bind a result. A permanent synced `@ZetaPut` is
-rejected at resolution too. The alternative — compile or degrade per call — turns a typo into a
+key, and a `void`/`Void` invalidation do not bind a result. The alternative — compile or degrade per call — turns a typo into a
 runtime log storm, lets a misconfigured cache address wrong keys until someone reads the logs, and
 can run a business side effect before a write configuration error surfaces.
 
-**An unresolved placeholder is a configuration error, not a namespace or a SpEL expression.**
-`cache = "${users.cache}"` resolved with no `ConfigurableBeanFactory` (or with one that leaves the
-token intact) used to become the physical namespace `"${users.cache}\0"` and silently miss every
-real `users` entry. The namespace validator rejects any remaining `${` token. The TTL attributes
-now do the same instead of handing `${my.ttl}` to the SpEL parser, where `$` is a legal identifier
-and `{my.ttl}` an inline list, so the failure named neither the placeholder nor the missing bean
-factory and surfaced as an EL1041E syntax error. One check covers `cache`, `hardTtl` and
+**An unresolved placeholder is a configuration error, not a SpEL expression.**
+`hardTtl = "${my.ttl}"` handed to the SpEL parser is the shape this refuses: `$` is a legal
+identifier and `{my.ttl}` an inline list, so the failure named neither the placeholder nor the
+missing bean factory and surfaced as an EL1041E syntax error. The TTL attributes resolve through
+the embedded-value resolver and reject any remaining `${` token, so a missing property fails
+bean creation with the attribute role and the method. One check covers `hardTtl` and
 `softTtl`; `key` and `unless` remain pure SpEL because `${...}` there is not an embedded value.
+The shipped shape applied the same rule to `namespace` as well and had to reject a resolved
+`"${users.cache}\0"` that silently missed every real `users` entry; with the attribute gone, the
+TTL pair is the whole surface.
 A resolver failure is wrapped with the attribute role and the method, so a missing property names
 the annotation that owns it. The SpEL parser uses the bean factory's classloader so compiled
 expressions resolve against the same loader as the rest of the context. A resolved placeholder is
@@ -6851,25 +6898,23 @@ floating-point literal, a `BigInteger` or `BigDecimal` that is not exactly repre
 `long` throws instead of keeping its low 64 bits, and a runtime evaluation failure propagates.
 The runtime path used to
 call `longValue()` on a `Double`, so `#ratio * 1000` truncated silently and a floating division by
-zero produced the permanent sentinel: a read cached forever, or a synced `@ZetaPut` rejected by the
-permanent-sync check after the body had already committed. `Ttl` is a sealed interface: its
+zero produced the permanent sentinel: a read or write cached forever when the author only supplied a floating-point fraction. `Ttl` is a sealed interface: its
 `Constant` record carries only the folded millis and its `Dynamic` record only the compiled
 expression, role and method; both implement `LongSupplier` so a constant still costs one object and
 a dynamic attribute carries no unused field. Owner: `CachePlan.Ttl`.
 
 **A plan attribute has only the fields its shape can use.** `CachePlan.Key` and `CachePlan.Ttl` are
-sealed interfaces with one record per shape, matching the `Read`/`Write`/`Invalidate` plan themselves.
-The single-class shape left every kind branch reading a different subset of fields while the rest
-stayed `null` or `-1`; a caller that missed the `kind()` guard could decode a constant key with an
-unrelated namespace or index `args[-1]` instead of failing where the key was resolved. Each record now
-holds only the fields that shape uses, and the binder's decoder selection names the record type
-rather than an enum discriminator. Owner: `CachePlan.Key`, `CachePlan.Ttl`,
-`AnnotatedWarmLoaderBinder.buildDecoder`.
+final carriers with one field set per shape, matching the `Read`/`Write`/`Invalidate` plan
+themselves. The single-class shape left every kind branch reading a different subset of fields while
+the rest stayed `null` or `-1`; a caller that missed the `kind()` guard could read a constant key
+with an index `args[-1]` instead of failing where the key was resolved. Each shape now
+holds only the fields it uses, and nothing has to select a decoder from the key's shape. Owner:
+`CachePlan.Key`, `CachePlan.Ttl`.
 
 **Constant folding is a whitelist, not a "reads no variable" test.** `CompiledExpression` records a
 `pureConstant` fact while it walks the AST: no variable, no type, constructor, bean, member,
 function, selection or projection node. Literals, operators and an indexer on a literal receiver
-still fold, so `'global'` becomes a physical key and `60 * 1000` a TTL. A type, constructor or
+still fold, so `'global'` becomes a constant key and `60 * 1000` a TTL. A type, constructor or
 `@bean` reference never reaches this test: `CompiledExpression.inspect` rejects the whole tree at
 resolution, before the folding pass. An unquoted inline-map key is the one member node that does not
 read the invocation: `{ACTIVE: false}` parses the key as a `PropertyOrFieldReference`, but the
@@ -6879,13 +6924,14 @@ constant. The walk skips exactly the even-position `PropertyOrFieldReference` ch
 a context-free map-valued key stays context-free instead of building a `ZetaEvaluationContext` per
 call. Values and computed keys are still walked, so `{a: #p0}` and `{T(...).KEY: 1}` stay dynamic.
 That distinction is what lets resolution evaluate the fold
-without turning a per-call lookup into a startup constant. Folding a key restores self-warming for
-a PLAIN zero-argument method, which could only spell its key as `'global'` and was rejected as a
-non-invertible expression; folding a TTL is what makes `prebuiltPolicy` reachable for the
-arithmetic spellings a deployment actually writes. A folded key that evaluates to `null`, and a
+without turning a per-call lookup into a startup constant. Folding a key is what lets a
+zero-argument method declare `key = "'global'"` as one constant instead of evaluating SpEL on every
+hit; folding a TTL is what makes `prebuiltPolicy` reachable for the
+arithmetic spellings a deployment actually writes. A folded key that evaluates to `null` or to a
+blank string, and a
 constant expression that throws, fail startup with the attribute role and method instead of
 surfacing on the first request. Owner: `CompiledExpression.AstInspector`, `CachePlan.Key`,
-`CachePlan.Ttl`.
+`CachePlan.Ttl`, `CachePlan.stringifyKey`.
 
 **The loader snapshots the argument array it may reuse.** A soft refresh keeps the `ReadLoader`
 after the foreground call returned, so the loader's `target` and `args` are the refresh's only
@@ -6997,8 +7043,7 @@ is one lookup — present means a verb method, absent means an unannotated metho
 scan and no most-specific lookup; only a method reported by a proxy class the user class does not
 declare can still take the fallback. The pointcut and the
 scan filter `Object` methods (both `Object`-declared and overrides of `toString`/`hashCode`/`equals`),
-static, private and non-bridge synthetic methods. A final method is not filtered: `requireInterceptable`
-validates it, because an interface view can still make it interceptable. The interceptor already
+static, private and non-bridge synthetic methods. A final method is not filtered, because an interface view behind a JDK proxy can still make it interceptable. The interceptor already
 skips `Object`-declared calls at invocation; matching them in the pointcut would create a proxy whose
 annotated `toString`/`hashCode` is silently never cached.
 
@@ -7015,10 +7060,8 @@ transaction context exists, so the hook only fired when a test or a direct execu
 the business thread — and there the deferred pre-read stamp could outrank an invalidation the same
 transaction registered after it. A key expression that does not read `#result` is
 resolved before the body, outside the transaction, so a null argument or a null key fails before the
-business side effect. A synced dynamic hard TTL is the only TTL evaluated before the body, because
-a permanent value cannot be broadcast; the evaluated value is reused by the write. Every other TTL,
-and `unless`, waits for the body's return (and, for a TTL, for the result to be non-null and not
-vetoed). Only an expression that actually reads `#result` needs the returned value. A
+business side effect. Both hard and soft `@ZetaPut` TTLs, along with `unless` and any `#result`-dependent key,
+wait for the body's return (and, for a TTL, for the result to be non-null, not vetoed, and have a non-null key), because a synced `@ZetaPut` broadcasts only a versioned invalidation and allows permanent TTLs. Only an expression that actually reads `#result` needs the returned value. A
 result-dependent `@ZetaPut` key that resolves to null skips the write instead of failing after the
 body: the side effect has already committed, so a null key (for example `#result?.id` on a generated
 id that is absent) behaves like `unless = true`, and the caller keeps its value without the cache
@@ -7050,8 +7093,8 @@ parent interface, that method is erased on the target (Spring Data: `SimpleJpaRe
 declaring class generated; an interface never generates a bridge, so a repository child interface
 has none. A three-level generic hierarchy generates a `Number` and an `Object` bridge, and selecting
 the first one made the bridge lookup depend on `Class.getDeclaredMethods()` order, so the widest is
-the stable signature carrier. `TargetMethodResolver.invocable` therefore tries the bridge, then
-walks the plan method's declaring-type supertypes for the erased declaration on a common parent the
+the stable signature carrier. `PlanResolver.targetMethod` therefore tries the bridge, then
+walks the plan method's declaring-type supertypes for `findErasedMethod` on a common parent the
 target actually implements, resolves it with `BridgeMethodResolver.getMostSpecificMethod`, and
 claims reflective access on the selected method. The walk skips static and private declarations and
 chooses the most specific accepting overload: a same-signature static helper otherwise ran instead
@@ -7069,7 +7112,7 @@ leased until its hard TTL instead of being replaced — the previous shape trust
 alone and kept the specialized interface method. Without the access claim the same refresh failed
 with `IllegalAccessException` when the implementation class or its package was not exported to the
 caller's module. That is true even when the refresh executor runs the task inline on the caller's
-own thread (`CallerRunsPolicy`, a synchronous test executor). `TargetMethodResolver.invocable`
+own thread (`CallerRunsPolicy`, a synchronous test executor). `PlanResolver.targetMethod`
 claims access and then checks `canAccess(target)`: when the plan's implementation method cannot be
 opened but the reported interface method can be invoked, the interface method is used instead.
 Invoking the public interface method still dispatches to the implementation, so a package-private
@@ -7125,7 +7168,7 @@ state machine and an off-thread evaluation cannot read a half-released foregroun
 plan claims the method's reflective access once at resolution, unconditionally: under JPMS a public
 member is not necessarily accessible when the package is opened but not exported, and setting the
 accessible flag also lets `invoke` skip the caller-sensitive access check; a refresh that invokes
-the plan's method therefore pays the invocation only, and `TargetMethodResolver.invocable` claims
+the plan's method therefore pays the invocation only, and `PlanResolver.targetMethod` claims
 access on a fallback method when it has to select one.
 
 **The context shares reflection caches within one interceptor and stores no variable state.**
@@ -7165,30 +7208,29 @@ read with `MergedAnnotations` and `SearchStrategy.DIRECT` — a hierarchy search
 first interface's declaration and hide the second interface's differing attributes, which is
 exactly the conflict the maximal-view check must see — with a repeatable container for
 `@ZetaInvalidates`. Bridges are folded with `BridgeMethodResolver` and the reflective target is
-selected with `AopUtils.selectInvocableMethod`. Three questions remain hand-written because each
-answer must not depend on `Class.getDeclaredMethods()` order: which type contributes which
-class-level default (`resolveConfig`, `resolveInterfaceConfig`), which view of one method group is
+selected with `AopUtils.selectInvocableMethod`. Two questions remain hand-written because each
+answer must not depend on `Class.getDeclaredMethods()` order: which view of one method group is
 its most specific (`collectScanClasses`, `groupViewsBySignature`,
 `resolveGenericInterfaceOverride`), and which of two independent declarations is a startup error
-rather than a scan-order choice (`chooseWinner`, `mergeAttr`). Two independent interfaces that set
-one `@ZetaConfig` attribute differently still fail startup; a method attribute cannot mask the
-disagreement, and `@ZetaConfig` on the implementing type settles it. What the layer never
-re-implements is the parsing itself: the unknown-variable check, the TTL negative/range guard, the
-`sync=true` permanent preflight and the AST sandbox are validations a framework does not provide.
+rather than a scan-order choice (`chooseWinner`, `mergeAttr`). Two maximal views that declare the
+same attribute differently still fail startup, and no method attribute can mask the disagreement.
+What the layer never
+re-implements is the parsing itself: the unknown-variable check, the TTL negative/range guard
+and the AST inspection are validations a framework does not provide.
 
 The removed machinery and its replacement:
 
-| Removed                                                        | Replaced by                                                                                    | Failure mode accepted                                                                                                                                    |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InvocationArguments` (288 lines)                              | `ParameterBindings.pack`/`varargsTail`/`adaptArgument`/`snapshot`                              | None: the varargs/erased-array shapes are still adapted for `Method.invoke` and `#pN`; the cycle-preserving snapshot keeps its `IdentityHashMap`.        |
-| `TargetMethodResolver` (337 lines)                             | `PlanResolver.targetMethod` + `findErasedMethod`, memoized per resolver                        | None: the reflective target is resolved once per `(method, target class)`; a second resolver re-resolves it.                                             |
-| `CacheFailure`/`CacheFailurePolicy`/`CacheVerb` (199 lines)    | `log.warn` in `ZetaCacheInterceptor.write` and `CachePlan.Invalidate.Operation.applyAfterBody` | A committed write or an after-body removal logs and returns; a failed before-body removal still throws. No pluggable failure policy.                     |
-| SpEL AST scope simulation / assignment checks                  | runtime evaluation, `ExpressionSupport.emptyContext()` for context-free expressions            | An assignment fails at evaluation (`setVariable` rejects it) instead of at parse; a non-boolean condition fails at the first call instead of at startup. |
-| PLAIN key-type locking (`@ZetaConfig.keyType`, `requiresType`) | the format prints the value text; the caller owns type identity                                | `Long 42` and `String "42"` share one PLAIN entry by design.                                                                                             |
-| final-method startup check                                     | Spring's proxy limitation, documented                                                          | A `final` method on a concrete class is not interceptable by CGLIB; the annotation is inert.                                                             |
+| Removed                                                     | Replaced by                                                                                    | Failure mode accepted                                                                                                                                              |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `InvocationArguments` (288 lines)                           | `ParameterBindings.pack`/`varargsTail`/`adaptArgument`/`snapshot`                              | None: the varargs/erased-array shapes are still adapted for `Method.invoke` and `#pN`; the cycle-preserving snapshot keeps its `IdentityHashMap`.                  |
+| `TargetMethodResolver` (337 lines)                          | `PlanResolver.targetMethod` + `findErasedMethod`, memoized per resolver                        | None: the reflective target is resolved once per `(method, target class)`; a second resolver re-resolves it.                                                       |
+| `CacheFailure`/`CacheFailurePolicy`/`CacheVerb` (199 lines) | `log.warn` in `ZetaCacheInterceptor.write` and `CachePlan.Invalidate.Operation.applyAfterBody` | A committed write or an after-body removal logs and returns; a failed before-body removal still throws. No pluggable failure policy.                               |
+| SpEL constant-boolean `condition`/`unless` check            | runtime coercion in `CompiledExpression.evalAdmission` / `evalVeto`                            | A non-boolean constant condition/unless coerces at evaluation time instead of failing startup (AST variable, function and mutation checks stay in `AstInspector`). |
+| typed key body + its decoder (`DefaultKey`, `KeyEncoding`)  | `CachePlan.stringifyKey`: `String` verbatim, any other scalar by `String.valueOf`              | `Long 42` and `Integer 42` share one entry; a container result is refused; the caller owns the text.                                                               |
+| final-method startup check (`requireInterceptable`)         | Spring's proxy limitation, documented                                                          | A `final` method on a concrete class is not interceptable by CGLIB; the annotation is inert.                                                                       |
 
 Owner: `PlanResolver`, `CachePlan`, `ZetaCacheInterceptor`, `ParameterBindings`,
-`CompiledExpression`, `KeyEncoding`, `DefaultKey`.
+`CompiledExpression`, `CachePlan.stringifyKey`.
 
 ## Annotation reads
 
@@ -7234,15 +7276,16 @@ whenever it cannot serve — with no source it still increments `requestMisses` 
 dynamic TTL would also rebuild the `GetPolicy` and its two suppliers before the hit is known to
 need neither. Owner: `Zeta`, `HotKeyCache.getIfFresh`.
 
-**The batch read honours the same thread affinity.** `getAll` resolves the TTL overrides once for
-the whole call and rebuilt the caller's policy through `GetPolicy.create`, which hard-coded
+**The batch read honours the same thread affinity.** `getAll` used to resolve the TTL overrides once for
+the whole call and rebuild the caller's policy through `GetPolicy.create`, which hard-coded
 `callerRunsLoader = false`. A caller that asked for a caller-affine reader got every miss dispatched
 to the load executor — losing its transaction, security context and MDC — and a batch read inside a
 read-write transaction wrote values that a concurrent reader could observe before the transaction
-decided. The rebuild now carries the flag; `HotKeyCache.loadAndCache(List…)` loads each miss on the
-calling thread, one key at a time, with same-key deduplication intact, and isolates the load inside a
-read-write transaction instead of storing it. Owner: `DefaultZeta.getAll`, `GetPolicy.create`,
-`HotKeyCache.loadAndCache`.
+decided. The rebuild carried the flag as an interim fix; the facade now forwards the caller's own
+policy instance instead, so no knob can be lost in a rebuild. `HotKeyCache.loadAndCache(List…)` loads
+each miss on the calling thread, one key at a time, with same-key deduplication intact, and isolates
+the load inside a read-write transaction instead of storing it. Owner: `DefaultZeta.getAll*`,
+`GetPolicy.create`, `HotKeyCache.loadAndCache`.
 
 **A soft-expired hit serves stale on the annotation path.** Because a missing or soft-expired
 annotated read hands the body to `get` as a loader, `SOFT_REFRESH` applies: the entry is served while
@@ -7279,8 +7322,11 @@ Owner: `ZetaCacheInterceptor`, `CacheLoader`, `HotKeyCache.get`.
 
 ## Annotation attributes
 
-**Shared attributes: `cache` and `key`.** `cache` is required and encoded with the delimiter, so
-there is no default namespace to fall into silently. `key` is SpEL evaluated once per call in
+**The shared attribute is `key`, and it is mandatory.** There is no encoded prefix and no implicit
+default key: with no prefix keeping two methods apart, an omitted `key` would let
+`find(Long id)` and `find(String id)` both address `"42"`, so one method would serve the other's
+value as a `ClassCastException` at read time. Declaring the attribute without a default makes the
+omission a compile error instead. `key` is SpEL evaluated once per call in
 `ZetaEvaluationContext` (an `EvaluationContext` implementation with shared reflective delegates,
 `#p0`/`#a0`/parameter-name bindings read straight from the invocation arguments (the names come
 from the annotation-declaring view, falling back to the most-specific method) and `#root.*`). The
@@ -7289,10 +7335,10 @@ A key whose whole parsed AST is one variable reference — `#pN`, `#aN` or a bar
 recognized at resolution and reads `args[N]` directly, skipping SpEL for the common single-id key;
 a text scan cannot do that without misreading `'#p1'` or `#p01`. A bare parameter name is looked up
 in the discovered parameter list; a canonical `#pN`/`#aN` is an index. The fast path carries the
-declared array type for a non-varargs array parameter and normalizes an erased `Object[]` before
-encoding, so it sees the same shape as the SpEL path; a missing reported argument returns the same
-null key as the table lookup instead of indexing past the array. A varargs tail stays on the SpEL
-path so its packed and expanded shapes both survive. `#root`, `#this` and `#result` keep the
+declared array type for a non-varargs array parameter and normalizes an erased `Object[]` — so a
+missing reported argument returns the same
+null key as the table lookup instead of indexing past the array, and a varargs tail stays on the
+SpEL path so its packed and expanded shapes both survive. `#root`, `#this` and `#result` keep the
 expression path. An expression that reads none of that state — `T(TenantContext).current()`, or
 `T(java.lang.Math).max(1, 2)` — is resolved against the resolver's read-only empty context, so a
 key of that shape builds no `Root`, `TypedValue` or `ZetaEvaluationContext` per call; only an
@@ -7301,39 +7347,20 @@ context, and the root object itself is built only when the tree reads it. The em
 the same type locator, converters and resolvers, so the value and the failure mode are identical. A non-canonical name such as `#p01`, `#accountId` or `#page` is
 only ever a variable name, never an index reinterpretation.
 
-Empty means the canonical `DefaultKey` encoding of the arguments: `[]` for none, otherwise typed,
-self-delimiting parts — `s<len>:<text>` for a `String`, `c<len>:<text>` for a `Character`,
-`q<len>:<text>` for any other `CharSequence`, `o<len>:<toString>` for any other object,
-`B:`/`S:`/`I:`/`J:`/`F:`/`D:`/`N:`/`E:`/`Z:` for the boxed primitive scalars and the two `Big*`
-types (no length prefix: their text cannot contain `,` or `]`), and `a<component>[...]` recursively
-for arrays. A primitive array loops over its concrete type and tags each element with its scalar tag
-(`int[]{1}` → `aI[I:1]`), so it neither boxes nor calls `Array.get`; a reference array keeps the `aO`
-tag and the recursive path. Argument-boundary collisions, no-argument vs single-argument collisions,
-array identity hashing and `String "1"` vs `Integer 1` vs `Long 1` vs `BigDecimal("1")` (or `'1'`,
-or a `StringBuilder`) therefore cannot happen. The scalar type tests put the common final classes
-(`String`, `Integer`, `Long`, `Boolean`) first: a final-class check is a class-pointer comparison,
-while an interface check such as `CharSequence` reads the secondary supertype table, so the rarer
-interface shape is tested after the wrapper classes. A directly self-referential array or collection is
-rejected immediately; an indirect cycle is rejected as soon as a nested container repeats an ancestor
-on the current recursion path, so a branching cycle cannot expand exponentially before the depth cap.
-The 32-level cap remains for a cycle longer than the ancestor path and for acyclic nesting, so a
-malformed argument graph fails the call with a configuration error instead of overflowing the stack.
-A container with more than 1,024 elements is rejected for the same reason: a multi-megabyte
-`byte[]` would otherwise expand into a key several times its size and reach Caffeine, the sketch
-and the sync wire. The cap is enforced by the same failing call for an array and a collection,
-before any element is encoded. The ancestor chain is allocated only when a top-level container
-actually contains a nested container, keeping a flat array or collection on the zero-allocation
-path. Two limits
-remain and are documented rather than hidden: a non-array object is rendered by `toString()`, and
-every reference array carries the same `aO` component tag, so different component classes whose
-element encodings coincide (`String[]{"a"}` vs `Object[]{"a"}`) share a key — a value type or array
-shape that must not collide needs an explicit key. A null top-level argument or a resolved null key
-is a configuration error that fails the call rather than addressing the default key; the exception
-is a selected-argument or expression key resolved after the body, where a null is a no-op. A
-whole-argument-list key still rejects a null argument in either phase, because a null argument
-cannot be encoded. A no-argument default key, a no-argument whole `#root.args`, and a context-free
-key expression are precomputed as the full physical key at resolution, so a steady-state hit
-performs no SpEL and no namespace concatenation.
+**The resolved value is the key: `String` verbatim, any other scalar by `String.valueOf`.** The one
+conversion rule (`CachePlan.stringifyKey`) is documented under _Annotations_; what matters here is
+the attribute contract it implies. A `String` result is the business key as written, so
+`key = "'users:' + #id"` and `key = "#id"` on a caller that prefixes its own ids both land where a
+`clearPrefix("users:")` or a `"users:*"` policy pattern expects them. Any other non-null scalar is
+rendered by `String.valueOf`, which means `42L` and `Integer 42` share one entry — the accepted
+consequence of a flat key space — and a `UUID`, an enum or a `BigDecimal` is addressable by its own
+text. A blank or null key is a configuration error on a read and before-the-body removal, and a
+no-op on an after-the-body removal, where the business side effect has already committed. A
+container result (array, `Collection`, `Map`) is refused at the call: its `toString` is an identity
+hash (`[I@1a2b3c`), so the entry would be unreachable from every later read and every invalidation.
+A caller that wants a batch removal declares `eachKey = true`, which expands one element per key
+through the same rule. A context-free key expression is folded to its constant at resolution, so a
+steady-state hit performs no SpEL at all.
 
 A read resolves its key and TTLs before the body, so `#result` is unavailable to them; declaring it
 there is rejected at resolution, not evaluated to `null`. A pre-invocation invalidation has the same
@@ -7371,9 +7398,9 @@ registered, so it could only throw at evaluation time. Assignments and increment
 rejected outright, so the variable set stays static and no expression can introduce state for a
 later phase.
 
-**`${...}` placeholders are resolved once, at plan resolution.** `cache`, `hardTtl` and `softTtl` run
+**`${...}` placeholders are resolved once, at plan resolution.** `hardTtl` and `softTtl` run
 through the bean factory's embedded-value resolver while the plan is built, so a property-driven
-namespace or TTL follows the same rules as bean configuration and costs nothing per call. `key` and
+TTL follows the same rules as bean configuration and costs nothing per call. `key` and
 `unless` are deliberately excluded: they are SpEL, where `${...}` has no meaning, and rewriting
 their text would corrupt a legal literal.
 
@@ -7486,8 +7513,7 @@ evaluation, and a constant `unless` builds no evaluation context at all. A write
 checked before its key/TTL pre-context is built, so a constant-false gate with a context-reading key
 also pays no context allocation. Constant `null` stays
 legal because it is a defined "skip" answer on both attributes. Owner:
-`PlanResolver.MethodResolution.compiled`, `PlanResolver.requireBooleanConstant`,
-`CompiledExpression`.
+`PlanResolver.MethodResolution.compiled`, `CompiledExpression`.
 
 **`condition` is an admission guard, evaluated in the operation's phase.** A read or write evaluates
 it before the body, so `#result` is unavailable; a false result runs the body without touching the
@@ -7508,7 +7534,7 @@ Owner: `PlanResolver.MethodResolution.compiled`,
 
 **`Optional` is unwrapped at the loader boundary, never stored as a wrapper.** A read loader returns
 `Optional.orElse(null)` to the engine, so a hit that produced `Optional.of(user)` and a raw
-`User` read of the same namespace address one domain value; the caller-facing result is always
+`User` read of the same key address one domain value; the caller-facing result is always
 rewrapped with `Optional.ofNullable(value)`. The previous "an Optional is not wrapped twice" guard
 returned the cached inner value directly, so a method returning `Optional<Optional<T>>` produced
 the wrong shape on every path; always wrapping preserves the nesting (the loader still unwraps
@@ -7520,7 +7546,10 @@ wrapper while a sibling method stored `User`, and the first read through the wro
 Owner: `ZetaCacheInterceptor.read`, `ReadLoader.load`, `ReadLoader.reload`.
 
 **Repeated invalidations are one verb with a list, not mixed cache operations.** A method may carry
-several `@ZetaInvalidate` declarations, each with its own namespace, key, condition and policy. A
+several `@ZetaInvalidate` declarations, each with its own target, condition and policy. A
+declaration removes by `key` (optionally `eachKey`), which is mutually exclusive with `prefix`
+(→ `clearPrefix`, the only scoped-bulk form the annotations expose), so one attribute word always
+says which of the two removals runs. A
 child declaration replaces the inherited set; two unrelated maximal views are one declaration only
 when their lists are equal, order included. The earlier set comparison accepted the same
 invalidations in opposite orders and then executed whichever list the interface scan reached
@@ -7530,32 +7559,35 @@ condition and target wait for the result — resolved once at plan time from the
 flag and the target's `#result` dependency, so one declaration's skipped condition or empty batch can
 neither suppress nor
 re-resolve another's removal. Every pre-body target is resolved before the first immediate removal
-runs: a later declaration's null argument or bad key used to fail after an earlier namespace had
+runs: a later declaration's null argument or bad key used to fail after an earlier prefix had
 already been cleared, while the body never executed, and the caller could not tell which removals
-had happened. A target resolves itself into one executable removal that carries its
-namespace, so the failure policy receives the namespace the plan resolved instead of a substring
-re-derived from the physical key; a null or empty target resolved after the body is no work at all.
+had happened. A target resolves itself into one executable removal that carries its own
+key or prefix text, so the failure policy receives the value the plan resolved instead of a
+substring re-derived from an encoded key; a null or empty target resolved after the body is no work
+at all.
 A post-body resolution failure on one declaration is collected while the remaining declarations
 still run, then rethrown (additional failures suppressed): the body already committed, so one bad
-`#result` expression must not leave every other namespace stale. Pre-body targets keep the
+`#result` expression must not leave every other family stale. Pre-body targets keep the
 fail-before-the-body rule: they are all resolved before the first immediate removal runs.
 `eachKey` expands an array or `Iterable` into one
-physical key per distinct non-null element through `DefaultKey.encodeSingle`, so a batch delete
+key per distinct non-null element through the same `stringifyKey` rule, so a batch delete
 removes the same per-id entries a single-id read created and a repeated id is one removal; an empty
 collection is a no-op, more than 1024 elements fails instead of iterating an unbounded/lazy source,
 and a top-level null is a
-configuration error before the body and a no-op after it. The type that reaches a PLAIN namespace is
-the _element_ type: an array contributes its component type and an `Iterable` its resolved generic
-argument, not the container. Passing `List.class`/`Long[].class` to the scalar check rejected every
-legal `eachKey` invalidation in a PLAIN namespace at startup. The startup proof rejects only a key
+configuration error before the body and a no-op after it. The type checked is the _element_ type: an
+array contributes its component type and an `Iterable` its resolved generic argument, not the
+container. Passing `List.class`/`Long[].class` to the scalar check rejected every legal `eachKey`
+invalidation at startup. The startup proof rejects only a key
 whose declared type is statically unable to be an array or `Iterable`: a primitive, or a final
 class that implements neither. `Object`, a generic erasure and an interface such as `Serializable`
 may hold a collection at runtime, so rejecting them turned a legal batch invalidation into a
-startup failure. `allEntries` clears exactly one namespace
-through `clearNamespace`, never the whole table; it is mutually exclusive with `key` and `eachKey`.
-The namespace-clear branch has no key expression, so it must not ask an inference helper to read
-one: the old call passed `null` into a single-variable probe that dereferenced it, and every
-`@ZetaInvalidate(allEntries = true)` method failed bean creation with an NPE.
+startup failure. `prefix` clears exactly one key prefix
+through `clearPrefix`, never the whole table, and the declaration carries no key expression, so it
+must not ask an inference helper to read one: the shipped `allEntries` form passed `null` into a
+single-variable probe that dereferenced it, and every
+`@ZetaInvalidate(allEntries = true)` method failed bean creation with an NPE. The attribute was
+renamed because "all entries" read as a table flush while the implementation only ever swept one
+namespace's keys; `prefix` says what is swept and requires the caller to write it.
 A collection key without `eachKey` logs a startup WARN because the likely mistake leaves every
 per-element entry stale until TTL. Owner: `PlanResolver.Verb`, `CachePlan.Invalidate`,
 `CachePlan.Invalidate.Operation`, `ZetaCacheInterceptor.invalidate`.
@@ -7590,28 +7622,6 @@ BeanPostProcessor instead of triggering the "not eligible for auto-proxying" war
 still owns startup validation through `PlanResolver`, which is lightweight and depends only on the
 bean factory. Owner: `ZetaCacheAdvisor`, `ZetaAnnotationAutoConfiguration`.
 
-**A collection key is encoded by content; a `Set` is canonicalised.** A `List` or other `Iterable`
-uses `l[...]` in iteration order; a `Set` uses `t[...]` with its encoded elements sorted, so
-`Set.of("a", "b")` produces the same physical key on every JVM despite the implementation's
-per-JVM hash salt, and a peer invalidation cannot silently miss. The sort compares the **encoded
-part text**, never the element values: the former homogeneous fast paths sorted `long`/`int`
-elements numerically and `String` elements by their own text, so `Set.of(2L, 10L)` encoded as
-`t[J:2,J:10]` where the sorted-part order is `t[J:10,J:2]`, and `Set.of("b", "aa")` as
-`t[s2:aa,s1:b]` where it is `t[s1:b,s2:aa]`. One encoder then held two contradictory canonical
-forms: a set that gained an element of another type fell back to the text order, and a key rebuilt
-from the documented protocol addressed a different entry than the same set read here, so a
-cross-node invalidation missed the entry it named. The encoded-text rule is also the only one that
-stays canonical for a mixed-type set, so the three specializations are gone and every multi-element
-set takes the one loop; the empty and singleton short paths remain. A `List` and a `Set` with the
-same elements remain distinct shapes. A collection above 1024 elements, a self-referential
-collection, or depth beyond the existing cap fails the call with a configuration error; before this
-branch a `List` fell through to `o<len>:toString`, so `("foo, bar", "baz")` and `("foo", "bar, baz")`
-inside an inline list could collide and a self-reference overflowed the stack. The depth cap, the
-ancestor check and the lazy chain allocation live in two shared helpers used by both the collection
-and the array encoder, so the two recursion shapes cannot drift. Owner:
-`DefaultKey.Encoder.appendSet`, `DefaultKey.Encoder.appendMap`, `DefaultKey.Encoder.appendArray`,
-`DefaultKey.Encoder.appendPart`.
-
 **Detection.** An annotated read counts exactly once: the read is one facade `get` call, which
 counts the served hit or the load — never both. A miss fill is the same load, so nothing is
 counted twice. A failed load still counts one access: the value came back as the `BodyFailure`
@@ -7636,292 +7646,146 @@ carries no advice chain and no evaluation state. No
 static or `ThreadLocal` state carries policy across calls; a refresh still goes through
 `CacheLoader.reload` (see _Annotations_).
 
-Owner: `ZetaCacheInterceptor`, `ZetaEvaluationContext`, `CompiledExpression`, `DefaultKey`,
+Owner: `ZetaCacheInterceptor`, `ZetaEvaluationContext`, `CompiledExpression`, `CachePlan.stringifyKey`,
 `SingleFlight`.
 
 ---
 
-## Key formats and background warming
+## Key policy resolution and background warming
 
-**One namespace has one physical key format.** `@ZetaConfig(keyFormat = PLAIN)` (or the global
-`zeta.local.key-format`) selects between the canonical TYPED encoding
-(`cache + '\u0000' + DefaultKey`) and a human-readable PLAIN encoding (`cache + ':' + value`). The
-format is a namespace fact, not a method option: the same logical key must never be addressable
-under two physical strings. `KeyFormat.Option` keeps `INHERIT` expressible on an annotation, while
-`KeyFormat` is the resolved runtime value; the split mirrors `HeatTrigger.Option`/`HeatTrigger` and
-keeps an unresolved value out of every hot path.
+**A key pattern is a literal prefix or one exact key, and nothing else is legal.** `KeyPattern.parse`
+accepts `"users:*"` (prefix: `key.startsWith("users:")`) and `"home_banner"` (exact:
+`key.equals(pattern)`). A bare `"*"`, a `*` anywhere but the last character, and a blank pattern
+throw `IllegalArgumentException` while the declaration is read — from a `ZetaWarmConfigurer` and
+from `zeta.local.warm.overrides` alike, because both spell the same rule. Failure it prevents:
+`"users:*:profile"` is Glob, which this matcher does not implement, so accepting it would register a
+rule that never fires — an operator's emergency `prewarm: OFF` would look applied while the family
+kept warming, and the only evidence would be a source-load graph. A bare `"*"` reads as "every key"
+but is the shortest possible prefix, so it would be outranked by every other rule: the one pattern
+that means "all" would govern almost nothing. Both fail at parse time with the pattern in the
+message. Owner: `KeyPattern.parse`, `KeyPolicyRegistry`.
 
-The decoder's scalar type is resolved against the class the plan table was scanned for
-(`ResolvableType.forMethodParameter(method, index, beanClass)`), never read from the erased
-declaration: a method inherited from `BaseService<ID>` declares `Object` after erasure, so a
-`selfWarmLoader` decoder built from the method object alone failed startup with `unsupported
-reversible scalar key type: java.lang.Object` even though the implementation fixed `ID` to `Long`.
-The same resolution feeds the decoder for the single-argument and argument-list shapes;
-`WarmSpec.buildDecoder` therefore applies the type arguments of the scanned class, and the method
-object alone cannot answer.
+**Settlement is exact match, then the longest matching prefix, then the global default — one rule
+on every plane.** `KeyPolicyRegistry.resolve` probes an exact-key index first (O(1)), walks the
+prefix rules longest-literal-first and takes the first `startsWith` hit, then falls back to
+`defaultPolicy()`. Longest wins because flat prefixes nest: `"users:"` is a prefix of `"users:vip:"`,
+so both rules match `users:vip:1`. Failure it prevents: a first-declared or first-scanned match
+would let a broad `"users:*"` govern the VIP family, so a narrower rule an operator had just written
+would never take effect — wrong TTL and wrong loader, with no error anywhere. The exact index is not
+an optimisation of the same question: it is what lets a key declared as `"home_banner"` win without
+lengthening every other key's scan, and it is why the scan array holds prefix rules only. Owner:
+`KeyPolicyRegistry.resolve`, `KeyPolicyRegistry.defaultPolicy`.
 
-A method that declares a different `cache` does not inherit the class's `keyFormat`; a method that
-repeats the class's resolved cache name does, because the two declarations name the same namespace.
-Treating the repeated name as "another namespace" made
-`@ZetaConfig(cache = "users", keyFormat = PLAIN)` plus `@ZetaCached(cache = "users")` fail as a
-PLAIN-vs-TYPED conflict at startup. The same rule reads a class block that names _no_ cache as a
-default for every namespace the type declares: there is no namespace for it to belong to, so its
-`keyFormat`, `prewarm` and `keepWarm` reach each method, while the isolation above still applies to
-a block that does name one. Requiring the class to name a cache it does not have dropped those three
-attributes silently — `@ZetaConfig(keyFormat = PLAIN)` over methods that each name their own cache
-kept `hardTtl`/`softTtl` (those inherit unconditionally) but published every namespace as TYPED, so
-a key written by hand as `users:1` never matched the annotated `users\u0000[J:1]` and nothing failed
-at startup. A default key is rejected at resolution because the colon-delimited form cannot invert
-one, so every key-bearing method in a PLAIN namespace names one explicit single-value key. The
-format prints the value's text and locks no type: `Long 42` and `String "42"` share one `users:42`
-entry by design, and the caller owns that consequence. Owner:
-`PlanResolver.MethodResolution.encoding` / `inheritsClassNamespace`, `NamespaceKeys`, `KeyEncoding`.
+**Each dimension has its own precedence — YAML override, then the Java registration, then the
+nearest wider prefix, then the global default — and freeze resolves parents first.** The dimensions
+are the prewarm trigger, the keep-warm trigger, the loader and the static TTL; a declaration that
+answers one leaves the others to inherit. Ranking per dimension is what lets a deployment stop
+prewarming a pattern in YAML without losing the loader Java registered for it, and expanding the
+inheritance once (`PARENTS_FIRST`: prefix literal ascending, with prefix ordered before an equal
+exact literal so `"users:*"` always resolves before exact `"users:"`) is what keeps the hot path a
+single lookup instead of a walk up the chain per key. Both prefix and exact patterns feed the
+snapshot's `activeKeepWarm` and `activeLocalPrewarm` aggregates, and YAML overrides accept exact
+registered patterns alongside prefixes and fallback-loader patterns. Failure it prevents: (1) a YAML
+`"users:vip:*": prewarm: OFF` that declares nothing else would be a pattern with no loader, failing
+at freeze, and a one-off `"home_banner"` naming only a TTL would silently revert to
+`zeta.local.hard-ttl-ms`; (2) aggregating only prefix patterns left an exact-only deployment
+(`"home_banner"`) with `activeKeepWarm == false`, short-circuiting `resolveForKeepWarm` to `null`
+so the exact key never renewed; (3) checking only `declaredPrefixes` caused YAML overrides targeting
+a registered exact pattern to fail startup as "unknown pattern"; (4) tying equal literals in
+`PARENTS_FIRST` made exact `"users:"` inheritance from prefix `"users:*"` order-dependent. Owner:
+`KeyPolicyRegistry.validateAndFreeze`, `KeyPolicyRegistry.nearestParent`.
 
-**Encoding belongs to the plan; inversion belongs to the warm loader.** `PlanResolver` builds a
-`KeyEncoding` once and every `CachePlan.Key` inlines it, so a read allocates no registry lookup.
-`KeyEncoding.Decoder` is bound to the single warmed method and parses a physical key back to that
-method's arguments. Two methods in one TYPED namespace can carry different key types, so a
-namespace-wide decoder would decode one method's key with another method's type and silently skip
-every prewarm. This is why `ResolvedNamespacePolicy` stores no universal codec.
+**`resolveForKeepWarm` runs the whole lookup before it judges the trigger.** With
+`"users:*": keepWarm: ANY` and `"users:vip:*": keepWarm: OFF`, scanning only the keep-warm-active
+prefixes finds `"users:*"` and renews `users:vip:1`: the operator's per-family opt-out silently
+fails for exactly the keys it names. The call therefore resolves the key through the full
+longest-prefix rule and then asks `isKeepWarmActive` of the winner, answering `null` when the winner
+says no. The one shortcut that stays is sound in the other direction: when nothing in the snapshot
+keeps warm at all (`activeKeepWarm` false), no answer can be yes, so it returns `null` without a
+lookup. The shipped shape could scan only the active prefixes because encoded prefixes were
+mutually exclusive — a key belonged to at most one of them, so no inactive child could shadow an
+active parent. Flat prefixes nest, which turns that scan from a filter into a leak. Owner:
+`KeyPolicyRegistry.resolveForKeepWarm`, `KeyPolicyRegistry.resolve`.
 
-`DefaultKey` gives `UUID` a `U:` tag instead of its `toString()` under the generic `o:` fallback;
-the nested `KeyEncoding.ScalarType` table inverts the scalar tags and is the typed planner's
-decoder. Floating-point keys are deliberately not reversible: `-0.0` and `0.0` share an encoding
-and NaN has no useful identity for a cache key. TYPED keys carry `U:`, integral scalars, `Boolean`,
-`Character`, `BigInteger` and `BigDecimal`; anything else needs an explicit codec.
+**An enabled trigger needs a loader.** Global prewarm and
+keep-warm default to `OFF`, and registering a loader does not opt a pattern into spending background
+loads: `prewarm`, `keepWarm` and `softTtl` are independent, so a soft-TTL edit can never switch
+renewal on. Freeze rejects a pattern that enables either trigger without a loader (its own,
+inherited, the deployment-wide fallback or an annotated `warmPattern` loader), naming the pattern
+and the source of the declaration. YAML may change the activation of a pattern the
+application registered (exact or prefix), one a wider declared prefix covers, or one the fallback
+loader serves; it never declares a loader or a TTL, and an override naming a pattern nothing
+declares fails startup, because an emergency stop must not be silently swallowed by a typo. Owner:
+`KeyPolicyRegistry.validateAndFreeze`, `TtlContract`.
 
-**A warmed method is an explicit capability, not an inference.** `@ZetaCached(selfWarmLoader =
-true)` authorizes the framework to bind that method as its namespace's background loader. The
-declaration is validated while the plan is built: no `condition`, `unless` may read only `#result`,
-and the key must be exactly invertible to the method's argument list: a constant key over a
-zero-argument method, one selected parameter at index 0 of a one-argument method, or the default
-argument list. A constant key on a method with parameters, a `SingleArgument(1)` that would leave
-another parameter null, or any SpEL expression is rejected: `#req.userId` cannot be inverted to the
-`UserRequest` parameter, so a background refresh would call the method with a mismatched argument
-and throw `IllegalArgumentException` on every renewal. The loader invokes the unwrapped target and
-reuses the interceptor's `REFRESH_BYPASS`; retaining the proxy would re-enter the cache advice and
-serve the entry being replaced.
+**The frozen snapshot is one immutable value, and the diagnostic view reads the same one.**
+`validateAndFreeze()` publishes the resolved policies, the default and the keep-warm aggregates
+together, so a reader cannot pair a new map with an old aggregate. Before it, every decision asked
+three concurrent maps and allocated a temporary policy pair; after it, `resolve` is one exact probe,
+one longest-first scan and one field read with no allocation per call, and `defaultPolicy()` answers
+from the same snapshot so the view and the data plane cannot disagree about "no declaration". A
+registration after the freeze throws rather than being dropped: the owner would believe a pattern is
+warmed while the published snapshot never contained it. The view names both string forms —
+`resolve(key)`, `resolvePattern(pattern)`, `defaultPolicy()` — because the shipped pair
+`resolve(String)`/`resolveNamespace(String)` read as interchangeable while accepting different
+domains, and `resolve("users")` is a well-formed bare key, so a namespace parser answered `null` and
+the registry returned the global default: an operator diagnosing a namespace that declared 30s and
+`CLUSTER` saw 5 minutes and `OFF`, with no exception and no log line. Owner:
+`KeyPolicyRegistry.validateAndFreeze`, `KeyPolicyRegistry.assertNotFrozen`, `KeyPolicyView`.
 
-**A warmed method's advice is reported, not judged.** `WarmSpec.of` runs during pointcut matching,
-while the bean is still being proxied, so it sees the `Method` and nothing else: a transaction, a
-method-security interceptor or a programmatic advisor is invisible until the container has built the
-final proxy. `AnnotatedWarmLoaderBinder.bind` therefore inspects that proxy after all singletons
-exist, filters each `PointcutAdvisor` by its own `ClassFilter` and `MethodMatcher` (a runtime matcher
-counts as a match), skips the cache advice, Spring's plumbing (invocation exposure, exception
-translation, a repository's query executor, another cache layer) and logs one WARN naming the method,
-every remaining advice that applies to it, and whether the load runs on the unwrapped target or
-re-enters the proxy. That last answer is `PlanResolver.isProxy(target)`, not `target == bean`: a
-double proxy’s inner proxy is both the resolved bean and a chain to re-enter, and reporting it as
-the unwrapped target sent a reader looking for an advisor that was in fact still on the call path.
-The same predicate gates the refresh bypass, so binder and interceptor cannot disagree about what a
-proxy is. The two paths fail differently: detached, a `@PreAuthorize` check is skipped,
-and a body that reads the `SecurityContext` can fill a shared key with another tenant's data;
-through a retained proxy (a repository, a scoped bean) the same check runs with no authentication
-and throws on every load; a read-only transaction disappears when detached, so a read that routes to
-a replica on the caller's thread reads the primary in the background. It is not a startup failure
-because the same shapes are the ordinary ones — `@Transactional(readOnly = true)` on a read service
-whose repository opens its own transaction, a Spring Data repository carrying a query executor and a
-read-only transaction advisor on every query method — and rejecting them would reject loads that
-return the right value.
-Owner: `AnnotatedWarmLoaderBinder.warnUnhonouredAdvice`, `PlanResolver.proxyChain`.
+**One pattern declares at most one loader and one static TTL, and `ZetaWarmConfigurer` is the one
+programmatic entry.** A second loader for a pattern is a second owner, not a merge: whichever
+declaration won would be invisible at call time. Repeated identical declarations are idempotent and a
+conflicting pair throws at registration with the pattern in the message.
+`WarmRegistry.pattern("users:*")` returns a self-typed builder (`prewarm`, `keepWarm`, `ttl`,
+`loader(CacheLoader<String, ?>)`), where `CacheLoader` is a `@FunctionalInterface` accepting plain
+lambdas (`key -> repo.load(key.substring(6))`), method references and full loaders through one method
+with nothing to decode and no scalar type to lock. That replaces the former `loader`/`cacheLoader`
+and `fallbackLoader`/`fallbackCacheLoader` split (and the older namespace decoder pair). Prewarm,
+keep-warm and a peer REFRESH all resolve the same loader.
+Owner: `KeyPolicyRegistry.registerProgrammaticPattern`, `ZetaWarmConfigurer`, `WarmRegistry`.
 
-The check covers the declaration that becomes a loader. A soft-TTL refresh reaches the same
-reflective call with no loader behind it, which is why the read-path contract already requires such
-a method to be free of transaction and request-scoped state: the refresh cannot be validated away
-without rejecting a deployment-wide `zeta.local.soft-ttl-ms`.
+**`@ZetaCached.warmPattern` opts a method into background loading without inferring patterns or
+carrying triggers.** `@ZetaCached`, `@ZetaPut` and `@ZetaInvalidate` carry no `namespace`, no
+`prewarm`, no `keepWarm` and no `selfWarmLoader`: triggers and static cold-path TTLs belong solely
+to `ZetaWarmConfigurer` and `zeta.local.warm.overrides`, so there is never a second trigger owner
+drifting against YAML. When a method explicitly declares `warmPattern`, `PlanResolver` validates
+invertibility at startup across two distinct probes from `AnnotatedWarmLoader.probeValues` (rejecting
+constant keys on prefix patterns, case-folding/lossy expressions, non-reversible `Number` subclasses
+such as `AtomicInteger`, and enums whose `toString()` differs from `name()`), and `AnnotatedWarmLoader.decode`
+enforces canonical round-trip equality (`textOf(decoded).equals(suffix)`) so non-canonical spellings
+like `"+42"` or `"042"` cannot mint ghost entries `@ZetaInvalidate` would never match. Scanning an
+interface and its implementing bean deduplicates via `sameWarmDeclaration` (avoiding false duplicate
+loader failures on JDK proxies) while publishing a class's `WarmSpec`s atomically with rollback so a
+failed scan cannot leak earlier methods' specs. Owner: `PlanResolver`, `AnnotatedWarmLoader`,
+`WarmLoaderBinder`, `ZetaCached`.
 
-_Ruled out:_ a fail-fast classifier with an allow-list and a strict switch. The allow-list would
-have to track Spring Data and Spring Security releases, and a default of "reject" fails an
-application that upgraded without touching its configuration — the opposite error from the one it
-prevents. _Ruled out:_ an `AdvisorSafetyClassifier` SPI; the WARN already names the exact advisor a
-deployment would have to remove, and an extension point would freeze that classification as public
-API. _Ruled out:_ a public "is this a background refresh" probe over `REFRESH_BYPASS` — the marker is
-thread-confined and exists only when the proxy is retained, so on the detached path, the one with no
-advice at all, there is nothing to ask; propagating the caller's `SecurityContext` or
-`TenantContext` into a loader retained for the whole TTL window would instead put one user's
-identity behind a shared key. A method that needs that state registers a `ZetaWarmConfigurer` loader
-and decodes the tenant from the key.
-
-**The warm binder looks up the scanned bean class, not the declaring class.** The plan table is
-built for the bean's user class, and that class is recorded on the warm spec. Two subclasses may
-inherit one annotated base method and distinguish themselves through their own `@ZetaConfig`; looking
-the method's declaring class up matched both beans and failed startup with "matches several beans".
-The record is also what keeps the two subclasses' namespaces separate. A multi-interface JDK proxy
-is the mirror case: its scan roots are interfaces, so the first root can be unrelated to the
-method's declaring type. The binder then needs a root assignable from that declaring type (falling
-back to the declaring type itself); using the unrelated first root matched another bean and failed
-with the same "matches several beans" message. When several roots are assignable the most specific
-one wins: with `BaseRepo` listed before `ChildRepo`, taking the first root read `@ZetaConfig` from
-the parent and erased a `Long` id to `Object`, silently losing the child's namespace and key type.
-A JDK proxy implements only its business
-interfaces, so a bean whose plan was scanned for the implementation is not an instance of that
-class and the type query returns nothing at all; the binder falls back to the container's Spring
-proxies and matches the one whose ultimate target class is the scanned class. A type-query answer is
-not automatically the right bean either: both a parent and a child bean are assignable to the
-parent's scanned class, so `getBeanNamesForType(ParentServiceImpl)` returned two names and startup
-failed with "matches several beans", and when the parent was a proxy the query returned only the
-child — the parent's warm loader then silently loaded through the child's bean and namespace. Every
-candidate from either source is therefore classified by its ultimate target class, an exact match
-wins over an inherited one, and the proxy scan runs only when no candidate matched exactly. The
-proxy scan is one pass per binding cycle: `bindAll` builds the `Advised` list once and every
-specification that no exact match answered reuses it, because the uncached shape ran
-`getBeanNamesForType` plus one `getBean` per proxy for every self-warming method, and a container
-with hundreds of transaction-managed beans paid that product at startup. A candidate that is a
-not-yet-created `@Lazy` bean is skipped by both sources: the type query reports its name from the
-bean definition without instantiating it, so calling `getBean(name)` merely to classify the target
-class forced the lazy singleton into existence. Binding runs after every non-lazy singleton exists,
-so a name missing from the singleton registry at that point can only be a lazy bean; the parent's
-own spec hit this through a lazy subclass that the type query reports as assignable. The same
-lookup feeds `#root.targetClass`, which must name the class the body runs on: the target class is
-`PlanResolver.resolveTargetClass`’s answer — an unwrapped bean’s user class, or the business
-interface when the unwrapped target is itself a JDK proxy, which is exactly Boot’s double
-repository proxy — and a bean that was never proxied contributes the scanned class. Reading it as
-`target == bean ? scanned : ClassUtils.getUserClass(target)` did not unwrap the inner `$Proxy`, so
-the advice filters were evaluated against a generated class (the WARN was skipped), the message
-claimed the load ran on the unwrapped target while it re-entered the chain, and `#root.targetClass`
-exposed the proxy class to `unless`. A proxy's generated class carries neither the annotations nor
-the type variables. Owner:
-`AnnotatedWarmLoaderBinder.findBean`, `AnnotatedWarmLoaderBinder.WarmSpec`,
-`PlanResolver.selectBeanClass`.
-
-**The interface and implementation views of one warmed method are one declaration.** A JDK proxy
-scan resolves `UserService.find`; the concrete scan of the bean resolves the
-`UserServiceImpl.find` that overrides it. Both carry `selfWarmLoader = true`, and comparing bean
-classes alone reported "declares more than one selfWarmLoader method" and failed startup for a
-correct configuration. The publisher recognises the dominance — the interface view's most-specific
-method on the concrete class is the concrete spec's method — and keeps the concrete view, because
-its bean class is the one the binder can find. The dominance is resolved against the bean class, not
-between the two declaring types: when `UserServiceImpl extends MidService extends BaseService` and
-`BaseService` implements no view at all, the body the bean dispatches to is `BaseService.find`,
-which is unrelated to `UserService` by inheritance, so comparing the owners directly reported two
-loaders for one annotated method. Resolving both specs' methods through the bean class answers with
-that body for either view, and it is also the method the reflective warm load and the plan's
-`#root.method` must name. The bean classes must be related first, though:
-`UserService`/`UserServiceImpl` are, but two sibling subclasses that inherit one annotated base
-method and share a namespace are not. Their specs carry the same `Method` object, so a method-only
-comparison merged them and silently kept whichever bean was scanned first, warming the namespace
-through one subclass on every key the other produced. Two unrelated bean classes now fail startup
-whether or not they resolve to the same method. A parent and a child concrete class are not two
-views of one bean either: both are scanned user classes, so they are two beans, and a child that
-inherits the parent's annotated method and namespace produced two specs whose only difference was
-the bean class. The assignability test accepted them as one loader and the more specific spec
-silently replaced the parent's, so every key the parent produced was reloaded through the child
-instance — or the other way round, depending on scan order. Only an interface and its
-implementation, which a single bean can present at once, are one declaration. A scan validates its
-own warm list against the batch and the published loaders, then commits its key-format staging, and
-only then merges the warm specs — all under the warm-spec lock. A later validation or commit
-failure therefore leaves neither a warm loader nor a namespace format behind; committing the key
-formats first and publishing the warm specs second would leave the reverse half on a conflict.
-Owner: `PlanResolver.commitScanState`, `PlanResolver.sameLoader`.
-
-**A keyless clear names no format, and INHERIT follows a configured one.** `@ZetaInvalidate` has no
-`keyFormat`, and its `@ZetaConfig` belongs to its own bean, so an invalidation that clears another
-bean’s PLAIN namespace can only pass `INHERIT`. Resolving `INHERIT` to the global TYPED default
-made that clear pin the namespace and fail startup with `conflicting key format: PLAIN vs TYPED`;
-resolving it to "whatever is registered" instead made startup depend on bean order. The registry
-therefore records where an entry came from. A declaration that names a format — an explicit
-`keyFormat` option, or an `INHERIT` that is key-bearing — pins it (`ANNOTATED`); a declaration that
-names a format programmatically pins it too and is marked `CONFIGURED`; a table-wide clear has no
-key to encode and registers the namespace as `UNPINNED`, carrying the default format so
-`physicalPrefixOf` still answers, while any later key-bearing declaration may replace that format.
-A key-bearing `INHERIT` follows a `CONFIGURED` format and otherwise pins the global default, so two
-annotations still cannot disagree because of scan order. A programmatic registration that names a
-format over an annotation’s pinned one still fails: one namespace has one physical encoding, and a
-format that silently re-encoded a live namespace would strand every existing entry. Owner:
-`NamespaceKeys.resolveAnnotated`, `NamespaceKeys.resolveProgrammatic`,
-`PlanResolver.MethodResolution.namespace`.
-
-**One namespace has at most one background loader.** A namespace with several read methods of
-different key shapes cannot name one canonical loader; startup rejects `selfWarmLoader` there and
-asks for a `ZetaWarmConfigurer` raw loader or a namespace split. A namespace whose only key is an
-untyped expression is also rejected, because no decoder can prove which value a broadcast carries.
-The same rule applies to a programmatic registration: a second loader for an already-bound
-namespace fails instead of overwriting the first.
-
-**`ZetaWarmConfigurer` is the one programmatic entry.** It runs after all singletons exist, merges
-its declarations with the annotation contracts, validates the capability graph, and freezes it. It
-is the one registration path: the facade's `warmPolicies()` is a read-only view, because a runtime
-write could overwrite a `selfWarmLoader` or a configurer registration after validation and before
-freeze. `namespace(name, keyType)` derives the physical prefix from the resolved format, so a caller
-never writes `'\u0000'` or `':'`. Omitting `format(...)` inherits the annotation's format (or the
-global default when no annotation declared the namespace); a hard-coded `TYPED` default turned a
-PLAIN namespace into a `PLAIN vs TYPED` startup failure for a caller who only wanted to add a
-loader. `namespaceRaw` is the escape for a loader that parses the physical key itself, and it may
-use either `loader(Function)` or `cacheLoader(CacheLoader)`: both builders write the same loader
-field, and a raw registration is not key-bearing, so a PLAIN raw namespace does not have to lock a
-scalar type it never decodes. Prewarm, keep-warm and a peer REFRESH all resolve the same namespace
-loader, so a loader registered once serves all three paths instead of leaving the sync plane on a
-separate global bean.
-
-**Global defaults are OFF.** Registering a loader does not opt a namespace into spending
-background loads. `prewarm` and `keepWarm` are independent: `softTtl` controls the read-path
-stale-while-revalidate window and never switches renewal on, and a hard-only namespace can renew
-just as a soft-windowed one can. A namespace that enables either trigger without a loader, or
-enables prewarm under a dynamic/conflicting TTL, fails startup with the namespace and the policy
-source in the message. YAML may change the activation of a known namespace, but it never declares a
-loader or a TTL; an override naming a namespace no declaration registered fails startup, because an
-emergency stop must not be silently swallowed by a typo.
-
-**The policy table speaks physical prefixes only.** Every internal table of
-`NamespacePolicyRegistry` — YAML overrides, annotation declarations, programmatic declarations —
-is keyed by the physical prefix a key resolves to (`"users:"` or `"users\u0000"`). A
-`overrides.prefixes` entry is stored as `prefix + ':'`, exactly what `CacheKeysPolicy.physicalPrefixOf`
-returns for a programmatic key; the earlier bare form (`"order"`) never matched that lookup and
-startup reported a legitimate override as an unknown namespace. Only a `overrides.caches` entry,
-which names a logical cache before its format is known, is registered under both delimiters. A
-`prefixes` entry is exact-match: accepting its alternate delimiter at freeze let
-`prefixes.orders: OFF` pass startup for a TYPED `orders\u0000` namespace and then never match the
-runtime key — the operator's emergency stop was silently ineffective. One key space also removes
-the bare-name fallback and the second table probe from the hot path. A name declared under both
-`caches` and `prefixes` fails startup: `caches` owns both delimiter forms, so the `prefixes` write
-could only overwrite the `:` half and leave one namespace with two trigger sets, one per format;
-the freeze accepted that split because the `\u0000` twin still carried its `dualRegistered`
-alternate.
-
-**Freeze compiles the policy graph once.** `validateAndFreeze()` resolves every known namespace into
-one immutable prefix map plus a default policy, then rejects any later registration. The map, the
-default policy and the any-keep-warm aggregate are published as one immutable `FrozenSnapshot`, so
-a reader cannot see a new map beside an old aggregate. Before the
-snapshot, each `resolve(key)` split the key, looked through three concurrent maps with fallbacks and
-allocated a fresh `TtlContract`/`ResolvedNamespacePolicy` pair — on the decision, prewarm and
-scheduler paths. A frozen `resolve` is one prefix read and one map lookup with no temporary policy.
-The TTL comparison also runs on _effective_ values (`TtlPolicy.resolveHardTtl`/`resolveSoftTtl`):
-`hardTtl = ""` and an explicit value equal to the global default used to be compared raw, which
-marked the namespace `dynamic` and silently disabled cold prewarm. A bean first proxied after the
-freeze (`@Lazy`, prototype, a later context) still builds and runs its plan, but its late contract
-publication is ignored with a warning instead of failing bean creation; that namespace is simply not
-background-warmed. That tolerance is the annotation's alone, because its declaring bean can
-legitimately outlive the freeze. A programmatic registration or a fallback loader after the freeze
-throws: the snapshot is published, so the declaration could only be dropped while
-`WarmRegistry.Registration.register()` returned normally and removed it from the pending set — the
-owner would believe a namespace is warmed, and the operator would see no error and no coverage.
-Owner: `NamespacePolicyRegistry.validateAndFreeze`, `resolve`, `registerAnnotatedNamespace`,
-`registerProgrammaticNamespace`, `setFallbackLoader`.
-
-**One warm startup order.** `WarmRegistryFinalizer` runs configurers, then the annotated warm-loader
-binders, then `NamespaceKeys.validateOnStartup`, then the policy freeze, and only then attaches
-`KeepWarm` to the cache, access counter and detector. Two independent
+**One warm startup order.** `ZetaAutoConfiguration.warmRegistryFinalizer` runs the configurers,
+asserts every builder was registered, invokes `WarmLoaderBinder` beans (including
+`AnnotatedWarmLoader`), freezes the registry, and
+only then attaches `KeepWarm` to the cache, access counter and detector. Two independent
 `SmartInitializingSingleton` beans previously ran in registration order, so the renewal scheduler
-could observe the registry before `bindAll()` and the freeze had completed; one initializer makes
-the order a property of the code. The same merge removed `ZetaWarmPolicyCustomizer`, whose
-registration ran while the facade bean was created and bypassed both the freeze and the PLAIN
-prefix rule. Owner: `WarmRegistryFinalizer`, `ZetaWarmConfigurer`, `WarmRegistry`.
+could observe the registry before the freeze and a task armed against an unfrozen policy could be
+cancelled by the first resolution after it. One initializer makes the order a property of the code
+instead of a bean-definition detail, and it is the same reason the downlink planes open from a
+lifecycle callback (see _Transport_): nothing may consume a policy before the freeze. Owner:
+`ZetaAutoConfiguration.warmRegistryFinalizer`, `WarmRegistry`.
 
-**The plan resolver resolves its registries after BeanPostProcessor registration.**
-`zetaPlanResolver` and `ZetaCacheAdvisor` are infrastructure-role beans, and the advisor is
-instantiated while the auto-proxy creator initializes — before `registerBeanPostProcessors`. A
-constructor that resolved `NamespacePolicyRegistry` and `NamespaceKeys` there pulled
-`ZetaAutoConfiguration`, `ZetaProperties`, the namespace registry and the user's cluster
-`CacheLoader` (through `clusterLoaderProvider.getIfAvailable()`) into existence ahead of their
-post-processing; Spring reports each of them as "not eligible for getting processed by all
-BeanPostProcessors", and they stay without the post-processors registered later. The resolver
-holds two suppliers and resolves each once, on the first plan that publishes a namespace contract
-or format — a bean-creation callback rather than an infrastructure one. Owner: `PlanResolver`,
-`ZetaAnnotationAutoConfiguration.zetaPlanResolver`.
+**What the shipped shape did.** A physical key was `<length>:<name>[<body>]`: `CacheKeysPolicy`
+parsed the length-prefixed name and the body marker, and the policy table was keyed by the resulting
+physical prefix. Encoding a namespace made its letter set reserved (`:` and U+0000 could not appear
+in a name), made two namespaces prefix-free — which is what let a keep-warm fast path scan only
+active prefixes and what made the wider-prefix watermark merge a defensive branch — and made every
+annotation declaration publish a `TtlContract` plus two triggers through `NamespacePolicyRegistry`
+at plan time. All of it is withdrawn together: with the encoding went the parser, the reserved
+alphabet, the prefix-free assumption and the annotation contract, and each of those assumptions is
+recorded as the failure it produced beside the mechanism that replaced it. The envelope's own
+justification is recorded once under [Ruled out](#ruled-out).
 
-Owner: `KeyFormat`, `KeyFormat.Option`, `NamespaceKeys`, `KeyEncoding`, `KeyEncoding.Decoder`,
-`AnnotatedWarmLoaderBinder`, `ZetaWarmConfigurer`, `NamespacePolicyRegistry`, `WarmRegistry`,
-`WarmRegistryFinalizer`.
+Owner: `KeyPattern`, `KeyPolicyRegistry`, `ResolvedKeyPolicy`, `KeyPolicyView`, `TtlContract`,
+`WarmRegistry`,
+`ZetaWarmConfigurer`, `ZetaAutoConfiguration.warmRegistryFinalizer`, `KeepWarm`,
+`CircuitBreakerRegistry`.
 
 ---
 
@@ -7930,27 +7794,194 @@ Owner: `KeyFormat`, `KeyFormat.Option`, `NamespaceKeys`, `KeyEncoding`, `KeyEnco
 **Three data verbs, one probe, one raw escape hatch.**
 
 ```java
-V       get(key, loader|reader, GetPolicy)      // read-through; null = miss
-Map<K,V> getAll(keys, reader, GetPolicy)        // batch; missing keys omitted
-void    put(key, value, PutPolicy)              // local by default; synced() = cluster write
-void    invalidate(key|keys, InvalidatePolicy)  // sync on by default
-T       peek(key)                                // L1 only, no load, no detection
-void    clearAll(InvalidatePolicy)              // one INVALIDATE_ALL; Scope.LOCAL = this JVM only
-void    refresh(key, reader|loader, boolean sync) // value-only renewal; false = local
-void    refreshAll(loaders, boolean sync)       // batch form of refresh
+V       get(key, loader|reader, GetPolicy)         // read-through; null = miss
+Map<K,V> getAll(keys, batchLoader, GetPolicy)      // batch: one call per shard, admission + batched soft reload
+void    put(key, value, PutPolicy)                 // local by default; synced() = cluster write
+void    invalidate(key|keys, InvalidatePolicy)     // sync on by default
+T       peek(key)                                  // L1 only, no load, no detection
+EntryView peekEntry(key)                           // the same probe as a snapshot: version + both deadlines
+void    clearAll(InvalidatePolicy)                 // one INVALIDATE_ALL; Scope.LOCAL = this JVM only
+void    refresh(key, reader|loader, boolean sync)  // sync value-only renewal; false = local
+void    refresh(key, boolean sync)                 // sync renewal through the pattern's registered loader
+void    refreshAll(loaders, boolean sync)          // heterogeneous per-key supplier fan-out
+void    refreshAll(keys, batchLoader, boolean sync)// single batch reloadBatch call under one transaction
+void    refreshAll(keys, boolean sync)             // each key's own pattern loader
+Zeta.Warm warm()                                   // async prewarm/prewarmAll, renew/renewAll (+ batch), policy & state
+Zeta.Detector detector()                           // isLocalHot, isClusterHot, isHot, clusterLease, localTopKeys
+Zeta.Unsafe unsafe()                               // raw Caffeine table + forgetDedup
 ```
+
+**Proactive async warming and renewal live together under `Zeta.warm()`, backed by `WarmGate`.**
+Synchronous `refresh` blocks the caller, throws on error, supports peer sync, and recreates absent
+keys; proactive async `prewarm`/`renew` never block, never pollute access counts, respect
+`zeta.local.warm.enabled` and the shared background budget, and report every refusal/failure as a
+`WarmOutcome`. Keeping top-level `Zeta.prewarm(String)` beside `Zeta.refresh(...)` while leaving
+`renew` only on `HotKeyContext` and hiding `isKeepWarmArmed`/`isWarmEnabled` inside a separate
+`Zeta.WarmPolicies` view forced callers to hunt across three surfaces and left facade callers
+without non-blocking resident renewal (`renew`/`renewAll`) or batch startup warm-up (`prewarmAll`).
+`Zeta.warm()` (`Zeta.Warm`) unifies all five `prewarm`/`renew` shapes (plus `prewarmAll`/`renewAll`
+and policy/state inspection `resolve`, `resolvePattern`, `defaultPolicy`, `isEnabled`,
+`isKeepWarmArmed`), and `WarmGate` owns the gate order for all five so `Zeta.Warm` and
+`HotKeyContext` share one implementation without drift. Similarly, `Zeta.detector()` (`Zeta.Detector`)
+uses `isLocalHot`/`isClusterHot`/`isHot`, matching `HotKeyContext`, `SyncPolicy.Context` and
+`HeatView`, while `Zeta.unsafe()` (`Zeta.Unsafe`) drops the redundant `*Admin` suffix. Owner:
+`Zeta.Warm`, `DefaultZeta.WarmView`, `WarmGate`, `HotKeyContextFactory`, `Zeta.Detector`,
+`Zeta.Unsafe`.
+
+**A batch renewal is one source call per shard, not one per key.** `prewarmAll` was moved onto
+`BatchCacheLoader` for exactly this reason, while `renewAll(keys, loader)` still fanned out one
+`loader.reload` per key: a keep-warm cycle over a 200-key hot set paid 200 source round trips where a
+single `IN` query answers the same question, and the per-key permit accounting let one large renewal
+batch consume the whole shared background budget. `Zeta.Warm.renewAll(Collection, BatchCacheLoader)`
+reserves one hard-renewal ticket per resident key, spends one limiter permit per circuit-breaker
+shard, issues one `reloadBatch` per shard and completes one future per key, so a caller gets
+per-key outcomes with batch cost. Three rules keep it equivalent to the single-key renewal:
+a key with no live resident answers `ABSENT_OR_EXPIRED` without being requested from the source (a
+renewal replaces residents, it never resurrects an absent or invalidated key); a key whose ticket is
+already in flight is upgraded and shares that load rather than paying a second source call; and
+settlement stays per key, so one superseded or invalidated key cannot deny the rest of its shard.
+The one deliberate wart is overload ambiguity: `CacheLoader` and `BatchCacheLoader` are both
+one-argument function types, so an implicitly typed lambda must be cast or given a method reference —
+the same constraint `prewarm(String, CacheLoader)` and `prewarm(String, Supplier)` already carry.
+Owner: `Zeta.Warm.renewAll`, `DefaultZeta.WarmView`, `HotKeyCache.renewBatchAsync`,
+`BackgroundRefresher.renewHardBatch`, `DefaultBackgroundRefresher.submitHardShard`.
+
+**`prewarmAndArmKeepWarm` checks residency before it attempts a prewarm.** Composing the two
+actions as "prewarm, then arm if it stored" is not equivalent to "make it resident, then arm": the
+prewarm gates run _before_ its residency probe, so a pattern with `prewarm = OFF`
+answered `TRIGGER_REJECTED` for a key that was already resident and whose
+renewal was the entire point. `prewarm = OFF, keepWarm = ANY` is a supported declaration — do not
+cold-warm, keep what is hot alive — and under the old composition a HOT handler's one-liner armed
+nothing for those keys: the entry stopped being renewed, expired out of L1 while the cluster still
+held it hot, and every read until the next decision paid the source. The resident branch now answers
+`ALREADY_RESIDENT` and arms on the calling thread, which also makes the combinator's answer honest
+about _why_ nothing was loaded. The outcome describes the key, not the warm plane: a resident key
+answers `ALREADY_RESIDENT` even when the global switch is off, because the refused arming is
+`armKeepWarm()`'s `false`, not a load outcome — a handler that must distinguish "warming is off"
+calls `prewarm()` itself. The branch answers with the constant's cached stage, which is why
+`WarmOutcome.stage()` is public: composing outcomes is a caller's job too, and the alternative
+allocates a future per decision on exactly the path the constants exist to keep alloc-free. Owner:
+`HotKeyContext.prewarmAndArmKeepWarm`, `HotKeyContextFactory.armKeepWarm`, `WarmOutcome.stage`.
+
+**`refreshAll(keys, sync)` resolves every loader before submitting one task.** The batch form of
+`refresh(key, sync)` — a message handler holds a list of keys and no loader. A missing pattern
+loader is a wiring error, and half-submitting the fan-out would leave the caller unable to tell
+which keys were refreshed, so the whole batch is resolved first and the call throws before any
+submission. An _invalid_ key is still skipped rather than rejecting the batch: it has no entry to
+renew, and a batch built from a query result legitimately contains no-key rows. Owner:
+`DefaultZeta.refreshAll`.
+
+**The policy context is the one shape both extension points see.** `SyncPolicy` decided on
+`(SyncEvent, EntryView)` and nothing else: a custom policy could not tell a hot key from a cold one
+and could not see the pattern's declaration. The workaround —
+injecting `Zeta` — invites a Spring cycle (the sync plane is built before the facade) and hands a
+decision layer the whole write surface. `SyncPolicy.Context` is the same answer `HotKeyContext`
+gives a handler: event, snapshot, both heat sources and a loader-less
+`KeyPolicyView`. The flat signatures were _replaced_, not kept beside the context: two ways to
+implement one policy means an implementer can override the one the framework no longer calls, and
+the decision silently becomes a no-op — the failure mode this codebase refuses everywhere else. The
+view record `KeyPolicyView` is shared by both `SyncPolicy.Context` and `HotKeyContext` for the same
+reason: two records with the same fields drift, and a fact added to one is a fact a custom policy
+cannot see. For `INVALIDATE_PREFIX` events, `SyncPolicy.Context.isLocalHot()` and `isClusterHot()`
+answer `false` (never probing HeavyKeeper or `HeatDirectory` with a prefix string), while `policy()`
+still resolves the prefix pattern. Owner: `SyncPolicy`, `SyncPolicy.Context`,
+`SyncContext.PolicyContext`, `KeyPolicyView`.
+
+**`KeyPolicyView` is the only published policy record, and the facade resolves it.** `Zeta.Warm.resolve`,
+`resolvePattern` and `defaultPolicy()` used to answer the resolved record, which carries the pattern's
+`CacheLoader` — including the reflective loader `@ZetaCached(warmPattern = ...)` installs. A caller
+holding it can invoke `loader.reload(key)` directly: on an ordered dispatcher that blocks every key
+queued behind it, and in every case it bypasses SingleFlight, the shared background permit, the
+circuit breaker, the timeout budget and the version stamp, so a value lands unguarded, unstamped and
+unbroadcast — invisible to read dedup and unreachable by a peer's invalidation. The resolved record
+therefore became the registry's own working type (`@Internal`) and the loader-free
+`KeyPolicyView` is what `Zeta.Warm` answers and what both extension points already projected. The
+projection lives in one place, `KeyPolicyRegistry.view(cacheKey)`, because it needs both halves —
+the frozen policy and the live `zeta.local.warm.enabled` switch — and pairing them by hand at three
+call sites is how the view and the gate drift apart. `Source` moved onto the view for the same
+reason: a public record cannot name an internal enum in a component signature, and the trigger's
+originating layer (`YAML_OVERRIDE` / `PROGRAMMATIC` / `GLOBAL`) is exactly what a custom policy
+branches on. Owner: `KeyPolicyView`, `KeyPolicyView.Source`, `KeyPolicyRegistry.view`,
+`Zeta.Warm`, `DefaultZeta.WarmView`, `ResolvedKeyPolicy`.
+
+**The read path never re-checks a watermark; the write path pays for it.** A hit is a Caffeine
+lookup plus two deadline comparisons, and a per-read watermark walk would put a lock-free map scan on
+the hottest instruction sequence in the library. Clearing is rare, so the invariant is enforced where
+it is written instead: the guard inside the bin lock, the post-write withdrawal above, and the sweep.
+
+**An interrupted load fails the read; it is never an empty answer.** The outcome used to degrade
+`InterruptedException` to `null`, which lets a caller create a default row over data the source never
+answered — the confusion `ZetaSuppressedException` exists to prevent. It now follows the same path as
+any other failure: a hard-valid stale entry when the shard breaker is open, otherwise the cause is
+rethrown (checked causes wrapped in `CompletionException`). The interrupt flag is restored by the
+flight that ran the load, the only thread that was interrupted; re-setting it at the observer would
+poison a follower or a pooled thread that merely reads the settled failure. Owner:
+`HotKeyCache.resolveFailed`, `SingleFlight`.
+
+**A prewarm reports its own verdict, not the resident someone else left.** `WarmCommit` records
+whether this call ran the leader commit, which is what separates "this call declined the value" from
+"a concurrent writer's value is resident"; a leader whose write the version guard refused reports
+`SUPERSEDED` instead of the `STORED` a residency probe would infer. The batch path carries the same
+evidence per key in its `committed` set, because a key in neither the declined nor the stored set is
+indistinguishable from a follower. Owner: `HotKeyCache.warmOutcome`, `HotKeyCache.warmAsync`,
+`HotKeyCache.warmBatchAsync`.
+
+**Diagnostic probes are quiet at the Caffeine level.** `peek`, `peekEntry`, `peekAll` and
+`peekEntries` read through `getIfPresentQuietly`: `getIfPresent` feeds the W-TinyLFU sketch, the
+recency queue and the hit counter, so a dashboard polling `peekEntry` would keep cold keys alive and
+skew the eviction policy it is inspecting — and `recordStats`-based tests would have counted those
+probes as real hits. Owner: `HotKeyCache.residentEntry`.
+
+**A clear is gated by its own watermark verdict.** `clearNow` asks `recordClear`/`recordPrefixClear`
+first and returns when the clear adds nothing: two concurrent clears can allocate stamps in one order
+and finish in the other, and the loser would otherwise kill the flights a newer clear had already let
+through and pay a full table scan for nothing. The broadcast still goes out, because a peer has not
+seen this node's watermark.
+
+**A stalled thread's circuit-breaker sample is dropped, not re-stamped.** `record` refuses a
+settlement whose own window has aged out of the live one, in both the "bucket advanced by at most one
+window" branch and the "idle bucket" branch: otherwise a thread stalled past a whole window writes its
+dead slice back over the bucket, and that failure is counted as current traffic (or makes a healthy
+breaker open). `settle` samples its own fresh `now`, so the threshold evaluation was already current.
+
+**A cross-node takeover is applied in arrival order, not folded.** Folding
+`[HOT(newOwner, v1), COOL(newOwner, v2)]` into the COOL alone leaves the resident lease with the old
+owner, and `HeatDirectory.revoke` then refuses that COOL as a ghost while the ring still routes the
+key to the old node — the old lease survives and the key stays hot on a node that no longer owns it.
+When the live lease belongs to a different incarnation than the batch, the batch runs verbatim so the
+HOT moves ownership first. Owner: `WorkerListener.applyDecisions`.
+
+**Named factories replace sentinels at the call site.** `Long.MAX_VALUE` for a permanent entry, `-1`
+for a disabled soft window, and a chained pair of copy setters for "both lifetimes" are all
+engine vocabulary that leaked into application code. `permanentHardTtl()`, `setTtl(hard, soft)`,
+`ofTtl(...)`, `revalidate()`, `noReport()` and `synced(hard, soft)` state the intent once and keep
+the encoding inside the record. `CacheLoader` gained `admitting(...)` and `reloading(...)` rather
+than one overloaded `of(...)`: a single `of(load, second)` shape is ambiguous for an implicit
+lambda — `v -> true` is assignable both to `Function<K, V>` and to `Predicate<V>` — so javac would
+pick a seam for the caller. `EntryView` answers `isFresh`/`isStale`/`isPermanent` because composing
+`logicallyExpired` with `softExpired` by hand is where a policy gets "fresh" wrong, and
+`WarmOutcome.category()` exists because the boolean predicates overlap on `TIMEOUT` by design:
+branching is the caller's question, a metric tag needs exactly one value. Owner: `GetPolicy`,
+`PutPolicy`, `CacheLoader`, `EntryView`, `WarmOutcome`.
+
+**No boolean parameter pairs.** `TagMode` replaced `(skipDetection, skipReport)`;
+`InvalidatePolicy.Scope` replaced `(local, remote)` booleans. Call sites read as intent. The
+`immediate(boolean sync)` shorthand was deleted for the same reason: `immediate(Scope.BOTH)` says
+which scope and that the removal bypasses the transaction deferral, where `immediate(true)` reads as
+"yes, immediate" and hides the scope it also chose. The common pair got a name instead of a
+parameter — `bothImmediate()` — because a factory spelled `immediate()` cannot coexist with the
+record's own timing accessor of that name.
 
 **Options are closed per family.** `GetPolicy` carries only read knobs, `PutPolicy` only write
 knobs, `InvalidatePolicy` only invalidation knobs. A mis-scoped knob is a compile error instead
 of a silent no-op. Each record is immutable: `defaults()`/`create(...)` and the semantic shorthands
-(`synced()`, `localOnly()`, `immediate(sync)`) build one, and a copy setter (`setHardTtl(...)`,
-`setScope(...)`, and friends) returns a new instance instead of mutating the receiver, so a plan's
-prebuilt policy stays safe to share across calls and threads. A `null` options argument selects the
+(`synced()`, `localOnly()`, `immediate(Scope)`) build one, and a copy setter (`withHardTtl(...)`,
+`withScope(...)`, and friends) returns a new instance instead of mutating the receiver, so a plan's
+prebuilt policy stays safe to share across calls and threads. The `with` prefix is part of the
+contract, not a style choice: a `set`-named copy setter reads as an in-place mutation, and a caller
+that discards its return value silently keeps the old lifetime. A `null` options argument selects the
 verb's no-options default; `refresh` takes no options record at all — its `boolean sync` flag is
 explicit, and `false` is the local default.
-
-**No boolean parameter pairs.** `TagMode` replaced `(skipDetection, skipReport)`;
-`InvalidatePolicy.Scope` replaced `(local, remote)` booleans. Call sites read as intent.
 
 **No second cache API.** The former builder/handle layer was deleted: it had one caller (its own
 test), duplicated the options records, and offered runtime `Assert`s instead of type safety.
@@ -8110,20 +8141,25 @@ listener.
 **Validation happens before any cache work, at one boundary.** A blank single key throws
 `IllegalArgumentException`, a null callback `NullPointerException`, a negative TTL or top-K limit
 `IllegalArgumentException`. Collection arguments are validated element by element at the same
-boundary and **filtered instead of rejected**: `getAll` and `invalidate(Collection)` drop the
-null/blank elements (order and duplicates preserved) before the engine is called, and an
+boundary and **filtered instead of rejected**: every collection verb drops the null/blank
+elements and collapses duplicates in first-seen order before the engine is called, and an
 all-invalid collection is a no-op. `forgetDedup(String...)` and `putAll` reject instead: a raw
 dedup mutation names exact slots and a batch write is caller intent, so neither may be partially
 applied. The asymmetry is deliberate — a batch assembled from a query result legitimately contains
 no-key rows, while a blank single key is a direct caller error. `CacheKeysPolicy` owns both halves
-of the rule (`invalidCacheKey`, `validKeys`); the engine assumes valid keys on every path,
-single-key and collection alike.
+of the rule (`invalidCacheKey`, `distinctValidKeys`); the engine assumes valid, distinct keys on
+every path, single-key and collection alike.
 
 A read policy's TTL suppliers are lazy, so the facade cannot evaluate them up front without losing
 the hit-path optimization. `get` therefore validates a TTL where it is first needed:
-`ReadContext` rejects a negative supplier result at evaluation. The batch `getAll` has no lazy
-per-key path, so `DefaultZeta` resolves the shared TTLs once and rejects a negative value before the
-engine call, even when the key collection is empty. Owner: `DefaultZeta.getAll`, `ReadContext`.
+`ReadContext` rejects a negative supplier result at evaluation. The batch reads share that one
+rule — `HotKeyCache` builds a single lazy `ReadContext` per batch on the first soft-expired hit or
+first miss, and the facade forwards the caller's `GetPolicy` untouched. The facade used to resolve
+both TTLs itself for every batch call whose options were not the default singleton, which evaluated
+a lazy (SpEL-backed) supplier even for a batch that was 100% L1 hits, rebuilt a second `GetPolicy`
+for a policy whose static TTLs were already validated at construction, and paid for both on every
+call. A negative value is now rejected by the engine at first use, so an empty collection no longer
+fails before the engine is consulted. Owner: `DefaultZeta.getAll*`, `HotKeyCache`, `ReadContext`.
 
 The explicit-TTL prewarm overload is the same boundary for durations the caller supplies directly:
 `HotKeyContext.prewarm(loader, hardTtlMs, softTtlMs)` calls `CacheEntry.requireResolvedHardTtl` and
@@ -8148,7 +8184,7 @@ override again. Owner: `HotKeyContext`, `HotKeyContextFactory`, `HotKeyHandler`,
 
 **A cancellation is a re-judgment, not a switch.** `HotKeyContext.cancelKeepWarmIfCold` and its two
 internal callers — `WorkerListener`'s passive lease end and its dispatch-rejected COOL — delegate to
-`WarmScheduler.cancelIfCold`, which resolves the namespace policy and drops the task only when the
+`WarmScheduler.cancelIfCold`, which resolves the key's policy and drops the task only when the
 keep-warm trigger no longer accepts any live heat signal. The unconditional `cancelKeepWarm()` is
 gone: it held only until the next read, write or admission re-armed the task from that same
 trigger, so a handler that believed it had stopped the renewal watched the next tide restore it.
@@ -8160,7 +8196,7 @@ rejected decision and never needed the guarded operations. Owner: `HotKeyContext
 **Eligibility is answered by the action, not by a sibling predicate.** `HotKeyContext` exposes
 `armKeepWarm(): boolean` and the `prewarm(...)`/`renew(...)` family returning
 `CompletableFuture<WarmOutcome>` instead of `canPrewarm()`/`shouldKeepWarm()`/`isTtlPrewarmable()`
-predicates. The action already re-checks the namespace policy, so a companion predicate would be a
+predicates. The action already re-checks the resolved policy, so a companion predicate would be a
 second copy of the same gates and would drift from the copy that decides; a predicate that answers
 "yes" while the action refuses is worse than no predicate at all. The same rule retired the side
 effect that made a prewarm arm a renewal for a resident key: an action named for one job does only that
@@ -8170,50 +8206,103 @@ action on an absent key could neither observe nor prevent a renewal armed for a 
 "renew only" had to be expressed through an action named "prewarm". Owner: `HotKeyContext`,
 `HotKeyHandler.onHot`, `HotKeyCache.warmAsync`, `WarmScheduler.scheduleIfEligible`.
 
-**A namespace is compared by its logical name.** `CacheKeysPolicy.logicalNamespaceOf` drops the
-encoding delimiter, so `users\u0000u-1` (TYPED) and `users:u-1` (PLAIN) both answer `users`;
-`HotKeyContext.namespace()` and `SyncEvent.namespace()` delegate to it, and a policy writes
-`"users".equals(...)` without knowing which layer produced the key.
-`physicalPrefixOf` keeps the delimiter because a registry keyed by physical prefix needs it, and the
-two forms must not be mixed: a comparison against the physical form answers `false` for every
-annotation key. The prefix
-ends at the first delimiter of either kind: a `PLAIN` value containing U+0000 (`users:a\u0000b`)
-and a key starting with a delimiter (`\u0000a:b`) previously resolved to a namespace containing the
-delimiter, so policy lookup and circuit-breaker sharding put the key in the wrong bucket.
-`namespaceEnd` now scans once and stops at the first delimiter. A third accessor,
-`namespaceOf`, answered TYPED with the delimiter and PLAIN without it — neither a logical name nor a
-physical prefix — and its Javadoc still claimed the TTL registry resolved through it long after the
-registry moved to `physicalPrefixOf`; nothing in the library called it, so it is gone rather than
-left as a trap for the next caller. `SyncEvent.affectsNamespace`
-covers all three event shapes — a key matches by name, a table-wide
-clear matches everything, and a prefix clear ranges over a namespace when the prefix is a raw
-prefix of the name or continues past it at a delimiter boundary, so a clear of `users\u0000u-`
-never reads as reaching `user`. Owner: `CacheKeysPolicy`, `SyncEvent`, `HotKeyContext`.
+**The write floor and the swept stamp are two watermarks, and the prefix fold only lifts the
+floor.** A saturated prefix table (`MAX_PREFIX_WATERMARKS`) folds every prefix into one stamp at the
+highest version involved. For write refusal that is a safe over-approximation: a few concurrent
+refills are rejected and nothing resurrects. It is _not_ evidence that a table was walked, yet the
+fold used to advance the same field every clear path deduplicates against, so the next genuine
+`INVALIDATE_ALL` or prefix clear at or below the fold stamp was answered "already covered" and
+skipped — its rows stayed in L1 until their hard deadline, forever for a permanent entry, with no
+exception and no log line. `ClearWatermarks` therefore carries `writeFloorStamp` (ratchets up, may be
+lifted by a fold) and `sweptTableStamp` (advances only when a sweep really runs); writes are refused
+against the floor, while `clearStamp`, `isPrefixClearCovered` and the record/dedupe verdicts read the
+swept stamp. Owner: `EntryLifecycle.recordClear`, `EntryLifecycle.recordPrefixClears`,
+`EntryLifecycle.ClearWatermarks`, `SyncContext.isClearAlreadyCovered`.
+
+**A key is compared as written, because nothing rewrites it.** There is no namespace to decode:
+`HotKeyContext` sees the caller's key, a `SyncEvent` names the key or prefix a peer sent, and the
+circuit-breaker shard is the longest matching pattern's literal (see _Load protection_). A policy
+that branches on a family writes `key.startsWith("users:")` — the same text the read stored. The
+shipped shape exposed `logicalNamespaceOf` (`users` for `5:users[J:42]`) precisely because the
+physical key carried a length segment and a body marker, and `HotKeyContext.namespace()`,
+`SyncEvent.namespace()` and the breaker shard all delegated to it; the two forms then had to be kept
+apart, because a comparison against the physical form answered `false` for every key.
+`SyncEvent.affectsPrefix` keeps the one real question of that shape — may this clear touch keys under
+this prefix — and answers it with `startsWith` in **both** directions: a clear's prefix may reach
+into the queried family (`"users:"` covers `users:42`) or stop short of it and sweep the family from
+its start (`"users"` also covers `users:42`). Flat keys have no mutually exclusive prefixes, so a
+one-way test would let a wider clear silently miss the keys it sweeps; the price is that the caller
+owns the separator, and asks with `"users:"` when `user_audit` must not match.
+
+The test itself lives in `CacheKeysPolicy` (`startsWith`, `requireValidPrefix`), beside the flat-key
+and nesting-prefix rules it is derived from, and the four callers — `HotKeyContext.inPrefix`,
+`HeatLease.inPrefix`, `WorkerDecision.inPrefix`, `SyncEvent.affectsPrefix` — answer with it instead
+of each carrying a private helper. **An absent prefix is an invalid argument, not a null dereference
+and not a wildcard**: the separate `Prefixes` helper threw `NullPointerException` for `null` and
+`IllegalArgumentException` for blank, while `Zeta.clearPrefix(null)` and `KeyPattern.parse(null)`
+threw `IllegalArgumentException` for both, so one caller mistake produced two exception types
+depending on which prefix method it reached, and a handler's `catch (IllegalArgumentException)`
+missed half of them. The blank case is the one that matters most — `startsWith("")` is true for
+every key, so a handler fed a missing configuration value would keep-warm, tag and sweep the whole
+table — and it is refused at the same boundary as the null. Owner: `CacheKeysPolicy.startsWith`,
+`CacheKeysPolicy.requireValidPrefix`, `HotKeyContext.inPrefix`, `HeatLease.inPrefix`,
+`WorkerDecision.inPrefix`, `SyncEvent.affectsPrefix`.
+
+**Every removal voids the key's in-flight refresh, on both planes.** A refresh ticket that
+reserved an entry before the removal and starts its load after it allocates a stamp _above_ the
+tombstone, so no version guard refuses its settlement — and a hard renewal whose snapshot crossed
+its hard deadline inside that window rebuilds the entry from the snapshot, resurrecting a value the
+caller had just deleted. `markSuperseded` is the only signal that says "your reservation is void", so
+it belongs to every hard removal: the local `dropLocal`, the local/prefix `sweep`, and the peer side's
+`SyncContext.evict` (`EVICT_HARD`) and `sweepEntries` (anything but `SWEEP_KEPT`). The peer pair was
+the gap: a remote invalidation cleared L1 and cancelled the warm task, but a queued soft refresh or
+renewal could still write the value back. Owner: `HotKeyCache.dropLocal`, `HotKeyCache.sweep`,
+`SyncContext.evict`, `SyncContext.sweepEntries`, `DefaultBackgroundRefresher.markSuperseded`.
+
+**A write that a clear already covers is withdrawn after it lands.** `entryForWrite` reads the
+watermark inside the bin lock, but `recordClear` publishes before `sweep` walks the table and that
+walk is weakly consistent: a write that passed its guard one instant earlier can land in a bin the
+sweep has already passed, and no read path re-checks the watermark (that check belongs to the write
+path, where it costs one comparison instead of one per read). Every applied write therefore re-reads
+its own stamp against the watermark after the bin unlocks and removes the exact instance it stored
+when a clear caught up with it; the peer value path does the same. Owner: `HotKeyCache.finishWrite`,
+`HotKeyCache.loadCacheEntry`, `HotKeyCache.discardIfCleared`, `SyncContext.writePeerValue`.
 
 **An admission that fits the event never leaves a stale entry.** `INVALIDATE_LOCAL` on an INVALIDATE
 used to be settled as `POLICY_FAILED` and skip the eviction, while the same answer on a clear was
-accepted as `PROCEED`. A policy that answered "invalidate locally" for a whole namespace therefore
+accepted as `PROCEED`. A policy that answered "invalidate locally" for a whole prefix family therefore
 left the peer's stale value resident on every INVALIDATE, and the only trace was a skip reason that
 looked like a broken policy. The event already removes the local copy, so the answer now proceeds
 on INVALIDATE and the clear family alike; only a value event degrades. `POLICY_FAILED` keeps its
-real meaning: an unactionable `SyncValueAction` or a throwing policy. Owner:
-`SyncContext.applyInvalidate`, `SyncAdmission`.
+real meaning: an unactionable `SyncPolicy.ValueAction` or a throwing policy. Owner:
+`SyncContext.applyInvalidate`, `SyncPolicy.Admission`.
 
 **A warm declaration that was never published fails startup.** `DefaultWarmRegistry` tracks every
-builder it hands out and `assertFullyRegistered` rejects the ones still pending before the policy
-registry freezes. Previously a configurer that forgot `.register()` dropped the whole declaration
-silently: the namespace kept the annotation defaults, no trigger fired, and nothing failed. The
-same builder now also accepts a triggers-only registration when another declaration (an annotation
-`selfWarmLoader`) supplies the loader, so one configurer can manage triggers without restating the
-value path; the freeze-time validation still rejects an active trigger with no loader anywhere.
-Owner: `DefaultWarmRegistry`, `WarmRegistryFinalizer`.
+builder it hands out and `assertFullyRegistered` rejects the ones still pending before
+`KeyPolicyRegistry.validateAndFreeze()`. A configurer that forgot `.register()` dropped the whole
+declaration silently: the pattern kept the global defaults, no trigger fired, and nothing failed.
+The same builder accepts a triggers-only declaration when an inherited prefix, the deployment-wide
+fallback or another registration supplies the loader, so one configurer can manage triggers without
+restating the value path; freeze still rejects an active trigger with no loader anywhere.
+Owner: `DefaultWarmRegistry`, `ZetaAutoConfiguration.warmRegistryFinalizer`.
 
-**A primitive key type is boxed when the loader is built.** `namespace("users", long.class)` is
-legal Java — `long.class` has type `Class<Long>` — and `ScalarType.require` accepts primitives,
-but `long.class.cast(Long.valueOf(42))` threw `ClassCastException` on every background load:
-compilation and startup passed and the first prewarm failed. `DefaultWarmRegistry.adaptTyped`
-resolves the primitive to its wrapper once, so the decoder's boxed argument casts cleanly at zero
-runtime cost. Owner: `DefaultWarmRegistry.adaptTyped`, `DefaultWarmRegistry.decodeKey`.
+**A pattern's static TTL is declared once, and an undeclared one inherits.** `KeyRegistration.ttl`
+pins a pattern's lifetime, `KeyPolicyRegistry` refuses a second, different one for the same pattern,
+and freeze fills an undeclared TTL from the nearest wider prefix before falling back to
+`zeta.local.hard-ttl-ms`. Without the inheritance a pattern populated only through the programmatic
+verbs resolved to the global default on every path that builds an entry with no invocation to ask:
+`HotKeyContext.prewarm`, the keep-warm renewal and — the one that bites hardest —
+`SyncContext.writePeerValue`, where a cold peer receiving a value event stored the key under the
+global 5min while the writer had written it for 30s. The same key then lived under two lifetimes and
+nothing failed; the drift surfaced only as an entry outliving its source by an order of magnitude.
+Two declarations are refused rather than ranked because a TTL is not a trigger: a YAML override may
+stop a prewarm and leave every entry's lifetime untouched, whereas two TTLs mean two owners and the
+loser would be silently inert. A dynamic baseline is refused one step earlier for the same reason:
+the annotated methods already disagree, so accepting a programmatic value would declare the
+disagreement resolved and re-enable a cold prewarm that could load under a lifetime one of them
+never declared. The builder accepts only real durations (>=1ms) and spells "no soft window" as
+`null`, so `ofNanos(500)` fails instead of truncating to `0`. Owner: `WarmRegistry.KeyRegistration`,
+`KeyPolicyRegistry.registerProgrammaticPattern`, `SyncContext.writePeerValue`.
 
 **No internal type appears in a public signature.** `HotKeyContextFactory` moved out of
 `HotKeyContext`, so the extension interface no longer publishes a factory over `HeatView`, the
@@ -8221,16 +8310,230 @@ cache and the policy registry; `WarmRegistry.create` moved to the `@Internal`
 `DefaultWarmRegistry`; `HeatTrigger.matches(HeatView, String)` became
 `HeatView.matches(HeatTrigger, String)`, which keeps the public `HeatTrigger` free of the internal
 heat view while `matches(boolean, boolean)` remains the composition primitive a caller can use with
-values it already has. `TtlContract` lost its `@Internal` because `ResolvedNamespacePolicy` publishes
-it through `Zeta.warmPolicies()`, while `SyncEvent` and `Batch` gained it because they are
-transport and reduction shapes the policy never sees. Owner: `HotKeyContextFactory`,
-`DefaultWarmRegistry`, `HeatView`, `TtlContract`, `SyncEvent`, `Batch`.
+values it already has. `TtlContract` keeps its `@Internal` off only because `KeyPolicyView` publishes
+it through `Zeta.warm()`, while `SyncEvent` and `Batch` gained it because they are
+transport and reduction shapes the policy never sees. The snapshot factory followed the same rule
+once it was observed to break it: `EntryView.of`/`snapshot` took a `TtlPolicy`, so the pair moved
+onto `TtlPolicy` itself (`view(entry, now)` / `snapshot(table, key)`) rather than into a wrapper
+class — a record that publishes an internal collaborator through a static factory publishes it
+exactly as a field would, and the one collaborator that owns the arithmetic already held the table
+handle the key form needs. Two snapshot factories (a wrapper's `of`/`snapshot` and the policy's own
+`view`) drifted into near-duplicates, and the wrapper's copy was reachable from no caller at all.
+Owner: `HotKeyContextFactory`, `DefaultWarmRegistry`, `HeatView`, `TtlContract`, `EntryView`,
+`TtlPolicy.view`, `TtlPolicy.snapshot`.
+
+**Every collection verb de-duplicates at the boundary, and `CacheKeysPolicy` is the one place that
+does it.** The verbs used to split: a filter that preserved duplicates (the read path coalesces a
+repeated key through `SingleFlight`, and a caller may legitimately pass a list with repeats) beside
+per-verb private distinct sets. `cache.refresh` bypasses `SingleFlight` entirely, so
+`refreshAll(List.of(k1, k1, k1), loader, true)` fanned out three concurrent source loads for one
+entry, bumped its version three times and broadcast three synchronous refresh hints, and an
+invalidation of `[k1, k1]` allocated two stamps, ran two local removals and emitted two wire entries
+for one key. A list whose distinct count was one — `[k1, k1]` — also missed the single-key inline
+fast path in `refreshBatch` and paid a thread-pool hop for nothing. `distinctValidKeys` is now the
+only filter: it keeps first-occurrence order, drops null and blank elements, allocates no set for an
+empty or single-element collection, and answers a concurrent collection through one iterator. The
+engine below it therefore assumes distinct valid keys on every path, single and collection alike.
+Owner: `CacheKeysPolicy.distinctValidKeys`, `DefaultZeta.refreshAll`, `DefaultZeta.invalidate`.
+
+**A read's stale policy and its reporting flag are declarations, not fallbacks.** `@ZetaCached`
+exposes both, and `CachePlan.readPolicy` remains the single place that turns them into a
+`GetPolicy`. A `REVALIDATE` on a pattern whose `softTtl` is a constant `-1` fails at plan
+resolution: there is no window to be stale against, and the engine's disabled-window rule would
+otherwise degrade the declaration to `RETURN` on every read — a quiet loss of the one thing the
+attribute was asked to do. A `softTtl` that only resolves at call time cannot be judged at startup,
+so the engine keeps the rule at runtime. Owner: `ZetaCached`, `CachePlan.Read.of`,
+`CachePlan.readPolicy`, `PlanResolver`, `ZetaCacheInterceptor.ReadLoader`.
+
+**Batch refresh with one shared loader uses `BatchCacheLoader`, eliminating N+1 and fixing
+transaction scope.** The former `refreshAll(Collection, CacheLoader, boolean)` fanned out N separate
+`loader.reload(key)` calls onto `hotKeyExecutor`, turning a homogeneous batch refresh into N+1
+downstream queries and detaching every task from an active Spring transaction (worker threads saw no
+thread-local transaction). Replacing it with `refreshAll(Collection, BatchCacheLoader, boolean)`
+aligns batch refresh with `getAll(Collection, BatchCacheLoader, GetPolicy)`, executes one
+`reloadBatch` call under one `TransactionSupport.run(false, ...)` boundary and one pre-read stamp,
+preserves each live resident's TTL, and honors per-key `isCacheable`. Heterogeneous per-key
+`refreshAll(Map, boolean)` and pattern-loader `refreshAll(Collection, boolean)` continue sharing
+`DefaultZeta.refreshBatch`. Owner: `Zeta.refreshAll`, `DefaultZeta.refreshAll`,
+`HotKeyCache.refreshAll`.
+
+**One batch read verb, one batch SPI, and batched soft refresh.** The former four-family batch
+read split (`getAll(Function)`, `getAllLoaded(CacheLoader)`, `getAllBatch(Function<Set, Map>)`, and
+`getAllBatchLoaded(BatchCacheLoader)`) forced callers to pick between N+1 point loads, missing
+`isCacheable` admission, or missing reload hooks — and even `getAllBatch`/`getAllBatchLoaded`
+dispatched soft-expired background refreshes one key at a time inside the probe loop, turning a
+stale batch into N background queries and N refresh-limiter permits. `Zeta` now exposes a single
+`getAll(Collection<String>, BatchCacheLoader<String, V>, GetPolicy)` verb backed by
+`HotKeyCache.getAll`. Because `BatchCacheLoader` is a `@FunctionalInterface` with
+`loadBatch(Set<K>)`, plain lambdas (`zeta.getAll(keys, missing -> repo.findAll(missing))`) work
+directly with zero overload ambiguity, while `BatchCacheLoader.admitting(...)` / `reloading(...)`
+and `reloadBatch(Set<K>)` carry admission and shard-batched background reload through
+`BackgroundRefresher.triggerBackgroundRefreshBatch` + `BackgroundReloader.reloadShard` (one breaker
+admission and one limiter permit per shard, with per-key `RefreshTicket` dedup and `renewHard`
+preservation). Owner: `Zeta.getAll`, `DefaultZeta.getAll`, `BatchCacheLoader`, `HotKeyCache.getAll`,
+`DefaultBackgroundRefresher.triggerBackgroundRefreshBatch`, `BackgroundReloader.reloadShard`.
 
 **A named predicate replaces a repeated pair.** `EntryView.isLive(view)` is the null-safe
 "present and not past its hard deadline" test, and `SyncType.isValue()`/`SyncEvent.isValue()` is the
 one definition of the value path. Both replaced idioms that call sites copied by hand — the null
 check was easy to drop, and `type() == PUT || type() == REFRESH` is exactly the pair a policy
 forgets on INVALIDATE. Owner: `EntryView`, `SyncType`, `SyncEvent`.
+
+## API surface: the 2.0.1 shape review
+
+**Copy setters are named `with*`, never `set*`.** Every option record is immutable, and a setter
+that returns a new instance while looking like an in-place mutation is the classic silent no-op:
+`policy.setHardTtl(60_000);` compiles, discards the copy, and the call runs under the old lifetime —
+with no error anywhere. `set*` also disagreed with `SyncEvent.withVersion`, the one copy factory the
+codebase already had, so two names described one concept. `GetPolicy` had eighteen public methods
+and three overload families (`long`, `LongSupplier`, `Duration`) behind them; all of them are now
+`withHardTtl` / `withSoftTtl` / `withTtl` / `withSync` / `withScope` / `withReport` /
+`withCallerRunsLoader`, and the named forms (`disableSoftTtl`, `withPermanentHardTtl`, `revalidate`,
+`returnStale`, `noReport`, `callerRuns`) stay the spelling for an intent. Owner: `GetPolicy`,
+`PutPolicy`, `InvalidatePolicy`.
+
+**`GetPolicy.stalePolicy` is non-null, and `StalePolicy.orDefault` is gone.** The field was
+tri-state: `null` meant "unspecified, let the enclosing advice decide". That tri-state never reached
+an advice in practice — every record the annotation layer builds already carries a concrete policy —
+but it did reach the engine, which re-applied the default at four separate use sites and published a
+public `orDefault` helper whose only job was to undo a null the engine itself should never have
+accepted. A caller that stored `null` and read it back also could not tell "inherit" from "engine
+default". The compact constructor now materializes `SOFT_REFRESH`, so one rule, one reader. Owner:
+`GetPolicy`, `HotKeyCache`, `StalePolicy`.
+
+**`@ZetaPut.sync` defaults to `false`, matching `PutPolicy.defaults()`.** The two spellings of
+"the caller said nothing" disagreed: the annotation broadcast an invalidation to every peer, the
+programmatic default stayed local. Migrating a declaration to
+`zeta.put(key, value, PutPolicy.defaults())` therefore flipped a cluster write into a local one —
+or, read the other way round, a refactor that kept the annotation quietly kept broadcasting. Neither
+is visible at the call site, and the observable symptom is a peer serving a stale value for a whole
+TTL (or an unexpected invalidate storm). One default now: local-only, with `sync = true` and
+`PutPolicy.synced()` as the explicit upgrade. Owner: `ZetaPut`, `PutPolicy`.
+
+**A `@ZetaPut` may carry `@ZetaInvalidate` removals.** "Write the primary entry, then drop the index
+and list entries that now describe a stale set" was inexpressible: the verbs were fully exclusive, so
+the application split it into two methods and lost the ordering, the transaction boundary and the
+single post-body evaluation. The rules are now one verb family per method — `@ZetaCached` alone, a
+`@ZetaPut` with zero or more `@ZetaInvalidate` declarations, or `@ZetaInvalidate` alone — and
+`CachePlan.Write` carries the removal list, so they run after the write inside the same invocation.
+`condition` gates the whole call; `unless`, a `null` result and a `null` key gate the value only,
+because the body already committed and the index entries are stale either way. For the same reason,
+if storing the `@ZetaPut` result fails after the body commits (for example on a dynamic TTL error or
+`ZetaModeException`), post-body `@ZetaInvalidate` removals still run before the failure propagates
+(attaching any secondary failure as suppressed) so committed mutations never leave dependent index
+entries stale in L1. Owner: `PlanResolver`, `CachePlan.Write`, `ZetaCacheInterceptor`.
+
+**`CacheLoader.isCacheable` receives the key.** The value-only signature made a per-key admission
+rule inexpressible ("never store a page-size-one result", "only this node's tenant partition") and
+pointed callers at the annotation's `unless` instead, which cannot exist on a programmatic load. The
+key cost nothing: every call site — the read path, the warm path, the peer REFRESH, the keep-warm
+renewal — already held the key it had just loaded with. The factory predicates follow as
+`BiPredicate<? super K, ? super V>`, and the three-argument `reloading` no longer accepts a
+`@Nullable` predicate: the two-argument form already means "admit everything", so the null branch was
+a second spelling of one rule. Owner: `CacheLoader`, `ReadContext`, `HotKeyCache`, `SyncContext`,
+`DefaultWarmRegistry`.
+
+**`BatchCacheLoader` is the single batch read SPI.** Replacing the former four batch verb families
+(`getAll`, `getAllLoaded`, `getAllBatch`, `getAllBatchLoaded`) with one
+`getAll(Collection, BatchCacheLoader, GetPolicy)` closes both miss-path N+1 and soft-refresh N+1
+(`BatchCacheLoader.reloadBatch(Set)`), while keeping admission (`isCacheable(K, V)`) and plain-lambda
+ergonomics on one unified `HotKeyCache.getAll` path. Owner: `BatchCacheLoader`, `HotKeyCache.getAll`,
+`DefaultZeta.getAll`.
+
+**`HotKeyCache.getIfFresh(key, report)` carries the caller's flag.** The loader-free fast path
+recorded the access as `recordHit(key, true)` unconditionally, so `@ZetaCached(report = false)` was a
+dead declaration on the fastest path: a hit never reached the policy the flag lives in, and the
+method kept feeding the Worker detection plane it had opted out of. The flag now travels in, and a
+plain probe passes `true` (the engine default). Owner: `HotKeyCache.getIfFresh`,
+`ZetaCacheInterceptor.read`.
+
+**`HeatLease` is a final class: only HOT leases circulate, and time is an age.** As a record it
+published `isHot()`/`isCool()` and the raw `grantedAtMonoMs`, so a listener could hold a COOL
+tombstone — pure table bookkeeping, never a lease — and read it as a heat fact, and it could subtract
+a node-local monotonic sample from a clock of its own and get a number that looks comparable across
+nodes and is not. A COOL tombstone now stays inside `HeatDirectory` (`hot()` / `cool()` /
+`grantedAtMonoMs()` are package-private) and `age()` answers the only cross-safe question. Owner:
+`HeatLease`, `HeatDirectory`.
+
+**`HotKeyListener` receives the lease and `fromSnapshot`.** `onHot(WorkerDecision, boolean)` handed
+over the raw decision instead of the applied lease — two things that differ exactly where a listener
+would otherwise have to re-derive the difference (a takeover rebased the version; a snapshot replayed
+an old one) — and neither callback said whether the event was a live broadcast or a connect-time
+snapshot reconciliation. A listener that counted "keys that just cooled" double-counted on every
+reconnect. Both callbacks now take the lease and the flag; a passive end (eviction, dead incarnation)
+reports `false`, because it is this node observing the end, not a correction of missed history.
+Owner: `HotKeyListener`, `WorkerListener`.
+
+**The sync vocabulary is split by plane.** `SyncType` published `INVALIDATE_BATCH` — a frame the
+decoder unpacks before any policy runs, so no policy could ever observe it — along with
+`wireCode()`, `fromWire(byte)`, `priority()`, `isControl()` and `needsJitter()`. A policy that
+switched over the enum therefore carried a dead branch, and four of its predicates described the
+transport, not the operation. `SyncType` now holds the four business operations with
+`isClear`/`isValue`; the byte, the batch carrier and the dispatcher/reducer rules moved into
+`WireCodec` (five internal wire constants), and `SyncType.priority()` is the one equal-version
+tie-break shared by the batch reducer and the publisher, so no enum leaks a wire or dispatcher API. `SyncEvent.withVersion`
+became package-private for the same reason: re-stamping is the plane's clock-drift repair, and a
+policy that re-stamped would have its answer applied at a version no peer ever published. Owner:
+`SyncType`, `SyncEvent`, `WireCodec`, `CacheSyncListener`, `Batch`,
+`CacheSyncPublisher`.
+
+**Skips and degradations are different enums.** One fourteen-value skip reason served both
+`onSkipped` (five "nothing happened" reasons) and `afterValueDegraded` ("something else happened"
+reasons), so every `switch` on either side carried a dead half. `SyncHook.SkipReason` keeps the five,
+`SyncHook.DegradeReason` takes the nine value-side reasons (including `NO_LOADER`, separating missing
+loader wiring from `VALUE_NOT_FOUND` where a loader ran and returned `null`), and
+`afterValueDegraded` also reports `SyncHook.DegradeEffect` (`REMOVED` / `SOFT_EXPIRED`): the same reason
+reaches both effects depending on whether the event's batch carried its own removal, and the
+difference is the whole question a hook auditing "did this cost us a query" asks. Owner:
+`SyncHook`, `SyncHook.SkipReason`, `SyncHook.DegradeReason`, `SyncHook.DegradeEffect`, `SyncContext`.
+
+**`SyncPolicy.Context` mirrors `HotKeyContext` and answers the clear question directly.** `current()`
+became `entry()`, and `hasLiveEntry()`, `isLocalHot()`, `isClusterHot()`, `isHot()`,
+`isKeepWarmArmed()` and `policy()` join it, so the two decision contexts answer the same read-only
+questions with the same words (on `HotKeyContext`, the trivial `hadActiveLease()` alias for
+`endedLease() != null` was dropped). The shipped
+shape exposed `namespace()` and a `decodeKey`, and the decoder had a real bug: it only tested
+`event.key() == null`, so a PLAIN `INVALIDATE_PREFIX` with `key = "users:"` decoded to the empty
+string — a prefix is well-formed as a key for a decoder that never knew the difference — and a policy
+branching on "is this a single key" saw a key where the contract promised `null`. With flat keys
+there is nothing to decode: `event()` carries the key or prefix the peer sent, `policy()` answers the
+rule that governs it, and `entry()` is the resident or `null`. A table-wide clear is the one event
+whose `key` is `null`, and the Javadoc now says exactly that instead of promising `null` for every
+clear. Owner: `SyncPolicy`, `SyncPolicy.Context`, `SyncContext.PolicyContext`.
+
+**`SyncPolicy.ValueAction.Invalidate` / `Skip` are classes with private constructors.** Both are
+stateless, so `SyncPolicy.ValueAction.INVALIDATE` / `SKIP` are the only instances any caller needs — and as public
+records they also accepted `new Skip()`, a second object with the same meaning and a different
+identity, invisible to any `==` a policy or a test might make. They stay in the sealed `permits` list
+so pattern matching and exhaustive switches are unchanged. Owner: `SyncPolicy.ValueAction`.
+
+**`WarmRegistry` builders are self-typed and bind loaders through one `@FunctionalInterface` seam.**
+`KeyRegistration.prewarm/keepWarm/ttl` return the builder's own type, so any chain order compiles,
+and `ttlPermanent()` / `ttlPermanent(Duration)` state the permanent lifetime explicitly. Both
+`pattern(...).loader(CacheLoader<String, ?>)` and `fallbackLoader(CacheLoader<String, ?>)` accept
+`CacheLoader` directly, removing the former `loader(Function)`/`cacheLoader(CacheLoader)` and
+`fallbackLoader(Function)`/`fallbackCacheLoader(CacheLoader)` split: because `CacheLoader` is a
+`@FunctionalInterface`, plain lambdas, method references and full loaders all bind without overload
+ambiguity or a `Function::apply` wrapper. Owner: `WarmRegistry`, `DefaultWarmRegistry`.
+
+**`HotKeyContext` prewarm speaks durations only, and the combinator reports its arming.** Seven
+`prewarm` overloads became five: the two raw-`long` forms spoke the _resolved_ vocabulary
+(`0` = disabled soft) while the option records speak the _declaration_ one (`-1` = disabled), so a
+caller switching between them wrote `-1` in one place and `0` in the other for the same intent.
+`prewarmAndArmKeepWarm()` returned a `CompletionStage<WarmOutcome>` that could not say whether the
+renewal was armed — the load can succeed while arming is refused (trigger, warm switch, budget, no
+scheduler) — so its Javadoc had to disclaim the limitation and a handler had to re-derive the gates.
+It now answers `HotKeyContext.WarmArmOutcome(outcome, keepWarmArmed)`. Owner: `HotKeyContext`,
+`HotKeyContextFactory`, `HotKeyContext.WarmArmOutcome`.
+
+**The `@ZetaCached` and `@ZetaPut` `key()` attribute is mandatory.** With namespaces and implicit default
+keys gone, omitting `key` has no safe meaning — `find(Long)` and `find(String)` would both resolve
+to the same key and collide. The attribute now declares no `default` on `@ZetaCached` and `@ZetaPut`,
+so omission is a compile error instead of a startup error (`@ZetaInvalidate` retains `key = ""` and
+`prefix = ""` defaults because the two targets are mutually exclusive, and `PlanResolver` rejects
+declaring neither). `hardTtl`, `softTtl` and `@ZetaCached.warmPattern` remain the attributes that
+resolve `${...}` placeholders before plan validation. Owner: `ZetaCached`, `ZetaPut`, `ZetaInvalidate`,
+`PlanResolver`.
 
 ---
 
@@ -8378,7 +8681,7 @@ independent copies of "which object does a refresh invoke, and what class does `
 name" only stay in agreement by accident: one copy that unwraps one layer further refreshes a
 different object than the plan was built for, and a repository proxy silently loses the query chain
 its caller applied. Owner: `ProxySupport`, `PlanResolver.PlanTable.of`,
-`ZetaCacheInterceptor.resolveProxyPlan`, `AnnotatedWarmLoaderBinder.bind`.
+`ZetaCacheInterceptor.resolveProxyPlan`.
 
 **Wire message plumbing is one type.** `Messages` holds the numeric-header/string readers
 and the nested `AppIsolationFilter` used by both listeners. The old split into a `util` reader
@@ -8517,8 +8820,8 @@ for the same reason: `get()` unwraps a `CompletionException` and would lose the 
 
 **A `cacheNull` annotation flag with a `NullValue` sentinel.** Caching a null as an internal
 marker would have broken the engine-wide "null is never stored" contract for one annotation
-namespace, leaked the sentinel into the model package and sync decoding, and made a programmatic
-`zeta.get` on the same physical key return an opaque enum. Negative caching is a domain decision
+family, leaked the sentinel into the model package and sync decoding, and made a programmatic
+`zeta.get` on the same key return an opaque enum. Negative caching is a domain decision
 with a TTL and a business meaning; the supported paths are a real absence value with a short TTL
 or an explicit programmatic `put`, not an annotation switch. Owner: `ZetaCacheInterceptor`, `CachePlan`.
 
@@ -8683,13 +8986,23 @@ space adds a consistency problem Zeta does not need; L1 + TTL convergence is the
 
 **A sharded local table (`zeta.local.shard-count`).** The property was bound, documented and
 advertised as partitioning L1, but no code read it: `HotKeyCache` owns one Caffeine table and the
-annotation layer encodes namespaces into the key. It implied a partitioning feature that does not
+annotation layer used to encode a namespace into the key. It implied a partitioning feature that does not
 exist; removed with its metadata entry and CONFIG rows. Owner: `ZetaProperties`.
 
-**Per-namespace tables and a `name::key` physical key.** Two disjoint namespaces for the same
-logical cache name, a mis-routing bug for keys containing `::`, and two extra concatenations and
-hashes per named hit. The engine instead keeps one table and encodes the namespace with a NUL
-delimiter (design decisions: cache table).
+**A namespace encoded into the key — as a table prefix or as a length-prefixed envelope.** Three
+shapes were shipped and all three are withdrawn. Per-namespace tables gave two disjoint namespaces
+for one logical cache name but a mis-routing bug for keys containing `::`, plus two extra
+concatenations and hashes per named hit; `name::key` had the same collision. The last shape,
+`<length>:<namespace>[<body>]`, fixed the collisions: the UTF-16 length let the name end exactly
+where it ended, so `users:a\u0000b` could not be read as `users:a`, two namespaces were prefix-free
+by construction, and the body marker `[` kept a bare caller key (`4:shop:1`) from being read as a
+namespaced one. What it bought was separation and invertibility; what it cost was the property this
+library now sells. A caller had to learn `Zeta.key`/`decodeKey` to touch a key an annotation wrote,
+the namespace alphabet became a reserved set (`:` and U+0000 unrepresentable in a name), the
+annotation layer could not invert an arbitrary SpEL key, and one business fact had two identities —
+the encoded entry and the bare one — so an invalidation written against one form missed the other
+until its TTL. The whole shape is withdrawn together with its parser (`CacheKeysPolicy` keeps only
+validation and log formatting) and the type-tagged body encoder. Owner: `CacheKeysPolicy`.
 
 **Named-cache handles (`Zeta.newBuilder()` → `ZetaCache`).** Redundant option schema, one caller,
 fake compile-time guarantees.
@@ -8698,7 +9011,8 @@ fake compile-time guarantees.
 layers, each free to drift: the facade rejected a blank single key while the engine silently
 dropped a blank batch element, and nothing said which layer owned the answer. Validation is a
 boundary concern (design decisions: api surface), so `DefaultZeta` now filters every collection
-argument through `CacheKeysPolicy.validKeys` and the engine assumes valid keys everywhere. Cost:
+argument through `CacheKeysPolicy.distinctValidKeys` and the engine assumes valid keys everywhere.
+Cost:
 one reference-array copy per collection call, paid once at the boundary instead of a per-element
 check inside the engine's own loop.
 
@@ -9007,16 +9321,23 @@ removal. Owner: `SyncContext`.
 **Reloading every cold key a peer names.** _Reversed._ A REFRESH broadcast reaches every instance,
 so loading an absent key unconditionally multiplied the source read by the cluster size and wrote
 entries no instance had served, evicting the local working set. A cold key is now a prewarm
-decision: it reloads only when the namespace's prewarm trigger accepts the heat signal, otherwise
+decision: it reloads only when the pattern's prewarm trigger accepts the heat signal, otherwise
 it records a versioned tombstone (zero I/O). The cost is that a key whose prewarm is off stays
 absent on a peer that never read it, which is exactly the declared policy. Owner:
 `SyncContext.canColdRefresh`.
 
-**Applying the global TTL to a cold entry in a dynamic-TTL namespace.** _Reversed._ The registry
-publishes the global default as a placeholder because a per-call TTL has no static baseline; writing
-that placeholder turned a short dynamic TTL into the long global one and violated the caller's
-declaration. The cold write is now refused (`TTL_NOT_PREWARMABLE`) and degrades to invalidation;
-a resident keeps its stored durations. Owner: `SyncContext.writePeerValue`.
+**Four separate batch-get verbs (`getAll` / `getAllLoaded` / `getAllBatch` / `getAllBatchLoaded`)
+and per-key `BatchCacheLoader.reload(K)`.** _Reversed._ Splitting plain point-reader, loader,
+batch-reader, and batch-loader across four verb families duplicated read plumbing and still left
+N+1 soft-expired background refreshes on every batch verb. Replaced with one `getAll(Collection,
+BatchCacheLoader, GetPolicy)` verb and shard-batched `BatchCacheLoader.reloadBatch(Set)`. Owner:
+`Zeta`, `DefaultZeta`, `HotKeyCache`, `BatchCacheLoader`, `DefaultBackgroundRefresher`.
+
+**Inferring a dynamic-TTL contract from annotations.** _Reversed._ The former
+`NamespacePolicyRegistry` derived `TtlContract.dynamicTtl` from `@ZetaCached` SpEL TTLs and refused
+cold peer writes / prewarms with `TTL_NOT_PREWARMABLE` / `DYNAMIC_TTL`. Cold-path TTLs are now
+declared solely through `WarmRegistry` patterns (`KeyPolicyRegistry`), while a resident always keeps
+its own stored durations. Owner: `TtlContract`, `KeyPolicyRegistry`, `SyncContext`.
 
 **Cancelling every renewal on COOL, or none.** Both shapes are wrong: cancelling all drops a
 locally hot `keepWarm = LOCAL` task, while cancelling none leaves a cluster-only key renewing after
@@ -9024,12 +9345,16 @@ the COOL that revoked its permission and after a dead Worker's lease was pruned.
 only when `keepWarm.matches(heatView, key)` is false; `OFF` is the empty mask and short-circuits
 without a heat probe. Owner: `HotKeyContext.cancelKeepWarmIfCold`, `KeepWarm.cancelIfCold`.
 
-**Copying an erased array argument before encoding a single key.** _Ruled out._ `SingleArgument`
-adapted a generic `T[]` (erased to `Object[]`) into the declared component type on every hit.
-`DefaultKey` tags every reference array as `aO` regardless of its runtime component type, and a
-PLAIN namespace rejects array keys, so the copy changed no output byte. The SpEL path keeps the
-adapter because `Method.invoke` still needs the declared array shape; the key fast path does not,
-and the marker-only `Arrays` import and `expectedArrayType` are gone. Owner: `CachePlan.Key`.
+**Accepting an array, `Collection` or `Map` as a key.** It was shipped once as content encoding
+(`aI[I:1]`, `t[...]` with sorted parts) because a container's `toString` is an identity hash:
+`users:[I@1b6d3586` is the hash of one array instance on one JVM, so the same logical argument missed
+on every call and after every restart, and no invalidation could name the entry. The encoding solved
+that and cost a decoder, a canonical-text grammar per type, a sort rule for `Set` and `Map` so two
+JVMs agreed, and a depth/ancestor walk to reject cycles. With the decoder gone the encoding has no
+reader: a key is the caller's text, so a container result is refused at the call and the caller
+writes the text it means (or uses `eachKey` for a batch removal). The old failure survives as a rule
+— no container is ever stringified into a key — and the machinery it needed is removed.
+Owner: `CachePlan.stringifyKey`.
 
 **Judging a refresh receiver by its erased declaration.** _Ruled out._ A receiver that did not
 implement the reported method's declaring interface was still kept as the refresh target when its
@@ -9045,15 +9370,16 @@ receiver with no proxy behind it — a custom `MethodInvocation` without `getPro
 the refresh itself. Owner: `ZetaCacheInterceptor.resolveProxyPlan`,
 `ZetaCacheInterceptor.invokeBypassingCache`.
 
-**Pinning a keyless clear to the global format.** _Ruled out._ Every annotated declaration
-resolved `INHERIT` to the global default and recorded that answer, which kept two annotations
-order-independent but made a table-wide clear claim a format it never used: an admin method clearing
-a PLAIN namespace could not name it without a `@ZetaConfig` of its own, so startup failed with
-`conflicting key format: PLAIN vs TYPED`, and a programmatic `PLAIN` registration made every
-default-named read of that namespace fail. Treating the clear as "unknown" only moved the failure to
-whichever declaration was scanned first. The registry now separates the format a declaration names
-from the existence of the namespace, so a clear registers `UNPINNED` and a key-bearing declaration
-pins. Owner: `NamespaceKeys`.
+**An implicit default key, and auto-reversing a self-warmed method's key.** Both were shipped
+together and both are refused now. The default key existed because a namespace made two methods'
+`find(Long)` and `find(String)` distinct; without one, an omitted `key` would let one method serve
+the other's value as a `ClassCastException`, so `key` is mandatory instead. Auto-reversal existed so
+a `selfWarmLoader` could decode a stored key back into the method's arguments; it worked only for
+three key shapes (a constant over no arguments, one argument at index 0, the default argument list)
+and rejected every SpEL key — `#req.userId` cannot be inverted to a `UserRequest` parameter, so a
+renewal would have invoked the method with a mismatched argument. A key the framework did not build
+cannot be un-built at runtime without loss, so the loader is declared once at the pattern and
+receives the business key it already has. Owner: `CachePlan.Key`, `ZetaWarmConfigurer`.
 
 **Swallowing an after-the-body invalidation failure by phase alone.** _Ruled out._ The rule was that
 the body already committed, so no removal failure could reach the caller. It also turned a
@@ -9252,20 +9578,6 @@ the annotation author fix it. `#root` no longer exposes the `Method` object for 
 metadata object inside an expression is only useful for reaching reflection. Owner:
 `CompiledExpression.inspect`, `ZetaEvaluationContext.ExpressionSupport`, `SafePropertyAccessor`,
 `SafeMethodResolver`, `ZetaEvaluationContext.Root`.
-
-**A plan is published as one step: warm specs, key formats and namespace contracts.** `scanRoots`
-collects every declaration, `commitScanState` validates the warm batch, then `NamespaceKeys.Staging`
-validates every staged format and runs the contract publication inside the same critical section,
-and only then are the warm specs merged. `NamespacePolicyRegistry.registerAnnotatedNamespaces`
-merges the whole scan into a staged map and applies it with one `putAll`, so a conflict on a later
-declaration leaves no earlier namespace of the same scan recorded. The failure this closes: a scan
-that failed on its last method left earlier warm loaders, key formats and contracts published, and
-a start-up retry then saw a namespace whose TTL contract disagreed with the table it was serving.
-The registry is resolved before any monitor is taken: its supplier may ask the bean factory for the
-engine, and Spring holds the singleton lock while creating that bean, so taking the warm-spec or
-`NamespaceKeys` monitor first is the AB-BA pair that stalled startup. Owner:
-`PlanResolver.commitScanState`, `NamespaceKeys.Staging.commit(Runnable)`,
-`NamespacePolicyRegistry.registerAnnotatedNamespaces`.
 
 **A drift-inverted batch still lands its removal.** A batch carries a value and, separately, the
 highest removal it covered. Those stamps are resolved independently, and a clock-ahead peer can be
@@ -9474,18 +9786,9 @@ first when the invoked method is declared on an interface, and skips the receive
 when the receiver cannot even be the declaring view. A repository proxy's target implements the
 parent interface, so its table describes the parent — the proxy is the only object that knows the
 annotated child. The failure this closes: a call made through the parent view took the parent's
-namespace (two keys for one entry) and refreshed through the base body, dropping the child's
+plan and refreshed through the base body, dropping the child's
 `@Query`, `@EntityGraph` and lock that the foreground call ran under. Owner:
 `ZetaCacheInterceptor.invoke`, `moreSpecificProxyView`.
-
-**A diamond's own `@ZetaConfig` resolves its parents' conflict.** `interfaceConfig` resolves the
-parents with the type's own declaration already merged in and lets the seeded result decide, so an
-attribute the diamond fixes settles both branches; `sameMethod` compares bridged forms so a generic
-sub-interface's bridge is not mistaken for a second method. The failure this closes: the conflict
-message told the author to declare `@ZetaConfig` on the type whose methods the interfaces serve, and
-doing exactly that threw the same exception — the only offered fix did not work — while a
-specialized child view reported two warm loaders for one body. Owner: `PlanResolver.interfaceConfig`,
-`resolveInterfaceConfig`, `sameMethod`.
 
 **The optimal property accessor is used only where the guarded read answers identically.** SpEL
 resolves a property through `canRead`, then swaps in `createOptimalAccessor(...)` and reads through

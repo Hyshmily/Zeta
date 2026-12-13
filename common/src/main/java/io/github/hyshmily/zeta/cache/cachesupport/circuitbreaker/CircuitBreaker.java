@@ -123,9 +123,9 @@ public class CircuitBreaker {
    * tightens probe concurrency by 20% while a clean recovery restores 10%, converging flaky
    * backends toward single-probe recovery without ever exceeding {@code halfOpenMaxProbes}.
    */
+  private static final double PROBE_CREDIT_FLOOR = 0.25;
   private static final double PROBE_PENALTY_RATIO = 0.8;
   private static final double PROBE_RECOVER_RATIO = 1.1;
-  private static final double PROBE_CREDIT_FLOOR = 0.25;
   private static final double PROBE_CREDIT_BASELINE = 1.0;
 
   private static final Class<?>[] EMPTY_CLASSES = new Class<?>[0];
@@ -272,7 +272,7 @@ public class CircuitBreaker {
   /**
    * Settles an admission stamp as a successful call.
    *
-   * @param stamp the stamp previously returned by {@link #tryAcquireStamp()}
+   * @param stamp the admission stamp from {@link #tryAcquireStamp()}
    */
   public void onSuccess(long stamp) {
     settle(stamp, true);
@@ -284,7 +284,7 @@ public class CircuitBreaker {
    * bypasses filtering and counts as a failure.
    *
    * @param error the failure cause, or {@code null}
-   * @param stamp the stamp previously returned by {@link #tryAcquireStamp()}
+   * @param stamp the admission stamp from {@link #tryAcquireStamp()}
    */
   public void onFailure(@Nullable Throwable error, long stamp) {
     settle(stamp, error != null && isIgnorableException(error));
@@ -294,7 +294,7 @@ public class CircuitBreaker {
    * Releases an admitted probe slot without recording a success or failure (for example, when work
    * is rejected by an executor before reaching the backend).
    *
-   * @param stamp the stamp previously returned by {@link #tryAcquireStamp()}
+   * @param stamp the admission stamp from {@link #tryAcquireStamp()}
    */
   public void onAbandoned(long stamp) {
     if (!config.isEnabled() || stamp <= STAMP_DISABLED || (stamp & STAMP_PROBE_BIT) == 0L) {
@@ -503,20 +503,18 @@ public class CircuitBreaker {
       } else if (forward <= bucketSize) {
         // Bucket already advanced by at most one window; discard out-of-order late settlement.
         return false;
-      } else if (forward <= HALF_WINDOW_RANGE) {
-        // Cold path: sample the live clock and confirm the caller's generation is still current, so
-        // a stalled caller cannot apply a closed epoch's offset to a newer window's bucket.
-        long liveNow = monotonicMillis();
+      } else {
+        // Cold path: sample the live clock and confirm the caller's epoch and window are still
+        // live, so a stalled caller cannot re-stamp a dead slice or overwrite a live bucket.
         if (currentEpoch() != current) {
           return false;
         }
-        long liveWindow = effectiveSlice(current, liveNow) & WINDOW_MASK;
-        if (isWithinWindow(liveWindow, stored)) {
+        long liveWindow = effectiveSlice(current, monotonicMillis()) & WINDOW_MASK;
+        if (
+          !isWithinWindow(liveWindow, window) || (forward <= HALF_WINDOW_RANGE && isWithinWindow(liveWindow, stored))
+        ) {
           return false;
         }
-        next = packBucket(window, increment);
-      } else {
-        // Previous slice or bucket idle past half the 24-bit ring; rotate with this settlement.
         next = packBucket(window, increment);
       }
 
@@ -674,9 +672,9 @@ public class CircuitBreaker {
 
   /**
    * Validates the arithmetic invariants of the circuit breaker window at construction time: the
-   * bucket count bounds the integer division that derives the bucket width, and the 24-bit window
-   * range bounds the millisecond-per-bucket scaling. The cross-field ordering of {@code window-time-ms}
-   * against {@code window-buckets} is already enforced by the configuration binding.
+   * bucket count bounds the integer division that derives the bucket width, {@code window-time-ms}
+   * must be at least {@code window-buckets} so each bucket is at least 1ms wide, and the 24-bit
+   * window range bounds the millisecond-per-bucket scaling.
    *
    * @param config the configuration to validate
    * @throws IllegalArgumentException if any invariant is violated
@@ -686,6 +684,10 @@ public class CircuitBreaker {
     long windowTimeMs = config.getWindowTimeMs();
     Assert.isTrue(buckets > 0, "window-buckets (" + buckets + ") must be > 0");
     Assert.isTrue(buckets <= HALF_WINDOW_RANGE, "window-buckets (" + buckets + ") must be <= " + HALF_WINDOW_RANGE);
+    Assert.isTrue(
+      windowTimeMs >= buckets,
+      "window-time-ms (" + windowTimeMs + ") must be >= window-buckets (" + buckets + ")"
+    );
     Assert.isTrue(
       windowTimeMs <= Long.MAX_VALUE / HALF_WINDOW_RANGE,
       "window-time-ms (" + windowTimeMs + ") is too large for the 24-bit window"

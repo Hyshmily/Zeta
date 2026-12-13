@@ -83,11 +83,11 @@ public class ZetaSchedulingConfiguration {
   /** Maximum number of expelled-key samples carried into one DEBUG line. */
   private static final int SAMPLE_LIMIT = 20;
 
-  private final @Nullable Cache<String, CacheEntry> l1Cache;
-  private final @Nullable HeatDirectory heatDirectory;
+  private final List<TopK> topKInstances;
   private final @Nullable KeepWarm keepWarm;
   private final ScheduledExecutorService scheduler;
-  private final List<TopK> topKInstances;
+  private final @Nullable HeatDirectory heatDirectory;
+  private final @Nullable Cache<String, CacheEntry> l1Cache;
 
   /** The scheduled ticks, cancelled explicitly on shutdown. */
   private final List<ScheduledFuture<?>> futures = new ArrayList<>();

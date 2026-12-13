@@ -72,4 +72,11 @@ class HotKeyRuleTest {
     assertThat(expire.firstDue(1_000L)).isEqualTo(1_100L);
     assertThat(expire.firstDue(Long.MAX_VALUE - 1)).isEqualTo(Long.MAX_VALUE);
   }
+
+  @Test
+  void rejectsABlankPattern() {
+    assertThatThrownBy(() -> new HotKeyRule("blank", MatchType.PREFIX, "   ", 0, 0, 5, 0L, 0L, 60_000L, null))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("blank pattern");
+  }
 }

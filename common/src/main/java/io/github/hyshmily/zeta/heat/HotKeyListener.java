@@ -40,6 +40,28 @@ import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
  * <p><b>Loss.</b> The Worker broadcasts each decision once, and neither a lost HOT nor a lost COOL
  * is replayed or reconciled. Safety-critical business state must therefore carry its own timeout
  * instead of assuming a COOL will arrive.
+ *
+ * <pre>{@code
+ * @Bean
+ * HotKeyListener hotKeyAuditListener(MeterRegistry meters) {
+ *   ConcurrentHashMap<String, DecisionStamp> active = new ConcurrentHashMap<>();
+ *   return new HotKeyListener() {
+ *     @Override
+ *     public void onHot(HeatLease lease, boolean newlyHot, boolean fromSnapshot) {
+ *       active.put(lease.key(), lease.stamp());
+ *       if (newlyHot && !fromSnapshot && lease.inPrefix("flash:")) {
+ *         meters.counter("flash.hot.promotions").increment();
+ *       }
+ *     }
+ *
+ *     @Override
+ *     public void onCool(HeatLease lease, HeatLease.EndReason reason, boolean fromSnapshot) {
+ *       // Match by stamp so an asynchronous passive end never removes a newer lease.
+ *       active.remove(lease.key(), lease.stamp());
+ *     }
+ *   };
+ * }
+ * }</pre>
  */
 @SuppressWarnings("unused")
 public interface HotKeyListener {
@@ -48,11 +70,20 @@ public interface HotKeyListener {
    * broadcast that renews a live lease, so a listener that counts "newly hot keys" must gate on
    * {@code newlyHot} itself.
    *
-   * @param decision the applied HOT decision
-   * @param newlyHot whether this grant changed the key from cold to hot; {@code false} for a repeat
-   *                 broadcast or a takeover that continued a live lease
+   * <p><b>The lease, not the decision.</b> The applied lease carries the key, the stamp and the
+   * grant time, which is what a listener records; the raw decision is what the lease table
+   * <em>accepted</em>, and the two differ exactly where a listener would otherwise have to re-derive
+   * the difference (a takeover replaced a dead lease, a snapshot replays a prior decision). A HOT that the
+   * table refused never reaches this method — it reports {@link #onHotSkipped} instead — so
+   * {@code lease} is always a live grant.
+   *
+   * @param lease        the granted HOT lease
+   * @param newlyHot     whether this grant changed the key from cold to hot; {@code false} for a
+   *                     repeat broadcast or a takeover that continued a live lease
+   * @param fromSnapshot whether the decision was replayed from a connect-time {@code HotSnapshot}
+   *                     rather than broadcast live
    */
-  default void onHot(WorkerDecision decision, boolean newlyHot) {}
+  default void onHot(HeatLease lease, boolean newlyHot, boolean fromSnapshot) {}
 
   /**
    * A live HOT lease ended. Fires only when there was a lease to end. A COOL that merely wrote its
@@ -62,10 +93,17 @@ public interface HotKeyListener {
    * cluster COOL from an incarnation death and a table eviction, so a listener can tell "the cluster
    * cooled it" from "we dropped the lease".
    *
-   * @param lease  the lease that ended, with its key, version and epoch
-   * @param reason why it ended
+   * <p><b>{@code fromSnapshot} is not a detail.</b> A lease ended by a connect-time snapshot
+   * reconciliation was granted while this instance was disconnected, so the event is an
+   * after-the-fact correction, not a transition observed in real time. Without the flag a listener
+   * cannot tell "the cluster just cooled this" from "we just learned it was cooled while we were
+   * away", and a business counter that treats them alike double-counts on every reconnect.
+   *
+   * @param lease        the lease that ended, with its key, version and epoch
+   * @param reason       why it ended
+   * @param fromSnapshot whether the end was derived from a connect-time {@code HotSnapshot}
    */
-  default void onCool(HeatLease lease, HeatLease.EndReason reason) {}
+  default void onCool(HeatLease lease, HeatLease.EndReason reason, boolean fromSnapshot) {}
 
   /**
    * A HOT decision was refused before it could change the lease table. Nothing was applied, so no

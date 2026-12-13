@@ -16,21 +16,43 @@
 package io.github.hyshmily.zeta.policy;
 
 /**
- * The public startup hook for programmatic background warming.
+ * Startup hook for declaring programmatic background-warming policies, cold-path TTL baselines and
+ * background loaders.
  *
- * <p>Every bean is collected once, after all singletons exist and before the listeners start.
- * The declarations are merged with the annotation contracts and frozen; a namespace that
- * enables a trigger without a loader fails startup instead of silently skipping every load.
+ * <p>Expose one or more implementations as Spring {@code @Bean}s. All beans run once after
+ * singleton creation and before cache listeners start; their declarations are merged with
+ * {@code @ZetaCached(warmPattern = ...)} loaders and {@code zeta.local.warm.overrides}, validated
+ * (any active trigger without a loader fails startup), and frozen into an immutable lookup table.
  *
- * <p>A declaration is for the lifetime of the context. It is not a runtime registry: a dynamic
- * multi-tenant namespace belongs behind a raw fallback loader, not behind a mutable map.
+ * <p>Declarations are startup-only and live for the lifetime of the application context. For dynamic
+ * or multi-tenant key spaces, register a {@link WarmRegistry#fallbackLoader(io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader) fallbackLoader}.
+ *
+ * <pre>{@code
+ * @Bean
+ * ZetaWarmConfigurer warmConfigurer(UserRepository users, BannerRepository banners) {
+ *   return registry -> {
+ *     registry.pattern("users:*")
+ *       .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+ *       .warm(HeatTrigger.ANY)
+ *       .loader(key -> users.findById(key.substring("users:".length())))
+ *       .register();
+ *
+ *     registry.pattern("home_banner")
+ *       .ttlPermanent(Duration.ofSeconds(30))
+ *       .prewarm(HeatTrigger.CLUSTER)
+ *       .keepWarm(HeatTrigger.ANY)
+ *       .loader(ignored -> banners.loadHomeBanner())
+ *       .register();
+ *   };
+ * }
+ * }</pre>
  */
 @FunctionalInterface
 public interface ZetaWarmConfigurer {
   /**
-   * Register the application's background loaders and default triggers.
+   * Register background loaders, static cold-path TTLs and default heat triggers.
    *
-   * @param registry the startup-only registry
+   * @param registry the startup-only pattern registry
    */
   void configure(WarmRegistry registry);
 }

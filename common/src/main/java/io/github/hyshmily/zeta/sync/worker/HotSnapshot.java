@@ -61,7 +61,7 @@ public record HotSnapshot(
 ) {
   /** One hot key and the version of the HOT decision that granted its lease. */
   public record Entry(String key, long version) {
-    /** @param key the physical key; must not be blank */
+    /** @param key the business key; must not be blank */
     public Entry {
       Objects.requireNonNull(key, "key must not be null");
       if (key.isBlank()) {

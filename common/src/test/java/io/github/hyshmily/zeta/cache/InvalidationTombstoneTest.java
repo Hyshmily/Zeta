@@ -16,14 +16,12 @@
 package io.github.hyshmily.zeta.cache;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
-
-import io.github.hyshmily.zeta.sync.local.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
+import io.github.hyshmily.zeta.sync.local.SyncType;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -100,24 +98,6 @@ class InvalidationTombstoneTest {
   }
 
   @Test
-  @DisplayName("a load that started before clearAll honours the watermark")
-  void loadStartedBeforeClearAll_isRefused() {
-    try (StampTestSupport s = new StampTestSupport()) {
-      String served = s.cache.get(
-        "k",
-        () -> {
-          s.cache.clear(new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true));
-          return "pre-clear-value";
-        },
-        options()
-      );
-
-      assertThat(served).isEqualTo("pre-clear-value");
-      assertThat(s.l1.getIfPresent("k")).isNull();
-    }
-  }
-
-  @Test
   @DisplayName("a peer INVALIDATE refuses a local load that started before it")
   void peerInvalidate_refusesLocalLoad() {
     try (StampTestSupport s = new StampTestSupport()) {
@@ -156,43 +136,43 @@ class InvalidationTombstoneTest {
   }
 
   @Test
-  @DisplayName("clearPrefix during an in-flight read refuses the fill in that namespace")
+  @DisplayName("clearPrefix during an in-flight read refuses the fill under that prefix")
   void clearPrefixDuringLoad_refusesTheFill() {
     try (StampTestSupport s = new StampTestSupport()) {
       String served = s.cache.get(
-        "users\u0000k",
+        "users:k",
         () -> {
           // Lands after the load sampled its pre-read stamp: the scoped clear
           // stamp is strictly higher, so the fill is pre-clear by definition.
-          s.cache.clearPrefix("users\u0000", new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true));
+          s.cache.clearPrefix("users:", new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true));
           return "pre-clear-value";
         },
         options()
       );
 
       assertThat(served).as("the caller still gets its value").isEqualTo("pre-clear-value");
-      assertThat(s.l1.getIfPresent("users\u0000k")).as("but it is not cached").isNull();
+      assertThat(s.l1.getIfPresent("users:k")).as("but it is not cached").isNull();
     }
   }
 
   @Test
-  @DisplayName("a scoped clear does not block in-flight fills of another namespace")
-  void clearPrefix_leavesOtherNamespacesAlone() {
+  @DisplayName("a scoped clear does not block in-flight fills of another prefix")
+  void clearPrefix_leavesOtherPrefixesAlone() {
     try (StampTestSupport s = new StampTestSupport()) {
       // The load samples its pre-read stamp before the clear, so an unscoped
       // guard would refuse this fill too — exactly the over-eviction a scoped
       // clear exists to avoid.
       String served = s.cache.get(
-        "orders\u0000k",
+        "orders:k",
         () -> {
-          s.cache.clearPrefix("users\u0000", new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true));
+          s.cache.clearPrefix("users:", new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true));
           return "order-value";
         },
         options()
       );
 
       assertThat(served).isEqualTo("order-value");
-      assertThat(s.l1.getIfPresent("orders\u0000k")).as("other namespaces keep filling").isNotNull();
+      assertThat(s.l1.getIfPresent("orders:k")).as("other prefixes keep filling").isNotNull();
     }
   }
 
@@ -212,15 +192,15 @@ class InvalidationTombstoneTest {
   void clearPrefix_sweepsOnlyThePrefix() {
     try (StampTestSupport s = new StampTestSupport()) {
       s.stamps.set(10L);
-      s.l1.put("users\u0000a", StampTestSupport.entry("a", 1L));
-      s.l1.put("users\u0000b", StampTestSupport.entry("b", 2L));
-      s.l1.put("orders\u0000a", StampTestSupport.entry("c", 3L));
+      s.l1.put("users:a", StampTestSupport.entry("a", 1L));
+      s.l1.put("users:b", StampTestSupport.entry("b", 2L));
+      s.l1.put("orders:a", StampTestSupport.entry("c", 3L));
 
-      s.cache.clearPrefix("users\u0000", new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true));
+      s.cache.clearPrefix("users:", new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true));
 
-      assertThat(s.l1.getIfPresent("users\u0000a")).isNull();
-      assertThat(s.l1.getIfPresent("users\u0000b")).isNull();
-      assertThat(s.l1.getIfPresent("orders\u0000a")).isNotNull();
+      assertThat(s.l1.getIfPresent("users:a")).isNull();
+      assertThat(s.l1.getIfPresent("users:b")).isNull();
+      assertThat(s.l1.getIfPresent("orders:a")).isNotNull();
     }
   }
 }

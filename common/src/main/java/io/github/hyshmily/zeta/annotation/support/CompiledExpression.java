@@ -87,11 +87,10 @@ public final class CompiledExpression {
   @Getter
   private final boolean pureConstant;
 
-  private final boolean wholeRootArgs;
-
   /** Whether the AST reaches {@code #root}/{@code #this} explicitly or through an implicit member access. */
   private final boolean referencesRoot;
 
+  private final boolean referencesBean;
   private final boolean referencesResult;
   private final @Nullable Expression expression;
   private final @Nullable String singleVariable;
@@ -110,8 +109,8 @@ public final class CompiledExpression {
   private CompiledExpression(
     @Nullable String raw,
     boolean pureConstant,
-    boolean wholeRootArgs,
     boolean referencesRoot,
+    boolean referencesBean,
     boolean referencesResult,
     @Nullable Expression expression,
     @Nullable String singleVariable,
@@ -121,8 +120,8 @@ public final class CompiledExpression {
   ) {
     this.raw = raw;
     this.pureConstant = pureConstant;
-    this.wholeRootArgs = wholeRootArgs;
     this.referencesRoot = referencesRoot;
+    this.referencesBean = referencesBean;
     this.referencesResult = referencesResult;
     this.expression = expression;
     this.singleVariable = singleVariable;
@@ -172,8 +171,8 @@ public final class CompiledExpression {
       return new CompiledExpression(
         text,
         pure,
-        isWholeRootArgs(root),
         inspector.referencesRoot,
+        inspector.referencesBean,
         inspector.referencesResult,
         expression,
         singleVariable,
@@ -184,7 +183,7 @@ public final class CompiledExpression {
     }
 
     // Non-SpelExpression fallback: conservatively assume invocation context is required.
-    return new CompiledExpression(text, false, false, true, false, expression, null, true, emptyContext, null);
+    return new CompiledExpression(text, false, true, false, false, expression, null, true, emptyContext, null);
   }
 
   /**
@@ -208,8 +207,8 @@ public final class CompiledExpression {
   /**
    * Returns whether evaluating this expression requires a per-invocation {@link EvaluationContext}.
    *
-   * @return {@code true} if the expression is present and depends on {@code #result}, invocation
-   *         state, or bean references
+   * @return {@code true} if the expression is present and depends on {@code #result} or invocation
+   *         state
    */
   public boolean needsContext() {
     return expression != null && (referencesResult || referencesInvocationContext);
@@ -227,6 +226,15 @@ public final class CompiledExpression {
    */
   public boolean needsGuardContext() {
     return directPredicate == null && needsContext();
+  }
+
+  /**
+   * Returns whether this expression references a Spring bean ({@code @beanName}).
+   *
+   * @return {@code true} if a {@link BeanReference} appears in the AST
+   */
+  public boolean referencesBean() {
+    return referencesBean;
   }
 
   /**
@@ -249,7 +257,6 @@ public final class CompiledExpression {
     return referencesInvocationContext;
   }
 
-
   /**
    * Returns whether evaluating this expression needs the {@code #root} object, either because it
    * names {@code #root}/{@code #this} or because it accesses a member of the implicit root. A
@@ -263,31 +270,20 @@ public final class CompiledExpression {
   }
 
   /**
-   * Returns whether the entire AST is exactly {@code #root.args}.
-   *
-   * @return {@code true} if the expression is precisely {@code #root.args}
-   */
-  public boolean wholeRootArgs() {
-    return wholeRootArgs;
-  }
-
-  /**
    * Resolves the zero-based parameter slot that may be read directly without SpEL evaluation,
    * excluding a varargs tail parameter which must go through SpEL so the expanded array is preserved.
    *
-   * <p>When the expression is absent, {@code eachKey} is {@code false}, and the method has a single
-   * non-varargs parameter, slot {@code 0} is selected implicitly.
-   *
    * @param method   the annotated method
    * @param bindings the method's parameter slot table
-   * @param eachKey  whether the key is expanded to one key per element
    * @return the zero-based parameter slot, or {@code -1}
    */
-  public int directArgumentSlot(Method method, ParameterBindings bindings, boolean eachKey) {
-    if (singleVariable != null) {
-      return nonVarargsSlot(method, bindings, singleVariable);
+  public int directArgumentSlot(Method method, ParameterBindings bindings) {
+    // A reserved name resolves to the bound root or result, never to a parameter of the same name,
+    // so it must never take the direct-slot path: that path reads the argument before the body runs.
+    if (referencesResult() || referencesRoot() || singleVariable == null) {
+      return -1;
     }
-    return !eachKey && absent() && method.getParameterCount() == 1 && !method.isVarArgs() ? 0 : -1;
+    return nonVarargsSlot(method, bindings, singleVariable);
   }
 
   /**
@@ -405,17 +401,6 @@ public final class CompiledExpression {
     }
   }
 
-  private static boolean isWholeRootArgs(SpelNode root) {
-    return (
-      root instanceof CompoundExpression compound &&
-      compound.getChildCount() == 2 &&
-      compound.getChild(0) instanceof VariableReference variable &&
-      "root".equals(variableName(variable)) &&
-      compound.getChild(1) instanceof PropertyOrFieldReference property &&
-      "args".equals(property.getName())
-    );
-  }
-
   /**
    * Extracts the unprefixed variable name from a {@link VariableReference} AST node.
    */
@@ -440,7 +425,19 @@ public final class CompiledExpression {
     if (prefix != 'p' && prefix != 'a') {
       return -1;
     }
-    return CanonicalInt.parse(variable, 1, length);
+    int digits = length - 1;
+    if (digits > 10 || (digits > 1 && variable.charAt(1) == '0')) {
+      return -1;
+    }
+    long value = 0L;
+    for (int i = 1; i < length; i++) {
+      int digit = variable.charAt(i) - '0';
+      if (digit < 0 || digit > 9) {
+        return -1;
+      }
+      value = value * 10L + digit;
+    }
+    return value <= Integer.MAX_VALUE ? (int) value : -1;
   }
 
   /**
@@ -562,6 +559,7 @@ public final class CompiledExpression {
     private final ParameterBindings bindings;
 
     private boolean referencesRoot;
+    private boolean referencesBean;
     private boolean referencesResult;
     private boolean referencesRuntimeCall;
     private boolean referencesInvocationContext;
@@ -618,9 +616,10 @@ public final class CompiledExpression {
       } else if (node instanceof BeanReference) {
         // A bean reference resolves through the context's bean resolver, which every evaluation
         // context of this layer carries regardless of the invocation: `@bean` needs no method
-        // arguments, no target and no result snapshot. Marking it as an invocation-context
-        // reference rejected `@validator.ok(#result)` on a self-warming method at startup and forced
-        // a context allocation on every L1 hit for an expression that never reads one.
+        // arguments, no target and no result snapshot. Keeping it out of invocation-context
+        // dependencies allows `@validator.ok(#result)` on a self-warming method and avoids
+        // allocating a per-call context on L1 hits.
+        referencesBean = true;
         referencesRuntimeCall = true;
       } else {
         if (isRuntimeCall(node)) {

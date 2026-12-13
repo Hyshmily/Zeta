@@ -23,11 +23,24 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -93,8 +106,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   private final Semaphore limiter;
   private final TtlPolicy ttlPolicy;
   private final BackgroundReloader reloader;
-  private final Cache<String, CacheEntry> cache;
   private final EntryLifecycle entryLifecycle;
+  private final Cache<String, CacheEntry> cache;
   private final ConcurrentHashMap<String, RefreshTicket> refreshes = new ConcurrentHashMap<>();
 
   /**
@@ -121,8 +134,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   /**
    * {@inheritDoc}
    *
-   * <p>The limiter itself stays private: handing the {@link Semaphore} out let any caller drain
-   * permits or release twice, permanently widening the bound every refresh relies on.
+   * <p>The concurrency limiter stays private so external callers cannot widen or exhaust the shared
+   * background-refresh budget.
    */
   @Override
   public boolean isRefreshing(String cacheKey) {
@@ -153,7 +166,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * <p>Deduplicates against any in-flight refresh for {@code cacheKey} and skips silently when the
    * entry is absent/expired or the concurrency limiter is saturated.
    *
-   * @param cacheKey  the physical cache key to refresh
+   * @param cacheKey  the business key to refresh
    * @param reader    the value loader producing a stamped {@link VersionedValue}
    * @param softTtlMs the resolved soft TTL in milliseconds for the refreshed entry
    */
@@ -173,10 +186,32 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   /**
    * {@inheritDoc}
    *
+   * <p>Groups keys by circuit-breaker shard (allocating no grouping map for single-shard batches),
+   * acquires one limiter permit per shard lazily once at least one eligible key is found, installs
+   * one {@link RefreshTicket} per key for dedup and {@link #renewHard} upgrade compatibility, and
+   * submits one {@link BackgroundReloader#reloadShard} call per shard.
+   */
+  @Override
+  public void triggerBackgroundRefreshBatch(
+    Map<String, Long> softTtls,
+    Function<Set<String>, Map<String, VersionedValue>> batchReader,
+    BiPredicate<String, Object> admission
+  ) {
+    if (softTtls.isEmpty()) {
+      return;
+    }
+    forEachShard(softTtls.keySet(), (shard, shardKeys) ->
+      submitSoftShard(shard, shardKeys, softTtls, batchReader, admission)
+    );
+  }
+
+  /**
+   * {@inheritDoc}
+   *
    * <p>Upgrades an existing in-flight soft ticket in place when present; otherwise reserves and
    * submits a new hard-renewal ticket.
    *
-   * @param cacheKey  the physical cache key to renew
+   * @param cacheKey  the business key to renew
    * @param reader    the value loader producing a stamped {@link VersionedValue}
    * @param admission the caller's {@code isCacheable} rule
    * @return a future completing with the {@link RenewOutcome} once settlement finishes
@@ -189,6 +224,134 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   ) {
     RefreshTicket existing = refreshes.get(cacheKey);
     return existing != null ? existing.upgradeToHard() : submitHard(cacheKey, reader, admission);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Groups keys by circuit-breaker shard (allocating no grouping map for single-shard batches),
+   * upgrades any in-flight ticket instead of starting a second load, and spends one limiter permit
+   * per shard that has at least one resident key to renew.
+   *
+   * @param cacheKeys   the validated business keys to renew
+   * @param batchReader the per-shard source call
+   * @param admission   the caller's per-key {@code isCacheable} rule
+   * @return an unmodifiable input-ordered map from key to that key's outcome future
+   */
+  @Override
+  public Map<String, CompletableFuture<RenewOutcome>> renewHardBatch(
+    Set<String> cacheKeys,
+    Function<Set<String>, Map<String, VersionedValue>> batchReader,
+    BiPredicate<String, Object> admission
+  ) {
+    Map<String, CompletableFuture<RenewOutcome>> outcomes = new LinkedHashMap<>(
+      CollectionSizing.capacity(cacheKeys.size())
+    );
+    if (cacheKeys.isEmpty()) {
+      return Collections.unmodifiableMap(outcomes);
+    }
+    forEachShard(cacheKeys, (shard, shardKeys) -> submitHardShard(shard, shardKeys, batchReader, admission, outcomes));
+    return Collections.unmodifiableMap(outcomes);
+  }
+
+  /**
+   * Groups {@code keys} by circuit-breaker shard, invoking {@code consumer} directly without
+   * allocating a grouping map when every key shares one shard.
+   */
+  private void forEachShard(Collection<String> keys, BiConsumer<String, Collection<String>> consumer) {
+    String firstShard = null;
+    boolean singleShard = true;
+    for (String key : keys) {
+      String shard = reloader.shardOf(key);
+      if (firstShard == null) {
+        firstShard = shard;
+      } else if (!firstShard.equals(shard)) {
+        singleShard = false;
+        break;
+      }
+    }
+    if (singleShard) {
+      consumer.accept(Objects.requireNonNull(firstShard), keys);
+      return;
+    }
+    Map<String, List<String>> byShard = new LinkedHashMap<>();
+    for (String key : keys) {
+      byShard.computeIfAbsent(reloader.shardOf(key), ignored -> new ArrayList<>()).add(key);
+    }
+    for (Map.Entry<String, List<String>> shard : byShard.entrySet()) {
+      consumer.accept(shard.getKey(), shard.getValue());
+    }
+  }
+
+  /**
+   * Reserves one hard-renewal ticket per eligible key of one shard behind a single limiter permit
+   * and submits one batched reload for the reserved keys.
+   *
+   * <p>The map is filled before the source call, so every requested key has a future even when the
+   * permit is refused half-way: those keys answer {@link RenewOutcome.Skipped#LIMITER} instead of
+   * silently disappearing from the caller's batch.
+   */
+  private void submitHardShard(
+    String shard,
+    Collection<String> shardKeys,
+    Function<Set<String>, Map<String, VersionedValue>> batchReader,
+    BiPredicate<String, Object> admission,
+    Map<String, CompletableFuture<RenewOutcome>> outcomes
+  ) {
+    AtomicBoolean permitHeld = null;
+    Map<String, RefreshTicket> reserved = null;
+    try {
+      Iterator<String> it = shardKeys.iterator();
+      while (it.hasNext()) {
+        String key = it.next();
+        RefreshTicket inflight = refreshes.get(key);
+        if (inflight != null) {
+          outcomes.put(key, inflight.upgradeToHard());
+          continue;
+        }
+        CacheEntry snapshot = liveSnapshot(key);
+        if (snapshot == null) {
+          outcomes.put(key, ABSENT_SKIPPED);
+          continue;
+        }
+        if (permitHeld == null) {
+          if (!limiter.tryAcquire()) {
+            outcomes.put(key, LIMITER_SKIPPED);
+            while (it.hasNext()) {
+              outcomes.put(it.next(), LIMITER_SKIPPED);
+            }
+            return;
+          }
+          permitHeld = new AtomicBoolean(true);
+        }
+        CompletableFuture<RenewOutcome> future = new CompletableFuture<>();
+        RefreshTicket ticket = new RefreshTicket(
+          key,
+          STATE_HARD,
+          snapshot,
+          0L,
+          value -> admission.test(key, value),
+          future,
+          false
+        );
+        RefreshTicket raced = refreshes.putIfAbsent(key, ticket);
+        if (raced != null) {
+          outcomes.put(key, raced.upgradeToHard());
+          continue;
+        }
+        outcomes.put(key, future);
+        if (reserved == null) {
+          reserved = new LinkedHashMap<>(CollectionSizing.capacity(shardKeys.size()));
+        }
+        reserved.put(key, ticket);
+      }
+    } catch (Throwable t) {
+      if (permitHeld != null) {
+        retireBatch(reserved, permitHeld, new RenewOutcome.Failed(t));
+      }
+      throw t;
+    }
+    dispatchShard(shard, reserved, permitHeld, batchReader, true);
   }
 
   /**
@@ -208,7 +371,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   /**
    * Reserves and submits a soft-refresh ticket without allocating a caller future.
    *
-   * @param cacheKey  the physical cache key
+   * @param cacheKey  the business key
    * @param softTtlMs the soft TTL to apply upon settlement
    * @param reader    the stamped value loader
    * @param admission the caller's {@code isCacheable} rule
@@ -223,7 +386,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     if (snapshot == null || !limiter.tryAcquire()) {
       return;
     }
-    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_SOFT, snapshot, softTtlMs, admission, null);
+    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_SOFT, snapshot, softTtlMs, admission, null, true);
     if (refreshes.putIfAbsent(cacheKey, ticket) != null) {
       limiter.release();
       return;
@@ -232,10 +395,208 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   }
 
   /**
+   * Reserves per-key soft tickets for one breaker shard behind a single limiter permit and submits
+   * one batched reload for all reserved keys.
+   */
+  private void submitSoftShard(
+    String shard,
+    Collection<String> shardKeys,
+    Map<String, Long> softTtls,
+    Function<Set<String>, Map<String, VersionedValue>> batchReader,
+    BiPredicate<String, Object> admission
+  ) {
+    AtomicBoolean permitHeld = null;
+    Map<String, RefreshTicket> reserved = null;
+    try {
+      for (String key : shardKeys) {
+        if (refreshes.containsKey(key)) {
+          continue;
+        }
+        CacheEntry snapshot = liveSnapshot(key);
+        if (snapshot == null) {
+          continue;
+        }
+        if (permitHeld == null) {
+          if (!limiter.tryAcquire()) {
+            return;
+          }
+          permitHeld = new AtomicBoolean(true);
+        }
+        long softTtlMs = Objects.requireNonNull(softTtls.get(key));
+        RefreshTicket ticket = new RefreshTicket(
+          key,
+          STATE_SOFT,
+          snapshot,
+          softTtlMs,
+          value -> admission.test(key, value),
+          null,
+          false
+        );
+        if (refreshes.putIfAbsent(key, ticket) == null) {
+          if (reserved == null) {
+            reserved = new LinkedHashMap<>(CollectionSizing.capacity(shardKeys.size()));
+          }
+          reserved.put(key, ticket);
+        }
+      }
+    } catch (Throwable t) {
+      if (permitHeld != null) {
+        retireBatch(reserved, permitHeld, new RenewOutcome.Failed(t));
+      }
+      throw t;
+    }
+    dispatchShard(shard, reserved, permitHeld, batchReader, false);
+  }
+
+  /** Dispatches reserved tickets for one breaker shard or releases the permit when none reserved. */
+  private void dispatchShard(
+    String shard,
+    @Nullable Map<String, RefreshTicket> reserved,
+    @Nullable AtomicBoolean permitHeld,
+    Function<Set<String>, Map<String, VersionedValue>> batchReader,
+    boolean hard
+  ) {
+    if (reserved == null) {
+      if (permitHeld != null) {
+        releaseBatchPermit(permitHeld);
+      }
+      return;
+    }
+
+    AtomicBoolean batchPermit = Objects.requireNonNull(permitHeld);
+    Set<String> requested = Collections.unmodifiableSet(reserved.keySet());
+    try {
+      reloader
+        .reloadShard(shard, () -> batchReader.apply(requested))
+        .whenComplete((loaded, failure) -> settleShard(shard, reserved, batchPermit, loaded, failure));
+    } catch (Throwable t) {
+      boolean rejected = t instanceof RejectedExecutionException;
+      if (rejected) {
+        log.debug(
+          "Background batch {} rejected by executor (saturated), shard={}, size={}",
+          hard ? "renewal" : "refresh",
+          shard,
+          reserved.size()
+        );
+      }
+      retireBatch(
+        reserved,
+        batchPermit,
+        rejected ? RenewOutcome.Skipped.EXECUTOR_REJECTED : new RenewOutcome.Failed(t)
+      );
+      if (t instanceof Error || !rejected) {
+        throw t;
+      }
+    }
+  }
+
+  /**
+   * Settles every ticket of one batched refresh or renewal — a ticket's own state decides whether it
+   * re-arms both windows or only the soft one — removes all reservations and releases the shard's
+   * single limiter permit before completing any renewed or upgraded futures.
+   */
+  private void settleShard(
+    String shard,
+    Map<String, RefreshTicket> tickets,
+    AtomicBoolean permitHeld,
+    @Nullable Map<String, VersionedValue> loaded,
+    @Nullable Throwable failure
+  ) {
+    RefreshTicket[] ticketList = null;
+    RenewOutcome[] outcomes = null;
+    int count = 0;
+    Throwable abort = null;
+    try {
+      int size = tickets.size();
+      ticketList = new RefreshTicket[size];
+      outcomes = new RenewOutcome[size];
+      Throwable root = failure != null ? unwrapCause(failure) : null;
+      if (root != null) {
+        logRefreshFailure("shard=" + shard + ", size=" + size, root);
+      }
+      for (Map.Entry<String, RefreshTicket> entry : tickets.entrySet()) {
+        RefreshTicket ticket = entry.getValue();
+        RenewOutcome outcome;
+        try {
+          if (root != null) {
+            ticket.closeRetryWindowIfSoft();
+            outcome = ticket.failureOutcome(root);
+          } else {
+            VersionedValue value = loaded == null ? null : loaded.get(entry.getKey());
+            outcome = ticket.settleValue(value);
+          }
+        } catch (Throwable t) {
+          ZetaExceptionHandler.handleException("background refresh settlement failed: key=" + ticket.key, t);
+          outcome = new RenewOutcome.Failed(t);
+        }
+        ticketList[count] = ticket;
+        outcomes[count] = outcome;
+        count++;
+      }
+    } catch (Throwable fatal) {
+      ZetaExceptionHandler.handleException("background batch refresh settlement failed: shard=" + shard, fatal);
+      abort = fatal;
+    } finally {
+      for (RefreshTicket ticket : tickets.values()) {
+        ticket.retire();
+      }
+      releaseBatchPermit(permitHeld);
+    }
+    if (ticketList != null && outcomes != null) {
+      for (int i = 0; i < count; i++) {
+        ticketList[i].complete(outcomes[i]);
+      }
+    }
+    if (abort != null) {
+      RenewOutcome fallback = new RenewOutcome.Failed(abort);
+      for (RefreshTicket ticket : tickets.values()) {
+        ticket.completeIfPending(fallback);
+      }
+    }
+  }
+
+  /** Retires every reserved ticket in a failed batch, releases its single permit once, and completes pending waiters. */
+  private void retireBatch(
+    @Nullable Map<String, RefreshTicket> tickets,
+    AtomicBoolean permitHeld,
+    RenewOutcome outcome
+  ) {
+    if (tickets != null) {
+      for (RefreshTicket ticket : tickets.values()) {
+        ticket.retire();
+      }
+    }
+    releaseBatchPermit(permitHeld);
+    if (tickets != null) {
+      for (RefreshTicket ticket : tickets.values()) {
+        ticket.completeIfPending(outcome);
+      }
+    }
+  }
+
+  /** Releases a batch shard's single limiter permit exactly once. */
+  private void releaseBatchPermit(AtomicBoolean permitHeld) {
+    if (permitHeld.compareAndSet(true, false)) {
+      limiter.release();
+    }
+  }
+
+  /** Emits one warning or debug log entry for a failed or suppressed refresh. */
+  private void logRefreshFailure(String target, Throwable failure) {
+    if (failure instanceof TimeoutException) {
+      log.warn("Background refresh timed out after {}ms: {}", reloader.timeoutMs(), target);
+    } else if (failure instanceof BackgroundReloader.BreakerOpenException) {
+      log.debug("Background refresh skipped, circuit breaker open: {}", target);
+    } else {
+      log.warn("Background refresh failed: {}", target, failure);
+    }
+  }
+
+  /**
    * Reserves and submits a hard-renewal ticket, upgrading a racing ticket if another thread
    * installed one concurrently.
    *
-   * @param cacheKey  the physical cache key
+   * @param cacheKey  the business key
    * @param reader    the stamped value loader
    * @param admission the caller's {@code isCacheable} rule
    * @return a future completing with the renewal outcome
@@ -254,7 +615,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       return raced != null ? raced.upgradeToHard() : LIMITER_SKIPPED;
     }
     CompletableFuture<RenewOutcome> hardFuture = new CompletableFuture<>();
-    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_HARD, snapshot, 0L, admission, hardFuture);
+    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_HARD, snapshot, 0L, admission, hardFuture, true);
     RefreshTicket raced = refreshes.putIfAbsent(cacheKey, ticket);
     if (raced != null) {
       limiter.release();
@@ -268,7 +629,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * Samples the current live resident entry for {@code cacheKey}, returning {@code null} when
    * absent or already logically expired.
    *
-   * @param cacheKey the physical cache key
+   * @param cacheKey the business key
    * @return the live {@link CacheEntry}, or {@code null}
    */
   private @Nullable CacheEntry liveSnapshot(String cacheKey) {
@@ -283,7 +644,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * <p>A refused submission is the caller's business; a breaker that denies the load is settled here
    * as a skip, because no source call was made and the ticket must not hold its key's reservation.
    *
-   * @param cacheKey the physical cache key
+   * @param cacheKey the business key
    * @param ticket   the installed reservation ticket
    * @param reader   the stamped value loader
    * @param hard     {@code true} for a hard renewal, {@code false} for a soft refresh
@@ -334,27 +695,29 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   private final class RefreshTicket implements BiConsumer<VersionedValue, Throwable> {
 
     private final String key;
+    private final boolean ownsPermit;
     private final CacheEntry snapshot;
     private final long refreshSoftTtlMs;
     /** The caller's {@code isCacheable} rule, applied to the loaded value before any write. */
     private final Predicate<Object> admission;
 
-    @SuppressWarnings("all")
+    @SuppressWarnings("unused")
     private int state;
 
     /** {@code null} (no waiter) | {@code CompletableFuture<RenewOutcome>} | terminal {@link RenewOutcome}. */
-    @SuppressWarnings("all")
+    @SuppressWarnings("unused")
     private @Nullable Object completion;
 
     /**
      * Creates a refresh ticket bound to a live resident snapshot.
      *
-     * @param key              the physical cache key
+     * @param key              the business key
      * @param initialState     {@link #STATE_SOFT} or {@link #STATE_HARD}
      * @param snapshot         the resident this ticket reserved, compared by identity on settlement
      * @param refreshSoftTtlMs the soft TTL to apply on soft settlement
      * @param admission        the caller's {@code isCacheable} rule
      * @param hardFuture       pre-allocated future for hard renewals, or {@code null} for soft
+     * @param ownsPermit       {@code true} when retiring this ticket releases a limiter permit
      */
     private RefreshTicket(
       String key,
@@ -362,7 +725,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       CacheEntry snapshot,
       long refreshSoftTtlMs,
       Predicate<Object> admission,
-      @Nullable CompletableFuture<RenewOutcome> hardFuture
+      @Nullable CompletableFuture<RenewOutcome> hardFuture,
+      boolean ownsPermit
     ) {
       this.key = key;
       this.snapshot = snapshot;
@@ -370,6 +734,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       this.admission = admission;
       this.state = initialState;
       this.completion = hardFuture;
+      this.ownsPermit = ownsPermit;
     }
 
     /**
@@ -421,6 +786,12 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       }
     }
 
+    private void completeIfPending(RenewOutcome outcome) {
+      if (!(TICKET_COMPLETION.getVolatile(this) instanceof RenewOutcome)) {
+        complete(outcome);
+      }
+    }
+
     /**
      * Settles the async refresh result or failure, retires the ticket and releases the limiter
      * permit before completing any waiting future so callbacks can safely re-enter.
@@ -436,19 +807,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           Throwable root = unwrapCause(failure);
           settleFailure(root);
           outcome = failureOutcome(root);
-        } else if (loaded != null && loaded.value() != null) {
-          if (!admits(loaded.value())) {
-            // A local refusal is not a source failure and must not be charged to the breaker; it
-            // also has nothing to write, so the retry window closes exactly as for an empty answer.
-            settleFailure(null);
-            outcome = RenewOutcome.Skipped.DECLINED;
-          } else {
-            boolean hard = settleAsHard();
-            outcome = settleLoaded(loaded, hard);
-          }
         } else {
-          settleFailure(null);
-          outcome = RenewOutcome.Failed.EMPTY;
+          outcome = settleValue(loaded);
         }
       } catch (Throwable t) {
         ZetaExceptionHandler.handleException("background refresh settlement failed: key=" + key, t);
@@ -461,14 +821,32 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     }
 
     /**
-     * Applies the caller's admission rule. A predicate that throws declines the value, exactly like
-     * a loader whose {@code isCacheable} throws in the foreground path; the failure is logged here
-     * because the settlement converts it into a skip rather than into an exception.
+     * Settles one non-error refresh answer (value, empty, or admission refusal), shared by both
+     * single-key and batched soft refreshes.
+     */
+    private RenewOutcome settleValue(@Nullable VersionedValue loaded) {
+      if (loaded == null || loaded.value() == null) {
+        closeRetryWindowIfSoft();
+        return RenewOutcome.Failed.EMPTY;
+      }
+      if (!admits(loaded.value())) {
+        // A local refusal is not a source failure and must not be charged to the breaker; it
+        // also has nothing to write, so the retry window closes as for an empty answer.
+        closeRetryWindowIfSoft();
+        return RenewOutcome.Skipped.DECLINED;
+      }
+      return settleLoaded(loaded, settleAsHard());
+    }
+
+    /**
+     * Applies the caller's admission rule on the background path: a predicate that throws declines
+     * the value and logs a warning so a broken predicate never leaves a ticket unsettled or writes
+     * an uncacheable entry.
      */
     private boolean admits(Object value) {
       try {
         return admission.test(value);
-      } catch (RuntimeException e) {
+      } catch (Exception e) {
         log.warn("CacheLoader.isCacheable failed during background refresh: key={}", key, e);
         return false;
       }
@@ -506,9 +884,9 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       return ((int) TICKET_STATE.getVolatile(this) & FLAG_SUPERSEDED) != 0;
     }
 
-    /** Removes this ticket from {@link #refreshes} and releases its permit once. */
+    /** Removes this ticket from {@link #refreshes} and releases its permit once if owned. */
     private void retire() {
-      if (refreshes.remove(key, this)) {
+      if (refreshes.remove(key, this) && ownsPermit) {
         limiter.release();
       }
     }
@@ -532,14 +910,12 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      *
      * @param failure the root failure, or {@code null} when the loader returned empty
      */
-    private void settleFailure(@Nullable Throwable failure) {
-      if (failure instanceof TimeoutException) {
-        log.warn("Background refresh timed out after {}ms: {}", reloader.timeoutMs(), key);
-      } else if (failure instanceof BackgroundReloader.BreakerOpenException) {
-        log.debug("Background refresh skipped, circuit breaker open: key={}", key);
-      } else if (failure != null) {
-        log.warn("Background refresh failed: {}", key, failure);
-      }
+    private void settleFailure(Throwable failure) {
+      logRefreshFailure("key=" + key, failure);
+      closeRetryWindowIfSoft();
+    }
+
+    private void closeRetryWindowIfSoft() {
       if (((int) TICKET_STATE.getVolatile(this) & FLAG_FROM_SOFT) != 0) {
         closeRetryWindow();
       }
@@ -592,8 +968,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
               outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
               return null;
             }
-          }
-          if (entry != null) {
+          } else {
             if (entry.getDataVersion() > snapshot.getDataVersion()) {
               outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
               return entry;
@@ -621,17 +996,13 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      * Moves the soft deadline to the existing hard deadline after a failed soft refresh so
      * subsequent reads do not hammer a failing source.
      *
-     * <p>The guard is the resident's <b>identity</b> against the entry this ticket sampled: any
-     * write, invalidation-time soft close, eviction or replacement installs a different
-     * {@link CacheEntry}, and a ticket that lost its resident has no retry window to close. A
-     * version comparison cannot express that — a peer REFRESH degradation records a tombstone above
-     * the resident's own version while deliberately keeping the resident, so a version test saw
-     * "stale" on every attempt, never closed the window, and every subsequent read of the
-     * soft-expired key launched one more doomed load.
+     * <p>The guard is the resident's <b>identity</b> against {@link #snapshot}: any write,
+     * invalidation-time soft close, eviction or replacement installs a different {@link CacheEntry},
+     * whereas a peer REFRESH degradation keeps the resident intact while writing a higher tombstone
+     * (design decisions: expiry and refresh).
      *
-     * <p>A permanent entry has no hard deadline to park the soft window on: closing it there would
-     * end soft refresh for that key forever after one failed load, so the window re-arms with the
-     * ticket's own soft TTL instead and the entry stays refreshable.
+     * <p>A permanent entry has no hard deadline to park the soft window on, so it re-arms with
+     * {@link #refreshSoftTtlMs} instead and stays refreshable.
      */
     private void closeRetryWindow() {
       boolean[] closed = { false };

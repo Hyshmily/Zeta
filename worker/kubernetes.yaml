@@ -71,15 +71,16 @@ data:
               strategy: COOL_FOR_LOW_QPS
               cool-qps: 100
               low-qps-for: 30s
-          # 按缓存命名空间/前缀覆盖默认阈值；每条规则自成一体，不继承 defaults。
-          # Per-namespace/prefix overrides; every rule is complete and inherits nothing.
+          # 按业务前缀覆盖默认阈值；每条规则自成一体，不继承 defaults。
+          # Per-prefix overrides; every rule is complete and inherits nothing.
           rules:
-            - id: users-namespace
+            - id: users-prefix
               match:
-                # 裸缓存名，匹配 `users:...` 与 `users\u0000...`；不要写完整的 key。
-                # The bare cache name, matching `users:...` and `users\u0000...`; never the full key.
-                type: namespace
-                key: users
+                # 末尾单个 `*` 是通配符，等价于前缀 `users:`；中间或裸 `*` 会在启动期报错。
+                # A single trailing `*` is the wildcard for the prefix `users:`; an inner or
+                # bare `*` fails startup.
+                type: prefix
+                key: "users:*"
               priority: 10
               hot-qps: 2000
               cool:

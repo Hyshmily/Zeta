@@ -30,7 +30,6 @@ import io.github.hyshmily.zeta.annotation.ZetaCached;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -121,7 +120,7 @@ class ZetaAnnotationAutoConfigurationTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + #p0")
     public String load(String id) {
       calls.incrementAndGet();
       return "real-" + id;
@@ -142,45 +141,6 @@ class ZetaAnnotationAutoConfigurationTest {
     }
   }
 
-  static class ContractService {
-
-    @ZetaCached(cache = "contracts", key = "#p0", hardTtl = "60000")
-    public String load(String id) {
-      return "value-" + id;
-    }
-  }
-
-  @Configuration(proxyBeanMethods = false)
-  static class ContractConfiguration {
-
-    @Bean
-    ContractService contractService() {
-      return new ContractService();
-    }
-  }
-
-  @Test
-  @DisplayName("an annotated read publishes its contract under the physical namespace prefix")
-  void annotatedReadPublishesThePhysicalNamespaceContract() {
-    Zeta zeta = mock(Zeta.class);
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
-      CacheLoader<String, Object> loader = invocation.getArgument(1);
-      return loader.load(invocation.getArgument(0));
-    });
-    NamespacePolicyRegistry contracts = new NamespacePolicyRegistry(new ZetaProperties(), null);
-
-    runner
-      .withBean(Zeta.class, () -> zeta)
-      .withBean(HotKeyCache.class, () -> mock(HotKeyCache.class))
-      .withBean(NamespacePolicyRegistry.class, () -> contracts)
-      .withUserConfiguration(ContractConfiguration.class)
-      .run(context -> {
-        context.getBean(ContractService.class).load("9");
-        assertThat(contracts.resolveTtl("contracts\u0000anything").hardTtlMs()).isEqualTo(60_000L);
-        assertThat(contracts.resolveTtl("contracts\u0000anything").dynamicTtl()).isFalse();
-      });
-  }
-
   @Test
   @DisplayName("end to end: an annotated bean is proxied and its read goes through the facade")
   void annotatedBeanIsProxied() {
@@ -199,7 +159,7 @@ class ZetaAnnotationAutoConfigurationTest {
         assertThat(service.getClass()).isNotSameAs(AnnotatedService.class);
         assertThat(service.load("42")).isEqualTo("real-42");
         assertThat(service.calls()).isEqualTo(1);
-        verify(zeta).get(eq("users\u0000[s2:42]"), any(CacheLoader.class), any(GetPolicy.class));
+        verify(zeta).get(eq("users:42"), any(CacheLoader.class), any(GetPolicy.class));
       });
   }
 }

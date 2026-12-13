@@ -90,7 +90,7 @@ public class CacheSyncPublisher {
    * Broadcasts a versioned REFRESH sync message triggering peers to reload {@code cacheKey},
    * skipping sends outranked within the deduplication window.
    *
-   * @param cacheKey the affected physical cache key
+   * @param cacheKey the affected business key
    * @param version  the positive {@code dataVersion} from {@link StampClock#nextStamp()}
    * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
    */
@@ -102,7 +102,7 @@ public class CacheSyncPublisher {
    * Broadcasts a versioned INVALIDATE sync message requesting peers to remove {@code cacheKey}.
    * An equal-version INVALIDATE replaces any prior REFRESH deduplication claim.
    *
-   * @param cacheKey the affected physical cache key
+   * @param cacheKey the affected business key
    * @param version  the positive {@code dataVersion} of the invalidation
    * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
    */
@@ -156,7 +156,7 @@ public class CacheSyncPublisher {
    * Broadcasts a prefix-scoped clear removing peer entries under {@code prefix} at or below
    * {@code clearStamp} and recording a scoped watermark. Not deduplicated.
    *
-   * @param prefix     the non-blank physical key prefix
+   * @param prefix     the non-blank business key prefix
    * @param clearStamp the positive data stamp allocated for the clear
    * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
    */
@@ -215,7 +215,7 @@ public class CacheSyncPublisher {
    * malformed broadcast is worse than a dropped one. The claim is taken before the key is encoded,
    * so a suppressed send allocates nothing.
    *
-   * @param cacheKey the affected physical key
+   * @param cacheKey the affected business key
    * @param type     the sync operation type
    * @param version  the positive data stamp
    * @return {@code true} if published or suppressed by an equal/newer claim, {@code false} on failure
@@ -246,11 +246,11 @@ public class CacheSyncPublisher {
    * @return the newly installed claim, or {@code null} when an equal-or-newer claim suppressed it
    */
   private @Nullable BroadcastClaim claim(String cacheKey, long version, SyncType type) {
-    BroadcastClaim candidate = new BroadcastClaim(version, type);
     BroadcastClaim current = recentBroadcasts.getIfPresent(cacheKey);
     if (current != null && current.outranks(version, type)) {
       return null;
     }
+    BroadcastClaim candidate = new BroadcastClaim(version, type);
     ConcurrentMap<String, BroadcastClaim> claims = recentBroadcasts.asMap();
     for (;;) {
       BroadcastClaim existing = claims.putIfAbsent(cacheKey, candidate);
@@ -260,8 +260,8 @@ public class CacheSyncPublisher {
       if (existing.outranks(version, type)) {
         return null;
       }
-      // A same-or-newer claim loses to this send; replace it without re-arming the entry's
-      // expire-after-write window (a losing compute would have).
+      // An older or lower-priority claim loses to this send; replace it without re-arming the
+      // entry's expire-after-write window on a losing probe.
       if (claims.replace(cacheKey, existing, candidate)) {
         return candidate;
       }
@@ -272,8 +272,8 @@ public class CacheSyncPublisher {
    * Encodes one single-key or clear operation and publishes it.
    *
    * @param type    the sync operation
-   * @param key     the physical key or prefix, or {@code null} for a table-wide clear
-   * @param version the data version, or {@code 0} when the operation carries none
+   * @param key     the business key or prefix, or {@code null} for a table-wide clear
+   * @param version the positive data version
    * @return {@code true} on success, {@code false} on failure
    */
   private boolean publishSync(SyncType type, @Nullable String key, long version) {

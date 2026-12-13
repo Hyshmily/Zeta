@@ -40,11 +40,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.jspecify.annotations.Nullable;
 
 /**
  * The {@link GetPolicy} lazy-TTL contract at the engine: a declared TTL supplier is evaluated at
@@ -72,7 +72,7 @@ class HotKeyCacheLazyTtlTest {
       5,
       5,
       flightExecutor,
-      new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 64)
+      new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 64, null)
     );
     ZetaProperties props = new ZetaProperties();
     EntryLifecycle lifecycle = new EntryLifecycle(l1, props);
@@ -134,7 +134,7 @@ class HotKeyCacheLazyTtlTest {
       }
 
       @Override
-      public boolean isCacheable(String value) {
+      public boolean isCacheable(String key, String value) {
         return false;
       }
     };

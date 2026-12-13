@@ -28,7 +28,7 @@ import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.heat.HotKeyContextFactory;
 import io.github.hyshmily.zeta.heat.HotKeyHandler;
 import io.github.hyshmily.zeta.heat.HotKeyListener;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
 import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop;
@@ -147,18 +147,18 @@ public class ZetaClusterAutoConfiguration {
       ConsistentHashRing ring,
       HealthView clusterHealthView
     ) {
-      ReportFeedLoop feedLoop = null;
       // The tuner is wired only when configured; shadow mode computes the trajectory for the
       // gauges and applies nothing.
-      if (properties.getReportIntervalTuning() != ZetaProperties.ReportIntervalTuning.OFF) {
-        feedLoop = new ReportFeedLoop(
-          ReportFeedLoop.Mode.valueOf(properties.getReportIntervalTuning().name()),
-          properties.getReportIntervalTargetBatch(),
-          properties.getReportIntervalMinMs(),
-          properties.getReportIntervalMaxMs(),
-          properties.getReportIntervalMs()
-        );
-      }
+      ReportFeedLoop feedLoop =
+        properties.getReportIntervalTuning() == ZetaProperties.ReportIntervalTuning.OFF
+          ? null
+          : new ReportFeedLoop(
+              ReportFeedLoop.Mode.valueOf(properties.getReportIntervalTuning().name()),
+              properties.getReportIntervalTargetBatch(),
+              properties.getReportIntervalMinMs(),
+              properties.getReportIntervalMaxMs(),
+              properties.getReportIntervalMs()
+            );
       return new KeyReporterImpl(
         reportSink,
         appProperties.getAppName(),
@@ -232,8 +232,8 @@ public class ZetaClusterAutoConfiguration {
      * and no refresher simply means a peer write has no in-flight ticket to supersede.
      *
      * <p>The registry is a required collaborator: every key resolves against it, so a peer REFRESH
-     * either finds its namespace contract or the global default — there is no second,
-     * deployment-wide loader to fall back to.
+     * finds its pattern contract (or the global default backed by any deployment-wide
+     * {@code CacheLoader} bean) through one policy lookup.
      *
      * @param hotLocalCache        the L1 table
      * @param entryLifecycle       the entry lifecycle
@@ -246,7 +246,7 @@ public class ZetaClusterAutoConfiguration {
      * @param stampClockProvider   the version clock, when present
      * @param heatViewProvider     the heat query, when present
      * @param warmProvider         the local renewal scheduler, when present
-     * @param policies             the namespace policy registry
+     * @param policies             the key policy registry
      * @return a new sync context
      */
     @Bean
@@ -263,7 +263,7 @@ public class ZetaClusterAutoConfiguration {
       ObjectProvider<StampClock> stampClockProvider,
       ObjectProvider<HeatView> heatViewProvider,
       ObjectProvider<KeepWarm> warmProvider,
-      NamespacePolicyRegistry policies
+      KeyPolicyRegistry policies
     ) {
       return new SyncContext(
         hotLocalCache,
@@ -411,7 +411,7 @@ public class ZetaClusterAutoConfiguration {
      * Create the listener that processes HOT/COOL decisions sent by the Worker.
      *
      * <p>The app's {@code zeta.app-name} is passed in so foreign-app decisions can be dropped at
-     * reception. The mode is the receiver-side boundary rather than the delivery mechanism: a
+     * reception. This check sits at the receiver boundary rather than the delivery mechanism: a
      * delivery bound to the wrong tenant must not change this application's heat leases.
      *
      * @param properties           the listener configuration
@@ -421,7 +421,7 @@ public class ZetaClusterAutoConfiguration {
      * @param listenerProvider     the best-effort observers
      * @param hotKeyCache          the L1 engine used by prewarm
      * @param heatView             the heat query
-     * @param policies             the namespace policy registry
+     * @param policies             the key policy registry
      * @param warmProvider         the local renewal scheduler
      * @param entryLifecycle       the entry lifecycle owning the shared TTL arithmetic
      * @param appProperties        this application's identity
@@ -437,13 +437,13 @@ public class ZetaClusterAutoConfiguration {
       ObjectProvider<HotKeyListener> listenerProvider,
       HotKeyCache hotKeyCache,
       HeatView heatView,
-      NamespacePolicyRegistry policies,
+      KeyPolicyRegistry policies,
       ObjectProvider<KeepWarm> warmProvider,
       EntryLifecycle entryLifecycle,
       ZetaAppProperties appProperties
     ) {
-      TtlPolicy ttlPolicy = entryLifecycle.ttlPolicy();
       KeepWarm keepWarm = warmProvider.getIfAvailable();
+      TtlPolicy ttlPolicy = entryLifecycle.ttlPolicy();
       HotKeyContextFactory contexts = HotKeyContextFactory.of(hotKeyCache, heatView, policies, keepWarm, ttlPolicy);
       return new WorkerListener(
         properties,

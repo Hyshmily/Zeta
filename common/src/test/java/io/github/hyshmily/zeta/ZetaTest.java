@@ -1,13 +1,13 @@
 /*
- * Copyright 2026 Hyshmily. All Rights Reserved.
+ * Copyright 2026 Hy. All Rights Reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
+ * you may not use this filcompliance with the License.
  * You may obtain a copy of the License at
  *
  *     http://www.apache.org/licenses/LICENSE-2.0
  *
- * Unless required by applicable law or agreed to in writing, software
+ * Unless required by applicable law or agreed to in wrare
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
@@ -35,7 +35,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import io.github.hyshmily.zeta.cache.EntryView;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.*;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -53,7 +55,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -71,13 +72,13 @@ class ZetaTest {
     hotKeyCache = mock(HotKeyCache.class);
     appDetector = mock(TopK.class);
     heatView = mock(HeatView.class);
-    zeta = new DefaultZeta(hotKeyCache, appDetector, null, null, null, heatView);
+    zeta = new DefaultZeta(hotKeyCache, appDetector, null, null, heatView);
   }
 
   @Test
-  void isLocalZeta_shouldDelegateToHeatView() {
+  void isLocalHot_shouldDelegateToHeatView() {
     when(heatView.isLocalHot("key1")).thenReturn(true);
-    assertThat(zeta.detector().isLocalHotKey("key1")).isTrue();
+    assertThat(zeta.detector().isLocalHot("key1")).isTrue();
     verify(heatView).isLocalHot("key1");
   }
 
@@ -97,6 +98,27 @@ class ZetaTest {
   }
 
   @Test
+  void peekAll_shouldDropInvalidCollapseDuplicatesAndDelegate() {
+    when(hotKeyCache.peekAll(List.of("k1", "k2"))).thenReturn(Map.of("k1", "v1"));
+
+    Map<String, String> result = zeta.peekAll(Arrays.asList("k1", null, " ", "k2", "k1"));
+
+    assertThat(result).containsExactly(Map.entry("k1", "v1"));
+    verify(hotKeyCache).peekAll(List.of("k1", "k2"));
+  }
+
+  @Test
+  void peekEntries_shouldDropInvalidCollapseDuplicatesAndDelegate() {
+    EntryView view = new EntryView("v1", 1L, Long.MAX_VALUE, Long.MAX_VALUE, false, false);
+    when(hotKeyCache.peekEntries(List.of("k1", "k2"))).thenReturn(Map.of("k1", view));
+
+    Map<String, EntryView> result = zeta.peekEntries(Arrays.asList("k1", "", "k2", "k1"));
+
+    assertThat(result).containsExactly(Map.entry("k1", view));
+    verify(hotKeyCache).peekEntries(List.of("k1", "k2"));
+  }
+
+  @Test
   void get_withReader_shouldDelegateToCache() {
     when(hotKeyCache.get(anyString(), any(Supplier.class), any(GetPolicy.class))).thenReturn("value");
     assertThat(zeta.get("key1", () -> "loaded", GetPolicy.defaults())).isEqualTo("value");
@@ -110,9 +132,9 @@ class ZetaTest {
   @Test
   void get_withTtl_shouldDelegateToCache() {
     when(hotKeyCache.get(anyString(), any(Supplier.class), any(GetPolicy.class))).thenReturn("v");
-    assertThat(zeta.get("key1", () -> "loaded", GetPolicy.create(1000L, 100L, true, StalePolicy.SOFT_REFRESH))).isEqualTo(
-      "v"
-    );
+    assertThat(
+      zeta.get("key1", () -> "loaded", GetPolicy.create(1000L, 100L, true, StalePolicy.SOFT_REFRESH))
+    ).isEqualTo("v");
     verify(hotKeyCache).get(anyString(), any(Supplier.class), any(GetPolicy.class));
   }
 
@@ -154,17 +176,34 @@ class ZetaTest {
     verify(hotKeyCache).get(eq("key1"), any(CacheLoader.class), eq(GetPolicy.defaults()));
   }
 
+  /**
+   * A business key is the caller's own string: it reaches the engine on write, is read back by the
+   * same text, and a prefix sweep addresses the family by the prefix the caller wrote.
+   */
+  @Test
+  void flatKey_shouldRoundTripAsTheCallerWroteIt() {
+    zeta.put("users:42", "v", null);
+    verify(hotKeyCache).putLocal("users:42", "v", 0L, 0L);
+
+    when(hotKeyCache.get(eq("users:42"), any(Supplier.class), any(GetPolicy.class))).thenReturn("v");
+    assertThat(zeta.get("users:42", () -> "loaded", null)).isEqualTo("v");
+
+    zeta.clearPrefix("users:");
+    verify(hotKeyCache).clearPrefix("users:", InvalidatePolicy.defaults());
+  }
+
   // ── Batch get pass-through ──
 
   @Test
   @SuppressWarnings("unchecked")
-  void getBatch_shouldPassThroughEngineResult() {
-    when(hotKeyCache.get(anyList(), any(Function.class), any(GetPolicy.class))).thenAnswer(inv -> {
+  void getAll_shouldPassThroughEngineResult() {
+    when(hotKeyCache.getAll(anyList(), any(BatchCacheLoader.class), any(GetPolicy.class))).thenAnswer(inv -> {
       List<String> keys = (List<String>) inv.getArgument(0);
-      Function<String, String> reader = (Function<String, String>) inv.getArgument(1);
+      BatchCacheLoader<String, String> loader = (BatchCacheLoader<String, String>) inv.getArgument(1);
+      Map<String, String> loaded = loader.loadBatch(Set.copyOf(keys));
       Map<String, String> out = new LinkedHashMap<>();
       for (String k : keys) {
-        String v = reader.apply(k);
+        String v = loaded == null ? null : loaded.get(k);
         if (v != null) {
           out.put(k, v);
         }
@@ -172,7 +211,7 @@ class ZetaTest {
       return out;
     });
 
-    Map<String, String> result = zeta.getAll(List.of("a", "b"), k -> "a".equals(k) ? null : "v:" + k, null);
+    Map<String, String> result = zeta.getAll(List.of("a", "b"), keys -> Map.of("b", "v:b"), null);
 
     // Missing key = miss: the map holds only the keys that produced a value.
     assertThat(result).containsExactly(Map.entry("b", "v:b"));
@@ -191,10 +230,10 @@ class ZetaTest {
   }
 
   @Test
-  void invalidate_varargs_shouldDropInvalidKeysBeforeDelegating() {
+  void invalidate_varargs_shouldDropInvalidAndCollapseDuplicatesBeforeDelegating() {
     // The collection gate is the facade's: the engine never sees a null/blank
-    // element, so its batch paths can assume valid keys.
-    zeta.invalidate(Arrays.asList("k1", null, " ", "k2"), InvalidatePolicy.defaults());
+    // element or duplicate key, so its batch paths allocate one stamp per key.
+    zeta.invalidate(Arrays.asList("k1", null, " ", "k2", "k1"), InvalidatePolicy.defaults());
     verify(hotKeyCache).invalidate(List.of("k1", "k2"), InvalidatePolicy.defaults());
   }
 
@@ -212,29 +251,51 @@ class ZetaTest {
 
   @Test
   @SuppressWarnings("unchecked")
-  void getAll_shouldDropInvalidKeysBeforeDelegating() {
-    when(hotKeyCache.get(anyList(), any(Function.class), any(GetPolicy.class))).thenReturn(Map.of());
+  void getAll_shouldDropInvalidAndCollapseDuplicatesBeforeDelegating() {
+    when(hotKeyCache.getAll(anyList(), any(BatchCacheLoader.class), any(GetPolicy.class))).thenReturn(Map.of());
+    BatchCacheLoader<String, String> loader = keys -> Map.of("k1", "v");
 
-    zeta.getAll(Arrays.asList("k1", null, " "), k -> "v", GetPolicy.defaults());
+    zeta.getAll(Arrays.asList("k1", null, " ", "k1"), loader, GetPolicy.defaults());
 
-    verify(hotKeyCache).get(eq(List.of("k1")), any(Function.class), any(GetPolicy.class));
+    verify(hotKeyCache).getAll(eq(List.of("k1")), same(loader), eq(GetPolicy.defaults()));
+  }
+
+  /**
+   * The facade evaluates no TTL supplier: a batch of pure hits must keep the {@link GetPolicy} lazy
+   * contract, so the caller's loader and policy travel to the engine untouched and
+   * {@code ReadContext} rejects a negative supplier result at first use.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  void getAll_shouldNotEvaluateTheLazyTtlsBeforeTheEngine() {
+    when(hotKeyCache.getAll(anyList(), any(BatchCacheLoader.class), any(GetPolicy.class))).thenReturn(Map.of());
+    BatchCacheLoader<String, String> loader = keys -> Map.of();
+    AtomicInteger evaluations = new AtomicInteger();
+    GetPolicy negative = new GetPolicy(
+      () -> {
+        evaluations.incrementAndGet();
+        return 0L;
+      },
+      () -> {
+        evaluations.incrementAndGet();
+        return -2L;
+      },
+      StalePolicy.SOFT_REFRESH,
+      true,
+      false
+    );
+
+    zeta.getAll(List.of(), loader, negative);
+
+    verify(hotKeyCache).getAll(eq(List.of()), same(loader), same(negative));
+    assertThat(evaluations).as("the facade resolves no supplier; ReadContext owns the lazy validation").hasValue(0);
   }
 
   @Test
   @SuppressWarnings("unchecked")
-  void getAll_negativeTtl_shouldFailFastEvenForAnEmptyCollection() {
-    GetPolicy negative = new GetPolicy(() -> 0L, () -> -2L, StalePolicy.SOFT_REFRESH, true, false);
-
-    assertThatThrownBy(() -> zeta.getAll(List.of(), k -> "v", negative))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("softTtlMs");
-    verify(hotKeyCache, never()).get(anyList(), any(Function.class), any(GetPolicy.class));
-  }
-
-  @Test
-  @SuppressWarnings("unchecked")
-  void getAll_shouldResolveTheLazyTtlsExactlyOnce() {
-    when(hotKeyCache.get(anyList(), any(Function.class), any(GetPolicy.class))).thenReturn(Map.of());
+  void getAll_shouldPassTheCallersLazyPolicyThroughUntouched() {
+    when(hotKeyCache.getAll(anyList(), any(BatchCacheLoader.class), any(GetPolicy.class))).thenReturn(Map.of());
+    BatchCacheLoader<String, String> loader = keys -> Map.of("k1", "v", "k2", "v");
     AtomicInteger evaluations = new AtomicInteger();
     GetPolicy lazy = new GetPolicy(
       () -> {
@@ -250,9 +311,10 @@ class ZetaTest {
       false
     );
 
-    zeta.getAll(List.of("k1", "k2"), k -> "v", lazy);
+    zeta.getAll(List.of("k1", "k2"), loader, lazy);
 
-    assertThat(evaluations).hasValue(2);
+    verify(hotKeyCache).getAll(eq(List.of("k1", "k2")), same(loader), same(lazy));
+    assertThat(evaluations).as("the batch shares one lazy ReadContext inside the engine").hasValue(0);
   }
 
   @Test
@@ -289,28 +351,30 @@ class ZetaTest {
   }
 
   @Test
-  void put_shouldRejectNegativeHardTtlOtherThanTheInheritSentinel() {
+  void put_shouldRejectANegativeHardTtl() {
     assertThatThrownBy(() -> zeta.put("k", "v", PutPolicy.create(-2L, 0L, false))).isInstanceOf(
       IllegalArgumentException.class
     );
-    assertThatCode(() -> zeta.put("k", "v", PutPolicy.create(-1L, 0L, false))).doesNotThrowAnyException();
+    assertThatThrownBy(() -> zeta.put("k", "v", PutPolicy.create(-1L, 0L, false))).isInstanceOf(
+      IllegalArgumentException.class
+    );
   }
 
   @Test
   void put_shouldThrowInWorkerMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.put("k", "v", PutPolicy.defaults())).isInstanceOf(ZetaModeException.class);
   }
 
   @Test
   void putAll_empty_shouldStillThrowInWorkerMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.putAll(Map.of(), PutPolicy.defaults())).isInstanceOf(ZetaModeException.class);
   }
 
   @Test
   void refreshAll_empty_shouldStillThrowInWorkerMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.refreshAll(Map.of())).isInstanceOf(ZetaModeException.class);
   }
 
@@ -414,7 +478,7 @@ class ZetaTest {
     zeta.refreshAll(loaders);
 
     assertThat(loaders.entrySetCalls).as("one validation pass, one submission source").isEqualTo(1);
-    verify(hotKeyCache).refresh(eq("good"), any(Supplier.class), eq(false));
+    verify(hotKeyCache).refresh(eq("good"), any(Supplier.class), eq(false), any());
   }
 
   /** A map whose second traversal would expose an entry absent from the validated snapshot. */
@@ -448,7 +512,7 @@ class ZetaTest {
 
   @Test
   void unsafe_raw_shouldThrowInWorkerMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.unsafe().raw()).isInstanceOf(ZetaModeException.class);
   }
 
@@ -508,7 +572,7 @@ class ZetaTest {
   @Test
   void tagAll_empty_shouldStillCheckModeAndDeployment() {
     assertThatThrownBy(() -> zeta.tagAll(Map.of(), null)).isInstanceOf(NullPointerException.class);
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.tagAll(Map.of(), Zeta.TagMode.RECORD)).isInstanceOf(ZetaModeException.class);
   }
 
@@ -559,7 +623,7 @@ class ZetaTest {
 
   @Test
   void returnLocalTopNHotKeys_shouldReturnEmptyWhenDetectorNull() {
-    Zeta hk = new DefaultZeta(hotKeyCache, null, null, null, null, null);
+    Zeta hk = new DefaultZeta(hotKeyCache, null, null, null, null);
     assertThat(hk.detector().localTopKeys(5)).isEmpty();
   }
 
@@ -586,7 +650,7 @@ class ZetaTest {
 
   @Test
   void forgetDedup_emptyArray_shouldStillThrowInWorkerMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.unsafe().forgetDedup()).isInstanceOf(ZetaModeException.class);
   }
 
@@ -599,12 +663,15 @@ class ZetaTest {
 
   @Test
   void cacheMethods_shouldThrowInWorkerMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.get("k", () -> "v", GetPolicy.defaults())).isInstanceOf(
       ZetaModeException.class
     );
-    assertThatThrownBy(() -> workerOnly.detector().isLocalHotKey("k")).isInstanceOf(ZetaModeException.class);
+    assertThatThrownBy(() -> workerOnly.detector().isLocalHot("k")).isInstanceOf(ZetaModeException.class);
+    assertThatThrownBy(() -> workerOnly.warm()).isInstanceOf(ZetaModeException.class);
     assertThatThrownBy(() -> workerOnly.peek("k")).isInstanceOf(ZetaModeException.class);
+    assertThatThrownBy(() -> workerOnly.peekAll(List.of("k"))).isInstanceOf(ZetaModeException.class);
+    assertThatThrownBy(() -> workerOnly.peekEntries(List.of("k"))).isInstanceOf(ZetaModeException.class);
     assertThatThrownBy(() -> workerOnly.invalidate("k", null)).isInstanceOf(ZetaModeException.class);
     assertThatThrownBy(() -> workerOnly.put("k", "v", null)).isInstanceOf(ZetaModeException.class);
     assertThatThrownBy(() -> workerOnly.clearAll(InvalidatePolicy.defaults())).isInstanceOf(ZetaModeException.class);
@@ -623,7 +690,7 @@ class ZetaTest {
 
   @Test
   void stats_shouldThrowInWorkerMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(workerOnly::stats).isInstanceOf(ZetaModeException.class);
   }
 
@@ -632,13 +699,13 @@ class ZetaTest {
   @Test
   void refresh_shouldDefaultToLocalWithoutBroadcast() {
     zeta.refresh("k1", () -> "v");
-    verify(hotKeyCache).refresh(eq("k1"), any(Supplier.class), eq(false));
+    verify(hotKeyCache).refresh(eq("k1"), any(Supplier.class), eq(false), any());
   }
 
   @Test
   void refresh_synced_shouldBroadcast() {
     zeta.refresh("k1", () -> "v", true);
-    verify(hotKeyCache).refresh(eq("k1"), any(Supplier.class), eq(true));
+    verify(hotKeyCache).refresh(eq("k1"), any(Supplier.class), eq(true), any());
   }
 
   @Test
@@ -647,7 +714,7 @@ class ZetaTest {
 
     zeta.refresh("k1", loader);
 
-    verify(hotKeyCache).refresh(eq("k1"), same(loader), eq(false));
+    verify(hotKeyCache).refresh(eq("k1"), same(loader), eq(false), any());
   }
 
   @Test
@@ -656,12 +723,12 @@ class ZetaTest {
 
     zeta.refresh("k1", loader, true);
 
-    verify(hotKeyCache).refresh(eq("k1"), same(loader), eq(true));
+    verify(hotKeyCache).refresh(eq("k1"), same(loader), eq(true), any());
   }
 
   @Test
   void refresh_shouldThrowInWorkerMode() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.refresh("k", () -> "v")).isInstanceOf(ZetaModeException.class);
   }
 
@@ -669,7 +736,7 @@ class ZetaTest {
   void refresh_partialWiring_cacheStillServes() {
     // The cache engine owns its detector by construction, so a facade wired
     // with a cache but no detector reference still serves the whole data plane.
-    Zeta partial = new DefaultZeta(hotKeyCache, null, null, null, null, null);
+    Zeta partial = new DefaultZeta(hotKeyCache, null, null, null, null);
     assertThat(partial.isCacheAvailable()).isTrue();
     when(hotKeyCache.peek("k")).thenReturn("v");
     String peeked = partial.peek("k");
@@ -680,15 +747,15 @@ class ZetaTest {
   @Test
   void refreshAll_shouldRefreshEachKey() {
     zeta.refreshAll(Map.of("k1", (Supplier<?>) () -> "v1", "k2", (Supplier<?>) () -> "v2"));
-    verify(hotKeyCache, times(2)).refresh(anyString(), any(Supplier.class), eq(false));
+    verify(hotKeyCache, times(2)).refresh(anyString(), any(Supplier.class), eq(false), any());
   }
 
   @Test
   void refreshAll_sync_shouldBroadcastEachKey() {
     zeta.refreshAll(Map.of("k1", (Supplier<?>) () -> "v1", "k2", (Supplier<?>) () -> "v2"), true);
 
-    verify(hotKeyCache).refresh(eq("k1"), any(Supplier.class), eq(true));
-    verify(hotKeyCache).refresh(eq("k2"), any(Supplier.class), eq(true));
+    verify(hotKeyCache).refresh(eq("k1"), any(Supplier.class), eq(true), any());
+    verify(hotKeyCache).refresh(eq("k2"), any(Supplier.class), eq(true), any());
   }
 
   @Test
@@ -700,13 +767,12 @@ class ZetaTest {
         throw new AssertionError("a single-entry refresh must not enter the fan-out");
       },
       null,
-      null,
       null
     );
 
     facade.refreshAll(Map.of("only", (Supplier<?>) () -> "v"));
 
-    verify(hotKeyCache).refresh(eq("only"), any(Supplier.class), eq(false));
+    verify(hotKeyCache).refresh(eq("only"), any(Supplier.class), eq(false), any());
   }
 
   @Test
@@ -718,7 +784,7 @@ class ZetaTest {
       return null;
     })
       .when(hotKeyCache)
-      .refresh(anyString(), any(Supplier.class), anyBoolean());
+      .refresh(anyString(), any(Supplier.class), anyBoolean(), any());
     AtomicInteger submissions = new AtomicInteger();
     DefaultZeta facade = new DefaultZeta(
       hotKeyCache,
@@ -733,7 +799,6 @@ class ZetaTest {
         }
       },
       null,
-      null,
       null
     );
 
@@ -741,6 +806,28 @@ class ZetaTest {
       .isInstanceOf(AssertionError.class)
       .hasMessage("submission failed");
     assertThat(refreshed).as("the accepted task completed before refreshAll returned").isTrue();
+  }
+
+  @Test
+  void refreshAll_errorIsPromotedOverEarlierRuntimeException() {
+    IllegalStateException runtime = new IllegalStateException("first failure");
+    AssertionError fatal = new AssertionError("fatal failure");
+    doAnswer(invocation -> {
+      if ("k1".equals(invocation.getArgument(0))) {
+        throw runtime;
+      }
+      throw fatal;
+    })
+      .when(hotKeyCache)
+      .refresh(anyString(), any(Supplier.class), anyBoolean(), any());
+    DefaultZeta facade = new DefaultZeta(hotKeyCache, appDetector, Runnable::run, null, null);
+    Map<String, Supplier<?>> loaders = new LinkedHashMap<>();
+    loaders.put("k1", () -> "v1");
+    loaders.put("k2", () -> "v2");
+
+    assertThatThrownBy(() -> facade.refreshAll(loaders))
+      .isSameAs(fatal)
+      .satisfies(error -> assertThat(error.getSuppressed()).containsExactly(runtime));
   }
 
   // ── Parameter validation ──
@@ -754,7 +841,14 @@ class ZetaTest {
 
   @Test
   void getAll_shouldRejectNullKeys() {
-    assertThatThrownBy(() -> zeta.getAll((Collection<String>) null, k -> "v", GetPolicy.defaults())).isInstanceOf(
+    assertThatThrownBy(() ->
+      zeta.getAll((Collection<String>) null, keys -> Map.of(), GetPolicy.defaults())
+    ).isInstanceOf(NullPointerException.class);
+  }
+
+  @Test
+  void getAll_shouldRejectNullLoader() {
+    assertThatThrownBy(() -> zeta.getAll(List.of("k"), null, GetPolicy.defaults())).isInstanceOf(
       NullPointerException.class
     );
   }
@@ -785,8 +879,20 @@ class ZetaTest {
   }
 
   @Test
-  void isLocalHotKey_shouldRejectNullKey() {
-    assertThatThrownBy(() -> zeta.detector().isLocalHotKey(null)).isInstanceOf(IllegalArgumentException.class);
+  void peekAllAndPeekEntries_shouldRejectNullCollection() {
+    assertThatThrownBy(() -> zeta.peekAll(null)).isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> zeta.peekEntries(null)).isInstanceOf(NullPointerException.class);
+  }
+
+  @Test
+  void clearPrefix_shouldRejectNullAndBlankPrefix() {
+    assertThatThrownBy(() -> zeta.clearPrefix(null)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> zeta.clearPrefix("  ")).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void isLocalHot_shouldRejectNullKey() {
+    assertThatThrownBy(() -> zeta.detector().isLocalHot(null)).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
@@ -808,7 +914,7 @@ class ZetaTest {
 
   @Test
   void workerMode_shouldStillRejectNullKey() {
-    Zeta workerOnly = new DefaultZeta(null, null, null, null, null, null);
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
     assertThatThrownBy(() -> workerOnly.get(null, () -> "v", GetPolicy.defaults())).isInstanceOf(
       IllegalArgumentException.class
     );

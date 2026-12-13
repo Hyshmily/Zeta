@@ -15,19 +15,18 @@
  */
 package io.github.hyshmily.zeta.heat;
 
-import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.EntryView;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.policy.HeatTrigger;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
-import io.github.hyshmily.zeta.policy.ResolvedNamespacePolicy;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyView;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.scheduler.WarmSignal;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.util.Internal;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
 import org.jspecify.annotations.Nullable;
@@ -72,7 +71,7 @@ public interface HotKeyContextFactory {
    *
    * @param cache         the L1 engine
    * @param heatView      the heat query
-   * @param policies      the namespace policy registry
+   * @param policies      the key policy registry
    * @param warmScheduler the local renewal scheduler, or {@code null} when warming is unavailable
    * @param ttlPolicy     the shared TTL arithmetic for expiry judgments
    * @return the bound factory
@@ -80,7 +79,7 @@ public interface HotKeyContextFactory {
   static HotKeyContextFactory of(
     HotKeyCache cache,
     HeatView heatView,
-    NamespacePolicyRegistry policies,
+    KeyPolicyRegistry policies,
     @Nullable WarmScheduler warmScheduler,
     TtlPolicy ttlPolicy
   ) {
@@ -115,7 +114,7 @@ record DefaultContext(
   boolean fromSnapshot,
   HotKeyCache cache,
   HeatView heatView,
-  NamespacePolicyRegistry policies,
+  KeyPolicyRegistry policies,
   @Nullable WarmScheduler warmScheduler,
   TtlPolicy ttlPolicy
 ) implements HotKeyContext {
@@ -132,44 +131,12 @@ record DefaultContext(
   /**
    * {@inheritDoc}
    *
-   * <p>Decoded through {@link CacheKeysPolicy#keyBodyOf(String)}, the one owner of the delimiter
-   * arithmetic: a TYPED and a PLAIN encoding of the same key answer the same body.
-   */
-  @Override
-  public String rawKey() {
-    return CacheKeysPolicy.keyBodyOf(key());
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Frozen with the decision, so a context a handler retained keeps answering for it.
-   */
-  @Override
-  public boolean newlyHot() {
-    return newlyHot;
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Decoded through {@link CacheKeysPolicy#logicalNamespaceOf(String)}, so a TYPED and a PLAIN
-   * encoding of the same namespace answer the same name.
-   */
-  @Override
-  public @Nullable String namespace() {
-    return CacheKeysPolicy.logicalNamespaceOf(key());
-  }
-
-  /**
-   * {@inheritDoc}
-   *
    * <p>One clock sample drives the snapshot and both expiry judgments, and the read is quiet: a
    * handler's probe never counts as an access or reaches the frequency sketch.
    */
   @Override
   public @Nullable EntryView entry() {
-    return EntryView.snapshot(cache.table(), key(), ttlPolicy);
+    return ttlPolicy.snapshot(cache.table(), key());
   }
 
   /**
@@ -180,7 +147,18 @@ record DefaultContext(
    */
   @Override
   public boolean hasLiveEntry() {
-    return liveResident(key()) != null;
+    return cache.hasLiveEntry(key());
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Delegates to the engine, the one owner of "is a renewal armed": a context that repeated the
+   * scheduler lookup would answer a second copy of the same rule.
+   */
+  @Override
+  public boolean isKeepWarmArmed() {
+    return cache.isKeepWarmArmed(key());
   }
 
   /**
@@ -207,145 +185,70 @@ record DefaultContext(
   /**
    * {@inheritDoc}
    *
-   * <p>A deployment without a scheduler answers {@code false} without touching the key.
+   * <p>One resolution of the key's policy, projected into the loader-free public record with both
+   * trigger source layers and the live global warm switch.
    */
   @Override
-  public boolean isKeepWarmArmed() {
-    WarmScheduler scheduler = warmScheduler;
-    return scheduler != null && scheduler.isArmed(key());
+  public KeyPolicyView policy() {
+    return policies.view(key());
   }
 
   /**
    * {@inheritDoc}
    *
-   * <p>One resolution of the key's namespace policy, projected into the public record: no loader
-   * handle, no internal source fields, no allocation per query beyond the record itself.
-   */
-  @Override
-  public Policy policy() {
-    ResolvedNamespacePolicy resolved = policies.resolve(key());
-    return new Policy(
-      resolved.ttl(),
-      resolved.prewarm(),
-      resolved.keepWarm(),
-      resolved.loader() != null,
-      policies.isWarmEnabled()
-    );
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>The gates run cheapest-first and in policy order: the global switch, the loader, the trigger,
-   * the TTL contract, then the resident probe. A namespace with {@code prewarm = OFF} therefore never
-   * reads the table at all.
+   * <p>The gates live in {@link WarmGate}, shared with {@code Zeta.Warm}: the decision dispatcher
+   * consults the key's prewarm trigger, whereas a direct facade call does not.
    */
   @Override
   public CompletionStage<WarmOutcome> prewarm() {
-    if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.stage();
-    }
-    String key = key();
-    ResolvedNamespacePolicy policy = policies.resolve(key);
-    CacheLoader<String, ?> loader = policy.loader();
-    if (loader == null) {
-      return WarmOutcome.NO_LOADER.stage();
-    }
-    if (policy.prewarm() == HeatTrigger.OFF) {
-      return WarmOutcome.TRIGGER_REJECTED.stage();
-    }
-    if (!policy.ttl().prewarmable()) {
-      return WarmOutcome.DYNAMIC_TTL.stage();
-    }
-    if (liveResident(key) != null) {
-      return WarmOutcome.ALREADY_RESIDENT.stage();
-    }
-    if (!heatView.matches(policy.prewarm(), key)) {
-      return WarmOutcome.TRIGGER_REJECTED.stage();
-    }
-    return warm(key, loader, policy.ttl().hardTtlMs(), policy.ttl().softTtlMs());
+    return WarmGate.prewarm(key(), policies, cache, heatView);
   }
 
   /**
    * {@inheritDoc}
    *
-   * <p>The residency read is a quiet pre-check; {@code warmAsync} re-checks it before starting the
-   * load and reports what is resident when the load settles. The namespace's prewarm trigger is
-   * never consulted.
+   * <p>The key's prewarm trigger is not consulted; the remaining gates live in {@link WarmGate}.
    */
   @Override
   public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader) {
     Objects.requireNonNull(loader, "loader");
-    if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.stage();
-    }
-    String key = key();
-    ResolvedNamespacePolicy policy = policies.resolve(key);
-    if (!policy.ttl().prewarmable()) {
-      return WarmOutcome.DYNAMIC_TTL.stage();
-    }
-    if (liveResident(key) != null) {
-      return WarmOutcome.ALREADY_RESIDENT.stage();
-    }
-    return warm(key, loader, policy.ttl().hardTtlMs(), policy.ttl().softTtlMs());
+    return WarmGate.prewarm(key(), loader, policies, cache);
   }
 
   /**
    * {@inheritDoc}
    *
-   * <p>Explicit TTLs are the caller's declaration, so the namespace's dynamic-TTL marker is not
-   * consulted: that marker exists because a <em>derived</em> lifetime cannot be guessed, and this
-   * call does not guess one. The durations are validated here, before the load is submitted: an
-   * unresolved {@code 0}/{@code -1} hard TTL or a negative soft TTL fails without spending a
-   * source query.
+   * <p>Both durations are validated before the load is submitted, via {@link WarmGate}.
    */
   @Override
-  public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, long hardTtlMs, long softTtlMs) {
+  public CompletionStage<WarmOutcome> prewarm(
+    CacheLoader<String, ?> loader,
+    Duration hardTtl,
+    @Nullable Duration softTtl
+  ) {
     Objects.requireNonNull(loader, "loader");
-    CacheEntry.requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
-    CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
-    if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.stage();
-    }
-    String key = key();
-    if (liveResident(key) != null) {
-      return WarmOutcome.ALREADY_RESIDENT.stage();
-    }
-    return warm(key, loader, hardTtlMs, softTtlMs);
+    return WarmGate.prewarm(key(), loader, hardTtl, softTtl, policies, cache);
   }
 
   /**
    * {@inheritDoc}
    *
-   * <p>No trigger check: the caller asked for a renewal of a resident entry, and the renewal spends
-   * the same budget any other background load does.
+   * <p>Delegates to {@link WarmGate#renew(String, KeyPolicyRegistry, HotKeyCache)}.
    */
   @Override
   public CompletionStage<WarmOutcome> renew() {
-    if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.stage();
-    }
-    String key = key();
-    CacheLoader<String, ?> loader = policies.resolve(key).loader();
-    if (loader == null) {
-      return WarmOutcome.NO_LOADER.stage();
-    }
-    return renew(key, loader);
+    return WarmGate.renew(key(), policies, cache);
   }
 
   /**
    * {@inheritDoc}
    *
-   * <p>A caller-supplied loader replaces the namespace's, so only the global switch and residency
-   * gate it.
+   * <p>Delegates to {@link WarmGate#renew(String, CacheLoader, KeyPolicyRegistry, HotKeyCache)}.
    */
   @Override
   public CompletionStage<WarmOutcome> renew(CacheLoader<String, ?> loader) {
     Objects.requireNonNull(loader, "loader");
-    if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.stage();
-    }
-    return renew(key(), loader);
+    return WarmGate.renew(key(), loader, policies, cache);
   }
 
   /**
@@ -386,36 +289,5 @@ record DefaultContext(
   private @Nullable CacheEntry liveResident(String key) {
     CacheEntry resident = cache.table().policy().getIfPresentQuietly(key);
     return ttlPolicy.isLive(resident) ? resident : null;
-  }
-
-  /**
-   * Submits one prewarm for the frozen decision's key and maps a refusal into the outcome
-   * vocabulary. The key comes from the decision, so this helper cannot warm a key other than the one
-   * the context describes.
-   */
-  private CompletionStage<WarmOutcome> warm(
-    String key,
-    CacheLoader<String, ?> loader,
-    long hardTtlMs,
-    long softTtlMs
-  ) {
-    return cache.warmAsync(key, objectLoader(loader), hardTtlMs, softTtlMs);
-  }
-
-  /** Submits one renewal for the frozen decision's key. */
-  private CompletionStage<WarmOutcome> renew(String key, CacheLoader<String, ?> loader) {
-    if (liveResident(key) == null) {
-      return WarmOutcome.ABSENT_OR_EXPIRED.stage();
-    }
-    return cache.renewAsync(key, objectLoader(loader));
-  }
-
-  /**
-   * Narrows a loader to the {@code Object} the cache stores. The cast does not change what the
-   * loader produces; it only aligns the type parameter with the L1 table's value type.
-   */
-  @SuppressWarnings("unchecked")
-  private static CacheLoader<String, Object> objectLoader(CacheLoader<String, ?> loader) {
-    return (CacheLoader<String, Object>) loader;
   }
 }

@@ -165,13 +165,13 @@
     {
       "name": "zeta.local.hard-ttl-ms",
       "type": "java.lang.Long",
-      "description": "Hard TTL in milliseconds for normal keys. 0 and -1 mean the built-in default (300000); Long.MAX_VALUE means permanent (no hard expiry).",
+      "description": "Hard TTL in milliseconds for cached entries. 0 falls back to the built-in default (300000); positive values are bounded by 2147483647000 ms; negative values fail binding; Long.MAX_VALUE means permanent (no hard expiry).",
       "defaultValue": 300000
     },
     {
       "name": "zeta.local.soft-ttl-ms",
       "type": "java.lang.Long",
-      "description": "Soft TTL in milliseconds. 0 and -1 disable background refresh (the default); Long.MAX_VALUE never goes stale.",
+      "description": "Soft TTL in milliseconds. 0 and -1 disable background refresh (the default); positive values are bounded by 2147483647000 ms; Long.MAX_VALUE never goes stale.",
       "defaultValue": 0
     },
     {
@@ -179,17 +179,6 @@
       "type": "java.lang.Double",
       "description": "One-sided jitter ratio (0.0-1.0) applied to TTLs; 0.05 means up to 5% earlier, never later.",
       "defaultValue": 0.05
-    },
-    {
-      "name": "zeta.local.key-format",
-      "type": "io.github.hyshmily.zeta.policy.KeyFormat",
-      "description": "Physical key format for namespaces without a per-namespace override: TYPED (type-tagged, collision-safe) or PLAIN (namespace:value).",
-      "defaultValue": "TYPED"
-    },
-    {
-      "name": "zeta.local.key-formats",
-      "type": "java.util.Map<java.lang.String,io.github.hyshmily.zeta.policy.KeyFormat>",
-      "description": "Per-namespace physical key format overrides, keyed by logical cache name. This is the only place a namespace's format is declared."
     },
     {
       "name": "zeta.local.warm.enabled",
@@ -212,13 +201,13 @@
     {
       "name": "zeta.local.warm.prewarm.trigger",
       "type": "io.github.hyshmily.zeta.policy.HeatTrigger",
-      "description": "Which heat signal may prewarm a missing entry. A namespace must opt in; registering a loader does not enable prewarm.",
+      "description": "Which heat signal may prewarm a missing entry. A pattern must opt in; registering a loader does not enable prewarm.",
       "defaultValue": "OFF"
     },
     {
       "name": "zeta.local.warm.keep-warm.trigger",
       "type": "io.github.hyshmily.zeta.policy.HeatTrigger",
-      "description": "Renewal trigger. Independent of the soft TTL; a namespace must opt in.",
+      "description": "Renewal trigger. Independent of the soft TTL; a pattern must opt in.",
       "defaultValue": "OFF"
     },
     {
@@ -242,7 +231,7 @@
     {
       "name": "zeta.local.warm.overrides",
       "type": "java.util.Map<java.lang.String,io.github.hyshmily.zeta.autoconfigure.ZetaProperties$Warm$TriggerOverride>",
-      "description": "Operator trigger overrides keyed by bare namespace (an annotation cache name or a programmatic key prefix). Only a trigger can be overridden, never a TTL or a loader. Naming a namespace that is not registered fails startup."
+      "description": "Operator trigger overrides keyed by key pattern ('users:*' or an exact key). Only a trigger can be overridden, never a TTL or a loader; a pattern declared via ZetaWarmConfigurer or @ZetaCached(warmPattern = ...) or covered by a wider prefix inherits its policy, and startup fails when nothing covers the pattern and no fallbackLoader exists or when an enabled pattern has no loader."
     },
     {
       "name": "zeta.local.refresh-max-pools",
@@ -420,7 +409,7 @@
     {
       "name": "zeta.local.circuit-breaker.max-prefixes",
       "type": "java.lang.Integer",
-      "description": "Maximum live per-prefix circuit-breaker shards. An annotated key shards on the cache namespace before the U+0000 namespace delimiter; a programmatic key on the segment before the first ':'; a key with neither shares one bucket. Bounds memory when the key space is unbounded (Window TinyLFU size eviction plus 30-minute access expiry); one sick datasource trips only its own shard.",
+      "description": "Maximum live per-pattern circuit-breaker shards. A key shards under the key pattern its policy resolves to (the exact key, else the longest matching prefix); a key no pattern governs shares one bucket. Bounds memory when the key space is unbounded (Window TinyLFU size eviction plus 30-minute access expiry); one sick datasource trips only its own shard.",
       "defaultValue": 64
     },
     {

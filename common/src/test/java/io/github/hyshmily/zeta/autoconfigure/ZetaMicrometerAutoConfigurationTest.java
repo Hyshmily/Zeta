@@ -40,7 +40,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.Semaphore;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
@@ -227,7 +226,7 @@ class ZetaMicrometerAutoConfigurationTest {
     assertCounterValue("zeta.sync.invalidate.dropped.total", 4.0);
     assertGaugeValue("zeta.stall.source.degraded.stopped", 0.0);
     assertCounterValue("zeta.stall.source.degraded.timeouts.total", 0.0);
-    // Removed duplicates/derivations must not come back.
+    // Derived or duplicate meters are not registered.
     assertThat(registry.find("zeta.expelled.queue.remaining").gauge()).isNull();
     assertThat(registry.find("zeta.reporter.queue.expired.total").gauge()).isNull();
     assertThat(registry.find("zeta.sync.dedup.size").gauge()).isNull();
@@ -292,7 +291,7 @@ class ZetaMicrometerAutoConfigurationTest {
   }
 
   /**
-   * Verifies that the custom MeterBinder gracefully handles a null refresh limiter from BackgroundRefresherImpl.
+   * Verifies that the custom MeterBinder registers the available refresh permits gauge even when zero.
    */
   @Test
   void customMeterBinder_gaugeFollowsTheLimiter() {

@@ -151,7 +151,9 @@ public class ZetaMicrometerAutoConfiguration {
    *   <tr><td>{@code zeta.expire.refresh.available}</td><td>Available refresh limiter permits</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.version.clock.skew}</td><td>Observed clock lead of the data-stamp clock, in milliseconds</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.worker.alive}</td><td>Whether the heartbeat view passes the cluster gate</td><td>&mdash;</td></tr>
+   *   <tr><td>{@code zeta.sync.invalidate.dropped.total}</td><td>INVALIDATE-family messages that failed to publish on the send path</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.sync.send.failed.total}</td><td>Cumulative sync-plane publish failures (transport errors)</td><td>&mdash;</td></tr>
+   *   <tr><td>{@code zeta.sync.dispatch.rejected.total}</td><td>Sync messages the ordered dispatcher refused (re-applied by the no-hook fallback)</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.sync.nodeid.collision.total}</td><td>Inbound messages from a peer sharing this node's dataVersion node id</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.worker.decision.cool.rejected.total}</td><td>COOL decisions the ordered dispatcher refused (re-applied inline)</td><td>&mdash;</td></tr>
    *   <tr><td>{@code zeta.worker.decision.epoch.regress.skip.total}</td><td>Decisions skipped for a same-nodeId epoch rollback</td><td>&mdash;</td></tr>
@@ -269,7 +271,9 @@ public class ZetaMicrometerAutoConfiguration {
     String tagKey,
     String tagValue
   ) {
-    Gauge.builder(name, target, t -> (double) value.applyAsLong(t)).tag(tagKey, tagValue).register(registry);
+    Gauge.builder(name, target, t -> (double) value.applyAsLong(t))
+      .tag(tagKey, tagValue)
+      .register(registry);
   }
 
   /**
@@ -363,7 +367,12 @@ public class ZetaMicrometerAutoConfiguration {
       dispatcherStat(r, -1L, KeyReporter.DispatcherStats::depth)
     );
     reporterCounter("zeta.reporter.queue.dropped.total", reporter, registry, KeyReporter.DispatcherStats::dropped);
-    reporterCounter("zeta.reporter.publish.failed.total", reporter, registry, KeyReporter.DispatcherStats::publishFailed);
+    reporterCounter(
+      "zeta.reporter.publish.failed.total",
+      reporter,
+      registry,
+      KeyReporter.DispatcherStats::publishFailed
+    );
     // The two expiry causes select different actions: a dead target means topology/health,
     // a stale batch means backpressure. Their sum is not exposed — it can never disagree.
     reporterCounter(
@@ -420,14 +429,15 @@ public class ZetaMicrometerAutoConfiguration {
    * series are registered: the report path's backlog and drop counts are
    * already {@code zeta.reporter.queue.*}, and "no Worker alive" is already
    * {@code zeta.worker.alive} — re-registering them under {@code zeta.stall}
-   * gave a dashboard three names for one number.
+   * would give a dashboard three names for one number.
    *
    * <table>
    *   <tr><th>Metric name</th><th>Meaning</th><th>Source</th></tr>
    *   <tr><td>{@code zeta.stall.broadcast.storm.stopped.total}</td><td>Refresh broadcasts lost to
-   *       transport send failures or a saturated send executor</td><td>BroadcastBuffer</td></tr>
+   *       publisher failures, entry-cap saturation, or send-executor rejections</td><td>BroadcastBuffer</td></tr>
    *   <tr><td>{@code zeta.sync.invalidate.dropped.total}</td><td>INVALIDATE-family messages
-   *       dropped because the send executor refused them (counted per message)</td><td>BroadcastBuffer</td></tr>
+   *       that failed to publish on the send path (publisher returned {@code false} or threw;
+   *       send-executor saturation falls back to the caller thread; counted per message)</td><td>BroadcastBuffer</td></tr>
    *   <tr><td>{@code zeta.stall.source.degraded.stopped}</td><td>1 while the circuit breaker is
    *       open (loads fast-fail; reads degrade to stale values)</td><td>SingleFlight</td></tr>
    *   <tr><td>{@code zeta.stall.source.degraded.timeouts.total}</td><td>Cumulative dedup loads

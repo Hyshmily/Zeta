@@ -20,7 +20,6 @@ import static io.github.hyshmily.zeta.util.TimeSource.monotonicMillis;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
-import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
@@ -36,8 +35,9 @@ import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry.WarmLoaderBinder;
+import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.WarmLoaderBinder;
 import io.github.hyshmily.zeta.policy.ZetaWarmConfigurer;
 import io.github.hyshmily.zeta.reporting.CadenceTunable;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
@@ -55,6 +55,7 @@ import java.util.concurrent.*;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NonNull;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -248,22 +249,25 @@ public class ZetaAutoConfiguration {
   /**
    * Create the per-prefix circuit-breaker registry protecting remote cache-load calls.
    *
-   * <p>One sick datasource trips only its own prefix shard — a global breaker
-   * would silence every key when a single source fails. Shards share one slide
-   * thread and the live breaker settings.
+   * <p>One sick datasource trips only its own prefix shard — a global breaker would silence every
+   * key when a single source fails. Shards advance their windows from the shared clock without a
+   * dedicated thread and read the live breaker settings.
    *
-   * <p>Registered as a Spring-managed {@link AutoCloseable} bean — the container infers
-   * {@code close()} as its destroy method, so every shard and the shared slide
-   * scheduler are shut down on context shutdown and hot-restart (new classloader)
-   * scenarios do not leak threads or breaker instances.
+   * <p>Registered with {@code destroyMethod = "close"} so context shutdown marks the registry
+   * closed and releases its shard map.
    *
    * @param properties the HotKey configuration properties (never {@code null})
+   * @param policies   the key policy registry whose longest-prefix rule decides the shards
    * @return a new breaker registry
    */
   @Bean(destroyMethod = "close")
   @ConditionalOnMissingBean(CircuitBreakerRegistry.class)
-  public CircuitBreakerRegistry circuitBreakerRegistry(ZetaProperties properties) {
-    return new CircuitBreakerRegistry(properties.getCircuitBreaker(), properties.getCircuitBreaker().getMaxPrefixes());
+  public CircuitBreakerRegistry circuitBreakerRegistry(ZetaProperties properties, KeyPolicyRegistry policies) {
+    return new CircuitBreakerRegistry(
+      properties.getCircuitBreaker(),
+      properties.getCircuitBreaker().getMaxPrefixes(),
+      policies
+    );
   }
 
   /**
@@ -301,39 +305,26 @@ public class ZetaAutoConfiguration {
   }
 
   /**
-   * Create the per-namespace TTL and warming policy registry.
+   * Create the per-pattern TTL and warming policy registry.
    *
-   * <p>The annotation layer registers each resolved method's baselines and heat triggers here;
-   * the prewarm and keep-warm paths read them back. TTLs stay single-owned by the declaration
-   * layers, and a namespace whose methods disagree becomes non-prewarmable rather than guessing.
+   * <p>{@code ZetaWarmConfigurer}s and the operator's {@code zeta.local.warm.overrides} register
+   * here; the prewarm and keep-warm paths read the frozen snapshot back, and the circuit breaker
+   * shards by the same longest-prefix rule. The lifetime and the loader have one owner — the
+   * programmatic registration — while the two triggers also accept a YAML override.
    *
-   * @param properties             the HotKey configuration properties (never {@code null})
-   * @param keys                   the configured key formats (never {@code null})
-   * @param clusterLoaderProvider  the optional deployment-wide warmable loader
+   * @param properties            the HotKey configuration properties (never {@code null})
+   * @param clusterLoaderProvider the optional deployment-wide warmable loader
    * @return a new policy registry
    */
   @Bean
   @ConditionalOnMissingBean
-  public NamespacePolicyRegistry namespacePolicyRegistry(
+  public KeyPolicyRegistry keyPolicyRegistry(
     ZetaProperties properties,
-    NamespaceKeys keys,
     ObjectProvider<CacheLoader<String, Object>> clusterLoaderProvider
   ) {
-    return new NamespacePolicyRegistry(properties, keys, clusterLoaderProvider.getIfAvailable());
-  }
-
-  /**
-   * Create the namespace format registry from configuration. It owns only each namespace's key
-   * format; loaders and triggers stay in the warm registry, so a plan can be built while a bean is
-   * proxied without instantiating a user configurer.
-   *
-   * @param properties the HotKey configuration properties (never {@code null})
-   * @return a new format registry
-   */
-  @Bean
-  @ConditionalOnMissingBean
-  public NamespaceKeys namespaceKeys(ZetaProperties properties) {
-    return new NamespaceKeys(properties.getKeyFormat(), properties.getKeyFormats());
+    // Deferred: the loader bean may depend on the cache engine, and resolving it here would close
+    // a cycle through this registry.
+    return KeyPolicyRegistry.withDeferredLoader(properties, clusterLoaderProvider);
   }
 
   /**
@@ -448,7 +439,7 @@ public class ZetaAutoConfiguration {
    *
    * <p>A reload's {@code orTimeout} fires on the JDK's single, JVM-global delayer thread, and
    * completing the future there would run the settlement — a cache bin lock, a breaker update, a log
-   * write, a scheduler re-arm, the caller's own callbacks — on it. One slow settlement then froze
+   * write, a scheduler re-arm, the caller's own callbacks — on it. One slow settlement would freeze
    * every timeout in the process. This pool takes that publication instead.
    *
    * <p>Deliberately <b>not</b> the load pool: the settlements that matter most are the ones for loads
@@ -496,10 +487,10 @@ public class ZetaAutoConfiguration {
    * Create the executor for blocking peer REFRESH loads.
    *
    * <p>A peer REFRESH is background work triggered by another instance, not by a local caller.
-   * Sharing the interruptible load pool for the <em>task body</em> let a REFRESH burst park the
-   * read-miss SingleFlight loads and the local renewal behind it. The pool is bounded and aborts on
-   * saturation; the sync context turns that rejection into a versioned local invalidation instead of
-   * blocking the dispatcher. Its concurrency reuses the refresh limiter's bound.
+   * Sharing the interruptible load pool for the <em>task body</em> would let a REFRESH burst park
+   * the read-miss SingleFlight loads and the local renewal behind it. The pool is bounded and aborts
+   * on saturation; the sync context turns that rejection into a versioned local invalidation instead
+   * of blocking the dispatcher. Its concurrency reuses the refresh limiter's bound.
    *
    * <p>The source call inside that body does not run here: it goes through the
    * {@link BackgroundReloader}, which bounds it and settles it on the load pool, so a wedged source
@@ -527,12 +518,11 @@ public class ZetaAutoConfiguration {
   /**
    * Create the executor used to hand buffered peer broadcasts to the sync sink.
    *
-   * <p><b>Why (design decisions: buffering and ordering).</b> {@link BroadcastBuffer} documents that production
-   * wiring must supply a send executor; passing {@code null} made every deferred
-   * REFRESH send run on the submitting thread — which, for a transactional
-   * {@code putThrough}, is the transaction-commit thread. A slow peer then
-   * stalled commit. Buffered sends are network I/O with their own failure mode
-   * and must not share a pool with cache writes or loads.
+   * <p><b>Why (design decisions: buffering and ordering).</b> {@link BroadcastBuffer} documents that
+   * production wiring must supply a send executor; passing {@code null} runs every deferred REFRESH
+   * send on the submitting thread — which, for a transactional {@code putThrough}, is the
+   * transaction-commit thread — where a slow peer stalls commit. Buffered sends are network I/O with
+   * their own failure mode and must not share a pool with cache writes or loads.
    *
    * <p>Shutdown drains for a bounded window before forcing the pool down, so a
    * broadcast submitted after a committed transaction is not discarded by an
@@ -576,8 +566,7 @@ public class ZetaAutoConfiguration {
    *       interrupt the caller's own thread on a slow data source;</li>
    *   <li>the send pool submits from the commit thread (deferred broadcasts) and
    *       from the business thread (invalidations), so a saturated transport would
-   *       stall transaction commit — the exact failure design decisions: buffering and ordering exists to
-   *       prevent.</li>
+   *       stall transaction commit (design decisions: buffering and ordering).</li>
    * </ul>
    *
    * <p>Both therefore ignore the setting and always abort; a configuration that
@@ -716,14 +705,14 @@ public class ZetaAutoConfiguration {
   }
 
   /**
-   * Create the local hard-renewal scheduler. {@link WarmRegistryFinalizer} installs its signals
+   * Create the local hard-renewal scheduler. {@link #warmRegistryFinalizer} installs its signals
    * after every singleton exists and the registry is frozen, so replacing or omitting this bean
    * leaves the other components untouched.
    *
    * @param hotLocalCache   the L1 table
    * @param hotKeyCache     the L1 engine, used to spend a local-admission prewarm
    * @param heatView        the heat query
-   * @param policies        the namespace policy registry
+   * @param policies        the key policy registry
    * @param refresher       the shared refresh executor
    * @param hotKeyScheduler the shared scheduler
    * @param stampClock      the data-stamp clock
@@ -738,7 +727,7 @@ public class ZetaAutoConfiguration {
     @Qualifier("hotLocalCache") Cache<String, CacheEntry> hotLocalCache,
     HotKeyCache hotKeyCache,
     HeatView heatView,
-    NamespacePolicyRegistry policies,
+    KeyPolicyRegistry policies,
     BackgroundRefresher refresher,
     @Qualifier("hotKeyScheduler") ScheduledExecutorService hotKeyScheduler,
     StampClock stampClock,
@@ -759,30 +748,33 @@ public class ZetaAutoConfiguration {
   }
 
   /**
-   * Collect every warming declaration after all singletons exist, freeze the registry, and then
-   * attach the renewal scheduler.
+   * Runs the single warm startup sequence after every singleton exists:
+   * configurers → loaders → validate → freeze → attach the renewal scheduler.
+   *
+   * <p>The order is the contract. A configurer registers through {@code WarmRegistry}, a
+   * {@link WarmLoaderBinder} binds the annotated methods that need a bean instance, validation
+   * rejects an active trigger without a loader, freeze publishes the immutable snapshot, and only
+   * then may {@link KeepWarm} receive a signal. Attaching earlier would let the scheduler observe a
+   * registry that is still being written or about to fail startup.
    *
    * <p>It lives here, in the app-side configuration, rather than in the annotation module, so a
-   * programmatic deployment without Spring AOP still runs its {@link ZetaWarmConfigurer} beans and
-   * the same validation and freeze. The scheduler is injected rather than provided as a separate
-   * lifecycle bean: two unordered {@link org.springframework.beans.factory.SmartInitializingSingleton}s
-   * would let the scheduler observe the registry before it was frozen.
+   * programmatic deployment without Spring AOP runs the same validation and freeze. The scheduler is
+   * injected rather than wired from a second lifecycle bean because two unordered
+   * {@link SmartInitializingSingleton}s could let the scheduler read an unfrozen registry.
    *
-   * @param policies      the namespace warming registry
-   * @param keys          the plan-time key-format registry
-   * @param configurers   the user configurers
-   * @param binders       the annotation layer's warm-spec binders, when that layer is present
-   * @param hotKeyCache   the L1 engine
-   * @param accessCounter the shared read counter
+   * @param policies       the key policy registry
+   * @param configurers    the user configurers
+   * @param binders        the annotation layer's warm-loaders, when that layer is present
+   * @param hotKeyCache    the L1 engine
+   * @param accessCounter  the shared read counter
    * @param hotKeyDetector the local detector
-   * @param keepWarm      the renewal scheduler, when present
-   * @return the finalizer
+   * @param keepWarm       the renewal scheduler, when present
+   * @return the startup finalizer callback
    */
   @Bean
-  @ConditionalOnMissingBean
-  public WarmRegistryFinalizer warmRegistryFinalizer(
-    NamespacePolicyRegistry policies,
-    NamespaceKeys keys,
+  @ConditionalOnMissingBean(name = "warmRegistryFinalizer")
+  public SmartInitializingSingleton warmRegistryFinalizer(
+    KeyPolicyRegistry policies,
     ObjectProvider<ZetaWarmConfigurer> configurers,
     ObjectProvider<WarmLoaderBinder> binders,
     HotKeyCache hotKeyCache,
@@ -790,16 +782,20 @@ public class ZetaAutoConfiguration {
     HotKeyDetector hotKeyDetector,
     ObjectProvider<KeepWarm> keepWarm
   ) {
-    return new WarmRegistryFinalizer(
-      hotKeyCache,
-      keys,
-      hotKeyDetector,
-      accessCounter,
-      policies,
-      keepWarm,
-      binders,
-      configurers
-    );
+    return () -> {
+      DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
+      configurers.orderedStream().forEach(configurer -> configurer.configure(registry));
+      registry.assertFullyRegistered();
+      binders.orderedStream().forEach(WarmLoaderBinder::bindAll);
+      policies.validateAndFreeze();
+
+      KeepWarm scheduler = keepWarm.getIfAvailable();
+      if (scheduler != null) {
+        hotKeyCache.setWarmScheduler(scheduler);
+        accessCounter.setReadObserver(scheduler);
+        hotKeyDetector.setAdmittedSink(scheduler::onLocalAdmitted);
+      }
+    };
   }
 
   /**
@@ -817,8 +813,9 @@ public class ZetaAutoConfiguration {
    *
    * <p>Eviction strategy: {@code zeta.local.cache.max-size} bounds the table. A
    * normal entry created without a per-call override carries the configured
-   * {@code zeta.local.hard-ttl-ms} as its hard deadline ({@code 0} means
-   * permanent, which the {@link Expiry} above maps to no time eviction).
+   * {@code zeta.local.hard-ttl-ms} as its hard deadline ({@code Long.MAX_VALUE}
+   * means permanent, which the {@link Expiry} above maps to no time eviction;
+   * {@code 0} resolves to {@link ZetaProperties#DEFAULT_HARD_TTL_MS}).
    *
    * <p>Stats recording is always enabled ({@code recordStats()}) so that
    * {@code Zeta#stats()} and the {@code cache.*} Micrometer metrics report

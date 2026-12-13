@@ -22,7 +22,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.sync.local.Batch;
 import io.github.hyshmily.zeta.sync.local.SyncContext;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
@@ -81,7 +81,7 @@ final class TestSync {
     @Nullable SingleFlight singleFlight,
     @Nullable StampClock stampClock
   ) {
-    NamespacePolicyRegistry policies = new NamespacePolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
     policies.setFallbackLoader(loader);
     this.context = new SyncContext(
       cache,

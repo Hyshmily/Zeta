@@ -27,16 +27,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
-import io.github.hyshmily.zeta.annotation.support.DefaultKey;
-import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.*;
-import io.github.hyshmily.zeta.policy.KeyFormat;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -45,7 +41,6 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -74,11 +69,9 @@ import org.springframework.expression.spel.SpelEvaluationException;
 @DisplayName("ZetaCacheInterceptor")
 class ZetaCacheInterceptorTest {
 
-  private static final String NS = "\u0000";
-
-  /** The physical key an explicit single-value expression produces: one default-key argument. */
-  private static String key(String cache, Object value) {
-    return (cache + NS + DefaultKey.encode(new Object[] { value }));
+  /** The flat key an attribute such as {@code "'users:' + #id"} produces. */
+  private static String key(String family, Object value) {
+    return family + ":" + value;
   }
 
   private Zeta zeta;
@@ -116,7 +109,7 @@ class ZetaCacheInterceptorTest {
       }
       try {
         Object loaded = lastLoader.load(lastKey);
-        lastShouldCache = lastLoader.isCacheable(loaded);
+        lastShouldCache = lastLoader.isCacheable(lastKey, loaded);
         return loaded;
       } catch (RuntimeException failure) {
         lastLoadFailure = failure;
@@ -195,7 +188,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       calls.incrementAndGet();
       return "real-" + id;
@@ -203,8 +196,8 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a miss runs the body once and serves it under the namespaced key")
-  void missRunsBodyUnderNamespacedKey() {
+  @DisplayName("a miss runs the body once and serves it under the expression's flat key")
+  void missRunsBodyUnderTheFlatKey() {
     UserReader target = new UserReader();
     missRunsBody();
 
@@ -233,7 +226,7 @@ class ZetaCacheInterceptorTest {
   @DisplayName("a fresh hit is served before a loader, its snapshot or its TTL suppliers exist")
   void freshHitSkipsTheLoader() {
     UserReader target = new UserReader();
-    when(cache.getIfFresh(key("users", "42"))).thenReturn("probe-42");
+    when(cache.getIfFresh(key("users", "42"), true)).thenReturn("probe-42");
 
     assertThat(proxy(target).load("42")).isEqualTo("probe-42");
     assertThat(target.calls).hasValue(0);
@@ -241,18 +234,38 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
+  @DisplayName("a fresh hit carries the declared report flag into the probe")
+  void freshHitCarriesTheDeclaredReportFlag() {
+    QuietReader service = proxy(new QuietReader());
+    when(cache.getIfFresh(key("audit", "42"), false)).thenReturn("v-42");
+
+    assertThat(service.load("42")).isEqualTo("v-42");
+    // The probe is the only path a fresh hit takes, so propagating `report = false` keeps
+    // non-reporting reads out of the detection signal on the fastest path.
+    verify(cache).getIfFresh(key("audit", "42"), false);
+  }
+
+  @Test
   @DisplayName("a fresh hit of an Optional method is rewrapped exactly once")
   void freshHitOfAnOptionalMethodWrapsOnce() {
     NestedOptionalReader service = proxy(new NestedOptionalReader());
-    when(cache.getIfFresh(key("users", "42"))).thenReturn(Optional.of("v-42"));
+    when(cache.getIfFresh(key("users", "42"), true)).thenReturn(Optional.of("v-42"));
 
     assertThat(service.load("42")).isEqualTo(Optional.of(Optional.of("v-42")));
     verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
   }
 
+  static class QuietReader {
+
+    @ZetaCached(key = "'audit:' + (#p0)", report = false)
+    public String load(String id) {
+      return "loaded-" + id;
+    }
+  }
+
   static class TtlService {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "#p0 == 'vip' ? 1000 : 5", softTtl = "7")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "#p0 == 'vip' ? 1000 : 5", softTtl = "7")
     public String load(String id) {
       return "v-" + id;
     }
@@ -275,7 +288,7 @@ class ZetaCacheInterceptorTest {
 
   static class StaticTtlService {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "60000", softTtl = "5000")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "60000", softTtl = "5000")
     public String load(String id) {
       return "v-" + id;
     }
@@ -313,91 +326,16 @@ class ZetaCacheInterceptorTest {
     assertThat(lastOptions.hardTtlMs()).isNotSameAs(first.hardTtlMs());
   }
 
-  static class DefaultKeySingleArg {
-
-    @ZetaCached(cache = "users")
-    public String load(String id) {
-      return "v";
-    }
-  }
-
-  static class DefaultKeyNoArgs {
-
-    @ZetaCached(cache = "users")
-    public String load() {
-      return "v";
-    }
-  }
-
-  static class DefaultKeyMultipleArgs {
-
-    @ZetaCached(cache = "users")
-    public String load(String a, String b) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("an absent key attribute derives the canonical default-key encoding from the arguments")
-  void defaultKeys() {
-    missRunsBody();
-    proxy(new DefaultKeySingleArg()).load("42");
-    assertThat(lastKey).isEqualTo("users" + NS + "[s2:42]");
-
-    missRunsBody();
-    proxy(new DefaultKeyNoArgs()).load();
-    assertThat(lastKey).isEqualTo("users" + NS + "[]");
-
-    missRunsBody();
-    proxy(new DefaultKeyMultipleArgs()).load("a", "b");
-    assertThat(lastKey).isEqualTo("users" + NS + "[s1:a,s1:b]");
-  }
-
-  @Test
-  @DisplayName("default keys are injective: argument boundaries cannot collide across calls")
-  void defaultKeysDoNotCollideOnArgumentBoundaries() {
-    DefaultKeyMultipleArgs service = proxy(new DefaultKeyMultipleArgs());
-
-    missRunsBody();
-    service.load("foo, bar", "baz");
-    String first = lastKey;
-
-    missRunsBody();
-    service.load("foo", "bar, baz");
-    String second = lastKey;
-
-    assertThat(first).isNotEqualTo(second);
-  }
-
-  @Test
-  @DisplayName("default keys are injective: a no-argument key cannot be forged by one argument")
-  void defaultKeysDoNotCollideAcrossArity() {
-    missRunsBody();
-    proxy(new DefaultKeyNoArgs()).load();
-    String noArgs = lastKey;
-
-    missRunsBody();
-    proxy(new DefaultKeySingleArg()).load("[]");
-    String singleArg = lastKey;
-
-    missRunsBody();
-    proxy(new DefaultKeySingleArg()).load("SimpleKey []");
-    String classic = lastKey;
-
-    assertThat(singleArg).isNotEqualTo(noArgs);
-    assertThat(classic).isNotEqualTo(noArgs);
-  }
-
   static class LiteralKeyReader {
 
-    @ZetaCached(cache = "users", key = "'fixed'")
+    @ZetaCached(key = "'users:' + ('fixed')")
     public String load(String id) {
       return "v-" + id;
     }
   }
 
   @Test
-  @DisplayName("a literal key resolves to the same constant physical key")
+  @DisplayName("a literal key resolves to the same constant key")
   void literalKeyIsConstant() {
     missRunsBody();
     proxy(new LiteralKeyReader()).load("42");
@@ -407,14 +345,14 @@ class ZetaCacheInterceptorTest {
 
   static class ArithmeticKeyReader {
 
-    @ZetaCached(cache = "users", key = "1 + 2")
+    @ZetaCached(key = "'users:' + (1 + 2)")
     public String load(String id) {
       return "v";
     }
   }
 
   @Test
-  @DisplayName("a context-free key expression is folded to a constant physical key")
+  @DisplayName("a context-free key expression is folded to a constant key")
   void contextFreeKeyIsConstant() {
     missRunsBody();
     proxy(new ArithmeticKeyReader()).load("42");
@@ -422,283 +360,18 @@ class ZetaCacheInterceptorTest {
     assertThat(lastKey).isEqualTo(key("users", 3));
   }
 
-  static class NullLiteralKeyReader {
-
-    @ZetaCached(cache = "users", key = "null")
-    public String load(String id) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("default keys encode array content instead of the identity hash")
-  void defaultKeysEncodeArrayContent() {
-    ArrayArgReader service = proxy(new ArrayArgReader());
-
-    missRunsBody();
-    service.load(new byte[] { 1, 2 });
-    String first = lastKey;
-
-    missRunsBody();
-    service.load(new byte[] { 1, 2 });
-    String sameContent = lastKey;
-
-    missRunsBody();
-    service.load(new byte[] { 2, 1 });
-    String otherContent = lastKey;
-
-    assertThat(sameContent).isEqualTo(first);
-    assertThat(otherContent).isNotEqualTo(first);
-    assertThat(first).doesNotContain("@");
-  }
-
-  static class ArrayArgReader {
-
-    @ZetaCached(cache = "users")
-    public String load(byte[] id) {
-      return "v";
-    }
-  }
-
-  static class ExplicitArrayKeyReader {
-
-    @ZetaCached(cache = "users", key = "#p0")
-    public String load(byte[] id) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("an explicit #p0 array key encodes content instead of the identity hash")
-  void explicitArrayKeyEncodesContent() {
-    ExplicitArrayKeyReader service = proxy(new ExplicitArrayKeyReader());
-
-    missRunsBody();
-    service.load(new byte[] { 1, 2 });
-    String first = lastKey;
-
-    missRunsBody();
-    service.load(new byte[] { 1, 2 });
-    String sameContent = lastKey;
-
-    missRunsBody();
-    service.load(new byte[] { 2, 1 });
-    String otherContent = lastKey;
-
-    assertThat(sameContent).isEqualTo(first);
-    assertThat(otherContent).isNotEqualTo(first);
-    assertThat(first).doesNotContain("@");
-  }
-
-  static class VarargsKeyReader {
-
-    @ZetaCached(cache = "users", key = "#ids")
-    public String load(String... ids) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("a varargs tail binds the whole array on the explicit-key path")
-  void varargsKeyBindsTheWholeArray() {
-    VarargsKeyReader service = proxy(new VarargsKeyReader());
-
-    missRunsBody();
-    service.load("a", "b");
-    String first = lastKey;
-
-    missRunsBody();
-    service.load(new String[] { "a", "b" });
-    String sameContent = lastKey;
-
-    missRunsBody();
-    service.load("a", "c");
-    String otherContent = lastKey;
-
-    assertThat(sameContent).isEqualTo(first);
-    assertThat(otherContent).isNotEqualTo(first);
-    assertThat(first).doesNotContain("@");
-  }
-
   static class ArrayArgumentReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    /** A container is never a key, so the element that names the entry is written out. */
+    @ZetaCached(key = "'users:' + #p0[0]")
     public String load(String[] ids) {
       return ids[0];
     }
   }
 
-  static class RootArgsKeyReader {
-
-    @ZetaCached(cache = "users", key = "#root.args")
-    public String load(String[] ids) {
-      return "v";
-    }
-  }
-
-  static class RootArgsMultiKeyReader {
-
-    @ZetaCached(cache = "users", key = "#root.args")
-    public String load(String a, String b) {
-      return "v";
-    }
-  }
-
-  static class ParenthesizedRootArgsMultiKeyReader {
-
-    @ZetaCached(cache = "users", key = "(#root.args)")
-    public String load(String a, String b) {
-      return "v";
-    }
-  }
-
-  static class RootArgsNoArgReader {
-
-    @ZetaCached(cache = "users", key = "#root.args")
-    public String load() {
-      return "v";
-    }
-  }
-
-  static class RootArgsNullReader {
-
-    @ZetaCached(cache = "users", key = "#root.args")
-    public String load(String a, String b) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("#root.args and an absent key address the same multi-argument entry")
-  void rootArgsKeyMatchesDefaultKey() {
-    missRunsBody();
-    proxy(new DefaultKeyMultipleArgs()).load("a", "b");
-    String defaultKey = lastKey;
-
-    missRunsBody();
-    proxy(new RootArgsMultiKeyReader()).load("a", "b");
-
-    assertThat(lastKey).isEqualTo(defaultKey);
-  }
-
-  @Test
-  @DisplayName("a parenthesized #root.args keeps the multi-argument default encoding")
-  void parenthesizedRootArgsMatchesDefaultKey() {
-    missRunsBody();
-    proxy(new DefaultKeyMultipleArgs()).load("a", "b");
-    String defaultKey = lastKey;
-
-    missRunsBody();
-    proxy(new ParenthesizedRootArgsMultiKeyReader()).load("a", "b");
-
-    assertThat(lastKey).isEqualTo(defaultKey);
-  }
-
-  @Test
-  @DisplayName("a no-argument #root.args folds to the default no-argument key")
-  void noArgumentRootArgsMatchesDefaultKey() {
-    missRunsBody();
-    proxy(new DefaultKeyNoArgs()).load();
-    String defaultKey = lastKey;
-
-    missRunsBody();
-    proxy(new RootArgsNoArgReader()).load();
-
-    assertThat(lastKey).isEqualTo(defaultKey);
-  }
-
-  @Test
-  @DisplayName("an explicit #root.args null argument names the declared key, not a missing one")
-  void explicitRootArgsNullArgumentNamesTheKey() {
-    RootArgsNullReader service = proxy(new RootArgsNullReader());
-
-    assertThatThrownBy(() -> service.load(null, "b"))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("null argument 0")
-      .hasMessageContaining("key = \"#root.args\"")
-      .hasMessageNotContaining("declare an explicit key");
-  }
-
-  @Test
-  @DisplayName("#root.args encodes an array argument by content")
-  void rootArgsKeyEncodesArrayContent() {
-    RootArgsKeyReader service = proxy(new RootArgsKeyReader());
-
-    missRunsBody();
-    service.load(new String[] { "a", "b" });
-    String first = lastKey;
-
-    missRunsBody();
-    service.load(new String[] { "a", "b" });
-    String sameContent = lastKey;
-
-    assertThat(sameContent).isEqualTo(first);
-    assertThat(first).doesNotContain("@");
-  }
-
-  static class ArrayResultWriter {
-
-    @ZetaPut(cache = "users", key = "#result")
-    public String[] save(String id) {
-      return new String[] { id, "x" };
-    }
-  }
-
-  @Test
-  @DisplayName("an array @ZetaPut #result key is stable by content")
-  void writeArrayResultKeyIsStable() {
-    proxy(new ArrayResultWriter()).save("a");
-
-    String expected = "users" + NS + DefaultKey.encode(new Object[] { new String[] { "a", "x" } });
-    verify(zeta).put(eq(expected), any(), any(PutPolicy.class));
-  }
-
-  static class ObjectArgReader {
-
-    @ZetaCached(cache = "obj")
-    public String load(Object arg) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("default keys distinguish String, Character and other CharSequence arguments")
-  void defaultKeyTagsDistinguishTextShapes() {
-    ObjectArgReader service = proxy(new ObjectArgReader());
-
-    missRunsBody();
-    service.load('a');
-    String character = lastKey;
-
-    missRunsBody();
-    service.load("a");
-    String string = lastKey;
-
-    missRunsBody();
-    service.load(new StringBuilder("a"));
-    String sequence = lastKey;
-
-    assertThat(character).isEqualTo("obj" + NS + "[c1:a]");
-    assertThat(string).isEqualTo("obj" + NS + "[s1:a]");
-    assertThat(sequence).isEqualTo("obj" + NS + "[q1:a]");
-    assertThat(character).isNotEqualTo(string);
-    assertThat(string).isNotEqualTo(sequence);
-  }
-
-  @Test
-  @DisplayName("a null argument cannot silently become a default key")
-  void nullArgumentIsRejected() {
-    DefaultKeyMultipleArgs service = proxy(new DefaultKeyMultipleArgs());
-
-    assertThatThrownBy(() -> service.load(null, "x"))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("null argument 0");
-    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
-  }
-
   static class MethodNameKey {
 
-    @ZetaCached(cache = "quotes", key = "#root.methodName + ':' + #p0")
+    @ZetaCached(key = "'quotes:' + (#root.methodName + ':' + #p0)")
     public String load(String symbol) {
       return "q";
     }
@@ -715,7 +388,7 @@ class ZetaCacheInterceptorTest {
 
   static class RootAccessorsKey {
 
-    @ZetaCached(cache = "quotes", key = "#root.methodName + ':' + #root.args[0] + ':' + #root.targetClass.simpleName")
+    @ZetaCached(key = "'quotes:' + (#root.methodName + ':' + #root.args[0] + ':' + #root.targetClass.simpleName)")
     public String load(String symbol) {
       return "q";
     }
@@ -739,7 +412,7 @@ class ZetaCacheInterceptorTest {
 
   static class BeanReferenceKey {
 
-    @ZetaCached(cache = "users", key = "@keys.of(#p0)")
+    @ZetaCached(key = "'users:' + (@keys.of(#p0))")
     public String load(String id) {
       return "v";
     }
@@ -761,7 +434,7 @@ class ZetaCacheInterceptorTest {
 
   static class UnlessService {
 
-    @ZetaCached(cache = "users", key = "#p0", unless = "#result == 'skip'")
+    @ZetaCached(key = "'users:' + (#p0)", unless = "#result == 'skip'")
     public String load(String id) {
       return id;
     }
@@ -793,7 +466,7 @@ class ZetaCacheInterceptorTest {
 
   static class BlankUnlessService {
 
-    @ZetaCached(cache = "users", key = "#p0", unless = "   ")
+    @ZetaCached(key = "'users:' + (#p0)", unless = "   ")
     public String load(String id) {
       return id;
     }
@@ -801,7 +474,7 @@ class ZetaCacheInterceptorTest {
 
   static class FailingUnlessService {
 
-    @ZetaCached(cache = "users", key = "#p0", unless = "#p0.charAt(99) == 'x'")
+    @ZetaCached(key = "'users:' + (#p0)", unless = "#p0.charAt(99) == 'x'")
     public String load(String id) {
       return id;
     }
@@ -818,7 +491,7 @@ class ZetaCacheInterceptorTest {
 
   static class BrokenKeyService {
 
-    @ZetaCached(cache = "users", key = "'unclosed")
+    @ZetaCached(key = "'users:' + ('unclosed)")
     public String load(String id) {
       return id;
     }
@@ -833,7 +506,7 @@ class ZetaCacheInterceptorTest {
 
   static class BrokenTtlService {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "'unclosed")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "'unclosed")
     public String load(String id) {
       return id;
     }
@@ -845,16 +518,8 @@ class ZetaCacheInterceptorTest {
     assertRejectedAtStartup(() -> proxy(new BrokenTtlService()), "cannot be parsed");
   }
 
-  static class FinalMethodReader {
-
-    @ZetaCached(cache = "users", key = "#p0")
-    public final String load(String id) {
-      return "v-" + id;
-    }
-  }
-
   interface FinalMethodView {
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     String load(String id);
   }
 
@@ -881,7 +546,7 @@ class ZetaCacheInterceptorTest {
 
   static class MisspelledUnlessService {
 
-    @ZetaCached(cache = "users", key = "#p0", unless = "#reslt != null")
+    @ZetaCached(key = "'users:' + (#p0)", unless = "#reslt != null")
     public String load(String id) {
       return id;
     }
@@ -889,7 +554,7 @@ class ZetaCacheInterceptorTest {
 
   static class MisspelledTtlService {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "#customTtl")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "#customTtl")
     public String load(String id) {
       return id;
     }
@@ -904,7 +569,7 @@ class ZetaCacheInterceptorTest {
 
   static class FailingTtlService {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "#p0.charAt(99)")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "#p0.charAt(99)")
     public String load(String id) {
       return id;
     }
@@ -922,7 +587,7 @@ class ZetaCacheInterceptorTest {
 
   static class ThrowingReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       throw new IllegalStateException("source down: " + id);
     }
@@ -945,7 +610,7 @@ class ZetaCacheInterceptorTest {
 
   static class CheckedThrowingReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) throws IOException {
       throw new IOException("disk down: " + id);
     }
@@ -970,7 +635,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       calls.incrementAndGet();
       return null;
@@ -991,7 +656,7 @@ class ZetaCacheInterceptorTest {
 
   static class UsersService {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       return "u";
     }
@@ -999,15 +664,15 @@ class ZetaCacheInterceptorTest {
 
   static class OrdersService {
 
-    @ZetaCached(cache = "orders", key = "#p0")
+    @ZetaCached(key = "'orders:' + (#p0)")
     public String load(String id) {
       return "o";
     }
   }
 
   @Test
-  @DisplayName("two cache names never collide on the same logical key")
-  void namespacesIsolateTheSameLogicalKey() {
+  @DisplayName("two key families never collide on the same logical id")
+  void keyFamiliesIsolateTheSameLogicalId() {
     missRunsBody();
     proxy(new UsersService()).load("1");
     String usersKey = lastKey;
@@ -1023,7 +688,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       calls.incrementAndGet();
       return "v-" + id;
@@ -1052,7 +717,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       calls.incrementAndGet();
       return "scoped-" + id;
@@ -1107,7 +772,7 @@ class ZetaCacheInterceptorTest {
 
   static class NestedOptionalReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public Optional<Optional<String>> load(String id) {
       return Optional.of(Optional.of("v-" + id));
     }
@@ -1127,7 +792,7 @@ class ZetaCacheInterceptorTest {
 
   static class ContextBuildingReader {
 
-    @ZetaCached(cache = "users", key = "#p0 + ':k'")
+    @ZetaCached(key = "'users:' + (#p0 + ':k')")
     public String load(String id) {
       return "v-" + id;
     }
@@ -1151,7 +816,7 @@ class ZetaCacheInterceptorTest {
 
   static class InlineRefreshReader {
 
-    @ZetaCached(cache = "users", key = "#p0", unless = "#result == 'refreshed'")
+    @ZetaCached(key = "'users:' + (#p0)", unless = "#result == 'refreshed'")
     public String load(String id) {
       return "refreshed";
     }
@@ -1165,7 +830,7 @@ class ZetaCacheInterceptorTest {
     when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       Object refreshed = loader.reload(invocation.getArgument(0));
-      admitted.set(loader.isCacheable(refreshed));
+      admitted.set(loader.isCacheable(invocation.getArgument(0), refreshed));
       return "stale";
     });
 
@@ -1173,17 +838,9 @@ class ZetaCacheInterceptorTest {
     assertThat(admitted.get()).as("unless sees the refreshed value, not a stale binding").isFalse();
   }
 
-  static class ReleasedContextReader {
-
-    @ZetaCached(cache = "users", key = "#p0", unless = "#result == 'refreshed'")
-    public String load(String id) {
-      return "refreshed";
-    }
-  }
-
   static class OffThreadTtlReader {
 
-    @ZetaCached(cache = "users", key = "#root.methodName + ':' + #p0", hardTtl = "#p0.length()")
+    @ZetaCached(key = "'users:' + (#root.methodName + ':' + #p0)", hardTtl = "#p0.length()")
     public String load(String id) {
       return "v-" + id;
     }
@@ -1210,7 +867,7 @@ class ZetaCacheInterceptorTest {
 
   static class ThrowingRefreshReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       throw new IllegalStateException("source down: " + id);
     }
@@ -1233,7 +890,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       calls.incrementAndGet();
       return "real-" + id;
@@ -1265,7 +922,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface InterfaceReader {
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     String load(String id);
   }
 
@@ -1295,12 +952,12 @@ class ZetaCacheInterceptorTest {
   }
 
   interface CachedVerb {
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     String load(String id);
   }
 
   interface PutVerb {
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + (#p0)")
     String load(String id);
   }
 
@@ -1323,12 +980,12 @@ class ZetaCacheInterceptorTest {
   }
 
   interface FirstCached {
-    @ZetaCached(cache = "first", key = "#p0")
+    @ZetaCached(key = "'first:' + (#p0)")
     String load(String id);
   }
 
   interface SecondCached {
-    @ZetaCached(cache = "second", key = "#p0")
+    @ZetaCached(key = "'second:' + (#p0)")
     String load(String id);
   }
 
@@ -1351,7 +1008,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface ThirdCached {
-    @ZetaCached(cache = "first", key = "#p0")
+    @ZetaCached(key = "'first:' + (#p0)")
     String load(String id);
   }
 
@@ -1372,14 +1029,14 @@ class ZetaCacheInterceptorTest {
   }
 
   interface FirstInvalidations {
-    @ZetaInvalidate(cache = "first", key = "#p0")
-    @ZetaInvalidate(cache = "second", key = "#p0")
+    @ZetaInvalidate(key = "'first:' + (#p0)")
+    @ZetaInvalidate(key = "'second:' + (#p0)")
     String update(String id);
   }
 
   interface SecondInvalidations {
-    @ZetaInvalidate(cache = "second", key = "#p0")
-    @ZetaInvalidate(cache = "first", key = "#p0")
+    @ZetaInvalidate(key = "'second:' + (#p0)")
+    @ZetaInvalidate(key = "'first:' + (#p0)")
     String update(String id);
   }
 
@@ -1402,14 +1059,14 @@ class ZetaCacheInterceptorTest {
   }
 
   interface GenericReader<T> {
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     T get(T id);
   }
 
   static class GenericReaderImpl implements GenericReader<String> {
 
     @Override
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + (#p0)")
     public String get(String id) {
       return id;
     }
@@ -1429,7 +1086,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface ProxyOnlyReader {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String fetch(String id);
   }
 
@@ -1450,14 +1107,14 @@ class ZetaCacheInterceptorTest {
   }
 
   interface DefaultCachedReader {
-    @ZetaCached(cache = "interface-cache", key = "#p0")
+    @ZetaCached(key = "'interface-cache:' + (#p0)")
     String load(String id);
   }
 
   static class ImplCachedReader implements DefaultCachedReader {
 
     @Override
-    @ZetaCached(cache = "impl-cache", key = "'fixed'")
+    @ZetaCached(key = "'impl-cache:' + ('fixed')")
     public String load(String id) {
       return "impl-" + id;
     }
@@ -1476,7 +1133,7 @@ class ZetaCacheInterceptorTest {
 
   static class BaseCachedReader {
 
-    @ZetaCached(cache = "base", key = "#p0")
+    @ZetaCached(key = "'base:' + (#p0)")
     public String load(String id) {
       return "base-" + id;
     }
@@ -1500,14 +1157,14 @@ class ZetaCacheInterceptorTest {
   }
 
   interface BaseApi {
-    @ZetaCached(cache = "interface", key = "#p0")
+    @ZetaCached(key = "'interface:' + (#p0)")
     String load(String id);
   }
 
   static class BaseApiImpl implements BaseApi {
 
     @Override
-    @ZetaCached(cache = "base", key = "#p0")
+    @ZetaCached(key = "'base:' + (#p0)")
     public String load(String id) {
       return "base-" + id;
     }
@@ -1533,7 +1190,7 @@ class ZetaCacheInterceptorTest {
 
   static class ParentCached {
 
-    @ZetaCached(cache = "parent", key = "#p0")
+    @ZetaCached(key = "'parent:' + (#p0)")
     public String load(String id) {
       return "parent-" + id;
     }
@@ -1542,7 +1199,7 @@ class ZetaCacheInterceptorTest {
   static class ChildCached extends ParentCached {
 
     @Override
-    @ZetaCached(cache = "child", key = "#p0")
+    @ZetaCached(key = "'child:' + (#p0)")
     public String load(String id) {
       return "child-" + id;
     }
@@ -1566,13 +1223,13 @@ class ZetaCacheInterceptorTest {
   }
 
   interface SuperApi {
-    @ZetaCached(cache = "super", key = "#p0")
+    @ZetaCached(key = "'super:' + (#p0)")
     String load(String id);
   }
 
   interface SubApi extends SuperApi {
     @Override
-    @ZetaCached(cache = "sub", key = "#p0")
+    @ZetaCached(key = "'sub:' + (#p0)")
     String load(String id);
   }
 
@@ -1595,18 +1252,18 @@ class ZetaCacheInterceptorTest {
   }
 
   interface DiamondSuper {
-    @ZetaCached(cache = "v1")
+    @ZetaCached(key = "'v1:' + #id")
     String load(String id);
   }
 
   interface DiamondSub extends DiamondSuper {
     @Override
-    @ZetaCached(cache = "v2")
+    @ZetaCached(key = "'v2:' + #id")
     String load(String id);
   }
 
   interface DiamondOther {
-    @ZetaCached(cache = "v1")
+    @ZetaCached(key = "'v1:' + #id")
     String load(String id);
   }
 
@@ -1651,7 +1308,7 @@ class ZetaCacheInterceptorTest {
 
   interface RenamedParameterReader {
     /** The interface declares {@code id}; the implementation declares {@code value}. */
-    @ZetaCached(cache = "users", key = "#id + ':' + #root.methodName + ':' + #root.targetClass.simpleName")
+    @ZetaCached(key = "'users:' + (#id + ':' + #root.methodName + ':' + #root.targetClass.simpleName)")
     String load(String id);
   }
 
@@ -1676,14 +1333,14 @@ class ZetaCacheInterceptorTest {
 
   static class InheritedCachedReader {
 
-    @ZetaCached(cache = "parent", key = "#p0")
+    @ZetaCached(key = "'parent:' + (#p0)")
     public String load(String id) {
       return "parent-" + id;
     }
   }
 
   interface AddedCachedView {
-    @ZetaCached(cache = "added", key = "#p0")
+    @ZetaCached(key = "'added:' + (#p0)")
     String load(String id);
   }
 
@@ -1700,7 +1357,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface DeprecatedRenamedParameterReader {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String load(String id);
   }
 
@@ -1744,7 +1401,7 @@ class ZetaCacheInterceptorTest {
     final AtomicInteger calls = new AtomicInteger();
 
     @Override
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       calls.incrementAndGet();
       return "real-" + id;
@@ -1777,7 +1434,7 @@ class ZetaCacheInterceptorTest {
 
   static class NoArgReader {
 
-    @ZetaCached(cache = "users")
+    @ZetaCached(key = "'users:all'")
     public String load() {
       return "v";
     }
@@ -1818,7 +1475,7 @@ class ZetaCacheInterceptorTest {
     final AtomicInteger calls = new AtomicInteger();
 
     @Override
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String id) {
       calls.incrementAndGet();
       return "real-" + id;
@@ -1858,7 +1515,7 @@ class ZetaCacheInterceptorTest {
 
   static class AnnotatedObjectMethod {
 
-    @ZetaCached(cache = "users")
+    @ZetaCached(key = "'users:toString'")
     @Override
     public String toString() {
       return "annotated";
@@ -1876,7 +1533,7 @@ class ZetaCacheInterceptorTest {
 
   static class NestedArrayReader {
 
-    @ZetaCached(cache = "users", key = "'k'")
+    @ZetaCached(key = "'users:' + ('k')")
     public String load(byte[][] ids) {
       return ids[0][0] + ":" + ids[1][0];
     }
@@ -1898,7 +1555,7 @@ class ZetaCacheInterceptorTest {
 
   static class ObjectArrayReader {
 
-    @ZetaCached(cache = "users", key = "'k'")
+    @ZetaCached(key = "'users:' + ('k')")
     public String load(Object[] payload) {
       return String.valueOf(((byte[]) payload[0])[0]);
     }
@@ -1920,7 +1577,7 @@ class ZetaCacheInterceptorTest {
 
   static class VarargsArrayReader {
 
-    @ZetaCached(cache = "users", key = "'k'")
+    @ZetaCached(key = "'users:' + ('k')")
     public String load(Object... payload) {
       return String.valueOf(((byte[]) payload[1])[0]);
     }
@@ -1942,7 +1599,7 @@ class ZetaCacheInterceptorTest {
 
   static class CyclicArrayReader {
 
-    @ZetaCached(cache = "users", key = "'k'")
+    @ZetaCached(key = "'users:' + ('k')")
     public String load(Object[][] matrix) {
       return String.valueOf(matrix[0] == matrix);
     }
@@ -1967,7 +1624,7 @@ class ZetaCacheInterceptorTest {
 
     private Object conditionView;
 
-    @ZetaCached(cache = "users", key = "#root.target.keyView(#p0)", condition = "#root.target.conditionView(#p0)")
+    @ZetaCached(key = "'users:' + (#root.target.keyView(#p0))", condition = "#root.target.conditionView(#p0)")
     public String load(String[] ids) {
       return "body";
     }
@@ -1993,7 +1650,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface RepositoryView {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String load(String id);
   }
 
@@ -2047,7 +1704,7 @@ class ZetaCacheInterceptorTest {
 
   static class LoaderThreadService {
 
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     public String load(String id) {
       return "v-" + id;
     }
@@ -2078,7 +1735,7 @@ class ZetaCacheInterceptorTest {
 
   interface StringRepository extends GenericRepository<String, String> {
     @Override
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String find(String id);
   }
 
@@ -2140,7 +1797,7 @@ class ZetaCacheInterceptorTest {
 
   interface ErasedUserRepository extends ErasedCrudRepository<String, String> {
     @Override
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     Optional<String> findById(String id);
   }
 
@@ -2182,7 +1839,7 @@ class ZetaCacheInterceptorTest {
 
   interface ChildQueryView extends ParentQueryView<String, String> {
     @Override
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String find(String id);
   }
 
@@ -2247,14 +1904,9 @@ class ZetaCacheInterceptorTest {
     assertThat(table.userClass()).isEqualTo(ChildQueryView.class);
   }
 
-  interface QueryRepository {
-    @ZetaCached(cache = "users", key = "#id")
-    String findById(Long id);
-  }
-
   static class MutatingArrayService {
 
-    @ZetaCached(cache = "users", key = "#p0[0]", unless = "#p0[0] < 0")
+    @ZetaCached(key = "'users:' + (#p0[0])", unless = "#p0[0] < 0")
     public String load(int[] ids) {
       ids[0] = -ids[0];
       return "body";
@@ -2274,7 +1926,7 @@ class ZetaCacheInterceptorTest {
 
   static class MutatingRefreshService {
 
-    @ZetaCached(cache = "users", key = "'k'")
+    @ZetaCached(key = "'users:' + ('k')")
     public String load(int[] ids) {
       int first = ids[0];
       ids[0] = 99;
@@ -2297,7 +1949,7 @@ class ZetaCacheInterceptorTest {
 
   static class DisabledSoftMutatingService {
 
-    @ZetaCached(cache = "users", key = "#p0[0]", unless = "#p0[0] < 0", softTtl = "-1")
+    @ZetaCached(key = "'users:' + (#p0[0])", unless = "#p0[0] < 0", softTtl = "-1")
     public String load(int[] ids) {
       ids[0] = -ids[0];
       return "body";
@@ -2321,7 +1973,7 @@ class ZetaCacheInterceptorTest {
 
   interface TargetClassRepository extends ParentRepository<String, String> {
     @Override
-    @ZetaCached(cache = "users", key = "#root.targetClass.simpleName + ':' + #id")
+    @ZetaCached(key = "'users:' + (#root.targetClass.simpleName + ':' + #id)")
     String find(String id);
   }
 
@@ -2352,7 +2004,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface RawProxyView {
-    @ZetaCached(cache = "users", key = "#root.targetClass.simpleName + ':' + #p0")
+    @ZetaCached(key = "'users:' + (#root.targetClass.simpleName + ':' + #p0)")
     String load(String id);
   }
 
@@ -2370,24 +2022,8 @@ class ZetaCacheInterceptorTest {
     assertThat(lastKey).isEqualTo(key("users", "RawProxyView:42"));
   }
 
-  interface FallbackView {
-    @ZetaCached(cache = "users", key = "#id")
-    String load(String id);
-  }
-
-  /** The receiver is the underlying implementation, which does not implement the view. */
-  static class FallbackTarget {
-
-    final AtomicInteger calls = new AtomicInteger();
-
-    String load(String id) {
-      calls.incrementAndGet();
-      return "target-" + id;
-    }
-  }
-
   interface ReentrantRefreshView {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String load(String id);
   }
 
@@ -2428,7 +2064,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface StaticHelperChild extends StaticHelperParent {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String load(String id);
   }
 
@@ -2451,7 +2087,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface StaticCollisionChild extends StaticCollisionParent {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String load(String id);
   }
 
@@ -2482,7 +2118,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface PrivateHelperChild extends PrivateHelperParent {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String load(String id);
   }
 
@@ -2507,7 +2143,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface OverloadedChild extends OverloadedParent {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String load(String id);
   }
 
@@ -2536,7 +2172,7 @@ class ZetaCacheInterceptorTest {
 
   interface NumberBridgeRoot<U extends Number> extends GenericBridgeRoot<U> {
     @Override
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     String load(U id);
   }
 
@@ -2564,7 +2200,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface DiamondLongRepo extends DiamondRoot<Long>, DiamondNumeric<Long> {
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     @Override
     Long find(Long id);
   }
@@ -2621,7 +2257,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface LeftView {
-    @ZetaCached(cache = "shared", key = "#id")
+    @ZetaCached(key = "'shared:' + (#id)")
     String load(String id);
   }
 
@@ -2640,12 +2276,12 @@ class ZetaCacheInterceptorTest {
   }
 
   interface ConflictingLeftView {
-    @ZetaCached(cache = "shared", key = "#id")
+    @ZetaCached(key = "'shared:' + (#id)")
     String load(String id);
   }
 
   interface ConflictingRightView {
-    @ZetaPut(cache = "shared", key = "#id")
+    @ZetaPut(key = "'shared:' + (#id)")
     String load(String id);
   }
 
@@ -2667,7 +2303,7 @@ class ZetaCacheInterceptorTest {
 
   interface AnnotatedCommonView extends CommonView {
     @Override
-    @ZetaCached(cache = "annotated", key = "#id")
+    @ZetaCached(key = "'annotated:' + (#id)")
     String load(String id);
   }
 
@@ -2699,7 +2335,7 @@ class ZetaCacheInterceptorTest {
 
   interface OtherAnnotatedCommonView extends CommonView {
     @Override
-    @ZetaCached(cache = "other", key = "#id")
+    @ZetaCached(key = "'other:' + (#id)")
     String load(String id);
   }
 
@@ -2730,7 +2366,7 @@ class ZetaCacheInterceptorTest {
 
   interface SameAnnotatedCommonView extends CommonView {
     @Override
-    @ZetaCached(cache = "annotated", key = "#id")
+    @ZetaCached(key = "'annotated:' + (#id)")
     String load(String id);
   }
 
@@ -2767,13 +2403,13 @@ class ZetaCacheInterceptorTest {
   }
 
   interface ParentView {
-    @ZetaCached(cache = "parent", key = "#p0")
+    @ZetaCached(key = "'parent:' + (#p0)")
     String load(String id);
   }
 
   interface ChildView extends ParentView {
     @Override
-    @ZetaCached(cache = "child", key = "#p0")
+    @ZetaCached(key = "'child:' + (#p0)")
     String load(String id);
   }
 
@@ -2796,7 +2432,7 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("an unwrap stops before a target that no longer exposes the child interface")
+  @DisplayName("an unwrap stops before a target that does not expose the child interface")
   void advisedTargetKeepsTheChildInterfacePlan() throws Throwable {
     ErasedStringRepository<String, String> target = new ErasedStringRepository<>();
     StringRepository nested = plainProxy(target, StringRepository.class);
@@ -2827,8 +2463,8 @@ class ZetaCacheInterceptorTest {
 
   static class ConflictService {
 
-    @ZetaCached(cache = "users", key = "#p0")
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
+    @ZetaPut(key = "'users:' + (#p0)")
     public String load(String id) {
       return id;
     }
@@ -2842,7 +2478,7 @@ class ZetaCacheInterceptorTest {
 
   static class VoidReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public void load(String id) {
       // nothing to cache
     }
@@ -2856,7 +2492,7 @@ class ZetaCacheInterceptorTest {
 
   static class BoxedVoidReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public Void load(String id) {
       return null;
     }
@@ -2868,23 +2504,9 @@ class ZetaCacheInterceptorTest {
     assertRejectedAtStartup(() -> proxy(new BoxedVoidReader()), "Void");
   }
 
-  static class BlankNamespace {
-
-    @ZetaCached(cache = "   ", key = "#p0")
-    public String load(String id) {
-      return id;
-    }
-  }
-
-  @Test
-  @DisplayName("a blank cache namespace is rejected")
-  void blankNamespaceIsRejected() {
-    assertRejectedAtStartup(() -> proxy(new BlankNamespace()), "must not be blank");
-  }
-
   static class NamedKeyReader {
 
-    @ZetaCached(cache = "users", key = "#id")
+    @ZetaCached(key = "'users:' + (#id)")
     public String load(String id) {
       return "v-" + id;
     }
@@ -2899,22 +2521,9 @@ class ZetaCacheInterceptorTest {
     assertThat(lastKey).isEqualTo(key("users", "42"));
   }
 
-  @Test
-  @DisplayName("an explicit single-argument key and the default key address the same entry")
-  void explicitSingleArgumentKeyMatchesDefaultKey() {
-    missRunsBody();
-    proxy(new DefaultKeySingleArg()).load("42");
-    String defaultKey = lastKey;
-
-    missRunsBody();
-    proxy(new NamedKeyReader()).load("42");
-
-    assertThat(lastKey).isEqualTo(defaultKey);
-  }
-
   static class ResultNamedParameterReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + (#p0)")
     public String load(String result) {
       return "v-" + result;
     }
@@ -2931,7 +2540,7 @@ class ZetaCacheInterceptorTest {
 
   static class ResultParameterKeyWriter {
 
-    @ZetaPut(cache = "users", key = "#result")
+    @ZetaPut(key = "'users:' + (#result)")
     public String save(String result) {
       return "saved-" + result;
     }
@@ -2947,22 +2556,22 @@ class ZetaCacheInterceptorTest {
 
   static class PrefixedParameterNames {
 
-    @ZetaCached(cache = "users", key = "#accountId")
+    @ZetaCached(key = "'users:' + (#accountId)")
     public String byAccount(String accountId, int page, String p01) {
       return "a-" + accountId;
     }
 
-    @ZetaCached(cache = "users", key = "#page")
+    @ZetaCached(key = "'users:' + (#page)")
     public String byPage(String accountId, int page, String p01) {
       return "p-" + page;
     }
 
-    @ZetaCached(cache = "users", key = "#p01")
+    @ZetaCached(key = "'users:' + (#p01)")
     public String byNonCanonical(String accountId, int page, String p01) {
       return "n-" + p01;
     }
 
-    @ZetaCached(cache = "users", key = "#a1")
+    @ZetaCached(key = "'users:' + (#a1)")
     public String byPosition(String accountId, int page, String p01) {
       return "i-" + page;
     }
@@ -2990,26 +2599,9 @@ class ZetaCacheInterceptorTest {
     assertThat(lastKey).isEqualTo(key("users", 9));
   }
 
-  static class ShadowedPositionalNameReader {
-
-    @ZetaCached(cache = "users", key = "#p0")
-    public String load(String id, String p0, String a0) {
-      return "v";
-    }
-  }
-
-  static class ShadowedPositionalNameSpelReader {
-
-    /** Concatenation keeps the key off the fast path, so SpEL binds {@code #p0} itself. */
-    @ZetaCached(cache = "users", key = "#p0 + ''")
-    public String load(String id, String p0, String a0) {
-      return "v";
-    }
-  }
-
   static class OutOfRangeKeyReader {
 
-    @ZetaCached(cache = "users", key = "#p1")
+    @ZetaCached(key = "'users:' + (#p1)")
     public String load(String id) {
       return id;
     }
@@ -3017,7 +2609,7 @@ class ZetaCacheInterceptorTest {
 
   static class OutOfRangeAliasNameReader {
 
-    @ZetaCached(cache = "users", key = "#p1")
+    @ZetaCached(key = "'users:' + (#p1)")
     public String load(String p1) {
       return p1;
     }
@@ -3025,7 +2617,7 @@ class ZetaCacheInterceptorTest {
 
   static class ZeroArgumentNamedKeyReader {
 
-    @ZetaCached(cache = "users", key = "#foo")
+    @ZetaCached(key = "'users:' + (#foo)")
     public String load() {
       return "v";
     }
@@ -3051,7 +2643,7 @@ class ZetaCacheInterceptorTest {
 
   static class PaddedOutOfRangeKeyReader {
 
-    @ZetaCached(cache = "users", key = "  #p1  ")
+    @ZetaCached(key = "'users:' + (  #p1  )")
     public String load(String id) {
       return id;
     }
@@ -3059,7 +2651,7 @@ class ZetaCacheInterceptorTest {
 
   static class PaddedOutOfRangeTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "  #p1  ")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "  #p1  ")
     public String load(String id) {
       return id;
     }
@@ -3067,7 +2659,7 @@ class ZetaCacheInterceptorTest {
 
   static class PaddedOutOfRangeUnlessReader {
 
-    @ZetaCached(cache = "users", key = "#p0", unless = "  #p1  ")
+    @ZetaCached(key = "'users:' + (#p0)", unless = "  #p1  ")
     public String load(String id) {
       return id;
     }
@@ -3083,7 +2675,7 @@ class ZetaCacheInterceptorTest {
 
   static class WhitespaceTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = " 60000 ", softTtl = "\t5000\n")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = " 60000 ", softTtl = "\t5000\n")
     public String load(String id) {
       return "v";
     }
@@ -3107,7 +2699,7 @@ class ZetaCacheInterceptorTest {
 
   static class SignedTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = " 0 ", softTtl = " +5000 ")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = " 0 ", softTtl = " +5000 ")
     public String load(String id) {
       return "v";
     }
@@ -3131,7 +2723,7 @@ class ZetaCacheInterceptorTest {
 
   static class DisabledSoftTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", softTtl = "-1")
+    @ZetaCached(key = "'users:' + (#p0)", softTtl = "-1")
     public String load(String id) {
       return "v";
     }
@@ -3167,7 +2759,7 @@ class ZetaCacheInterceptorTest {
 
   static class SoftWindowReader {
 
-    @ZetaCached(cache = "users", key = "#p0", softTtl = "5000")
+    @ZetaCached(key = "'users:' + (#p0)", softTtl = "5000")
     public String load(String id) {
       return "v";
     }
@@ -3175,7 +2767,7 @@ class ZetaCacheInterceptorTest {
 
   static class DynamicHardTtlDisabledSoftReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "#p1", softTtl = "-1")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "#p1", softTtl = "-1")
     public String load(String id, int ttl) {
       return "v";
     }
@@ -3196,7 +2788,7 @@ class ZetaCacheInterceptorTest {
 
   static class DisabledSoftTtlLongLiteralReader {
 
-    @ZetaCached(cache = "users", key = "#p0", softTtl = "-1L")
+    @ZetaCached(key = "'users:' + (#p0)", softTtl = "-1L")
     public String load(String id) {
       return "v";
     }
@@ -3219,7 +2811,7 @@ class ZetaCacheInterceptorTest {
 
   static class NegativeHardTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "-5")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "-5")
     public String load(String id) {
       return "v";
     }
@@ -3233,7 +2825,7 @@ class ZetaCacheInterceptorTest {
 
   static class NegativeSoftTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", softTtl = "-2")
+    @ZetaCached(key = "'users:' + (#p0)", softTtl = "-2")
     public String load(String id) {
       return "v";
     }
@@ -3245,17 +2837,9 @@ class ZetaCacheInterceptorTest {
     assertRejectedAtStartup(() -> proxy(new NegativeSoftTtlReader()), "softTtl", "negative");
   }
 
-  static class OverflowingTtlReader {
-
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "30 * 24 * 3600 * 1000")
-    public String load(String id) {
-      return "v";
-    }
-  }
-
   static class SuffixedTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "60000L", softTtl = "5000L")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "60000L", softTtl = "5000L")
     public String load(String id) {
       return "v";
     }
@@ -3279,7 +2863,7 @@ class ZetaCacheInterceptorTest {
 
   static class UnaryPlusTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "+60000L", softTtl = "+5000L")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "+60000L", softTtl = "+5000L")
     public String load(String id) {
       return "v";
     }
@@ -3301,25 +2885,9 @@ class ZetaCacheInterceptorTest {
     assertThat(lastOptions).as("unary-plus literals are constants").isSameAs(first);
   }
 
-  static class HugeRealTtlReader {
-
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "1e20")
-    public String load(String id) {
-      return "v";
-    }
-  }
-
-  static class ExactTwoPow63TtlReader {
-
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "9223372036854775808e0")
-    public String load(String id) {
-      return "v";
-    }
-  }
-
   static class ConstructorTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "new java.math.BigDecimal('100.00')")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "new java.math.BigDecimal('100.00')")
     public String load(String id) {
       return "v";
     }
@@ -3333,17 +2901,9 @@ class ZetaCacheInterceptorTest {
     assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(100L);
   }
 
-  static class ConstantTtlFailureReader {
-
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "1 / 0")
-    public String load(String id) {
-      return "v";
-    }
-  }
-
   static class UnresolvedTtlPlaceholderReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "${users.hardTtl}")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "${users.hardTtl}")
     public String load(String id) {
       return "v";
     }
@@ -3359,55 +2919,20 @@ class ZetaCacheInterceptorTest {
     );
   }
 
-  static class UnresolvedPlaceholderReader {
-
-    @ZetaCached(cache = "${users.cache}", key = "#p0")
-    public String load(String id) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("an unresolved cache placeholder fails startup instead of becoming a literal namespace")
-  void unresolvedCachePlaceholderFailsStartup() {
-    assertRejectedAtStartup(() -> proxy(new UnresolvedPlaceholderReader()), "placeholder was not resolved");
-  }
-
-  static class ThrowingPlaceholderReader {
-
-    @ZetaCached(cache = "${users.cache}", key = "#p0")
-    public String load(String id) {
-      return "v";
-    }
-  }
-
-  @Test
-  @DisplayName("a placeholder resolver failure names the attribute role and method")
-  void placeholderResolverFailureNamesTheRole() {
-    DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
-    beanFactory.addEmbeddedValueResolver(value -> {
-      throw new IllegalArgumentException("missing property");
-    });
-    resolver = new PlanResolver(beanFactory);
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
-
-    assertRejectedAtStartup(() -> proxy(new ThrowingPlaceholderReader()), "cache name", "could not be resolved");
-  }
-
   static class PlaceholderReader {
 
-    @ZetaCached(cache = "${users.cache}", key = "#p0", hardTtl = "${users.hardTtl}", softTtl = "${users.softTtl}")
+    @ZetaCached(key = "'users:' + #p0", hardTtl = "${users.hardTtl}", softTtl = "${users.softTtl}")
     public String load(String id) {
       return "v-" + id;
     }
   }
 
   @Test
-  @DisplayName("${...} placeholders resolve in cache and both TTL attributes at plan resolution")
-  void placeholdersResolveInCacheAndTtls() {
+  @DisplayName("${...} placeholders resolve in both TTL attributes at plan resolution")
+  void placeholdersResolveInBothTtls() {
     DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
     beanFactory.addEmbeddedValueResolver(value ->
-      value.replace("${users.cache}", "users").replace("${users.hardTtl}", "60000").replace("${users.softTtl}", "5000")
+      value.replace("${users.hardTtl}", "60000").replace("${users.softTtl}", "5000")
     );
     resolver = new PlanResolver(beanFactory);
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
@@ -3422,7 +2947,7 @@ class ZetaCacheInterceptorTest {
 
   static class ResultKeyReader {
 
-    @ZetaCached(cache = "users", key = "#result.id")
+    @ZetaCached(key = "'users:' + (#result.id)")
     public Saved load(String id) {
       return new Saved(id, "ACTIVE", 1L);
     }
@@ -3436,7 +2961,7 @@ class ZetaCacheInterceptorTest {
 
   static class ResultTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "#result.ttl")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "#result.ttl")
     public String load(String id) {
       return id;
     }
@@ -3450,7 +2975,7 @@ class ZetaCacheInterceptorTest {
 
   static class ResultSoftTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", softTtl = "#result.ttl")
+    @ZetaCached(key = "'users:' + (#p0)", softTtl = "#result.ttl")
     public String load(String id) {
       return id;
     }
@@ -3464,7 +2989,7 @@ class ZetaCacheInterceptorTest {
 
   static class ResultBeforeInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result.id", beforeInvocation = true)
+    @ZetaInvalidate(key = "'users:' + (#result.id)", beforeInvocation = true)
     public Saved rename(String id) {
       return new Saved(id, "ACTIVE", 1L);
     }
@@ -3478,7 +3003,7 @@ class ZetaCacheInterceptorTest {
 
   static class VoidResultInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result")
+    @ZetaInvalidate(key = "'users:' + (#result)")
     public void rename(String id) {
       // no result to bind
     }
@@ -3492,7 +3017,7 @@ class ZetaCacheInterceptorTest {
 
   static class LiteralResultKeyReader {
 
-    @ZetaCached(cache = "users", key = "'#result'")
+    @ZetaCached(key = "'users:' + ('#result')")
     public String load(String id) {
       return id;
     }
@@ -3500,7 +3025,7 @@ class ZetaCacheInterceptorTest {
 
   static class DoubleQuotedLiteralResultKeyReader {
 
-    @ZetaCached(cache = "users", key = "\"#result\"")
+    @ZetaCached(key = "'users:' + (\"#result\")")
     public String load(String id) {
       return id;
     }
@@ -3532,7 +3057,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + (#p0)")
     public String save(String id) {
       calls.incrementAndGet();
       return "saved-" + id;
@@ -3548,7 +3073,7 @@ class ZetaCacheInterceptorTest {
     assertThat(proxy(target).save("42")).isEqualTo("saved-42");
     assertThat(target.calls).hasValue(1);
     verify(zeta).put(eq(key("users", "42")), eq("saved-42"), options.capture());
-    assertThat(options.getValue().sync()).isTrue();
+    assertThat(options.getValue().sync()).as("the write default is local-only, like PutPolicy").isFalse();
     assertThat(options.getValue().hardTtlMs().getAsLong()).isZero();
   }
 
@@ -3556,7 +3081,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaPut(cache = "users", condition = "#p0 != null")
+    @ZetaPut(key = "'users:' + #p0", condition = "#p0 != null")
     public String save(String id) {
       calls.incrementAndGet();
       return "saved-" + id;
@@ -3574,7 +3099,7 @@ class ZetaCacheInterceptorTest {
   }
 
   interface ArrayGuardWriter {
-    @ZetaPut(cache = "counts", key = "'k:' + #id", unless = "#counts[0] == 5")
+    @ZetaPut(key = "'counts:' + ('k:' + #id)", unless = "#counts[0] == 5")
     String save(String id, int[] counts);
   }
 
@@ -3609,7 +3134,7 @@ class ZetaCacheInterceptorTest {
 
   static class TtlWriter {
 
-    @ZetaPut(cache = "users", key = "#p0", hardTtl = "60000", softTtl = "5000", sync = false)
+    @ZetaPut(key = "'users:' + (#p0)", hardTtl = "60000", softTtl = "5000", sync = false)
     public String save(String id) {
       return "v";
     }
@@ -3644,12 +3169,7 @@ class ZetaCacheInterceptorTest {
 
   static class TypeReferenceTtlWriter {
 
-    @ZetaPut(
-      cache = "users",
-      key = "#p0",
-      hardTtl = "T(java.util.concurrent.TimeUnit).MINUTES.toMillis(5)",
-      sync = false
-    )
+    @ZetaPut(key = "'users:' + #p0", hardTtl = "T(java.util.concurrent.TimeUnit).MINUTES.toMillis(5)", sync = false)
     public String save(String id) {
       return "v";
     }
@@ -3670,7 +3190,7 @@ class ZetaCacheInterceptorTest {
 
     final List<String> events = new ArrayList<>();
 
-    @ZetaPut(cache = "users", key = "#p0", hardTtl = "#root.target.nextTtl(#p0)", sync = false)
+    @ZetaPut(key = "'users:' + (#p0)", hardTtl = "#root.target.nextTtl(#p0)", sync = false)
     public String save(String id) {
       events.add("body");
       return "v";
@@ -3700,7 +3220,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger ttlEvaluations = new AtomicInteger();
 
-    @ZetaPut(cache = "users", key = "#p0", hardTtl = "#root.target.nextTtl()", sync = false)
+    @ZetaPut(key = "'users:' + (#p0)", hardTtl = "#root.target.nextTtl()", sync = false)
     public String save(String id) {
       return null;
     }
@@ -3725,7 +3245,7 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger ttlEvaluations = new AtomicInteger();
 
-    @ZetaPut(cache = "users", key = "#p0", hardTtl = "#root.target.nextTtl()", unless = "true", sync = false)
+    @ZetaPut(key = "'users:' + (#p0)", hardTtl = "#root.target.nextTtl()", unless = "true", sync = false)
     public String save(String id) {
       return "v-" + id;
     }
@@ -3748,7 +3268,7 @@ class ZetaCacheInterceptorTest {
 
   static class ThrowingWriter {
 
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + (#p0)")
     public String save(String id) {
       throw new IllegalStateException("boom");
     }
@@ -3769,7 +3289,8 @@ class ZetaCacheInterceptorTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaPut(cache = "users", key = "#p0")
+    /** A bare parameter key keeps a null argument a null key instead of the text "null". */
+    @ZetaPut(key = "#p0")
     public String save(String id) {
       calls.incrementAndGet();
       return "v-" + id;
@@ -3790,7 +3311,7 @@ class ZetaCacheInterceptorTest {
 
   static class SyncedWriter {
 
-    @ZetaPut(cache = "users", key = "#p0", sync = true)
+    @ZetaPut(key = "'users:' + (#p0)", sync = true)
     public String save(String id) {
       return "v-" + id;
     }
@@ -3827,7 +3348,7 @@ class ZetaCacheInterceptorTest {
 
   static class MutatingWriter {
 
-    @ZetaPut(cache = "users", key = "#p0.id")
+    @ZetaPut(key = "'users:' + (#p0.id)")
     public MutableEntity save(MutableEntity entity) {
       entity.id = "mutated";
       return entity;
@@ -3846,7 +3367,7 @@ class ZetaCacheInterceptorTest {
 
   static class HugeTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "99999999999999999999")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "99999999999999999999")
     public String load(String id) {
       return id;
     }
@@ -3860,7 +3381,7 @@ class ZetaCacheInterceptorTest {
 
   static class UnencodableTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "3000000000000")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "3000000000000")
     public String load(String id) {
       return id;
     }
@@ -3874,7 +3395,7 @@ class ZetaCacheInterceptorTest {
 
   static class NumberTtlReader {
 
-    @ZetaCached(cache = "users", key = "#p0", hardTtl = "#p1")
+    @ZetaCached(key = "'users:' + (#p0)", hardTtl = "#p1")
     public String load(String id, Number ttl) {
       return "v-" + id;
     }
@@ -3947,7 +3468,7 @@ class ZetaCacheInterceptorTest {
 
   static class ResultKeyWriter {
 
-    @ZetaPut(cache = "users", key = "#result.id", hardTtl = "#result.ttl")
+    @ZetaPut(key = "'users:' + (#result.id)", hardTtl = "#result.ttl")
     public Saved save(String name) {
       return new Saved("id-" + name, "ACTIVE", 60_000L);
     }
@@ -3965,7 +3486,7 @@ class ZetaCacheInterceptorTest {
 
   static class NullResultKeyWriter {
 
-    @ZetaPut(cache = "users", key = "#result?.id")
+    @ZetaPut(key = "#result?.id")
     public Saved save(String name) {
       return new Saved(null, "ACTIVE", 1L);
     }
@@ -3982,7 +3503,7 @@ class ZetaCacheInterceptorTest {
 
   static class WholeResultWriter {
 
-    @ZetaPut(cache = "users", key = "#result")
+    @ZetaPut(key = "'users:' + (#result)")
     public String save(String id) {
       return "saved-" + id;
     }
@@ -3998,7 +3519,7 @@ class ZetaCacheInterceptorTest {
 
   static class ConditionalWriter {
 
-    @ZetaPut(cache = "users", key = "#result.id", unless = "#result.status != 'ACTIVE'")
+    @ZetaPut(key = "'users:' + (#result.id)", unless = "#result.status != 'ACTIVE'")
     public Saved save(String status) {
       return new Saved("id-" + status, status, 1L);
     }
@@ -4016,17 +3537,9 @@ class ZetaCacheInterceptorTest {
     verify(zeta, times(1)).put(anyString(), any(), any(PutPolicy.class));
   }
 
-  static class FailingUnlessWriter {
-
-    @ZetaPut(cache = "users", key = "#p0", unless = "#p0.charAt(99) == 'x'")
-    public Saved save(String id) {
-      return new Saved(id, "ACTIVE", 1L);
-    }
-  }
-
   static class FailingWriteUnlessService {
 
-    @ZetaPut(cache = "users", key = "#p0", unless = "#result.id.charAt(99) == 'x'")
+    @ZetaPut(key = "'users:' + (#p0)", unless = "#result.id.charAt(99) == 'x'")
     public Saved save(String id) {
       return new Saved(id, "ACTIVE", 1L);
     }
@@ -4042,7 +3555,7 @@ class ZetaCacheInterceptorTest {
 
   static class BrokenWriteUnless {
 
-    @ZetaPut(cache = "users", key = "#p0", unless = "#result +")
+    @ZetaPut(key = "'users:' + (#p0)", unless = "#result +")
     public Saved save(String id) {
       return new Saved(id, "ACTIVE", 1L);
     }
@@ -4062,7 +3575,7 @@ class ZetaCacheInterceptorTest {
 
     final List<String> events = new ArrayList<>();
 
-    @ZetaInvalidate(cache = "users", key = "#p0")
+    @ZetaInvalidate(key = "'users:' + (#p0)")
     public String rename(String id) {
       events.add("body");
       return "renamed-" + id;
@@ -4090,7 +3603,7 @@ class ZetaCacheInterceptorTest {
 
     final List<String> events = new ArrayList<>();
 
-    @ZetaInvalidate(cache = "users", key = "#p0", beforeInvocation = true, scope = InvalidatePolicy.Scope.LOCAL)
+    @ZetaInvalidate(key = "'users:' + (#p0)", beforeInvocation = true, scope = InvalidatePolicy.Scope.LOCAL)
     public String rename(String id) {
       events.add("body");
       return "renamed-" + id;
@@ -4116,7 +3629,7 @@ class ZetaCacheInterceptorTest {
 
   static class ResultInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result.id")
+    @ZetaInvalidate(key = "'users:' + (#result.id)")
     public Saved rename(String name) {
       return new Saved("id-" + name, "ACTIVE", 1L);
     }
@@ -4145,7 +3658,7 @@ class ZetaCacheInterceptorTest {
 
   static class NullResultInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result?.id")
+    @ZetaInvalidate(key = "#result?.id")
     public Saved rename(String name) {
       return null;
     }
@@ -4161,7 +3674,7 @@ class ZetaCacheInterceptorTest {
 
   static class DirectNullResultInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result.id")
+    @ZetaInvalidate(key = "'users:' + (#result.id)")
     public Saved rename(String name) {
       return null;
     }
@@ -4178,7 +3691,7 @@ class ZetaCacheInterceptorTest {
 
   static class FallbackInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result != null ? #result.id : #p0")
+    @ZetaInvalidate(key = "'users:' + (#result != null ? #result.id : #p0)")
     public Saved rename(String id) {
       return null;
     }
@@ -4194,7 +3707,7 @@ class ZetaCacheInterceptorTest {
 
   static class NullFallbackInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result != null ? #result.id : #p0.id")
+    @ZetaInvalidate(key = "'users:' + (#result != null ? #result.id : #p0.id)")
     public Saved rename(Saved fallback) {
       return null;
     }
@@ -4211,7 +3724,7 @@ class ZetaCacheInterceptorTest {
 
   static class NullKeyResultInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#result.id")
+    @ZetaInvalidate(key = "#result.id")
     public Saved rename(String name) {
       return new Saved(null, "ACTIVE", 1L);
     }
@@ -4227,7 +3740,7 @@ class ZetaCacheInterceptorTest {
 
   static class NullKeyInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#p0")
+    @ZetaInvalidate(key = "#p0")
     public String rename(String id) {
       return id;
     }
@@ -4246,36 +3759,10 @@ class ZetaCacheInterceptorTest {
 
   static class ThrowingInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#p0")
+    @ZetaInvalidate(key = "'users:' + (#p0)")
     public String rename(String id) {
       throw new IllegalStateException("boom");
     }
-  }
-
-  /**
-   * The key formats this class's PLAIN fixtures declare. The format is configuration now, so the
-   * fixture namespace names are configured once here instead of on each annotation.
-   */
-  private static NamespaceKeys plainKeys() {
-    return new NamespaceKeys(
-      KeyFormat.TYPED,
-      Map.of(
-        "plainUsers",
-        KeyFormat.PLAIN,
-        "plainInferred",
-        KeyFormat.PLAIN,
-        "plainDefault",
-        KeyFormat.PLAIN,
-        "plainRepeated",
-        KeyFormat.PLAIN,
-        "plainBatch",
-        KeyFormat.PLAIN,
-        "plainMulti",
-        KeyFormat.PLAIN,
-        "plainUnknown",
-        KeyFormat.PLAIN
-      )
-    );
   }
 
   @Test
@@ -4288,140 +3775,89 @@ class ZetaCacheInterceptorTest {
   }
 
   // ---------------------------------------------------------------------
-  // PLAIN keys
+  // flat-key contract
   // ---------------------------------------------------------------------
 
-  static class PlainReader {
+  static class ContainerKeyReader {
 
-    final AtomicInteger calls = new AtomicInteger();
-
-    @ZetaCached(cache = "plainUsers", key = "#p0")
-    public String load(Long id) {
-      calls.incrementAndGet();
-      return "real-" + id;
+    @ZetaCached(key = "#p0")
+    public String load(List<String> ids) {
+      return "v";
     }
   }
 
   @Test
-  @DisplayName("a PLAIN namespace encodes namespace:value")
-  void plainKeyEncoding() {
-    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
-    PlainReader target = new PlainReader();
-    missRunsBody();
+  @DisplayName("a container key is refused instead of stringified into an identity hash")
+  void containerKeyIsRefused() {
+    ContainerKeyReader service = proxy(new ContainerKeyReader());
 
-    assertThat(proxy(target).load(42L)).isEqualTo("real-42");
-    assertThat(target.calls).hasValue(1);
-    assertThat(lastKey).isEqualTo("plainUsers:42");
+    assertThatThrownBy(() -> service.load(List.of("a", "b")))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("container")
+      .hasMessageContaining("List");
+    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
   }
 
-  static class PlainInferredReader {
+  static class NumberKeyReader {
 
-    @ZetaCached(cache = "plainInferred", key = "#p0")
-    public String load(Long id) {
+    @ZetaCached(key = "'users:' + #p0")
+    public String load(Number id) {
       return "v-" + id;
     }
   }
 
   @Test
-  @DisplayName("PLAIN infers the key type from a single-argument key")
-  void plainInfersType() {
-    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
+  @DisplayName("a Long and an Integer that print the same share one flat key")
+  void longAndIntegerShareOneKey() {
+    NumberKeyReader service = proxy(new NumberKeyReader());
+
     missRunsBody();
+    service.load(42L);
+    String fromLong = lastKey;
 
-    proxy(new PlainInferredReader()).load(42L);
-
-    assertThat(lastKey).isEqualTo("plainInferred:42");
-  }
-
-  static class PlainDefaultReader {
-
-    @ZetaCached(cache = "plainDefault")
-    public String load(Long id) {
-      return "v-" + id;
-    }
-  }
-
-  @Test
-  @DisplayName("PLAIN rejects a single-argument default key at startup instead of printing an identity hash")
-  void plainDefaultKeyIsRejectedAtStartup() {
-    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
-
-    assertRejectedAtStartup(() -> proxy(new PlainDefaultReader()), "cannot use a default key");
-  }
-
-  static class PlainRepeatedReader {
-
-    @ZetaCached(cache = "plainRepeated", key = "#p0")
-    public String load(Long id) {
-      return "v-" + id;
-    }
-  }
-
-  @Test
-  @DisplayName("a PLAIN namespace keeps its format when the method repeats the name")
-  void repeatedCacheNameKeepsTheFormat() {
-    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     missRunsBody();
+    service.load(Integer.valueOf(42));
 
-    proxy(new PlainRepeatedReader()).load(42L);
-
-    assertThat(lastKey).isEqualTo("plainRepeated:42");
+    assertThat(fromLong).isEqualTo("users:42");
+    assertThat(lastKey).isEqualTo(fromLong);
   }
 
-  static class PlainBatchInvalidator {
+  static class PrefixInvalidator {
 
-    @ZetaInvalidate(cache = "plainBatch", key = "#ids", eachKey = true)
-    public void delete(List<Long> ids) {}
-  }
-
-  @Test
-  @DisplayName("eachKey in a PLAIN namespace infers the Iterable element type")
-  void plainEachKeyUsesTheElementType() {
-    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
-
-    proxy(new PlainBatchInvalidator()).delete(List.of(1L, 2L));
-
-    verify(zeta).invalidate(eq(List.of("plainBatch:1", "plainBatch:2")), any(InvalidatePolicy.class));
-  }
-
-  static class PlainMultiReader {
-
-    @ZetaCached(cache = "plainMulti")
-    public String load(Long first, Long second) {
-      return first + ":" + second;
-    }
+    @ZetaInvalidate(prefix = "'users:'")
+    public void importAll() {}
   }
 
   @Test
-  @DisplayName("PLAIN refuses a multi-argument default key at startup")
-  void plainMultiArgFailsStartup() {
-    resolver = new PlanResolver(null, () -> null, () -> plainKeys());
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
+  @DisplayName("a prefix declaration sweeps the family through clearPrefix")
+  void prefixDeclarationClearsTheFamily() {
+    proxy(new PrefixInvalidator()).importAll();
 
-    assertRejectedAtStartup(() -> proxy(new PlainMultiReader()), "cannot use a default key");
+    verify(zeta).clearPrefix(eq("users:"), any(InvalidatePolicy.class));
+    verify(zeta, never()).invalidate(anyString(), any(InvalidatePolicy.class));
   }
 
-  static class PlainUnknownReader {
+  static class KeyAndPrefixInvalidator {
 
-    @ZetaCached(cache = "plainUnknown", key = "#p0.id")
-    public String load(Saved saved) {
-      return saved.id;
-    }
+    @ZetaInvalidate(key = "'users:' + #p0", prefix = "'users:'")
+    public void rename(String id) {}
+  }
+
+  static class NeitherTargetInvalidator {
+
+    @ZetaInvalidate
+    public void rename(String id) {}
   }
 
   @Test
-  @DisplayName("a PLAIN namespace with an untyped expression key is accepted")
-  void plainUnknownTypeIsAccepted() {
-    NamespaceKeys keys = plainKeys();
-    resolver = new PlanResolver(null, () -> null, () -> keys);
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
-    proxy(new PlainUnknownReader());
+  @DisplayName("a declaration naming both a key and a prefix fails startup")
+  void keyAndPrefixTogetherFailStartup() {
+    assertRejectedAtStartup(() -> proxy(new KeyAndPrefixInvalidator()), "declares both key", "declare one target");
+  }
 
-    assertThat(keys.formats()).containsEntry("plainUnknown", KeyFormat.PLAIN);
+  @Test
+  @DisplayName("a declaration naming neither a key nor a prefix fails startup")
+  void missingTargetFailsStartup() {
+    assertRejectedAtStartup(() -> proxy(new NeitherTargetInvalidator()), "neither key nor prefix");
   }
 }

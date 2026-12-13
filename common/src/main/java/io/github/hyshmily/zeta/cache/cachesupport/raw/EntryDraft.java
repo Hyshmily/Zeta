@@ -23,10 +23,10 @@ import org.jspecify.annotations.Nullable;
  * modified: shape it, {@link #build()} it, discard it. One draft and one entry per modification;
  * the packed TTL fields decode and re-encode exactly once.
  *
- * <p><b>Entry points.</b> {@code EntryLifecycle.newEntry()} (blank draft wired to the manager's
+ * <p><b>Entry points.</b> {@code EntryLifecycle.newEntry()} (blank draft wired to the lifecycle's
  * jitter-aware arithmetic), {@code EntryLifecycle.editEntry(entry)} (seeded copy-on-write with
  * the same arithmetic), and {@link #of(CacheEntry)} / {@link #blank(ExpiryArithmetic)} for
- * callers without a manager.
+ * callers without an {@code EntryLifecycle}.
  *
  * <p><b>Value discipline.</b> {@link #value} stores the value as passed (no codec), so building
  * inside a {@code compute} callback is always lock-safe.
@@ -244,9 +244,9 @@ public final class EntryDraft {
   }
 
   /**
-   * Materializes the draft as an immutable {@link CacheEntry}. The draft has already rejected
-   * negative durations at the setters that accept them; the entry constructor owns the packed
-   * invariants and re-checks them once here.
+   * Materializes the draft as an immutable {@link CacheEntry}. Every duration setter validates its
+   * argument before mutating the draft, and blank defaults are valid, so the built entry is always
+   * encodable.
    *
    * @return a new immutable entry with the draft's logical fields
    */

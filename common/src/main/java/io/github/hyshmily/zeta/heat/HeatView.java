@@ -23,14 +23,14 @@ import org.jspecify.annotations.Nullable;
 /**
  * The read-only composition of the two heat sources: a valid Worker lease and the local TopK.
  *
- * <p>Keep-warm asks {@link #isLocalHot}; cluster-scoped actions ask {@link #isClusterHot}; a
- * business query may ask either or both.
+ * <p>Policy triggers query {@link #isLocalHot}, {@link #isClusterHot}, or both via
+ * {@link #matches(HeatTrigger, String)}.
  */
 @Internal
 public final class HeatView {
 
-  private final @Nullable HeatDirectory cluster;
   private final HotKeyDetector local;
+  private final @Nullable HeatDirectory cluster;
 
   /**
    * @param cluster the cluster lease table, or {@code null} when there is no Worker plane
@@ -42,7 +42,7 @@ public final class HeatView {
   }
 
   /**
-   * @param key the physical key
+   * @param key the business key
    * @return whether a valid cluster lease holds the key
    */
   public boolean isClusterHot(String key) {
@@ -54,7 +54,7 @@ public final class HeatView {
    * deployment has no Worker plane. A read-only administrative projection: it records no access and
    * never prunes.
    *
-   * @param key the physical key
+   * @param key the business key
    * @return the live HOT lease, or {@code null}
    */
   public @Nullable HeatLease clusterLease(String key) {
@@ -62,7 +62,7 @@ public final class HeatView {
   }
 
   /**
-   * @param key the physical key
+   * @param key the business key
    * @return whether the local TopK holds the key
    */
   public boolean isLocalHot(String key) {
@@ -70,7 +70,7 @@ public final class HeatView {
   }
 
   /**
-   * @param key the physical key
+   * @param key the business key
    * @return whether either source considers the key hot
    */
   public boolean isHot(String key) {
@@ -83,7 +83,7 @@ public final class HeatView {
    * local sketch, and {@code ANY} stops at the first hit.
    *
    * @param trigger the trigger mask
-   * @param key     the physical key
+   * @param key     the business key
    * @return whether the trigger accepts the key
    */
   public boolean matches(HeatTrigger trigger, String key) {

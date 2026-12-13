@@ -63,24 +63,28 @@ public final class ReadContext {
    */
   private static final long UNRESOLVED = Long.MIN_VALUE;
 
+  private final boolean report;
+  private final boolean callerRunsLoader;
   /**
    * The lazy TTL suppliers, memoized once per call. {@link GetPolicy} replaces a
    * {@code null} supplier with a constant zero, so both are always present.
    */
   private final LongSupplier rawHardTtlMs;
   private final LongSupplier rawSoftTtlMs;
-
   /** The single value source, or {@code null} when this call carries no source. */
   private final @Nullable CacheLoader<String, Object> loader;
-
-  private final boolean callerRunsLoader;
-  private final boolean report;
 
   /** Memoized hard TTL override; written once under {@code this}, read lock-free. */
   private volatile long hardTtl = UNRESOLVED;
 
   /** Memoized soft TTL override; written once under {@code this}, read lock-free. */
   private volatile long softTtl = UNRESOLVED;
+
+  /** Memoized hard TTL supplier/validation failure so a bad lazy supplier evaluates at most once. */
+  private volatile @Nullable RuntimeException hardTtlFailure;
+
+  /** Memoized soft TTL supplier/validation failure so a bad lazy supplier evaluates at most once. */
+  private volatile @Nullable RuntimeException softTtlFailure;
 
   private ReadContext(
     @Nullable CacheLoader<String, Object> loader,
@@ -117,13 +121,9 @@ public final class ReadContext {
     );
   }
 
-  /** Whether this call has a value source. */
-  public boolean hasSource() {
-    return loader != null;
-  }
-
   /**
-   * The single value source, or {@code null} when this call carries none.
+   * The single value source, or {@code null} when this context carries only shared batch policy
+   * knobs and memoized TTLs.
    *
    * <p>The seam a background refresh captures: the scheduled task takes this
    * reference instead of the context, so a queued refresh cannot pin the call's
@@ -146,15 +146,19 @@ public final class ReadContext {
   }
 
   /**
-   * Whether the given non-{@code null} loaded value may be stored in L1. A call with no source, or
-   * a plain-supplier adapter whose {@code isCacheable} keeps its default {@code true}, admits every
-   * non-null value.
+   * Whether the given key's non-{@code null} loaded value may be stored in L1. A call with no
+   * source, or a plain-supplier adapter whose {@code isCacheable} keeps its default {@code true},
+   * admits every non-null value.
    *
-   * @param value the non-{@code null} loaded value
+   * <p>The key travels with the value because {@link CacheLoader#isCacheable} takes both: the
+   * loader was already invoked with this key, so no call site has to derive it again.
+   *
+   * @param cacheKey the key the value was loaded for
+   * @param value    the non-{@code null} loaded value
    * @return {@code true} when the value may take L1 residency
    */
-  public boolean admits(Object value) {
-    return loader == null || loader.isCacheable(value);
+  public boolean admits(String cacheKey, Object value) {
+    return loader == null || loader.isCacheable(cacheKey, value);
   }
 
   /** @return whether this read feeds the Worker detection/reporting plane */
@@ -172,30 +176,43 @@ public final class ReadContext {
   }
 
   /**
-   * Memoized lazy hard TTL override ({@code 0}/{@code -1} = configured default): the
-   * underlying (possibly SpEL-backed) supplier evaluates at most once per call.
-   * This is the boundary a lazy override is validated at: the value does not
-   * exist until the supplier runs, so the same encodability rule the static
-   * {@link GetPolicy} boundary applies must be applied here.
+   * Memoized lazy hard TTL override ({@code 0} = configured default): the underlying (possibly
+   * SpEL-backed) supplier evaluates at most once per call, including when it returns an invalid
+   * value or throws. This is the boundary a lazy override is validated at, applying the same
+   * declaration rule as {@link GetPolicy}.
    *
    * @return the declared hard TTL override
-   * @throws IllegalArgumentException when the supplier returns a negative value other than
-   *                                  {@code -1}, or one above the packed maximum other than
-   *                                  {@link Long#MAX_VALUE}
+   * @throws IllegalArgumentException when the supplier returns a negative value, or one above the
+   *                                  packed maximum other than {@link Long#MAX_VALUE}
    */
   public long hardTtlMs() {
     long resolved = hardTtl;
-    if (resolved == UNRESOLVED) {
-      synchronized (this) {
-        resolved = hardTtl;
-        if (resolved == UNRESOLVED) {
-          long value = rawHardTtlMs.getAsLong();
-          CacheEntry.requireDeclaredTtl(value, "hardTtlMs");
-          hardTtl = resolved = value;
-        }
+    if (resolved != UNRESOLVED) {
+      return resolved;
+    }
+    RuntimeException failed = hardTtlFailure;
+    if (failed != null) {
+      throw failed;
+    }
+    synchronized (this) {
+      resolved = hardTtl;
+      if (resolved != UNRESOLVED) {
+        return resolved;
+      }
+      failed = hardTtlFailure;
+      if (failed != null) {
+        throw failed;
+      }
+      try {
+        long value = rawHardTtlMs.getAsLong();
+        CacheEntry.requireDeclaredHardTtl(value, "hardTtlMs");
+        hardTtl = value;
+        return value;
+      } catch (RuntimeException e) {
+        hardTtlFailure = e;
+        throw e;
       }
     }
-    return resolved;
   }
 
   /**
@@ -209,16 +226,31 @@ public final class ReadContext {
    */
   public long softTtlMs() {
     long resolved = softTtl;
-    if (resolved == UNRESOLVED) {
-      synchronized (this) {
-        resolved = softTtl;
-        if (resolved == UNRESOLVED) {
-          long value = rawSoftTtlMs.getAsLong();
-          CacheEntry.requireDeclaredTtl(value, "softTtlMs");
-          softTtl = resolved = value;
-        }
+    if (resolved != UNRESOLVED) {
+      return resolved;
+    }
+    RuntimeException failed = softTtlFailure;
+    if (failed != null) {
+      throw failed;
+    }
+    synchronized (this) {
+      resolved = softTtl;
+      if (resolved != UNRESOLVED) {
+        return resolved;
+      }
+      failed = softTtlFailure;
+      if (failed != null) {
+        throw failed;
+      }
+      try {
+        long value = rawSoftTtlMs.getAsLong();
+        CacheEntry.requireDeclaredSoftTtl(value, "softTtlMs");
+        softTtl = value;
+        return value;
+      } catch (RuntimeException e) {
+        softTtlFailure = e;
+        throw e;
       }
     }
-    return resolved;
   }
 }

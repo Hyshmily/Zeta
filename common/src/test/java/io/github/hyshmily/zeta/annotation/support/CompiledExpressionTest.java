@@ -20,7 +20,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Method;
 import java.util.Map;
-import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -63,11 +62,6 @@ class CompiledExpressionTest {
 
   @SuppressWarnings("unused")
   private String flagged(String id, boolean flag) {
-    return id;
-  }
-
-  @SuppressWarnings("unused")
-  private String boxedFlagged(String id, Boolean flag) {
     return id;
   }
 
@@ -201,9 +195,6 @@ class CompiledExpressionTest {
     assertThat(compiled("#p0 == #result").referencesResult()).isTrue();
     assertThat(compiled("'#result' + \"#p0\"").referencesResult()).isFalse();
     assertThat(compiled("#root.args[0]").referencesResult()).isFalse();
-
-    assertThat(compiled("#root.args").wholeRootArgs()).isTrue();
-    assertThat(compiled("#root.args[0]").wholeRootArgs()).isFalse();
   }
 
   @Test
@@ -413,9 +404,11 @@ class CompiledExpressionTest {
     // A bean reference resolves through the bean resolver every evaluation context carries; it needs
     // no method arguments, target or result snapshot, so it is a runtime call and not an
     // invocation-context dependency.
+    assertThat(compiled("@cacheConfig").referencesBean()).isTrue();
     assertThat(compiled("@cacheConfig").referencesInvocationContext()).isFalse();
     assertThat(compiled("@cacheConfig").needsContext()).isFalse();
     assertThat(compiled("@cacheConfig").isPureConstant()).isFalse();
+    assertThat(compiled("'users:' + #p0").referencesBean()).isFalse();
     assertThat(compiled("T(java.lang.Math).abs(-1)").isPureConstant()).isFalse();
     assertThat(compiled("new java.math.BigDecimal('1')").isPureConstant()).isFalse();
   }

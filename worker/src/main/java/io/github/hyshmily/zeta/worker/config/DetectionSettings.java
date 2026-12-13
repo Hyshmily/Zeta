@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.worker.config;
 
+import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
@@ -291,21 +292,15 @@ public record DetectionSettings(
     @Nullable
     private HotKeyRule resolveDefaultRule() {
       WorkerProperties.Defaults defaults = detection.getDefaults();
-      if (defaults == null || defaults.getHotQps() == null || defaults.getCool() == null) {
+      Integer hotQps = defaults != null ? defaults.getHotQps() : null;
+      WorkerProperties.Cool cool = defaults != null ? defaults.getCool() : null;
+      if (hotQps == null || cool == null) {
         if (detection.isEnabled()) {
           errors.add("detection.defaults is required in full (hot-qps + cool) when detection is enabled");
         }
         return null;
       }
-      return resolveRule(
-        DEFAULT_RULE_ID,
-        MatchType.REGEX,
-        ".*",
-        Integer.MIN_VALUE,
-        -1,
-        defaults.getHotQps(),
-        defaults.getCool()
-      );
+      return resolveRule(DEFAULT_RULE_ID, MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, hotQps, cool);
     }
 
     private List<HotKeyRule> resolveConfiguredRules(List<WorkerProperties.Rule> configured) {
@@ -322,34 +317,35 @@ public record DetectionSettings(
         }
         // Trim before the reserved-id comparison: " defaults " is the default rule's id with
         // padding, not a different rule, and an untrimmed metric tag would split the series.
-        String id = rule.getId() == null || rule.getId().isBlank() ? "rule-" + (i + 1) : rule.getId().trim();
+        String rawId = rule.getId();
+        String id = rawId == null || rawId.isBlank() ? "rule-" + (i + 1) : rawId.trim();
         if (!ids.add(id)) {
           // The first definition owns the id; keeping the duplicate would make RuleSet.of throw a
           // bare IllegalArgumentException before the validator can report its collected errors.
           errors.add("detection.rules[" + i + "].id '" + id + "' is duplicated");
           continue;
         }
-        if (rule.getMatch() == null || rule.getMatch().getType() == null) {
+        WorkerProperties.Match match = rule.getMatch();
+        if (match == null) {
           errors.add("detection.rules[" + i + "].match.type is required");
           continue;
         }
-        if (rule.getHotQps() == null || rule.getCool() == null) {
+        MatchType type = match.getType();
+        if (type == null) {
+          errors.add("detection.rules[" + i + "].match.type is required");
+          continue;
+        }
+        Integer hotQps = rule.getHotQps();
+        WorkerProperties.Cool cool = rule.getCool();
+        if (hotQps == null || cool == null) {
           errors.add("detection.rules[" + i + "] (" + id + ") is incomplete: hot-qps + cool are required");
           continue;
         }
-        WorkerProperties.Match match = Objects.requireNonNull(
-          rule.getMatch(),
-          "validated rule " + i + " carries a match block"
-        );
-        HotKeyRule resolved = resolveRule(
-          id,
-          Objects.requireNonNull(match.getType(), "validated rule " + i + " carries a match type"),
-          match.getKey(),
-          rule.getPriority(),
-          i,
-          rule.getHotQps(),
-          rule.getCool()
-        );
+        String pattern = normalizeMatchKey(id, type, match.getKey());
+        if (pattern == null) {
+          continue;
+        }
+        HotKeyRule resolved = resolveRule(id, type, pattern, rule.getPriority(), i, hotQps, cool);
         if (resolved != null) {
           rules.add(resolved);
         }
@@ -358,42 +354,75 @@ public record DetectionSettings(
     }
 
     /**
+     * Validates and normalizes {@code match.key}, applying the trailing-wildcard sugar:
+     * {@code PREFIX} with {@code users:*} configures the prefix {@code users:}, because that is the
+     * form an operator writes and the only form a text prefix can honour.
+     *
+     * <p>A {@code PREFIX} pattern may carry no other {@code '*'}: prefix matching is a literal
+     * {@code startsWith}, so {@code users:*:profile} would silently match no key at all. It is
+     * refused here, at startup, instead of becoming a rule that never fires. {@code EXACT} and
+     * {@code REGEX} patterns are untouched — a business key may contain {@code '*'}, and a regex
+     * owns its own syntax.
+     *
+     * @param id   the rule id, for error messages
+     * @param type the rule's match type (never {@code null})
+     * @param key  the configured {@code match.key}, possibly {@code null}
+     * @return the normalized non-blank pattern, or {@code null} when an error was appended
+     */
+    @Nullable
+    private String normalizeMatchKey(String id, MatchType type, @Nullable String key) {
+      if (key == null || key.isBlank()) {
+        errors.add("rule '" + id + "' has a blank match.key");
+        return null;
+      }
+      if (type != MatchType.PREFIX || key.indexOf('*') < 0) {
+        return key;
+      }
+      // One trailing '*' and nothing else: the bare '*' leaves no prefix to match on, and an inner
+      // '*' has no meaning in a startsWith test.
+      if (key.length() == 1 || key.indexOf('*') != key.length() - 1) {
+        errors.add(
+          "rule '" +
+            id +
+            "' has an ambiguous match.key '" +
+            CacheKeysPolicy.formatForLog(key) +
+            "': a PREFIX rule accepts one trailing '*' and no other, so write 'users:*' or 'users:'"
+        );
+        return null;
+      }
+      String prefix = key.substring(0, key.length() - 1);
+      if (prefix.isBlank()) {
+        errors.add("rule '" + id + "' has a blank match.key");
+        return null;
+      }
+      return prefix;
+    }
+
+    /**
      * Resolves one rule, appending every problem it has.
      *
-     * <p>The callers have already proved {@code hotQps} and {@code cool} non-null; the default
-     * rule's pattern is match-all so a direct {@code matches} call has the same meaning as the rule
-     * set's fallback. The rule set returns it directly when no other rule matched, so the report
-     * path never consults that matcher.
+     * <p>The callers have already validated {@code pattern}, {@code hotQps} and {@code cool}; the
+     * default rule's pattern is match-all so a direct {@code matches} call has the same meaning as
+     * the rule set's fallback. The rule set returns it directly when no other rule matched, so the
+     * report path never consults that matcher.
      */
     @Nullable
     private HotKeyRule resolveRule(
       String id,
       MatchType type,
-      @Nullable String pattern,
+      String pattern,
       int priority,
       int order,
       int hotQps,
       WorkerProperties.Cool cool
     ) {
-      if (pattern == null || pattern.isBlank()) {
-        errors.add("rule '" + id + "' has a blank match.key");
-        return null;
-      }
-      if (type == MatchType.NAMESPACE && (pattern.indexOf(':') >= 0 || pattern.indexOf('\u0000') >= 0)) {
-        errors.add("rule '" + id + "'.match.key must be the bare namespace without ':' or U+0000");
-        return null;
-      }
-
       if (hotQps < 1) {
         errors.add("rule '" + id + "'.hot-qps must be >= 1");
         return null;
       }
 
+      // hotQps >= 1 and windowMs >= 1 guarantee toWindowCount(hotQps) >= 1.
       long hotCount = window().toWindowCount(hotQps);
-      if (hotCount < 1) {
-        errors.add("rule '" + id + "' converts to hotCount " + hotCount + "; raise hot-qps or the window");
-        return null;
-      }
 
       CoolParameters params = resolveCoolParameters(id, cool, hotCount);
       if (params == null) {
@@ -494,7 +523,8 @@ public record DetectionSettings(
         return null;
       }
 
-      if (cool.getCoolQps() == null || cool.getCoolQps() < 1) {
+      Integer coolQps = cool.getCoolQps();
+      if (coolQps == null || coolQps < 1) {
         errors.add("rule '" + id + "'.cool.cool-qps must be >= 1");
         return null;
       }
@@ -517,11 +547,8 @@ public record DetectionSettings(
         return null;
       }
 
-      long coolCount = window().toWindowCount(cool.getCoolQps());
-      if (coolCount < 1) {
-        errors.add("rule '" + id + "'.cool.cool-qps converts to coolCount " + coolCount);
-        return null;
-      }
+      // coolQps >= 1 and windowMs >= 1 guarantee toWindowCount(coolQps) >= 1.
+      long coolCount = window().toWindowCount(coolQps);
 
       if (coolCount >= hotCount) {
         errors.add(
@@ -678,9 +705,9 @@ public record DetectionSettings(
     if (maxTrackedKeys <= 0) {
       return;
     }
+    long maxHeap = Runtime.getRuntime().maxMemory();
     long bytesPerKey = 2L * window.alignedSlices() * Long.BYTES + 96L;
     long estimatedBytes = maxTrackedKeys > Long.MAX_VALUE / bytesPerKey ? Long.MAX_VALUE : maxTrackedKeys * bytesPerKey;
-    long maxHeap = Runtime.getRuntime().maxMemory();
     if (estimatedBytes <= maxHeap / 2) {
       return;
     }

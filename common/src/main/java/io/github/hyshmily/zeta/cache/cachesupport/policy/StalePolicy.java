@@ -15,8 +15,6 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.policy;
 
-import org.jspecify.annotations.Nullable;
-
 /**
  * Defines what to do when a cache entry is soft-expired (stale) but not
  * yet hard-expired.
@@ -36,10 +34,5 @@ import org.jspecify.annotations.Nullable;
 public enum StalePolicy {
   RETURN,
   REVALIDATE,
-  SOFT_REFRESH;
-
-  /** The policy an unspecified ({@code null}) option resolves to — one definition for every read path. */
-  public static StalePolicy orDefault(@Nullable StalePolicy policy) {
-    return policy != null ? policy : SOFT_REFRESH;
-  }
+  SOFT_REFRESH,
 }

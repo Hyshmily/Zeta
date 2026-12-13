@@ -84,7 +84,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
       5,
       flightExecutor,
       // Production wiring shape: a registry whose default (disabled) config keeps every shard closed.
-      new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 64)
+      new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 64, null)
     );
     scheduler = Executors.newSingleThreadScheduledExecutor();
     EntryLifecycle lifecycle = new EntryLifecycle(l1, props);
@@ -143,7 +143,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
       }
 
       @Override
-      public boolean isCacheable(String value) {
+      public boolean isCacheable(String key, String value) {
         return false;
       }
     };

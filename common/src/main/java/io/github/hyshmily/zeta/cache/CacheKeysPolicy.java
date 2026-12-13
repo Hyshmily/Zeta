@@ -15,156 +15,70 @@
  */
 package io.github.hyshmily.zeta.cache;
 
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
-import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Static utility for validating cache key inputs across the library.
- * <p>
- * Defines the contract for what constitutes a valid cache key: keys must be
- * non-null and non-blank. Validation happens once, at each entry boundary: the
- * facade asserts its single-key arguments (fail-fast with
- * {@code IllegalArgumentException}) and filters its collection arguments
- * through {@link #validKeys} (invalid elements are skipped); the annotation
- * integration rejects a null logical key and prefixes a non-blank namespace;
- * and the sync layer guards the wire. Engine methods ({@link HotKeyCache},
- * {@link AccessCounter}) therefore assume valid keys on every path —
- * single-key and collection alike.
+ * The key rules every layer shares: what a valid key or prefix is, how a collection of keys is
+ * filtered and deduplicated, and how a key is rendered for a log line.
+ *
+ * <p><b>No envelope.</b> A cache key is exactly the string the caller wrote — {@code users:42},
+ * {@code app:v1:orders:9}, {@code home_banner}. Nothing is prefixed, suffixed or encoded, so the
+ * facade, an annotation expression, a {@code CacheLoader}, a {@code SyncEvent}, a heat lease and a
+ * Worker rule all see the same text. The price of that identity is that a prefix is only a prefix:
+ * {@code clearPrefix("user")} collects {@code users:1} as well, so a key scheme that sweeps by
+ * prefix must end its segments with a separator ({@code "users:"}).
+ *
+ * <p><b>Prefixes nest.</b> {@code users:} and {@code users:vip:} are both legal prefixes of
+ * {@code users:vip:1}, so every prefix consumer — the policy registry's longest-prefix match, the
+ * keep-warm probe, the wire's prefix-overlap test — orders its candidates longest-first.
+ *
+ * <p><b>Validation.</b> Keys and prefixes are validated once at each entry boundary: the facade
+ * asserts its single-key and prefix arguments ({@link #requireValidKey},
+ * {@link #requireValidPrefix}) and filters/deduplicates its collection arguments through
+ * {@link #distinctValidKeys}; the annotation integration rejects a blank or absent key expression;
+ * and the sync layer guards the wire. Engine methods ({@link HotKeyCache}, {@link AccessCounter})
+ * therefore assume valid, distinct keys on every path — single-key and collection alike.
  */
 @Internal
 public final class CacheKeysPolicy {
 
-  /** Delimiter between a TYPED annotation namespace and the logical key it addresses. */
-  public static final char NAMESPACE_DELIMITER = '\u0000';
-
-  /** Delimiter between a PLAIN annotation namespace and the logical key it addresses. */
-  public static final char PLAIN_DELIMITER = ':';
-
   /**
-   * Builds the physical key prefix of one annotation namespace.
+   * Renders a key, a prefix or an expression result for a log line or an exception message,
+   * escaping ASCII control characters as {@code \}{@code uXXXX}.
    *
-   * @param cache the namespace name (non-null, non-blank)
-   * @return {@code cache + NAMESPACE_DELIMITER}
+   * <p>A key may hold any character — it is the caller's own string — and U+0000, CR and LF are
+   * invisible or destructive in a terminal: two different keys would print identically, or forge a
+   * second line. Every diagnostic path renders through here.
+   *
+   * @param text the text to render
+   * @return {@code text} itself when it holds no control character
    */
-  public static String namespacePrefix(String cache) {
-    return cache + NAMESPACE_DELIMITER;
-  }
-
-  /**
-   * The logical name of a key's namespace: the segment before the delimiter, without the delimiter
-   * its encoding uses. A TYPED key ({@code users\u0000u-1}) and a PLAIN key ({@code users:u-1}) in
-   * the same namespace both answer {@code users}, so a caller can compare a key against a namespace
-   * name without knowing which layer produced it.
-   *
-   * @param cacheKey the physical key
-   * @return the bare namespace name, or {@code null} when the key carries no namespace
-   */
-  public static @Nullable String logicalNamespaceOf(String cacheKey) {
-    int idx = delimiterIndex(cacheKey);
-    return idx < 0 ? null : cacheKey.substring(0, idx);
-  }
-
-  /**
-   * The physical namespace prefix of a key, including the delimiter that belongs to its format.
-   *
-   * <p>{@link #logicalNamespaceOf(String)} drops the delimiter because a policy lookup by logical
-   * name does not need it; a registry keyed by physical prefix does. The two forms must not be
-   * mixed: a TYPED prefix ends with U+0000 and a PLAIN prefix ends with {@code ':'}.
-   *
-   * @param cacheKey the physical key
-   * @return the prefix including its delimiter, or {@code null} when the key has no namespace
-   */
-  public static @Nullable String physicalPrefixOf(String cacheKey) {
-    int idx = delimiterIndex(cacheKey);
-    return idx < 0 ? null : cacheKey.substring(0, idx + 1);
-  }
-
-  /**
-   * The body of a physical key with its namespace and delimiter stripped: {@code sku-1} for
-   * {@code flash:sku-1}, {@code [J:42]} for {@code users\u0000[J:42]}, and the key itself when it
-   * carries no namespace.
-   *
-   * <p>This is the one place a caller may slice an encoded key: the delimiter it splits at is the
-   * one this class owns, so a handler, a lease and a policy projection all report the same body.
-   *
-   * @param cacheKey the physical key
-   * @return the key body, or the key itself when it has no namespace
-   */
-  public static String keyBodyOf(String cacheKey) {
-    int idx = delimiterIndex(cacheKey);
-    return idx < 0 ? cacheKey : cacheKey.substring(idx + 1);
-  }
-
-  /**
-   * The bare prefix of a physical key: the same two-level split as {@link #logicalNamespaceOf},
-   * without the annotation delimiter and with a caller-supplied fallback.
-   *
-   * <p>The circuit-breaker shard id and the namespace policy must resolve the same key to the same
-   * bucket, so both use this one rule; the shard id is opaque and only drops the trailing
-   * delimiter to keep the map key compact. This is {@link #logicalNamespaceOf(String)} with a
-   * fallback instead of {@code null}.
-   *
-   * @param key           the physical key, or {@code null}
-   * @param defaultBucket the bucket for a key with no namespace
-   * @return the bare prefix, or {@code defaultBucket}
-   */
-  public static String prefixOf(@Nullable String key, String defaultBucket) {
-    if (key == null) {
-      return defaultBucket;
-    }
-    String namespace = logicalNamespaceOf(key);
-    return namespace != null ? namespace : defaultBucket;
-  }
-
-  /**
-   * The index of the delimiter that ends the namespace: the first of either form. The index is the
-   * one every accessor slices at — the TYPED prefix keeps the delimiter at it, the PLAIN prefix
-   * includes it — so no caller repeats the {@code -1} arithmetic. A delimiter at index zero means
-   * the key has no non-empty prefix.
-   *
-   * @param key the physical key
-   * @return the delimiter index, or {@code -1} when the key has no namespace
-   */
-  private static int delimiterIndex(String key) {
-    for (int i = 0, len = key.length(); i < len; i++) {
-      if (isDelimiter(key.charAt(i))) {
-        return i > 0 ? i : -1;
+  public static String formatForLog(String text) {
+    StringBuilder escaped = null;
+    for (int i = 0, length = text.length(); i < length; i++) {
+      char ch = text.charAt(i);
+      if (ch < 0x20 || ch == 0x7F) {
+        if (escaped == null) {
+          escaped = new StringBuilder(length + 8).append(text, 0, i);
+        }
+        escaped
+          .append("\\u")
+          .append(Character.forDigit((ch >>> 12) & 0xF, 16))
+          .append(Character.forDigit((ch >>> 8) & 0xF, 16))
+          .append(Character.forDigit((ch >>> 4) & 0xF, 16))
+          .append(Character.forDigit(ch & 0xF, 16));
+      } else if (escaped != null) {
+        escaped.append(ch);
       }
     }
-    return -1;
-  }
-
-  /**
-   * Whether {@code c} is one of the two namespace delimiters.
-   *
-   * @param c the character to test
-   * @return whether it separates a namespace from its key
-   */
-  public static boolean isDelimiter(char c) {
-    return c == NAMESPACE_DELIMITER || c == PLAIN_DELIMITER;
-  }
-
-  /**
-   * Whether {@code text} contains either namespace delimiter, so it cannot be a namespace name.
-   *
-   * @param text the candidate name
-   * @return whether a delimiter occurs anywhere in it
-   */
-  public static boolean containsDelimiter(String text) {
-    return text.indexOf(NAMESPACE_DELIMITER) >= 0 || text.indexOf(PLAIN_DELIMITER) >= 0;
-  }
-
-  /**
-   * Whether {@code text} ends with either namespace delimiter, so it is already a physical prefix.
-   *
-   * @param text the candidate prefix
-   * @return whether its last character is a delimiter
-   */
-  public static boolean hasTrailingDelimiter(String text) {
-    return !text.isEmpty() && isDelimiter(text.charAt(text.length() - 1));
+    return escaped == null ? text : escaped.toString();
   }
 
   /**
@@ -178,24 +92,81 @@ public final class CacheKeysPolicy {
   }
 
   /**
-   * Filters a caller-supplied key collection down to its valid elements,
-   * preserving the caller's order and any duplicate. The facade's collection
-   * verbs call this before delegating, so the engine below never re-checks a
-   * key: a collection whose every element is invalid becomes an empty list,
-   * which the facade treats as a no-op.
+   * Asserts that a single business key is neither {@code null} nor blank.
    *
-   * @param cacheKeys the keys to filter (never {@code null}; {@code null}
-   *                  elements are allowed and dropped)
-   * @return a new list holding only the non-null, non-blank keys
+   * @param cacheKey the key to validate
+   * @throws IllegalArgumentException when {@code cacheKey} is {@code null} or blank
    */
-  public static List<String> validKeys(Collection<String> cacheKeys) {
-    List<String> keys = new ArrayList<>(cacheKeys.size());
-    for (String key : cacheKeys) {
+  public static void requireValidKey(@Nullable String cacheKey) {
+    if (invalidCacheKey(cacheKey)) {
+      throw new IllegalArgumentException("cacheKey must not be null or blank");
+    }
+  }
+
+  /**
+   * Asserts that a business key prefix is neither {@code null} nor blank.
+   *
+   * @param prefix the prefix to validate
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
+   */
+  public static void requireValidPrefix(@Nullable String prefix) {
+    if (invalidCacheKey(prefix)) {
+      throw new IllegalArgumentException("prefix must not be null or blank");
+    }
+  }
+
+  /**
+   * Whether {@code key} lies under {@code prefix} — the one prefix test every extension point
+   * ({@code HotKeyContext.inPrefix}, {@code HeatLease.inPrefix}, {@code WorkerDecision.inPrefix},
+   * {@code SyncEvent.affectsPrefix}) answers with.
+   *
+   * <p><b>A blank prefix is an error, not a wildcard.</b> {@code startsWith("")} is true for every
+   * key, so a handler fed a missing configuration value would treat the whole table as one family.
+   * The prefix is validated with the same rule and the same exception as {@code Zeta.clearPrefix}.
+   *
+   * @param prefix the family prefix
+   * @param key    the business key (non-null by the caller's own invariant)
+   * @return whether {@code key} starts with {@code prefix}
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
+   */
+  public static boolean startsWith(@Nullable String prefix, String key) {
+    requireValidPrefix(prefix);
+    return key.startsWith(prefix);
+  }
+
+  /**
+   * Filters a caller-supplied key collection down to its distinct valid elements, keeping the first
+   * occurrence of each key in input order.
+   *
+   * <p>The facade's collection verbs call this once at the boundary so the engine below neither
+   * re-validates keys nor allocates duplicate stamps, flights or wire entries for repeated keys.
+   * The returned list is an immutable snapshot, so a concurrent mutation of the caller's collection
+   * cannot inject an unchecked element into deferred transactional work.
+   *
+   * @param cacheKeys the keys to filter (never {@code null}; {@code null} elements are allowed and
+   *                  dropped)
+   * @return an immutable list of distinct non-null, non-blank keys in first-seen order
+   */
+  public static List<String> distinctValidKeys(Collection<String> cacheKeys) {
+    Iterator<String> it = cacheKeys.iterator();
+    if (!it.hasNext()) {
+      return List.of();
+    }
+    String first = it.next();
+    if (!it.hasNext()) {
+      return invalidCacheKey(first) ? List.of() : List.of(first);
+    }
+    Set<String> distinct = new LinkedHashSet<>(CollectionSizing.capacity(cacheKeys.size()));
+    if (!invalidCacheKey(first)) {
+      distinct.add(first);
+    }
+    while (it.hasNext()) {
+      String key = it.next();
       if (!invalidCacheKey(key)) {
-        keys.add(key);
+        distinct.add(key);
       }
     }
-    return keys;
+    return distinct.isEmpty() ? List.of() : List.copyOf(distinct);
   }
 
   /**

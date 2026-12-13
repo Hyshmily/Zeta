@@ -65,7 +65,7 @@ import org.openjdk.jmh.annotations.Warmup;
 @State(Scope.Benchmark)
 public class WaveCounterBenchmark {
 
-  @Param({"64", "100000"})
+  @Param({ "64", "100000" })
   int keySpace;
 
   WaveCounter counter;
@@ -92,17 +92,17 @@ public class WaveCounterBenchmark {
   /** Single writer: the uncontended add path. */
   @Benchmark
   public void count_singleThread() {
-    int[] c = cursor.get();
-    if (++c[0] >= keySpace) {
-      c[0] = 0;
-    }
-    counter.count(keys[c[0]], 1);
+    recordNext();
   }
 
   /** Eight writers sharing one counter: the concurrent production shape. */
   @Benchmark
   @Threads(8)
   public void count_8threads() {
+    recordNext();
+  }
+
+  private void recordNext() {
     int[] c = cursor.get();
     if (++c[0] >= keySpace) {
       c[0] = 0;

@@ -19,16 +19,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.annotation.CachePlan.Invalidate.Operation;
+import io.github.hyshmily.zeta.annotation.CachePlan.Invalidate.Phase;
 import io.github.hyshmily.zeta.annotation.support.CompiledExpression;
-import io.github.hyshmily.zeta.annotation.support.KeyEncoding;
-import io.github.hyshmily.zeta.annotation.support.NamespaceKeys;
 import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.policy.KeyFormat;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.LongSupplier;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
@@ -66,27 +68,29 @@ class CachePlanTest {
   }
 
   @Test
-  @DisplayName("a type reference in a key resolves to its value")
+  @DisplayName("a type reference in a key resolves to its value at call time")
   void typeReferenceKeyResolves() {
     Method method = method("noArgs");
-    CachePlan.Key key = CachePlan.Key.of(encoding(method), method, compiled("T(java.lang.Math).max(1, 2)", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("T(java.lang.Math).max(1, 2)", method), bindings(method));
 
-    assertThat(key.resolve(new Object[0], null)).isEqualTo("users\u0000[I:2]");
-  }
-
-  @Test
-  @DisplayName("a constant key folds without a per-invocation context")
-  void constantKeyNeedsNoContext() {
-    Method method = method("noArgs");
-    CachePlan.Key key = CachePlan.Key.of(encoding(method), method, compiled("1 + 1", method), bindings(method));
-
-    assertThat(key.kind()).isEqualTo(CachePlan.Key.Kind.CONSTANT);
     assertThat(key.needsContext()).isFalse();
-    assertThat(key.resolve(new Object[0], null)).isEqualTo("users\u0000[I:2]");
+    assertThat(key.resolve(new Object[0], null)).isEqualTo("2");
   }
 
   @Test
-  @DisplayName("constant arithmetic folds to a millisecond constant at resolution")
+  @DisplayName("a constant key folds at resolution and every call returns the same text")
+  void constantKeyFoldsWithoutAContext() {
+    Method method = method("noArgs");
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("'users:' + (1 + 1)", method), bindings(method));
+
+    assertThat(key.needsContext()).isFalse();
+    assertThat(key.resultDependent()).isFalse();
+    assertThat(key.resolve(new Object[0], null)).isEqualTo("users:2");
+    assertThat(key.resolve(new Object[0], null)).isEqualTo("users:2");
+  }
+
+  @Test
+  @DisplayName("a constant arithmetic TTL folds to a millisecond constant at resolution")
   void constantArithmeticFolds() {
     CachePlan.Ttl ttl = ttl("softTtl", "60 * 1000", method("noArgs"), true);
 
@@ -118,67 +122,91 @@ class CachePlanTest {
   }
 
   @Test
-  @DisplayName("a literal key folds to a constant on a PLAIN zero-argument method")
-  void literalKeyFoldsOnPlainZeroArgumentMethod() {
-    Method method = method("noArgs");
-    KeyEncoding encoding = encoding(method, KeyFormat.PLAIN);
-    CachePlan.Key key = CachePlan.Key.of(encoding, method, compiled("'global'", method), bindings(method));
-
-    assertThat(key.kind()).isEqualTo(CachePlan.Key.Kind.CONSTANT);
-    assertThat(key.physicalKey()).isEqualTo("users:global");
-    assertThat(key.resolve(new Object[0], null)).isEqualTo("users:global");
-  }
-
-  static final class PlainSingleArgument {
-
-    @SuppressWarnings("unused")
-    private void load(String id) {}
-  }
-
-  @Test
-  @DisplayName("a PLAIN namespace rejects a default key even on a single-argument method")
-  void plainNamespaceRejectsASingleArgumentDefaultKey() throws NoSuchMethodException {
-    Method method = PlainSingleArgument.class.getDeclaredMethod("load", String.class);
-    KeyEncoding encoding = encoding(method, KeyFormat.PLAIN);
-    ParameterBindings bindings = ParameterBindings.of(PlainSingleArgument.class, method, null);
-
-    assertThatThrownBy(() -> CachePlan.Key.of(encoding, method, CompiledExpression.ABSENT, bindings))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("cannot use a default key");
-
-    CompiledExpression rootArgs = CompiledExpression.of(
-      "#root.args",
-      PARSER,
-      SUPPORT.emptyContext(),
-      "cache key",
-      method,
-      bindings,
-      false
-    );
-    assertThatThrownBy(() -> CachePlan.Key.of(encoding, method, rootArgs, bindings))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("cannot use a default key");
-  }
-
-  @Test
   @DisplayName("the disable sentinel is recognized on a folded constant, not on a dynamic expression")
   void theDisableSentinelIsRecognizedOnlyOnConstants() {
     Method method = method("noArgs");
 
     assertThat(ttl("softTtl", "-1", method, true).isDisabled()).isTrue();
     assertThat(ttl("softTtl", "-1 + 0", method, true).isDisabled()).as("a folded expression is a constant").isTrue();
-    assertThat(ttl("hardTtl", "-1", method, false).isDisabled()).as("a hard TTL cannot be disabled").isFalse();
+  }
+
+  /**
+   * A hard TTL always expires, so the soft window's sentinel is a typo for one of the two values a
+   * declaration can mean. Folding it into "inherit" would turn an explicit "off" into a lifetime
+   * nobody declared and only show up as an entry outliving its author's intent.
+   */
+  @Test
+  @DisplayName("a hard TTL refuses the disable sentinel instead of reading it as inherit")
+  void aHardTtlRefusesTheDisableSentinel() {
+    Method method = method("noArgs");
+
+    assertThatThrownBy(() -> ttl("hardTtl", "-1", method, false))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("hardTtl")
+      .hasMessageContaining("cannot be disabled")
+      .hasMessageContaining("use 0 to inherit");
+    assertThatThrownBy(() -> ttl("hardTtl", "0 - 1", method, false))
+      .as("a folded expression reaches the same rule")
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("cannot be disabled");
+    assertThatThrownBy(() -> ttl("hardTtl", "-2", method, false))
+      .as("every other negative is refused too")
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("negative");
+  }
+
+  @Test
+  @DisplayName("a dynamic TTL above the packed ceiling fails with IllegalStateException naming role and method")
+  void dynamicOutOfRangeTtlThrowsIllegalState() {
+    Method method = method("oneArg", String.class);
+    CachePlan.Ttl dynamicHard = ttl("hardTtl", "#p0", method, false);
+    ZetaEvaluationContext context = ZetaEvaluationContext.create(
+      null,
+      Fixture.class,
+      method,
+      new Object[] { 3_000_000_000_000L },
+      bindings(method),
+      SUPPORT,
+      false
+    );
+
+    assertThatThrownBy(() -> dynamicHard.evaluate(context))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("hardTtl")
+      .hasMessageContaining(method.toString());
+  }
+
+  @Test
+  @DisplayName("a read policy carries the declared stale policy and report flag")
+  void readPolicyCarriesTheDeclaredKnobs() {
+    LongSupplier zero = () -> 0L;
+
+    GetPolicy policy = CachePlan.readPolicy(zero, zero, false, StalePolicy.RETURN, false);
+
+    assertThat(policy.stalePolicy()).isEqualTo(StalePolicy.RETURN);
+    assertThat(policy.report()).isFalse();
+    assertThat(policy.callerRunsLoader()).as("an annotation read keeps the body on the caller thread").isTrue();
+  }
+
+  @Test
+  @DisplayName("a disabled soft window overrides the declared stale policy")
+  void disabledSoftWindowForcesReturn() {
+    LongSupplier zero = () -> 0L;
+
+    // REVALIDATE is refused when the plan is built; the supplier-level rule still has to hold for a
+    // soft TTL that only resolves at call time.
+    assertThat(CachePlan.readPolicy(zero, zero, true, StalePolicy.SOFT_REFRESH, true).stalePolicy()).isEqualTo(
+      StalePolicy.RETURN
+    );
   }
 
   @Test
   @DisplayName("a literal key folds even when the method has parameters")
   void literalKeyFoldsWithParameters() {
     Method method = method("twoArgs", String.class, String.class);
-    KeyEncoding encoding = encoding(method, KeyFormat.TYPED);
-    CachePlan.Key key = CachePlan.Key.of(encoding, method, compiled("'global'", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("'global'", method), bindings(method));
 
-    assertThat(key.kind()).isEqualTo(CachePlan.Key.Kind.CONSTANT);
-    assertThat(key.resolve(new Object[] { "a", "b" }, null)).isEqualTo("users\u0000[s6:global]");
+    assertThat(key.resolve(new Object[] { "a", "b" }, null)).isEqualTo("global");
   }
 
   @Test
@@ -186,22 +214,69 @@ class CachePlanTest {
   void nullConstantKeyFails() {
     Method method = method("noArgs");
 
-    assertThatThrownBy(() -> CachePlan.Key.of(encoding(method), method, compiled("null", method), bindings(method)))
+    assertThatThrownBy(() -> CachePlan.Key.of(method, compiled("null", method), bindings(method)))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("resolved to null");
   }
 
   @Test
-  @DisplayName("the canonical argument key yields null for a null argument instead of throwing")
-  void defaultArgumentsKeyReportsNull() {
-    Method method = method("twoArgs", String.class, String.class);
-    CachePlan.Key key = CachePlan.Key.of(encoding(method), method, CompiledExpression.ABSENT, bindings(method));
+  @DisplayName("a missing key expression is a declaration error, not an empty shared key")
+  void absentKeyExpressionFails() {
+    Method method = method("oneArg", String.class);
 
-    assertThat(key.kind()).isEqualTo(CachePlan.Key.Kind.ARGUMENTS);
-    assertThat(key.resolveOrNull(new Object[] { "a", null }, null)).isNull();
-    assertThatThrownBy(() -> key.resolve(new Object[] { "a", null }, null))
+    assertThatThrownBy(() -> CachePlan.Key.of(method, CompiledExpression.ABSENT, bindings(method)))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("null argument 1");
+      .hasMessageContaining("no key expression");
+  }
+
+  @Test
+  @DisplayName("a null argument yields a null key and only the resolving caller decides it is fatal")
+  void nullArgumentYieldsANullKey() {
+    Method method = method("oneArg", String.class);
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method));
+
+    assertThat(key.resolveOrNull(new Object[] { null }, null)).isNull();
+    assertThatThrownBy(() -> key.resolve(new Object[] { null }, null))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("resolved to null");
+  }
+
+  @Test
+  @DisplayName("a container key result is refused instead of stringified into an identity hash")
+  void containerKeyIsRefused() {
+    Method method = method("oneArg", String.class);
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method));
+
+    assertThatThrownBy(() -> key.resolve(new Object[] { List.of("a") }, null))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("container");
+    assertThatThrownBy(() -> key.resolve(new Object[] { Map.of("a", "b") }, null))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("container");
+    assertThatThrownBy(() -> key.resolve(new Object[] { new String[] { "a" } }, null))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("container");
+  }
+
+  @Test
+  @DisplayName("a blank key result is refused instead of addressing one shared entry")
+  void blankKeyIsRefused() {
+    Method method = method("oneArg", String.class);
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method));
+
+    assertThatThrownBy(() -> key.resolve(new Object[] { "   " }, null))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("blank");
+  }
+
+  @Test
+  @DisplayName("a Long and an Integer that print the same address one flat key")
+  void numbersShareOneTextKey() {
+    Method method = method("oneArg", String.class);
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method));
+
+    assertThat(key.resolve(new Object[] { 42L }, null)).isEqualTo("42");
+    assertThat(key.resolve(new Object[] { 42 }, null)).isEqualTo("42");
   }
 
   @Test
@@ -234,11 +309,46 @@ class CachePlanTest {
       .hasMessageContaining("more than 1024 keys");
   }
 
+  @Test
+  @DisplayName("the three removal phases are fixed at resolution, not per call")
+  void operationPhaseIsFixedAtResolution() {
+    Method method = method("oneArg", String.class);
+
+    Operation immediate = Operation.prefix(
+      CachePlan.Key.of(method, compiled("'users:'", method), bindings(method)),
+      new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true),
+      CompiledExpression.ABSENT
+    );
+    Operation preResolve = Operation.single(
+      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method)),
+      new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
+      CompiledExpression.ABSENT
+    );
+    Operation afterBody = Operation.single(
+      CachePlan.Key.of(method, compiled("'users:' + #result.id", method), bindings(method)),
+      new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
+      CompiledExpression.ABSENT
+    );
+    Operation conditioned = Operation.eachKey(
+      compiled("#p0", method),
+      0,
+      new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
+      compiled("#p0 != null", method)
+    );
+
+    assertThat(immediate.phase()).as("beforeInvocation runs before the body").isEqualTo(Phase.BEFORE_BODY);
+    assertThat(preResolve.phase())
+      .as("a result-independent key resolves before the body and applies after it")
+      .isEqualTo(Phase.PRE_RESOLVE_POST_APPLY);
+    assertThat(afterBody.phase()).as("#result forces the post-body phase").isEqualTo(Phase.AFTER_BODY);
+    assertThat(conditioned.phase())
+      .as("a condition always defers resolution past the body")
+      .isEqualTo(Phase.AFTER_BODY);
+  }
+
   private static Operation eachKeyOperation(Method method) {
     return Operation.eachKey(
-      "users",
-      encoding(method),
-      CompiledExpression.ABSENT,
+      compiled("#p0", method),
       0,
       new InvalidatePolicy(InvalidatePolicy.Scope.LOCAL, false),
       CompiledExpression.ABSENT
@@ -251,14 +361,6 @@ class CachePlanTest {
 
   private static CompiledExpression compiled(String raw, Method method) {
     return CompiledExpression.of(raw, PARSER, SUPPORT.emptyContext(), "cache key", method, bindings(method), true);
-  }
-
-  private static KeyEncoding encoding(Method method) {
-    return encoding(method, KeyFormat.TYPED);
-  }
-
-  private static KeyEncoding encoding(Method method, KeyFormat format) {
-    return new NamespaceKeys(format).encodingOf("users");
   }
 
   private static ParameterBindings bindings(Method method) {

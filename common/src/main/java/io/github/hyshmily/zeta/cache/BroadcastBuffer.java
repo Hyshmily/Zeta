@@ -77,29 +77,29 @@ public class BroadcastBuffer implements DisposableBean {
    */
   private final ReentrantReadWriteLock swapLock = new ReentrantReadWriteLock();
 
-  /** Serializes flush scheduling and cancellation. */
-  private final Object scheduleLock = new Object();
-
-  /** Approximate entry count of {@link #pending} to avoid {@code ConcurrentHashMap.size()} scans. */
-  private final AtomicLong pendingSizeApprox = new AtomicLong();
-
   /** Cumulative REFRESH broadcasts this buffer never buffered: send-executor rejection or entry cap. */
   private final AtomicLong saturationDropCounter = new AtomicLong();
-
-  /** Cumulative INVALIDATE-family messages that never reached the publisher. */
-  private final AtomicLong invalidatesDropped = new AtomicLong();
 
   /** Cumulative REFRESH broadcasts that failed at the publisher layer. */
   private final AtomicLong sendFailureCounter = new AtomicLong();
 
+  /** Cumulative INVALIDATE-family messages that never reached the publisher. */
+  private final AtomicLong invalidatesDropped = new AtomicLong();
+
+  /** Approximate entry count of {@link #pending} to avoid {@code ConcurrentHashMap.size()} scans. */
+  private final AtomicLong pendingSizeApprox = new AtomicLong();
+
+  /** Serializes flush scheduling and cancellation. */
+  private final Object scheduleLock = new Object();
+
   /** Published under {@link #swapLock}'s write lock during {@link #destroy()} to halt new records. */
   private volatile boolean closed;
 
-  @GuardedBy("swapLock")
-  private ConcurrentHashMap<String, Long> pending = new ConcurrentHashMap<>();
-
   /** Armed deferred flush future, or {@code null} when idle; mutated only under {@link #scheduleLock}. */
   private volatile @Nullable ScheduledFuture<?> scheduledFlush;
+
+  @GuardedBy("swapLock")
+  private ConcurrentHashMap<String, Long> pending = new ConcurrentHashMap<>();
 
   /**
    * Creates a {@link BroadcastBuffer}.
@@ -135,7 +135,7 @@ public class BroadcastBuffer implements DisposableBean {
    * <p>When {@code stillCurrent} is provided, it is checked under the swap read lock both before
    * and after merging to close the record-then-cancel race against concurrent invalidations.
    *
-   * @param key          the physical cache key
+   * @param key          the business key
    * @param version      the data version stamp to broadcast
    * @param stillCurrent predicate verifying {@code version} has not been superseded, or {@code null}
    */
@@ -178,7 +178,7 @@ public class BroadcastBuffer implements DisposableBean {
    * Cancels any buffered REFRESH for {@code key} at or below {@code version} and broadcasts a
    * single-key INVALIDATE message immediately.
    *
-   * @param key     the affected physical cache key
+   * @param key     the affected business key
    * @param version the invalidation's data version stamp
    */
   public void invalidate(String key, long version) {
@@ -207,15 +207,13 @@ public class BroadcastBuffer implements DisposableBean {
 
   /**
    * Cancels buffered REFRESH records under {@code prefix} at or below {@code clearStamp} and
-   * broadcasts a prefix-scoped invalidation message.
+   * broadcasts a prefix-scoped invalidation message. Callers validate {@code prefix} at the public
+   * boundary.
    *
-   * @param prefix     the physical key prefix (ignored when {@code null} or empty)
+   * @param prefix     the validated business key prefix
    * @param clearStamp the clear's data version stamp
    */
-  public void invalidatePrefix(@Nullable String prefix, long clearStamp) {
-    if (prefix == null || prefix.isEmpty()) {
-      return;
-    }
+  public void invalidatePrefix(String prefix, long clearStamp) {
     CacheSyncPublisher pub = publisherFor("INVALIDATE_PREFIX");
     if (pub == null) {
       return;
@@ -351,11 +349,16 @@ public class BroadcastBuffer implements DisposableBean {
   /**
    * Cancels any pending REFRESH for {@code key} whose version is at or below {@code version}.
    *
-   * @param key     the physical cache key
+   * @param key     the business key
    * @param version the invalidation version stamp
    */
   private void cancel(String key, long version) {
-    withReadLock(() -> cancelEntry(key, version));
+    swapLock.readLock().lock();
+    try {
+      cancelEntry(key, version);
+    } finally {
+      swapLock.readLock().unlock();
+    }
   }
 
   /**
@@ -368,34 +371,27 @@ public class BroadcastBuffer implements DisposableBean {
     if (entries.isEmpty()) {
       return;
     }
-    withReadLock(() -> {
+    swapLock.readLock().lock();
+    try {
       for (SyncEntry entry : entries) {
         cancelEntry(entry.key(), entry.version());
       }
-    });
+    } finally {
+      swapLock.readLock().unlock();
+    }
   }
 
   /**
    * Cancels all pending REFRESH entries matching {@code prefix} (or all entries when
    * {@code prefix} is {@code null}) at or below {@code clearStamp}.
    *
-   * @param prefix     the physical key prefix, or {@code null} for the entire buffer
+   * @param prefix     the business key prefix, or {@code null} for the entire buffer
    * @param clearStamp the clear's version stamp
    */
   private void cancelMatching(@Nullable String prefix, long clearStamp) {
-    withReadLock(() -> cancelWhere(prefix, clearStamp));
-  }
-
-  /**
-   * Executes a cancellation action while holding {@link #swapLock}'s read lock so counter updates
-   * cannot interleave with a flush swap reset.
-   *
-   * @param action the cancellation routine
-   */
-  private void withReadLock(Runnable action) {
     swapLock.readLock().lock();
     try {
-      action.run();
+      cancelWhere(prefix, clearStamp);
     } finally {
       swapLock.readLock().unlock();
     }
@@ -404,7 +400,7 @@ public class BroadcastBuffer implements DisposableBean {
   /**
    * Performs a lock-free version pre-check before taking the map bin lock to cancel {@code key}.
    *
-   * @param key     the physical cache key
+   * @param key     the business key
    * @param version the invalidation version stamp
    */
   private void cancelEntry(String key, long version) {
@@ -419,7 +415,7 @@ public class BroadcastBuffer implements DisposableBean {
    * Removes {@code key} from {@link #pending} inside the bin lock if its live version is at or
    * below {@code version}, updating the approximate entry counter atomically with removal.
    *
-   * @param key     the physical cache key
+   * @param key     the business key
    * @param version the invalidation version stamp
    */
   private void cancelInBin(String key, long version) {
@@ -436,7 +432,7 @@ public class BroadcastBuffer implements DisposableBean {
    * Scans {@link #pending} and cancels every entry whose version is at or below {@code version}
    * and whose key matches {@code prefix} (if non-null).
    *
-   * @param prefix  the physical key prefix, or {@code null} for all keys
+   * @param prefix  the business key prefix, or {@code null} for all keys
    * @param version the clear's version stamp
    */
   private void cancelWhere(@Nullable String prefix, long version) {
@@ -456,7 +452,7 @@ public class BroadcastBuffer implements DisposableBean {
    * flush that cannot keep up costs refresh hints instead of heap. A record for an already buffered
    * key still merges — it adds no entry.
    *
-   * @param key     the physical cache key
+   * @param key     the business key
    * @param version the data version stamp
    * @return {@code true} when the record is buffered, {@code false} when the entry cap dropped it
    */
@@ -477,7 +473,7 @@ public class BroadcastBuffer implements DisposableBean {
         }
         return version;
       }
-      return version > old ? version : old;
+      return Math.max(version, old);
     });
     return accepted[0];
   }
@@ -614,7 +610,9 @@ public class BroadcastBuffer implements DisposableBean {
     try {
       executor.execute(() -> send(chunk));
     } catch (RuntimeException e) {
-      logExecutorDrop(chunk.size(), e);
+      int dropped = chunk.size();
+      saturationDropCounter.addAndGet(dropped);
+      log.debug("Send executor refused the batch, dropping {} refresh broadcasts", dropped, e);
     }
   }
 
@@ -657,21 +655,10 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Records and logs a chunk dropped by {@link #sendExecutor}.
-   *
-   * @param dropped the number of dropped refresh items
-   * @param cause   the exception thrown by the send executor
-   */
-  private void logExecutorDrop(int dropped, RuntimeException cause) {
-    saturationDropCounter.addAndGet(dropped);
-    log.debug("Send executor refused the batch, dropping {} refresh broadcasts", dropped, cause);
-  }
-
-  /**
    * Detached broadcast item carrying a key and its newest version without retaining a reference to
    * the swapped {@link ConcurrentHashMap}.
    *
-   * @param key     the physical cache key
+   * @param key     the business key
    * @param version the newest version snapshot
    */
   private record SendItem(String key, long version) {}

@@ -15,7 +15,7 @@
  */
 package io.github.hyshmily.zeta.annotation;
 
-import io.github.hyshmily.zeta.policy.HeatTrigger;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import java.lang.annotation.Documented;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
@@ -30,11 +30,43 @@ import java.lang.annotation.Target;
  *
  * <p>
  * <b>The method body is the loader.</b> A hit returns the cached value and
- * never runs the body; a miss runs the body once and stores the result in L1
- * under {@code cache + '\u0000' + key}. Because the body is handed to the
+ * never runs the body; a miss runs the body once and stores the result in L1 under the key
+ * {@link #key()} produced. Because the body is handed to the
  * engine as a real loader, a soft-expired entry is served stale while one
  * background refresh runs behind the caller (design decisions: annotation
  * reads) and concurrent same-key misses merge through SingleFlight.
+ *
+ * <p>
+ * <b>The key is the caller's string, and it must be written out.</b> There is no namespace and no
+ * implicit default key: a method whose key expression is absent fails startup, and the expression's
+ * result is the literal cache key — {@code "'users:' + #id"} addresses {@code users:42}. Nothing is
+ * prefixed, encoded or decoded, so the same text reaches the cache, a {@code CacheLoader}, a
+ * {@code SyncEvent} and a Worker rule. The prefix is the author's to write, which is also what makes
+ * a plain {@code "users:42"} a legal programmatic key for the same entry.
+ *
+ * <pre>{@code
+ * @ZetaCached(key = "'users:' + #id", warmPattern = "users:*")
+ * User findUser(Long id) {
+ *   return repository.load(id);
+ * }
+ *
+ * @ZetaCached(
+ *   key = "'quotes:' + #symbol",
+ *   condition = "#symbol != null && !#symbol.isBlank()",
+ *   unless = "#result.stale()",
+ *   softTtl = "1000",
+ *   hardTtl = "5000",
+ *   stalePolicy = StalePolicy.SOFT_REFRESH
+ * )
+ * Quote quote(String symbol) {
+ *   return feed.snapshot(symbol);
+ * }
+ *
+ * @ZetaCached(key = "'home_banner'", warmPattern = "home_banner", hardTtl = "${app.cache.banner-ttl-ms:60000}")
+ * Optional<Banner> homeBanner() {
+ *   return bannerRepository.findCurrent();
+ * }
+ * }</pre>
  *
  * <p>
  * <b>Contract.</b>
@@ -55,9 +87,8 @@ import java.lang.annotation.Target;
  * request-scoped state must therefore not be given a soft TTL. A refresh
  * failure reaches the engine's failure path (WARN plus a closed retry window),
  * so a failing source is not re-run on every stale read.</li>
- * <li>Configuration is validated when the bean is proxied: a cache name that
- * is blank, a conflicting verb, two
- * views declaring the same read/write verb with different attributes, a
+ * <li>Configuration is validated when the bean is proxied: a blank or absent key expression, a
+ * conflicting verb, two views declaring the same read/write verb with different attributes, a
  * {@code void}/{@code Void} return, an unparsable expression, an unknown SpEL
  * variable (when the method's parameter names are discoverable), an
  * out-of-range {@code #pN}/{@code #aN}, a digits-only TTL literal outside the
@@ -74,47 +105,34 @@ import java.lang.annotation.Target;
  * </ul>
  *
  * <p>
- * <b>One read or write verb per method.</b> A method may carry one of
- * {@code @ZetaCached} and {@link ZetaPut}; declaring both is rejected at method
- * resolution. {@link ZetaInvalidate} may be repeated, but may not be combined
- * with a read or write verb on the same method. A composed annotation that
- * meta-annotates one of the verbs is discovered with its {@code @AliasFor}
- * overrides.
+ * <b>One verb family per method.</b> A method carries {@code @ZetaCached} alone, a
+ * {@link ZetaPut} (optionally with {@link ZetaInvalidate} declarations), or
+ * {@code @ZetaInvalidate} alone. A read never shares a method with a write or a removal, and a
+ * write never shares one with a removal-only view; any other combination is rejected at method
+ * resolution. A composed annotation that meta-annotates one of the verbs is discovered with its
+ * {@code @AliasFor} overrides.
+ *
+ * <p>
+ * <b>Warming is declared, never inferred.</b> A key expression has no pattern the layer could
+ * derive on its own, so a method that should also be its family's background loader says so
+ * explicitly with {@link #warmPattern()}; a method without one takes no part in prewarming or
+ * renewal, and its triggers, static TTL and renewal window belong to
+ * {@link io.github.hyshmily.zeta.policy.ZetaWarmConfigurer} and {@code zeta.local.warm.overrides}.
+ * The annotation's own {@link #hardTtl()}/{@link #softTtl()} apply to the entry a call creates; a
+ * cold prewarm of the same key uses its pattern's lifetime.
  *
  * <p>
  * <b>{@code Optional} contracts.</b> A method returning {@code Optional<T>}
  * stores the unwrapped {@code T}, so a raw and an optional read of the same
  * domain value share one entry; a hit is rewrapped as {@code Optional.of(value)}.
  * {@code Optional.empty()} is a null result and is never stored.
- *
- * <pre>{@code
- * @ZetaCached(cache = "users", key = "#id")
- * User findUser(String id) {
- *   return repository.load(id);
- * }
- *
- * @ZetaCached(cache = "quotes", key = "#symbol", softTtl = "1000", hardTtl = "5000")
- * Quote quote(String symbol) {
- *   return feed.snapshot(symbol);
- * }
- * }</pre>
  */
 @Target({ ElementType.METHOD, ElementType.ANNOTATION_TYPE })
 @Retention(RetentionPolicy.RUNTIME)
 @Documented
 public @interface ZetaCached {
   /**
-   * The cache namespace. Every physical L1 key of this method is
-   * {@code cache + delimiter + key}, where the delimiter comes from the configured
-   * {@link io.github.hyshmily.zeta.policy.KeyFormat}. Must not contain {@code U+0000} or {@code ':'}.
-   * Supports {@code ${...}} placeholders, resolved once when the method's plan is created.
-   *
-   * @return the namespace
-   */
-  String cache() default "";
-
-  /**
-   * SpEL expression resolving the logical key, evaluated once per call with the
+   * SpEL expression resolving the cache key, evaluated once per call with the
    * method arguments bound as {@code #p0}/{@code #a0} and by parameter name
    * ({@code #id}) — discovered from the method that declares the verb
    * annotation, falling back to the most-specific method when the declaring view
@@ -125,42 +143,33 @@ public @interface ZetaCached {
    * are available. {@code #result} is not: the key is resolved before the body
    * runs.
    *
-   * <p>
-   * Empty means the default key: a canonical encoding of the arguments (see
-   * {@link io.github.hyshmily.zeta.annotation.support.DefaultKey}) — text
-   * values length-prefixed, numeric/Boolean and primitive-array elements
-   * tagged, not the bare {@code toString()} of a list. A {@code null} argument
-   * or a resolved {@code null} key is a configuration bug and fails the call
-   * rather than addressing the default key. Two values of different
-   * reference-array component types whose element encodings coincide, or
-   * non-array objects with the same {@code toString()}, can still share an
-   * encoding; declare an explicit key when that matters.
+   * <p><b>Mandatory, with no default.</b> There is no namespace to fall back on and no canonical
+   * argument encoding to invent, so an absent expression has no meaning: two methods whose bare
+   * {@code find(Long id)} were folded into one key would collide and fail on a
+   * {@code ClassCastException} at read time. Declaring the attribute without a default makes that a
+   * compile error instead of a wrong entry.
    *
-   * <p>
-   * An explicit expression that resolves to an array — {@code #p0} on a
-   * {@code byte[]}/{@code String[]}, {@code #root.args}, a varargs tail, or an
-   * array {@code #result} on a write — is encoded by content with the same
-   * canonical encoder. Its identity hash is never used, so a freshly built
-   * array still hits the same entry. Only the whole {@code #root.args} reference
-   * (parentheses allowed) uses the multi-argument default encoding; a larger
-   * expression that returns the argument array is encoded as one value.
+   * <p><b>The result is the key text.</b> A {@code String} result is used as written. Any other
+   * non-null value is converted with {@link String#valueOf(Object)}, so {@code key = "#id"} on a
+   * {@code Long} addresses {@code "42"} — and nothing else: no type tag, no length prefix, so
+   * {@code 42L} and {@code Integer.valueOf(42)} address the same entry. A container result (an
+   * array, a {@code Collection} or a {@code Map}) is rejected rather than stringified into an
+   * identity hash, because {@code [I@1a2b3c} is never a key anyone meant. A blank result, and a
+   * {@code null} one, fail the call.
    *
-   * <p>
-   * A context-free expression is folded to a constant physical key at
-   * resolution; a constant {@code null} key fails startup instead of failing
-   * every call.
+   * <p>A context-free expression is folded to a constant key at resolution; a constant
+   * {@code null} or blank key fails startup instead of failing every call.
    *
-   * @return the key expression, or empty for the default key
+   * @return the key expression
    */
-  String key() default "";
+  String key();
 
   /**
    * SpEL expression deciding whether this call enters the cache at all,
    * evaluated before the key and before the body. A {@code false} result runs
    * the body directly: no L1 lookup, no loader and no key resolution. This is
    * the supported way to skip a cache for a nullable key argument —
-   * {@code condition = "#id != null"} — without making the default key accept a
-   * null argument.
+   * {@code condition = "#id != null"} — without making the key expression accept a null argument.
    *
    * <p>
    * {@code #result} is not available: the expression runs before the body. A
@@ -192,84 +201,106 @@ public @interface ZetaCached {
    * Either a literal millisecond count ({@code "60000"}) or a SpEL expression
    * ({@code "#vip ? 600000 : 60000"}).
    *
-   * <p>The declaration vocabulary is the same on every attribute: empty, {@code "0"} and
-   * {@code "-1"} all mean the configured default (a hard TTL cannot be switched off), every
-   * positive value is the lifetime, and {@link Long#MAX_VALUE} means the entry never expires.
+   * <p>Empty and {@code "0"} inherit {@code zeta.local.hard-ttl-ms}, every positive value is the
+   * lifetime in milliseconds (up to the encodable ceiling {@code 2147483647000} ms), and
+   * {@link Long#MAX_VALUE} means the entry never expires. A hard TTL cannot be switched off, so
+   * {@code "-1"} — the soft window's disable sentinel — is rejected instead of being folded into the
+   * default.
    *
    * <p>
    * A literal — optionally signed — is folded to a constant at method
-   * resolution and surrounding whitespace is ignored; any other negative literal
+   * resolution and surrounding whitespace is ignored; a negative literal
    * fails startup, and so does a digits-only literal outside the {@code long}
    * range. Supports {@code ${...}} placeholders. An expression is compiled once; a
-   * context-free expression is folded at resolution, and a negative fold other than {@code -1}
+   * context-free expression is folded at resolution, and a negative fold
    * fails startup because SpEL's integer arithmetic overflows at 32 bits. A dynamic expression is
    * evaluated lazily — only when the engine actually needs it (entry creation, renewal, or a
    * soft-expire refresh), never on a plain hit. A malformed expression or
-   * an unknown SpEL variable fails startup; at evaluation time a negative result other than
-   * {@code -1} fails instead of falling back to the default, and a {@code BigInteger} or
+   * an unknown SpEL variable fails startup; at evaluation time a negative result
+   * fails instead of falling back to the default, and a {@code BigInteger} or
    * {@code BigDecimal} result that is not exactly representable as a {@code long} fails instead of
-   * wrapping into a positive lifetime or the {@code -1} sentinel.
+   * wrapping into a positive lifetime.
    * {@code #result} is not available here (the same reason as {@link #key()}).
+   *
+   * <p>This is the lifetime of the entry a <b>call</b> creates. A cold prewarm of the same key has
+   * no invocation to evaluate the expression in, so it stores under the pattern's static TTL.
    *
    * @return the hard TTL literal or expression
    */
   String hardTtl() default "";
 
   /**
-   * Soft TTL override — how long the entry is served without revalidation before a background
-   * refresh is armed. Same literal-or-SpEL rule as {@link #hardTtl()}, evaluated independently:
-   * {@code "-1"} disables the window outright (no warming path resurrects it), {@code ""}
-   * or {@code "0"} inherits {@code zeta.local.soft-ttl-ms}, and {@link Long#MAX_VALUE} means the
-   * entry never goes stale.
+   * Soft TTL override — how long, in milliseconds, the entry is served without revalidation before
+   * a background refresh is armed. Supports literals, {@code ${...}} placeholders, and SpEL
+   * expressions under the same parsing and evaluation rules as {@link #hardTtl()}, evaluated
+   * independently: {@code "-1"} disables the soft window outright (no warming path resurrects it),
+   * {@code ""} or {@code "0"} inherits {@code zeta.local.soft-ttl-ms}, a positive value is the soft
+   * window (up to {@code 2147483647000} ms), and {@link Long#MAX_VALUE} means the entry never goes
+   * stale.
    *
    * @return the soft TTL literal or expression
    */
   String softTtl() default "";
 
   /**
-   * Which heat signal may prewarm a missing entry for this method's namespace.
-   * {@link HeatTrigger.Option#INHERIT} takes the global
-   * {@code zeta.local.warm.prewarm.trigger}.
+   * Whether this access is reported to the Worker for hot-key detection. {@code false} keeps the
+   * read out of the reporting pipeline while leaving L1 behaviour untouched — the form for a
+   * low-frequency admin or health view whose hits would only add noise to the frequency signal.
    *
-   * @return the prewarm trigger declaration
+   * <p>The access is still counted locally: {@link io.github.hyshmily.zeta.Zeta.TagMode} separates
+   * the two, and this attribute drives the report half only.
+   *
+   * @return whether reads of this method feed the Worker detection plane
    */
-  HeatTrigger.Option prewarm() default HeatTrigger.Option.INHERIT;
+  boolean report() default true;
 
   /**
-   * Which heat signal may renew a resident entry before its deadline.
-   * {@link HeatTrigger.Option#INHERIT} takes the global
-   * {@code zeta.local.warm.keep-warm.trigger}. The trigger is independent of the soft TTL:
-   * a hard-only namespace can renew, and a namespace with a soft window still needs this
-   * declaration (or the global default) to opt in.
+   * The key pattern this read method background-loads for its family, or empty when this method is
+   * not a loader.
    *
-   * @return the keep-warm trigger declaration
+   * <p><b>One declaration, and it must be invertible.</b> Supports {@code ${...}} placeholders. A
+   * background load holds a key and nothing else, so the method has to accept an argument the key's
+   * own text reproduces:
+   * <ul>
+   * <li>A prefix pattern ({@code "users:*"}) requires exactly one non-varargs parameter of a
+   * reversible scalar type ({@code String}, any primitive or wrapper, {@code BigInteger},
+   * {@code BigDecimal}, {@code UUID}, {@code LocalDate}, {@code LocalTime}, {@code LocalDateTime},
+   * {@code Instant}, {@code Duration}, or an enum whose {@code toString()} equals {@code name()}),
+   * and the key expression must evaluate to {@code patternLiteral + arg} without referencing
+   * {@code #root} or Spring beans ({@code @beanName}).</li>
+   * <li>An exact pattern ({@code "home_banner"}) requires a zero-argument method and a key equal to
+   * the pattern without referencing {@code #root} or Spring beans.</li>
+   * </ul>
+   * Every other shape (including bare {@code "*"} or middle wildcards such as
+   * {@code "users:*:profile"}) fails startup, because the loader would otherwise invoke the method
+   * with a value no caller ever passed — bind complex loaders through
+   * {@link io.github.hyshmily.zeta.policy.ZetaWarmConfigurer} instead.
+   *
+   * <p><b>What the load cannot honor.</b> It runs on the unwrapped target, so transaction or
+   * method-security advice on the method is not part of it; the plan therefore refuses a
+   * {@link #condition()} and an {@link #unless()} that reads invocation arguments or {@code #root}
+   * ({@code #result} and {@code @beanName} are allowed in {@code unless}). A method whose body
+   * depends on caller-scoped advice must bind its loader programmatically.
+   *
+   * <p><b>One loader per pattern.</b> Two read methods may not name the same pattern: the second
+   * would make which value a broadcast warms depend on declaration order.
+   *
+   * @return the pattern this method warms, or empty when it warms nothing
    */
-  HeatTrigger.Option keepWarm() default HeatTrigger.Option.INHERIT;
+  String warmPattern() default "";
 
   /**
-   * Authorize the framework to bind this method itself as its namespace's background loader.
+   * What to do when the entry is soft-expired (stale). Defaults to
+   * {@link StalePolicy#SOFT_REFRESH}: serve the stale value and arm exactly one background refresh.
+   * {@link StalePolicy#REVALIDATE} blocks the caller and reloads instead; {@link StalePolicy#RETURN}
+   * serves the stale value and never refreshes.
    *
-   * <p>It is sugar for a programmatic loader, not a second resolution model: the method is
-   * validated at startup and then registered as the same background-loader declaration a
-   * {@code ZetaWarmConfigurer} would produce. The validation rejects a non-reversible key, a
-   * dynamic or conflicting TTL for prewarm, a {@code condition}, and an {@code unless} that reads
-   * anything but {@code #result}.
+   * <p>{@code REVALIDATE} requires a soft window: a method whose {@code softTtl} is a constant
+   * {@code "-1"} has none, so the combination fails startup rather than silently degrading to
+   * {@code RETURN}. A {@code softTtl} that only resolves at call time cannot be judged here; the
+   * engine then keeps the declaration and applies the disabled-window rule at runtime.
    *
-   * <p><b>The load runs outside the caller's advice chain.</b> It invokes the method reflectively
-   * on the unwrapped target, so a transaction or method-security advice on the method is not part
-   * of that call; when only the proxy exposes the annotated view (a repository or a scoped proxy),
-   * the call re-enters the whole chain with no caller state. The plan is built while the bean is
-   * still being proxied, so the advisors are not visible there: startup logs one WARN naming every
-   * advisor that applies to the method and cannot run as it does for the caller. A method whose
-   * body depends on that advice — a transaction, method security, request-scoped state — must bind
-   * its loader through {@link io.github.hyshmily.zeta.policy.ZetaWarmConfigurer} instead.
-   *
-   * <p>A namespace may have at most one canonical warmed read method. If another
-   * {@code @ZetaCached} method in the same namespace produces a different key shape, or another
-   * declaration already registered a loader, startup fails rather than letting a broadcast warm
-   * the wrong entry.
-   *
-   * @return whether this method is its namespace's background loader
+   * @return the stale-entry policy for this read
    */
-  boolean selfWarmLoader() default false;
+  StalePolicy stalePolicy() default StalePolicy.SOFT_REFRESH;
 }

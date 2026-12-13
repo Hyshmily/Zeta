@@ -96,7 +96,7 @@ public class EntryLifecycle {
    * @param now      the per-call monotonic-millis sample
    * @return the surviving resident, or {@code null} when the key is absent
    */
-  @SuppressWarnings("all")
+  @SuppressWarnings("NullAway") // ConcurrentMap.computeIfPresent returns null to remove
   public @Nullable CacheEntry evictIfExpired(String cacheKey, @Nullable CacheEntry raw, long now) {
     if (raw == null || !ttlPolicy.isLogicallyExpired(raw, now)) {
       return raw;
@@ -134,7 +134,7 @@ public class EntryLifecycle {
     if (version <= 0L) {
       return invalidatedAt.getIfPresent(key) != null;
     }
-    if (watermarks.coversPrefix(key, version)) {
+    if (watermarks.coversForWrite(key, version)) {
       return true;
     }
     Long tombstone = invalidatedAt.getIfPresent(key);
@@ -164,38 +164,42 @@ public class EntryLifecycle {
   }
 
   /**
-   * Returns the table-wide clear watermark this node has applied, whichever path recorded it — a
-   * local {@code clear()} or a peer {@code INVALIDATE_ALL}.
+   * Returns the stamp a table-wide sweep has actually reached on this node, whichever path ran it —
+   * a local {@code clear()} or a peer {@code INVALIDATE_ALL}.
    *
-   * <p>Readers that need to decide whether an incoming clear is already covered must ask here
-   * rather than keep a second copy of the stamp: a locally applied clear that never reached the
-   * sync receiver would leave a private counter behind, and a delayed peer clear at or below the
-   * local watermark would then sweep and kill flights a second time.
+   * <p>Readers that need to decide whether an incoming clear is already covered must ask here rather
+   * than keep a second copy of the stamp: a locally applied clear that never reached the sync
+   * receiver would leave a private counter behind, and a delayed peer clear at or below the swept
+   * stamp would then sweep and kill flights a second time.
    *
-   * @return the applied full-clear stamp, or {@code 0} when no full clear has been applied
+   * <p><b>This is the swept stamp, not the write floor.</b> The two are different facts: a saturated
+   * prefix table folds every prefix into the write floor (writes at or below it are refused) without
+   * any table having been walked, so answering that fold stamp here would tell every caller that a
+   * clear at that version had already swept — and the real {@code INVALIDATE_ALL} that arrives next
+   * would be skipped, leaving its rows in L1 until their hard deadline.
+   *
+   * @return the swept full-clear stamp, or {@code 0} when no full sweep has been applied
    */
   public long clearStamp() {
-    return watermarks.clearStamp();
+    return watermarks.sweptTableStamp();
   }
 
   /**
    * Whether a prefix clear at {@code version} is already covered by a recorded watermark — the same
-   * namespace, or a wider prefix that contains it.
+   * prefix, or a wider prefix that contains it.
    *
-   * <p>A covering prefix is not an edge case: {@code app:} cleared at v10 already refused every
-   * write a delayed {@code app:users:} clear at v9 would refuse. Answering from the exact prefix
-   * alone admitted the late event, which then swept the table and killed SingleFlight loads that
-   * started after the covering clear — a duplicate removal paid for with a full scan.
+   * <p>Checking wider prefixes prevents a delayed narrower clear ({@code app:users:} at v9) from
+   * triggering a duplicate table scan and killing post-clear flights already covered by an earlier
+   * wider clear ({@code app:} at v10). Like {@link #clearStamp()}, this asks what has actually been
+   * swept — a prefix dropped by the saturation fold was never swept for that stamp, so it must not
+   * answer "covered".
    *
-   * @param prefix  the non-null namespace-complete prefix of the incoming clear
+   * @param prefix  non-empty business key prefix (validated at the caller boundary)
    * @param version its effective local stamp
-   * @return {@code true} when a recorded watermark already covers the clear
+   * @return {@code true} when a recorded sweep already covers the clear
    */
   public boolean isPrefixClearCovered(String prefix, long version) {
-    if (prefix.isEmpty() || version <= 0L) {
-      return false;
-    }
-    return watermarks.coversPrefix(prefix, version);
+    return version > 0L && watermarks.coversSwept(prefix, version);
   }
 
   /**
@@ -216,35 +220,33 @@ public class EntryLifecycle {
    * @return {@code true} when this call advanced the table-wide watermark
    */
   public boolean recordClear(long clearStamp) {
-    if (clearStamp <= 0L || clearStamp <= watermarks.clearStamp()) {
+    if (clearStamp <= 0L || clearStamp <= watermarks.sweptTableStamp()) {
       return false;
     }
     synchronized (watermarkLock) {
       ClearWatermarks snapshot = watermarks;
-      if (clearStamp <= snapshot.clearStamp()) {
+      if (clearStamp <= snapshot.sweptTableStamp()) {
         return false;
       }
       Map<String, PrefixMark> current = snapshot.prefixes();
       if (current.isEmpty() || clearStamp >= snapshot.maxPrefixStamp()) {
-        watermarks = ClearWatermarks.tableOnly(clearStamp);
+        watermarks = snapshot.tableSwept(clearStamp);
         return true;
       }
       Map<String, PrefixMark> pruned = new HashMap<>(current);
-      if (!pruned.values().removeIf(mark -> mark.stamp() <= clearStamp)) {
-        watermarks = new ClearWatermarks(clearStamp, current, snapshot.maxPrefixStamp());
-        return true;
-      }
-      watermarks = ClearWatermarks.of(clearStamp, pruned);
+      pruned.values().removeIf(mark -> mark.stamp() <= clearStamp);
+      watermarks = snapshot.tableSwept(clearStamp, pruned);
       return true;
     }
   }
 
   /**
-   * Records a namespace clear: every write at or below {@code clearStamp} whose key starts with
+   * Records a prefix clear: every write at or below {@code clearStamp} whose key starts with
    * {@code prefix} is refused from now on.
    *
-   * <p>The prefix must be namespace-complete (it ends with the delimiter): a bare name would also
-   * refuse writes to sibling namespaces. Prefix watermarks are bounded and self-pruning; past the
+   * <p>The prefix is matched verbatim against business keys — a caller whose key scheme groups
+   * families by delimiter passes the trailing delimiter (e.g. {@code "users:"}) so sibling families
+   * are not matched. Prefix watermarks are bounded and self-pruning; past the
    * cap the live set folds into the table-wide watermark at the highest stamp involved, a safe
    * over-approximation.
    *
@@ -252,13 +254,13 @@ public class EntryLifecycle {
    * prefix, or the table-wide stamp — records nothing and answers {@code false}, so a caller can
    * deduplicate its sweep against this one predicate.
    *
-   * @param prefix     the non-null namespace-complete prefix
+   * @param prefix     non-empty business key prefix (validated at the caller boundary)
    * @param clearStamp the clear stamp ({@code <= 0} records nothing)
    * @return {@code true} when this call recorded an advancing watermark
    */
   public boolean recordPrefixClear(String prefix, long clearStamp) {
     ClearWatermarks snapshot = watermarks;
-    if (prefix.isEmpty() || clearStamp <= snapshot.clearStamp() || snapshot.coversPrefix(prefix, clearStamp)) {
+    if (clearStamp <= snapshot.sweptTableStamp() || snapshot.coversSwept(prefix, clearStamp)) {
       return false;
     }
     return recordPrefixClears(Map.of(prefix, clearStamp));
@@ -274,7 +276,7 @@ public class EntryLifecycle {
    * one covers is removed. A batch that advances nothing changes no snapshot and answers
    * {@code false}.
    *
-   * @param clears map from physical prefix to clear stamp
+   * @param clears map from key prefix to clear stamp
    * @return {@code true} when at least one watermark was recorded or advanced
    */
   public boolean recordPrefixClears(Map<String, Long> clears) {
@@ -283,11 +285,11 @@ public class EntryLifecycle {
     }
     synchronized (watermarkLock) {
       ClearWatermarks snapshot = watermarks;
-      long tableWatermark = snapshot.clearStamp();
+      long sweptTableStamp = snapshot.sweptTableStamp();
       Map<String, PrefixMark> previous = snapshot.prefixes();
       Map<String, PrefixMark> updated = new HashMap<>(previous);
-      boolean changed = updated.values().removeIf(mark -> mark.stamp() <= tableWatermark);
-      changed |= mergePrefixClears(updated, clears, tableWatermark);
+      boolean changed = updated.values().removeIf(mark -> mark.stamp() <= sweptTableStamp);
+      changed |= mergePrefixClears(updated, clears, sweptTableStamp);
       if (!changed) {
         return false;
       }
@@ -295,8 +297,8 @@ public class EntryLifecycle {
       if (updated.size() > MAX_PREFIX_WATERMARKS) {
         pruneExpiredPrefixes(updated);
         if (updated.size() > MAX_PREFIX_WATERMARKS) {
-          long foldStamp = highestStamp(updated.values(), tableWatermark);
-          watermarks = ClearWatermarks.tableOnly(foldStamp);
+          long foldStamp = highestStamp(updated.values(), sweptTableStamp);
+          watermarks = snapshot.foldedPrefixes(foldStamp);
           log.debug(
             "Prefix clear watermarks saturated at {} with {} still live; folding into the table-wide watermark at stamp {}",
             MAX_PREFIX_WATERMARKS,
@@ -307,7 +309,7 @@ public class EntryLifecycle {
         }
       }
 
-      watermarks = ClearWatermarks.of(tableWatermark, updated);
+      watermarks = snapshot.withPrefixes(updated);
       return true;
     }
   }
@@ -375,7 +377,7 @@ public class EntryLifecycle {
     for (Map.Entry<String, Long> clear : clears.entrySet()) {
       String prefix = clear.getKey();
       long clearStamp = clear.getValue();
-      if (prefix.isEmpty() || clearStamp <= tableWatermark) {
+      if (clearStamp <= tableWatermark) {
         continue;
       }
       PrefixMark existing = target.get(prefix);
@@ -388,10 +390,14 @@ public class EntryLifecycle {
       ) {
         continue;
       }
-      changed |= target.entrySet().removeIf(
-        recorded -> !recorded.getKey().equals(prefix) && recorded.getValue().stamp() <= clearStamp &&
-        recorded.getKey().startsWith(prefix)
-      );
+      changed |= target
+        .entrySet()
+        .removeIf(
+          recorded ->
+            !recorded.getKey().equals(prefix) &&
+            recorded.getValue().stamp() <= clearStamp &&
+            recorded.getKey().startsWith(prefix)
+        );
       // The arrival time, not the stamp's own wall-clock timestamp, is what ages a watermark out: a
       // peer whose clock lags by more than the tombstone window would otherwise arrive already
       // "expired" and lose a clear that in-flight reads still have to honour.
@@ -414,9 +420,7 @@ public class EntryLifecycle {
     for (Map.Entry<String, V> entry : marks.entrySet()) {
       String wider = entry.getKey();
       if (
-        wider.length() < prefix.length() &&
-        stampOf.applyAsLong(entry.getValue()) >= stamp &&
-        prefix.startsWith(wider)
+        wider.length() < prefix.length() && stampOf.applyAsLong(entry.getValue()) >= stamp && prefix.startsWith(wider)
       ) {
         return true;
       }
@@ -425,14 +429,9 @@ public class EntryLifecycle {
   }
 
   /**
-   * Removes prefix watermarks whose tombstone window has passed, measured from the moment this node
-   * recorded them.
-   *
-   * <p>The age is the local monotonic time since arrival, never a comparison between the local wall
-   * clock and the stamp's own timestamp: stamps come from whichever node issued the clear, so a peer
-   * running behind by the tombstone window looked permanently expired, and a local NTP step forward
-   * expired every live watermark at once. Either way an in-flight read from before the clear would
-   * land afterwards with nothing left to refuse it, and the deleted key came back for a full TTL.
+   * Removes prefix watermarks whose tombstone window has passed, measured from the local monotonic
+   * arrival time rather than the peer stamp's wall-clock timestamp, so peer clock skew or local NTP
+   * steps cannot expire a live watermark prematurely (design decisions: invalidation).
    *
    * @param updated the candidate prefix map exceeding {@link #MAX_PREFIX_WATERMARKS}
    */
@@ -460,51 +459,118 @@ public class EntryLifecycle {
   }
 
   /**
-   * Immutable snapshot of table-wide and prefix-scoped clear watermarks.
+   * Immutable snapshot of the two independent clear watermarks: how far a <em>sweep</em> has
+   * actually reached, and the floor every <em>write</em> must outrank.
    *
-   * @param clearStamp     table-wide clear stamp ({@code 0} when none recorded)
-   * @param prefixes       immutable map of live prefix watermarks strictly greater than {@code clearStamp}
-   * @param maxPrefixStamp highest stamp present in {@code prefixes}, or {@code 0} when empty
+   * <p><b>Why two stamps.</b> A saturated prefix table folds its prefixes into {@code writeFloorStamp}
+   * at the highest stamp involved, which is a safe over-approximation for write refusal but is not
+   * evidence that a table sweep ran. {@code sweptTableStamp} therefore advances only when a sweep
+   * actually runs, while {@code writeFloorStamp} ratchets up on both sweeps and saturation folds
+   * (design decisions: invalidation).
+   *
+   * @param sweptTableStamp the stamp a table-wide sweep has actually reached ({@code 0} when none)
+   * @param writeFloorStamp the stamp every write must outrank, never below {@code sweptTableStamp}
+   * @param prefixes        immutable map of live prefix watermarks strictly greater than the swept stamp
+   * @param maxPrefixStamp  highest stamp present in {@code prefixes}, or {@code 0} when empty
    */
-  private record ClearWatermarks(long clearStamp, Map<String, PrefixMark> prefixes, long maxPrefixStamp) {
-    static final ClearWatermarks EMPTY = new ClearWatermarks(0L, Map.of(), 0L);
+  private record ClearWatermarks(
+    long sweptTableStamp,
+    long writeFloorStamp,
+    Map<String, PrefixMark> prefixes,
+    long maxPrefixStamp
+  ) {
+    static final ClearWatermarks EMPTY = new ClearWatermarks(0L, 0L, Map.of(), 0L);
 
     /**
-     * Creates a watermark snapshot carrying only a table-wide clear stamp and no prefix entries.
+     * Returns the snapshot a completed table-wide sweep produces: the swept stamp advances, the
+     * write floor ratchets up to it, and no prefix entry survives above it.
      *
-     * @param clearStamp the table-wide clear stamp
-     * @return {@link #EMPTY} when {@code clearStamp == 0L}, otherwise a table-only snapshot
+     * @param clearStamp the stamp the sweep reached
+     * @return the swept snapshot
      */
-    private static ClearWatermarks tableOnly(long clearStamp) {
-      return clearStamp == 0L ? EMPTY : new ClearWatermarks(clearStamp, Map.of(), 0L);
+    private ClearWatermarks tableSwept(long clearStamp) {
+      return new ClearWatermarks(clearStamp, Math.max(clearStamp, writeFloorStamp), Map.of(), 0L);
     }
 
     /**
-     * Creates an immutable watermark snapshot from a table-wide stamp and a map of live prefixes.
+     * Returns the snapshot a completed table-wide sweep produces, keeping the prefix watermarks
+     * that outrank it.
      *
-     * @param clearStamp the table-wide clear stamp
-     * @param prefixes   the live prefix watermarks
-     * @return the immutable {@link ClearWatermarks} snapshot
+     * @param clearStamp the stamp the sweep reached
+     * @param kept       the prefix watermarks strictly above {@code clearStamp}
+     * @return the swept snapshot
      */
-    private static ClearWatermarks of(long clearStamp, Map<String, PrefixMark> prefixes) {
-      if (prefixes.isEmpty()) {
-        return tableOnly(clearStamp);
+    private ClearWatermarks tableSwept(long clearStamp, Map<String, PrefixMark> kept) {
+      if (kept.isEmpty()) {
+        return tableSwept(clearStamp);
       }
-      return new ClearWatermarks(clearStamp, Map.copyOf(prefixes), highestStamp(prefixes.values(), 0L));
+      long floor = Math.max(clearStamp, writeFloorStamp);
+      return new ClearWatermarks(clearStamp, floor, Map.copyOf(kept), highestStamp(kept.values(), 0L));
     }
 
     /**
-     * Returns whether {@code version} is covered by the table-wide clear stamp or any matching
-     * prefix watermark in this snapshot.
+     * Returns the snapshot with {@code updated} as its prefix watermarks, leaving both table stamps
+     * untouched.
      *
-     * @param keyOrPrefix the key or prefix to match against stored prefix watermarks
+     * @param updated the new prefix watermarks
+     * @return the updated snapshot
+     */
+    private ClearWatermarks withPrefixes(Map<String, PrefixMark> updated) {
+      if (updated.isEmpty()) {
+        return new ClearWatermarks(sweptTableStamp, writeFloorStamp, Map.of(), 0L);
+      }
+      return new ClearWatermarks(
+        sweptTableStamp,
+        writeFloorStamp,
+        Map.copyOf(updated),
+        highestStamp(updated.values(), 0L)
+      );
+    }
+
+    /**
+     * Returns the snapshot the prefix saturation fold produces: every prefix entry is dropped and the
+     * write floor rises to {@code foldStamp}, while the swept stamp stays where the last real sweep
+     * left it — a fold walks no table.
+     *
+     * @param foldStamp the highest stamp the dropped prefixes carried
+     * @return the folded snapshot
+     */
+    private ClearWatermarks foldedPrefixes(long foldStamp) {
+      return new ClearWatermarks(sweptTableStamp, Math.max(foldStamp, writeFloorStamp), Map.of(), 0L);
+    }
+
+    /**
+     * Returns whether a write at {@code version} must be refused: at or below the write floor, or
+     * covered by a prefix watermark.
+     *
+     * @param keyOrPrefix the key or prefix the write targets
      * @param version     the positive stamp to test
-     * @return {@code true} when this snapshot covers {@code version} for {@code keyOrPrefix}
+     * @return {@code true} when the write predates an applied invalidation
      */
-    private boolean coversPrefix(String keyOrPrefix, long version) {
-      if (version <= clearStamp) {
-        return true;
-      }
+    private boolean coversForWrite(String keyOrPrefix, long version) {
+      return version <= writeFloorStamp || coversPrefixMark(keyOrPrefix, version);
+    }
+
+    /**
+     * Returns whether {@code version} has already been swept for {@code keyOrPrefix}: at or below the
+     * swept stamp, or covered by a prefix sweep that really ran.
+     *
+     * @param keyOrPrefix the key or prefix the clear targets
+     * @param version     the positive stamp to test
+     * @return {@code true} when a real sweep already covers the clear
+     */
+    private boolean coversSwept(String keyOrPrefix, long version) {
+      return version <= sweptTableStamp || coversPrefixMark(keyOrPrefix, version);
+    }
+
+    /**
+     * Returns whether a recorded prefix watermark covers {@code version} for {@code keyOrPrefix}.
+     *
+     * @param keyOrPrefix the key or prefix to match
+     * @param version     the positive stamp to test
+     * @return {@code true} when a wider or equal recorded prefix covers it
+     */
+    private boolean coversPrefixMark(String keyOrPrefix, long version) {
       if (version > maxPrefixStamp) {
         return false;
       }

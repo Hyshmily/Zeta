@@ -286,8 +286,8 @@ public final class ZetaEvaluationContext implements EvaluationContext {
 
     private final TypeLocator typeLocator;
     private final TypeConverter typeConverter;
-    private final EvaluationContext emptyContext;
     private final TypeComparator typeComparator;
+    private final EvaluationContext emptyContext;
     private final @Nullable BeanResolver beanResolver;
     private final List<MethodResolver> methodResolvers;
     private final OperatorOverloader operatorOverloader;

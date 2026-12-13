@@ -31,12 +31,12 @@ import org.jspecify.annotations.Nullable;
  * object.
  *
  * <p><b>Immutable binding.</b> A promoted key binds to the rule that promoted it for its entire
- * HOT lifetime; cooling always reads the captured binding rather than the live {@link RuleSet},
- * so rule-set reloads never shift the cool-down bar of an already-hot key.
+ * HOT lifetime; cooling reads the captured binding directly without re-resolving the key against
+ * {@link RuleSet}.
  *
  * @param id              stable rule identifier used in metric tags and endpoints; unique per set
  * @param type            key matcher kind
- * @param pattern         exact key, bare namespace name, prefix, or regex source
+ * @param pattern         exact business key, key prefix, or regex source
  * @param priority        higher value wins; primary sort key (allows regex to outrank exact rules)
  * @param order           declaration order used as the final tiebreaker
  * @param hotCount        window-count threshold that promotes ({@code ceil(hotQps * W / 1000)})
@@ -76,28 +76,17 @@ public record HotKeyRule(
    * {@link MatchType#REGEX} patterns once when not pre-compiled by the caller.
    *
    * @throws IllegalArgumentException if any required field is missing/invalid, the cool-down
-   *                                  encoding is inconsistent, a {@link MatchType#NAMESPACE}
-   *                                  pattern contains delimiters, or the regex fails to compile
+   *                                  encoding is inconsistent, or the regex fails to compile
    */
   public HotKeyRule {
     if (id == null || id.isBlank()) {
       throw new IllegalArgumentException("rule id must not be blank");
     }
-    if (pattern == null || pattern.isEmpty()) {
-      throw new IllegalArgumentException("rule '" + id + "' has an empty pattern");
+    if (pattern == null || pattern.isBlank()) {
+      throw new IllegalArgumentException("rule '" + id + "' has a blank pattern");
     }
     if (type == null) {
       throw new IllegalArgumentException("rule '" + id + "' has no match type");
-    }
-    if (
-      type == MatchType.NAMESPACE && (pattern.isBlank() || pattern.indexOf(':') >= 0 || pattern.indexOf('\u0000') >= 0)
-    ) {
-      throw new IllegalArgumentException(
-        "rule '" +
-          id +
-          "' has a NAMESPACE pattern that is not a bare cache name; " +
-          "a NAMESPACE pattern is the bare cache name, without ':' or the namespace delimiter"
-      );
     }
     if (hotCount < 1L) {
       throw new IllegalArgumentException("rule '" + id + "' must promote on at least one access");
@@ -122,7 +111,7 @@ public record HotKeyRule(
           regex = Pattern.compile(pattern);
         }
       }
-      case EXACT, NAMESPACE, PREFIX -> {
+      case EXACT, PREFIX -> {
         if (regex != null) {
           throw new IllegalArgumentException("rule '" + id + "' carries a compiled regex for a non-regex match");
         }

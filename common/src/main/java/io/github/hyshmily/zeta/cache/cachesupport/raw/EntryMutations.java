@@ -27,7 +27,7 @@ import org.jspecify.annotations.Nullable;
  * <p>Every read-modify-write of an entry has the same shape — decide from the
  * resident snapshot, rebuild or remove it, and report whether this call
  * applied. This class owns that pattern once and derives the outcome by
- * reference identity instead: the input instance as the post-image means "no
+ * reference identity: the input instance as the post-image means "no
  * change", a new instance means "rewritten", {@code null} means "removed".
  *
  * <p>The mutation runs whether or not an entry is present, so a mutation that

@@ -15,24 +15,42 @@
  */
 package io.github.hyshmily.zeta.policy;
 
-import org.jspecify.annotations.Nullable;
-
 /**
- * Which heat signal may trigger a background warming action.
+ * Which heat signal may trigger a background warming action (prewarm of an absent key or keep-warm
+ * renewal of a resident key).
  *
- * <p>The enum describes the source of the permission, not the action itself: prewarm and keepWarm
- * share it so one namespace declaration can reason about both without two vocabularies. The two
- * signals form a two-bit mask ({@code 1} local, {@code 2} cluster), so a match is one bitwise test
- * and {@link OFF} is the empty mask rather than a special case.
+ * <p><b>Global default is {@link #OFF}.</b> Neither registering a loader nor configuring a soft TTL
+ * activates background warming; a pattern opts in explicitly via {@link WarmRegistry} or
+ * {@code zeta.local.warm.overrides}. Every active trigger ({@code != OFF}) requires a resolvable
+ * loader at startup.
+ *
+ * <p>The enum describes the source of the permission, not the action itself: prewarm and keep-warm
+ * share it so one pattern declaration can reason about both with one vocabulary:
+ * <ul>
+ *   <li>{@link #OFF} — never trigger automatically (explicit {@code zeta.warm().prewarm(key)} still
+ *       works because the caller named the key directly)</li>
+ *   <li>{@link #LOCAL} — fire on this JVM's local HeavyKeeper TopK admission/membership</li>
+ *   <li>{@link #CLUSTER} — fire on a live Worker cluster {@link io.github.hyshmily.zeta.heat.HeatLease}</li>
+ *   <li>{@link #ANY} — fire on either local TopK membership or a live cluster lease</li>
+ * </ul>
+ *
+ * <pre>{@code
+ * // Prewarm only on cluster HOT, renew on either local or cluster heat:
+ * registry.pattern("users:*")
+ *   .prewarm(HeatTrigger.CLUSTER)
+ *   .keepWarm(HeatTrigger.ANY)
+ *   .loader(key -> userRepo.findById(key.substring("users:".length())))
+ *   .register();
+ * }</pre>
  */
 public enum HeatTrigger {
-  /** Never trigger. */
+  /** Never trigger automatically. */
   OFF(0),
   /** Trigger only on this instance's local TopK membership. */
   LOCAL(1),
-  /** Trigger only on a valid Worker cluster lease. */
+  /** Trigger only on a live Worker cluster lease. */
   CLUSTER(2),
-  /** Trigger on either signal. */
+  /** Trigger on either local TopK membership or a live Worker cluster lease. */
   ANY(3);
 
   private static final int LOCAL_BIT = 1;
@@ -63,34 +81,5 @@ public enum HeatTrigger {
    */
   public boolean matches(boolean localHot, boolean clusterHot) {
     return (mask & ((localHot ? LOCAL_BIT : 0) | (clusterHot ? CLUSTER_BIT : 0))) != 0;
-  }
-
-  /** Annotation-facing form: {@link #INHERIT} keeps the enclosing declaration or global default. */
-  public enum Option {
-    /** No declaration here; inherit the global value. */
-    INHERIT(null),
-    /** Never trigger. */
-    OFF(HeatTrigger.OFF),
-    /** Trigger only on local heat. */
-    LOCAL(HeatTrigger.LOCAL),
-    /** Trigger only on a cluster lease. */
-    CLUSTER(HeatTrigger.CLUSTER),
-    /** Trigger on either signal. */
-    ANY(HeatTrigger.ANY);
-
-    private final @Nullable HeatTrigger trigger;
-
-    Option(@Nullable HeatTrigger trigger) {
-      this.trigger = trigger;
-    }
-
-    /**
-     * The resolved trigger, or {@code null} for {@link #INHERIT}.
-     *
-     * @return the trigger, or {@code null}
-     */
-    public @Nullable HeatTrigger toTrigger() {
-      return trigger;
-    }
   }
 }

@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.support.CompiledExpression;
 import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
+import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
@@ -91,7 +92,8 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   /**
    * Creates a cache interceptor bound to the given facade, engine and plan resolver.
    *
-   * <p>A fresh L1 hit is served by {@link HotKeyCache#getIfFresh(String)} before the loader exists.
+   * <p>A fresh L1 hit is served by {@link HotKeyCache#getIfFresh(String, boolean)} before the
+   * loader exists.
    *
    * @param zeta     the cache facade executing all data verbs
    * @param cache    the L1 engine for the fresh-hit fast path
@@ -290,7 +292,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * Executes a {@link CachePlan.Read} by delegating to {@link Zeta#get} with the method body
    * wrapped in a {@link ReadLoader}.
    *
-   * <p>A fresh L1 hit is answered by {@link HotKeyCache#getIfFresh(String)} before the loader
+   * <p>A fresh L1 hit is answered by {@link HotKeyCache#getIfFresh(String, boolean)} before the loader
    * exists: the hit is the overwhelmingly common case, and a loader, its argument snapshot and its
    * TTL suppliers are only worth building when the body can actually run. The probe records the
    * access like {@code get} does, and answers {@code null} on a miss or a soft-expired entry, which
@@ -321,7 +323,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       pre = preContext(plan, target, targetClass, args);
     }
     String key = plan.key().resolve(args, pre);
-    Object hit = cache.getIfFresh(key);
+    Object hit = cache.getIfFresh(key, plan.report());
     if (hit != null) {
       return plan.optional() ? Optional.of(hit) : hit;
     }
@@ -340,7 +342,26 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   /**
    * Executes a {@link CachePlan.Write}: evaluates {@code condition} and a result-independent key
    * before running the body, then evaluates {@code unless} and writes the resulting value to
-   * {@link Zeta#put}.
+   * {@link Zeta#put}, and finally runs the removals the same method declared.
+   *
+   * <p><b>The removals outlive the put's vetoes.</b> {@code condition} gates the whole call — a
+   * {@code false} result means "this invocation is not a cache action", so neither the value nor the
+   * removals run. A {@code null} result, a {@code null} key that only resolves after the body, and
+   * an {@code unless} veto gate the <em>value only</em>: the body already committed, so the index
+   * and list entries the declaration names are stale regardless of whether this call managed to
+   * store the new value. Skipping them would leave exactly the stale index entry the declaration
+   * exists to remove.
+   *
+   * <p><b>Every pre-body resolution precedes every pre-body apply.</b> A key that does not read
+   * {@code #result} is resolved before the body, and a {@code null} one is a declaration error that
+   * throws. That resolve happens before the first pre-body removal is applied: applying it first
+   * would leave the index entry removed, the body never run and the caller holding an exception —
+   * the same half-applied state {@link #invalidate} refuses by resolving every target before
+   * applying any.
+   *
+   * <p><b>A throwing body runs no post-body removal.</b> The invocation propagates the body's
+   * exception, so a removal that was only resolved (or applied) before the body is the only one that
+   * took effect — deliberately, because the transaction may still roll back everything the body did.
    *
    * <p>A rejection the caller or the declaration owns — an unresolvable key, an invalid TTL, a
    * deployment mode without a cache — propagates; only a transient engine failure after the method
@@ -365,37 +386,84 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
     CachePlan.Key keyPlan = plan.key();
     String key = keyPlan.resultDependent() ? null : keyPlan.resolve(args, pre);
+
+    List<CachePlan.Invalidate.Operation> removals = plan.invalidations();
+    Object[] resolvedRemovals = plan.hasPrePhaseInvalidations()
+      ? resolveBeforeBody(args, plan.specific(), pre, removals)
+      : null;
+    applyBeforeBody(removals, resolvedRemovals);
+
     Object[] postArgs = plan.snapshotBeforeBody() ? ParameterBindings.snapshot(args) : args;
     ZetaEvaluationContext postBase = postArgs == args ? pre : null;
 
     Object returned = invocation.proceed();
     Object value = plan.unwrapResult(returned);
-    if (value == null) {
-      return returned;
-    }
-
     ZetaEvaluationContext post = plan.needsPostContext()
       ? postContext(plan, postBase, target, targetClass, postArgs, value)
       : null;
-    if (plan.unless().evalVeto(postArgs, post)) {
-      return returned;
+    RuntimeException failure = null;
+    try {
+      store(plan, keyPlan, key, value, postArgs, post);
+    } catch (RuntimeException e) {
+      failure = e;
     }
-    if (keyPlan.resultDependent()) {
-      key = keyPlan.resolveOrNull(postArgs, post);
+    if (plan.hasPostPhaseInvalidations()) {
+      try {
+        applyAfterBody(removals, resolvedRemovals, plan.specific(), postArgs, post);
+      } catch (RuntimeException e) {
+        failure = recordFailure(failure, e);
+      }
     }
-    if (key == null) {
-      return returned;
+    if (failure != null) {
+      throw failure;
+    }
+    return returned;
+  }
+
+  /**
+   * Writes one method result, honoring every value-side gate the declaration carries: a {@code null}
+   * result is never cached, {@code unless} may veto the store, and a result-derived key that resolves
+   * to {@code null} writes nothing. A key that does not read {@code #result} was already resolved
+   * before the body and cannot be {@code null} here — that form throws instead.
+   *
+   * @param plan    the write plan
+   * @param keyPlan the resolved key expression
+   * @param key     the pre-body key, or {@code null} when the key reads {@code #result}
+   * @param value   the unwrapped, possibly {@code null} method result
+   * @param args    the argument view the post-body expressions read
+   * @param context the post-body evaluation context, or {@code null} when nothing needs one
+   */
+  private void store(
+    CachePlan.Write plan,
+    CachePlan.Key keyPlan,
+    @Nullable String key,
+    @Nullable Object value,
+    Object[] args,
+    @Nullable ZetaEvaluationContext context
+  ) {
+    if (value == null) {
+      return;
+    }
+    if (plan.unless().evalVeto(args, context)) {
+      return;
+    }
+    String resolvedKey = key != null ? key : keyPlan.resolveOrNull(args, context);
+    if (resolvedKey == null) {
+      return;
     }
 
-    PutPolicy policy = plan.policy(post);
+    PutPolicy policy = plan.policy(context);
     try {
-      zeta.put(key, value, policy);
+      zeta.put(resolvedKey, value, policy);
     } catch (ZetaModeException | IllegalArgumentException e) {
       throw e;
     } catch (RuntimeException e) {
-      log.warn("[Zeta] cache put failed for namespace '{}'; the business result is returned", plan.cache(), e);
+      log.warn(
+        "[Zeta] cache put failed for key '{}'; the business result is returned",
+        CacheKeysPolicy.formatForLog(resolvedKey),
+        e
+      );
     }
-    return returned;
   }
 
   /**
@@ -414,20 +482,9 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     Object[] args
   ) throws Throwable {
     List<CachePlan.Invalidate.Operation> operations = plan.operations();
-    int size = operations.size();
-    Method specific = plan.specific();
     ZetaEvaluationContext pre = preContext(plan, target, targetClass, args);
-    @Nullable
-    Object[] beforeBody = plan.hasPrePhase() ? resolveBeforeBody(args, specific, pre, operations) : null;
-
-    if (beforeBody != null) {
-      for (int i = 0; i < size; i++) {
-        CachePlan.Invalidate.Operation operation = operations.get(i);
-        if (operation.phase() == CachePlan.Invalidate.Phase.BEFORE_BODY) {
-          operation.apply(zeta, beforeBody[i]);
-        }
-      }
-    }
+    Object[] beforeBody = plan.hasPrePhase() ? resolveBeforeBody(args, plan.specific(), pre, operations) : null;
+    applyBeforeBody(operations, beforeBody);
 
     Object[] postArgs = plan.snapshotBeforeBody() ? ParameterBindings.snapshot(args) : args;
     ZetaEvaluationContext postBase = postArgs == args ? pre : null;
@@ -437,13 +494,56 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       return returned;
     }
 
-    Object result = plan.unwrapResult(returned);
     ZetaEvaluationContext post = plan.needsPostContext()
-      ? postContext(plan, postBase, target, targetClass, postArgs, result)
+      ? postContext(plan, postBase, target, targetClass, postArgs, plan.unwrapResult(returned))
       : null;
+    applyAfterBody(operations, beforeBody, plan.specific(), postArgs, post);
+    return returned;
+  }
 
+  /**
+   * Applies every declared removal whose condition and target resolve before the body: the target is
+   * already resolved by {@link #resolveBeforeBody}, and only a {@link CachePlan.Invalidate.Phase#BEFORE_BODY}
+   * operation executes here — a deferred one only had its target resolved.
+   *
+   * @param operations the declared removals, in declaration order
+   * @param resolved   the pre-body resolutions, or {@code null} when none was needed
+   */
+  private void applyBeforeBody(List<CachePlan.Invalidate.Operation> operations, Object@Nullable [] resolved) {
+    if (resolved == null) {
+      return;
+    }
+    for (int i = 0; i < operations.size(); i++) {
+      CachePlan.Invalidate.Operation operation = operations.get(i);
+      if (operation.phase() == CachePlan.Invalidate.Phase.BEFORE_BODY) {
+        operation.apply(zeta, resolved[i]);
+      }
+    }
+  }
+
+  /**
+   * Applies every declared removal that still owes work after the body: a pre-resolved target is
+   * applied as-is, an after-body one re-resolves its condition and target against the post-body
+   * context.
+   *
+   * <p>Every entry runs even when one fails: the first failure is thrown and the rest are attached to
+   * it, so one broken removal cannot silently skip the property clean-up beside it.
+   *
+   * @param operations the declared removals, in declaration order
+   * @param resolved   the pre-body resolutions, or {@code null} when none was needed
+   * @param specific   the plan's most-specific method, used to resolve an after-body target
+   * @param args       the post-body argument view
+   * @param context    the post-body context, or {@code null} when nothing needs one
+   */
+  private void applyAfterBody(
+    List<CachePlan.Invalidate.Operation> operations,
+    Object@Nullable [] resolved,
+    Method specific,
+    Object[] args,
+    @Nullable ZetaEvaluationContext context
+  ) {
     RuntimeException failure = null;
-    for (int i = 0; i < size; i++) {
+    for (int i = 0; i < operations.size(); i++) {
       CachePlan.Invalidate.Operation operation = operations.get(i);
       try {
         switch (operation.phase()) {
@@ -451,28 +551,31 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
             // Already applied before invoking the method body.
           }
           case PRE_RESOLVE_POST_APPLY -> {
-            if (beforeBody != null) {
-              operation.applyAfterBody(zeta, beforeBody[i]);
+            if (resolved != null) {
+              operation.applyAfterBody(zeta, resolved[i]);
             }
           }
           case AFTER_BODY -> {
-            if (operation.condition().evalAdmission(postArgs, post)) {
-              operation.applyAfterBody(zeta, operation.resolve(specific, postArgs, post, true));
+            if (operation.condition().evalAdmission(args, context)) {
+              operation.applyAfterBody(zeta, operation.resolve(specific, args, context, true));
             }
           }
         }
       } catch (RuntimeException e) {
-        if (failure == null) {
-          failure = e;
-        } else {
-          failure.addSuppressed(e);
-        }
+        failure = recordFailure(failure, e);
       }
     }
     if (failure != null) {
       throw failure;
     }
-    return returned;
+  }
+
+  private static RuntimeException recordFailure(@Nullable RuntimeException current, RuntimeException next) {
+    if (current == null) {
+      return next;
+    }
+    current.addSuppressed(next);
+    return current;
   }
 
   /**
@@ -573,11 +676,8 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   /**
    * Invokes {@code invocable} with packed arguments and unwraps {@link InvocationTargetException}.
    */
-  private static @Nullable Object invokeReflective(
-    Object[] args,
-    Object target,
-    PlanResolver.InvocableMethod invocable
-  ) throws Throwable {
+  private static @Nullable Object invokeReflective(Object[] args, Object target, PlanResolver.InvocableMethod invocable)
+    throws Throwable {
     try {
       return invocable.method().invoke(target, invocable.packArgs(args));
     } catch (InvocationTargetException e) {
@@ -724,7 +824,9 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       return CachePlan.readPolicy(
         ttlSupplier(plan.hardTtl()),
         ttlSupplier(plan.softTtl()),
-        plan.softTtl().isDisabled()
+        plan.softTtl().isDisabled(),
+        plan.stalePolicy(),
+        plan.report()
       );
     }
 
@@ -732,7 +834,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
      * Executes a foreground cache-miss load, resuming the invocation chain once on the calling
      * thread or falling back to reflective invocation on any other thread.
      *
-     * @param key the physical cache key being loaded
+     * @param key the cache key being loaded
      * @return the loaded value (unwrapped when the method returns {@link Optional})
      * @throws CheckedBodyFailure if the target method throws a checked exception
      */
@@ -763,7 +865,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
      * Executes a background stale-while-revalidate refresh by invoking the target reflectively
      * without touching the one-shot foreground invocation chain.
      *
-     * @param key the physical cache key being refreshed
+     * @param key the cache key being refreshed
      * @return the refreshed value (unwrapped when the method returns {@link Optional})
      * @throws IllegalStateException if the target method throws a checked exception
      */
@@ -783,11 +885,12 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
      * Checks whether a loaded value may be stored in the cache by rejecting {@code null} and
      * evaluating any configured {@code unless} veto expression against {@code #result}.
      *
+     * @param key   the cache key the value was loaded for
      * @param value the candidate loaded value
      * @return {@code true} if {@code value} is non-null and not vetoed by {@code unless}
      */
     @Override
-    public boolean isCacheable(@Nullable Object value) {
+    public boolean isCacheable(String key, @Nullable Object value) {
       if (value == null) {
         return false;
       }

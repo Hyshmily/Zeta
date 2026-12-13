@@ -15,33 +15,47 @@
  */
 package io.github.hyshmily.zeta.cache;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 
 /**
- * A read-only snapshot of one L1 entry, handed to {@code SyncPolicy}, {@code SyncHook} and
- * {@code HotKeyContext}. The snapshot is advisory: the resident may change before the framework
- * applies a decision, so the guarded write path re-checks every version and tombstone.
+ * A read-only snapshot of one L1 entry, returned by {@link io.github.hyshmily.zeta.Zeta#peekEntry}
+ * / {@link io.github.hyshmily.zeta.Zeta#peekEntries} and handed to {@code SyncPolicy},
+ * {@code SyncHook} and {@code HotKeyContext}. The snapshot is advisory: the resident may change
+ * before the caller or framework acts on it, so the guarded write path always re-checks versions
+ * and tombstones inside the L1 bin lock.
  *
- * <p>{@link #value()} is the entry's own reference, not a copy. A policy must treat it as
- * read-only; mutating a value in place bypasses the cache's copy-on-write discipline.
+ * <p>{@link #value()} is the entry's own reference, not a copy. Callers and policies must treat it
+ * as read-only; mutating a value in place bypasses the cache's copy-on-write discipline.
  *
  * <p><b>The two deadline components are node-local monotonic instants</b> (the axis
  * {@code TtlPolicy} stamps and judges): compare or subtract them against
  * {@link TimeSource#monotonicMillis()} only. They are not epoch milliseconds, they are meaningless
- * on another node or after a restart, and {@link Long#MAX_VALUE} means the soft window never
- * closes while {@code 0} soft duration means it is disabled. For "is it still servable" and "is it
- * stale" use {@link #logicallyExpired()}, {@link #softExpired()} and {@link #isLive(EntryView)}
- * instead of comparing a deadline yourself.
+ * on another node or after a restart, and {@link Long#MAX_VALUE} on either deadline means that
+ * window never closes ({@code softExpireAtMs == Long.MAX_VALUE} when soft expiry is disabled;
+ * {@code hardExpireAtMs == Long.MAX_VALUE} for a permanent entry). For common status checks prefer
+ * {@link #isLive()}, {@link #isFresh()}, {@link #isStale()}, {@link #hasSoftTtl()},
+ * {@link #isPermanent()}, {@link #remainingHardMs()} and {@link #remainingSoftMs()}.
+ *
+ * <h2>Usage</h2>
+ * <pre>{@code
+ * EntryView view = zeta.peekEntry("users:42");
+ * if (EntryView.isLive(view)) {
+ *   User user = view.valueAs(User.class);
+ *   long ttlLeftMs = view.remainingHardMs();
+ *   if (view.isStale()) {
+ *     log.debug("Serving soft-expired user {} (hard TTL remaining {}ms)", user, ttlLeftMs);
+ *   }
+ * }
+ * }</pre>
  *
  * @param value             the cached value, or {@code null} when the entry carries none
  * @param dataVersion       the data stamp ({@code 0} = unknown)
  * @param softExpireAtMs    the node-local monotonic soft-expiry instant, {@link Long#MAX_VALUE} when
- *                          the window never closes
- * @param hardExpireAtMs    the node-local monotonic hard-expiry instant
+ *                          the soft window is disabled or never closes
+ * @param hardExpireAtMs    the node-local monotonic hard-expiry instant, {@link Long#MAX_VALUE} for
+ *                          a permanent entry
  * @param softExpired       whether the soft window was closed at snapshot time
  * @param logicallyExpired  whether the hard expiry had passed at snapshot time
  */
@@ -54,39 +68,36 @@ public record EntryView(
   boolean logicallyExpired
 ) {
   /**
-   * Snapshots one entry against a single clock sample, or returns {@code null} when the
-   * entry is absent.
+   * The cached value as {@code type}, or {@code null} when the entry carries none or carries another
+   * type.
    *
-   * @param entry     the resident entry, or {@code null}
-   * @param ttlPolicy the TTL policy used for the expiry judgments
-   * @param now       the monotonic-millisecond sample shared by both judgments
-   * @return the snapshot, or {@code null} when {@code entry} is {@code null}
+   * <p>A snapshot is advisory and typeless: it cannot know the value's type, so a caller that does —
+   * a policy that owns the pattern, a diagnostic that knows what it stored — asks for it here
+   * instead of casting {@link #value()} and catching a {@code ClassCastException} from a field the
+   * type system never saw.
+   *
+   * @param type the expected value type
+   * @param <T>  the expected value type
+   * @return the value when it is an instance of {@code type}, otherwise {@code null}
+   * @throws NullPointerException when {@code type} is {@code null}
    */
-  public static @Nullable EntryView of(@Nullable CacheEntry entry, TtlPolicy ttlPolicy, long now) {
-    if (entry == null) {
-      return null;
-    }
-    return new EntryView(
-      entry.getValue(),
-      entry.getDataVersion(),
-      entry.getSoftExpireAtMs(),
-      entry.getHardExpireAtMs(),
-      ttlPolicy.isSoftExpired(entry, now),
-      ttlPolicy.isLogicallyExpired(entry, now)
-    );
+  public <T> @Nullable T valueAs(Class<T> type) {
+    Objects.requireNonNull(type, "type");
+    return type.isInstance(value) ? type.cast(value) : null;
   }
 
   /**
-   * Snapshots a resident key against one clock sample: the cache-side form of {@link #of}, shared
-   * by the planes that read an entry without owning the table.
+   * Whether this entry carries a soft deadline at all.
    *
-   * @param cache     the L1 table
-   * @param key       the key to snapshot
-   * @param ttlPolicy the expiry arithmetic
-   * @return the snapshot, or {@code null} when the key is absent
+   * <p>{@link #softExpired()} answers {@code false} both for a window that is still open and for an
+   * entry created with no window ({@code softTtl = -1}), so it cannot tell them apart. This is the
+   * flag that does: an entry without a window is never refreshed in the background, and a policy
+   * asking "can a refresh ever be armed for this entry" needs this answer, not the expiry one.
+   *
+   * @return whether the entry carries a soft window
    */
-  public static @Nullable EntryView snapshot(Cache<String, CacheEntry> cache, String key, TtlPolicy ttlPolicy) {
-    return of(cache.policy().getIfPresentQuietly(key), ttlPolicy, TimeSource.monotonicMillis());
+  public boolean hasSoftTtl() {
+    return softExpireAtMs != Long.MAX_VALUE;
   }
 
   /**
@@ -110,6 +121,41 @@ public record EntryView(
    */
   public boolean isLive() {
     return !logicallyExpired;
+  }
+
+  /**
+   * Whether the entry is servable <b>and</b> still inside its soft window: the "serve it and arm
+   * nothing" state.
+   *
+   * <p>{@link #isLive()} alone cannot answer it — a live entry may be past its soft deadline and
+   * still servable — and {@link #softExpired()} alone cannot either, because it says nothing about
+   * the hard deadline. Composing the two flags is the only correct test, so the record composes
+   * them once instead of leaving every caller to get the pair right.
+   *
+   * @return whether the entry is live and not soft-expired
+   */
+  public boolean isFresh() {
+    return !logicallyExpired && !softExpired;
+  }
+
+  /**
+   * Whether the entry is still servable but past its soft window: the stale-while-revalidate state,
+   * where a read serves the value and a refresh is (or should be) in flight.
+   *
+   * @return whether the entry is live and soft-expired
+   */
+  public boolean isStale() {
+    return !logicallyExpired && softExpired;
+  }
+
+  /**
+   * Whether the entry was stored with a permanent hard lifetime ({@code Long.MAX_VALUE} on the hard
+   * axis), so nothing but an explicit eviction or invalidation removes it.
+   *
+   * @return whether the hard window never closes
+   */
+  public boolean isPermanent() {
+    return hardExpireAtMs == Long.MAX_VALUE;
   }
 
   /**

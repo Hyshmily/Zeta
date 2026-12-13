@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy;
+import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
@@ -44,6 +45,19 @@ class DetectionSettingsTest {
     detection.getDefaults().setHotQps(hotQps);
     detection.getDefaults().setCool(lowQps(coolQps, Duration.ofSeconds(1)));
     return properties;
+  }
+
+  /** One complete PREFIX rule on {@code key}, added to the detection block of {@code properties}. */
+  private static void addPrefixRule(WorkerProperties properties, String id, String key) {
+    WorkerProperties.Rule rule = new WorkerProperties.Rule();
+    rule.setId(id);
+    WorkerProperties.Match match = new WorkerProperties.Match();
+    match.setType(MatchType.PREFIX);
+    match.setKey(key);
+    rule.setMatch(match);
+    rule.setHotQps(10);
+    rule.setCool(lowQps(5, Duration.ofSeconds(1)));
+    properties.getDetection().getRules().add(rule);
   }
 
   @Test
@@ -328,6 +342,45 @@ class DetectionSettingsTest {
     assertThat(settings.ruleSet().resolve("user:42").id())
       .as("the exact rule remains the governing rule for its key")
       .isEqualTo("special-key");
+  }
+
+  /**
+   * {@code users:*} is the form an operator writes for "everything under users:"; the asterisk is the
+   * wildcard, so the stored pattern must be the prefix itself or {@code startsWith} would look for a
+   * literal asterisk and match nothing.
+   */
+  @Test
+  void aTrailingWildcardPrefixIsStoredWithoutTheAsterisk() {
+    WorkerProperties properties = base(100, 50);
+    addPrefixRule(properties, "users", "users:*");
+
+    HotKeyRule resolved = DetectionSettings.of(properties).ruleSet().resolve("users:42");
+
+    assertThat(resolved.id()).isEqualTo("users");
+    assertThat(resolved.pattern()).isEqualTo("users:");
+    assertThat(resolved.matches("users:42")).isTrue();
+    assertThat(resolved.matches("users2:42")).isFalse();
+  }
+
+  /**
+   * A prefix is literal text: an inner or bare {@code '*'} would configure a rule that matches no key
+   * at all, so it is refused at startup with the original pattern in the message instead of becoming
+   * a silent no-op.
+   */
+  @Test
+  void rejectsAPrefixPatternWithAnInnerOrBareWildcard() {
+    WorkerProperties inner = base(100, 50);
+    addPrefixRule(inner, "inner", "users:*:profile");
+    assertThatThrownBy(() -> DetectionSettings.of(inner))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("users:*:profile")
+      .hasMessageContaining("ambiguous match.key");
+
+    WorkerProperties bare = base(100, 50);
+    addPrefixRule(bare, "bare", "*");
+    assertThatThrownBy(() -> DetectionSettings.of(bare))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("ambiguous match.key");
   }
 
   @Test

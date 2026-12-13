@@ -20,19 +20,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
-
-import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
+import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 /**
- * Batched version allocation against the real stamp clock (review 2026-10
- * P2-3): a batch's versions are one contiguous block, a single write ordered
- * against the batch is applied or superseded all-or-nothing, and a batch load
- * stamps each key when its own load runs.
+ * Batched version allocation against the real stamp clock: a batch's versions are one contiguous
+ * block, a single write ordered against the batch is applied or superseded all-or-nothing, and a
+ * batch load stamps each key when its own load runs.
  */
 class BatchStampRangeTest {
 
@@ -122,7 +120,7 @@ class BatchStampRangeTest {
         false
       );
 
-      Map<String, Object> result = support.cache.get(List.of("k"), k -> "ignored", policy);
+      Map<String, Object> result = support.cache.getAll(List.of("k"), keys -> Map.of(), policy);
 
       assertThat(result).containsEntry("k", "v");
       assertThat(evaluations).as("a pure hit resolves no TTL").hasValue(0);
@@ -130,7 +128,7 @@ class BatchStampRangeTest {
   }
 
   @Test
-  void batchLoad_stampsEachKeyWhenItsOwnLoadRuns() {
+  void batchLoad_stampsShardKeysWithOnePreReadStamp() {
     try (
       StampTestSupport support = new StampTestSupport(
         new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS)
@@ -139,17 +137,21 @@ class BatchStampRangeTest {
       support.cache.get("seed", () -> "v", GetPolicy.defaults());
       long seedStamp = support.cache.table().getIfPresent("seed").getDataVersion();
 
-      Map<String, Object> result = support.cache.get(List.of("a", "b", "c"), k -> "v-" + k, GetPolicy.defaults());
+      Map<String, Object> result = support.cache.getAll(
+        List.of("a", "b", "c"),
+        keys -> Map.of("a", "v-a", "b", "v-b", "c", "v-c"),
+        GetPolicy.defaults()
+      );
       assertThat(result).containsEntry("a", "v-a").containsEntry("b", "v-b").containsEntry("c", "v-c");
 
       long a = support.cache.table().getIfPresent("a").getDataVersion();
       long b = support.cache.table().getIfPresent("b").getDataVersion();
       long c = support.cache.table().getIfPresent("c").getDataVersion();
-      // Each stamp is allocated by the load it belongs to, so a key that never loads spends none
-      // and no key can carry a stamp minted before a concurrent invalidation.
+      // One pre-read stamp is minted right before the shard's batch source runs, so every key in
+      // that call shares the same stamp and sits strictly after any earlier write.
       assertThat(a).isGreaterThan(seedStamp);
-      assertThat(b).isGreaterThan(a);
-      assertThat(c).isGreaterThan(b);
+      assertThat(b).isEqualTo(a);
+      assertThat(c).isEqualTo(a);
     }
   }
 }

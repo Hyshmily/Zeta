@@ -67,18 +67,19 @@ public final class HeatDirectory {
 
   private static final BiConsumer<HeatLease, HeatLease.EndReason> NOOP_SINK = (lease, reason) -> {};
 
-  private final Cache<String, HeatLease> clusterLeases;
-  private final @Nullable ConsistentHashRing ring;
-  private final @Nullable HealthView healthView;
-  private final Executor notifyExecutor;
   private final long coolTombstoneNanos;
+  private final Executor notifyExecutor;
+  private final @Nullable HealthView healthView;
+  private final @Nullable ConsistentHashRing ring;
+  private final Cache<String, HeatLease> clusterLeases;
   /**
-   * The lowest epoch this node granted a lease under, per Worker node id: one entry per Worker that
-   * ever became hot here (a handful), never per lease. {@link #cleanUp} probes these instead of
+   * Per-Worker epoch tracking for {@link #cleanUp}: one entry per Worker that ever became hot here
+   * (a handful), never per lease. {@link #cleanUp} probes {@link TrackedWorker#minEpoch} instead of
    * walking the lease table, so the maintenance tick stays O(#Workers) while every Worker is
-   * healthy.
+   * healthy; {@link TrackedWorker#grants} prevents a concurrent grant from being lost when a sweep
+   * re-anchors or drops a Worker.
    */
-  private final ConcurrentHashMap<String, Long> trackedEpochs = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, TrackedWorker> trackedEpochs = new ConcurrentHashMap<>();
   private volatile BiConsumer<HeatLease, HeatLease.EndReason> passiveEndSink = NOOP_SINK;
 
   /**
@@ -109,7 +110,7 @@ public final class HeatDirectory {
         new Expiry<String, HeatLease>() {
           @Override
           public long expireAfterCreate(@NonNull String key, @NonNull HeatLease value, long currentTime) {
-            return value.isHot() ? HOT_RETENTION_NANOS : coolTombstoneNanos;
+            return value.hot() ? HOT_RETENTION_NANOS : coolTombstoneNanos;
           }
 
           @Override
@@ -119,7 +120,7 @@ public final class HeatDirectory {
             long currentTime,
             long currentDuration
           ) {
-            if (value.isHot()) {
+            if (value.hot()) {
               return HOT_RETENTION_NANOS;
             }
             // A compute that returns the resident instance is still an update to Caffeine; keep
@@ -145,7 +146,7 @@ public final class HeatDirectory {
       .removalListener((@Nullable String key, @Nullable HeatLease lease, RemovalCause cause) -> {
         // A HOT lease has no finite lifetime: the only passive end Caffeine can cause is a
         // size eviction. An explicit remove (isClusterHot's prune) reports through notifyPassiveEnd.
-        if (lease != null && lease.isHot() && cause == RemovalCause.SIZE) {
+        if (lease != null && lease.hot() && cause == RemovalCause.SIZE) {
           passiveEndSink.accept(lease, HeatLease.EndReason.EVICTED);
         }
       })
@@ -182,38 +183,38 @@ public final class HeatDirectory {
    * @return whether the lease was granted, whether the key was not hot before, and the lease the
    *         grant replaced
    */
-  @SuppressWarnings("all")
   public LeaseOutcome grant(WorkerDecision decision) {
     DecisionStamp incoming = decision.stamp();
     LeaseOutcome[] result = new LeaseOutcome[1];
     clusterLeases
       .asMap()
       .compute(decision.cacheKey(), (key, existing) -> {
-        // Liveness is judged inside the bin lock, at the same instant as the resident's: probing
-        // before the lock let a Worker die in between, so a dead resident (aliveHot = false)
-        // stopped carrying its stamp, the version guard had nothing to compare against, and an
-        // older HOT of the same node overwrote a newer lease and installed one whose incarnation
-        // was already gone.
+        // Liveness is judged inside the bin lock at the same instant as the resident, so an
+        // incoming decision from a dead incarnation never installs a lease or strips a same-node
+        // resident's version stamp.
         if (!isIncarnationAlive(incoming)) {
           result[0] = LeaseOutcome.SKIPPED_DEAD;
           return existing;
         }
-        // A same-incarnation resident shares this decision's liveness: asking twice could split the
-        // verdict at the heartbeat boundary (alive for the incoming, dead for the resident), and the
-        // dead verdict drops the resident's stamp — letting an older HOT of the same incarnation
-        // overwrite a newer lease. revoke() already judged it this way.
-        boolean sameOwner = existing != null && sameIncarnation(existing.stamp(), incoming);
-        boolean aliveHot = existing != null && existing.isHot() && (sameOwner || isIncarnationAlive(existing.stamp()));
-        DecisionStamp resident = existing != null && (existing.isCool() || aliveHot) ? existing.stamp() : null;
-        if (VersionGuard.shouldSkipForWorker(resident, incoming)) {
-          result[0] = LeaseOutcome.SKIPPED_STALE;
-          return existing;
+        boolean staysHot = false;
+        HeatLease dead = null;
+        if (existing != null) {
+          // A same-incarnation resident shares the incoming liveness verdict above, keeping the
+          // resident's stamp intact across heartbeat-boundary transitions (matching revoke()).
+          boolean sameOwner = sameIncarnation(existing.stamp(), incoming);
+          boolean aliveHot = existing.hot() && (sameOwner || isIncarnationAlive(existing.stamp()));
+          DecisionStamp resident = existing.cool() || aliveHot ? existing.stamp() : null;
+          if (VersionGuard.shouldSkipForWorker(resident, incoming)) {
+            result[0] = LeaseOutcome.SKIPPED_STALE;
+            return existing;
+          }
+          // A same-node newer epoch means the lease's owner restarted even before the health view
+          // observes it. A different live Worker keeps the key continuously hot.
+          staysHot = aliveHot && !isSameNodeNewerEpoch(existing, incoming);
+          if (existing.hot() && !staysHot) {
+            dead = existing;
+          }
         }
-
-        // A same-node newer epoch means the lease's owner restarted even when the health view has
-        // not observed the restart yet. A different Worker keeps a live lease continuously hot.
-        boolean staysHot = aliveHot && !isSameNodeNewerEpoch(existing, incoming);
-        HeatLease dead = existing != null && existing.isHot() && !staysHot ? existing : null;
         // A different Worker or a restarted incarnation is a new grant even when its version is
         // below the resident one: those counters are node-local and incomparable.
         HeatLease granted = new HeatLease(key, incoming, TimeSource.monotonicMillis());
@@ -268,11 +269,11 @@ public final class HeatDirectory {
         // than the resident's. The version guard reports that ordering as an epoch regression and
         // the operator sees "Worker epoch file lost" for a healthy rolling restart; the real cause
         // is that the sender's incarnation is gone. Judging the sender first keeps the two alarms
-        // apart (grant() has always ordered it this way).
+        // apart (matching grant()).
         if (!incomingAlive) {
           // A delayed COOL from a dead incarnation may still pair-close the HOT it issued in the
           // same incarnation; it must never revoke a lease owned by a live or newer incarnation.
-          if (existing != null && existing.isHot() && sameOwner) {
+          if (existing != null && existing.hot() && sameOwner) {
             if (VersionGuard.shouldSkipForWorker(existing.stamp(), incoming)) {
               result[0] = LeaseOutcome.SKIPPED_STALE;
               return existing;
@@ -296,12 +297,12 @@ public final class HeatDirectory {
           return existing;
         }
 
-        if (aliveResident && isStaleCrossNodeCool(existing, key, incoming)) {
+        if (existing != null && aliveResident && isStaleCrossNodeCool(existing, key, incoming)) {
           result[0] = LeaseOutcome.SKIPPED_GHOST;
           return existing;
         }
 
-        if (existing != null && existing.isHot()) {
+        if (existing != null && existing.hot()) {
           boolean liveOwner = aliveResident && !isSameNodeNewerEpoch(existing, incoming);
           result[0] = LeaseOutcome.revoked(
             existing,
@@ -407,12 +408,12 @@ public final class HeatDirectory {
    * {@link HeatLease.EndReason#INCARNATION_DEAD} on the notification executor, so business hot
    * state does not leak when a Worker dies and a listener never runs on the observing thread.
    *
-   * @param key the physical key
+   * @param key the business key
    * @return whether a live HOT lease currently governs the key
    */
   public boolean isClusterHot(String key) {
     HeatLease lease = clusterLeases.policy().getIfPresentQuietly(key);
-    if (lease == null || !lease.isHot()) {
+    if (lease == null || !lease.hot()) {
       return false;
     }
     if (isIncarnationAlive(lease.stamp())) {
@@ -429,12 +430,12 @@ public final class HeatDirectory {
    * same liveness rule as {@link #grant}: a lease whose incarnation is gone contributes no stamp,
    * because its version space ended with that incarnation.
    *
-   * @param key the physical key
+   * @param key the business key
    * @return the live lease stamp, or {@code null} when the key is cold
    */
   public @Nullable DecisionStamp liveStampOf(String key) {
     HeatLease lease = clusterLeases.policy().getIfPresentQuietly(key);
-    return lease != null && (lease.isCool() || isIncarnationAlive(lease.stamp())) ? lease.stamp() : null;
+    return lease != null && (lease.cool() || isIncarnationAlive(lease.stamp())) ? lease.stamp() : null;
   }
 
   /**
@@ -442,12 +443,12 @@ public final class HeatDirectory {
    * gone. A read-only administrative query: it never prunes, records no access and allocates no
    * stamp.
    *
-   * @param key the physical key
+   * @param key the business key
    * @return the live HOT lease, or {@code null}
    */
   public @Nullable HeatLease leaseOf(String key) {
     HeatLease lease = clusterLeases.policy().getIfPresentQuietly(key);
-    return lease != null && lease.isHot() && isIncarnationAlive(lease.stamp()) ? lease : null;
+    return lease != null && lease.hot() && isIncarnationAlive(lease.stamp()) ? lease : null;
   }
 
   /**
@@ -470,8 +471,8 @@ public final class HeatDirectory {
     }
     long now = TimeSource.monotonicMillis();
     boolean allCurrent = true;
-    for (Map.Entry<String, Long> tracked : trackedEpochs.entrySet()) {
-      if (!isCurrentIncarnation(tracked.getKey(), tracked.getValue(), now)) {
+    for (Map.Entry<String, TrackedWorker> tracked : trackedEpochs.entrySet()) {
+      if (!isCurrentIncarnation(tracked.getKey(), tracked.getValue().minEpoch, now)) {
         allCurrent = false;
         break;
       }
@@ -479,12 +480,17 @@ public final class HeatDirectory {
     if (allCurrent) {
       return;
     }
-    Map<String, Long> survivingMinEpochs = new HashMap<>(CollectionSizing.capacity(trackedEpochs.size()));
+    Map<String, TrackedSnapshot> beforeSweep = new HashMap<>(CollectionSizing.capacity(trackedEpochs.size()));
+    for (Map.Entry<String, TrackedWorker> tracked : trackedEpochs.entrySet()) {
+      TrackedWorker worker = tracked.getValue();
+      beforeSweep.put(tracked.getKey(), new TrackedSnapshot(worker, worker.grants));
+    }
+    Map<String, Long> survivingMinEpochs = new HashMap<>(CollectionSizing.capacity(beforeSweep.size()));
     for (Map.Entry<String, HeatLease> entry : clusterLeases.asMap().entrySet()) {
       HeatLease lease = entry.getValue();
       DecisionStamp stamp = lease.stamp();
       String nodeId = stamp.decisionNodeId();
-      if (!lease.isHot() || nodeId == null || nodeId.isBlank()) {
+      if (!lease.hot() || nodeId == null || nodeId.isBlank()) {
         continue;
       }
       if (!isCurrentIncarnation(nodeId, stamp.decisionEpoch(), now)) {
@@ -499,30 +505,48 @@ public final class HeatDirectory {
     // probe. A Worker with no surviving lease is dropped, so a dead or scaled-down Worker costs no
     // steady-state probe and cannot keep failing the all-current short-circuit when its health
     // record stays present without returning UNKNOWN (for example, a static topology entry). A
-    // surviving higher minimum means the old epoch's leases are all gone — the restart happened
-    // mid-sweep — so the record follows it up; leases of that old epoch are never skipped, because
-    // they were counted in this same sweep.
-    for (Map.Entry<String, Long> tracked : trackedEpochs.entrySet()) {
-      String workerId = tracked.getKey();
-      long seenEpoch = tracked.getValue();
+    // Worker that received a grant after beforeSweep (grants changed or record replaced) is left
+    // untouched so a new lease inserted in a bin this walk already passed is never dropped.
+    for (Map.Entry<String, TrackedSnapshot> entry : beforeSweep.entrySet()) {
+      String workerId = entry.getKey();
+      TrackedSnapshot snap = entry.getValue();
       Long surviving = survivingMinEpochs.get(workerId);
-      if (surviving == null) {
-        trackedEpochs.remove(workerId, seenEpoch);
-      } else if (surviving > seenEpoch) {
-        trackedEpochs.replace(workerId, seenEpoch, surviving);
-      }
+      trackedEpochs.computeIfPresent(workerId, (id, current) -> {
+        if (current != snap.worker() || current.grants != snap.grants()) {
+          return current;
+        }
+        if (surviving == null) {
+          return null;
+        }
+        if (surviving > current.minEpoch) {
+          current.minEpoch = surviving;
+        }
+        return current;
+      });
     }
   }
 
   /**
    * Records the incarnation that owns a granted lease, keeping the lowest epoch seen for that Worker
-   * so a restart is visible even before the newer epoch's own grants arrive.
+   * so a restart is visible even before the newer epoch's own grants arrive, and bumping the grant
+   * counter so a concurrent {@link #cleanUp} sweep cannot drop a freshly granted Worker.
    */
   private void trackEpoch(DecisionStamp stamp) {
-    if (!stamp.hasNodeId() || healthView == null) {
+    String nodeId = stamp.decisionNodeId();
+    if (nodeId == null || nodeId.isBlank() || healthView == null) {
       return;
     }
-    trackedEpochs.merge(stamp.decisionNodeId(), stamp.decisionEpoch(), Math::min);
+    long epoch = stamp.decisionEpoch();
+    trackedEpochs.compute(nodeId, (workerId, existing) -> {
+      if (existing == null) {
+        return new TrackedWorker(epoch);
+      }
+      if (epoch < existing.minEpoch) {
+        existing.minEpoch = epoch;
+      }
+      existing.grants++;
+      return existing;
+    });
   }
 
   /**
@@ -572,7 +596,7 @@ public final class HeatDirectory {
 
   /** Whether a lease is an active HOT grant owned by {@code (workerId, epoch)} at or below {@code fenceVersion}. */
   private static boolean matchesFence(HeatLease lease, String workerId, long epoch, long fenceVersion) {
-    if (!lease.isHot()) {
+    if (!lease.hot()) {
       return false;
     }
     DecisionStamp stamp = lease.stamp();
@@ -593,7 +617,6 @@ public final class HeatDirectory {
    * epoch means that Worker restarted, so the lease is gone even when the health view has not
    * observed the restart yet.
    */
-  @SuppressWarnings("all")
   private static boolean isSameNodeNewerEpoch(HeatLease lease, DecisionStamp incoming) {
     return lease.stamp().sameNodeAs(incoming) && incoming.decisionEpoch() > lease.stamp().decisionEpoch();
   }
@@ -608,7 +631,7 @@ public final class HeatDirectory {
       return;
     }
 
-    HeatLease snapshot = clusterLeases.asMap().get(key);
+    HeatLease snapshot = clusterLeases.policy().getIfPresentQuietly(key);
     String owner = snapshot == null ? null : snapshot.stamp().decisionNodeId();
     String sender = incoming.decisionNodeId();
     if (owner == null || owner.isBlank() || sender == null || sender.isBlank()) {
@@ -624,19 +647,38 @@ public final class HeatDirectory {
   }
 
   /** A cross-node COOL is a ghost while the resident owner is alive and still owns the ring slot. */
-  @SuppressWarnings("all")
   private boolean isStaleCrossNodeCool(HeatLease lease, String key, DecisionStamp incoming) {
     if (ring == null || healthView == null) {
       return false;
     }
 
     DecisionStamp owner = lease.stamp();
-    if (!owner.hasNodeId() || !incoming.hasNodeId() || owner.sameNodeAs(incoming)) {
+    String ownerNode = owner.decisionNodeId();
+    if (ownerNode == null || ownerNode.isBlank() || !incoming.hasNodeId() || owner.sameNodeAs(incoming)) {
       return false;
     }
 
-    return owner.decisionNodeId().equals(ring.locateNode(key, healthView));
+    return ownerNode.equals(ring.locateNode(key, healthView));
   }
+
+  /**
+   * Per-Worker epoch tracking state. All mutations happen inside {@code trackedEpochs.compute*}
+   * under the key's map bin lock; {@code volatile} publishes them to lock-free {@link #cleanUp}
+   * probes.
+   */
+  private static final class TrackedWorker {
+
+    volatile long minEpoch;
+    volatile long grants;
+
+    TrackedWorker(long epoch) {
+      this.minEpoch = epoch;
+      this.grants = 1L;
+    }
+  }
+
+  /** Pre-sweep snapshot of one tracked Worker's identity and grant count. */
+  private record TrackedSnapshot(TrackedWorker worker, long grants) {}
 
   /**
    * One HOT or COOL apply outcome.

@@ -17,8 +17,6 @@ package io.github.hyshmily.zeta.sync.local;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.sync.local.SyncEntry;
-import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.transport.RecordingSyncSink;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -84,5 +82,18 @@ class CacheSyncPublisherTest {
     publisher.broadcastRefresh("key-1", 1L);
 
     assertThat(sink.sent()).hasSize(1);
+  }
+
+  /** At an equal version, INVALIDATE replaces a REFRESH claim while REFRESH does not replace INVALIDATE. */
+  @Test
+  void equalVersionInvalidateOutranksRefreshInDedupWindow() {
+    publisher.broadcastRefresh("key-1", 10L);
+    publisher.broadcastInvalidate("key-1", 10L);
+    publisher.broadcastRefresh("key-1", 10L);
+
+    assertThat(sink.sent()).hasSize(2);
+    WireCodec.SingleSync second = (WireCodec.SingleSync) RecordingSyncSink.decode(sink.sent().get(1));
+    assertThat(second).isNotNull();
+    assertThat(second.event().type()).isEqualTo(SyncType.INVALIDATE);
   }
 }

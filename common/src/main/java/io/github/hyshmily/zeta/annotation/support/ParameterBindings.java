@@ -305,7 +305,9 @@ public final class ParameterBindings {
       copy[i] =
         seen != null
           ? cloneArray(argument, seen)
-          : argument instanceof Object[] values ? values.clone() : clonePrimitiveArray(argument);
+          : argument instanceof Object[] values
+            ? values.clone()
+            : clonePrimitiveArray(argument);
     }
     return copy;
   }

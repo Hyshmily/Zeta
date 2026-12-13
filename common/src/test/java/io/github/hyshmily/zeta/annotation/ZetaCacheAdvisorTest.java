@@ -141,7 +141,7 @@ class ZetaCacheAdvisorTest {
 
   static class SecuredService {
 
-    @ZetaCached(cache = "orders", key = "#p0")
+    @ZetaCached(key = "'orders:' + #p0")
     public String load(String id) {
       return "real-" + id;
     }
@@ -188,7 +188,7 @@ class ZetaCacheAdvisorTest {
 
   static class TransactionalReader {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + #p0")
     public String load(String id) {
       return "v-" + id;
     }
@@ -196,7 +196,7 @@ class ZetaCacheAdvisorTest {
 
   static class TransactionalWriter {
 
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + #p0")
     public String save(String id) {
       return "saved-" + id;
     }
@@ -204,7 +204,7 @@ class ZetaCacheAdvisorTest {
 
   static class TransactionalInvalidator {
 
-    @ZetaInvalidate(cache = "users", key = "#p0", beforeInvocation = true)
+    @ZetaInvalidate(key = "'users:' + #p0", beforeInvocation = true)
     public String rename(String id) {
       return "renamed-" + id;
     }
@@ -258,17 +258,17 @@ class ZetaCacheAdvisorTest {
 
   static class VerbService {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + #p0")
     public String read(String id) {
       return id;
     }
 
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaPut(key = "'users:' + #p0")
     public String write(String id) {
       return id;
     }
 
-    @ZetaInvalidate(cache = "users", key = "#p0")
+    @ZetaInvalidate(key = "'users:' + #p0")
     public String remove(String id) {
       return id;
     }
@@ -277,12 +277,12 @@ class ZetaCacheAdvisorTest {
       return id;
     }
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + #p0")
     public static String staticRead(String id) {
       return id;
     }
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + #p0")
     private String privateRead(String id) {
       return id;
     }
@@ -320,7 +320,7 @@ class ZetaCacheAdvisorTest {
 
   static class InvalidVerbService {
 
-    @ZetaCached(cache = "users", key = "'unclosed")
+    @ZetaCached(key = "'users:' + 'unclosed")
     public String load(String id) {
       return id;
     }
@@ -342,13 +342,13 @@ class ZetaCacheAdvisorTest {
 
   static class PartiallyInvalidService {
 
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + #p0")
     public String good(String id) {
       return id;
     }
 
-    @ZetaCached(cache = "users", key = "#p0")
-    @ZetaPut(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + #p0")
+    @ZetaPut(key = "'users:' + #p0")
     public String bad(String id) {
       return id;
     }
@@ -375,7 +375,7 @@ class ZetaCacheAdvisorTest {
   static class DualKeyReaderImpl implements DualKeyReader {
 
     @Override
-    @ZetaCached(cache = "users", key = "#p0")
+    @ZetaCached(key = "'users:' + #p0")
     public String load(String id) {
       return id;
     }

@@ -76,7 +76,9 @@ class WriteSyncSemanticsTest {
 
       support.cache.putAll(entries, 0L, 0L, true);
 
-      assertThat(support.batchedInvalidations).extracting(entry -> entry.key()).containsExactly("a", "b");
+      assertThat(support.batchedInvalidations)
+        .extracting(entry -> entry.key())
+        .containsExactly("a", "b");
       assertThat(support.invalidations).as("a batch is one frame, not one send per key").isEmpty();
       assertThat(support.refreshRecords).isEmpty();
     }
@@ -132,7 +134,8 @@ class WriteSyncSemanticsTest {
               }
               return "fresh";
             },
-            false
+            false,
+            null
           )
         );
         assertThat(loaderEntered.await(5, TimeUnit.SECONDS)).isTrue();
@@ -163,7 +166,7 @@ class WriteSyncSemanticsTest {
   @DisplayName("a synced refresh still asks peers to reload the value")
   void syncedRefreshRecordsAReloadHint() {
     try (StampTestSupport support = new StampTestSupport()) {
-      support.cache.refresh("k", () -> "v", true);
+      support.cache.refresh("k", () -> "v", true, null);
 
       assertThat(support.refreshRecords).hasSize(1);
       assertThat(support.refreshRecords.get(0).key()).isEqualTo("k");

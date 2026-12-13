@@ -31,7 +31,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>{@link Value#covered()} lists every single-key event the winner superseded — REFRESH and
  * INVALIDATE; the framework reports each through {@link SyncHook#onSkipped} with
- * {@link SyncSkipReason#COVERED_BY_NEWER_EVENT}, so every event still receives one terminal
+ * {@link SyncHook.SkipReason#COVERED_BY_NEWER_EVENT}, so every event still receives one terminal
  * callback. {@link Value#coveredInvalidate()} is the highest-version INVALIDATE the winner covered:
  * a value fallback that has to evict still hard-removes a cluster-hot entry, because the covered
  * removal already condemned that value, and a winning value event the policy refuses still leaves
@@ -87,8 +87,8 @@ public sealed interface Batch permits Batch.Value, Batch.Clear {
     SyncEvent coveredInvalidate = null;
     List<SyncEvent> covered = new ArrayList<>(size - 1);
     for (int i = 1; i < size; i++) {
-      SyncEvent candidate = events.get(i);
       SyncEvent loser;
+      SyncEvent candidate = events.get(i);
       if (outranks(candidate, winner)) {
         loser = winner;
         winner = candidate;

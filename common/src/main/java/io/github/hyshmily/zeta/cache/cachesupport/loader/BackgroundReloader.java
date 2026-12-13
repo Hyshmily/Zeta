@@ -97,6 +97,17 @@ public final class BackgroundReloader {
   }
 
   /**
+   * Returns the circuit-breaker shard owning {@code key}, or
+   * {@link CircuitBreakerRegistry#DEFAULT_BUCKET} when no breaker registry is wired.
+   *
+   * @param key the business key
+   * @return the shard name (never {@code null})
+   */
+  public String shardOf(String key) {
+    return breakers == null ? CircuitBreakerRegistry.DEFAULT_BUCKET : breakers.shardOf(key);
+  }
+
+  /**
    * Runs one guarded reload asynchronously.
    *
    * <p>The returned future completes on the load thread for a normal outcome and on the settlement
@@ -105,16 +116,32 @@ public final class BackgroundReloader {
    * already-failed future with {@link BreakerOpenException} and never touches the source; an
    * executor refusal is thrown synchronously so the caller keeps its own saturation handling.
    *
-   * @param key    the physical cache key, used to pick the breaker shard
+   * @param key    the business key, used to pick the breaker shard
    * @param reader the loader call, invoked at most once
    * @param <T>    the value type
    * @return the load's future; never {@code null}, and never completes with a bare timeout
    * @throws RejectedExecutionException when the load pool refuses the task
    */
   public <T> CompletableFuture<T> reload(String key, Supplier<? extends T> reader) {
-    Admission admission = admit(key);
+    return reloadAdmitted(key, admit(key), reader);
+  }
+
+  /**
+   * Runs one guarded batch reload asynchronously under a single admission for {@code shard}.
+   *
+   * @param shard  the circuit-breaker shard name from {@link #shardOf(String)}
+   * @param reader the batch loader call, invoked at most once
+   * @param <T>    the result type
+   * @return the load's settlement future; never {@code null}
+   * @throws RejectedExecutionException when the load pool refuses the task
+   */
+  public <T> CompletableFuture<T> reloadShard(String shard, Supplier<? extends T> reader) {
+    return reloadAdmitted(shard, admitShard(shard), reader);
+  }
+
+  private <T> CompletableFuture<T> reloadAdmitted(String target, Admission admission, Supplier<? extends T> reader) {
     if (!admission.admitted()) {
-      return CompletableFuture.failedFuture(new BreakerOpenException(key));
+      return CompletableFuture.failedFuture(new BreakerOpenException(target));
     }
     CompletableFuture<T> execution = submit(reader, admission);
     // The returned future is the dependent, not `execution`: dependents run in LIFO order, so a
@@ -139,7 +166,7 @@ public final class BackgroundReloader {
    * the probe slot and surfaces as a load failure. The cancelled load records no outcome:
    * abandoning is what keeps our own shutdown from tripping a breaker against the source.
    *
-   * @param key    the physical cache key, used to pick the breaker shard
+   * @param key    the business key, used to pick the breaker shard
    * @param reader the loader call, invoked at most once
    * @param <T>    the value type
    * @return the loaded value, which may be {@code null}
@@ -189,13 +216,7 @@ public final class BackgroundReloader {
    */
   private <T> CompletableFuture<T> submit(Supplier<? extends T> reader, Admission admission) {
     try {
-      return InterruptingAsync.supplyAsync(
-        reader,
-        loadExecutor,
-        timeoutMs,
-        TimeUnit.MILLISECONDS,
-        settlementExecutor
-      );
+      return InterruptingAsync.supplyAsync(reader, loadExecutor, timeoutMs, TimeUnit.MILLISECONDS, settlementExecutor);
     } catch (RuntimeException | Error e) {
       admission.abandoned();
       throw e;
@@ -205,11 +226,18 @@ public final class BackgroundReloader {
   /**
    * Admits one load through the key's breaker shard.
    *
-   * @param key the physical cache key
+   * @param key the business key
    * @return the admission, which the caller must settle or abandon exactly once
    */
   private Admission admit(String key) {
-    CircuitBreaker breaker = breakers == null ? null : breakers.breakerFor(key);
+    return admitBreaker(breakers == null ? null : breakers.breakerFor(key));
+  }
+
+  private Admission admitShard(String shard) {
+    return admitBreaker(breakers == null ? null : breakers.breakerForShard(shard));
+  }
+
+  private static Admission admitBreaker(@Nullable CircuitBreaker breaker) {
     long stamp = breaker == null ? CircuitBreaker.STAMP_DISABLED : breaker.tryAcquireStamp();
     return new Admission(breaker, stamp);
   }

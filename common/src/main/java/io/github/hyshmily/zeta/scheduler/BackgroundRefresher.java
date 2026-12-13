@@ -18,8 +18,13 @@ package io.github.hyshmily.zeta.scheduler;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.util.Internal;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Semaphore;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
@@ -65,6 +70,31 @@ public interface BackgroundRefresher {
   );
 
   /**
+   * Triggers a batched soft-expire refresh: keys are grouped by circuit-breaker shard and refreshed
+   * in one source call per shard while keeping per-key ticket deduplication, write supersession and
+   * soft-to-hard upgrade semantics intact.
+   *
+   * @param softTtls    map from business key to resolved soft TTL in milliseconds
+   * @param batchReader source call invoked once per shard with an unmodifiable set of reserved keys
+   * @param admission   per-key {@code isCacheable} rule applied before L1 writes
+   */
+  default void triggerBackgroundRefreshBatch(
+    Map<String, Long> softTtls,
+    Function<Set<String>, Map<String, VersionedValue>> batchReader,
+    BiPredicate<String, Object> admission
+  ) {
+    for (Map.Entry<String, Long> entry : softTtls.entrySet()) {
+      String key = entry.getKey();
+      triggerBackgroundRefresh(
+        key,
+        singleKeyReader(key, batchReader),
+        value -> admission.test(key, value),
+        entry.getValue()
+      );
+    }
+  }
+
+  /**
    * Triggers a hard renewal: a fresh value starts a new full lifetime from the entry's own stored
    * hard/soft durations. If a refresh is already in flight for the key, the returned future is
    * that ticket's future: an upgraded soft ticket settles as this renewal, and a ticket already
@@ -92,6 +122,45 @@ public interface BackgroundRefresher {
   );
 
   /**
+   * Batched hard renewal: renews every resident key among {@code cacheKeys} through <b>one source
+   * call per circuit-breaker shard</b> and one permit per shard, with the same per-key guarantees as
+   * {@link #renewHard}.
+   *
+   * <p>Keys already holding an in-flight refresh ticket are upgraded to a renewal and share that
+   * ticket's load instead of starting a second one, so a batch can never double-load a key that a
+   * read path is already refreshing. A key with no live resident answers
+   * {@link RenewOutcome.Skipped#ABSENT_OR_EXPIRED} without being requested from the source: a batch
+   * renewal replaces residents, it never resurrects absent or invalidated keys. Settlement is
+   * per-key, so one superseded or invalidated key does not deny the rest of its shard.
+   *
+   * @param cacheKeys   the validated business keys to renew
+   * @param batchReader one source call per shard, invoked with an unmodifiable set of reserved keys
+   * @param admission   per-key {@code isCacheable} rule applied before any L1 write
+   * @return an unmodifiable map from key to the future carrying that key's outcome, in input order
+   */
+  default Map<String, CompletableFuture<RenewOutcome>> renewHardBatch(
+    Set<String> cacheKeys,
+    Function<Set<String>, Map<String, VersionedValue>> batchReader,
+    BiPredicate<String, Object> admission
+  ) {
+    Map<String, CompletableFuture<RenewOutcome>> outcomes = new LinkedHashMap<>();
+    for (String key : cacheKeys) {
+      outcomes.put(key, renewHard(key, singleKeyReader(key, batchReader), value -> admission.test(key, value)));
+    }
+    return Collections.unmodifiableMap(outcomes);
+  }
+
+  private static Supplier<VersionedValue> singleKeyReader(
+    String key,
+    Function<Set<String>, Map<String, VersionedValue>> batchReader
+  ) {
+    return () -> {
+      Map<String, VersionedValue> loaded = batchReader.apply(Set.of(key));
+      return loaded == null ? null : loaded.get(key);
+    };
+  }
+
+  /**
    * Marks the key's in-flight ticket as superseded by a newer write, so its settlement never
    * rebuilds an entry from the durations it sampled.
    *
@@ -112,7 +181,7 @@ public interface BackgroundRefresher {
    * the loader, the {@code ReadContext} and the TTL expression only to drop them is pure waste on
    * the hottest possible window.
    *
-   * @param cacheKey the physical cache key
+   * @param cacheKey the business key
    * @return whether the key has a refresh in flight
    */
   boolean isRefreshing(String cacheKey);

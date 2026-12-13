@@ -750,7 +750,7 @@ public class HeavyKeeper implements TopK {
    * @param key             the candidate key
    * @param maxCount        the current sketch estimate
    * @param hash64          the key's 64-bit hash
-   * @param resolvedMember  previously looked-up {@link Node}, or {@code null}
+   * @param resolvedMember  already looked-up {@link Node}, or {@code null}
    * @param needResult      {@code false} for a batch ingest that discards the result
    * @return the {@link AddResult}, or {@link #ADMITTED_SILENT} when the result is not requested
    */

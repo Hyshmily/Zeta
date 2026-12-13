@@ -70,10 +70,10 @@ class InterfaceViewPrecedenceTest {
   @DisplayName("the covariant declaration owns the plan when the wider interface is scanned first")
   void covariantDeclarationWinsRegardlessOfOrder() {
     ZetaCacheInterceptor interceptor = interceptor();
-    assertThat(call(interceptor, ObjectView.class, TextView.class)).contains("load:42");
+    assertThat(call(interceptor, ObjectView.class, TextView.class)).isEqualTo("users:load:42");
 
     lastKey.set(null);
-    assertThat(call(interceptor, TextView.class, ObjectView.class)).contains("load:42");
+    assertThat(call(interceptor, TextView.class, ObjectView.class)).isEqualTo("users:load:42");
   }
 
   interface ObjectView {
@@ -81,20 +81,20 @@ class InterfaceViewPrecedenceTest {
   }
 
   interface TextView {
-    @ZetaCached(cache = "users", key = "#root.methodName + ':' + #p0")
+    @ZetaCached(key = "'users:' + #root.methodName + ':' + #p0")
     String load(String id);
   }
 
   /** A repository-style parent view: the base implementation implements this one only. */
   interface ParentRepo {
-    @ZetaCached(cache = "parent", key = "#id")
+    @ZetaCached(key = "'parent:' + #id")
     String find(Object id);
   }
 
   /** The annotated child view: only the proxy exposes it, and it overrides the verb. */
   interface ChildRepo extends ParentRepo {
     @Override
-    @ZetaCached(cache = "child", key = "#id")
+    @ZetaCached(key = "'child:' + #id")
     String find(Object id);
   }
 
@@ -122,8 +122,6 @@ class InterfaceViewPrecedenceTest {
     ParentRepo repo = (ParentRepo) factory.getProxy();
 
     assertThat(repo.find("42")).isEqualTo("v-42");
-    assertThat(lastKey.get())
-      .as("the child view's namespace owns the key, not the parent's")
-      .startsWith("child");
+    assertThat(lastKey.get()).as("the child view's key owns the plan, not the parent's").isEqualTo("child:42");
   }
 }

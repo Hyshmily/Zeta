@@ -29,24 +29,13 @@ import jakarta.annotation.PreDestroy;
 import java.io.Serial;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.Collection;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.*;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -78,9 +67,30 @@ import org.jspecify.annotations.Nullable;
  * The reader thread never settles on its own, so a load that the timeout interrupts cannot leave a
  * committed value and a success recorded on a flight whose callers already observed a timeout.
  *
+ * <p><b>A batch flight keeps that settlement point.</b> A batch read registers one {@link InFlight}
+ * per elected key, all pointing at one {@link BatchExecution}; the coordinator owns the shard's one
+ * circuit-breaker admission and one settlement right, so the shard is one downstream call in every
+ * sense. The rules a batch must not break:
+ * <ol>
+ *   <li>Only {@link #finishBatch} settles; a reader thread never does, and the timeout path
+ *       publishes through the same method.</li>
+ *   <li><b>Liveness is unconditional, safety is gated.</b> Every flight's table removal and
+ *       exceptional completion is covered by at least one unconditional path — the per-flight
+ *       close trigger, {@link #abandonBatch}'s sweep, or the winner's sweep — while the breaker
+ *       verdict and the probe release happen only in the {@link InFlight#trySettle()} winner.</li>
+ *   <li>A flight leaves the table before it completes, so a woken waiter never re-elects it.</li>
+ *   <li>The coordinator token completes <em>after</em> every elected flight: {@link #detach}
+ *       tracks the token instead of each key, and would stop rescuing a batch whose token was
+ *       already done while a flight was still pending.</li>
+ *   <li>An {@link Error} drains the current shard — stop committing, retire and fail the rest —
+ *       and then leaves the caller-affine path, so no further shard is dispatched.</li>
+ *   <li>{@link #finishBatch} must not throw: it runs inside a {@code whenComplete} callback whose
+ *       exception the JDK swallows, which would leave the tail flights unsettled.</li>
+ * </ol>
+ *
  * <p>The table is a deduplication window, not a cache: {@code maxSize} and {@code ttlSec} bound only
  * entries that are still in flight. {@link #invalidatePrefix(String)} extends the kill to one key
- * namespace, so a read that starts after a scoped clear cannot join a load that began before it. The
+ * prefix, so a read that starts after a scoped clear cannot join a load that began before it. The
  * class is not final and its public methods are overridable, so a test double can replace it.
  */
 @Slf4j
@@ -89,9 +99,6 @@ public class SingleFlight {
 
   /** High-water ratio of {@code inFlightMaxSize} above which backlog debug warnings are emitted. */
   private static final double HIGH_IN_FLIGHT_RATIO = 0.8d;
-
-  /** Default map capacity when a batch {@link Iterable} cannot report its size upfront. */
-  private static final int DEFAULT_BATCH_CAPACITY = 16;
 
   /** Sentinel indicating the executor rejected the leader's submission. */
   private static final InFlight REJECTED = new InFlight();
@@ -104,15 +111,18 @@ public class SingleFlight {
 
   private final CircuitBreakerRegistry breakerRegistry;
 
-  /** Maps each physical cache key to the {@link InFlight} currently serving it. */
+  /** Maps each business key to the {@link InFlight} currently serving it. */
   private final Cache<String, InFlight> inFlightLoads;
 
   /**
-   * Flights that left {@link #inFlightLoads} while still unsettled — evicted, expired, or removed
-   * by an explicit invalidation. {@link #close()} still cancels their executor task, and each
-   * flight removes itself on completion so this set cannot retain a finished load.
+   * Where a timed-out leader publishes its settlement, keeping breaker settlement, backlog
+   * release, L1 commit, and waiter wakeups off the JVM-global {@code orTimeout} delayer thread
+   * (design decisions: load protection).
    */
-  private final Set<InFlight> detachedActive = ConcurrentHashMap.newKeySet();
+  private final Executor settlementExecutor;
+
+  /** Backlog warning threshold ({@code max(1, (long) (maxSize * 0.8))}). */
+  private final long highInFlightThreshold;
 
   private final int inFlightMaxSize;
 
@@ -122,11 +132,11 @@ public class SingleFlight {
   private final Executor executor;
 
   /**
-   * Where a timed-out leader publishes its settlement, keeping breaker settlement, backlog
-   * release, L1 commit, and waiter wakeups off the JVM-global {@code orTimeout} delayer thread
-   * (design decisions: load protection).
+   * Flights that left {@link #inFlightLoads} while still unsettled — evicted, expired, or removed
+   * by an explicit invalidation. {@link #close()} still cancels their executor task, and each
+   * flight removes itself on completion so this set cannot retain a finished load.
    */
-  private final Executor settlementExecutor;
+  private final Set<InFlight> detachedActive = ConcurrentHashMap.newKeySet();
 
   /** Count of readers actively executing right now. */
   private final AtomicInteger runningLoads = new AtomicInteger();
@@ -136,9 +146,6 @@ public class SingleFlight {
 
   /** Cumulative leader execution timeouts (source-degradation signal). */
   private final AtomicLong timeoutCounter = new AtomicLong();
-
-  /** Backlog warning threshold ({@code max(1, (long) (maxSize * 0.8))}). */
-  private final long highInFlightThreshold;
 
   /** Set before draining flights during shutdown; subsequent elections are suppressed. */
   private final AtomicBoolean closed = new AtomicBoolean();
@@ -188,18 +195,28 @@ public class SingleFlight {
    * (and every thread waiting on it) unsettled until the executor discards the queued task, which
    * {@code shutdownNow} does without completing the future.
    *
+   * <p>A batch flight is tracked by its coordinator token instead of itself: one slot and one
+   * callback for the whole batch, however many of its keys the table sheds. That is safe only
+   * because the token completes after every elected flight (class invariant 4) — tracking it
+   * earlier would let a done token hide a still-pending key from {@link #close()}.
+   *
    * @param flight the detached flight, or {@code null}
    */
   private void detach(@Nullable InFlight flight) {
     if (flight == null || isSentinel(flight) || flight.isDone()) {
       return;
     }
-    detachedActive.add(flight);
-    flight.whenComplete((ignored, failure) -> detachedActive.remove(flight));
+    InFlight tracked = flight.batch != null ? flight.batch.token : flight;
+    if (tracked.isDone()) {
+      return;
+    }
+    if (detachedActive.add(tracked)) {
+      tracked.whenComplete((ignored, failure) -> detachedActive.remove(tracked));
+    }
     if (closed.get()) {
       // Every step is idempotent: close() may already have processed this flight from either
       // snapshot, and the settlement bit keeps the breaker and the backlog count single-owner.
-      detachedActive.remove(flight);
+      detachedActive.remove(tracked);
       failForClose(flight);
     }
   }
@@ -216,11 +233,21 @@ public class SingleFlight {
   /**
    * Returns whether the circuit breaker shard owning {@code cacheKey} is currently degraded.
    *
-   * @param cacheKey the physical cache key
+   * @param cacheKey the business key
    * @return {@code true} if the key's shard is open or half-open
    */
   public boolean isBreakerOpen(String cacheKey) {
     return breakerRegistry.isDegraded(cacheKey);
+  }
+
+  /**
+   * Returns the circuit-breaker shard owning {@code cacheKey}.
+   *
+   * @param cacheKey the business key
+   * @return the shard name (never {@code null})
+   */
+  public String shardOf(String cacheKey) {
+    return breakerRegistry.shardOf(cacheKey);
   }
 
   /**
@@ -246,7 +273,7 @@ public class SingleFlight {
    * reader either inline ({@code callerRuns == true}) or on {@link #executor}, and classifies the
    * resulting {@link LoaderOutcome}.
    *
-   * @param cacheKey     the physical key to load
+   * @param cacheKey     the business key to load
    * @param reader       the value supplier executed at most once per election
    * @param callerRuns   {@code true} to execute the leader's reader on the calling thread
    * @param leaderCommit callback storing the leader's loaded value before followers wake
@@ -280,7 +307,7 @@ public class SingleFlight {
    *
    * <p>Circuit breaker admission and settlement still apply.
    *
-   * @param cacheKey     the physical key to load
+   * @param cacheKey     the business key to load
    * @param reader       the value supplier
    * @param leaderCommit callback committing a non-null loaded value
    * @param <T>          the value type
@@ -331,7 +358,7 @@ public class SingleFlight {
    * Performs a non-blocking deduplicated load: elects and submits on {@link #executor} and returns
    * a {@link CompletableFuture} translating the flight's completion into a {@link LoaderOutcome}.
    *
-   * @param cacheKey     the physical key to load
+   * @param cacheKey     the business key to load
    * @param reader       the value supplier executed at most once per election
    * @param leaderCommit callback storing the leader's loaded value before waiters wake
    * @param <T>          the value type
@@ -347,34 +374,107 @@ public class SingleFlight {
   }
 
   /**
-   * Deduplicates and loads a batch of keys in parallel: elects and submits every distinct key
-   * before joining any flight so cache misses overlap. Duplicate keys reuse their first election.
+   * Loads a batch of keys through one source call per circuit-breaker shard, electing a flight per
+   * key so a single-key read and another batch both join this one instead of querying again.
    *
-   * @param cacheKeys    the physical keys to load
-   * @param reader       the per-key value supplier function
-   * @param leaderCommit the per-key leader commit callback
+   * <p>Keys are grouped by {@link CircuitBreakerRegistry#shardOf(String)} because the breaker, not
+   * the caller's key order, is the failure domain: admitting a whole batch on its first key's shard
+   * would either trip a healthy key family with a sick one or let a sick family's keys past an
+   * open breaker. A single-shard batch (the common one-family read) takes a fast path that
+   * allocates no grouping map. Shards are dispatched independently and every shard's
+   * {@code batchReader} call carries exactly the misses this call elected in that shard.
+   *
+   * <p>With {@code callerRuns} the shards run inline one after another —
+   * {@code elect(s) → run(s) → elect(s+1)} — never {@code elect(all) → run(all)}: a key of a shard
+   * elected but not yet running has no running thread, so a reader that reads it would join a
+   * flight the same thread is about to run and deadlock.
+   *
+   * @param cacheKeys    the business keys to load; duplicates collapse to their first occurrence
+   * @param batchReader  the source call, invoked once per shard with an unmodifiable key set
+   * @param callerRuns   {@code true} to execute each shard's source call on the calling thread
+   * @param leaderCommit per-key commit of a loaded value, run before that key's flight completes
    * @param <T>          the value type
    * @return map from each distinct key to its {@link LoaderOutcome}, preserving first-seen order
    */
-  public <T> Map<String, LoaderOutcome<T>> load(
-    Iterable<String> cacheKeys,
-    Function<? super String, ? extends T> reader,
+  public <T> Map<String, LoaderOutcome<T>> loadBatch(
+    List<String> cacheKeys,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    boolean callerRuns,
     BiConsumer<String, ? super T> leaderCommit
   ) {
-    Map<String, InFlight> elections = new LinkedHashMap<>(mapCapacity(cacheKeys));
-    for (String key : cacheKeys) {
-      if (!elections.containsKey(key)) {
-        elections.put(
-          key,
-          electAndSubmit(key, () -> reader.apply(key), value -> leaderCommit.accept(key, value))
-        );
-      }
+    return executeBatch(cacheKeys, batchReader, callerRuns, leaderCommit, this::settle);
+  }
+
+  /**
+   * Non-blocking form of {@link #loadBatch(List, Function, boolean, BiConsumer)}: groups distinct
+   * keys by circuit-breaker shard, elects one {@link InFlight} per key, dispatches one async source
+   * call per shard on {@link #executor}, and returns one {@link CompletableFuture} per key
+   * preserving first-seen order.
+   *
+   * <p>Reuses every batch invariant of {@link #loadBatch}: concurrent {@link #load} and
+   * {@link #loadBatch} calls coalesce in both directions, and each returned future completes with a
+   * classified {@link LoaderOutcome} (never exceptionally for reader failures).
+   *
+   * @param cacheKeys    the business keys to load; duplicates collapse to their first occurrence
+   * @param batchReader  the source call, invoked once per shard with an unmodifiable key set
+   * @param leaderCommit per-key commit of a loaded value, run before that key's flight completes
+   * @param <T>          the value type
+   * @return map from each distinct key to its async {@link LoaderOutcome}, preserving first-seen
+   *         order
+   */
+  public <T> Map<String, CompletableFuture<LoaderOutcome<T>>> loadBatchAsync(
+    List<String> cacheKeys,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    return executeBatch(cacheKeys, batchReader, false, leaderCommit, this::settleAsync);
+  }
+
+  private <T, R> Map<String, R> executeBatch(
+    List<String> cacheKeys,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    boolean callerRuns,
+    BiConsumer<String, ? super T> leaderCommit,
+    BiFunction<String, InFlight, R> finisher
+  ) {
+    List<String> distinct = distinctKeys(cacheKeys);
+    Map<String, R> results = new LinkedHashMap<>(CollectionSizing.capacity(distinct.size()));
+    if (distinct.isEmpty()) {
+      return results;
     }
 
-    Map<String, LoaderOutcome<T>> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(elections.size()));
-    for (Map.Entry<String, InFlight> entry : elections.entrySet()) {
-      outcomes.put(entry.getKey(), settle(entry.getKey(), entry.getValue()));
+    Map<String, InFlight> flights = dispatchAllShards(distinct, batchReader, callerRuns, leaderCommit);
+    for (String key : distinct) {
+      results.put(key, finisher.apply(key, Objects.requireNonNull(flights.get(key), key)));
     }
+    return results;
+  }
+
+  /**
+   * Batch form of {@link #loadIsolated(String, Supplier, Consumer)}: one source call per shard on
+   * the calling thread, no deduplication and no sharing, for a read inside a read-write
+   * transaction whose uncommitted rows must not be handed to another thread.
+   *
+   * <p>Failure isolation matches {@code HotKeyCache}'s per-key batch loop: a shard's non-{@link
+   * Error} failure becomes a {@link LoadStatus#FAILED} outcome for that shard's keys and the
+   * remaining shards still run, while an {@code Error} settles its shard's breaker and is rethrown
+   * so the caller stops issuing source calls after a fatal condition.
+   *
+   * @param cacheKeys   the business keys to load; duplicates collapse to their first occurrence
+   * @param batchReader the source call, invoked once per shard with an unmodifiable key set
+   * @param <T>         the value type
+   * @return map from each distinct key to its {@link LoaderOutcome}, preserving first-seen order
+   */
+  public <T> Map<String, LoaderOutcome<T>> loadBatchIsolated(
+    List<String> cacheKeys,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader
+  ) {
+    List<String> distinct = distinctKeys(cacheKeys);
+    Map<String, LoaderOutcome<T>> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(distinct.size()));
+    if (distinct.isEmpty()) {
+      return outcomes;
+    }
+    forEachShard(distinct, null, (shard, shardKeys) -> settleIsolatedShard(shard, shardKeys, batchReader, outcomes));
     return outcomes;
   }
 
@@ -382,7 +482,7 @@ public class SingleFlight {
    * Removes a key's active flight from the deduplication table and flags it as invalidated so a
    * running leader completes for its waiters without committing stale data to L1.
    *
-   * @param cacheKey the physical key to invalidate
+   * @param cacheKey the business key to invalidate
    */
   public void invalidate(String cacheKey) {
     InFlight flight = inFlightLoads.asMap().remove(cacheKey);
@@ -415,7 +515,7 @@ public class SingleFlight {
    * Invalidates every active flight whose key starts with {@code prefix}, leaving flights elected
    * after traversal begins untouched.
    *
-   * @param prefix the physical namespace prefix
+   * @param prefix the business key prefix
    */
   public void invalidatePrefix(String prefix) {
     for (String key : inFlightLoads.asMap().keySet()) {
@@ -451,7 +551,7 @@ public class SingleFlight {
    * Elects a flight for {@code key} and submits the reader on {@link #executor} if this caller
    * won an active election.
    *
-   * @param key          the physical cache key
+   * @param key          the business key
    * @param reader       the value supplier
    * @param leaderCommit the leader L1 commit callback
    * @param <T>          the value type
@@ -467,7 +567,7 @@ public class SingleFlight {
    * Elects a new leader flight for {@code key} under circuit breaker admission, or joins an
    * existing in-flight entry via a lock-free fast path.
    *
-   * @param key the physical cache key
+   * @param key the business key
    * @return the {@link Election} indicating the flight (or sentinel) and whether this caller won
    */
   private Election elect(String key) {
@@ -522,7 +622,7 @@ public class SingleFlight {
    * thread for a normal completion, {@link #settlementExecutor} for a timeout. Either way it stays
    * off the shared timer thread.
    *
-   * @param key    the physical cache key
+   * @param key    the business key
    * @param flight the elected leader flight
    * @param reader the value supplier
    * @param commit the leader L1 commit callback
@@ -589,7 +689,7 @@ public class SingleFlight {
    * Executes the leader's reader on the calling thread without an executor timeout so caller
    * transaction, security context, and MDC remain intact.
    *
-   * @param key    the physical cache key
+   * @param key    the business key
    * @param flight the elected leader flight
    * @param reader the value supplier
    * @param commit the leader L1 commit callback
@@ -605,10 +705,19 @@ public class SingleFlight {
         Thread.currentThread().interrupt();
       }
       finishFlight(key, flight, null, t, commit);
+      // An Error leaves the flight settled first, then propagates: this is a synchronous entry, and
+      // every other synchronous variant ({@code loadIsolated}, {@code loadBatchIsolated},
+      // {@code runInlineBatch}) already rethrows it. Reporting it as a load failure here let a
+      // caller treat an OOM or a StackOverflowError as an ordinary miss.
+      if (t instanceof Error err) {
+        throw err;
+      }
       return failureOutcome(t);
     }
-    @Nullable
     Throwable commitError = finishFlight(key, flight, value, null, commit);
+    if (commitError instanceof Error err) {
+      throw err;
+    }
     return commitError != null ? failureOutcome(commitError) : LoaderOutcome.ofNullable(value);
   }
 
@@ -660,7 +769,7 @@ public class SingleFlight {
    * logged as a join failure. A {@link ReaderFailure}-wrapped timeout is a reader failure and is
    * counted as one, matching {@link #failureOutcome(Throwable)}.
    *
-   * @param key    the physical cache key
+   * @param key    the business key
    * @param flight the leader flight being finalized
    * @param result the loaded value, or {@code null}
    * @param error  the execution error or timeout, or {@code null} on success
@@ -747,7 +856,7 @@ public class SingleFlight {
    * Undoes a leader election that failed before executor submission by retiring the flight,
    * releasing any reserved probe, and failing waiting followers.
    *
-   * @param key    the physical cache key
+   * @param key    the business key
    * @param flight the aborted leader flight
    * @param cause  the exception preventing submission
    */
@@ -764,11 +873,38 @@ public class SingleFlight {
    * @param flight the flight being retired on close
    */
   private void failForClose(InFlight flight) {
+    if (flight.batch != null) {
+      failBatchForClose(flight.batch, flight);
+      return;
+    }
     // Fail the waiters first: cancelling the task completes the flight with a cancellation, which
     // would classify a coordinated shutdown as a failed load instead of a suppression.
     releasePending(flight);
     abandonFlight(flight, new RejectedExecutionException("SingleFlight closed"));
     flight.cancelTask();
+  }
+
+  /**
+   * Retires one batch flight on close: fails the trigger flight unconditionally, and sweeps the
+   * whole batch only once. The sweep being gated does not cost liveness — {@link #close()} passes
+   * every flight of the snapshot here one at a time, and a key inserted after that snapshot is
+   * covered by {@link #abandonBatch} from the electing thread.
+   *
+   * @param batch         the batch the trigger flight belongs to
+   * @param triggerFlight the flight close() observed; the coordinator token skips this step
+   */
+  private void failBatchForClose(BatchExecution batch, InFlight triggerFlight) {
+    RejectedExecutionException rejected = new RejectedExecutionException("SingleFlight closed");
+    releasePending(batch.token);
+    boolean won = tryAbandonBreaker(batch.token);
+    if (triggerFlight != batch.token) {
+      triggerFlight.completeExceptionally(rejected);
+    }
+    if (won) {
+      retireAndFailEntries(batch, rejected);
+      batch.token.complete(null);
+    }
+    batch.cancelTask();
   }
 
   /**
@@ -778,13 +914,568 @@ public class SingleFlight {
    * @param cause  the failure to propagate to joined waiters
    */
   private static void abandonFlight(InFlight flight, Throwable cause) {
-    if (flight.trySettle()) {
-      CircuitBreaker breaker = flight.breaker();
-      if (breaker != null) {
-        breaker.onAbandoned(flight.stamp());
+    tryAbandonBreaker(flight);
+    flight.completeExceptionally(cause);
+  }
+
+  /** Claims the single settlement right on {@code flight} and releases its breaker probe slot. */
+  private static boolean tryAbandonBreaker(InFlight flight) {
+    if (!flight.trySettle()) {
+      return false;
+    }
+    CircuitBreaker breaker = flight.breaker();
+    if (breaker != null) {
+      breaker.onAbandoned(flight.stamp());
+    }
+    return true;
+  }
+
+  /**
+   * Elects and dispatches every circuit-breaker shard in {@code distinct}, failing fast on
+   * multi-shard self-re-entry before dispatching the first shard.
+   */
+  private <T> Map<String, InFlight> dispatchAllShards(
+    List<String> distinct,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    boolean callerRuns,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    Map<String, InFlight> flights = new LinkedHashMap<>(CollectionSizing.capacity(distinct.size()));
+    forEachShard(
+      distinct,
+      () -> rejectReentrant(distinct),
+      (shard, shardKeys) -> dispatchShard(shard, shardKeys, flights, batchReader, callerRuns, leaderCommit)
+    );
+    return flights;
+  }
+
+  /** Fails fast if any key in {@code distinct} is already running on the calling thread. */
+  private void rejectReentrant(List<String> distinct) {
+    for (String key : distinct) {
+      InFlight existing = inFlightLoads.getIfPresent(key);
+      if (existing != null && existing.isRunningOnCurrentThread()) {
+        throw reentrantLoad(key);
       }
     }
-    flight.completeExceptionally(cause);
+  }
+
+  /**
+   * Elects and dispatches one shard's batch. When nothing is elected — every key already had a
+   * flight, the breaker denied admission, or the coordinator is closed — {@code flights} already
+   * holds a sentinel or the joined flight for each key, and the caller settles those like any other.
+   *
+   * @param shard        the breaker shard these keys share
+   * @param keys         the distinct keys of this shard
+   * @param flights      accumulator receiving one flight (or sentinel) per key
+   * @param batchReader  the shard's single source call
+   * @param callerRuns   {@code true} to run the shard inline instead of submitting it
+   * @param leaderCommit per-key commit of a loaded value
+   * @param <T>          the value type
+   */
+  private <T> void dispatchShard(
+    String shard,
+    List<String> keys,
+    Map<String, InFlight> flights,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    boolean callerRuns,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    BatchExecution batch = electShard(shard, keys, flights);
+    if (batch == null) {
+      return;
+    }
+    if (callerRuns) {
+      runInlineBatch(batch, batchReader, leaderCommit);
+    } else {
+      submitBatch(batch, batchReader, leaderCommit);
+    }
+  }
+
+  /**
+   * Elects one flight per key of a shard under a single breaker admission, joining whatever flight
+   * another caller already installed.
+   *
+   * <p>Three phases, in this order: join every existing flight without touching the breaker (failing
+   * fast on same-thread re-entry before admitting any new shard work); take the shard's one stamp;
+   * then claim each remaining key with {@code putIfAbsent}. A key another thread claimed in the
+   * meantime becomes a follower of that thread's flight, and a batch whose every candidate was
+   * claimed that way returns its stamp with {@link CircuitBreaker#onAbandoned(long)} so a
+   * {@code HALF_OPEN} probe slot is never leaked.
+   *
+   * @param shard   the breaker shard these keys share
+   * @param keys    the distinct keys of this shard
+   * @param flights accumulator receiving one flight (or sentinel) per key
+   * @return the batch to dispatch, or {@code null} when nothing was elected
+   */
+  private @Nullable BatchExecution electShard(String shard, List<String> keys, Map<String, InFlight> flights) {
+    List<String> candidates = null;
+    for (String key : keys) {
+      InFlight reusable = inFlightLoads.getIfPresent(key);
+      if (reusable != null) {
+        if (reusable.isRunningOnCurrentThread()) {
+          throw reentrantLoad(key);
+        }
+        flights.put(key, reusable);
+      } else {
+        if (candidates == null) {
+          candidates = new ArrayList<>(keys.size());
+        }
+        candidates.add(key);
+      }
+    }
+    if (candidates == null) {
+      return null;
+    }
+    if (closed.get()) {
+      for (String key : candidates) {
+        flights.put(key, CLOSED);
+      }
+      return null;
+    }
+
+    CircuitBreaker breaker = breakerRegistry.breakerForShard(shard);
+    long stamp = breaker.tryAcquireStamp();
+    if (stamp == CircuitBreaker.STAMP_REJECTED) {
+      for (String key : candidates) {
+        flights.put(key, DENIED);
+      }
+      return null;
+    }
+
+    BatchExecution batch;
+    try {
+      batch = new BatchExecution(breaker, stamp, candidates.size());
+    } catch (RuntimeException | Error e) {
+      breaker.onAbandoned(stamp);
+      throw e;
+    }
+    try {
+      for (String key : candidates) {
+        InFlight candidate = InFlight.forBatch(batch);
+        InFlight existing = inFlightLoads.asMap().putIfAbsent(key, candidate);
+        if (existing == null) {
+          try {
+            batch.elected.put(key, candidate);
+          } catch (RuntimeException | Error e) {
+            // A flight the table can see but the batch cannot is invisible to every sweep: retire
+            // and fail it here, before the electing thread rethrows.
+            inFlightLoads.asMap().remove(key, candidate);
+            candidate.completeExceptionally(e);
+            throw e;
+          }
+          flights.put(key, candidate);
+        } else {
+          if (existing.isRunningOnCurrentThread()) {
+            throw reentrantLoad(key);
+          }
+          flights.put(key, existing);
+        }
+      }
+    } catch (RuntimeException | Error e) {
+      abandonBatch(batch, e);
+      throw e;
+    }
+    if (batch.elected.isEmpty()) {
+      tryAbandonBreaker(batch.token);
+      return null;
+    }
+    if (closed.get()) {
+      // close() swept the table while this thread was inserting: the keys it saw are already
+      // failed, the tail is this thread's to retire.
+      abandonBatch(batch, new RejectedExecutionException("SingleFlight closed"));
+      for (String key : batch.elected.keySet()) {
+        flights.put(key, CLOSED);
+      }
+      return null;
+    }
+    return batch;
+  }
+
+  /**
+   * Submits an elected batch's source call with the shared interrupting timeout and wires
+   * completion settlement, mirroring {@link #submit} boundary for boundary.
+   *
+   * @param batch        the elected batch
+   * @param batchReader  the shard's single source call
+   * @param leaderCommit per-key commit of a loaded value
+   * @param <T>          the value type
+   */
+  @SuppressWarnings("unchecked")
+  private <T> void submitBatch(
+    BatchExecution batch,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    if (closed.get() || batch.token.isSettled()) {
+      abandonBatch(batch, new RejectedExecutionException("SingleFlight closed"));
+      return;
+    }
+    try {
+      CompletableFuture<Object> submitted = submitReader(batch.token, () ->
+        batch.token.isSettled() ? null : executeBatchTask(batch, batchReader)
+      );
+      // Recorded before the settlement hook, so abandonBatch can cancel a source call already
+      // queued for the executor.
+      batch.task = submitted;
+      submitted.whenComplete((result, error) -> finishBatch(batch, (Map<String, T>) result, error, leaderCommit));
+    } catch (RuntimeException | Error e) {
+      abandonBatch(batch, e);
+      if (e instanceof RejectedExecutionException) {
+        return;
+      }
+      throw e;
+    }
+    if (closed.get()) {
+      abandonBatch(batch, new RejectedExecutionException("SingleFlight closed"));
+    }
+    logHighBacklog();
+  }
+
+  /**
+   * Runs an elected batch's source call on the calling thread, then settles it. A fatal failure is
+   * settled first and rethrown afterwards, so the caller stops dispatching further shards without
+   * stranding this shard's followers.
+   *
+   * @param batch        the elected batch
+   * @param batchReader  the shard's single source call
+   * @param leaderCommit per-key commit of a loaded value
+   * @param <T>          the value type
+   */
+  private <T> void runInlineBatch(
+    BatchExecution batch,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    if (closed.get() || batch.token.isSettled()) {
+      abandonBatch(batch, new RejectedExecutionException("SingleFlight closed"));
+      return;
+    }
+    Map<String, T> loaded;
+    try {
+      loaded = executeBatchTask(batch, batchReader);
+    } catch (Throwable t) {
+      if (causeOf(t) instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      Error fatal = finishBatch(batch, null, t, leaderCommit);
+      // Rethrow a calling-thread Error even if a racing close() already won batch.token.trySettle()
+      // and made finishBatch return null.
+      if (t instanceof Error err) {
+        throw err;
+      }
+      if (fatal != null) {
+        throw fatal;
+      }
+      return;
+    }
+    Error fatal = finishBatch(batch, loaded, null, leaderCommit);
+    if (fatal != null) {
+      throw fatal;
+    }
+  }
+
+  /**
+   * Executes one shard's source call and copies the answer down to the keys this batch elected.
+   *
+   * <p>The copy reads only the requested keys, so a caller returning a wide backing map never writes
+   * unrelated keys, and it holds the only {@code get} calls on that map — a custom map that throws
+   * there fails the shard as a reader failure instead of surfacing as a commit failure on an
+   * arbitrary key.
+   *
+   * @param batch       the elected batch
+   * @param batchReader the shard's single source call
+   * @param <T>         the value type
+   * @return the requested keys that carried a non-null value
+   */
+  private <T> Map<String, T> executeBatchTask(
+    BatchExecution batch,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader
+  ) {
+    runningLoads.incrementAndGet();
+    batch.runningThreadId = Thread.currentThread().getId();
+    try {
+      Set<String> requested = Collections.unmodifiableSet(batch.elected.keySet());
+      return snapshotBatchResult(requested, batchReader.apply(requested));
+    } catch (Throwable t) {
+      if (t instanceof Error err) {
+        throw err;
+      }
+      throw new ReaderFailure(t);
+    } finally {
+      batch.runningThreadId = 0L;
+      runningLoads.decrementAndGet();
+    }
+  }
+
+  /**
+   * The batch's single settlement point: breaker verdict, per-key commit, flight completion and the
+   * coordinator token, all after one thread claimed the token's settlement bit.
+   *
+   * <p>Normal completion and the interrupting timeout both arrive here — the first on the worker
+   * thread, the second on {@link #settlementExecutor} — so a timeout that lands while a leader is
+   * still in I/O wins the bit and the late return commits nothing.
+   *
+   * <p>A commit failure is per key: the flight fails, the remaining keys still commit, and the
+   * breaker keeps the {@code onSuccess} it already recorded, exactly as {@link #finishFlight}
+   * separates the source outcome from a local commit failure.
+   *
+   * @param batch        the batch being settled
+   * @param loaded       the requested keys that carried a value, or {@code null} on failure
+   * @param error        the execution error or timeout, or {@code null} on success
+   * @param leaderCommit per-key commit of a loaded value
+   * @param <T>          the value type
+   * @return the fatal {@link Error} a caller-affine batch must rethrow, or {@code null}
+   */
+  private <T> @Nullable Error finishBatch(
+    BatchExecution batch,
+    @Nullable Map<String, T> loaded,
+    @Nullable Throwable error,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    releasePending(batch.token);
+    if (!batch.token.trySettle()) {
+      return null;
+    }
+
+    CircuitBreaker breaker = batch.token.breaker();
+    if (error != null) {
+      Throwable failure = unwrapTransport(error);
+      boolean timedOut = failure instanceof TimeoutException;
+      if (breaker != null) {
+        breaker.onFailure(causeOf(failure), batch.token.stamp());
+      }
+      if (timedOut) {
+        timeoutCounter.incrementAndGet();
+      }
+      boolean retired = retireAndFailEntries(batch, error);
+      batch.token.complete(null);
+      if (retired && !timedOut) {
+        log.warn("singleflight batch join failed: size={}", batch.elected.size(), error);
+      }
+      return failure instanceof Error fatal ? fatal : null;
+    }
+
+    if (breaker != null) {
+      // Settle before the commit so a local admission or TTL failure never masquerades as a
+      // downstream data-source failure for the same stamp.
+      breaker.onSuccess(batch.token.stamp());
+    }
+    Error fatal = null;
+    batch.runningThreadId = Thread.currentThread().getId();
+    try {
+      for (Map.Entry<String, InFlight> entry : batch.elected.entrySet()) {
+        String key = entry.getKey();
+        InFlight flight = entry.getValue();
+        T value = loaded != null ? loaded.get(key) : null;
+        Throwable commitError = null;
+        if (fatal == null && value != null && !flight.isInvalidated()) {
+          try {
+            leaderCommit.accept(key, value);
+          } catch (Throwable t) {
+            if (t instanceof Error err) {
+              commitError = err;
+              fatal = err;
+            } else {
+              commitError = new ReaderFailure(t);
+            }
+          }
+        }
+        boolean retired = inFlightLoads.asMap().remove(key, flight);
+        if (commitError != null) {
+          flight.completeExceptionally(commitError);
+          if (retired && !(commitError instanceof Error)) {
+            log.warn("singleflight batch commit failed: key={}", key, commitError);
+          }
+        } else if (fatal != null) {
+          // The shard stopped committing after a fatal failure: report "unknown", never "empty".
+          flight.completeExceptionally(fatal);
+        } else {
+          flight.complete(value);
+        }
+      }
+    } catch (Throwable unexpected) {
+      // Invariant 6: never escape from finishBatch or leave tail flights unsettled.
+      retireAndFailEntries(batch, unexpected);
+      if (unexpected instanceof Error err && fatal == null) {
+        fatal = err;
+      }
+    } finally {
+      batch.runningThreadId = 0L;
+      batch.token.complete(null);
+    }
+    return fatal;
+  }
+
+  /**
+   * Retires an elected batch that will never run: releases the probe at most once, removes and
+   * fails every elected flight unconditionally, cancels the submitted task, and completes the
+   * token last.
+   *
+   * <p>The sweep is deliberately not gated on {@link InFlight#trySettle()}. A batch abandoned
+   * after {@code close()} already won the bit still has to retire the keys it inserted after
+   * close()'s snapshot — that is the only path that will ever see them.
+   *
+   * @param batch the batch being abandoned
+   * @param cause the failure to propagate to joined waiters
+   */
+  private void abandonBatch(BatchExecution batch, Throwable cause) {
+    releasePending(batch.token);
+    tryAbandonBreaker(batch.token);
+    retireAndFailEntries(batch, cause);
+    batch.cancelTask();
+    batch.token.complete(null);
+  }
+
+  /**
+   * Removes every elected flight from the table and completes it exceptionally. Idempotent, so the
+   * close sweep and an abandoning elector can overlap without double-failing a waiter.
+   *
+   * @param batch the batch whose flights are retired
+   * @param cause the failure to propagate
+   * @return whether any flight was still resident in the table
+   */
+  private boolean retireAndFailEntries(BatchExecution batch, Throwable cause) {
+    boolean retired = false;
+    for (Map.Entry<String, InFlight> entry : batch.elected.entrySet()) {
+      retired |= inFlightLoads.asMap().remove(entry.getKey(), entry.getValue());
+      entry.getValue().completeExceptionally(cause);
+    }
+    return retired;
+  }
+
+  /**
+   * Runs one shard's source call on the calling thread for a transaction-isolated batch, with the
+   * same single breaker settlement {@link #loadIsolated} performs.
+   *
+   * @param shard       the breaker shard these keys share
+   * @param keys        the distinct keys of this shard
+   * @param batchReader the shard's single source call
+   * @param outcomes    accumulator receiving one outcome per key
+   * @param <T>         the value type
+   */
+  private <T> void settleIsolatedShard(
+    String shard,
+    List<String> keys,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    Map<String, LoaderOutcome<T>> outcomes
+  ) {
+    if (closed.get()) {
+      for (String key : keys) {
+        outcomes.put(key, LoaderOutcome.suppressed(LoadStatus.SUPPRESSED_EXECUTOR));
+      }
+      return;
+    }
+    CircuitBreaker breaker = breakerRegistry.breakerForShard(shard);
+    long stamp = breaker.tryAcquireStamp();
+    if (stamp == CircuitBreaker.STAMP_REJECTED) {
+      for (String key : keys) {
+        outcomes.put(key, LoaderOutcome.suppressed(LoadStatus.SUPPRESSED_BREAKER));
+      }
+      return;
+    }
+
+    runningLoads.incrementAndGet();
+    boolean settled = false;
+    try {
+      Set<String> requested =
+        keys.size() == 1 ? Collections.singleton(keys.get(0)) : Collections.unmodifiableSet(new LinkedHashSet<>(keys));
+      // Snapshot before settling the breaker: a custom map whose get() throws is a source failure,
+      // matching executeBatchTask.
+      Map<String, T> loaded = snapshotBatchResult(requested, batchReader.apply(requested));
+      settled = true;
+      breaker.onSuccess(stamp);
+      for (String key : keys) {
+        outcomes.put(key, LoaderOutcome.ofNullable(loaded.get(key)));
+      }
+    } catch (Throwable t) {
+      Throwable cause = causeOf(t);
+      if (!settled) {
+        breaker.onFailure(cause, stamp);
+      }
+      if (t instanceof Error err) {
+        throw err;
+      }
+      if (cause instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      for (String key : keys) {
+        outcomes.put(key, LoaderOutcome.failed(cause));
+      }
+    } finally {
+      runningLoads.decrementAndGet();
+    }
+  }
+
+  /**
+   * Copies only the requested keys carrying non-null values out of a source's raw map.
+   */
+  private static <T> Map<String, T> snapshotBatchResult(Set<String> requested, @Nullable Map<String, T> raw) {
+    if (raw == null || raw.isEmpty()) {
+      return Map.of();
+    }
+    Map<String, T> snapshot = new HashMap<>(
+      CollectionSizing.capacity(Math.min(requested.size(), Math.max(0, raw.size())))
+    );
+    for (String key : requested) {
+      T value = raw.get(key);
+      if (value != null) {
+        snapshot.put(key, value);
+      }
+    }
+    return snapshot;
+  }
+
+  /**
+   * Collapses duplicate keys into their first occurrence, preserving order.
+   *
+   * @param cacheKeys the caller's keys
+   * @return the distinct keys in first-seen order
+   */
+  private static List<String> distinctKeys(List<String> cacheKeys) {
+    int size = cacheKeys.size();
+    if (size <= 1) {
+      return cacheKeys;
+    }
+    if (size == 2) {
+      return cacheKeys.get(0).equals(cacheKeys.get(1)) ? List.of(cacheKeys.get(0)) : cacheKeys;
+    }
+    Set<String> seen = new LinkedHashSet<>(CollectionSizing.capacity(size));
+    seen.addAll(cacheKeys);
+    return seen.size() == size ? cacheKeys : List.copyOf(seen);
+  }
+
+  /**
+   * Invokes {@code consumer} once per circuit-breaker shard, avoiding grouping-map allocation on
+   * the common single-shard batch. When multiple shards are present, runs {@code beforeMultiShard}
+   * once before dispatching the first shard.
+   */
+  private void forEachShard(
+    List<String> distinct,
+    @Nullable Runnable beforeMultiShard,
+    BiConsumer<String, List<String>> consumer
+  ) {
+    String firstShard = breakerRegistry.shardOf(distinct.get(0));
+    boolean singleShard = true;
+    for (int i = 1; i < distinct.size(); i++) {
+      if (!firstShard.equals(breakerRegistry.shardOf(distinct.get(i)))) {
+        singleShard = false;
+        break;
+      }
+    }
+    if (singleShard) {
+      consumer.accept(firstShard, distinct);
+      return;
+    }
+    if (beforeMultiShard != null) {
+      beforeMultiShard.run();
+    }
+    Map<String, List<String>> shards = new LinkedHashMap<>();
+    for (String key : distinct) {
+      shards.computeIfAbsent(breakerRegistry.shardOf(key), shard -> new ArrayList<>()).add(key);
+    }
+    for (Map.Entry<String, List<String>> shard : shards.entrySet()) {
+      consumer.accept(shard.getKey(), shard.getValue());
+    }
   }
 
   /**
@@ -801,7 +1492,7 @@ public class SingleFlight {
   /**
    * Joins a flight interruptibly and translates its outcome into a {@link LoaderOutcome}.
    *
-   * @param key    the physical cache key
+   * @param key    the business key
    * @param flight the flight or sentinel to join
    * @param <T>    the value type
    * @return the classified {@link LoaderOutcome}
@@ -813,7 +1504,7 @@ public class SingleFlight {
       return suppressedOutcome(key, flight);
     }
     if (flight.isRunningOnCurrentThread()) {
-      throw new IllegalStateException("re-entrant SingleFlight load for key: " + key);
+      throw reentrantLoad(key);
     }
     try {
       T result = (T) flight.get();
@@ -829,7 +1520,7 @@ public class SingleFlight {
   /**
    * Translates a flight into a non-blocking {@link CompletableFuture} of {@link LoaderOutcome}.
    *
-   * @param key    the physical cache key
+   * @param key    the business key
    * @param flight the flight or sentinel to observe
    * @param <T>    the value type
    * @return a future completing with the classified {@link LoaderOutcome}
@@ -841,7 +1532,7 @@ public class SingleFlight {
       return CompletableFuture.completedFuture(suppressedOutcome(key, flight));
     }
     if (flight.isRunningOnCurrentThread()) {
-      throw new IllegalStateException("re-entrant SingleFlight load for key: " + key);
+      throw reentrantLoad(key);
     }
     return flight.handle((result, error) ->
       error != null ? failureOutcome(error) : LoaderOutcome.ofNullable((T) result)
@@ -852,7 +1543,7 @@ public class SingleFlight {
    * Maps a sentinel flight ({@link #DENIED}, {@link #REJECTED}, or {@link #CLOSED}) to its
    * corresponding suppressed {@link LoaderOutcome}.
    *
-   * @param key    the physical cache key
+   * @param key    the business key
    * @param flight the sentinel flight
    * @param <T>    the value type
    * @return the suppressed {@link LoaderOutcome}
@@ -927,10 +1618,7 @@ public class SingleFlight {
    */
   private static Throwable unwrapTransport(Throwable error) {
     Throwable failure = error;
-    while (
-      !(failure instanceof ReaderFailure) &&
-      (failure instanceof CompletionException || failure instanceof ExecutionException)
-    ) {
+    while ((failure instanceof CompletionException || failure instanceof ExecutionException)) {
       Throwable next = failure.getCause();
       if (next == null) {
         break;
@@ -960,17 +1648,8 @@ public class SingleFlight {
     return current;
   }
 
-  /**
-   * Computes an initial {@link LinkedHashMap} capacity for a batch key source, falling back to
-   * {@link #DEFAULT_BATCH_CAPACITY} when the iterable is not a {@link Collection}.
-   *
-   * @param cacheKeys the batch key source
-   * @return the initial map capacity
-   */
-  private static int mapCapacity(Iterable<String> cacheKeys) {
-    return cacheKeys instanceof Collection<?> collection
-      ? CollectionSizing.capacity(collection.size())
-      : DEFAULT_BATCH_CAPACITY;
+  private static IllegalStateException reentrantLoad(String key) {
+    return new IllegalStateException("re-entrant SingleFlight load for key: " + key);
   }
 
   /**
@@ -1006,11 +1685,17 @@ public class SingleFlight {
 
     private final @Nullable CircuitBreaker breaker;
 
-    /** Thread ID currently executing the leader reader for re-entrancy detection, or {@code 0}. */
-    private volatile long runningThreadId;
+    /**
+     * The batch this flight belongs to, or {@code null} for a single-key flight and a sentinel.
+     * One pointer is the whole cost the single-key hot path pays for batch support.
+     */
+    private final @Nullable BatchExecution batch;
 
     /** The submitted executor task, retained so {@link #close()} can cancel a queued load. */
     private volatile @Nullable CompletableFuture<Object> task;
+
+    /** Thread ID currently executing the leader reader for re-entrancy detection, or {@code 0}. */
+    private volatile long runningThreadId;
 
     /** Bit layout: [63]=invalidated | [62]=settled | [61]=backlog | [0..60]=breaker stamp. */
     private volatile long state;
@@ -1022,7 +1707,19 @@ public class SingleFlight {
      * @param stamp   the admitted breaker stamp
      */
     private InFlight(@Nullable CircuitBreaker breaker, long stamp) {
+      this(breaker, stamp, null);
+    }
+
+    /**
+     * Creates a flight that belongs to a batch, or a batch's coordinator token.
+     *
+     * @param breaker the reserved breaker, or {@code null} for an elected key of a batch
+     * @param stamp   the reserved stamp, or {@code 0} for an elected key of a batch
+     * @param batch   the owning batch, or {@code null} for a single-key flight
+     */
+    private InFlight(@Nullable CircuitBreaker breaker, long stamp, @Nullable BatchExecution batch) {
       this.breaker = breaker;
+      this.batch = batch;
       this.state = stamp & STAMP_MASK;
     }
 
@@ -1030,9 +1727,31 @@ public class SingleFlight {
      * Creates a sentinel flight carrying no breaker, running thread, or stamp.
      */
     private InFlight() {
-      this.breaker = null;
-      this.state = 0L;
-      this.runningThreadId = 0L;
+      this(null, 0L, null);
+    }
+
+    /**
+     * Creates one elected key's flight: it carries no breaker or stamp of its own, because the
+     * batch's coordinator token holds the shard's single admission.
+     *
+     * @param batch the owning batch
+     * @return the per-key flight
+     */
+    private static InFlight forBatch(BatchExecution batch) {
+      return new InFlight(null, 0L, batch);
+    }
+
+    /**
+     * Creates the coordinator token: the batch's one breaker admission, one stamp and one
+     * settlement right. It is never inserted into the deduplication table.
+     *
+     * @param breaker the shard's reserved breaker
+     * @param stamp   the shard's admitted stamp
+     * @param batch   the batch this token settles
+     * @return the coordinator token
+     */
+    private static InFlight forBatchToken(CircuitBreaker breaker, long stamp, BatchExecution batch) {
+      return new InFlight(breaker, stamp, batch);
     }
 
     /**
@@ -1072,12 +1791,16 @@ public class SingleFlight {
     }
 
     /**
-     * Returns whether the leader's reader is currently executing on the calling thread.
+     * Returns whether the calling thread is executing this flight — its own reader, or any window
+     * of the batch that owns it. A batch key whose sibling is being committed is exactly as
+     * unjoinable as a single key reading itself: joining it would block the thread that must
+     * complete it.
      *
-     * @return {@code true} on a re-entrant call from inside the leader's reader
+     * @return {@code true} on a re-entrant call from inside the leader's reader or its batch
      */
     private boolean isRunningOnCurrentThread() {
-      return runningThreadId == Thread.currentThread().getId();
+      long tid = Thread.currentThread().getId();
+      return runningThreadId == tid || (batch != null && batch.runningThreadId == tid);
     }
 
     /**
@@ -1118,12 +1841,62 @@ public class SingleFlight {
     }
 
     /**
+     * Returns whether a settlement right was already claimed. Cheaper than
+     * {@link #isDone()} for the coordinator token, which is completed after its flights rather
+     * than before them.
+     *
+     * @return {@code true} once some path owns this flight's settlement
+     */
+    private boolean isSettled() {
+      return (state & BIT_SETTLED) != 0L;
+    }
+
+    /**
      * Permanently flags this flight as invalidated by a write-path operation. The bit is monotonic:
      * once set, the leader's commit and every joiner's settlement observe it and discard the load
      * result, so a write that raced an in-flight read always wins.
      */
     private void markInvalidated() {
       STATE.getAndBitwiseOr(this, BIT_INVALIDATED);
+    }
+  }
+
+  /**
+   * One batch's coordinator: the shard's single breaker admission, the flights it elected, and the
+   * one submitted task {@link #close()} must cancel.
+   *
+   * <p>{@link #elected} is concurrent because the electing thread inserts keys one at a time while
+   * a {@code close()} sweep walks the map. The walk may miss a concurrent insert; the inserting
+   * thread re-reads {@code closed} after its last insert and retires whatever the sweep missed, so
+   * liveness never depends on the walk being complete.
+   */
+  private static final class BatchExecution {
+
+    /** Elected flights by business key; order is irrelevant because each key settles alone. */
+    final Map<String, InFlight> elected;
+
+    /** The batch's one breaker stamp, one settlement bit and one backlog unit. */
+    final InFlight token;
+
+    /** The submitted task, retained so {@code close()} can cancel a queued source call. */
+    volatile @Nullable CompletableFuture<Object> task;
+
+    /** Source-call and commit window for the batch's re-entrancy guard, or {@code 0}. */
+    volatile long runningThreadId;
+
+    BatchExecution(CircuitBreaker breaker, long stamp, int expectedSize) {
+      this.elected = new ConcurrentHashMap<>(CollectionSizing.capacity(expectedSize));
+      // The token holds this batch before the constructor returns; nothing dereferences it until
+      // the batch is published, so the self-reference never escapes under construction.
+      this.token = InFlight.forBatchToken(breaker, stamp, this);
+    }
+
+    /** Cancels the submitted task if it has not completed yet. */
+    void cancelTask() {
+      CompletableFuture<Object> submitted = task;
+      if (submitted != null) {
+        submitted.cancel(true);
+      }
     }
   }
 

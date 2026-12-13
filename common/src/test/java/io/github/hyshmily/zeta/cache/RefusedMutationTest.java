@@ -83,11 +83,15 @@ class RefusedMutationTest {
     try (StampTestSupport support = new StampTestSupport(clockAt(7L))) {
       support.cache.setWarmScheduler(warmScheduler);
 
-      String served = support.cache.get("k", () -> {
-        // A same-stamp resident lands while the reader runs: the fill below it must lose.
-        support.l1.put("k", StampTestSupport.entry("raced", 7L));
-        return "loaded";
-      }, options());
+      String served = support.cache.get(
+        "k",
+        () -> {
+          // A same-stamp resident lands while the reader runs: the fill below it must lose.
+          support.l1.put("k", StampTestSupport.entry("raced", 7L));
+          return "loaded";
+        },
+        options()
+      );
 
       assertThat(served).as("the caller still gets the value it read").isEqualTo("loaded");
       CacheEntry resident = support.l1.getIfPresent("k");

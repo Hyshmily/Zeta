@@ -28,12 +28,18 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryMutations;
 import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
 import io.github.hyshmily.zeta.heat.HeatView;
-import io.github.hyshmily.zeta.policy.NamespacePolicyRegistry;
-import io.github.hyshmily.zeta.policy.ResolvedNamespacePolicy;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyView;
+import io.github.hyshmily.zeta.policy.ResolvedKeyPolicy;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.scheduler.WarmSignal;
 import io.github.hyshmily.zeta.sync.DecisionPlaneSupport;
+import io.github.hyshmily.zeta.sync.local.SyncHook.DegradeEffect;
+import io.github.hyshmily.zeta.sync.local.SyncHook.DegradeReason;
+import io.github.hyshmily.zeta.sync.local.SyncHook.SkipReason;
+import io.github.hyshmily.zeta.sync.local.SyncPolicy.Admission;
+import io.github.hyshmily.zeta.sync.local.SyncPolicy.ValueAction;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -53,7 +59,7 @@ import org.jspecify.annotations.Nullable;
  * Applies granted sync batches through {@link SyncPolicy} decisions and framework-owned version,
  * tombstone, and clear-watermark guards.
  *
- * <p>{@link SyncPolicy} only observes {@link SyncEvent} and {@link EntryView}; all L1 writes,
+ * <p>{@link SyncPolicy} only observes {@link SyncPolicy.Context}; all L1 writes,
  * tombstones, watermarks, and terminal {@link SyncHook} callbacks remain confined to this class.
  * INVALIDATE and clear sweeps run on the ordered dispatcher, whereas blocking peer REFRESH loads
  * are offloaded to {@link #refreshExecutor} and coalesced per key so slow sources never stall O(1)
@@ -70,15 +76,15 @@ public class SyncContext {
   /** Runs the REFRESH task bodies: guards, policy, L1 write. Never a source call. */
   private final Executor refreshExecutor;
   private final BackgroundReloader reloader;
+  private final KeyPolicyRegistry policies;
   private final EntryLifecycle entryLifecycle;
   private final Cache<String, CacheEntry> cache;
 
-  private final NamespacePolicyRegistry policies;
-  private final @Nullable BackgroundRefresher refresher;
-  private final @Nullable WarmScheduler warmScheduler;
-  private final @Nullable SingleFlight singleFlight;
-  private final @Nullable StampClock stampClock;
   private final @Nullable HeatView heatView;
+  private final @Nullable StampClock stampClock;
+  private final @Nullable SingleFlight singleFlight;
+  private final @Nullable WarmScheduler warmScheduler;
+  private final @Nullable BackgroundRefresher refresher;
 
   /** Per-key async REFRESH coalescing: at most one active load plus one newest pending task. */
   private final ConcurrentHashMap<String, RefreshSlot> inFlightRefreshes = new ConcurrentHashMap<>();
@@ -131,7 +137,7 @@ public class SyncContext {
    * @param stampClock      node-local data-stamp clock, or {@code null} to persist peer stamps as-is
    * @param heatView        optional heat query deciding whether a cold key may be loaded here
    * @param warmScheduler   optional renewal scheduler to re-arm or cancel on mutations
-   * @param policies        the namespace policy registry (never {@code null}: every key resolves)
+   * @param policies        the key policy registry (never {@code null}: every key resolves)
    */
   public SyncContext(
     Cache<String, CacheEntry> cache,
@@ -145,7 +151,7 @@ public class SyncContext {
     @Nullable StampClock stampClock,
     @Nullable HeatView heatView,
     @Nullable WarmScheduler warmScheduler,
-    NamespacePolicyRegistry policies
+    KeyPolicyRegistry policies
   ) {
     this.cache = cache;
     this.entryLifecycle = entryLifecycle;
@@ -189,10 +195,10 @@ public class SyncContext {
    */
   public void fallbackEvict(SyncEvent event) {
     long version = resolveEffectiveVersion(event.version());
-    switch (event.type()) {
-      case INVALIDATE_ALL -> dispatchClearFallback(null, version);
-      case INVALIDATE_PREFIX -> dispatchClearFallback(keyOf(event), version);
-      default -> evict(keyOf(event), version, false);
+    if (event.isClear()) {
+      dispatchClearFallback(event.prefix(), version);
+    } else {
+      evict(keyOf(event), version, false);
     }
   }
 
@@ -204,22 +210,19 @@ public class SyncContext {
    * @param policy the sync policy
    */
   private void applyValueBatch(Batch.Value batch, SyncPolicy policy) {
-    SyncEvent winner = batch.winner();
     for (SyncEvent covered : batch.covered()) {
-      fireOnSkipped(covered, SyncSkipReason.COVERED_BY_NEWER_EVENT);
+      fireOnSkipped(covered, SkipReason.COVERED_BY_NEWER_EVENT);
     }
-    // Batch reduction ran on peer versions; only the applied winner is re-stamped on drift. The
-    // covered INVALIDATE is resolved first, in ascending version order, so a clock-ahead peer's
-    // fallback stamp cannot later outrank a write issued after this batch was admitted.
-    SyncEvent covered = batch.coveredInvalidate();
-    long coveredVersion =
-      winner.type() == SyncType.INVALIDATE || covered == null ? 0L : resolveEffectiveVersion(covered.version());
-    SyncEvent event = winner.withVersion(resolveEffectiveVersion(winner.version()));
+    SyncEvent winner = batch.winner();
     if (winner.type() == SyncType.INVALIDATE) {
-      applyInvalidate(event, policy);
-    } else {
-      applyValue(event, policy, coveredVersion);
+      applyInvalidate(winner.withVersion(resolveEffectiveVersion(winner.version())), policy);
+      return;
     }
+    // Batch reduction ran on peer versions; resolve the covered INVALIDATE first, in ascending
+    // version order, so a clock-ahead peer's fallback stamp cannot outrank a later write.
+    SyncEvent covered = batch.coveredInvalidate();
+    long coveredVersion = covered == null ? 0L : resolveEffectiveVersion(covered.version());
+    applyValue(winner.withVersion(resolveEffectiveVersion(winner.version())), policy, coveredVersion);
   }
 
   /**
@@ -230,45 +233,29 @@ public class SyncContext {
    */
   private void applyInvalidate(SyncEvent event, SyncPolicy policy) {
     String key = keyOf(event);
-    long version = event.version();
     EntryView current = view(key);
+    long version = event.version();
     // The tombstone only decides the no-resident case: with a live resident the version guard
     // already orders the event against it, and a tombstone at or above the resident cannot exist.
-    SyncSkipReason stale = staleReason(key, current, version, false);
+    SkipReason stale = staleReason(key, current, version, false);
     if (stale != null) {
       fireOnSkipped(event, stale);
       return;
     }
-
-    SyncAdmission admission = callPolicy(event, "admit", () -> policy.admit(event, current), null);
-    if (admission == null) {
+    if (!admitNonValue(event, current, policy)) {
       return;
     }
-    if (admission == SyncAdmission.SKIP) {
-      fireOnSkipped(event, SyncSkipReason.POLICY_REJECTED);
-      return;
+    if (!reportIfEvictSkipped(event, evict(key, version, false))) {
+      fireAfterInvalidate(event);
     }
-    // INVALIDATE_LOCAL is redundant for an INVALIDATE: the event already removes the local copy,
-    // so it proceeds instead of settling as a policy failure that would leave the entry behind.
-
-    int outcome = evict(key, version, false);
-    if (outcome == EVICT_STALE) {
-      fireOnSkipped(event, SyncSkipReason.VERSION_STALE);
-      return;
-    }
-    if (outcome == EVICT_STALE_TOMBSTONE) {
-      fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
-      return;
-    }
-    fireAfterInvalidate(event);
   }
 
   /**
    * Applies a winning REFRESH through admission, the cold-entry prewarmability check, and async
    * reload scheduling.
    *
-   * @param event  the winning value event
-   * @param policy the sync policy
+   * @param event          the winning value event
+   * @param policy         the sync policy
    * @param coveredVersion the effective version of the batch's covered INVALIDATE, or {@code 0}
    */
   private void applyValue(SyncEvent event, SyncPolicy policy, long coveredVersion) {
@@ -276,21 +263,19 @@ public class SyncContext {
     long version = event.version();
     if (coveredVersion >= version) {
       // The batch's own removal outranks the value it arrived with, and at an equal stamp the
-      // removal wins: a same-version INVALIDATE must delete the resident the value would leave
-      // behind. Re-stamping a clock-ahead covered event can land it exactly on the winner's stamp,
-      // so the comparison is inclusive — a strict one let the value through, the guard below then
-      // reported VERSION_STALE and skipped the removal this batch carried. The value is refused
-      // here and the removal lands, exactly as if it had arrived alone.
-      rejectValue(event, key, SyncSkipReason.COVERED_BY_NEWER_EVENT, coveredVersion);
+      // removal wins: re-stamping a clock-ahead covered event can land on the winner's stamp, so
+      // the comparison is inclusive. A strictly newer in-flight refresh inherits the removal instead.
+      long foldVersion = coveredVersion < Long.MAX_VALUE ? coveredVersion + 1L : 0L;
+      rejectOrFoldValue(event, key, SkipReason.COVERED_BY_NEWER_EVENT, foldVersion, coveredVersion);
       return;
     }
     EntryView current = view(key);
-    SyncSkipReason stale = staleReason(key, current, version, true);
+    SkipReason stale = staleReason(key, current, version, true);
     if (stale != null) {
-      // A tombstone refuses the value, not the removal the batch carries: the covered INVALIDATE
-      // still has to land as a hard eviction.
-      if (stale == SyncSkipReason.INVALIDATION_TOMBSTONE) {
-        rejectValue(event, key, stale, coveredVersion);
+      // A tombstone refuses the value, not the removal the batch carries: apply the covered removal
+      // unless a strictly newer in-flight refresh owns it.
+      if (stale == SkipReason.INVALIDATION_TOMBSTONE && coveredVersion > 0L) {
+        rejectOrFoldValue(event, key, stale, version, coveredVersion);
       } else {
         fireOnSkipped(event, stale);
       }
@@ -298,51 +283,48 @@ public class SyncContext {
     }
     if (tryFoldSuperseded(key, version, coveredVersion)) {
       // A newer cycle already owns this key's load. Admitting this event would run the policy, the
-      // namespace resolution and the task allocation for a value the newer task is about to
+      // policy resolution and the task allocation for a value the newer task is about to
       // replace — and an INVALIDATE_LOCAL verdict would delete the live resident that replacement
       // is renewing.
-      fireOnSkipped(event, SyncSkipReason.COVERED_BY_NEWER_EVENT);
+      fireOnSkipped(event, SkipReason.COVERED_BY_NEWER_EVENT);
       return;
     }
 
-    SyncAdmission admission = callPolicy(
+    Admission admission = callPolicy(
       event,
       "admit",
-      () -> policy.admit(event, current),
-      () -> applyCoveredInvalidateFallback(key, coveredVersion)
+      () -> policy.admit(context(event, current)),
+      coveredVersion > 0L ? () -> applyCoveredInvalidateFallback(key, coveredVersion) : null
     );
     if (admission == null) {
       return;
     }
     switch (admission) {
       case SKIP -> {
-        rejectValue(event, key, SyncSkipReason.POLICY_REJECTED, coveredVersion);
+        rejectValue(event, key, SkipReason.POLICY_REJECTED, coveredVersion);
         return;
       }
       case INVALIDATE_LOCAL -> {
-        degradeToInvalidate(event, key, version, SyncSkipReason.DEGRADED_TO_INVALIDATE, coveredVersion == 0L);
+        degradeToInvalidate(event, key, version, DegradeReason.DEGRADED_TO_INVALIDATE, coveredVersion == 0L);
         return;
       }
       case PROCEED -> {
-        // Proceed to namespace policy and value resolution.
+        // Proceed to key policy and value resolution.
       }
     }
 
-    ResolvedNamespacePolicy resolvedPolicy = policies.resolve(key);
-    if (!EntryView.isLive(current)) {
-      SyncSkipReason refusal = coldRefusal(resolvedPolicy, key);
-      if (refusal != null) {
-        degradeToInvalidate(event, key, version, refusal, coveredVersion == 0L);
-        return;
-      }
+    ResolvedKeyPolicy resolvedPolicy = policies.resolve(key);
+    if (!EntryView.isLive(current) && !canColdRefresh(resolvedPolicy, key)) {
+      degradeToInvalidate(event, key, version, DegradeReason.ABSENT_NOT_PREWARMABLE, coveredVersion == 0L);
+      return;
     }
 
     CacheLoader<String, Object> loader = resolvedPolicy.loader();
     if (loader == null) {
-      degradeToInvalidate(event, key, version, SyncSkipReason.VALUE_NOT_FOUND, coveredVersion == 0L);
+      degradeToInvalidate(event, key, version, DegradeReason.NO_LOADER, coveredVersion == 0L);
       return;
     }
-    scheduleAsyncRefresh(new RefreshTask(key, event, resolvedPolicy, loader, policy, coveredVersion));
+    scheduleAsyncRefresh(new RefreshTask(key, event, policy, coveredVersion, resolvedPolicy, loader));
   }
 
   /**
@@ -373,9 +355,12 @@ public class SyncContext {
       if (version <= existing.activeVersion) {
         existing.activeCovered = Math.max(existing.activeCovered, coveredVersion);
         folded[0] = true;
-      } else if (existing.next != null && version <= existing.next.version()) {
-        existing.nextCovered = Math.max(existing.nextCovered, coveredVersion);
-        folded[0] = true;
+      } else {
+        RefreshTask currentNext = existing.next;
+        if (currentNext != null && version <= currentNext.version()) {
+          existing.nextCovered = Math.max(existing.nextCovered, coveredVersion);
+          folded[0] = true;
+        }
       }
       return existing;
     });
@@ -386,7 +371,7 @@ public class SyncContext {
    * Settles a loaded REFRESH value through {@link SyncPolicy#settle}, the cold gate, loader
    * admission, a guarded L1 write, and terminal hook dispatch. Staleness and prewarmability are
    * re-checked after the loader work, so a value read during a long REFRESH can neither overwrite a
-   * newer resident nor cold-create an entry its namespace forbids.
+   * newer resident nor cold-create an entry the key's policy forbids.
    *
    * @param task           the running refresh task
    * @param value          the non-null value loaded from the source
@@ -402,25 +387,22 @@ public class SyncContext {
     long version = task.version();
     SyncEvent event = task.event();
     EntryView resolvedView = view(key);
-    SyncSkipReason staleAfterResolution = staleReason(key, resolvedView, version, true);
+    SkipReason staleAfterResolution = staleReason(key, resolvedView, version, true);
     if (staleAfterResolution != null) {
       return settleStaleValue(event, key, version, staleAfterResolution, coveredVersion, slot);
     }
-    if (!EntryView.isLive(resolvedView)) {
+    if (!EntryView.isLive(resolvedView) && !canColdRefresh(task.resolvedPolicy(), key)) {
       // The resident expired or was evicted while the loader ran. The gate that admitted this task
-      // at enqueue time must hold again at the moment of the write, or a warm-disabled namespace (or
-      // a dynamic-TTL one) receives exactly the cold entry a peer REFRESH must never create.
-      SyncSkipReason refusal = coldRefusal(task.resolvedPolicy(), key);
-      if (refusal != null) {
-        return degradeOrYieldIfSuperseded(task, refusal, coveredVersion, slot);
-      }
+      // at enqueue time must hold again at the moment of the write, or a warm-disabled family
+      // receives the cold entry a peer REFRESH must never create.
+      return degradeOrYieldIfSuperseded(task, DegradeReason.ABSENT_NOT_PREWARMABLE, coveredVersion, slot);
     }
 
     long[] rejectedCovered = { 0L };
-    SyncValueAction action = callPolicy(
+    ValueAction action = callPolicy(
       event,
       "settle",
-      () -> task.policy().settle(event, value, resolvedView),
+      () -> task.policy().settle(context(event, resolvedView), value),
       () -> {
         if (!isSuperseded(slot, version)) {
           long covered = effectiveCovered(coveredVersion, slot);
@@ -432,30 +414,33 @@ public class SyncContext {
     if (action == null) {
       return rejectedCovered[0];
     }
-    if (action instanceof SyncValueAction.Skip) {
-      return rejectOrYieldIfSuperseded(event, key, version, SyncSkipReason.POLICY_REJECTED, coveredVersion, slot);
+    if (action instanceof ValueAction.Skip) {
+      return rejectOrYieldIfSuperseded(event, key, version, SkipReason.POLICY_REJECTED, coveredVersion, slot);
     }
-    if (action instanceof SyncValueAction.Invalidate) {
-      return degradeOrYieldIfSuperseded(task, SyncSkipReason.DEGRADED_TO_INVALIDATE, coveredVersion, slot);
+    if (action instanceof ValueAction.Invalidate) {
+      return degradeOrYieldIfSuperseded(task, DegradeReason.DEGRADED_TO_INVALIDATE, coveredVersion, slot);
     }
 
-    // SyncValueAction is sealed to Skip, Invalidate and Apply, so this is the apply case.
-    Object resolved = ((SyncValueAction.Apply) action).value();
+    // ValueAction is sealed to Skip, Invalidate and Apply, so this is the apply case.
+    Object resolved = ((ValueAction.Apply) action).value();
     // Skip redundant loader admission on an unchanged REFRESH value (already admitted by the
     // refresh task before it resolved the value).
     if (resolved != value && !admitsValue(task.loader(), key, resolved)) {
-      return degradeOrYieldIfSuperseded(task, SyncSkipReason.VALUE_DECLINED_BY_LOADER, coveredVersion, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.VALUE_DECLINED_BY_LOADER, coveredVersion, slot);
     }
 
     WriteResult write = writePeerValue(key, version, resolved, task.resolvedPolicy());
     if (!write.applied()) {
-      SyncSkipReason reason = write.refusal() != null ? write.refusal() : SyncSkipReason.VERSION_STALE;
-      if (reason == SyncSkipReason.TTL_NOT_PREWARMABLE || reason == SyncSkipReason.ABSENT_NOT_PREWARMABLE) {
-        // The resident expired mid-load and this namespace forbids a cold entry: settle identically
+      DegradeReason degradation = write.degradation();
+      if (degradation != null) {
+        // The resident expired mid-load and the key's policy forbids a cold entry: settle identically
         // to cold-path degradation instead of writing it.
-        return degradeOrYieldIfSuperseded(task, reason, coveredVersion, slot);
+        return degradeOrYieldIfSuperseded(task, degradation, coveredVersion, slot);
       }
-      return settleStaleValue(event, key, version, reason, coveredVersion, slot);
+      // A write that did not apply carries exactly one refusal: the degradation was handled above,
+      // so what is left is the skip a guard produced.
+      SkipReason refusal = Objects.requireNonNull(write.refusal(), "a refused write names its skip reason");
+      return settleStaleValue(event, key, version, refusal, coveredVersion, slot);
     }
     fireAfterValueApplied(event, write.current());
     return version;
@@ -475,12 +460,12 @@ public class SyncContext {
     SyncEvent event,
     String key,
     long version,
-    SyncSkipReason reason,
+    SkipReason reason,
     long coveredVersion,
     RefreshSlot slot
   ) {
     long covered = effectiveCovered(coveredVersion, slot);
-    if (reason != SyncSkipReason.INVALIDATION_TOMBSTONE && covered <= version) {
+    if (reason != SkipReason.INVALIDATION_TOMBSTONE && covered <= version) {
       fireOnSkipped(event, reason);
       return version;
     }
@@ -497,7 +482,7 @@ public class SyncContext {
     SyncEvent event,
     String key,
     long version,
-    SyncSkipReason reason,
+    SkipReason reason,
     long coveredVersion,
     RefreshSlot slot
   ) {
@@ -525,12 +510,12 @@ public class SyncContext {
    */
   private long degradeOrYieldIfSuperseded(
     RefreshTask task,
-    SyncSkipReason reason,
+    DegradeReason reason,
     long coveredVersion,
     RefreshSlot slot
   ) {
     if (isSuperseded(slot, task.version())) {
-      fireOnSkipped(task.event(), SyncSkipReason.COVERED_BY_NEWER_EVENT);
+      fireOnSkipped(task.event(), SkipReason.COVERED_BY_NEWER_EVENT);
       return 0L;
     }
     long covered = effectiveCovered(coveredVersion, slot);
@@ -544,14 +529,14 @@ public class SyncContext {
    * <p>A superseded task never evicts on the spot: its covered INVALIDATE is merged into the slot
    * and honoured by whichever task settles last. Evicting when the task is replaced would remove a
    * live resident before its replacement has loaded, turning a successful refresh into a refused
-   * cold load for a namespace that forbids one.
+   * cold load for a key whose policy forbids one.
    *
    * @param task the refresh task to execute
    */
-  @SuppressWarnings("all")
+  @SuppressWarnings("NullAway") // compute() passes nullable existing; array element captures nullable superseded task
   private void scheduleAsyncRefresh(RefreshTask task) {
-    RefreshTask[] superseded = new RefreshTask[1];
     boolean[] shouldSubmit = { false };
+    RefreshTask[] superseded = new RefreshTask[1];
     RefreshSlot slot = inFlightRefreshes.compute(task.key(), (key, existing) -> {
       superseded[0] = null;
       shouldSubmit[0] = false;
@@ -559,15 +544,16 @@ public class SyncContext {
         shouldSubmit[0] = true;
         return new RefreshSlot(task.version(), task.coveredVersion());
       }
+      RefreshTask parked = existing.next;
       if (task.version() <= existing.activeVersion) {
         // Same or older version: its removal still has to land, so merge it into the slot.
         superseded[0] = task;
         existing.activeCovered = Math.max(existing.activeCovered, task.coveredVersion());
-      } else if (existing.next == null) {
+      } else if (parked == null) {
         existing.next = task;
         existing.nextCovered = task.coveredVersion();
-      } else if (task.version() > existing.next.version()) {
-        superseded[0] = existing.next;
+      } else if (task.version() > parked.version()) {
+        superseded[0] = parked;
         existing.nextCovered = Math.max(existing.nextCovered, task.coveredVersion());
         existing.next = task;
       } else {
@@ -588,13 +574,7 @@ public class SyncContext {
       refreshExecutor.execute(() -> drainAsyncRefresh(task, slot));
     } catch (RuntimeException | Error failure) {
       boolean rejected = failure instanceof RejectedExecutionException;
-      degradeSlot(
-        task.key(),
-        slot,
-        task,
-        0L,
-        rejected ? SyncSkipReason.REFRESH_REJECTED : SyncSkipReason.REFRESH_FAILED
-      );
+      degradeSlot(task.key(), slot, task, 0L, rejected ? DegradeReason.REFRESH_REJECTED : DegradeReason.REFRESH_FAILED);
       if (!rejected) {
         throw failure;
       }
@@ -602,7 +582,7 @@ public class SyncContext {
   }
 
   /**
-   * Releases a slot that can no longer be drained and settles every task it still owed: the task
+   * Releases a slot that cannot be drained further and settles every task it still owed: the task
    * that failed, plus a parked replacement. One implementation for the executor rejection and for
    * the drain loop's abnormal exit, so a slot is never released without settling its tasks.
    *
@@ -621,11 +601,11 @@ public class SyncContext {
     RefreshSlot slot,
     @Nullable RefreshTask active,
     long activeCovered,
-    SyncSkipReason reason
+    DegradeReason reason
   ) {
+    long satisfied = 0L;
     ReleasedSlot released = releaseSlotOnRejection(key, slot);
     boolean allowSoft = activeCovered == 0L && released.coveredVersion() == 0L;
-    long satisfied = 0L;
     if (released.pending() != null) {
       if (active != null) {
         onRefreshSuperseded(active);
@@ -676,7 +656,7 @@ public class SyncContext {
             log.warn("Async refresh failed: key={}", task.key(), e);
             satisfiedUpTo = degradeToInvalidate(
               task,
-              SyncSkipReason.REFRESH_FAILED,
+              DegradeReason.REFRESH_FAILED,
               effectiveCovered(activeCovered, slot) == 0L
             );
           }
@@ -697,12 +677,12 @@ public class SyncContext {
         return;
       }
       // The worker was interrupted with a task still in hand: settle it without another load.
-      degradeSlot(first.key(), slot, current, activeCovered, SyncSkipReason.REFRESH_FAILED);
+      degradeSlot(first.key(), slot, current, activeCovered, DegradeReason.REFRESH_FAILED);
       current = null;
       completedNormally = true;
     } finally {
       if (!completedNormally) {
-        degradeSlot(first.key(), slot, current, activeCovered, SyncSkipReason.REFRESH_FAILED);
+        degradeSlot(first.key(), slot, current, activeCovered, DegradeReason.REFRESH_FAILED);
       }
     }
   }
@@ -723,18 +703,15 @@ public class SyncContext {
     }
 
     EntryView preLoad = view(task.key());
-    SyncSkipReason stale = staleReason(task.key(), preLoad, task.version(), true);
+    SkipReason stale = staleReason(task.key(), preLoad, task.version(), true);
     if (stale != null) {
       return settleStaleValue(task.event(), task.key(), task.version(), stale, activeCovered, slot);
     }
 
-    if (!EntryView.isLive(preLoad)) {
+    if (!EntryView.isLive(preLoad) && !canColdRefresh(task.resolvedPolicy(), task.key())) {
       // The entry may have expired or been evicted while this task waited in the refresh queue, so
       // the cold-load policy is re-checked here instead of only at apply time.
-      SyncSkipReason refusal = coldRefusal(task.resolvedPolicy(), task.key());
-      if (refusal != null) {
-        return degradeOrYieldIfSuperseded(task, refusal, activeCovered, slot);
-      }
+      return degradeOrYieldIfSuperseded(task, DegradeReason.ABSENT_NOT_PREWARMABLE, activeCovered, slot);
     }
 
     Object loaded;
@@ -750,10 +727,13 @@ public class SyncContext {
         onRefreshSuperseded(task);
         return 0L;
       }
-      SyncSkipReason reason = reloadFailureReason(e);
-      if (reason == SyncSkipReason.REFRESH_SUPPRESSED_BREAKER || isInterruptFailure(e)) {
-        // A denied breaker reach no source, and an interrupt is the pool shutting down: neither is a
-        // source failure, so neither deserves a warning with a stack trace.
+      DegradeReason reason = reloadFailureReason(e);
+      if (
+        reason == DegradeReason.REFRESH_REJECTED ||
+        reason == DegradeReason.REFRESH_SUPPRESSED_BREAKER ||
+        isInterruptFailure(e)
+      ) {
+        // Refusals, denied breakers, and shutdown interrupts are expected edges without a source error.
         log.debug("refresh: skipped for key={} ({})", task.key(), reason);
       } else {
         log.warn("refresh: load failed for key={}", task.key(), e);
@@ -766,10 +746,10 @@ public class SyncContext {
       return 0L;
     }
     if (loaded == null) {
-      return degradeOrYieldIfSuperseded(task, SyncSkipReason.VALUE_NOT_FOUND, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.VALUE_NOT_FOUND, activeCovered, slot);
     }
     if (!admitsValue(task.loader(), task.key(), loaded)) {
-      return degradeOrYieldIfSuperseded(task, SyncSkipReason.VALUE_DECLINED_BY_LOADER, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.VALUE_DECLINED_BY_LOADER, activeCovered, slot);
     }
     return finishValue(task, loaded, activeCovered, slot);
   }
@@ -782,17 +762,17 @@ public class SyncContext {
    * @param failure the failure the reload path threw
    * @return the reason reported through the degradation hook
    */
-  private static SyncSkipReason reloadFailureReason(RuntimeException failure) {
+  private static DegradeReason reloadFailureReason(RuntimeException failure) {
     if (failure instanceof RejectedExecutionException) {
-      return SyncSkipReason.REFRESH_REJECTED;
+      return DegradeReason.REFRESH_REJECTED;
     }
     if (failure instanceof BackgroundReloader.BreakerOpenException) {
-      return SyncSkipReason.REFRESH_SUPPRESSED_BREAKER;
+      return DegradeReason.REFRESH_SUPPRESSED_BREAKER;
     }
     if (failure instanceof BackgroundReloader.ReloadTimeoutException) {
-      return SyncSkipReason.REFRESH_TIMEOUT;
+      return DegradeReason.REFRESH_TIMEOUT;
     }
-    return SyncSkipReason.REFRESH_FAILED;
+    return DegradeReason.REFRESH_FAILED;
   }
 
   /**
@@ -815,35 +795,34 @@ public class SyncContext {
 
   /**
    * Writes a peer value into L1 under the tombstone guard and an idempotent equal-version guard,
-   * preserving resident TTLs or using the namespace contract for absent entries, then drops dedup,
+   * preserving resident TTLs or using the resolved key policy for absent entries, then drops dedup,
    * marks any reloading ticket superseded, and best-effort re-arms {@link #warmScheduler}.
    *
    * <p><b>An absent resident re-runs the cold gate.</b> The admission check at apply time saw a live
    * entry, so it could not refuse; if that entry expired or was evicted while the loader ran, this
-   * write would create a cold entry. A dynamic-TTL namespace has no static lifetime to create it
-   * with, and a namespace whose prewarm trigger (or the global warm switch) does not accept the key
-   * must not be filled by a peer REFRESH — that is what keeps a cold REFRESH a prewarm instead of a
-   * write mirror.
+   * write would create a cold entry. A key whose prewarm trigger (or the global warm switch) does
+   * not accept it must not be filled by a peer REFRESH — that is what keeps a cold REFRESH a
+   * prewarm instead of a write mirror.
    *
-   * @param key            the affected physical key
+   * @param key            the affected business key
    * @param version        the effective data version stamp
    * @param value          the resolved value to store
-   * @param resolvedPolicy the key's namespace policy
+   * @param resolvedPolicy the key's resolved policy
    * @return the write's post-image or its refusal reason
    */
-  @SuppressWarnings("all")
-  private WriteResult writePeerValue(String key, long version, Object value, ResolvedNamespacePolicy resolvedPolicy) {
-    WriteResult[] result = { null };
+  @SuppressWarnings("NullAway") // EntryMutations.apply passes nullable existing; result[0] captures the write outcome
+  private WriteResult writePeerValue(String key, long version, Object value, ResolvedKeyPolicy resolvedPolicy) {
+    WriteResult[] result = new WriteResult[1];
     EntryMutations.Applied applied = EntryMutations.apply(cache, key, existing -> {
       if (entryLifecycle.staleAgainstInvalidation(key, version)) {
-        result[0] = WriteResult.refused(SyncSkipReason.INVALIDATION_TOMBSTONE);
+        result[0] = WriteResult.refused(SkipReason.INVALIDATION_TOMBSTONE);
         return existing;
       }
       CacheEntry resident = liveResident(existing);
       // A value event is idempotent at an equal stamp: the resident already carries that version,
       // so a redelivered REFRESH must not re-fetch the source or restart the entry's TTLs.
       if (resident != null && VersionGuard.shouldSkipValueWrite(resident, version)) {
-        result[0] = WriteResult.refused(SyncSkipReason.VERSION_STALE);
+        result[0] = WriteResult.refused(SkipReason.VERSION_STALE);
         return existing;
       }
       long hardTtl;
@@ -852,22 +831,30 @@ public class SyncContext {
         hardTtl = resident.getHardTtlMs();
         softTtl = resident.getSoftTtlMs();
       } else {
-        // Peer broadcasts carry no TTL; an absent entry would be created under its namespace's
-        // static contract, which only exists when the cold gate admits the key.
-        SyncSkipReason refusal = coldRefusal(resolvedPolicy, key);
-        if (refusal != null) {
-          result[0] = WriteResult.refused(refusal);
+        // Peer broadcasts carry no TTL; an absent entry is created under the key's static contract
+        // only when the cold gate admits the key.
+        if (!canColdRefresh(resolvedPolicy, key)) {
+          result[0] = WriteResult.degraded(DegradeReason.ABSENT_NOT_PREWARMABLE);
           return existing;
         }
         hardTtl = resolvedPolicy.ttl().hardTtlMs();
         softTtl = resolvedPolicy.ttl().softTtlMs();
       }
       CacheEntry written = entryLifecycle.writeValue(value, version, hardTtl, softTtl);
-      result[0] = new WriteResult(written, null);
+      result[0] = new WriteResult(written, null, null);
       return written;
     });
 
     if (applied.changed()) {
+      CacheEntry current = applied.current();
+      if (current != null && entryLifecycle.staleAgainstInvalidation(key, current.getDataVersion())) {
+        // A clear or prefix clear published its watermark between this write's guard and its insert.
+        // The sweep walks the table weakly and may already have passed this bin, so the entry has to
+        // be withdrawn here — otherwise a peer value a clear already covered would be served as a
+        // hit until its hard deadline. Conditional on the instance, so a newer write survives.
+        cache.asMap().remove(key, current);
+        return WriteResult.refused(SkipReason.INVALIDATION_TOMBSTONE);
+      }
       // Kill the key's in-flight load: it started before this write and could otherwise commit an
       // older value afterwards.
       if (singleFlight != null) {
@@ -879,7 +866,6 @@ public class SyncContext {
         refresher.markSuperseded(key);
       }
       // Re-arm renewal in case the new entry's lifetime is shorter than an earlier warm task.
-      CacheEntry current = applied.current();
       if (warmScheduler != null && current != null) {
         try {
           warmScheduler.scheduleIfEligible(key, current, WarmSignal.WRITE);
@@ -889,7 +875,7 @@ public class SyncContext {
       }
     }
     WriteResult written = result[0];
-    return written != null ? written : WriteResult.refused(SyncSkipReason.VERSION_STALE);
+    return written != null ? written : WriteResult.refused(SkipReason.VERSION_STALE);
   }
 
   /** {@code evict} outcome: the resident outranked the stamp; nothing was removed. */
@@ -917,13 +903,13 @@ public class SyncContext {
    * A live resident is exempt from that short-circuit: a resident that is merely soft-expired still
    * has to be hard-removed when the same stamp arrives again.
    *
-   * @param key           the affected physical key
+   * @param key           the affected business key
    * @param version       the invalidation version stamp
    * @param softExpireHot {@code true} to soft-expire eligible hot entries instead of deleting them
    * @return one of {@link #EVICT_STALE}, {@link #EVICT_STALE_TOMBSTONE}, {@link #EVICT_SOFT_EXPIRED}
    *         or {@link #EVICT_HARD}
    */
-  @SuppressWarnings("all")
+  @SuppressWarnings("NullAway") // ConcurrentMap.compute passes nullable existing and returns null to remove
   private int evict(String key, long version, boolean softExpireHot) {
     int[] outcome = { EVICT_HARD };
     long now = TimeSource.monotonicMillis();
@@ -963,9 +949,18 @@ public class SyncContext {
         }
         return null;
       });
-    // A removal (or a key that was already absent) retires the key's renewal; a soft close keeps it.
-    if (outcome[0] != EVICT_STALE && outcome[0] != EVICT_SOFT_EXPIRED && warmScheduler != null) {
-      warmScheduler.cancel(key, version);
+    // Only an actual hard removal retires the key's renewal; stale, tombstone-skipped, and soft-closed
+    // outcomes leave existing scheduling untouched.
+    if (outcome[0] == EVICT_HARD) {
+      if (refresher != null) {
+        // A refresh ticket that reserved this entry before the removal and starts after it would
+        // allocate a stamp above the tombstone and rebuild the entry from its own snapshot: the
+        // peer's invalidation would be undone by a load nobody asked for.
+        refresher.markSuperseded(key);
+      }
+      if (warmScheduler != null) {
+        warmScheduler.cancel(key, version);
+      }
     }
     return outcome[0];
   }
@@ -996,25 +991,19 @@ public class SyncContext {
     SyncEvent event = raw.withVersion(resolveEffectiveVersion(raw.version()));
     long version = event.version();
     if (isClearAlreadyCovered(event, version, 0L, null)) {
-      fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
+      fireOnSkipped(event, SkipReason.INVALIDATION_TOMBSTONE);
       return;
     }
-    SyncAdmission admission = callPolicy(event, "admit", () -> policy.admit(event, null), null);
-    if (admission == null) {
+    if (!admitNonValue(event, null, policy)) {
       return;
     }
-    if (admission == SyncAdmission.SKIP) {
-      fireOnSkipped(event, SyncSkipReason.POLICY_REJECTED);
-      return;
-    }
-    // INVALIDATE_LOCAL is redundant for a clear; treat as PROCEED.
-    if (!recordClear(event, version)) {
+    String prefix = event.prefix();
+    if (!recordClear(prefix, version)) {
       // A concurrent clear advanced the same watermark first: it owns the sweep.
-      fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
+      fireOnSkipped(event, SkipReason.INVALIDATION_TOMBSTONE);
       return;
     }
-    int removed =
-      event.type() == SyncType.INVALIDATE_ALL ? sweepSingle(null, version) : sweepSingle(event.prefix(), version);
+    int removed = sweepSingle(prefix, version);
     fireAfterClear(List.of(event), removed);
   }
 
@@ -1027,39 +1016,29 @@ public class SyncContext {
    * @param policy the sync policy
    */
   private void applyClearRun(List<SyncEvent> events, SyncPolicy policy) {
+    long acceptedFull = 0L;
+    Map<String, Long> acceptedPrefixes = null;
     ClearStamps stamps = resolveClearStamps(events);
     List<SyncEvent> accepted = new ArrayList<>(events.size());
     // Batch-local marks: the durable watermarks land after the loop, so two Workers forwarding the
     // same clear into one batch would otherwise both pass the check and both sweep.
-    long acceptedFull = 0L;
-    Map<String, Long> acceptedPrefixes = null;
     for (SyncEvent raw : events) {
       SyncEvent event = stamps == null ? raw : raw.withVersion(stamps.effectiveOf(raw.version()));
       long version = event.version();
       if (isClearAlreadyCovered(event, version, acceptedFull, acceptedPrefixes)) {
         // Every Worker forwards the same clear; only the first copy may sweep, kill flights and
         // call afterClear. The repeat still receives its terminal skip callback.
-        fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
+        fireOnSkipped(event, SkipReason.INVALIDATION_TOMBSTONE);
         continue;
       }
-      SyncAdmission admission = callPolicy(event, "admit", () -> policy.admit(event, null), null);
-      if (admission == null) {
-        continue;
-      }
-      if (admission == SyncAdmission.SKIP) {
-        fireOnSkipped(event, SyncSkipReason.POLICY_REJECTED);
+      if (!admitNonValue(event, null, policy)) {
         continue;
       }
       accepted.add(event);
       if (event.type() == SyncType.INVALIDATE_ALL) {
         acceptedFull = Math.max(acceptedFull, version);
       } else {
-        Map<String, Long> prefixes = acceptedPrefixes;
-        if (prefixes == null) {
-          prefixes = new HashMap<>(2);
-          acceptedPrefixes = prefixes;
-        }
-        prefixes.merge(Objects.requireNonNull(event.prefix(), "a prefix clear carries a prefix"), version, Math::max);
+        acceptedPrefixes = mergePrefixStamp(acceptedPrefixes, keyOf(event), version);
       }
     }
     if (accepted.isEmpty()) {
@@ -1074,51 +1053,44 @@ public class SyncContext {
     Map<String, Long> advancedPrefixes = recordAdvancedPrefixes(prefixStamps);
     if (!fullAdvanced && advancedPrefixes.isEmpty()) {
       for (SyncEvent event : accepted) {
-        fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
+        fireOnSkipped(event, SkipReason.INVALIDATION_TOMBSTONE);
       }
       return;
     }
     long effectiveFull = fullAdvanced ? acceptedFull : 0L;
     List<SyncEvent> appliedEvents = new ArrayList<>(accepted.size());
     for (SyncEvent event : accepted) {
-      boolean covered =
-        event.type() == SyncType.INVALIDATE_ALL
-          ? !fullAdvanced
-          : !fullAdvanced &&
-            !advancedPrefixes.containsKey(Objects.requireNonNull(event.prefix(), "a prefix clear carries a prefix"));
-      if (covered) {
-        fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
+      long appliedStamp = appliedClearStamp(event, effectiveFull, advancedPrefixes);
+      if (appliedStamp < event.version()) {
+        fireOnSkipped(event, SkipReason.INVALIDATION_TOMBSTONE);
       } else {
-        appliedEvents.add(event);
+        appliedEvents.add(event.withVersion(appliedStamp));
       }
     }
     killClearedFlights(effectiveFull, advancedPrefixes);
-    int removed = advancedPrefixes.isEmpty() ? sweepSingle(null, effectiveFull) : sweep(effectiveFull, advancedPrefixes);
-    fireAfterClear(clearEvents(appliedEvents, effectiveFull, advancedPrefixes), removed);
+    int removed = sweep(effectiveFull, advancedPrefixes);
+    fireAfterClear(appliedEvents, removed);
   }
 
   /**
-   * Records the watermarks and kills the pre-clear flights for one accepted clear.
+   * Records one clear watermark and invalidates matching pre-clear SingleFlight loads.
    *
-   * @return {@code true} when the watermark advanced, {@code false} when a concurrent clear had
-   *         already covered it
+   * @param prefix  the cleared prefix, or {@code null} for a table-wide clear
+   * @param version the effective clear stamp
+   * @return {@code true} when the watermark advanced, {@code false} when already covered
    */
-  private boolean recordClear(SyncEvent event, long version) {
-    if (event.type() == SyncType.INVALIDATE_ALL) {
-      if (!entryLifecycle.recordClear(version)) {
-        return false;
-      }
-      if (singleFlight != null) {
-        singleFlight.invalidateAll();
-      }
-      return true;
-    }
-    String prefix = Objects.requireNonNull(event.prefix(), "a prefix clear carries a prefix");
-    if (!entryLifecycle.recordPrefixClear(prefix, version)) {
+  private boolean recordClear(@Nullable String prefix, long version) {
+    boolean advanced =
+      prefix == null ? entryLifecycle.recordClear(version) : entryLifecycle.recordPrefixClear(prefix, version);
+    if (!advanced) {
       return false;
     }
     if (singleFlight != null) {
-      singleFlight.invalidatePrefix(prefix);
+      if (prefix == null) {
+        singleFlight.invalidateAll();
+      } else {
+        singleFlight.invalidatePrefix(prefix);
+      }
     }
     return true;
   }
@@ -1141,19 +1113,24 @@ public class SyncContext {
    * Sweeps L1 entries targeted by {@code fullStamp} or {@code prefixStamps}, removing residents at
    * or below the applicable stamp and cancelling their warm tasks.
    *
-   * <p>The watermark map is flattened into parallel arrays before the walk. A {@code
-   * prefixStamps} coming from {@code Map.copyOf} is an {@code ImmutableCollections} instance whose
-   * {@code entrySet()} allocates a fresh set, iterator and key/value holders on <em>every</em> call:
-   * asking it per entry turned one namespace clear of a 100k-entry table into ~300k short-lived
-   * objects and 100k {@code Long} unboxings. The arrays are built once per sweep, so the walk itself
-   * allocates nothing and reads no boxed value.
+   * <p>The watermark map is flattened into parallel arrays before the walk. A {@code prefixStamps}
+   * from {@code Map.copyOf} allocates a set, iterator and entry holders on every {@code entrySet()}
+   * traversal, which would turn a large table sweep into per-entry allocations and {@code Long}
+   * unboxings; building the arrays once keeps the walk allocation-free.
    *
    * @return number of live entries removed by this sweep
    */
   private int sweep(long fullStamp, Map<String, Long> prefixStamps) {
+    if (prefixStamps.isEmpty()) {
+      return sweepSingle(null, fullStamp);
+    }
+    if (fullStamp <= 0L && prefixStamps.size() == 1) {
+      Map.Entry<String, Long> only = prefixStamps.entrySet().iterator().next();
+      return sweepSingle(only.getKey(), only.getValue());
+    }
     int count = prefixStamps.size();
-    String[] prefixes = new String[count];
     long[] stamps = new long[count];
+    String[] prefixes = new String[count];
     int index = 0;
     for (Map.Entry<String, Long> entry : prefixStamps.entrySet()) {
       prefixes[index] = entry.getKey();
@@ -1166,7 +1143,7 @@ public class SyncContext {
   /**
    * Sweeps L1 entries of one prefix, or of the whole table when {@code prefix} is {@code null}.
    *
-   * @param prefix the physical prefix to match, or {@code null} for every key
+   * @param prefix the key prefix to match, or {@code null} for every key
    * @param stamp  the clear stamp
    * @return number of live entries removed
    */
@@ -1181,13 +1158,13 @@ public class SyncContext {
    * contended bin that re-runs the mapping function against a different image cannot carry the
    * previous key's result into this key's count.
    *
-   * @param prefix   the physical prefix every candidate must match, or {@code null} for no filter
+   * @param prefix   the key prefix every candidate must match, or {@code null} for no filter
    * @param fullStamp the table-wide clear stamp, or {@code 0}
    * @param prefixes the flattened prefix watermarks
    * @param stamps   the flattened prefix stamps, parallel to {@code prefixes}
    * @return number of live entries removed
    */
-  @SuppressWarnings("all")
+  @SuppressWarnings("NullAway") // ConcurrentMap.computeIfPresent returns null to remove
   private int sweepEntries(@Nullable String prefix, long fullStamp, String[] prefixes, long[] stamps) {
     int removed = 0;
     int[] outcome = new int[1];
@@ -1226,16 +1203,42 @@ public class SyncContext {
       if (outcome[0] == SWEEP_LIVE) {
         removed++;
       }
-      if (outcome[0] != SWEEP_KEPT && warmScheduler != null) {
-        warmScheduler.cancel(key, stamp);
+      if (outcome[0] != SWEEP_KEPT) {
+        // Same rule as a single eviction: a queued refresh must not rebuild an entry this clear
+        // took away, and a prefix sweep runs before the ticket's own stamp would have been minted.
+        if (refresher != null) {
+          refresher.markSuperseded(key);
+        }
+        if (warmScheduler != null) {
+          warmScheduler.cancel(key, stamp);
+        }
       }
     }
     return removed;
   }
 
   /**
+   * Admits an INVALIDATE or clear event through {@link SyncPolicy#admit}, reporting failures or
+   * skips to hooks. {@link Admission#INVALIDATE_LOCAL} proceeds because these operations already
+   * remove local entries.
+   *
+   * @return {@code true} when the event should proceed, {@code false} when skipped or failed
+   */
+  private boolean admitNonValue(SyncEvent event, @Nullable EntryView current, SyncPolicy policy) {
+    Admission admission = callPolicy(event, "admit", () -> policy.admit(context(event, current)), null);
+    if (admission == null) {
+      return false;
+    }
+    if (admission == Admission.SKIP) {
+      fireOnSkipped(event, SkipReason.POLICY_REJECTED);
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * Invokes a {@link SyncPolicy} decision step, converting a thrown exception or a null return into
-   * {@link SyncSkipReason#POLICY_FAILED} after running optional refusal cleanup. Cleanup runs before
+   * {@link SkipReason#POLICY_FAILED} after running optional refusal cleanup. Cleanup runs before
    * the skip hook so a covered INVALIDATE still lands when the policy is broken.
    *
    * @param step      the decision name used in warnings
@@ -1244,30 +1247,25 @@ public class SyncContext {
    * @return the decision result, or {@code null} when the caller must stop
    */
   private <R> @Nullable R callPolicy(SyncEvent event, String step, Supplier<R> call, @Nullable Runnable onFailure) {
-    R result;
     try {
-      result = call.get();
-    } catch (Exception e) {
-      log.warn("SyncPolicy.{} failed: type={}, key={}", step, event.type(), eventKey(event), e);
-      if (onFailure != null) {
-        onFailure.run();
+      R result = call.get();
+      if (result != null) {
+        return result;
       }
-      fireOnSkipped(event, SyncSkipReason.POLICY_FAILED);
-      return null;
-    }
-    if (result == null) {
       log.warn(
         "SyncPolicy.{} returned null; settling as POLICY_FAILED: type={}, key={}",
         step,
         event.type(),
         eventKey(event)
       );
-      if (onFailure != null) {
-        onFailure.run();
-      }
-      fireOnSkipped(event, SyncSkipReason.POLICY_FAILED);
+    } catch (Exception e) {
+      log.warn("SyncPolicy.{} failed: type={}, key={}", step, event.type(), eventKey(event), e);
     }
-    return result;
+    if (onFailure != null) {
+      onFailure.run();
+    }
+    fireOnSkipped(event, SkipReason.POLICY_FAILED);
+    return null;
   }
 
   /**
@@ -1284,16 +1282,35 @@ public class SyncContext {
    *                removing one
    * @return the skip reason, or {@code null} when the event may proceed
    */
-  private @Nullable SyncSkipReason staleReason(String key, @Nullable EntryView current, long version, boolean isValue) {
+  private @Nullable SkipReason staleReason(String key, @Nullable EntryView current, long version, boolean isValue) {
     long currentVersion = current == null ? Long.MIN_VALUE : current.dataVersion();
-    boolean live = current != null && !current.logicallyExpired();
+    boolean live = EntryView.isLive(current);
     if (live && (isValue ? currentVersion >= version : currentVersion > version)) {
-      return SyncSkipReason.VERSION_STALE;
+      return SkipReason.VERSION_STALE;
     }
     if ((isValue || !live) && entryLifecycle.staleAgainstInvalidation(key, version)) {
-      return SyncSkipReason.INVALIDATION_TOMBSTONE;
+      return SkipReason.INVALIDATION_TOMBSTONE;
     }
     return null;
+  }
+
+  /**
+   * Rejects a value event with {@code reason}, folding {@code coveredVersion} into a strictly newer
+   * in-flight refresh if one exists at or above {@code foldVersion}, otherwise applying the covered
+   * removal fallback.
+   */
+  private void rejectOrFoldValue(
+    SyncEvent event,
+    String key,
+    SkipReason reason,
+    long foldVersion,
+    long coveredVersion
+  ) {
+    if (foldVersion > 0L && tryFoldSuperseded(key, foldVersion, coveredVersion)) {
+      fireOnSkipped(event, reason);
+    } else {
+      rejectValue(event, key, reason, coveredVersion);
+    }
   }
 
   /**
@@ -1301,7 +1318,7 @@ public class SyncContext {
    * still takes effect when the winning value is rejected; only then is the skip reported. Reversing
    * the order would let a hook observe a value that the fallback is about to remove.
    */
-  private void rejectValue(SyncEvent event, String key, SyncSkipReason reason, long coveredVersion) {
+  private void rejectValue(SyncEvent event, String key, SkipReason reason, long coveredVersion) {
     applyCoveredInvalidateFallback(key, coveredVersion);
     fireOnSkipped(event, reason);
   }
@@ -1319,20 +1336,32 @@ public class SyncContext {
     SyncEvent event,
     String key,
     long version,
-    SyncSkipReason reason,
+    DegradeReason reason,
     boolean allowSoftExpire
   ) {
     int outcome = evict(key, version, allowSoftExpire);
-    if (outcome == EVICT_STALE) {
-      fireOnSkipped(event, SyncSkipReason.VERSION_STALE);
+    if (reportIfEvictSkipped(event, outcome)) {
       return version;
+    }
+    fireAfterValueDegraded(
+      event,
+      reason,
+      outcome == EVICT_SOFT_EXPIRED ? DegradeEffect.SOFT_EXPIRED : DegradeEffect.REMOVED
+    );
+    return outcome == EVICT_HARD ? version : 0L;
+  }
+
+  /** Reports a stale or tombstone-covered eviction through {@link SyncHook#onSkipped}. */
+  private boolean reportIfEvictSkipped(SyncEvent event, int outcome) {
+    if (outcome == EVICT_STALE) {
+      fireOnSkipped(event, SkipReason.VERSION_STALE);
+      return true;
     }
     if (outcome == EVICT_STALE_TOMBSTONE) {
-      fireOnSkipped(event, SyncSkipReason.INVALIDATION_TOMBSTONE);
-      return version;
+      fireOnSkipped(event, SkipReason.INVALIDATION_TOMBSTONE);
+      return true;
     }
-    fireAfterValueDegraded(event, reason);
-    return outcome == EVICT_HARD ? version : 0L;
+    return false;
   }
 
   /**
@@ -1341,7 +1370,7 @@ public class SyncContext {
    * settle, and evicting at the task's version still removes the resident the refresh was meant to
    * renew instead of dropping the event silently.
    */
-  private long degradeToInvalidate(RefreshTask task, SyncSkipReason reason, boolean allowSoftExpire) {
+  private long degradeToInvalidate(RefreshTask task, DegradeReason reason, boolean allowSoftExpire) {
     return degradeToInvalidate(task.event(), task.key(), task.version(), reason, allowSoftExpire);
   }
 
@@ -1448,23 +1477,22 @@ public class SyncContext {
   }
 
   /**
-   * Builds hook events using the watermark actually applied at sweep time, not the peer stamp. Hooks
-   * therefore observe the same version that guards subsequent fills, and a prefix clear subsumed by a
-   * full clear reports the full stamp.
+   * Returns the highest watermark actually advanced by this clear run that covers {@code event},
+   * or {@code 0} when none of this run's advanced watermarks covers it. Hooks therefore observe the
+   * same watermark that guards subsequent fills, and a prefix clear subsumed by a wider prefix or
+   * full clear reports that covering stamp rather than regressing to a lower one.
    */
-  private static List<SyncEvent> clearEvents(List<SyncEvent> accepted, long fullStamp, Map<String, Long> prefixStamps) {
-    List<SyncEvent> events = new ArrayList<>(accepted.size());
-    for (SyncEvent clear : accepted) {
-      long version =
-        clear.type() == SyncType.INVALIDATE_ALL
-          ? fullStamp
-          : prefixStamps.getOrDefault(
-              Objects.requireNonNull(clear.prefix(), "a prefix clear carries a prefix"),
-              fullStamp
-            );
-      events.add(clear.withVersion(version));
+  private static long appliedClearStamp(SyncEvent event, long effectiveFull, Map<String, Long> advancedPrefixes) {
+    long stamp = effectiveFull;
+    if (event.type() == SyncType.INVALIDATE_PREFIX) {
+      String prefix = keyOf(event);
+      for (Map.Entry<String, Long> advanced : advancedPrefixes.entrySet()) {
+        if (advanced.getValue() > stamp && prefix.startsWith(advanced.getKey())) {
+          stamp = advanced.getValue();
+        }
+      }
     }
-    return List.copyOf(events);
+    return stamp;
   }
 
   /**
@@ -1498,11 +1526,11 @@ public class SyncContext {
     if (prefix == null) {
       return false;
     }
-    // Asked of the durable watermarks, not of a receiver-private hint table: a local
-    // {@code clearPrefix} records only into {@link EntryLifecycle}, and the covering prefix matters
-    // as much as the exact one — {@code app:} cleared at v10 already removed everything a delayed
-    // {@code app:users:} clear at v9 would. An exact-match check admitted that late event, which
-    // then killed SingleFlight loads started after the covering clear and swept the table again.
+    // Asked of the durable watermarks, not of a receiver-private hint table: a local clearPrefix
+    // records only into EntryLifecycle, and a wider covering prefix matters as much as an exact
+    // match — app: cleared at v10 already covers a delayed app:users: clear at v9. Checking only
+    // exact prefixes would admit that late event, killing post-clear SingleFlight loads and
+    // sweeping the table again.
     return entryLifecycle.isPrefixClearCovered(prefix, version) || batchCoversPrefix(batchPrefixes, prefix, version);
   }
 
@@ -1510,7 +1538,7 @@ public class SyncContext {
    * Whether a prefix clear accepted earlier in this same batch already covers {@code prefix}.
    *
    * @param batchPrefixes the prefix stamps accepted in this batch, or {@code null}
-   * @param prefix        the namespace-complete prefix of the incoming clear
+   * @param prefix        the clear prefix, exactly as the publisher sent it
    * @param version       its effective local stamp
    * @return {@code true} when a wider or equal batch prefix covers it
    */
@@ -1573,41 +1601,25 @@ public class SyncContext {
    * then hands the sweep to a single merged drain.
    *
    * <p><b>One drain, not one scan per message.</b> A refused clear arrives on several stream threads
-   * at once in a multi-Worker cluster, and this is also the path a saturated dispatcher uses for
-   * every clear it could not queue. The watermark's own atomic "did this advance" answer now
-   * replaces the check-then-act, so duplicates never reach the sweep at all; the survivors merge
-   * their stamps into one pending set and at most one drain task walks the table for all of them.
-   * Submitting one O(N) walk per refused clear filled the dispatcher's shared scheduler — the same
-   * pool that carries every O(1) single-key invalidation — and starved them.
+   * at once in a multi-Worker cluster, and a saturated dispatcher also routes every refused clear
+   * here. The watermark's atomic advance rejects duplicates before scheduling, and surviving stamps
+   * merge into one pending set drained by at most one worker so O(N) sweeps cannot flood the shared
+   * scheduler and starve O(1) single-key invalidations.
    *
    * @param prefix  the cleared prefix, or {@code null} for a table-wide clear
    * @param version the effective clear stamp
    */
   private void dispatchClearFallback(@Nullable String prefix, long version) {
-    boolean advanced =
-      prefix == null ? entryLifecycle.recordClear(version) : entryLifecycle.recordPrefixClear(prefix, version);
-    if (!advanced) {
+    if (!recordClear(prefix, version)) {
       // A local clear or an earlier peer clear already covered it. Sweeping again would kill flights
       // that started after that clear and walk the whole table for nothing.
       return;
-    }
-    if (singleFlight != null) {
-      if (prefix == null) {
-        singleFlight.invalidateAll();
-      } else {
-        singleFlight.invalidatePrefix(prefix);
-      }
     }
     synchronized (fallbackSweepLock) {
       if (prefix == null) {
         pendingFallbackFullStamp = Math.max(pendingFallbackFullStamp, version);
       } else {
-        Map<String, Long> pending = pendingFallbackPrefixes;
-        if (pending == null) {
-          pending = new HashMap<>(2);
-          pendingFallbackPrefixes = pending;
-        }
-        pending.merge(prefix, version, Math::max);
+        pendingFallbackPrefixes = mergePrefixStamp(pendingFallbackPrefixes, prefix, version);
       }
       if (fallbackSweepRunning) {
         // The running drain picks the merged stamp up on its next pass.
@@ -1630,6 +1642,12 @@ public class SyncContext {
       }
       throw failure;
     }
+  }
+
+  private static Map<String, Long> mergePrefixStamp(@Nullable Map<String, Long> prefixes, String prefix, long stamp) {
+    Map<String, Long> target = prefixes != null ? prefixes : new HashMap<>(2);
+    target.merge(prefix, stamp, Math::max);
+    return target;
   }
 
   /**
@@ -1656,11 +1674,7 @@ public class SyncContext {
           }
         }
         try {
-          if (prefixes == null || prefixes.isEmpty()) {
-            sweepSingle(null, fullStamp);
-          } else {
-            sweep(fullStamp, prefixes);
-          }
+          sweep(fullStamp, prunePrefixMarks(fullStamp, prefixes));
         } catch (RuntimeException e) {
           // The watermarks are already recorded, so the anti-resurrection guard holds and the
           // remaining entries converge through their hard TTL; the drain must continue.
@@ -1692,41 +1706,17 @@ public class SyncContext {
   }
 
   /**
-   * Returns the degradation reason when an absent or expired key may not be cold-populated on this
-   * node, or {@code null} when a cold load is allowed.
+   * Whether a peer REFRESH for an absent key may query the source here. Shared by apply time, the
+   * deferred refresh task, and the peer write: an entry that was live when the task was queued can
+   * expire before the write, and the gate that forbids cold loads must hold at the moment of the
+   * write, not only at admission.
    *
-   * <p>Shared by apply time, the deferred refresh task and the peer write: an entry that was live
-   * when the task was queued can expire before the write, and the policy that forbids cold loads has
-   * to hold at the moment of the write, not only at admission.
-   *
-   * @param policy the key's namespace policy
-   * @param key    the physical key
-   * @return the skip reason, or {@code null} to proceed
+   * <p>The global warm switch is checked first: turning it off during a source outage stops peer
+   * REFRESHes from cold-loading as well as keep-warm renewals. The key's prewarm trigger then
+   * decides whether this node's heat qualifies.
    */
-  private @Nullable SyncSkipReason coldRefusal(ResolvedNamespacePolicy policy, String key) {
-    // A dynamic-TTL namespace has no static lifetime baseline for creating an absent entry.
-    if (!policy.ttl().prewarmable()) {
-      return SyncSkipReason.TTL_NOT_PREWARMABLE;
-    }
-    // Avoid cluster-wide cold reloads that multiply source load and evict locally hot keys.
-    if (!canColdRefresh(policy, key)) {
-      return SyncSkipReason.ABSENT_NOT_PREWARMABLE;
-    }
-    return null;
-  }
-
-  /**
-   * Whether a peer REFRESH for an absent key may query the source here. The global warm switch is
-   * checked first: turning it off during a source outage must also stop peer REFRESHes from
-   * cold-loading, not just keep-warm renewals. The namespace's prewarm trigger then decides whether
-   * this node's heat qualifies. The gate keeps every node from triggering a simultaneous cold reload
-   * of the same absent key.
-   */
-  private boolean canColdRefresh(ResolvedNamespacePolicy policy, String key) {
-    if (!policies.isWarmEnabled()) {
-      return false;
-    }
-    return heatView != null && heatView.matches(policy.prewarm(), key);
+  private boolean canColdRefresh(ResolvedKeyPolicy policy, String key) {
+    return policies.isWarmEnabled() && heatView != null && heatView.matches(policy.prewarm(), key);
   }
 
   /**
@@ -1736,7 +1726,7 @@ public class SyncContext {
    */
   private boolean admitsValue(CacheLoader<String, Object> loader, String key, Object value) {
     try {
-      return loader.isCacheable(value);
+      return loader.isCacheable(key, value);
     } catch (Exception e) {
       log.warn("CacheLoader.isCacheable failed for key={}, degrading to INVALIDATE", key, e);
       return false;
@@ -1770,8 +1760,11 @@ public class SyncContext {
    * reported as {@code COVERED_BY_NEWER_EVENT} rather than as a failure.
    */
   private void onRefreshSuperseded(RefreshTask task) {
-    fireOnSkipped(task.event(), SyncSkipReason.COVERED_BY_NEWER_EVENT);
+    fireOnSkipped(task.event(), SkipReason.COVERED_BY_NEWER_EVENT);
   }
+
+  private static final NextRefresh NO_NEXT = new NextRefresh(null, 0L);
+  private static final ReleasedSlot NO_RELEASED = new ReleasedSlot(null, 0L);
 
   /**
    * Promotes the queued replacement to active under the map's compute, returning it together with
@@ -1782,20 +1775,20 @@ public class SyncContext {
    *
    * @param satisfiedUpTo the highest covered stamp the settled task satisfied
    */
-  @SuppressWarnings("all")
+  @SuppressWarnings("NullAway") // computeIfPresent returns null to retire the empty slot
   private NextRefresh pollNextRefresh(String key, RefreshSlot slot, long satisfiedUpTo) {
-    NextRefresh[] result = { new NextRefresh(null, 0L) };
+    NextRefresh[] result = { NO_NEXT };
     inFlightRefreshes.computeIfPresent(key, (k, existing) -> {
       if (existing != slot) {
-        result[0] = new NextRefresh(null, 0L);
+        result[0] = NO_NEXT;
         return existing;
       }
       long remaining = existing.activeCovered > satisfiedUpTo ? existing.activeCovered : 0L;
-      if (existing.next == null) {
-        result[0] = new NextRefresh(null, remaining);
+      RefreshTask next = existing.next;
+      if (next == null) {
+        result[0] = remaining == 0L ? NO_NEXT : new NextRefresh(null, remaining);
         return null;
       }
-      RefreshTask next = existing.next;
       long nextActiveCovered = Math.max(existing.nextCovered, remaining);
       existing.activeVersion = next.version();
       existing.activeCovered = nextActiveCovered;
@@ -1814,13 +1807,14 @@ public class SyncContext {
    * installed under the same key.
    */
   private ReleasedSlot releaseSlotOnRejection(String key, RefreshSlot slot) {
-    ReleasedSlot[] result = { new ReleasedSlot(null, 0L) };
+    ReleasedSlot[] result = { NO_RELEASED };
     inFlightRefreshes.computeIfPresent(key, (k, existing) -> {
       if (existing != slot) {
-        result[0] = new ReleasedSlot(null, 0L);
+        result[0] = NO_RELEASED;
         return existing;
       }
-      result[0] = new ReleasedSlot(existing.next, Math.max(existing.activeCovered, existing.nextCovered));
+      long covered = Math.max(existing.activeCovered, existing.nextCovered);
+      result[0] = existing.next == null && covered == 0L ? NO_RELEASED : new ReleasedSlot(existing.next, covered);
       existing.next = null;
       existing.nextCovered = 0L;
       return null;
@@ -1830,7 +1824,7 @@ public class SyncContext {
 
   /**
    * Returns the entry only when it is non-null and not logically expired. Version and soft-expiry
-   * guards must not resurrect an entry Caffeine would no longer serve; treating it as absent keeps a
+   * guards must not resurrect an entry Caffeine refuses to serve; treating it as absent keeps a
    * stale resident from blocking a peer value.
    */
   private @Nullable CacheEntry liveResident(@Nullable CacheEntry entry) {
@@ -1843,7 +1837,73 @@ public class SyncContext {
    * if a concurrent write changes the resident.
    */
   private @Nullable EntryView view(String key) {
-    return EntryView.snapshot(cache, key, ttlPolicy);
+    return ttlPolicy.snapshot(cache, key);
+  }
+
+  /**
+   * Builds the read-only facts one policy decision may consult. Allocation is one small record per
+   * decision, and only on the paths that actually call the policy.
+   *
+   * @param event   the effective event
+   * @param current the resident snapshot, or {@code null}
+   * @return the context handed to {@link SyncPolicy}
+   */
+  private SyncPolicy.Context context(SyncEvent event, @Nullable EntryView current) {
+    return new PolicyContext(event, current, policies, heatView, warmScheduler);
+  }
+
+  /**
+   * The read-only projection a {@link SyncPolicy} decides on. It holds the registry and the heat
+   * query rather than the whole {@link SyncContext}, so a policy cannot reach the cache, the
+   * lifecycle or the dispatcher through it.
+   *
+   * @param event         the effective event
+   * @param entry         the resident snapshot, or {@code null}
+   * @param heatView      the heat query, or {@code null} without a detection plane
+   * @param warmScheduler the local renewal scheduler, or {@code null}
+   * @param policies      the key policy registry
+   */
+  private record PolicyContext(
+    SyncEvent event,
+    @Nullable EntryView entry,
+    KeyPolicyRegistry policies,
+    @Nullable HeatView heatView,
+    @Nullable WarmScheduler warmScheduler
+  ) implements SyncPolicy.Context {
+    private @Nullable String singleKey() {
+      return event.isClear() ? null : event.key();
+    }
+
+    @Override
+    public boolean isLocalHot() {
+      String key = singleKey();
+      return key != null && heatView != null && heatView.isLocalHot(key);
+    }
+
+    @Override
+    public boolean isClusterHot() {
+      String key = singleKey();
+      return key != null && heatView != null && heatView.isClusterHot(key);
+    }
+
+    @Override
+    public boolean isKeepWarmArmed() {
+      String key = singleKey();
+      return key != null && warmScheduler != null && warmScheduler.isArmed(key);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A prefix clear carries a prefix rather than a key, and the registry resolves a prefix the
+     * same way it resolves any business key, so a policy can still ask which family is being
+     * swept. A table-wide clear names nothing and answers {@code null}.
+     */
+    @Override
+    public @Nullable KeyPolicyView policy() {
+      String key = event.key();
+      return key == null ? null : policies.view(key);
+    }
   }
 
   /**
@@ -1855,7 +1915,7 @@ public class SyncContext {
       return;
     }
     EntryView view = Objects.requireNonNull(
-      EntryView.of(entry, ttlPolicy, TimeSource.monotonicMillis()),
+      ttlPolicy.view(entry, TimeSource.monotonicMillis()),
       "a non-null entry yields a snapshot"
     );
     fireHooks("afterValueApplied", eventKey(event), hook -> hook.afterValueApplied(event, view));
@@ -1889,18 +1949,18 @@ public class SyncContext {
    * Reports that a value event was downgraded to a versioned eviction. The reason is the original
    * refusal; a stale eviction is reported as a skip instead and does not reach this hook.
    */
-  private void fireAfterValueDegraded(SyncEvent event, SyncSkipReason reason) {
+  private void fireAfterValueDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {
     if (hooks.isEmpty()) {
       return;
     }
-    fireHooks("afterValueDegraded", eventKey(event), hook -> hook.afterValueDegraded(event, reason));
+    fireHooks("afterValueDegraded", eventKey(event), hook -> hook.afterValueDegraded(event, reason, effect));
   }
 
   /**
    * Reports a message that the pipeline settled without a write. Every skip reason flows through this
    * one path so hooks have a complete, ordered view of what the batch did and did not apply.
    */
-  private void fireOnSkipped(SyncEvent event, SyncSkipReason reason) {
+  private void fireOnSkipped(SyncEvent event, SkipReason reason) {
     if (hooks.isEmpty()) {
       return;
     }
@@ -1936,10 +1996,10 @@ public class SyncContext {
   private record RefreshTask(
     String key,
     SyncEvent event,
-    ResolvedNamespacePolicy resolvedPolicy,
-    CacheLoader<String, Object> loader,
     SyncPolicy policy,
-    long coveredVersion
+    long coveredVersion,
+    ResolvedKeyPolicy resolvedPolicy,
+    CacheLoader<String, Object> loader
   ) {
     /**
      * The effective version used for coalescing and guards, already re-stamped by the caller.
@@ -1983,14 +2043,34 @@ public class SyncContext {
   /** A released slot's parked replacement and the highest covered stamp the slot still owed. */
   private record ReleasedSlot(@Nullable RefreshTask pending, long coveredVersion) {}
 
-  /** One peer value write's post-image, or the guard that refused it. */
-  private record WriteResult(@Nullable CacheEntry current, @Nullable SyncSkipReason refusal) {
+  /**
+   * One peer value write's post-image, or the guard that refused it.
+   *
+   * <p>A refusal names one of two families: a <b>skip</b> (a version guard or a tombstone already
+   * covered the event, so nothing was to be done) or a <b>degradation</b> (the key's policy forbids
+   * cold-populating an absent key, so the value path collapses into a local eviction). The two settle
+   * through different hook methods, so the result carries them apart instead of one enum that would
+   * make every reader test which half it got.
+   *
+   * @param current    the written entry, or {@code null} when the guard refused
+   * @param refusal    the skip reason, or {@code null}
+   * @param degradation the degradation reason, or {@code null}
+   */
+  private record WriteResult(
+    @Nullable CacheEntry current,
+    @Nullable SkipReason refusal,
+    @Nullable DegradeReason degradation
+  ) {
     private boolean applied() {
       return current != null;
     }
 
-    private static WriteResult refused(SyncSkipReason reason) {
-      return new WriteResult(null, reason);
+    private static WriteResult refused(SkipReason reason) {
+      return new WriteResult(null, reason, null);
+    }
+
+    private static WriteResult degraded(DegradeReason reason) {
+      return new WriteResult(null, null, reason);
     }
   }
 

@@ -21,7 +21,6 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
-import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.io.IOException;
 import java.io.Serializable;
@@ -714,6 +713,12 @@ class CircuitBreakerTest {
   void constructor_rejectsInvalidWindowConfig() {
     config.setWindowBuckets(0);
     assertThatThrownBy(() -> new CircuitBreaker(config)).isInstanceOf(IllegalArgumentException.class);
+
+    config.setWindowBuckets(10);
+    config.setWindowTimeMs(9);
+    assertThatThrownBy(() -> new CircuitBreaker(config))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("window-time-ms");
   }
 
   // ── Window accounting ──

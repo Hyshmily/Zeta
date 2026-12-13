@@ -51,6 +51,13 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public final class WireCodec {
 
+  /** Wire operation codes carried in sync frames; explicit values are independent of enum order. */
+  private static final byte SYNC_WIRE_INVALIDATE = 1;
+  private static final byte SYNC_WIRE_REFRESH = 2;
+  private static final byte SYNC_WIRE_INVALIDATE_ALL = 3;
+  private static final byte SYNC_WIRE_INVALIDATE_PREFIX = 4;
+  private static final byte SYNC_WIRE_INVALIDATE_BATCH = 5;
+
   private WireCodec() {}
 
   /**
@@ -384,7 +391,7 @@ public final class WireCodec {
    * @param type           the operation
    * @param id             the message trace id
    * @param version        the positive data version
-   * @param key            the physical key or prefix; ignored for {@code INVALIDATE_ALL}
+   * @param key            the business key or prefix; ignored for {@code INVALIDATE_ALL}
    * @return the frame
    */
   public static WireFrame encodeSync(
@@ -397,10 +404,10 @@ public final class WireCodec {
     @Nullable String key
   ) {
     ByteWriter writer = new ByteWriter(48 + (key == null ? 0 : key.length()));
-    writeSyncHead(writer, appName, originInstance, originNodeId, type, id);
+    writeSyncHead(writer, appName, originInstance, originNodeId, syncWireCode(type), id);
     writer.writeLong(version);
     if (type != SyncType.INVALIDATE_ALL) {
-      writer.writeString(Objects.requireNonNull(key, "a non-clear sync frame carries a key"));
+      writer.writeString(Objects.requireNonNull(key, "key must not be null for " + type));
     }
     return new WireFrame(writer.toByteArray());
   }
@@ -408,7 +415,7 @@ public final class WireCodec {
   /**
    * Encodes one multi-key invalidation.
    *
-   * <p>Layout: the sync head with type {@link SyncType#INVALIDATE_BATCH}, then an entry count and
+   * <p>Layout: the sync head with the batch wire code ({@code 5}), then an entry count and
    * per entry the key and its version.
    *
    * @param appName        the sender's tenant, or {@code null}
@@ -426,7 +433,7 @@ public final class WireCodec {
     List<SyncEntry> entries
   ) {
     ByteWriter writer = new ByteWriter(48 + entries.size() * 28);
-    writeSyncHead(writer, appName, originInstance, originNodeId, SyncType.INVALIDATE_BATCH, id);
+    writeSyncHead(writer, appName, originInstance, originNodeId, SYNC_WIRE_INVALIDATE_BATCH, id);
     writer.writeVarInt(entries.size());
     for (SyncEntry entry : entries) {
       writer.writeString(entry.key());
@@ -474,14 +481,15 @@ public final class WireCodec {
       return null;
     }
     long originNodeId = reader.readVarLong();
-    SyncType type = SyncType.fromWire(reader.readByte());
+    byte wireCode = reader.readByte();
+    if (wireCode == SYNC_WIRE_INVALIDATE_BATCH) {
+      return decodeBatch(reader, origin, originNodeId, reader.readLong());
+    }
+    SyncType type = syncTypeFromWire(wireCode);
     if (type == null) {
       return null;
     }
     long id = reader.readLong();
-    if (type == SyncType.INVALIDATE_BATCH) {
-      return decodeBatch(reader, origin, originNodeId, id);
-    }
 
     long version = reader.readLong();
     if (version <= 0L) {
@@ -522,19 +530,38 @@ public final class WireCodec {
     return new BatchSync(origin, originNodeId, entries, maxVersion);
   }
 
+  private static byte syncWireCode(SyncType type) {
+    return switch (type) {
+      case INVALIDATE -> SYNC_WIRE_INVALIDATE;
+      case REFRESH -> SYNC_WIRE_REFRESH;
+      case INVALIDATE_ALL -> SYNC_WIRE_INVALIDATE_ALL;
+      case INVALIDATE_PREFIX -> SYNC_WIRE_INVALIDATE_PREFIX;
+    };
+  }
+
+  private static @Nullable SyncType syncTypeFromWire(byte code) {
+    return switch (code) {
+      case SYNC_WIRE_INVALIDATE -> SyncType.INVALIDATE;
+      case SYNC_WIRE_REFRESH -> SyncType.REFRESH;
+      case SYNC_WIRE_INVALIDATE_ALL -> SyncType.INVALIDATE_ALL;
+      case SYNC_WIRE_INVALIDATE_PREFIX -> SyncType.INVALIDATE_PREFIX;
+      default -> null;
+    };
+  }
+
   private static void writeSyncHead(
     ByteWriter writer,
     @Nullable String appName,
     String originInstance,
     long originNodeId,
-    SyncType type,
+    byte wireCode,
     long id
   ) {
     writer.writeByte(WireFrame.TAG_SYNC);
     writer.writeNullableString(appName);
     writer.writeNullableString(originInstance);
     writer.writeVarLong(originNodeId);
-    writer.writeByte(type.wireCode());
+    writer.writeByte(wireCode);
     writer.writeLong(id);
   }
 

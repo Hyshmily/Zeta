@@ -77,8 +77,8 @@ class WorkerDetectionDefaultsTest {
   }
 
   /**
-   * The strategy the merged configuration used to break on now validates untouched: with no shipped
-   * {@code cool-qps}/{@code low-qps-for} to inherit, {@code COOL_FOR_EXPIRE} is simply its own rule.
+   * With no shipped {@code cool-qps}/{@code low-qps-for} leaf keys to inherit, a
+   * {@code COOL_FOR_EXPIRE} default rule validates cleanly on its own fields.
    */
   @Test
   void aCoolForExpireDefaultRuleResolvesWithoutInheritedLowQpsFields() {

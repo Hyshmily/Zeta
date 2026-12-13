@@ -41,7 +41,7 @@ import org.junit.jupiter.api.Test;
 @DisplayName("worker batch fold")
 class WorkerListenerBatchFoldTest {
 
-  private static final String KEY = "users\u0000u-1";
+  private static final String KEY = "users:u-1";
   private static final String NODE = "worker-1";
 
   private static WorkerDecision decision(long version, boolean hot) {
@@ -86,8 +86,10 @@ class WorkerListenerBatchFoldTest {
    * same decision.
    */
   private static void dispatch(WorkerListener listener, List<WorkerDecision> batch) throws Exception {
-    Constructor<?> task = Class.forName(WorkerListener.class.getName() + "$LiveDecision")
-      .getDeclaredConstructor(WorkerDecision.class, boolean.class);
+    Constructor<?> task = Class.forName(WorkerListener.class.getName() + "$LiveDecision").getDeclaredConstructor(
+      WorkerDecision.class,
+      boolean.class
+    );
     task.setAccessible(true);
     List<Object> decisions = new ArrayList<>(batch.size());
     for (WorkerDecision decision : batch) {
@@ -170,12 +172,12 @@ class WorkerListenerBatchFoldTest {
     List<String> events = new ArrayList<>();
     HotKeyListener observer = new HotKeyListener() {
       @Override
-      public void onHot(WorkerDecision decision, boolean newlyHot) {
-        events.add("HOT:" + decision.stamp().decisionEpoch());
+      public void onHot(HeatLease lease, boolean newlyHot, boolean fromSnapshot) {
+        events.add("HOT:" + lease.stamp().decisionEpoch());
       }
 
       @Override
-      public void onCool(HeatLease lease, HeatLease.EndReason reason) {
+      public void onCool(HeatLease lease, HeatLease.EndReason reason, boolean fromSnapshot) {
         events.add("COOL:" + lease.stamp().decisionEpoch() + ":" + reason);
       }
     };

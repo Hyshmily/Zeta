@@ -339,12 +339,7 @@ class WaveCounterKthShortcutTest {
     Object pass = newPass();
     passIntField(pass, "floor", floor);
     passIntField(pass, "threshold", floor); // promote() pre-sets threshold = floor
-    Method sweep = WaveCounter.class.getDeclaredMethod(
-      "sweepHistogram",
-      TideSnapshot.class,
-      passType(),
-      long.class
-    );
+    Method sweep = WaveCounter.class.getDeclaredMethod("sweepHistogram", TideSnapshot.class, passType(), long.class);
     sweep.setAccessible(true);
     sweep.invoke(c, toSnapshot(snapshot, WINDOW_MS), pass, WINDOW_MS);
     Method estimate = WaveCounter.class.getDeclaredMethod("estimateBoundary", passType());
@@ -462,5 +457,4 @@ class WaveCounterKthShortcutTest {
     }
     return new TideSnapshot(keys, values, size, sum, windowMs);
   }
-
 }
