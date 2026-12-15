@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.cache.cachesupport.loader;
 import java.util.Objects;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -220,6 +221,55 @@ public interface CacheLoader<K, V> {
     // factory shape means one place where the three seams are wired, and a caller that supplies no
     // admission rule holds no nullable field.
     return reloading(load, reload, (key, value) -> true);
+  }
+
+  /**
+   * Adapts a key-free {@link Supplier} to the loader SPI: {@code load} and {@code reload} both invoke
+   * {@code supplier.get()}, and {@code isCacheable} keeps its default ({@code true}).
+   *
+   * <p><b>When to use it.</b> A caller that already closed over its lookup argument — a controller
+   * with an {@code id} in hand, a {@code Zeta.refresh} call, or a {@code HotKeyHandler} whose key is
+   * the one it is handling — has a zero-argument value source, not a key-to-value function. The
+   * facade's {@code Supplier} overloads ({@code get(key, reader)}, {@code refresh(key, reader)},
+   * {@code warm().prewarm(key, supplier)}, {@code warm().renew(key, supplier)} and the matching
+   * {@code HotKeyContext} methods) produce the same semantics through this adapter, so writing one
+   * or the other lands on the same engine path, the same admission rule and the same
+   * background-refresh seam. The foreground read path builds the adapter lazily on a miss or soft
+   * refresh, so a plain hit stays allocation-free.
+   *
+   * <p><b>What it does not do.</b> The key passed to {@code load} or {@code reload} is ignored: the
+   * supplier is already bound to one value. A source that needs the key, a per-key admission verdict
+   * or a separate background-reload seam should implement {@link CacheLoader} directly or use
+   * {@link #admitting} / {@link #reloading}.
+   *
+   * <p>Returning {@code null} from the supplier means "no value": nothing is stored and the next
+   * read invokes the supplier again, exactly as a {@code null} from any loader.
+   *
+   * <pre>{@code
+   * // Equivalent forms — the supplier overloads simply call this factory:
+   * User user = zeta.get("users:42", () -> repo.findById(42L));
+   * User same = zeta.get("users:42", CacheLoader.supplying(() -> repo.findById(42L)));
+   *
+   * // Reusable loader bound to one lookup argument, with an explicit TTL policy:
+   * CacheLoader<String, User> byId = CacheLoader.supplying(() -> repo.findById(42L));
+   * zeta.get("users:42", byId, GetPolicy.ofTtl(Duration.ofMinutes(5)));
+   * zeta.refresh("users:42", byId, true);
+   * }</pre>
+   *
+   * @param supplier the value source, invoked with no argument; may return {@code null}
+   * @param <K>      the key type (ignored by the returned loader)
+   * @param <V>      the value type
+   * @return a loader whose {@code load} and {@code reload} delegate to {@code supplier}
+   * @throws NullPointerException when {@code supplier} is {@code null}
+   */
+  static <K, V> CacheLoader<K, V> supplying(Supplier<? extends @Nullable V> supplier) {
+    Objects.requireNonNull(supplier, "supplier");
+    return new CacheLoader<>() {
+      @Override
+      public @Nullable V load(K key) {
+        return supplier.get();
+      }
+    };
   }
 
   /**

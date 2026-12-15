@@ -123,6 +123,12 @@ public class HotKeyEndpoint {
     detection.put("rulesHash", snapshot.hash());
     info.put("detection", detection);
 
+    Map<String, Object> table = new LinkedHashMap<>();
+    table.put("activeWindows", detector.activeWindows());
+    table.put("rejectedNewKeys", detector.rejectedNewKeys());
+    table.put("capacityEvictions", detector.capacityEvictions());
+    info.put("detector", table);
+
     Map<String, Object> hot = new LinkedHashMap<>();
     hot.put("active", registry.size());
     hot.put("rejected", registry.rejected());

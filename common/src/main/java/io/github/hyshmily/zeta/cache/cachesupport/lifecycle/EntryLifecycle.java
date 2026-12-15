@@ -84,6 +84,35 @@ public class EntryLifecycle {
   }
 
   /**
+   * Removes an entry this call just stored when a clear or invalidation recorded its watermark
+   * between the write's guard and its insert.
+   *
+   * <p><b>Why the guard alone is not enough.</b> A write path reads the watermark inside the bin
+   * lock, but {@link #recordClear}/{@link #recordPrefixClear} publish the watermark <em>before</em>
+   * the sweep walks the table, and that walk is a weakly consistent {@code entrySet} traversal: a
+   * write that passed its guard one instant earlier can land in a bin the sweep has already passed,
+   * so the sweep never visits it. No read path re-checks the watermark (that check belongs to the
+   * write path, where it costs one comparison instead of one per read), so without this the entry
+   * would be served as a hit for its whole hard lifetime — a cleared value resurrected by a race.
+   *
+   * <p>Every write path that can race a clear (the foreground/prewarm read commit, a write, and a
+   * background refresh settlement) calls this after its write. The removal is conditional on the
+   * exact instance the caller stored, so it can never delete a newer write that landed meanwhile.
+   *
+   * @param key    the written key
+   * @param stored the entry the caller stored
+   * @return {@code true} when the entry was discarded because a watermark already covered it
+   */
+  public boolean discardIfCleared(String key, CacheEntry stored) {
+    if (!staleAgainstInvalidation(key, stored.getDataVersion())) {
+      return false;
+    }
+    caffeineCache.asMap().remove(key, stored);
+    log.debug("Discarded a write already covered by a clear/invalidation watermark: key={}", key);
+    return true;
+  }
+
+  /**
    * Judges hard expiry and removes the supplied snapshot only when it is still the resident.
    *
    * <p>A concurrent replacement is returned live: its expiry is not this caller's judgment, so the
@@ -259,40 +288,36 @@ public class EntryLifecycle {
    * @return {@code true} when this call recorded an advancing watermark
    */
   public boolean recordPrefixClear(String prefix, long clearStamp) {
-    ClearWatermarks snapshot = watermarks;
-    if (clearStamp <= snapshot.sweptTableStamp() || snapshot.coversSwept(prefix, clearStamp)) {
-      return false;
-    }
-    return recordPrefixClears(Map.of(prefix, clearStamp));
-  }
-
-  /**
-   * Batch form of {@link #recordPrefixClear(String, long)}: applies every prefix as one immutable
-   * snapshot swap, so a reader never observes a half-applied clear and {@link #MAX_PREFIX_WATERMARKS}
-   * is enforced at most once per batch.
-   *
-   * <p>Merging filters in both directions: an incoming prefix a wider recorded prefix (or the
-   * table-wide stamp) already covers is dropped, and a recorded narrower prefix the incoming wider
-   * one covers is removed. A batch that advances nothing changes no snapshot and answers
-   * {@code false}.
-   *
-   * @param clears map from key prefix to clear stamp
-   * @return {@code true} when at least one watermark was recorded or advanced
-   */
-  public boolean recordPrefixClears(Map<String, Long> clears) {
-    if (clears.isEmpty()) {
-      return false;
-    }
     synchronized (watermarkLock) {
       ClearWatermarks snapshot = watermarks;
       long sweptTableStamp = snapshot.sweptTableStamp();
-      Map<String, PrefixMark> previous = snapshot.prefixes();
-      Map<String, PrefixMark> updated = new HashMap<>(previous);
-      boolean changed = updated.values().removeIf(mark -> mark.stamp() <= sweptTableStamp);
-      changed |= mergePrefixClears(updated, clears, sweptTableStamp);
-      if (!changed) {
+      if (clearStamp <= sweptTableStamp) {
         return false;
       }
+      Map<String, PrefixMark> previous = snapshot.prefixes();
+      PrefixMark existing = previous.get(prefix);
+      if (existing != null && existing.stamp() >= clearStamp) {
+        return false;
+      }
+      if (isCoveredByWider(previous, prefix, clearStamp, PrefixMark::stamp)) {
+        return false;
+      }
+      Map<String, PrefixMark> updated = new HashMap<>(previous);
+      // The advancing clear subsumes every narrower prefix at or below its stamp: keeping one would
+      // spend a slot on a prefix no write can match before this wider one, and make every later
+      // write walk it first.
+      updated
+        .entrySet()
+        .removeIf(
+          recorded ->
+            !recorded.getKey().equals(prefix) &&
+            recorded.getValue().stamp() <= clearStamp &&
+            recorded.getKey().startsWith(prefix)
+        );
+      // The arrival time, not the stamp's own wall-clock timestamp, is what ages a watermark out: a
+      // peer whose clock lags by more than the tombstone window would otherwise arrive already
+      // "expired" and lose a clear that in-flight reads still have to honour.
+      updated.put(prefix, new PrefixMark(clearStamp, TimeSource.monotonicMillis()));
 
       if (updated.size() > MAX_PREFIX_WATERMARKS) {
         pruneExpiredPrefixes(updated);
@@ -308,7 +333,6 @@ public class EntryLifecycle {
           return true;
         }
       }
-
       watermarks = snapshot.withPrefixes(updated);
       return true;
     }
@@ -350,61 +374,6 @@ public class EntryLifecycle {
    */
   public CacheEntry writeValue(Object value, long version, long hardTtlMs, long softTtlMs) {
     return newEntry().value(value).version(version).ttl(hardTtlMs, softTtlMs).build();
-  }
-
-  /**
-   * Merges incoming prefix clear stamps into {@code target}, ignoring blank prefixes, stamps
-   * already covered by {@code tableWatermark} or by a wider prefix, and non-advancing stamps.
-   *
-   * <p>Subsumption is applied in both directions, because a watermark table that keeps a narrow
-   * entry the same clear already covered spends one of {@link #MAX_PREFIX_WATERMARKS} slots for
-   * nothing and makes every later write walk a prefix that can never match first: an incoming wider
-   * prefix removes the narrower recorded entries it covers, and an incoming prefix a wider recorded
-   * or incoming prefix already covers is dropped instead of recorded.
-   *
-   * @param target         the mutable prefix map being updated
-   * @param clears         the incoming batch of prefix clears (non-null keys and values)
-   * @param tableWatermark the current table-wide clear watermark
-   * @return {@code true} if at least one entry in {@code target} was inserted, advanced or removed
-   */
-  private static boolean mergePrefixClears(
-    Map<String, PrefixMark> target,
-    Map<String, Long> clears,
-    long tableWatermark
-  ) {
-    boolean changed = false;
-    long recordedAtMonoMs = TimeSource.monotonicMillis();
-    for (Map.Entry<String, Long> clear : clears.entrySet()) {
-      String prefix = clear.getKey();
-      long clearStamp = clear.getValue();
-      if (clearStamp <= tableWatermark) {
-        continue;
-      }
-      PrefixMark existing = target.get(prefix);
-      if (existing != null && existing.stamp() >= clearStamp) {
-        continue;
-      }
-      if (
-        isCoveredByWider(target, prefix, clearStamp, PrefixMark::stamp) ||
-        isCoveredByWider(clears, prefix, clearStamp, Long::longValue)
-      ) {
-        continue;
-      }
-      changed |= target
-        .entrySet()
-        .removeIf(
-          recorded ->
-            !recorded.getKey().equals(prefix) &&
-            recorded.getValue().stamp() <= clearStamp &&
-            recorded.getKey().startsWith(prefix)
-        );
-      // The arrival time, not the stamp's own wall-clock timestamp, is what ages a watermark out: a
-      // peer whose clock lags by more than the tombstone window would otherwise arrive already
-      // "expired" and lose a clear that in-flight reads still have to honour.
-      target.put(prefix, new PrefixMark(clearStamp, recordedAtMonoMs));
-      changed = true;
-    }
-    return changed;
   }
 
   /**

@@ -123,11 +123,12 @@ public final class HotSnapshotPublisher {
       FRAME_HEADER_BYTES + (long) ByteWriter.utf8Length(appName) + ByteWriter.utf8Length(identity.nodeId());
     this.chunkBudget = Math.min(CHUNK_BYTES, maxInboundMessageBytes) - headerBytes;
     if (chunkBudget <= 0L) {
-      log.warn(
-        "zeta.transport.max-inbound-message-bytes ({}) does not leave room for a HOT snapshot header ({} bytes); " +
-          "every snapshot frame will exceed the transport limit and be refused",
-        maxInboundMessageBytes,
-        headerBytes
+      throw new IllegalArgumentException(
+        "zeta.transport.max-inbound-message-bytes (" +
+          maxInboundMessageBytes +
+          ") does not leave room for a HOT snapshot header (" +
+          headerBytes +
+          " bytes)"
       );
     }
   }

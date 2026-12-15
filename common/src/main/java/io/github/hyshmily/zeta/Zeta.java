@@ -363,23 +363,40 @@ public interface Zeta {
    *                 {@link GetPolicy#defaults()})
    * @param <V>      the value type
    * @return the cached or loaded value; {@code null} = miss
-   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @throws ZetaModeException        when no cache is available (Worker-only mode)
+   * @throws NullPointerException     when {@code loader} or {@code options}-carried callbacks are
+   *                                  {@code null}
+   * @throws IllegalArgumentException when {@code cacheKey} is null or blank
    */
   <V> @Nullable V get(String cacheKey, CacheLoader<String, V> loader, @Nullable GetPolicy options);
 
   /**
-   * One-off get with a plain reader — the convenience form with
-   * {@code isCacheable} always true (everything non-null is cached). To
-   * serve-but-not-store specific values, pass a full
-   * {@link CacheLoader} with {@code isCacheable} instead.
+   * One-off get with a plain reader — the convenience form of
+   * {@link #get(String, CacheLoader, GetPolicy)} for a value source that does not need the key.
+   *
+   * <p>It has the same semantics as
+   * {@code get(cacheKey, CacheLoader.supplying(reader), options)}:
+   * {@code isCacheable} is always {@code true} (everything non-{@code null} is cached), and a
+   * background soft refresh re-invokes the same reader. The engine adapts the supplier lazily on a
+   * miss or soft refresh, so a plain hit allocates neither an adapter nor a read context. To
+   * serve-but-not-store specific values, pass a full {@link CacheLoader} with
+   * {@code isCacheable}; to supply a value using the key, use
+   * {@link #get(String, CacheLoader, GetPolicy)} (or {@link CacheLoader#supplying} when the closure
+   * already holds the key).
+   *
+   * <pre>{@code
+   * User user = zeta.get("users:42", () -> repo.findById(42L), GetPolicy.ofTtl(Duration.ofMinutes(5)));
+   * }</pre>
    *
    * @param cacheKey the key to retrieve
-   * @param reader   the value supplier for cache misses
+   * @param reader   the zero-argument value supplier for cache misses and background refreshes
    * @param options  the per-invocation read options ({@code null} =
    *                 {@link GetPolicy#defaults()})
    * @param <V>      the value type
    * @return the cached or loaded value; {@code null} = miss
-   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @throws ZetaModeException        when no cache is available (Worker-only mode)
+   * @throws NullPointerException     when {@code reader} is {@code null}
+   * @throws IllegalArgumentException when {@code cacheKey} is null or blank
    */
   <V> @Nullable V get(String cacheKey, Supplier<V> reader, @Nullable GetPolicy options);
 
@@ -755,25 +772,17 @@ public interface Zeta {
   }
 
   /**
-   * Reload the given key from the source and apply it through the write-through
-   * guard: the version is allocated <i>before</i> the load, then the loaded
-   * value is applied with a fire-and-forget broadcast when {@code sync} is set.
+   * Reload the given key from a zero-argument value source and apply it under the value-only
+   * contract of {@link #refresh(String, CacheLoader, boolean)}.
    *
-   * <p><b>Value-only renewal.</b> A resident entry keeps its declared hard and soft TTL durations
-   * (heat never alters entry TTLs). Only an absent or hard-expired key is rebuilt under its
-   * pattern's declared {@code TtlContract} (falling back to the global default TTLs when none is
-   * declared). Changing a TTL is a {@code put} (or invalidate + get), never a refresh.
-   *
-   * <p><b>Ordering note:</b> the version is allocated before the load, so a
-   * concurrent synced {@code put} landing during the load holds the newer
-   * version and this refresh's stale apply is skipped instead of regressing
-   * it; the skipped value is not broadcast either. A {@code null} loader result
-   * <b>skips the refresh</b>: the current entry stays — a refresh that learned
-   * nothing must not evict the value it was asked to renew.
+   * <p>It is the supplier-shaped form of {@link #refresh(String, CacheLoader, boolean)}:
+   * {@code isCacheable} is always {@code true} (every non-{@code null} result is stored) and the
+   * background refresh seam is the same supplier. Pass a {@link CacheLoader} when the refresh needs
+   * a per-key admission rule or a background distinct from the foreground load.
    *
    * @param cacheKey the key to refresh
-   * @param reader   the value supplier, run on the caller thread (or the
-   *                 after-commit thread inside a transaction)
+   * @param reader   the zero-argument value supplier, run on the caller thread (or the after-commit
+   *                 thread inside a transaction)
    * @param sync     whether to broadcast a REFRESH hint so peers reload the key
    * @param <V>      the value type
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
@@ -784,15 +793,34 @@ public interface Zeta {
 
   /**
    * Reload the given key through {@link CacheLoader#reload} and apply it under
-   * the same value-only contract as {@link #refresh(String, Supplier, boolean)}.
-   * The loader's {@link CacheLoader#isCacheable admission} is honored: a
-   * declined value (like a {@code null} reload) skips the apply and leaves the
-   * resident entry untouched.
+   * the value-only contract below. The loader's
+   * {@link CacheLoader#isCacheable admission} is honored: a declined value
+   * (like a {@code null} reload) skips the apply and leaves the resident entry
+   * untouched.
+   *
+   * <p><b>Value-only renewal.</b> A resident entry keeps its declared hard and soft TTL durations
+   * (heat never alters entry TTLs). Only an absent or hard-expired key is rebuilt under its
+   * pattern's declared {@code TtlContract} (falling back to the global default TTLs when none is
+   * declared). Changing a TTL is a {@code put} (or invalidate + get), never a refresh.
+   *
+   * <p><b>Ordering note:</b> the version is allocated before the load, so a concurrent synced
+   * {@code put} landing during the load holds the newer version and this refresh's stale apply is
+   * skipped instead of regressing it; the skipped value is not broadcast either. A {@code null}
+   * loader result <b>skips the refresh</b>: the current entry stays — a refresh that learned nothing
+   * must not evict the value it was asked to renew.
    *
    * <p>{@code reload}, not {@code load}, is the refresh seam: a refresh can run
    * on an after-commit or caller-owned scheduler thread where the original
    * call's transaction, security context and MDC are gone. Pass a
-   * {@link Supplier} when the load needs the caller's context.
+   * {@link Supplier} (or {@link CacheLoader#supplying}) when the load needs the caller's context.
+   *
+   * <pre>{@code
+   * CacheLoader<String, User> loader = CacheLoader.reloading(
+   *     key -> repo.findInTx(key),
+   *     repo::findReadOnly
+   * );
+   * zeta.refresh("users:42", loader, true); // reloads via reload(), broadcasts REFRESH
+   * }</pre>
    *
    * @param cacheKey the key to refresh
    * @param loader   the loader whose {@code reload} produces the value
@@ -1047,7 +1075,9 @@ public interface Zeta {
 
     /**
      * Key-free form of {@link #prewarm(String, CacheLoader)} for a caller that already captured the
-     * lookup argument in a closure.
+     * lookup argument in a closure. Equivalent to
+     * {@code prewarm(cacheKey, CacheLoader.supplying(loader))}: the supplier is invoked with no
+     * argument and every non-{@code null} result is admitted.
      *
      * @param cacheKey the business key to warm
      * @param loader   the background value supplier
@@ -1056,8 +1086,7 @@ public interface Zeta {
      * @throws NullPointerException     when {@code loader} is {@code null}
      */
     default CompletionStage<WarmOutcome> prewarm(String cacheKey, Supplier<?> loader) {
-      Objects.requireNonNull(loader, "loader must not be null");
-      return prewarm(cacheKey, ignored -> loader.get());
+      return prewarm(cacheKey, CacheLoader.supplying(loader));
     }
 
     /**
@@ -1080,7 +1109,8 @@ public interface Zeta {
     );
 
     /**
-     * Key-free form of {@link #prewarm(String, CacheLoader, Duration, Duration)}.
+     * Key-free form of {@link #prewarm(String, CacheLoader, Duration, Duration)}. Equivalent to
+     * {@code prewarm(cacheKey, CacheLoader.supplying(loader), hardTtl, softTtl)}.
      *
      * @param cacheKey the business key to warm
      * @param loader   the background value supplier
@@ -1096,8 +1126,7 @@ public interface Zeta {
       Duration hardTtl,
       @Nullable Duration softTtl
     ) {
-      Objects.requireNonNull(loader, "loader must not be null");
-      return prewarm(cacheKey, ignored -> loader.get(), hardTtl, softTtl);
+      return prewarm(cacheKey, CacheLoader.supplying(loader), hardTtl, softTtl);
     }
 
     /**
@@ -1191,7 +1220,8 @@ public interface Zeta {
     CompletionStage<WarmOutcome> renew(String cacheKey, CacheLoader<String, ?> loader);
 
     /**
-     * Key-free form of {@link #renew(String, CacheLoader)}.
+     * Key-free form of {@link #renew(String, CacheLoader)}. Equivalent to
+     * {@code renew(cacheKey, CacheLoader.supplying(loader))}.
      *
      * @param cacheKey the business key to renew
      * @param loader   the background value supplier
@@ -1200,8 +1230,7 @@ public interface Zeta {
      * @throws NullPointerException     when {@code loader} is {@code null}
      */
     default CompletionStage<WarmOutcome> renew(String cacheKey, Supplier<?> loader) {
-      Objects.requireNonNull(loader, "loader must not be null");
-      return renew(cacheKey, ignored -> loader.get());
+      return renew(cacheKey, CacheLoader.supplying(loader));
     }
 
     /**

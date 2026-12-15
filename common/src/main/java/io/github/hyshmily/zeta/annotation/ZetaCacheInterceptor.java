@@ -122,7 +122,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * @throws Throwable any exception thrown by the target method or validation layer
    */
   @Override
-  @SuppressWarnings("all")
   public @Nullable Object invoke(@NonNull MethodInvocation invocation) throws Throwable {
     Method method = invocation.getMethod();
     if (method.getDeclaringClass() == Object.class) {
@@ -135,26 +134,20 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       if (declaring.isInterface() && invocation instanceof ProxyMethodInvocation pm) {
         Object proxy = pm.getProxy();
         Class<?> proxyClass = proxy.getClass();
-        // A repository proxy's target implements the parent interface, not the child that carries
-        // the verb, so only the proxy exposes the annotated view. The same holds when the proxy
-        // exposes a child view that overrides the declaring interface's method: the receiver's body
-        // implements only the parent, its table answers the parent's plan, and the override would be
-        // ignored. Every other JDK proxy delegates to a body that already implements the view:
-        // scanning the generated class there would resolve the interface without the implementation
-        // and fail at runtime.
+        // A repository proxy's body implements the parent interface, not the child that carries the
+        // verb, so only the proxy exposes the annotated view. The test is whether the receiver
+        // implements the most specific view — not whether the proxy exposes a more specific one than
+        // the method's declaring interface: an ordinary service implementation behind a JDK proxy
+        // implements every view of its chain, so it belongs on the table below even when the method
+        // was declared further up the chain. Scanning the generated proxy class there would miss the
+        // implementation's own annotation and hand the refresh the proxy instead of the body.
         if (Proxy.isProxyClass(proxyClass)) {
           Class<?> specificView = ProxySupport.mostSpecificInterface(proxyClass.getInterfaces(), declaring);
-          boolean overriddenView = specificView != null && specificView != declaring;
-          if (overriddenView || !declaring.isInstance(target)) {
+          Class<?> effectiveView = specificView != null ? specificView : declaring;
+          if (!effectiveView.isInstance(target)) {
             CachePlan plan = resolver.lookupPlanForMethod(method, proxyClass);
             if (plan != null) {
-              return dispatch(
-                invocation,
-                plan,
-                proxy,
-                specificView != null ? specificView : declaring,
-                arguments(invocation)
-              );
+              return dispatch(invocation, plan, proxy, effectiveView, arguments(invocation));
             }
           }
         }
@@ -203,7 +196,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * Returns the invocation arguments, substituting the shared empty array when the invocation
    * reports none.
    */
-  @SuppressWarnings("all")
   private static Object[] arguments(MethodInvocation invocation) {
     Object[] args = invocation.getArguments();
     return args != null ? args : ParameterBindings.EMPTY_ARGS;
@@ -398,9 +390,12 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
     Object returned = invocation.proceed();
     Object value = plan.unwrapResult(returned);
-    ZetaEvaluationContext post = plan.needsPostContext()
-      ? postContext(plan, postBase, target, targetClass, postArgs, value)
-      : null;
+    // A null result writes nothing, so the post-body context is only worth building for a value to
+    // store or for removals that still have to run after this method returned.
+    ZetaEvaluationContext post =
+      plan.needsPostContext() && (value != null || plan.hasPostPhaseInvalidations())
+        ? postContext(plan, postBase, target, targetClass, postArgs, value)
+        : null;
     RuntimeException failure = null;
     try {
       store(plan, keyPlan, key, value, postArgs, post);
@@ -722,32 +717,82 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * Bypass token pairing a proxied target with the read plan being refreshed, held by the thread
    * executing the refresh.
    *
-   * @param proxy the proxy instance being invoked reflectively
-   * @param plan  the read plan whose cache advice should be skipped
+   * <p>The token is scoped to one target <em>instance</em>: the deepest singleton target behind the
+   * proxied receiver, resolved once here. Matching on the target class instead would make every
+   * repository proxy (whose ultimate target class is always {@code SimpleJpaRepository}) and every
+   * same-class bean candidate for another bean's token, so a co-located advice that reads a sibling
+   * bean before this interceptor runs would consume the bypass meant for the original call.
    */
-  private record RefreshBypass(Object proxy, CachePlan plan) {
+  private static final class RefreshBypass {
+
+    private final Object proxy;
+    private final CachePlan plan;
+    private final @Nullable Object singletonTarget;
+
+    RefreshBypass(Object proxy, CachePlan plan) {
+      this.proxy = proxy;
+      this.plan = plan;
+      this.singletonTarget = deepestSingletonTarget(proxy);
+    }
+
     /**
-     * Checks whether this bypass token matches the given proxy identity and cache plan.
+     * Checks whether this bypass token describes the given proxied receiver and cache plan.
      *
      * @param candidate the intercepted proxy instance
      * @param current   the plan resolved for the intercepted call
-     * @return {@code true} if both proxy identity and plan match
+     * @return {@code true} if the receiver is this token's target and the plan matches
      */
     boolean matches(@Nullable Object candidate, CachePlan current) {
-      if (candidate == null) {
+      if (candidate == null || !sameTarget(candidate)) {
         return false;
       }
-      // Identity alone is not enough: an outer RefreshScope-style proxy delegates to the inner AOP
-      // proxy, so the re-entrant call arrives with the outer instance while this token holds the
-      // inner one. Both expose the same ultimate target, and that is the receiver the refresh is
-      // rewriting — keying on it keeps the bypass from letting the re-entrant read hit the stale
-      // entry the refresh is meant to replace.
-      Class<?> candidateTarget = AopProxyUtils.ultimateTargetClass(candidate);
-      boolean sameTarget = candidate == proxy || candidateTarget == AopProxyUtils.ultimateTargetClass(proxy);
       return (
-        sameTarget && (plan == current || PlanResolver.sameMethod(plan.specific(), current.specific(), candidateTarget))
+        plan == current ||
+        PlanResolver.sameMethod(plan.specific(), current.specific(), AopProxyUtils.ultimateTargetClass(candidate))
       );
     }
+
+    /**
+     * Whether {@code candidate} reaches the same target instance this token was armed for.
+     *
+     * <p>Identity alone is not enough on the proxy side: an outer RefreshScope-style proxy delegates
+     * to the inner AOP proxy, so the re-entrant call arrives with the outer instance while this token
+     * holds the inner one. Both must therefore resolve to one singleton target. A dynamic target
+     * source (RefreshScope replaces the target on refresh) has no instance identity to compare, so
+     * only that case falls back to the target class.
+     *
+     * @param candidate the intercepted proxy instance
+     * @return {@code true} if this token may bypass the call
+     */
+    private boolean sameTarget(Object candidate) {
+      if (candidate == proxy) {
+        return true;
+      }
+      Object candidateTarget = deepestSingletonTarget(candidate);
+      if (singletonTarget != null && candidateTarget != null) {
+        return singletonTarget == candidateTarget;
+      }
+      return AopProxyUtils.ultimateTargetClass(candidate) == AopProxyUtils.ultimateTargetClass(proxy);
+    }
+  }
+
+  /**
+   * Resolves the deepest target reachable through singleton target sources.
+   *
+   * @param candidate the object to unwrap
+   * @return the innermost singleton target (possibly {@code candidate} itself), or {@code null} when
+   *         a layer exposes a dynamic target source
+   */
+  private static @Nullable Object deepestSingletonTarget(Object candidate) {
+    Object current = candidate;
+    while (current instanceof Advised advised) {
+      Object target = AopProxyUtils.getSingletonTarget(advised);
+      if (target == null || target == current) {
+        return null;
+      }
+      current = target;
+    }
+    return current;
   }
 
   /**
@@ -788,7 +833,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     private final @Nullable Object target;
     private Object[] args;
     private @Nullable MethodInvocation chain;
-    private @Nullable Thread invocationThread;
+    private volatile @Nullable Thread invocationThread;
     private @Nullable ZetaEvaluationContext foregroundContext;
     private volatile PlanResolver.@Nullable InvocableMethod invocable;
 

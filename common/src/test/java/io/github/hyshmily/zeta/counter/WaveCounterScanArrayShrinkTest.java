@@ -57,17 +57,15 @@ class WaveCounterScanArrayShrinkTest {
   void spike_thenQuiet_shrinksToFloor_andRegrowsExact() throws Exception {
     Map<String, Long> spike = flatSnapshot(20_000, 25);
 
-    // tide A: the reference path (no seed) — grows the packed pair, the
-    // candidate view, the selection buffer and the split array; the
-    // boundary is exact
+    // tide A: the reference path (no seed) — grows the candidate view, the
+    // selection buffer and the split pair; the boundary is exact
     setLastKth(counter, -1);
     Object a = runPass(counter, spike, FLOOR);
     assertThat(passLong(a, "boundary")).isEqualTo(25);
-    assertThat(length("allValues")).isEqualTo(32_768); // pow2 growth of 20000
-    assertThat(length("allHashes")).isEqualTo(32_768);
-    assertThat(length("candidateIdx")).isEqualTo(32_768);
+    assertThat(length("candidateIdx")).isEqualTo(32_768); // pow2 growth of 20000
     assertThat(length("selectValues")).isEqualTo(20_000); // exact need
     assertThat(length("splitIdx")).isEqualTo(20_000);
+    assertThat(length("splitHashes")).isEqualTo(20_000);
 
     // tide B: the shortcut collects the whole snapshot and overflows
     setLastKth(counter, 25);
@@ -87,7 +85,6 @@ class WaveCounterScanArrayShrinkTest {
     setLastKth(counter, -1);
     Object d = runPass(counter, spike, FLOOR);
     assertThat(passLong(d, "boundary")).isEqualTo(25);
-    assertThat(length("allValues")).isEqualTo(32_768);
     assertThat(length("candidateIdx")).isEqualTo(32_768);
   }
 
@@ -102,16 +99,14 @@ class WaveCounterScanArrayShrinkTest {
     setLastKth(counter, -1);
     Object first = runPass(counter, flatSnapshot(8192, 25), FLOOR);
     assertThat(passLong(first, "boundary")).isEqualTo(25);
-    assertThat(length("allValues")).isEqualTo(8192);
     assertThat(length("candidateIdx")).isEqualTo(8192);
 
     // 8192 < 4 x 4096: inside the band — no shrink, no growth
     setLastKth(counter, -1);
     Object second = runPass(counter, flatSnapshot(4096, 25), FLOOR);
     assertThat(passLong(second, "boundary")).isEqualTo(25);
-    assertThat(length("allValues")).isEqualTo(8192);
-    assertThat(length("allHashes")).isEqualTo(8192);
     assertThat(length("candidateIdx")).isEqualTo(8192);
+    assertThat(length("splitHashes")).isEqualTo(8192);
     assertThat(length("aboveKthIdx")).isEqualTo(INITIAL); // no seed: never touched
     assertThat(length("splitIdx")).isEqualTo(8192);
     assertThat(length("selectValues")).isEqualTo(8192);
@@ -138,11 +133,10 @@ class WaveCounterScanArrayShrinkTest {
   }
 
   private void assertAllAtInitial() throws Exception {
-    assertThat(length("allValues")).isEqualTo(INITIAL);
-    assertThat(length("allHashes")).isEqualTo(INITIAL);
     assertThat(length("candidateIdx")).isEqualTo(INITIAL);
     assertThat(length("aboveKthIdx")).isEqualTo(INITIAL);
     assertThat(length("splitIdx")).isEqualTo(INITIAL);
+    assertThat(length("splitHashes")).isEqualTo(INITIAL);
     assertThat(length("selectValues")).isEqualTo(INITIAL);
   }
 
@@ -177,19 +171,20 @@ class WaveCounterScanArrayShrinkTest {
   }
 
   /** Mirrors {@code promote()}: sweep (with the shrink pass) -> estimate -> select. */
-  private static Object runPass(WaveCounter c, Map<String, Long> snapshot, int floor) throws Exception {
+  private static Object runPass(WaveCounter c, Map<String, Long> counts, int floor) throws Exception {
     Object pass = newPass();
     passIntField(pass, "floor", floor);
     passIntField(pass, "threshold", floor); // promote() pre-sets threshold = floor
+    TideSnapshot snapshot = toSnapshot(counts, WINDOW_MS);
     Method sweep = WaveCounter.class.getDeclaredMethod("sweepHistogram", TideSnapshot.class, passType(), long.class);
     sweep.setAccessible(true);
-    sweep.invoke(c, toSnapshot(snapshot, WINDOW_MS), pass, WINDOW_MS);
+    sweep.invoke(c, snapshot, pass, WINDOW_MS);
     Method estimate = WaveCounter.class.getDeclaredMethod("estimateBoundary", passType());
     estimate.setAccessible(true);
     estimate.invoke(c, pass);
-    Method select = WaveCounter.class.getDeclaredMethod("selectBoundary", passType(), long.class);
+    Method select = WaveCounter.class.getDeclaredMethod("selectBoundary", passType(), TideSnapshot.class, long.class);
     select.setAccessible(true);
-    select.invoke(c, pass, WINDOW_MS);
+    select.invoke(c, pass, snapshot, WINDOW_MS);
     return pass;
   }
 

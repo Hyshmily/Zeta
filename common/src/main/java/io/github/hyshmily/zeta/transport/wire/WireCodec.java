@@ -70,20 +70,28 @@ public final class WireCodec {
    */
   public static WireFrame encodeReport(ReportMessage message) {
     int size = message.size();
-    ByteWriter writer = new ByteWriter(24 + message.appName().length() + size * 16);
+    String[] keys = message.keys();
+    long[] counts = message.counts();
+    int capacity =
+      1 +
+      ByteWriter.encodedStringSize(message.appName()) +
+      Long.BYTES * 3 +
+      ByteWriter.varIntSize(size);
+    for (int i = 0; i < size; i++) {
+      capacity += ByteWriter.encodedStringSize(keys[i]) + ByteWriter.varLongSize(counts[i]);
+    }
+    ByteWriter writer = new ByteWriter(capacity);
     writer.writeByte(WireFrame.TAG_REPORT);
     writer.writeString(message.appName());
     writer.writeLong(message.id());
     writer.writeLong(message.timestamp());
     writer.writeLong(message.targetEpoch());
     writer.writeVarInt(size);
-    String[] keys = message.keys();
-    long[] counts = message.counts();
     for (int i = 0; i < size; i++) {
       writer.writeString(keys[i]);
       writer.writeVarLong(counts[i]);
     }
-    return new WireFrame(writer.toByteArray());
+    return new WireFrame(writer.takeBytes());
   }
 
   /**
@@ -169,7 +177,14 @@ public final class WireCodec {
     @Nullable String nodeId,
     @Nullable String appName
   ) {
-    ByteWriter writer = new ByteWriter(40 + cacheKey.length());
+    ByteWriter writer = new ByteWriter(
+      1 +
+        ByteWriter.encodedNullableStringSize(appName) +
+        1 +
+        Long.BYTES * 3 +
+        ByteWriter.encodedNullableStringSize(nodeId) +
+        ByteWriter.encodedStringSize(cacheKey)
+    );
     writer.writeByte(WireFrame.TAG_DECISION);
     writer.writeNullableString(appName);
     writer.writeByte(kind.wireCode());
@@ -178,7 +193,7 @@ public final class WireCodec {
     writer.writeLong(id);
     writer.writeNullableString(nodeId);
     writer.writeString(cacheKey);
-    return new WireFrame(writer.toByteArray());
+    return new WireFrame(writer.takeBytes());
   }
 
   /**
@@ -229,13 +244,18 @@ public final class WireCodec {
    * @return the frame
    */
   public static WireFrame encodeHeartbeat(WorkerHeartbeatMessage message) {
-    ByteWriter writer = new ByteWriter(28 + message.workerId().length());
+    ByteWriter writer = new ByteWriter(
+      1 +
+        ByteWriter.encodedNullableStringSize(message.appName()) +
+        Long.BYTES * 2 +
+        ByteWriter.encodedStringSize(message.workerId())
+    );
     writer.writeByte(WireFrame.TAG_HEARTBEAT);
     writer.writeNullableString(message.appName());
     writer.writeLong(message.id());
     writer.writeLong(message.epoch());
     writer.writeString(message.workerId());
-    return new WireFrame(writer.toByteArray());
+    return new WireFrame(writer.takeBytes());
   }
 
   /**
@@ -269,7 +289,18 @@ public final class WireCodec {
    */
   public static WireFrame encodeHotSnapshot(HotSnapshot snapshot) {
     int size = snapshot.entries().size();
-    ByteWriter writer = new ByteWriter(80 + size * 32);
+    int capacity =
+      1 +
+      ByteWriter.encodedNullableStringSize(snapshot.appName()) +
+      Long.BYTES * 3 +
+      ByteWriter.encodedStringSize(snapshot.workerId()) +
+      ByteWriter.varIntSize(snapshot.chunkIndex()) +
+      1 +
+      ByteWriter.varIntSize(size);
+    for (HotSnapshot.Entry entry : snapshot.entries()) {
+      capacity += ByteWriter.encodedStringSize(entry.key()) + Long.BYTES;
+    }
+    ByteWriter writer = new ByteWriter(capacity);
     writer.writeByte(WireFrame.TAG_HOT_SNAPSHOT);
     writer.writeNullableString(snapshot.appName());
     writer.writeLong(snapshot.snapshotId());
@@ -283,7 +314,7 @@ public final class WireCodec {
       writer.writeString(entry.key());
       writer.writeLong(entry.version());
     }
-    return new WireFrame(writer.toByteArray());
+    return new WireFrame(writer.takeBytes());
   }
 
   /**
@@ -403,13 +434,17 @@ public final class WireCodec {
     long version,
     @Nullable String key
   ) {
-    ByteWriter writer = new ByteWriter(48 + (key == null ? 0 : key.length()));
+    ByteWriter writer = new ByteWriter(
+      syncHeadSize(appName, originInstance, originNodeId) +
+        Long.BYTES +
+        (type == SyncType.INVALIDATE_ALL ? 0 : ByteWriter.encodedStringSize(Objects.requireNonNull(key)))
+    );
     writeSyncHead(writer, appName, originInstance, originNodeId, syncWireCode(type), id);
     writer.writeLong(version);
     if (type != SyncType.INVALIDATE_ALL) {
       writer.writeString(Objects.requireNonNull(key, "key must not be null for " + type));
     }
-    return new WireFrame(writer.toByteArray());
+    return new WireFrame(writer.takeBytes());
   }
 
   /**
@@ -432,14 +467,36 @@ public final class WireCodec {
     long id,
     List<SyncEntry> entries
   ) {
-    ByteWriter writer = new ByteWriter(48 + entries.size() * 28);
+    int capacity =
+      syncHeadSize(appName, originInstance, originNodeId) +
+      ByteWriter.varIntSize(entries.size());
+    for (SyncEntry entry : entries) {
+      capacity += ByteWriter.encodedStringSize(entry.key()) + Long.BYTES;
+    }
+    ByteWriter writer = new ByteWriter(capacity);
     writeSyncHead(writer, appName, originInstance, originNodeId, SYNC_WIRE_INVALIDATE_BATCH, id);
     writer.writeVarInt(entries.size());
     for (SyncEntry entry : entries) {
       writer.writeString(entry.key());
       writer.writeLong(entry.version());
     }
-    return new WireFrame(writer.toByteArray());
+    return new WireFrame(writer.takeBytes());
+  }
+
+  /** Exact byte count of {@link #writeSyncHead}. */
+  private static int syncHeadSize(
+    @Nullable String appName,
+    String originInstance,
+    long originNodeId
+  ) {
+    return (
+      1 +
+      ByteWriter.encodedNullableStringSize(appName) +
+      ByteWriter.encodedNullableStringSize(originInstance) +
+      ByteWriter.varLongSize(originNodeId) +
+      1 +
+      Long.BYTES
+    );
   }
 
   /**

@@ -42,8 +42,8 @@ import org.springframework.beans.factory.DisposableBean;
  * <p><b>Version-ordered merging and deferral.</b> Concurrent records for the same key merge so the
  * strictly newest version always wins. The first record after an idle period schedules one one-shot
  * flush after {@code flushDelayMs}; the window never slides, so a record waits at most that delay.
- * Crossing {@value #MAX_PENDING_ENTRIES} entries expedites the armed flush and refuses further new
- * keys, so a stalled flush cannot grow the buffer without bound.
+ * Reaching {@value #MAX_PENDING_ENTRIES} entries expedites the armed flush, and a further new key is
+ * refused instead of buffered, so a stalled flush cannot grow the buffer without bound.
  *
  * <p><b>Invalidations do not drop.</b> An INVALIDATE-family message whose send executor is saturated
  * is published from the caller's thread instead of being discarded: a lost invalidation leaves
@@ -144,7 +144,7 @@ public class BroadcastBuffer implements DisposableBean {
       return;
     }
 
-    long sizeAfter;
+    boolean immediate;
     swapLock.readLock().lock();
     try {
       if (closed) {
@@ -159,15 +159,15 @@ public class BroadcastBuffer implements DisposableBean {
         cancelInBin(key, version);
         return;
       }
-      // A dropped record reports an over-cap size so the flush is expedited instead of the hint
-      // simply vanishing while the buffer stays full.
-      sizeAfter = accepted ? pendingSizeApprox.get() : MAX_PENDING_ENTRIES + 1L;
+      // A dropped record reports below capacity too: the buffer is full by definition, so the
+      // flush is expedited instead of the hint simply vanishing while the buffer stays full.
+      immediate = !accepted || pendingSizeApprox.get() >= MAX_PENDING_ENTRIES;
     } finally {
       swapLock.readLock().unlock();
     }
 
     try {
-      ensureFlushScheduled(sizeAfter > MAX_PENDING_ENTRIES);
+      ensureFlushScheduled(immediate);
     } catch (RejectedExecutionException ignored) {
       log.debug("Scheduler rejected flush scheduling, flushing synchronously (key={})", key);
       flush();
@@ -355,7 +355,9 @@ public class BroadcastBuffer implements DisposableBean {
   private void cancel(String key, long version) {
     swapLock.readLock().lock();
     try {
-      cancelEntry(key, version);
+      if (!pending.isEmpty()) {
+        cancelEntry(key, version);
+      }
     } finally {
       swapLock.readLock().unlock();
     }
@@ -373,6 +375,9 @@ public class BroadcastBuffer implements DisposableBean {
     }
     swapLock.readLock().lock();
     try {
+      if (pending.isEmpty()) {
+        return;
+      }
       for (SyncEntry entry : entries) {
         cancelEntry(entry.key(), entry.version());
       }
@@ -391,7 +396,9 @@ public class BroadcastBuffer implements DisposableBean {
   private void cancelMatching(@Nullable String prefix, long clearStamp) {
     swapLock.readLock().lock();
     try {
-      cancelWhere(prefix, clearStamp);
+      if (!pending.isEmpty()) {
+        cancelWhere(prefix, clearStamp);
+      }
     } finally {
       swapLock.readLock().unlock();
     }
@@ -558,20 +565,8 @@ public class BroadcastBuffer implements DisposableBean {
     if (async && executor != null) {
       submitSendChunks(toFlush, executor);
     } else {
-      send(detach(toFlush));
+      sendMap(toFlush);
     }
-  }
-
-  /**
-   * Detaches all entries from a swapped snapshot into a flat list for synchronous sending.
-   *
-   * @param snapshot the quiescent swapped map
-   * @return detached list of {@link SendItem}s
-   */
-  private static List<SendItem> detach(Map<String, Long> snapshot) {
-    List<SendItem> items = new ArrayList<>(snapshot.size());
-    snapshot.forEach((key, version) -> items.add(new SendItem(key, version)));
-    return items;
   }
 
   /**
@@ -582,12 +577,11 @@ public class BroadcastBuffer implements DisposableBean {
    * @param toFlush  the quiescent swapped map
    * @param executor the dedicated send executor
    */
-  @SuppressWarnings("all")
   private void submitSendChunks(Map<String, Long> toFlush, Executor executor) {
     int remaining = toFlush.size();
-    List<SendItem> chunk = new ArrayList<>(Math.min(SEND_CHUNK_SIZE, remaining));
+    List<SyncEntry> chunk = new ArrayList<>(Math.min(SEND_CHUNK_SIZE, remaining));
     for (Map.Entry<String, Long> entry : toFlush.entrySet()) {
-      chunk.add(new SendItem(entry.getKey(), entry.getValue()));
+      chunk.add(new SyncEntry(entry.getKey(), entry.getValue()));
       remaining--;
       if (chunk.size() == SEND_CHUNK_SIZE) {
         submitSendChunk(chunk, executor);
@@ -606,7 +600,7 @@ public class BroadcastBuffer implements DisposableBean {
    * @param chunk    the detached items to broadcast
    * @param executor the dedicated send executor
    */
-  private void submitSendChunk(Collection<SendItem> chunk, Executor executor) {
+  private void submitSendChunk(Collection<SyncEntry> chunk, Executor executor) {
     try {
       executor.execute(() -> send(chunk));
     } catch (RuntimeException e) {
@@ -617,12 +611,15 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Sends every item in {@code toFlush} to {@link #publisher}, continuing past individual errors
-   * and aggregating failures into one warning per chunk.
+   * Sends every entry of an already-detached snapshot map on the calling thread.
    *
-   * @param toFlush the detached items to broadcast
+   * <p>The swapped map is quiescent — no record can reach it and the buffer has already replaced it
+   * — so it is walked directly instead of being copied into a list first: the copy doubled the peak
+   * memory of a synchronous drain for a list that was only iterated once and dropped.
+   *
+   * @param toFlush the quiescent swapped map, owned by this call
    */
-  private void send(Collection<SendItem> toFlush) {
+  private void sendMap(Map<String, Long> toFlush) {
     CacheSyncPublisher pub = publisher;
     if (pub == null) {
       return;
@@ -630,7 +627,36 @@ public class BroadcastBuffer implements DisposableBean {
 
     long failed = 0L;
     RuntimeException firstError = null;
-    for (SendItem item : toFlush) {
+    for (Map.Entry<String, Long> entry : toFlush.entrySet()) {
+      try {
+        if (!pub.broadcastRefresh(entry.getKey(), entry.getValue())) {
+          failed++;
+        }
+      } catch (RuntimeException e) {
+        failed++;
+        if (firstError == null) {
+          firstError = e;
+        }
+      }
+    }
+    reportSendFailures(failed, toFlush.size(), firstError);
+  }
+
+  /**
+   * Sends every item in {@code toFlush} to {@link #publisher}, continuing past individual errors
+   * and aggregating failures into one warning per chunk.
+   *
+   * @param toFlush the detached items to broadcast
+   */
+  private void send(Collection<SyncEntry> toFlush) {
+    CacheSyncPublisher pub = publisher;
+    if (pub == null) {
+      return;
+    }
+
+    long failed = 0L;
+    RuntimeException firstError = null;
+    for (SyncEntry item : toFlush) {
       try {
         if (!pub.broadcastRefresh(item.key(), item.version())) {
           failed++;
@@ -643,23 +669,25 @@ public class BroadcastBuffer implements DisposableBean {
       }
     }
 
+    reportSendFailures(failed, toFlush.size(), firstError);
+  }
+
+  /**
+   * Accounts a chunk's failed REFRESH broadcasts and logs one aggregated warning for it.
+   *
+   * @param failed     the number of broadcasts that did not reach the publisher
+   * @param total      the chunk size the failures came from
+   * @param firstError the first thrown failure of the chunk, or {@code null} for plain refusals
+   */
+  private void reportSendFailures(long failed, int total, @Nullable RuntimeException firstError) {
     if (failed > 0L) {
       sendFailureCounter.addAndGet(failed);
       log.warn(
         "Failed to send {} of {} refresh broadcasts: {}",
         failed,
-        toFlush.size(),
+        total,
         firstError != null ? firstError.toString() : "transport send failed"
       );
     }
   }
-
-  /**
-   * Detached broadcast item carrying a key and its newest version without retaining a reference to
-   * the swapped {@link ConcurrentHashMap}.
-   *
-   * @param key     the business key
-   * @param version the newest version snapshot
-   */
-  private record SendItem(String key, long version) {}
 }

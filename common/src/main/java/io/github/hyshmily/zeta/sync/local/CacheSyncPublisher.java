@@ -209,11 +209,11 @@ public class CacheSyncPublisher {
   }
 
   /**
-   * Claims the per-key deduplication slot before publishing and releases the claim on transport
-   * failure so a subsequent retry within the window is not suppressed. An invalid key or
-   * non-positive version is a successful no-op: the caller's write already committed, and a
-   * malformed broadcast is worse than a dropped one. The claim is taken before the key is encoded,
-   * so a suppressed send allocates nothing.
+   * Claims the per-key deduplication slot before publishing and releases the claim whenever the send
+   * did not succeed — a refusal <em>or</em> a throwing sink — so a retry inside the window is not
+   * suppressed. An invalid key or non-positive version is a successful no-op: the caller's write
+   * already committed, and a malformed broadcast is worse than a dropped one. The claim is taken
+   * before the key is encoded, so a suppressed send allocates nothing.
    *
    * @param cacheKey the affected business key
    * @param type     the sync operation type
@@ -228,12 +228,16 @@ public class CacheSyncPublisher {
     if (claim == null) {
       return true;
     }
-    if (publishSync(type, cacheKey, version)) {
-      return true;
+    boolean sent = false;
+    try {
+      sent = publishSync(type, cacheKey, version);
+      return sent;
+    } finally {
+      if (!sent) {
+        // Release only our exact claim so a newer concurrent broadcast's claim stays intact.
+        recentBroadcasts.asMap().remove(cacheKey, claim);
+      }
     }
-    // Release only our exact claim so a newer concurrent broadcast's claim stays intact.
-    recentBroadcasts.asMap().remove(cacheKey, claim);
-    return false;
   }
 
   /**
@@ -292,17 +296,22 @@ public class CacheSyncPublisher {
 
   /**
    * Hands one finished frame to the sink, counting refused sends without logging (callers aggregate
-   * batch-level behavior).
+   * batch-level behavior). A sink that throws is a failed send too: the counter must not depend on
+   * the transport choosing to report a refusal instead of raising one.
    *
    * @param frame the encoded frame
    * @return {@code true} when at least one Worker accepted the frame, {@code false} otherwise
    */
   private boolean publishFrame(WireFrame frame) {
-    if (syncSink.send(frame) > 0) {
-      return true;
+    boolean sent = false;
+    try {
+      sent = syncSink.send(frame) > 0;
+      return sent;
+    } finally {
+      if (!sent) {
+        sendFailureCounter.increment();
+      }
     }
-    sendFailureCounter.increment();
-    return false;
   }
 
   /**

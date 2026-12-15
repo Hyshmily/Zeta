@@ -770,6 +770,11 @@ public final class KeyPolicyRegistry {
       if (override == null) {
         return;
       }
+      // An entry that overrides no dimension is not an override: keeping it would put a prefix in
+      // the frozen scan array that can never answer anything, and every runtime lookup would walk it.
+      if (override.getPrewarm() == null && override.getKeepWarm() == null) {
+        return;
+      }
       resolved.put(parsed, new TriggerOverride(override.getPrewarm(), override.getKeepWarm()));
     });
     return Map.copyOf(resolved);

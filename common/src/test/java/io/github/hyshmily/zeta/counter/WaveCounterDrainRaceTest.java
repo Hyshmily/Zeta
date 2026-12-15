@@ -310,11 +310,10 @@ class WaveCounterDrainRaceTest {
 
   /** The current shared accumulation table (the deliverer's drain target). */
   @SuppressWarnings("unchecked")
-  private static ConcurrentHashMap<String, java.util.concurrent.atomic.LongAdder> reservoirMap(WaveCounter c)
-    throws Exception {
+  private static ConcurrentHashMap<String, WaveCounter.ColdAdder> reservoirMap(WaveCounter c) throws Exception {
     Object r = reservoirOf(c);
-    Field map = r.getClass().getDeclaredField("map");
+    Field map = declaredField(r.getClass(), "map");
     map.setAccessible(true);
-    return (ConcurrentHashMap<String, java.util.concurrent.atomic.LongAdder>) map.get(r);
+    return (ConcurrentHashMap<String, WaveCounter.ColdAdder>) map.get(r);
   }
 }

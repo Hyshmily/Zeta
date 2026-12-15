@@ -200,6 +200,14 @@ public class SingleFlight {
    * because the token completes after every elected flight (class invariant 4) — tracking it
    * earlier would let a done token hide a still-pending key from {@link #close()}.
    *
+   * <p><b>The close remediation leaves this thread.</b> The eviction listener runs inside
+   * Caffeine's atomic removal of the very key being detached, so a synchronous {@link #failForClose}
+   * would re-enter that removal ({@code failBatchForClose}'s sweep deletes every key of the batch,
+   * the current one included) and take the other keys' bin locks while holding this one. Every step
+   * is idempotent, so handing the work to {@link #settlementExecutor} — or, when that pool is
+   * already gone, running the table-free form — retires the flight without touching the table from
+   * the eviction thread.
+   *
    * @param flight the detached flight, or {@code null}
    */
   private void detach(@Nullable InFlight flight) {
@@ -217,27 +225,89 @@ public class SingleFlight {
       // Every step is idempotent: close() may already have processed this flight from either
       // snapshot, and the settlement bit keeps the breaker and the backlog count single-owner.
       detachedActive.remove(tracked);
-      failForClose(flight);
+      failForCloseOffBinLock(flight);
     }
   }
 
   /**
-   * Returns whether any circuit breaker shard is currently degraded.
+   * Retires a flight the table shed after {@link #close()} without running anything on the evicting
+   * thread's bin lock.
+   *
+   * <p>A rejected {@link #settlementExecutor} is not a lost flight: {@code close()} already
+   * invalidated the whole table, so no key of it can be resolved again, and a key inserted after
+   * that sweep is retired by the electing thread's own {@code closed} check. Skipping the table
+   * traversal here therefore strands nothing — it only stops the eviction thread from re-entering
+   * the removal it is inside.
+   *
+   * @param flight the flight detached under a shutdown
+   */
+  private void failForCloseOffBinLock(InFlight flight) {
+    try {
+      settlementExecutor.execute(() -> failForClose(flight));
+    } catch (RejectedExecutionException e) {
+      failForCloseDetached(flight);
+    }
+  }
+
+  /**
+   * The table-free form of {@link #failForClose}: fails the flight, its batch and the coordinator
+   * token without removing a single key from {@link #inFlightLoads}.
+   *
+   * @param flight the flight detached under a shutdown
+   */
+  private void failForCloseDetached(InFlight flight) {
+    BatchExecution batch = flight.batch;
+    if (batch == null) {
+      releasePending(flight);
+      abandonFlight(flight, new RejectedExecutionException("SingleFlight closed"));
+      flight.cancelTask();
+      return;
+    }
+    RejectedExecutionException rejected = new RejectedExecutionException("SingleFlight closed");
+    releasePending(batch.token);
+    boolean won = tryAbandonBreaker(batch.token);
+    if (flight != batch.token) {
+      flight.completeExceptionally(rejected);
+    }
+    if (won) {
+      for (InFlight elected : batch.elected.values()) {
+        elected.completeExceptionally(rejected);
+      }
+      batch.token.complete(null);
+    }
+    batch.cancelTask();
+  }
+
+  /**
+   * Returns whether any circuit breaker shard is currently degrading loads.
    *
    * @return {@code true} if any shard is open or half-open
    */
-  public boolean isBreakerOpen() {
+  public boolean isBreakerDegraded() {
     return breakerRegistry.isAnyDegraded();
   }
 
   /**
-   * Returns whether the circuit breaker shard owning {@code cacheKey} is currently degraded.
+   * Returns whether the circuit breaker shard owning {@code cacheKey} is currently degrading loads.
    *
    * @param cacheKey the business key
    * @return {@code true} if the key's shard is open or half-open
    */
-  public boolean isBreakerOpen(String cacheKey) {
+  public boolean isBreakerDegraded(String cacheKey) {
     return breakerRegistry.isDegraded(cacheKey);
+  }
+
+  /**
+   * Returns whether the circuit breaker shard owning {@code cacheKey} has tripped.
+   *
+   * <p>{@code OPEN} only: a {@code HALF_OPEN} shard still admits its probe, so a load that failed
+   * there failed on its own merits and its caller must see the failure.
+   *
+   * @param cacheKey the business key
+   * @return {@code true} if the key's shard is open
+   */
+  public boolean isBreakerOpen(String cacheKey) {
+    return breakerRegistry.isOpen(cacheKey);
   }
 
   /**
@@ -428,6 +498,42 @@ public class SingleFlight {
     BiConsumer<String, ? super T> leaderCommit
   ) {
     return executeBatch(cacheKeys, batchReader, false, leaderCommit, this::settleAsync);
+  }
+
+  /**
+   * Non-blocking entry point for one shard whose keys the caller has already grouped and
+   * deduplicated through {@link #shardOf(String)}.
+   *
+   * <p>{@link #loadBatchAsync} re-derives the grouping: it collapses duplicates and hashes every key
+   * through the breaker registry's prefix table a second time, which for a reconnect prewarm of a
+   * few thousand keys is a duplicate set and a second pattern scan for an answer the caller already
+   * holds. The caller that resolved the shard is the authority on it.
+   *
+   * @param shard             the breaker shard every key belongs to
+   * @param distinctShardKeys the distinct keys of this shard, in the caller's order
+   * @param batchReader       the source call, invoked once with an unmodifiable key set
+   * @param leaderCommit      per-key commit of a loaded value, run before that key's flight completes
+   * @param <T>               the value type
+   * @return map from each key to its async {@link LoaderOutcome}, preserving the caller's order
+   */
+  public <T> Map<String, CompletableFuture<LoaderOutcome<T>>> loadShardAsync(
+    String shard,
+    List<String> distinctShardKeys,
+    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    Map<String, CompletableFuture<LoaderOutcome<T>>> results = new LinkedHashMap<>(
+      CollectionSizing.capacity(distinctShardKeys.size())
+    );
+    if (distinctShardKeys.isEmpty()) {
+      return results;
+    }
+    Map<String, InFlight> flights = new LinkedHashMap<>(CollectionSizing.capacity(distinctShardKeys.size()));
+    dispatchShard(shard, distinctShardKeys, flights, batchReader, false, leaderCommit);
+    for (String key : distinctShardKeys) {
+      results.put(key, settleAsync(key, Objects.requireNonNull(flights.get(key), key)));
+    }
+    return results;
   }
 
   private <T, R> Map<String, R> executeBatch(
@@ -814,15 +920,23 @@ public class SingleFlight {
     boolean retired = inFlightLoads.asMap().remove(key, flight);
     Throwable failure = unwrapTransport(error);
     boolean timedOut = failure instanceof TimeoutException;
+    // A cancellation is the coordinator's own shutdown cancelling a queued task, never a source
+    // outcome: unwrapTransport stops at the ReaderFailure tag, so a reader that threw
+    // CancellationException itself stays a reader failure.
+    boolean cancelled = failure instanceof CancellationException;
     CircuitBreaker breaker = flight.breaker();
     if (breaker != null) {
-      breaker.onFailure(causeOf(failure), flight.stamp());
+      if (cancelled) {
+        breaker.onAbandoned(flight.stamp());
+      } else {
+        breaker.onFailure(causeOf(failure), flight.stamp());
+      }
     }
     if (timedOut) {
       timeoutCounter.incrementAndGet();
     }
     flight.completeExceptionally(error);
-    if (retired && !timedOut) {
+    if (retired && !timedOut && !cancelled) {
       log.warn("singleflight join failed: key={}", key, error);
     }
     return error;
@@ -1241,15 +1355,20 @@ public class SingleFlight {
     if (error != null) {
       Throwable failure = unwrapTransport(error);
       boolean timedOut = failure instanceof TimeoutException;
+      boolean cancelled = failure instanceof CancellationException;
       if (breaker != null) {
-        breaker.onFailure(causeOf(failure), batch.token.stamp());
+        if (cancelled) {
+          breaker.onAbandoned(batch.token.stamp());
+        } else {
+          breaker.onFailure(causeOf(failure), batch.token.stamp());
+        }
       }
       if (timedOut) {
         timeoutCounter.incrementAndGet();
       }
       boolean retired = retireAndFailEntries(batch, error);
       batch.token.complete(null);
-      if (retired && !timedOut) {
+      if (retired && !timedOut && !cancelled) {
         log.warn("singleflight batch join failed: size={}", batch.elected.size(), error);
       }
       return failure instanceof Error fatal ? fatal : null;
@@ -1570,7 +1689,6 @@ public class SingleFlight {
    * @param <T>   the value type
    * @return the classified {@link LoaderOutcome}
    */
-  @SuppressWarnings("all")
   private <T> LoaderOutcome<T> failureOutcome(Throwable error) {
     Throwable failure = unwrapTransport(error);
     if (failure instanceof ReaderFailure readerFailure) {

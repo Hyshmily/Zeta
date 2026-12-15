@@ -583,7 +583,7 @@ public final class GrpcTransport implements AutoCloseable {
 
   private static long backoff(int attempt) {
     long base = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS << Math.min(attempt, 8));
-    return base + ThreadLocalRandom.current().nextLong(base / 2 + 1);
+    return Math.min(MAX_BACKOFF_MS, base + ThreadLocalRandom.current().nextLong(base / 2 + 1));
   }
 
   /**

@@ -285,6 +285,11 @@ curl -s "$WORKER/actuator/hotkey-worker" | jq
     "active": 1234,
     "rejected": 12
   },
+  "detector": {
+    "activeWindows": 4321,
+    "rejectedNewKeys": 7,
+    "capacityEvictions": 3
+  },
   "cooling": {
     "scheduled": 900
   },
@@ -307,6 +312,8 @@ curl -s "$WORKER/actuator/hotkey-worker" | jq
 | `detection.rulesHash`                     | Fingerprint of the active rule definitions; useful for quickly verifying rule consistency across multiple Workers.                                  |
 | `detection.minHotCount`                   | Lower promotion bound for default and non-`exact` rules (`exact` rules use an independent direct-lookup index evaluated before this bound).         |
 | `hot.active` / `rejected`                 | Current active HOT seats and rejections due to full capacity; if `active` hovers near the cap while `rejected` climbs, raise `max-active-hot-keys`. |
+| `detector.activeWindows`                  | Window-table slots currently tracked; when it sits at `max-tracked-keys` and `rejectedNewKeys` climbs, new keys are being refused.                   |
+| `detector.rejectedNewKeys` / `capacityEvictions` | Cumulative new-key refusals at the tracking cap and idle-window capacity evictions; a rising refusal count with a full table means `max-tracked-keys` is too small for the key churn. |
 | `cooling.scheduled`                       | Check tasks currently scheduled in the cooling timing wheel; normally tracks close to `hot.active`—a noticeably higher value signals cooling lag.   |
 | `rules[].effectiveHotQps`                 | Effective QPS back-calculated from the window count threshold and effective window (may differ from the configured value by 1 due to rounding).     |
 | `rules[].matches`                         | Cumulative report evaluations whose window sum met this rule's `hotCount`.                                                                          |

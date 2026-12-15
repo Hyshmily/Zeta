@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import javax.security.auth.Destroyable;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -71,9 +72,6 @@ abstract class WaveCounterHotFields {
   /** Distinct local keys a writer accumulates before its bulk add. */
   final int opMaxCount;
 
-  /** Whether {@link #capacityLimit} bounds admission at all. */
-  final boolean bounded;
-
   /** Cold-path admission ceiling: the capacity plus headroom, or {@link Long#MAX_VALUE}. */
   final long capacityLimit;
 
@@ -89,7 +87,7 @@ abstract class WaveCounterHotFields {
    * observes the replacement and reserves on the fresh table.
    */
   @SuppressWarnings("java:S3077")
-  volatile WaveCounter.Reservoir reservoir = new WaveCounter.Reservoir();
+  volatile WaveCounter.Reservoir reservoir;
 
   /**
    * Lifecycle flag: {@code true} after {@link WaveCounter#destroy()}. The fast-path add does not
@@ -113,10 +111,12 @@ abstract class WaveCounterHotFields {
     this.beacon = beacon;
     this.beaconMask = beaconMask;
     this.opMaxCount = opMaxCount;
-    this.bounded = capacityLimit != Long.MAX_VALUE;
     this.capacityLimit = capacityLimit;
     this.approxSampleMask = approxSampleMask;
     this.approxSampleStep = approxSampleStep;
+    // The reservoir carries the admission mode: it decides whether the distinct-key estimate is
+    // sampled (capacity guard) or falls back to the table's own size (no guard to feed).
+    this.reservoir = new WaveCounter.Reservoir(capacityLimit != Long.MAX_VALUE);
   }
 }
 
@@ -202,8 +202,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
 
   /**
    * Initial capacity AND shrink floor of the deliverer-side reused scan
-   * arrays ({@link #allValues}, {@link #allHashes}, {@link #candidateIdx},
-   * {@link #aboveKthIdx}, {@link #splitIdx}, {@link #selectValues}). As the floor it bounds the
+   * arrays ({@link #candidateIdx}, {@link #aboveKthIdx}, {@link #splitIdx}, {@link #splitHashes},
+   * {@link #selectValues}). As the floor it bounds the
    * shrink in {@link #shrinkScanArrays(int)}: a workload whose steady state sits at
    * or below this size never resizes the arrays at all, so the shrink only ever reclaims the
    * overshoot of a past cardinality spike.
@@ -703,6 +703,15 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   private final PromotionPass pass = new PromotionPass();
 
   /**
+   * Reused snapshot collector (deliverer-only, under {@link #tideExecutionLock}): drains the
+   * retired table through {@link ConcurrentHashMap#forEach} so the walk allocates no per-entry
+   * {@code MapEntry}, and hands its two arrays to the delivered {@link TideSnapshot}. The arrays
+   * are freshly allocated per tide (the consumer receives them by reference and must not retain
+   * them), so the only saving is the entry objects — 24B each, ~2.4MB per 100k-key tide.
+   */
+  private final SnapshotCollector collector = new SnapshotCollector();
+
+  /**
    * Holder for the single pending one-shot tide. The gate serializes the arm in
    * {@link #scheduleTide(long)} against the cancel in {@link #destroy()}; a racy double-arm
    * would run two concurrent tides.
@@ -791,31 +800,36 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   /**
    * Compact value buffer for the boundary selection (deliverer-only, reused like
    * {@link #candidateIdx}): the exact k-th largest is selected over a copied {@code long[]} of the
-   * candidate values, never over an indirect index view and never over {@link #allValues} itself.
+   * candidate values, never over an indirect index view and never over the delivered
+   * {@code counts[]} itself.
    *
    * <p>
-   * Copying is what protects the (value, hash) pairing and the snapshot order: the three-way
-   * partition permutes its input, and {@link #allValues}' order drives the incumbent split and the
-   * promotion pass. A compact value array also turns the selection into a sequential scan over
-   * fresh longs instead of a random-access chase through an index view, and its three-way
-   * post-condition yields the qualifying count directly ({@code n - lt}; design decisions:
-   * counting engine). Grown on demand and shrunk with the other scan arrays.
+   * Copying is what protects the snapshot order: the three-way partition permutes its input, and
+   * the delivered arrays' order drives the incumbent split and the promotion pass. A compact value
+   * array also turns the selection into a sequential scan over fresh longs instead of a
+   * random-access chase through an index view, and its three-way post-condition yields the
+   * qualifying count directly ({@code n - lt}; design decisions: counting engine). Grown on demand
+   * and shrunk with the other scan arrays.
    */
   private long[] selectValues = new long[SCAN_ARRAY_INITIAL_CAPACITY];
 
   /**
    * Promotion candidate index list, reused across tides instead of allocated
-   * per tide (the deliverer is the only writer): packed-array indices (into
-   * {@link #allValues} / {@link #allHashes}) of the keys at or above the
+   * per tide (the deliverer is the only writer): snapshot indices (into the
+   * delivered {@code keys[]} / {@code counts[]}) of the keys at or above the
    * floor, collected in the histogram sweep. Cleared at the start of each
    * promotion pass and only read within the same pass, so stale entries from
    * a skipped pass are never observed.
    *
    * <p>
    * Index views instead of entry lists: the split and the promotion scan
-   * need only the value (the threshold test) and the cached hash (the beacon
-   * tests) — both already packed in {@link #allValues} / {@link #allHashes} —
-   * never the key itself. Each value and hash lives in exactly one copy.
+   * need only the value (the threshold test) and the avalanched hash (the
+   * beacon tests) — never the key itself, and never a second copy of the
+   * counts, which the snapshot already holds flat. The hash is derived from
+   * {@code keys[i]} only for the keys that survive a view's threshold filter
+   * (see {@link #splitIncumbents} and {@link #computeReading}), so a
+   * 100k-key tide pays a few thousand {@code String} dereferences instead of
+   * one per entry.
    *
    * <p>
    * Grown on demand by the sweep and opportunistically shrunk by
@@ -826,10 +840,10 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
 
   /**
    * Kth-shortcut candidate list (design decisions: counting engine, deliverer-only, reused like
-   * {@link #candidateIdx}): packed-array indices (into {@link #allValues}) of every key at or above
-   * the previous tide's exact boundary ({@link #lastKth}), collected in the histogram sweep — one
-   * extra comparison per snapshot entry. When the list holds at least {@link #hotLimit} keys and
-   * is not disproportionately larger than the view the bucket path would scan,
+   * {@link #candidateIdx}): snapshot indices of every key at or above the previous tide's exact
+   * boundary ({@link #lastKth}), collected in the histogram sweep — one extra comparison per
+   * snapshot entry. When the list holds at least {@link #hotLimit} keys and is not
+   * disproportionately larger than the view the bucket path would scan,
    * {@link #selectBoundary} selects the exact k-th largest over THIS list instead of the
    * boundary-bucket properties: the list provably contains every key that can rank in the top
    * {@code hotLimit} (see the method's Javadoc for the lemma), so stable workloads skip the
@@ -840,45 +854,10 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   private int[] aboveKthIdx = new int[SCAN_ARRAY_INITIAL_CAPACITY];
 
   /**
-   * Packed per-key (value, hash) snapshot arrays, reused across tides instead
-   * of allocated per tide (the deliverer is the only writer). Filled in the
-   * same single sweep as {@link #histogram} for EVERY snapshot entry —
-   * including {@code v <= 0} members, which the floor filter below skips but
-   * the saturated branch needs (a stale-squatting member reads 0 this tide),
-   * so the packing happens BEFORE the filter.
-   *
-   * <p>
-   * The saturated branch (see {@link #promote(TideSnapshot)}) re-visits the whole
-   * snapshot to add renewals and member earnings; the packed arrays give
-   * it a tight two-array scan with the pass-1 hashes — one
-   * {@code mixHash} per key per tide, never a re-avalanche. The values are
-   * stored because the branch needs them per key (two sequential arrays read
-   * in lockstep — better locality than dereferencing the snapshot's own
-   * {@code Map.Entry} nodes).
-   *
-   * <p>
-   * The packed arrays are also the data mother of the index views
-   * ({@link #candidateIdx} / {@link #aboveKthIdx} / {@link #splitIdx}):
-   * a view holds only packed indices, so the value and the hash are read
-   * from this single copy instead of from per-view duplicates.
-   *
-   * <p>
-   * Deliverer-only, grown by doubling like {@link #candidateIdx},
-   * opportunistically shrunk by {@link #shrinkScanArrays(int)} after a
-   * cardinality spike, and cleared implicitly via the pass-local
-   * packed-size counter (stale tail entries are never read).
-   */
-  private long[] allValues = new long[SCAN_ARRAY_INITIAL_CAPACITY];
-
-  /** Parallel to {@link #allValues}: the cached avalanched hashes. */
-  private int[] allHashes = new int[SCAN_ARRAY_INITIAL_CAPACITY];
-
-  /**
    * Incumbent/newcomer split for the renewal-first promotion pass (deliverer-only, reused like
-   * {@link #candidateIdx}): packed-array indices (into {@link #allValues}) of the keys at or above
-   * the exact cutoff, partitioned against the PRE-decay beacon membership — the only memory of who
-   * was hot last tide, since the decay zeroes every member's evidence on a saturated set's decay
-   * tide.
+   * {@link #candidateIdx}): snapshot indices of the keys at or above the exact cutoff, partitioned
+   * against the PRE-decay beacon membership — the only memory of who was hot last tide, since the
+   * decay zeroes every member's evidence on a saturated set's decay tide.
    *
    * <p>
    * One array, two fronts: incumbents are written from index {@code 0} upward and newcomers from
@@ -886,9 +865,17 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * lands on exactly one side. {@code PromotionPass} carries the three cursors ({@code incSize},
    * {@code newStart}, {@code newEnd}); the promotion pass walks incumbents forward and newcomers
    * in reverse, so both sides keep their snapshot order and the capacity break stays deterministic.
-   * The indices reference the packed arrays — no extra key retention beyond the tide.
+   * The indices reference the delivered snapshot — no extra key retention beyond the tide.
    */
   private int[] splitIdx = new int[SCAN_ARRAY_INITIAL_CAPACITY];
+
+  /**
+   * The split's avalanched hashes, parallel to {@link #splitIdx} (deliverer-only). The split is the
+   * one phase that must hash a candidate to test its PRE-decay membership; caching that hash here
+   * lets the promotion pass re-read it instead of avalanching the same key twice on an overflow
+   * tide — the only reason the pass ever needed a whole-snapshot hash array.
+   */
+  private int[] splitHashes = new int[SCAN_ARRAY_INITIAL_CAPACITY];
 
   /**
    * Tides until the next beacon decay sweep (design decisions: counting engine): the sweep clock
@@ -1039,7 +1026,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   /**
    * Admission ceiling for the configured capacity: the capacity plus 10% overshoot headroom, or
    * {@link Long#MAX_VALUE} when unbounded. Pre-computed so the miss path pays no branch and
-   * addition, and so {@link WaveCounterHotFields#bounded} can skip the guard entirely.
+   * addition, and so {@link Reservoir#bounded()} can skip the guard entirely.
    *
    * @param capacity the configured soft cap ({@code <= 0} means unbounded)
    * @return the admission ceiling
@@ -1053,9 +1040,10 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * estimate by {@code mask + 1}, so the atomically-credited average stays exact while the shared
    * atomic sees 32x (or 8x) fewer writes. The sample is paid only by a counter that DECLARED a
    * capacity: the guard is the estimate's only correctness consumer, and a small capacity keeps an
-   * exact count because its absolute error budget is tiny. An unbounded counter has no guard, so it
-   * keeps the exact count its callers report. For a capacity of 32k and above, the sampled
-   * half-width ({@code 2.576 * sqrt(step / n)}) stays inside the 10% admission headroom.
+   * exact count because its absolute error budget is tiny. An unbounded counter has no guard to
+   * feed, so it keeps NO counter at all — its estimate is the table's own size. For a capacity of
+   * 32k and above, the sampled half-width ({@code 2.576 * sqrt(step / n)}) stays inside the 10%
+   * admission headroom.
    *
    * @param capacity the configured soft cap
    * @return the mask ({@code 31}, {@code 7} or {@code 0})
@@ -1168,7 +1156,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * Everything the fast path does not cover: the empty-key and lifecycle checks, the writer-local
    * direct probe, beacon routing and the shared-table fallback. Split out so {@link #count(String,
    * long)} stays small enough for C2 to inline at every call site — the slow body carries the CHM
-   * lookup and the {@link LongAdder} allocation that would otherwise consume the caller's inlining
+   * lookup and the {@link ColdAdder} allocation that would otherwise consume the caller's inlining
    * budget.
    *
    * @param key   the accessed key
@@ -1185,9 +1173,16 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     int h = mixHash(key.hashCode());
     // (writer-local direct probe): one L1 array test covers every key this
     // writer has claimed, so a 2-key ping-pong or a freshly built String for
-    // the same logical key never reaches the shared beacon.
-    if (m != null && m.tryDirectHit(key, delta, h)) {
-      return;
+    // the same logical key never reaches the shared beacon. The probe returns
+    // where it stopped — an empty slot, or the first slot past its bounded walk
+    // — so the claim below resumes there instead of re-walking the same chain.
+    int probeStart = -1;
+    if (m != null) {
+      int probe = m.tryDirectHit(key, delta, h);
+      if (probe == Ceils.DIRECT_HIT) {
+        return;
+      }
+      probeStart = probe & ~Ceils.PROBE_CONT_BIT;
     }
     // A hot key is accumulated in this writer's private map; the shared
     // table sees it once per batch instead of once per increment, so N
@@ -1197,7 +1192,9 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // {@link #MAX_HOT_WRITERS}); the key then takes the cold path, which
     // is what a thread that counts a handful of times would have cost
     // anyway (its local data has to wait for a tide regardless).
-    if (isBeaconMember(h, 1) && (m != null || (m = acquireLocal()) != null) && m.addOrBypass(this, key, delta, h)) {
+    // A writer that had no map during the probe passes -1: the map it may
+    // acquire here has never seen this key, so the walk starts at its home slot.
+    if (isBeaconMember(h, 1) && (m != null || (m = acquireLocal()) != null) && m.addOrBypass(this, key, delta, h, probeStart)) {
       return;
     }
     // The cheapest possible path (plain CHM increment). A cold writer
@@ -1213,8 +1210,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // local); a no-op on x86 (TSO).
     for (;;) {
       Reservoir res = reservoir;
-      ConcurrentHashMap<String, LongAdder> table = res.map;
-      LongAdder cell = table.get(key);
+      ConcurrentHashMap<String, ColdAdder> table = res.map;
+      ColdAdder cell = table.get(key);
       if (cell != null) {
         cell.add(delta);
         return;
@@ -1240,7 +1237,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @return {@code true} when the record is settled (inserted or dropped at capacity),
    *         {@code false} when the reservoir retired first and the caller must retry
    */
-  private boolean coldInsert(Reservoir res, ConcurrentHashMap<String, LongAdder> table, String key, long delta, int h) {
+  private boolean coldInsert(Reservoir res, ConcurrentHashMap<String, ColdAdder> table, String key, long delta, int h) {
     // Soft capacity guard: only NEW keys at capacity are dropped — keys
     // already tracked keep counting, so the bound limits memory (key
     // cardinality) without biasing established counters. The guard is paid
@@ -1252,8 +1249,9 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // between the two reads at the capacity boundary is inside the
     // documented "approximate (racy size check)" semantics. Keeping the
     // guard BEFORE the flag/insert keeps the dominant drop path at one get
-    // plus one atomic read, and the unbounded case skips it entirely.
-    if (bounded && res.approxSize() >= capacityLimit) {
+    // plus one atomic read, and the unbounded case skips it entirely: the
+    // mode lives on the reservoir, so this is its own field, already warm.
+    if (res.bounded() && res.approxSize() >= capacityLimit) {
       coldCapacityDrops.increment();
       return true;
     }
@@ -1675,13 +1673,13 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   }
 
   /**
-   * Merge a positive count into the shared table, allocating the key's adder only on a real first
-   * insert.
+   * Merge a positive count into the shared table, allocating the key's accumulator only on a real
+   * first insert.
    *
    * <p>
    * The hot-path hit check is a plain {@link ConcurrentHashMap#get} before the insert: dozens of
    * writers draining the same hot key into the fresh table would otherwise each allocate a
-   * {@link LongAdder}, race {@code putIfAbsent}, and pay the bin lock — the common case after a
+   * {@link ColdAdder}, race {@code putIfAbsent}, and pay the bin lock — the common case after a
    * swap is that the first drainer inserted the cell and every later one only adds to it. The
    * cold path performs the same {@code get} itself and therefore calls {@code putIfAbsent} directly
    * (it already knows the key is absent), so this method's pre-check costs nothing there.
@@ -1702,12 +1700,12 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    */
   private void mergeHotKey(
     Reservoir res,
-    ConcurrentHashMap<String, LongAdder> table,
+    ConcurrentHashMap<String, ColdAdder> table,
     String key,
     long value,
     int hashHint
   ) {
-    LongAdder cell = table.get(key);
+    ColdAdder cell = table.get(key);
     if (cell != null) {
       cell.add(value);
       return;
@@ -1716,22 +1714,20 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   }
 
   /**
-   * Inserts a fresh {@link LongAdder} pre-seeded with {@code delta} so a concurrent snapshot never
-   * observes a zero count, or adds to the winning adder if another thread inserted first.
+   * Inserts a fresh {@link ColdAdder} seeded with {@code delta} so a concurrent snapshot never
+   * observes a zero count, or adds to the winning accumulator if another thread inserted first.
    */
   private void insertOrAdd(
     Reservoir res,
-    ConcurrentHashMap<String, LongAdder> table,
+    ConcurrentHashMap<String, ColdAdder> table,
     String key,
     long delta,
     int hashHint
   ) {
-    LongAdder fresh = new LongAdder();
-    // Counted before publication: a tide snapshot that walks the table between the insert and
-    // the add would otherwise publish this key with a zero count, and the first add would pay the
-    // adder's cell expansion under a table the snapshot may still be reading.
-    fresh.add(delta);
-    LongAdder prev = table.putIfAbsent(key, fresh);
+    // Seeded in the constructor: a snapshot that walks the table between the insert and the add
+    // therefore never publishes this key with a zero count, and the seed is an ordinary store
+    // instead of the constructor-time CAS a fresh LongAdder + add would execute.
+    ColdAdder prev = table.putIfAbsent(key, new ColdAdder(delta));
     if (prev == null) {
       res.countInsert(hashHint, approxSampleMask, approxSampleStep);
     } else {
@@ -1800,10 +1796,11 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   private TideSnapshot tideWatcher() {
     // (pre-allocate): size the fresh table from the outgoing cycle's estimate and allocate it
     // before the swap. A high-cardinality burst therefore never blocks a discharging writer on a
-    // large map allocation; the new reservoir owns its estimate, which starts at zero.
+    // large map allocation; the new reservoir owns its estimate, which starts at zero. The mode
+    // travels with the table, so a bounded counter never publishes an unbounded cycle.
     Reservoir current = reservoir;
     int nextCapacity = (int) Math.min(current.approxSize(), MAX_RESERVOIR_PREALLOC);
-    Reservoir next = nextCapacity > 16 ? new Reservoir(nextCapacity) : new Reservoir();
+    Reservoir next = new Reservoir(nextCapacity > 16 ? nextCapacity : 0, current.bounded());
 
     // (measure-window): the delta is the exact accumulation window of the snapshot being rotated
     // out — not the delay the loop slept (pressure and the empty ladder change that) and not the
@@ -1851,7 +1848,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       }
     }
 
-    ConcurrentHashMap<String, LongAdder> old = current.map;
+    ConcurrentHashMap<String, ColdAdder> old = current.map;
     if (old.isEmpty()) {
       // Nothing to snapshot (idle cycle, or all traffic still resident in
       // writers' local maps): the quiescence window above was still paid —
@@ -1861,31 +1858,15 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       // rate controller can observe zero arrivals and back the cadence off.
       return TideSnapshot.empty(windowMs);
     }
-    // (snapshot-promote): the old table is now quiescent — drain it into two flat arrays.
-    // Nothing is boxed and no table is copied: the entry set is walked once, each adder
-    // dereferenced for sum(), and the governor's volume signal accumulated in the same pass.
-    // The map's size() is a hint, not a bound — a writer preempted past the quiescence window can
-    // still insert — so the arrays grow if the walk turns out longer.
-    int capacity = Math.max(16, old.size());
-    String[] keys = new String[capacity];
-    long[] counts = new long[capacity];
-    long sum = 0L;
-    int size = 0;
-    for (Map.Entry<String, LongAdder> e : old.entrySet()) {
-      long s = e.getValue().sum();
-      if (size == keys.length) {
-        int grown = keys.length + (keys.length >>> 1);
-        keys = Arrays.copyOf(keys, grown);
-        counts = Arrays.copyOf(counts, grown);
-      }
-      keys[size] = e.getKey();
-      counts[size] = s;
-      size++;
-      if (s > 0L) {
-        sum += s;
-      }
-    }
-    return new TideSnapshot(keys, counts, size, sum, windowMs);
+    // (snapshot-promote): the old table is now quiescent — drain it into two flat arrays through
+    // ConcurrentHashMap.forEach, which walks the bins directly. The entry-set iterator allocates a
+    // 24B MapEntry per entry (2.4MB per 100k-key tide, 48MB/s at a 50ms cadence) and its
+    // Traverser-driven next() is too irregular for C2 to scalar-replace. The map's size() is a
+    // hint, not a bound — a writer preempted past the quiescence window can still insert — so the
+    // collector grows if the walk turns out longer.
+    collector.reset(old.size());
+    old.forEach(collector);
+    return collector.finish(windowMs);
   }
 
   /**
@@ -1898,13 +1879,214 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   private static final long EXACT_ESTIMATE_LIMIT = 4096;
 
   /**
+   * Cold-key accumulator: a plain {@code long} that spills into a {@link LongAdder} only when two
+   * writers really contend for the same key. The shape it replaces was
+   * {@code new LongAdder(); fresh.add(delta)}, whose constructor-time {@code add} executes
+   * {@code casBase(0, delta)} — a full {@code LOCK CMPXCHG} on an object that has not been
+   * published yet — for every first insert, i.e. for the 80-90% of cold-tail keys a Zipfian tide
+   * writes exactly once. Seeding the count in the constructor makes that first add an ordinary
+   * store, and the object is 24B against {@link LongAdder}'s 32B.
+   *
+   * <p>
+   * <b>Publication.</b> {@code this.base = initial} is a plain store; the
+   * {@link ConcurrentHashMap#putIfAbsent} that publishes this value supplies the happens-before
+   * edge every reader of the entry relies on.
+   *
+   * <p>
+   * <b>Contention.</b> A failed CAS means another writer is adding to the same key, so this
+   * accumulator spills into a striped {@link LongAdder} and every later add routes there.
+   * {@code overflow} is monotonic ({@code null} → non-null) and volatile, so the spill is visible
+   * to the deliverer on weak memory models; each delta lands in exactly one of the two counters
+   * and {@link #sum()} adds them, so no increment is lost or counted twice.
+   */
+  static final class ColdAdder {
+
+    private static final VarHandle BASE = varHandle(ColdAdder.class, "base", long.class);
+    private static final VarHandle OVERFLOW = varHandle(ColdAdder.class, "overflow", LongAdder.class);
+
+    /** The uncontended count. */
+    @SuppressWarnings("unused")
+    private volatile long base;
+
+    /** The contended spill; {@code null} until two writers race on one key. */
+    @SuppressWarnings("unused")
+    private volatile @Nullable LongAdder overflow;
+
+    /**
+     * @param initial the count this key already earned (a first insert's delta)
+     */
+    ColdAdder(long initial) {
+      this.base = initial;
+    }
+
+    /**
+     * Add one delta to this key: a CAS on the plain count, or a striped add once it has spilled.
+     *
+     * @param delta the count to add (positive)
+     */
+    void add(long delta) {
+      LongAdder spill = (LongAdder) OVERFLOW.getAcquire(this);
+      if (spill != null) {
+        spill.add(delta);
+        return;
+      }
+      long b = (long) BASE.getOpaque(this);
+      if (BASE.compareAndSet(this, b, b + delta)) {
+        return;
+      }
+      // Contended: publish the spill once, then every writer routes through it.
+      LongAdder created = new LongAdder();
+      @Nullable
+      LongAdder existing = (LongAdder) OVERFLOW.compareAndExchange(this, null, created);
+      (existing != null ? existing : created).add(delta);
+    }
+
+    /** @return this key's accumulated count */
+    long sum() {
+      for (;;) {
+        LongAdder spill = (LongAdder) OVERFLOW.getAcquire(this);
+        long b = (long) BASE.getAcquire(this);
+        if (spill == null) {
+          // A writer that failed its base CAS installs the spill before adding its delta there; if
+          // the spill appeared while base was being read, re-read and account for it.
+          if (OVERFLOW.getAcquire(this) == null) {
+            return b;
+          }
+          continue;
+        }
+        return b + spill.sum();
+      }
+    }
+  }
+
+  /**
+   * Leading isolation for a {@link Reservoir}: the 4B hole after the object header must hold a
+   * pad, and the table reference must start a full line-pair into the object so it can never share
+   * a line with the allocation that precedes it.
+   *
+   * <p>
+   * <b>Why a superclass.</b> HotSpot lays one class out in width groups (8-byte primitives, then
+   * 4-byte, then the oops), so padding declared in the SAME class as the field it protects is
+   * re-grouped away: a run of {@code long} pads and the sampled {@code long} estimate are placed
+   * side by side regardless of source order (measured: the estimate at 144 and {@code map} at 152
+   * — one 64B line). Across an inheritance boundary the superclass's fields are laid out first, so
+   * a pad in a parent does push the child's field down.
+   *
+   * <p>
+   * <b>Why the {@code int}.</b> JDK 15+ fills the empty slots a superclass leaves, so a leading pad
+   * made only of {@code long}s gets its header hole backfilled with a subclass {@code int} — the
+   * object's first 4 bytes then belong to a live field and the previous allocation's tail shares
+   * its line (measured on {@code Ceils}: {@code lastSlot} landed at offset 12). Declaring the
+   * {@code int} here consumes that hole instead.
+   */
+  abstract static class ReservoirPad0 {
+
+    /** Consumes the 4B hole after the 12B header, which a subclass field would otherwise fill. */
+    @SuppressWarnings("unused")
+    int p00;
+
+    /** 120B of the leading line-pair: with {@link #p00} the table reference lands at 140. */
+    @SuppressWarnings("unused")
+    long p01, p02, p03, p04, p05, p06, p07, p08;
+
+    @SuppressWarnings("unused")
+    long p09, p10, p11, p12, p13, p14, p15;
+  }
+
+  /**
+   * The table reference every writer reads on the miss path, on a line of its own: nothing on that
+   * line is ever written, so the reservation CAS below cannot invalidate it on another core.
+   */
+  abstract static class ReservoirTable extends ReservoirPad0 {
+
+    /** Fills the 4B tail hole of this block; a subclass field would otherwise take it (measured). */
+    @SuppressWarnings("unused")
+    int m00;
+
+    /** The shared accumulation map for one delivery cycle. */
+    final ConcurrentHashMap<String, ColdAdder> map;
+
+    /**
+     * @param map the cycle's table
+     */
+    ReservoirTable(ConcurrentHashMap<String, ColdAdder> map) {
+      this.map = map;
+    }
+  }
+
+  /** 128B between the read-only table reference and the cycle's mutable words. */
+  abstract static class ReservoirTablePad extends ReservoirTable {
+
+    @SuppressWarnings("unused")
+    long t01, t02, t03, t04, t05, t06, t07, t08;
+
+    @SuppressWarnings("unused")
+    long t09, t10, t11, t12, t13, t14, t15, t16;
+
+    /**
+     * @param map     the cycle's table
+     */
+    ReservoirTablePad(ConcurrentHashMap<String, ColdAdder> map) {
+      super(map);
+    }
+  }
+
+  /**
+   * The cycle's mutable words, which are all touched by the same cold-miss path: the
+   * reservation/quiescence word, and — for a bounded counter only — the sampled distinct-key
+   * estimate it feeds.
+   */
+  abstract static class ReservoirCycle extends ReservoirTablePad {
+
+    /**
+     * Sampled distinct-key estimate of this cycle's table (bounded mode). The unbounded mode never
+     * touches it: nothing on the write path reads that estimate, so it would be a shared atomic
+     * paid for by every first insert and consumed by nobody.
+     */
+    @SuppressWarnings("unused")
+    long approximateSize;
+
+    /**
+     * Packed cycle state: {@code [sign bit | cold-write flag | reservation count]}. Every field of
+     * the rotation protocol lives in this word so a reservation, a quiescence mark and a
+     * retirement are ordered against each other by one CAS instead of three variables.
+     */
+    @SuppressWarnings("unused")
+    volatile int state;
+
+    /** Whether this cycle's counter enforces a capacity, and therefore samples its insert add. */
+    private final boolean bounded;
+
+    /**
+     * @param map     the cycle's table
+     * @param bounded whether the capacity guard is on
+     */
+    ReservoirCycle(ConcurrentHashMap<String, ColdAdder> map, boolean bounded) {
+      super(map);
+      this.bounded = bounded;
+    }
+
+    /** @return whether the capacity guard is on for this cycle */
+    boolean bounded() {
+      return bounded;
+    }
+  }
+
+  /**
    * One delivery cycle's accumulation table plus the writers that captured it. The state word is
    * a 32-bit reservation count whose sign bit marks retirement, so a rotation can wait for exactly
    * the merges that captured this table while the fresh table accepts reservations concurrently;
-   * the quiescence flag and the distinct-key estimate live here too, so a rotation starts both at
-   * zero without touching the counter's own cache lines.
+   * the quiescence flag and the distinct-key estimate travel with the table, so a rotation starts
+   * both at zero without touching the counter's own cache lines.
+   *
+   * <p>
+   * The field blocks live across four parents (see {@link ReservoirPad0},
+   * {@link ReservoirTable} and {@link ReservoirCycle}) because HotSpot's per-class width grouping
+   * would otherwise put the sampled estimate next to the table reference; measured, this layout
+   * puts {@code map} at 140 and {@code state}/{@code approximateSize} at 280/272 — 132 bytes and
+   * two 64B lines apart, and in different 128B lines as well.
    */
-  static final class Reservoir {
+  static final class Reservoir extends ReservoirCycle {
 
     /**
      * Quiescence flag inside {@link #state}: a shared-table insert happened this cycle, so the
@@ -1918,43 +2100,60 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     /** Live reservation count inside {@link #state}. */
     private static final int IN_FLIGHT_MASK = COLD_WRITE_MASK - 1;
 
-    private static final VarHandle STATE = varHandle(Reservoir.class, "state", int.class);
-    private static final VarHandle APPROX_SIZE = varHandle(Reservoir.class, "approximateSize", long.class);
-
-    /** The shared accumulation map for one delivery cycle. */
-    final ConcurrentHashMap<String, LongAdder> map;
+    private static final VarHandle STATE = varHandle(ReservoirCycle.class, "state", int.class);
+    private static final VarHandle APPROX_SIZE = varHandle(ReservoirCycle.class, "approximateSize", long.class);
 
     /**
-     * Packed cycle state: {@code [sign bit | cold-write flag | reservation count]}. Every field of
-     * the rotation protocol lives here so a reservation, a quiescence mark and a retirement are
-     * ordered against each other by one CAS instead of three independent variables.
+     * Sentinel key of the table pre-touch. {@link WaveCounter#count(String, long)} rejects an empty
+     * key, so it can never collide with a counted key, and it is removed before the reservoir is
+     * published.
      */
-    @SuppressWarnings("unused")
-    private int state;
+    private static final String PRETOUCH_KEY = "";
 
-    /** 128B isolation: the sampled estimate write must not share a line with map/state/flag. */
+    /** Tail isolation from whatever the allocator places after this object. */
     @SuppressWarnings("unused")
-    private long p01, p02, p03, p04, p05, p06, p07, p08;
+    int r00;
 
     @SuppressWarnings("unused")
-    private long p09, p10, p11, p12, p13, p14, p15, p16;
+    long r01, r02, r03, r04, r05, r06, r07, r08;
 
-    /** Sampled distinct-key estimate for this cycle's table. */
     @SuppressWarnings("unused")
-    private long approximateSize;
+    long r09, r10, r11, r12, r13, r14, r15, r16;
 
-    /** Creates an empty reservoir with the default table capacity. */
+    /** Creates an empty unbounded reservoir with the default table capacity. */
     Reservoir() {
-      this.map = new ConcurrentHashMap<>();
+      this(0, false);
+    }
+
+    /**
+     * Creates an empty reservoir with the default table capacity.
+     *
+     * @param bounded whether the capacity guard is on (and the estimate sampled)
+     */
+    Reservoir(boolean bounded) {
+      this(0, bounded);
     }
 
     /**
      * Creates an empty reservoir with a pre-sized table.
      *
-     * @param initialCapacity the expected distinct-key count
+     * <p>
+     * The pre-touch is deliberate: {@code new ConcurrentHashMap<>(n)} only sets {@code sizeCtl} and
+     * allocates the {@code Node[]} on the first {@code put}, under {@code initTable}'s
+     * {@code sizeCtl} CAS, while every other writer that arrives inside that window spins on
+     * {@code Thread.yield()}. Paying it here — on the deliverer's thread, before this reservoir is
+     * published — keeps a 1-4MB allocation and its zero-fill off every business writer's first
+     * miss after a rotation.
+     *
+     * @param initialCapacity the expected distinct-key count ({@code <= 0} = the default table)
+     * @param bounded         whether the capacity guard is on (and the estimate sampled)
      */
-    Reservoir(int initialCapacity) {
-      this.map = new ConcurrentHashMap<>(initialCapacity);
+    Reservoir(int initialCapacity, boolean bounded) {
+      super(initialCapacity > 0 ? new ConcurrentHashMap<>(initialCapacity) : new ConcurrentHashMap<>(), bounded);
+      if (initialCapacity > 0) {
+        map.put(PRETOUCH_KEY, new ColdAdder(0L));
+        map.remove(PRETOUCH_KEY);
+      }
     }
 
     /**
@@ -2017,9 +2216,20 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       return ((int) STATE.getAcquire(this) & COLD_WRITE_MASK) != 0;
     }
 
-    /** @return the sampled distinct-key estimate of this cycle's table */
+    /**
+     * This cycle's distinct-key count.
+     *
+     * <p>
+     * Bounded mode reads the sampled estimate — the capacity guard is its only consumer, and it
+     * carries the 10% admission headroom for the sampling error. Unbounded mode has no guard to
+     * feed, so it keeps no counter at all and reads the table's own size: a per-insert atomic that
+     * nothing on the write path ever reads is pure contention on the shared line (with the
+     * sampling mask degenerate to 0, every first insert charged the same word).
+     *
+     * @return the distinct-key count of this cycle's table
+     */
     long approxSize() {
-      return (long) APPROX_SIZE.getOpaque(this);
+      return bounded() ? (long) APPROX_SIZE.getOpaque(this) : map.size();
     }
 
     /** @param delta the sampled add to credit */
@@ -2033,11 +2243,17 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * transition is unbiased (the exact prefix is 1:1, the sampled tail's expectation is 1 per
      * key), and it keeps a small table's count — the one a metric or a fresh cycle reports — exact.
      *
+     * <p>
+     * Unbounded mode returns immediately: its estimate is {@link #approxSize()}'s table size.
+     *
      * @param hash the key's avalanched hash
      * @param mask the sampling mask
      * @param step the sample's credit ({@code mask + 1})
      */
     void countInsert(int hash, int mask, long step) {
+      if (!bounded()) {
+        return;
+      }
       if (approxSize() < EXACT_ESTIMATE_LIMIT) {
         addApproxSize(1L);
       } else if ((hash & mask) == 0) {
@@ -2047,11 +2263,12 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   }
 
   /**
-   * Return the sampled distinct-key estimate of the current table.
+   * Return the distinct-key count of the current table.
    *
-   * @return distinct key add, read from the O(1) per-reservoir estimate (data still
-   *         resident in writers' hot local maps is excluded; the sampling and the
-   *         rotation race are the documented approximation)
+   * @return distinct key add: exact when the counter is unbounded (the table's own size), a sampled
+   *         estimate with the 10% admission headroom behind it when a capacity is configured. Data
+   *         still resident in writers' hot local maps is excluded, and the rotation race is the
+   *         documented approximation of both modes.
    */
   public long estimatedSizeOfKeysCount() {
     return reservoir.approxSize();
@@ -2270,16 +2487,15 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       // the method Javadoc's ordering contract).
       sweepHistogram(snapshot, pass, windowMs);
       estimateBoundary(pass);
-      selectBoundary(pass, windowMs);
+      selectBoundary(pass, snapshot, windowMs);
       decay(pass);
-      computeReading(pass, distinctKeys, snapshotSum, windowMs);
+      computeReading(pass, snapshot);
     }
   }
 
   /**
-   * Opportunistic shrink of the reused scan arrays ({@link #allValues} /
-   * {@link #allHashes}, the index views and the selection buffer), run at the start of every
-   * scan tide's sweep: an array holding at least
+   * Opportunistic shrink of the reused scan arrays (the index views, their split hashes and the
+   * selection buffer), run at the start of every scan tide's sweep: an array holding at least
    * {@link #SCAN_ARRAY_SHRINK_FACTOR}x the current tide's need is
    * downsized to {@code max(distinctKeys, SCAN_ARRAY_INITIAL_CAPACITY)}.
    *
@@ -2307,7 +2523,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * under-covers the snapshot is re-grown immediately.
    *
    * <p>
-   * Only the always-full views are pre-sized elsewhere; the filtered views
+   * Only the delivered snapshot's own arrays are always full; the filtered views
    * ({@link #candidateIdx}, {@link #aboveKthIdx}) stay demand-grown on
    * purpose. Pre-sizing them to {@code distinctKeys} would commit the whole
    * snapshot's worth of memory for lists that hold ~{@code hotLimit}
@@ -2319,17 +2535,13 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    */
   private void shrinkScanArrays(int distinctKeys) {
     int target = Math.max(distinctKeys, SCAN_ARRAY_INITIAL_CAPACITY);
-    // allValues/allHashes grow in lockstep, so one check covers the pair
-    if (shouldShrink(allValues.length, target)) {
-      // Every array below is rewritten from index 0 before it is read, so a copy of the old
-      // prefix is wasted memory bandwidth; allocate the new length directly.
-      allValues = new long[target];
-      allHashes = new int[target];
-    }
     candidateIdx = shrinkScanView(candidateIdx, target);
     aboveKthIdx = shrinkScanView(aboveKthIdx, target);
     splitIdx = shrinkScanView(splitIdx, target);
+    splitHashes = shrinkScanView(splitHashes, target);
     if (shouldShrink(selectValues.length, target)) {
+      // The buffer is rewritten from index 0 before it is read, so a copy of the old prefix is
+      // wasted memory bandwidth; allocate the new length directly.
       selectValues = new long[target];
     }
   }
@@ -2355,16 +2567,23 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   /**
    * One pass over the snapshot: the log2-bucket location histogram AND the promotion
    * candidates (keys at or above the floor — the promote condition
-   * {@code v >= max(floor, boundary)} always implies {@code v >= floor}). Every entry's
-   * (value, hash) is packed into {@link #allValues} / {@link #allHashes} so the saturated
-   * branch reuses them; the same sweep collects the kth-shortcut list. Runs BEFORE
+   * {@code v >= max(floor, boundary)} always implies {@code v >= floor}). The same sweep
+   * collects the kth-shortcut list. Runs BEFORE
    * {@link #decayCounts(PromotionPass)} because the incumbent capture needs the pre-decay beacon
    * state.
+   *
+   * <p>
+   * <b>Only {@code counts[]} is read.</b> The delivered snapshot is already a flat
+   * structure-of-arrays, so the values need no second copy: packing them into a
+   * deliverer-side {@code long[]} wrote 800KB per 100k-key tide and read it back from three
+   * phases for a value that was already at {@code counts[i]}. The avalanched hashes are derived
+   * on demand instead ({@link #splitIncumbents}, {@link #computeReading}) from the few keys that
+   * survive a view's threshold filter: at 100k keys and {@code hotLimit} 1024 that is ~1k
+   * {@code String} dereferences instead of 100k, plus the 400KB hash array.
    */
   @SuppressWarnings("all")
   private void sweepHistogram(TideSnapshot snapshot, PromotionPass pass, long windowMs) {
     int distinctKeys = snapshot.size();
-    String[] keys = snapshot.keys();
     long[] counts = snapshot.counts();
     Arrays.fill(histogram, 0);
 
@@ -2373,65 +2592,64 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // workloads copy-free (see shrinkScanArrays).
     shrinkScanArrays(distinctKeys);
 
-    // (packed snapshot): ensure the packed (value, hash) arrays cover the
-    // snapshot before the sweep — every entry is packed (the saturated
-    // branch needs v <= 0 members too, see {@link #allValues}), so the
-    // capacity is the distinct-key add, grown by doubling like
-    // {@link #candidateIdx}.
-    if (allValues.length < distinctKeys) {
-      int grown = Integer.highestOneBit(distinctKeys - 1) << 1;
-
-      // The packed arrays are filled from 0 in this sweep; a copy of the previous prefix would
-      // only be overwritten.
-      allValues = new long[grown];
-      allHashes = new int[grown];
-    }
-    // The auxiliary index views grow on demand below. Pre-sizing them to the whole snapshot
-    // committed memory for views a tide might not use (the kth-shortcut list, a
-    // low-cardinality bucket) without saving a copy: the sweep still writes them from 0.
-
     long prevKth = lastKth < 0L ? -1L : MoonsTidalForce.scaleBoundary(lastKth, windowMs);
     // A previous boundary of 1 admits almost the whole snapshot, so the list would be as large
     // as the bucket path it replaces: below 2 the filter buys nothing and is skipped.
     boolean collectAboveKth = prevKth > 1;
+    int floor = pass.floor;
     int candSize = 0;
     int aboveKthSize = 0;
 
-    for (int i = 0; i < distinctKeys; i++) {
-      long v = counts[i];
-      // One avalanche per key, cached for the packed arrays AND the
-      // candidate index view (see {@link #candidateIdx}) — never computed
-      // twice for the same key. Packed BEFORE the floor filter: the
-      // saturated branch counts v <= 0 members (the stale-squatting
-      // signal) and needs their hashes too.
-      allValues[i] = v;
-      allHashes[i] = mixHash(keys[i].hashCode());
-      if (v <= 0) {
-        continue;
-      }
-
-      // 63 - numberOfLeadingZeros(v) is floor(log2(v)) for a positive long and stays in [0, 62].
-      histogram[63 - Long.numberOfLeadingZeros(v)]++;
-      // (kth-shortcut filter, design decisions: counting engine): collect every key at or above
-      // the previous tide's exact boundary — the list {@link #selectBoundary}
-      // selects over when it provably holds this cycle's k-th largest (see
-      // the method's Javadoc). One comparison per snapshot entry, paid on
-      // every scan tide; the first tide (lastKth = -1) skips the branch.
-      if (collectAboveKth && v >= prevKth) {
-        if (aboveKthIdx.length == aboveKthSize) {
-          aboveKthIdx = Arrays.copyOf(aboveKthIdx, aboveKthIdx.length << 1);
+    // (branch nesting): in the steady state the previous boundary is at or above the floor, so a
+    // cold-tail key (80-90% of a Zipfian snapshot) fails one comparison and skips both views
+    // instead of being tested twice.
+    if (collectAboveKth && prevKth >= floor) {
+      for (int i = 0; i < distinctKeys; i++) {
+        long v = counts[i];
+        if (v <= 0) {
+          continue;
         }
-        aboveKthIdx[aboveKthSize++] = i;
-      }
-
-      if (v >= pass.floor) {
-        if (candidateIdx.length == candSize) {
-          candidateIdx = Arrays.copyOf(candidateIdx, candidateIdx.length << 1);
+        // 63 - numberOfLeadingZeros(v) is floor(log2(v)) for a positive long and stays in [0, 62].
+        histogram[63 - Long.numberOfLeadingZeros(v)]++;
+        if (v >= floor) {
+          if (candidateIdx.length == candSize) {
+            candidateIdx = Arrays.copyOf(candidateIdx, candidateIdx.length << 1);
+          }
+          candidateIdx[candSize++] = i;
+          // (kth-shortcut filter, design decisions: counting engine): collect every key at or
+          // above the previous tide's exact boundary — the list {@link #selectBoundary} selects
+          // over when it provably holds this cycle's k-th largest (see the method's Javadoc).
+          // Paid on every scan tide; the first tide (lastKth = -1) skips the list entirely.
+          if (v >= prevKth) {
+            if (aboveKthIdx.length == aboveKthSize) {
+              aboveKthIdx = Arrays.copyOf(aboveKthIdx, aboveKthIdx.length << 1);
+            }
+            aboveKthIdx[aboveKthSize++] = i;
+          }
         }
-        candidateIdx[candSize++] = i;
+      }
+    } else {
+      for (int i = 0; i < distinctKeys; i++) {
+        long v = counts[i];
+        if (v <= 0) {
+          continue;
+        }
+        histogram[63 - Long.numberOfLeadingZeros(v)]++;
+        if (collectAboveKth && v >= prevKth) {
+          if (aboveKthIdx.length == aboveKthSize) {
+            aboveKthIdx = Arrays.copyOf(aboveKthIdx, aboveKthIdx.length << 1);
+          }
+          aboveKthIdx[aboveKthSize++] = i;
+        }
+        if (v >= floor) {
+          if (candidateIdx.length == candSize) {
+            candidateIdx = Arrays.copyOf(candidateIdx, candidateIdx.length << 1);
+          }
+          candidateIdx[candSize++] = i;
+        }
       }
     }
-    pass.packedSize = distinctKeys;
+    pass.distinctKeys = distinctKeys;
     pass.aboveKthSize = aboveKthSize;
     pass.candSize = candSize;
   }
@@ -2470,8 +2688,13 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * The threshold becomes {@code max(floor, kth)}; the blocked band and the
    * incumbent/newcomer overflow gate derive from the same exact cutoff.
    * design decisions: counting engine.
+   *
+   * @param pass     the pass state (the views and the located bucket)
+   * @param snapshot the tide's delivered counts and keys
+   * @param windowMs the measured window, for the shortcut seed
    */
-  private void selectBoundary(PromotionPass pass, long windowMs) {
+  private void selectBoundary(PromotionPass pass, TideSnapshot snapshot, long windowMs) {
+    long[] counts = snapshot.counts();
     int b = pass.boundaryBucket;
     if (b < 0) {
       return;
@@ -2489,7 +2712,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       qualifying = pass.above + bucketCount;
     } else {
       boolean floorBelowBucketEdge = pass.floor <= pass.boundary;
-      int scanLimit = floorBelowBucketEdge ? pass.candSize : pass.packedSize;
+      int scanLimit = floorBelowBucketEdge ? pass.candSize : pass.distinctKeys;
       // (cost gate): the shortcut spends O(list) where the bucket path spends O(bucket + list), so
       // it only pays when the list is not materially larger than what the bucket path scans. A
       // stale low lastKth makes the list the whole snapshot; the gate then keeps the bucket path.
@@ -2497,7 +2720,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         int n = pass.aboveKthSize;
         ensureSelectValues(n);
         for (int i = 0; i < n; i++) {
-          selectValues[i] = allValues[aboveKthIdx[i]];
+          selectValues[i] = counts[aboveKthIdx[i]];
         }
         // The three-way post-condition yields the cutoff AND its qualifying count: everything
         // before lt is strictly below kth, everything from lt on is at or above it.
@@ -2507,14 +2730,14 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       } else if (bucketCount <= need) {
         // The bucket fits in the remaining slots: the cutoff is its minimum and every bucket key
         // qualifies. Non-positive counts cannot match: their unsigned shift is never 1.
-        kth = minInBucket(b, scanLimit, floorBelowBucketEdge);
+        kth = minInBucket(counts, b, scanLimit, floorBelowBucketEdge);
         qualifying = pass.above + bucketCount;
       } else {
         // (exact selection): the need-th largest within the bucket IS the k-th largest of the
         // snapshot — the `above` keys in higher buckets all qualify. Selecting over the values
-        // (not an index view) keeps the scan sequential and leaves the packed pairing untouched.
+        // (not an index view) keeps the scan sequential and leaves the snapshot untouched.
         ensureSelectValues(bucketCount);
-        int n = collectBucketValues(b, scanLimit, floorBelowBucketEdge);
+        int n = collectBucketValues(counts, b, scanLimit, floorBelowBucketEdge);
         int lt = selectKthPartition(selectValues, n, need);
         kth = selectValues[lt];
         qualifying = pass.above + (n - lt);
@@ -2539,7 +2762,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       pass.overflow = qualifying > hotLimit;
       pass.blockedKeys = 0;
       if (pass.overflow) {
-        splitIncumbents(pass, kth);
+        splitIncumbents(pass, kth, snapshot.keys(), counts);
       }
     } else {
       // the floor dominates: the threshold is the floor; the blocked band
@@ -2551,18 +2774,28 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     }
   }
 
-  private long minInBucket(int bucket, int scanLimit, boolean floorBelowBucketEdge) {
+  /**
+   * The minimum value inside the boundary bucket, scanned over the candidate view (when the floor
+   * sits at or below the bucket's edge) or over the whole snapshot.
+   *
+   * @param counts               the delivered snapshot's flat counts
+   * @param bucket               the boundary bucket
+   * @param scanLimit            the view size to scan
+   * @param floorBelowBucketEdge whether the scan goes through {@link #candidateIdx}
+   * @return the bucket's smallest value
+   */
+  private long minInBucket(long[] counts, int bucket, int scanLimit, boolean floorBelowBucketEdge) {
     long minVal = Long.MAX_VALUE;
     if (floorBelowBucketEdge) {
       for (int i = 0; i < scanLimit; i++) {
-        long v = allValues[candidateIdx[i]];
+        long v = counts[candidateIdx[i]];
         if ((v >>> bucket) == 1 && v < minVal) {
           minVal = v;
         }
       }
     } else {
       for (int i = 0; i < scanLimit; i++) {
-        long v = allValues[i];
+        long v = counts[i];
         if ((v >>> bucket) == 1 && v < minVal) {
           minVal = v;
         }
@@ -2571,18 +2804,27 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     return minVal;
   }
 
-  private int collectBucketValues(int bucket, int scanLimit, boolean floorBelowBucketEdge) {
+  /**
+   * Copy the boundary bucket's values into {@link #selectValues} for the in-bucket selection.
+   *
+   * @param counts               the delivered snapshot's flat counts
+   * @param bucket               the boundary bucket
+   * @param scanLimit            the view size to scan
+   * @param floorBelowBucketEdge whether the scan goes through {@link #candidateIdx}
+   * @return the number of values copied
+   */
+  private int collectBucketValues(long[] counts, int bucket, int scanLimit, boolean floorBelowBucketEdge) {
     int n = 0;
     if (floorBelowBucketEdge) {
       for (int i = 0; i < scanLimit; i++) {
-        long v = allValues[candidateIdx[i]];
+        long v = counts[candidateIdx[i]];
         if ((v >>> bucket) == 1) {
           selectValues[n++] = v;
         }
       }
     } else {
       for (int i = 0; i < scanLimit; i++) {
-        long v = allValues[i];
+        long v = counts[i];
         if ((v >>> bucket) == 1) {
           selectValues[n++] = v;
         }
@@ -2614,8 +2856,18 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * {@code viewSize - 1} downward. The fronts cannot cross — every qualifying key lands on
    * exactly one side — and each side keeps its snapshot order, so the capacity break is
    * deterministic.
+   *
+   * <p>
+   * This is the only phase that hashes a candidate, because it is the only one that must test
+   * PRE-decay membership; the hash it derives is cached in {@link #splitHashes} so the promotion
+   * pass re-reads it instead of avalanching the same key again on an overflow tide.
+   *
+   * @param pass   the pass state (its views and the split cursors)
+   * @param kth    the exact cutoff of this tide
+   * @param keys   the delivered snapshot's keys
+   * @param counts the delivered snapshot's flat counts
    */
-  private void splitIncumbents(PromotionPass pass, long kth) {
+  private void splitIncumbents(PromotionPass pass, long kth, String[] keys, long[] counts) {
     // (shortcut view): on the kth-shortcut path every key at or above kth
     // is inside aboveKthIdx, so the split walks that view (~hotLimit
     // entries) instead of every candidate at or above the floor — under a
@@ -2628,16 +2880,24 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     if (splitIdx.length < viewSize) {
       splitIdx = new int[viewSize];
     }
+    if (splitHashes.length < viewSize) {
+      splitHashes = new int[viewSize];
+    }
 
     int inc = 0;
     int newStart = viewSize;
     for (int cIdx = 0; cIdx < viewSize; cIdx++) {
-      int packedIdx = view[cIdx];
-      if (allValues[packedIdx] >= kth) {
-        if (isBeaconMember(allHashes[packedIdx], 1)) {
-          splitIdx[inc++] = packedIdx;
+      int snapshotIdx = view[cIdx];
+      if (counts[snapshotIdx] >= kth) {
+        int h = mixHash(keys[snapshotIdx].hashCode());
+        if (isBeaconMember(h, 1)) {
+          splitIdx[inc] = snapshotIdx;
+          splitHashes[inc] = h;
+          inc++;
         } else {
-          splitIdx[--newStart] = packedIdx;
+          newStart--;
+          splitIdx[newStart] = snapshotIdx;
+          splitHashes[newStart] = h;
         }
       }
     }
@@ -2759,8 +3019,16 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * {@code preDecayRemain} — the set inherited for renewal (design decisions: counting engine). A
    * cold start ({@code preDecayRemain == 0}) falls back to the promoted share, which reads 1.0 on
    * the very tide that fills an empty set.
+   *
+   * @param pass     the pass state (the split view or the threshold band, and the outputs)
+   * @param snapshot the tide's delivered counts and keys
    */
-  private void computeReading(PromotionPass pass, int distinctKeys, long snapshotSum, long windowMs) {
+  private void computeReading(PromotionPass pass, TideSnapshot snapshot) {
+    String[] keys = snapshot.keys();
+    long[] counts = snapshot.counts();
+    int distinctKeys = snapshot.size();
+    long snapshotSum = snapshot.totalSum();
+    long windowMs = snapshot.windowMs();
     int memberKeys = 0;
     long memberEarnings = 0L;
     int activeMemberCount = 0;
@@ -2784,13 +3052,13 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         // renews fully and leaves pass 2 nothing to promote (stable freeze, not rotation). The
         // split already filtered at the exact cutoff, so no threshold test is repeated here.
         for (int iIdx = 0; iIdx < pass.incSize; iIdx++) {
-          int packedIdx = splitIdx[iIdx];
-          long v = allValues[packedIdx];
+          int snapshotIdx = splitIdx[iIdx];
+          long v = counts[snapshotIdx];
           incumbentRenewals++;
           memberKeys++;
           memberEarnings += v;
           promotedThisTideCount++;
-          if (promoteToBeacon(allHashes[packedIdx])) {
+          if (promoteToBeacon(splitHashes[iIdx])) {
             pass.remain++;
           }
         }
@@ -2809,12 +3077,12 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
           if (pass.remain >= hotLimit) {
             break;
           }
-          int packedIdx = splitIdx[nIdx];
-          long v = allValues[packedIdx];
+          int snapshotIdx = splitIdx[nIdx];
+          long v = counts[snapshotIdx];
           memberKeys++;
           memberEarnings += v;
           promotedThisTideCount++;
-          if (promoteToBeacon(allHashes[packedIdx])) {
+          if (promoteToBeacon(splitHashes[nIdx])) {
             pass.remain++;
           }
         }
@@ -2822,15 +3090,17 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         // (shortcut view): the smaller of the two views that provably contain the threshold band.
         // On the shortcut path every key at or above the cutoff is inside aboveKthIdx; otherwise
         // candidateIdx holds every key at or above the floor, and the threshold is at least that.
+        // The hash is derived here, for the keys that clear the threshold only — the sweep no
+        // longer avalanches a key it is about to discard.
         boolean useAbove = useAboveKthView(pass);
         int[] view = useAbove ? aboveKthIdx : candidateIdx;
         int viewSize = useAbove ? pass.aboveKthSize : pass.candSize;
         long threshold = pass.threshold;
         for (int cIdx = 0; cIdx < viewSize; cIdx++) {
-          int packedIdx = view[cIdx];
-          long v = allValues[packedIdx];
+          int snapshotIdx = view[cIdx];
+          long v = counts[snapshotIdx];
           if (v >= threshold) {
-            int h = allHashes[packedIdx];
+            int h = mixHash(keys[snapshotIdx].hashCode());
             boolean wasMember = isBeaconMember(h, 1);
             // A non-overflow selection only bounds the CURRENT tide's qualifying set; it does not
             // account for the active slots that survived the decay. Once those fill the hot set,
@@ -2853,18 +3123,18 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       }
     } else {
       // (saturated): every slot is occupied, so no promotion scan runs; the renewal and earnings
-      // signals are enumerated over the packed arrays from the histogram sweep (the pass-1 hashes
-      // are reused, one mixHash per key per tide). A live member that still earns the threshold is
+      // signals are enumerated over the delivered arrays (one mixHash per key per tide, and only
+      // for the keys still tracked in the beacon). A live member that still earns the threshold is
       // renewed IN PLACE: its rooms are already active, so the renewal consumes no slot (design
       // decisions: counting engine). A member that does not earn is counted as an
       // occupied slot with its residual earnings — the squatting signal — and decays out on the
       // normal schedule. Snapshot keys that are not members are cold keys waiting for a slot and
       // must not enter the numerator.
       long threshold = pass.threshold;
-      for (int i = 0; i < pass.packedSize; i++) {
-        int h = allHashes[i];
+      for (int i = 0; i < pass.distinctKeys; i++) {
+        int h = mixHash(keys[i].hashCode());
         if (isBeaconMember(h, 1)) {
-          long v = allValues[i];
+          long v = counts[i];
           memberEarnings += v;
           activeMemberCount++;
           if (v >= threshold) {
@@ -3049,6 +3319,10 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
 
   @Override
   public void afterPropertiesSet() {
+    // A second afterPropertiesSet() must not arm a second independent chain beside the live one.
+    if (deliveryStarted) {
+      return;
+    }
     // Fail fast before arming delivery: a null external scheduler would
     // otherwise NPE inside scheduleTide, be caught by its guard, and log
     // "buffered counts will be delayed" while delivery would in fact never
@@ -3183,12 +3457,23 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   }
 
   /**
-   * Cache-line isolation, lead pad: 120 bytes before the writer-owned block. Together with the
+   * Cache-line isolation, lead pad: 124 bytes before the writer-owned block. Together with the
    * object header this lands the writer's fields on their own line, away from whatever the
    * allocator placed before the instance.
+   *
+   * <p>
+   * The {@code int} is not decoration: JDK 15+ reuses the empty slots a superclass leaves, so a
+   * leading pad made only of {@code long}s had its 4B header hole backfilled with a subclass field
+   * — measured on this hierarchy, {@code lastSlot} landed at offset 12, i.e. the object's first
+   * 4 bytes were a live writer field sharing a line with the previous allocation, exactly what the
+   * pad exists to prevent. Declaring the {@code int} here consumes the hole (verified: the first
+   * long now starts at 16 and {@code lastSlot} moved to 136).
    */
   @SuppressWarnings("unused")
   private abstract static class CeilsPad0 {
+
+    /** Consumes the 4B hole after the 12B header, which a subclass field would otherwise fill. */
+    int p00;
 
     long p01, p02, p03, p04, p05, p06, p07, p08;
     long p09, p10, p11, p12, p13, p14, p15;
@@ -3281,6 +3566,16 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     private static final VarHandle OCCUPIED = MethodHandles.arrayElementVarHandle(long[].class);
     private static final VarHandle RESET_REQUESTED = varHandle(Ceils.class, "resetRequested", boolean.class);
 
+    /** {@link #tryDirectHit}'s "applied here" state (no slot index can be negative). */
+    static final int DIRECT_HIT = -1;
+
+    /**
+     * {@link #tryDirectHit}'s flag that its bounded walk ran out on an occupied slot: the low bits
+     * are then the next slot to probe, not an empty slot found. Cleared by {@code & ~} — the slot
+     * space is {@link #LOCAL_CAPACITY}, far below the flag.
+     */
+    static final int PROBE_CONT_BIT = 1 << 30;
+
     /**
      * The deliverer's request to reclaim this map, set when the claimed slots stopped earning and
      * cleared by the owner's own discharge. Read once per add before the MRU probe: a check behind
@@ -3371,13 +3666,21 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * shared beacon, so a cross-core invalidation of the beacon cannot tax the steady state; a
      * miss is one plain load and falls through to the beacon route.
      *
+     * <p>
+     * The return value is a probe state, not a boolean: the walk already knows where the key's
+     * chain ended, and the caller's claim ({@link #addOrBypass}) would otherwise restart at
+     * {@code indexOf(h)} and compare the same tags again — at a 0.5 load factor an unsuccessful
+     * linear probe averages 2.5 slots, so a bypassing hot key paid that walk twice.
+     *
      * @param key   the accessed key
      * @param delta the number of accesses
      * @param h     the avalanched key hash
-     * @return {@code true} if the increment was fully handled here
+     * @return {@link #DIRECT_HIT} when the increment was applied here; otherwise the slot a claim
+     *         may resume at, ORed with {@link #PROBE_CONT_BIT} when the walk stopped on a full
+     *         window rather than on an empty tag
      */
     @SuppressWarnings("all")
-    boolean tryDirectHit(String key, long delta, int h) {
+    int tryDirectHit(String key, long delta, int h) {
       int tag = tagOf(h);
       int mask = LOCAL_CAPACITY - 1;
       int i = indexOf(h);
@@ -3387,19 +3690,19 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       for (int probe = 0; probe < DIRECT_PROBE_LIMIT; probe++) {
         int curTag = tags[i];
         if (curTag == 0) {
-          return false;
+          return i;
         }
         if (curTag == tag) {
           String k = keys[i];
           if (k == key || key.equals(k)) {
             COUNTS.setOpaque(counts, i, counts[i] + delta);
             recordMru(key, i);
-            return true;
+            return DIRECT_HIT;
           }
         }
         i = (i + 1) & mask;
       }
-      return false;
+      return i | PROBE_CONT_BIT;
     }
 
     /**
@@ -3416,17 +3719,19 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * shared table once (design decisions: counting engine); a stale set is reclaimed by the
      * deliverer's {@link #resetRequested} flag off the write path.
      *
-     * @param owner the owning counter (passed per call, never stored — see the class note)
-     * @param key   the accessed key
-     * @param delta the number of accesses
-     * @param h     the avalanched key hash ({@code mixHash(key.hashCode())})
+     * @param owner      the owning counter (passed per call, never stored — see the class note)
+     * @param key        the accessed key
+     * @param delta      the number of accesses
+     * @param h          the avalanched key hash ({@code mixHash(key.hashCode())})
+     * @param startProbe the slot {@link #tryDirectHit} stopped at ({@code -1} = start at the key's
+     *                   home slot)
      * @return {@code true} when the increment landed locally, {@code false} when the map is full
      *         and the caller must bypass to the shared table
      */
     @SuppressWarnings("all")
-    boolean addOrBypass(WaveCounter owner, String key, long delta, int h) {
+    boolean addOrBypass(WaveCounter owner, String key, long delta, int h, int startProbe) {
       int tag = tagOf(h);
-      int i = indexOf(h);
+      int i = startProbe >= 0 ? startProbe : indexOf(h);
       int mask = LOCAL_CAPACITY - 1;
       for (;;) {
         int curTag = tags[i];
@@ -3488,7 +3793,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * @param res   the reserved reservoir to merge into
      */
     void dischargeInto(WaveCounter owner, Reservoir res) {
-      ConcurrentHashMap<String, LongAdder> table = res.map;
+      ConcurrentHashMap<String, ColdAdder> table = res.map;
       lock.lock();
       try {
         for (int w = 0; w < occupied.length; w++) {
@@ -3590,7 +3895,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      *                       dead-writer drain
      */
     private void waveDeltaTo(WaveCounter owner, Reservoir res, boolean checkStaleness) {
-      ConcurrentHashMap<String, LongAdder> table = res.map;
+      ConcurrentHashMap<String, ColdAdder> table = res.map;
       boolean markedQuiescence = false;
       int occupiedCount = 0;
       int decayedOut = 0;
@@ -3762,6 +4067,78 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   ) {}
 
   /**
+   * Reused collector for one tide's snapshot (deliverer-only, under {@link #tideExecutionLock}).
+   *
+   * <p>
+   * {@link ConcurrentHashMap#forEach} hands each entry to a {@link BiConsumer} directly from the
+   * bin node, so a walk allocates no {@code MapEntry} — the entry-set iterator allocates one (24B)
+   * per entry and its {@code Traverser}-driven {@code next()} is too irregular for C2 to
+   * scalar-replace. The arrays are still allocated per tide: the delivered {@link TideSnapshot}
+   * owns them, so {@link #finish(long)} drops this holder's references and a retained collector can
+   * never pin (or alias) a delivered window.
+   */
+  private static final class SnapshotCollector implements BiConsumer<String, ColdAdder> {
+
+    /** Parked values between tides: a delivered window's arrays are never retained here. */
+    private static final String[] NO_KEYS = new String[0];
+    private static final long[] NO_COUNTS = new long[0];
+
+    private String[] keys = NO_KEYS;
+    private long[] counts = NO_COUNTS;
+    private int size;
+    private long sum;
+
+    /**
+     * Start a walk expected to hold {@code capacity} entries.
+     *
+     * @param capacity the table's size (a hint: the walk grows the arrays if it turns out longer)
+     */
+    void reset(int capacity) {
+      int cap = Math.max(16, capacity);
+      this.keys = new String[cap];
+      this.counts = new long[cap];
+      this.size = 0;
+      this.sum = 0L;
+    }
+
+    /**
+     * @param key   a delivered key
+     * @param adder its accumulator
+     */
+    @Override
+    public void accept(String key, ColdAdder adder) {
+      long s = adder.sum();
+      String[] k = keys;
+      if (size == k.length) {
+        int grown = k.length + (k.length >>> 1);
+        k = keys = Arrays.copyOf(k, grown);
+        counts = Arrays.copyOf(counts, grown);
+      }
+      k[size] = key;
+      counts[size] = s;
+      size++;
+      if (s > 0L) {
+        sum += s;
+      }
+    }
+
+    /**
+     * Hand the collected window to a snapshot and release this holder's arrays.
+     *
+     * @param windowMs the measured accumulation window
+     * @return the delivered snapshot
+     */
+    TideSnapshot finish(long windowMs) {
+      TideSnapshot snapshot = new TideSnapshot(keys, counts, size, sum, windowMs);
+      this.keys = NO_KEYS;
+      this.counts = NO_COUNTS;
+      this.size = 0;
+      this.sum = 0L;
+      return snapshot;
+    }
+  }
+
+  /**
    * Mutable per-tide state of one promotion pass (deliverer-only, reused across tides): the phase
    * outputs thread through the pass methods (sweepHistogram, estimateBoundary, selectBoundary,
    * decay, computeReading) instead of nine positional primitives — each phase fills the fields the
@@ -3791,8 +4168,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     int candSize;
     /** First newcomer slot in splitIdx (newcomers fill from newEnd - 1 downward). */
     int newStart;
-    /** Entries packed into allValues / allHashes by the histogram sweep. */
-    int packedSize;
+    /** Distinct keys the histogram sweep scanned (the saturated branch's iteration bound). */
+    int distinctKeys;
     /** The promotion threshold: max of the floor and the (refined) boundary. */
     long threshold;
     /**
@@ -3847,7 +4224,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     void reset(int floor) {
       this.floor = floor;
       this.threshold = floor;
-      this.packedSize = 0;
+      this.distinctKeys = 0;
       this.candSize = 0;
       this.aboveKthSize = 0;
       this.aboveKthView = false;

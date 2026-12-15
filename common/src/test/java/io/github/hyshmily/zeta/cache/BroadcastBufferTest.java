@@ -195,31 +195,50 @@ class BroadcastBufferTest {
   }
 
   /**
-   * Verifies that the pending map is capped: recording exactly the cap never flushes by itself, and
-   * the first record above the cap is dropped while forcing an automatic flush of every buffered
-   * key.
+   * The cap is a flush trigger, not a drop trigger: the record that fills the buffer expedites the
+   * flush instead of waiting out the debounce, so the next new key is not the one that starts
+   * losing hints.
    */
   @Test
-  void record_whenExceedingCap_shouldDropTheRecordAndForceFlush() throws Exception {
+  void record_whenReachingTheCap_shouldExpediteTheFlush() throws Exception {
     AtomicInteger sent = new AtomicInteger(0);
     CountDownLatch allSent = installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES);
 
-    // Long flush delay so the deferred flush cannot fire during this test
+    // Long flush delay: only the cap can make this flush run within the test's budget.
     BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
 
     for (int i = 0; i < BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
       buf.record("key-" + i, i, null);
     }
-    // At exactly the cap nothing is sent yet (threshold is strictly greater-than)
-    Thread.sleep(300);
-    assertThat(sent).hasValue(0);
 
-    // One more record crosses the cap: it is not buffered, and the flush it forces drains the rest.
-    buf.record("key-cap", 1L, null);
     boolean flushed = allSent.await(10_000, TimeUnit.MILLISECONDS);
-    org.junit.jupiter.api.Assertions.assertTrue(flushed, "Forced flush should have fired within timeout");
+    org.junit.jupiter.api.Assertions.assertTrue(flushed, "A full buffer should flush immediately");
     assertThat(sent).hasValue(BroadcastBuffer.MAX_PENDING_ENTRIES);
+    assertThat(buf.saturationDrops()).isZero();
+  }
+
+  /**
+   * A record that arrives while the buffer is still full is refused — the map stays bounded — and
+   * the refusal expedites a flush, so the hint is lost to the cap rather than to a full buffer that
+   * never drains.
+   */
+  @Test
+  void record_whileTheBufferIsFull_shouldDropTheRecordAndForceFlush() {
+    // A scheduler that never runs the flush, so the buffer stays full for the second record.
+    ScheduledExecutorService stalled = mock(ScheduledExecutorService.class);
+    when(publisher.broadcastRefresh(anyString(), anyLong())).thenReturn(true);
+    BroadcastBuffer buf = new BroadcastBuffer(stalled, publisher, 5000L, null);
+
+    for (int i = 0; i < BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
+      buf.record("key-" + i, i, null);
+    }
+    verify(publisher, never()).broadcastRefresh(anyString(), anyLong());
+
+    buf.record("key-cap", 1L, null);
+
     assertThat(buf.saturationDrops()).isEqualTo(1L);
+    buf.flush();
+    verify(publisher, times(BroadcastBuffer.MAX_PENDING_ENTRIES)).broadcastRefresh(anyString(), anyLong());
   }
 
   /**
@@ -229,23 +248,23 @@ class BroadcastBufferTest {
   @Test
   void record_afterForcedFlush_shouldContinueBuffering() throws Exception {
     AtomicInteger sent = new AtomicInteger(0);
-    CountDownLatch allSent = installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES);
+    installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES);
 
     BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
 
-    for (int i = 0; i <= BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
-      // The record that crosses the cap is dropped; the flush it forces delivers the first MAX.
+    for (int i = 0; i < BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
       buf.record("key-" + i, i, null);
     }
-
-    boolean flushed = allSent.await(10_000, TimeUnit.MILLISECONDS);
-    org.junit.jupiter.api.Assertions.assertTrue(flushed, "Forced flush should have fired within timeout");
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (sent.get() < BroadcastBuffer.MAX_PENDING_ENTRIES && System.nanoTime() < deadline) {
+      Thread.sleep(5L);
+    }
     assertThat(sent).hasValue(BroadcastBuffer.MAX_PENDING_ENTRIES);
 
     buf.record("post-forced", 1L, null);
     buf.flush();
     verify(publisher).broadcastRefresh("post-forced", 1L);
-    assertThat(buf.saturationDrops()).isEqualTo(1L);
+    assertThat(buf.saturationDrops()).isZero();
   }
 
   // ── Scheduling behavior ──

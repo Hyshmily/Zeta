@@ -235,16 +235,17 @@ public final class GrpcAppLinks implements AutoCloseable {
         if (closed.get()) {
           return;
         }
-        endpoints
-          .keySet()
-          .removeIf(nodeId -> {
-            if (wanted.containsKey(nodeId)) {
-              return false;
-            }
-            detachTransport(nodeId, retired);
-            removedNodes.add(nodeId);
-            return true;
-          });
+        List<String> staleNodes = new ArrayList<>();
+        for (String nodeId : endpoints.keySet()) {
+          if (!wanted.containsKey(nodeId)) {
+            staleNodes.add(nodeId);
+          }
+        }
+        for (String nodeId : staleNodes) {
+          endpoints.remove(nodeId);
+          detachTransport(nodeId, retired);
+          removedNodes.add(nodeId);
+        }
         for (WorkerEndpoint endpoint : wanted.values()) {
           WorkerEndpoint current = endpoints.get(endpoint.nodeId());
           if (current != null && current.equals(endpoint)) {

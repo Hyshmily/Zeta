@@ -86,10 +86,7 @@ public final class WarmGate {
    * @return the resolved TTL contract
    */
   public static TtlContract resolveTtl(Duration hardTtl, @Nullable Duration softTtl) {
-    return new TtlContract(
-      TtlPolicy.requireDurationMs(hardTtl, "hardTtl"),
-      softTtl == null ? 0L : TtlPolicy.requireDurationMs(softTtl, "softTtl")
-    );
+    return TtlContract.of(hardTtl, softTtl);
   }
 
   /**

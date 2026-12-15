@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -67,6 +68,18 @@ class CacheLoaderFactoriesTest {
   }
 
   @Test
+  @DisplayName("supplying adapts a key-free supplier to both load and reload and admits everything")
+  void supplyingAdaptsAKeyFreeSupplier() {
+    AtomicInteger calls = new AtomicInteger();
+    CacheLoader<String, String> loader = CacheLoader.supplying(() -> "v-" + calls.incrementAndGet());
+
+    assertThat(loader.load("a")).isEqualTo("v-1");
+    assertThat(loader.reload("ignored")).as("reload still runs the same supplier").isEqualTo("v-2");
+    assertThat(loader.isCacheable("a", "v-1")).as("default admission admits every non-null value").isTrue();
+    assertThat(loader.load("a")).isEqualTo("v-3");
+  }
+
+  @Test
   @DisplayName("a null seam is rejected at the factory, not at the first load")
   void nullSeamsAreRejected() {
     assertThatThrownBy(() -> CacheLoader.admitting(null, (key, value) -> true)).isInstanceOf(
@@ -76,6 +89,7 @@ class CacheLoaderFactoriesTest {
     assertThatThrownBy(() -> CacheLoader.reloading(key -> key, key -> key, null))
       .as("the three-seam form takes a real predicate, not a null shortcut")
       .isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> CacheLoader.supplying(null)).isInstanceOf(NullPointerException.class);
   }
 
   @Test

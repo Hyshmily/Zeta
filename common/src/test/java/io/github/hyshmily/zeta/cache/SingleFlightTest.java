@@ -650,7 +650,7 @@ class SingleFlightTest {
     breaker.onFailure(new RuntimeException("trip"), breaker.tryAcquireStamp());
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
     assertThat(sf.loadOutcome("key", () -> "val").status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
-    assertThat(sf.isBreakerOpen()).isTrue();
+    assertThat(sf.isBreakerDegraded()).isTrue();
   }
 
   // ── Collection load tests ──
@@ -697,7 +697,7 @@ class SingleFlightTest {
 
     Map<String, Optional<String>> result = loadAll(sf, List.of("x", "y"), key -> "val");
     assertThat(result).hasSize(2).containsEntry("x", Optional.empty()).containsEntry("y", Optional.empty());
-    assertThat(sf.isBreakerOpen()).isTrue();
+    assertThat(sf.isBreakerDegraded()).isTrue();
   }
 
   /**

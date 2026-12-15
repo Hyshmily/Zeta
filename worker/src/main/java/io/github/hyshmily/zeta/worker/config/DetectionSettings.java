@@ -118,25 +118,10 @@ public record DetectionSettings(
     }
 
     private DetectionSettings validate() {
-      if (detection == null) {
-        throw new IllegalStateException("Invalid zeta.worker.detection configuration:\n  - detection must not be null");
-      }
       WorkerProperties.Window windowConfig = detection.getWindow();
-      if (windowConfig == null) {
-        errors.add("detection.window must not be null");
-      } else {
-        window = resolveGeometry(windowConfig);
-      }
+      window = resolveGeometry(windowConfig);
       WorkerProperties.Cooling cooling = detection.getCooling();
-      if (cooling == null) {
-        errors.add("detection.cooling must not be null");
-        cooling = new WorkerProperties.Cooling();
-      }
       WorkerProperties.Limits limits = detection.getLimits();
-      if (limits == null) {
-        errors.add("detection.limits must not be null");
-        limits = new WorkerProperties.Limits();
-      }
       List<WorkerProperties.Rule> configuredRules = detection.getRules();
       if (configuredRules == null) {
         errors.add("detection.rules must not be null; use an empty list");
@@ -164,7 +149,7 @@ public record DetectionSettings(
         errors.add("detection.cooling.sweep-interval (" + sweepIntervalMs + "ms) must be >= 1000ms");
       }
 
-      long retentionMs = windowConfig == null ? 0L : millis(windowConfig.getRetention(), "detection.window.retention");
+      long retentionMs = millis(windowConfig.getRetention(), "detection.window.retention");
       RuleSet ruleSet = null;
       if (window != null) {
         validateWindowBounds(retentionMs, lowQps);
@@ -240,7 +225,7 @@ public record DetectionSettings(
      */
     private boolean usesLowQps(List<WorkerProperties.Rule> configuredRules) {
       WorkerProperties.Defaults defaults = detection.getDefaults();
-      if (defaults != null && isLowQps(defaults.getCool())) {
+      if (isLowQps(defaults.getCool())) {
         return true;
       }
       for (WorkerProperties.Rule rule : configuredRules) {
@@ -259,6 +244,11 @@ public record DetectionSettings(
     @Nullable
     private WindowGeometry resolveGeometry(WorkerProperties.Window windowConfig) {
       long durationMs = millis(windowConfig.getDuration(), "detection.window.duration");
+      if (durationMs <= 0L) {
+        // millis() already recorded the missing/zero/overflow error; the geometry bound check
+        // would add a misleading "0ms must be >= slices" line on top of it.
+        return null;
+      }
       try {
         WindowGeometry geometry = WindowGeometry.of(durationMs, windowConfig.getSlices());
         if (!geometry.exact()) {
@@ -292,8 +282,8 @@ public record DetectionSettings(
     @Nullable
     private HotKeyRule resolveDefaultRule() {
       WorkerProperties.Defaults defaults = detection.getDefaults();
-      Integer hotQps = defaults != null ? defaults.getHotQps() : null;
-      WorkerProperties.Cool cool = defaults != null ? defaults.getCool() : null;
+      Integer hotQps = defaults.getHotQps();
+      WorkerProperties.Cool cool = defaults.getCool();
       if (hotQps == null || cool == null) {
         if (detection.isEnabled()) {
           errors.add("detection.defaults is required in full (hot-qps + cool) when detection is enabled");

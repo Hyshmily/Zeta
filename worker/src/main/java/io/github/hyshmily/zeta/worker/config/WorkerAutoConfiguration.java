@@ -824,12 +824,18 @@ public class WorkerAutoConfiguration {
     ) {
       return new SmartLifecycle() {
         private volatile boolean running;
+        /** The endpoint accepts handler registration only once, before its first start. */
+        private boolean registered;
 
         @Override
         public void start() {
           if (running) {
             return;
           }
+          if (registered) {
+            throw new IllegalStateException("Worker stream endpoint cannot restart after it started");
+          }
+          registered = true;
           String appName = appProperties.getAppName();
           server.on(WireFrame.Tag.REPORT, consumer::onFrame);
           // Sync is a peer fan-out, not a Worker-local operation: the receiving Worker relays the

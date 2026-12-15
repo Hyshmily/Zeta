@@ -52,9 +52,9 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -299,14 +299,14 @@ public class HotKeyCache {
   }
 
   /**
-   * Whether the circuit-breaker shard owning {@code cacheKey} is currently degraded, so a load of it
-   * would be suppressed before the source is called.
+   * Whether the circuit-breaker shard owning {@code cacheKey} is currently degrading loads, so a
+   * load of it would be suppressed or served stale.
    *
    * @param cacheKey the business key to inspect
    * @return whether the key's shard is open or half-open
    */
-  public boolean isBreakerOpen(String cacheKey) {
-    return singleFlight.isBreakerOpen(cacheKey);
+  public boolean isBreakerDegraded(String cacheKey) {
+    return singleFlight.isBreakerDegraded(cacheKey);
   }
 
   /**
@@ -356,8 +356,9 @@ public class HotKeyCache {
   /**
    * Retrieves a value using a plain {@link Supplier} on misses, admitting every non-null result.
    *
-   * <p>TTL suppliers in {@code options} are evaluated lazily only on misses or soft refreshes,
-   * never on plain hits. {@code null} results are never cached.
+   * <p>It is the single-loader path with {@link CacheLoader#supplying}: TTL suppliers in
+   * {@code options} are evaluated lazily only on misses or soft refreshes, never on plain hits, and
+   * {@code null} results are never cached.
    *
    * @param cacheKey the business key to retrieve
    * @param reader   the non-null miss supplier
@@ -464,6 +465,10 @@ public class HotKeyCache {
    * reconnect prewarms cannot fill the shared interruptible load pool and starve foreground reads.
    * A refused permit answers {@link WarmOutcome#SATURATED} without allocating a flight.
    *
+   * <p><b>The leader's verdict is its own.</b> The commit writes the three-way outcome it observed
+   * — declined, stored, or superseded by a newer write — and only the leader runs it, so a follower
+   * reports from the resident it can see and never claims a store it did not make.
+   *
    * <p><b>A prewarm never arms keep-warm.</b> The landing store is not offered to the renewal
    * scheduler: a caller that wants a resident renewed calls {@code HotKeyContext.armKeepWarm()}.
    * The durations are resolved by the caller; this method assumes a positive hard TTL and a soft TTL
@@ -493,15 +498,16 @@ public class HotKeyCache {
     // served to it — folding that refusal into a null reader result would hand every waiter null
     // and charge an isCacheable failure to the data source on the breaker.
     Supplier<VersionedValue> reader = VersionedValue.stampedReload(key, loader, stampClock);
-    WarmCommit commit = new WarmCommit();
+    WarmOutcome[] leaderOutcome = new WarmOutcome[1];
     CompletableFuture<LoaderOutcome<VersionedValue>> flight;
     try {
       flight = singleFlight.loadAsync(key, reader, value -> {
-        commit.ran = true;
-        boolean cacheable = admitsValue(loader, key, value.value());
-        commit.declined = !cacheable;
-        if (cacheable) {
-          commit.stored = loadCacheEntry(key, hardTtl, softTtl, value, null);
+        if (!admitsValue(loader, key, value.value())) {
+          leaderOutcome[0] = WarmOutcome.DECLINED;
+        } else {
+          leaderOutcome[0] = loadCacheEntry(key, hardTtl, softTtl, value, null)
+            ? WarmOutcome.STORED
+            : WarmOutcome.SUPERSEDED;
         }
       });
     } catch (RuntimeException | Error failure) {
@@ -511,21 +517,7 @@ public class HotKeyCache {
     }
     return flight
       .whenComplete((outcome, error) -> backgroundRefresher.releasePermit())
-      .thenApply(outcome -> warmOutcome(key, outcome, commit));
-  }
-
-  /**
-   * What the leader's commit observes for one prewarm. A follower never runs the callback, so
-   * {@code ran} is what separates "this call admitted and stored the value" from "a follower is
-   * reading the leader's write" — without it a leader whose write the version guard refuses reports
-   * {@code STORED}, and a leader that declines reports {@code STORED} whenever a concurrent write
-   * leaves a live resident behind.
-   */
-  private static final class WarmCommit {
-
-    boolean ran;
-    boolean declined;
-    boolean stored;
+      .thenApply(outcome -> warmOutcome(key, outcome, leaderOutcome[0]));
   }
 
   /**
@@ -535,9 +527,10 @@ public class HotKeyCache {
    *
    * <p>Keys that already hold a live L1 entry immediately answer {@link WarmOutcome#ALREADY_RESIDENT}
    * without spending a permit or calling the loader. Cold keys are grouped by circuit-breaker shard
-   * and dispatched through {@link SingleFlight#loadBatchAsync}, so concurrent foreground reads
-   * coalesce with the prewarm and every shard's permit is released strictly before the returned
-   * stage completes.
+   * once — the same grouping the flight layer needs — and dispatched through
+   * {@link SingleFlight#loadShardAsync}, so concurrent foreground reads coalesce with the prewarm,
+   * no key is hashed twice and every shard's permit is released strictly before the returned stage
+   * completes.
    *
    * @param keys        the validated, distinct business keys to warm
    * @param loader      the batch background loader
@@ -580,38 +573,57 @@ public class HotKeyCache {
       CollectionSizing.capacity(cold.size())
     );
     Map<String, WarmOutcome> saturatedOutcomes = new HashMap<>();
-    Set<String> committed = ConcurrentHashMap.newKeySet();
-    Set<String> declined = ConcurrentHashMap.newKeySet();
-    Set<String> stored = ConcurrentHashMap.newKeySet();
+    Map<String, WarmOutcome> leaderOutcomes = new ConcurrentHashMap<>(CollectionSizing.capacity(cold.size()));
     List<CompletableFuture<Void>> shardGates = new ArrayList<>();
     Function<Set<String>, Map<String, VersionedValue>> stamped = stampedBatch(loader::reloadBatch);
 
-    forEachWarmShard(cold, shardKeys ->
-      warmShardAsync(
-        shardKeys,
-        loader,
-        stamped,
-        ttlResolver,
-        committed,
-        declined,
-        stored,
-        flights,
-        saturatedOutcomes,
-        shardGates
-      )
-    );
+    RuntimeException[] shardFailure = { null };
+    forEachWarmShard(cold, (shard, shardKeys) -> {
+      if (shardFailure[0] != null) {
+        return;
+      }
+      try {
+        warmShardAsync(
+          shard,
+          shardKeys,
+          loader,
+          stamped,
+          ttlResolver,
+          leaderOutcomes,
+          flights,
+          saturatedOutcomes,
+          shardGates
+        );
+      } catch (RuntimeException failure) {
+        // Keep the all-or-nothing shape of the returned stage: a shard that refuses synchronously
+        // must fail the future instead of escaping to the caller and leaving later shards
+        // undispatched; gates already started still release their permits.
+        shardFailure[0] = failure;
+      }
+    });
 
-    if (shardGates.isEmpty()) {
-      return CompletableFuture.completedStage(
-        assembleWarmOutcomes(keys, immediateOutcomes, saturatedOutcomes, flights, committed, declined, stored)
-      );
-    }
-    CompletableFuture<Void> allDone =
-      shardGates.size() == 1
+    CompletableFuture<Void> allDone = shardGates.isEmpty()
+      ? null
+      : shardGates.size() == 1
         ? shardGates.get(0)
         : CompletableFuture.allOf(shardGates.toArray(CompletableFuture[]::new));
+    if (shardFailure[0] != null) {
+      RuntimeException failure = shardFailure[0];
+      CompletableFuture<Map<String, WarmOutcome>> failed = new CompletableFuture<>();
+      if (allDone == null) {
+        failed.completeExceptionally(failure);
+      } else {
+        allDone.whenComplete((ignored, error) -> failed.completeExceptionally(failure));
+      }
+      return failed;
+    }
+    if (allDone == null) {
+      return CompletableFuture.completedStage(
+        assembleWarmOutcomes(keys, immediateOutcomes, saturatedOutcomes, flights, leaderOutcomes)
+      );
+    }
     return allDone.thenApply(ignored ->
-      assembleWarmOutcomes(keys, immediateOutcomes, saturatedOutcomes, flights, committed, declined, stored)
+      assembleWarmOutcomes(keys, immediateOutcomes, saturatedOutcomes, flights, leaderOutcomes)
     );
   }
 
@@ -626,7 +638,7 @@ public class HotKeyCache {
    */
   public CompletionStage<WarmOutcome> renewAsync(String key, CacheLoader<String, Object> loader) {
     return backgroundRefresher
-      .renewHard(key, VersionedValue.stampedReload(key, loader, stampClock), value -> loader.isCacheable(key, value))
+      .renewHard(key, VersionedValue.stampedReload(key, loader, stampClock), value -> admitsValue(loader, key, value))
       .thenApply(HotKeyCache::renewOutcome);
   }
 
@@ -675,17 +687,23 @@ public class HotKeyCache {
    * the caller its loader's verdict had been applied when it had not. A leader that admitted and
    * wrote reports on its own post-image, so a write the version guard refused is {@code SUPERSEDED}
    * rather than the {@code STORED} a resident comparison would infer. Only a follower — which never
-   * runs the commit callback — infers from the resident, because the leader's write is all it can
-   * observe.
+   * runs the commit callback, so it leaves {@code leaderOutcome} {@code null} — infers from the
+   * resident, because the leader's write is all it can observe.
+   *
+   * @param key            the warmed business key
+   * @param outcome        the flight's classified outcome
+   * @param leaderOutcome  what this call's leader commit observed, or {@code null} for a follower
+   * @return the caller-facing outcome
    */
-  private WarmOutcome warmOutcome(String key, LoaderOutcome<VersionedValue> outcome, WarmCommit commit) {
+  private WarmOutcome warmOutcome(
+    String key,
+    LoaderOutcome<VersionedValue> outcome,
+    @Nullable WarmOutcome leaderOutcome
+  ) {
     return switch (outcome.status()) {
       case LOADED -> {
-        if (commit.declined) {
-          yield WarmOutcome.DECLINED;
-        }
-        if (commit.ran) {
-          yield commit.stored ? WarmOutcome.STORED : WarmOutcome.SUPERSEDED;
+        if (leaderOutcome != null) {
+          yield leaderOutcome;
         }
         yield ttlPolicy.isLive(caffeineCache.policy().getIfPresentQuietly(key))
           ? WarmOutcome.STORED
@@ -782,8 +800,7 @@ public class HotKeyCache {
    * @param <V>      the value type
    */
   public <V> void refresh(String cacheKey, Supplier<V> reader, boolean sync, @Nullable TtlContract contract) {
-    CacheLoader<String, Object> adapted = new SupplierLoader(reader);
-    TransactionSupport.run(false, () -> executeRefreshNow(cacheKey, adapted, sync, contract));
+    refresh(cacheKey, CacheLoader.supplying(reader), sync, contract);
   }
 
   /**
@@ -934,9 +951,13 @@ public class HotKeyCache {
    * Executes the single-key read-through flow: probes L1, enforces hard expiry, handles soft
    * expiry per {@link StalePolicy}, records stats/accesses, or falls through to SingleFlight.
    *
+   * <p>The supplier overload arrives as a reader rather than a loader so a plain hit allocates
+   * neither a {@link ReadContext} nor a {@link CacheLoader} adapter; only a miss or a soft refresh
+   * builds one through {@link CacheLoader#supplying}.
+   *
    * @param key     the business key
-   * @param reader  optional plain supplier
-   * @param loader  optional typed loader
+   * @param reader  the key-free value source, when this is the supplier overload
+   * @param loader  the typed value source, when this is the loader overload
    * @param options per-call read options
    * @param <T>     the expected value type
    * @return the served or loaded value, or {@code null}
@@ -977,7 +998,7 @@ public class HotKeyCache {
    * Constructs a {@link ReadContext} lazily only when a miss or soft refresh requires one.
    * Exactly one of {@code reader} or {@code loader} is non-null.
    *
-   * @param reader  optional plain supplier
+   * @param reader  optional key-free value source
    * @param loader  optional typed loader
    * @param options per-call read options
    * @param <T>     the value type
@@ -989,8 +1010,9 @@ public class HotKeyCache {
     @Nullable CacheLoader<String, T> loader,
     GetPolicy options
   ) {
-    CacheLoader<String, Object> source =
-      loader != null ? (CacheLoader<String, Object>) loader : new SupplierLoader(Objects.requireNonNull(reader));
+    CacheLoader<String, Object> source = loader != null
+      ? (CacheLoader<String, Object>) loader
+      : CacheLoader.supplying(Objects.requireNonNull(reader));
     return ReadContext.of(source, options);
   }
 
@@ -1247,7 +1269,7 @@ public class HotKeyCache {
   @SuppressWarnings("unchecked")
   private <T> @Nullable T resolveLoaded(String key, @Nullable LoaderOutcome<VersionedValue> outcome, boolean report) {
     if (outcome == null) {
-      return resolveNullAnswer(key, report);
+      return null;
     }
     return switch (outcome.status()) {
       case LOADED -> {
@@ -1255,7 +1277,10 @@ public class HotKeyCache {
         accessCounter.record(key, report);
         yield (T) value.value();
       }
-      case SOURCE_EMPTY -> resolveNullAnswer(key, report);
+      // The source answered, and its answer was "no value". Nothing is degraded about that: the
+      // breaker recorded the success, so a stale copy would be served for a key the source has
+      // already denied.
+      case SOURCE_EMPTY -> null;
       case SUPPRESSED_BREAKER, SUPPRESSED_TIMEOUT, SUPPRESSED_EXECUTOR -> resolveSuppressed(
         key,
         outcome.status(),
@@ -1294,8 +1319,14 @@ public class HotKeyCache {
 
   /**
    * Handles a reader failure: rethrows {@link Error}, serves a hard-valid stale entry if the shard
-   * breaker is open, and otherwise rethrows unchecked causes or wraps checked causes in
+   * breaker has tripped, and otherwise rethrows unchecked causes or wraps checked causes in
    * {@link CompletionException}.
+   *
+   * <p><b>Only a tripped shard degrades.</b> A {@code HALF_OPEN} shard still admits its probe, so a
+   * failure there — an excluded exception the breaker counts as a success, or a local commit error
+   * after the source already answered — is this call's own failure and must reach the caller.
+   * Swallowing it would answer a probe with a stale copy and hide the very error the probe ran to
+   * observe.
    *
    * <p><b>An interrupted load is a failure, not an empty answer.</b> Reporting it as {@code null}
    * would answer "no such key" for a source that never finished answering — the same confusion
@@ -1325,19 +1356,6 @@ public class HotKeyCache {
       throw re;
     }
     throw new CompletionException(cause);
-  }
-
-  /**
-   * Resolves a load that yielded no value: returns a hard-valid stale entry when the key's circuit
-   * breaker is open, or {@code null} otherwise (nulls are never cached).
-   *
-   * @param key    the business key
-   * @param report whether reads feed worker reporting
-   * @param <T>    the expected value type
-   * @return a hard-valid stale value when degraded, otherwise {@code null}
-   */
-  private <T> @Nullable T resolveNullAnswer(String key, boolean report) {
-    return singleFlight.isBreakerOpen(key) ? serveStaleEntry(key, report) : null;
   }
 
   /**
@@ -1633,7 +1651,7 @@ public class HotKeyCache {
     boolean invalidateFlight
   ) {
     CacheEntry stored = applied.changed() ? applied.current() : null;
-    if (stored == null || discardIfCleared(key, stored)) {
+    if (stored == null || entryLifecycle.discardIfCleared(key, stored)) {
       return null;
     }
     if (invalidateFlight) {
@@ -1711,34 +1729,6 @@ public class HotKeyCache {
   }
 
   /**
-   * Removes the entry this call just stored when a clear or invalidation recorded its watermark
-   * between the write's guard and its insert.
-   *
-   * <p><b>Why the guard alone is not enough.</b> {@code entryForWrite} reads the watermark inside the
-   * bin lock, but {@code recordClear}/{@code recordPrefixClear} publish the watermark <em>before</em>
-   * {@code sweep} walks the table, and that walk is a weakly consistent {@code entrySet} traversal: a
-   * write that passed its guard one instant earlier can land in a bin the sweep has already passed,
-   * so the sweep never visits it. No read path re-checks the watermark (that check belongs to the
-   * write path, where it costs one comparison instead of one per read), so without this the entry
-   * would be served as a hit for its whole hard lifetime — a cleared value resurrected by a race.
-   *
-   * <p>The removal is conditional on the exact instance this call stored, so it can never delete a
-   * newer write that landed in the meantime.
-   *
-   * @param key    the written key
-   * @param stored the entry this call stored
-   * @return {@code true} when the entry was discarded because a watermark already covered it
-   */
-  private boolean discardIfCleared(String key, CacheEntry stored) {
-    if (!entryLifecycle.staleAgainstInvalidation(key, stored.getDataVersion())) {
-      return false;
-    }
-    caffeineCache.asMap().remove(key, stored);
-    log.debug("Discarded a write already covered by a clear/invalidation watermark: key={}", key);
-    return true;
-  }
-
-  /**
    * Applies the shared admission rule to a loaded value, converting a throwing
    * {@link CacheLoader#isCacheable} into a refusal: a broken predicate must not write an
    * uncacheable value, and it must not escape as a load failure either. The cast is unchecked by
@@ -1767,13 +1757,12 @@ public class HotKeyCache {
 
   /** Submits one shard of a batch prewarm behind a single background permit. */
   private <T> void warmShardAsync(
+    String shard,
     List<String> shardKeys,
     BatchCacheLoader<String, T> loader,
     Function<Set<String>, Map<String, VersionedValue>> stamped,
     Function<String, TtlContract> ttlResolver,
-    Set<String> committed,
-    Set<String> declined,
-    Set<String> stored,
+    Map<String, WarmOutcome> leaderOutcomes,
     Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> flights,
     Map<String, WarmOutcome> saturatedOutcomes,
     List<CompletableFuture<Void>> shardGates
@@ -1786,22 +1775,24 @@ public class HotKeyCache {
     }
     boolean releaseScheduled = false;
     try {
-      Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> shardFlights = singleFlight.loadBatchAsync(
+      Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> shardFlights = singleFlight.loadShardAsync(
+        shard,
         shardKeys,
         stamped,
         (key, value) -> {
           // The leader runs the commit for this key, whatever the verdict: this is the batch form
-          // of WarmCommit.ran, so a write the version guard refuses does not look like a follower
-          // observing another write's resident and report STORED.
-          committed.add(key);
-          boolean cacheable = admitsBatchValue(loader, key, value.value());
-          if (!cacheable) {
-            declined.add(key);
+          // of the single-key leader outcome, so a write the version guard refuses does not look
+          // like a follower observing another write's resident and report STORED.
+          if (!admitsBatchValue(loader, key, value.value())) {
+            leaderOutcomes.put(key, WarmOutcome.DECLINED);
           } else {
             TtlContract ttl = ttlResolver.apply(key);
-            if (loadCacheEntry(key, ttl.hardTtlMs(), ttl.softTtlMs(), value, null)) {
-              stored.add(key);
-            }
+            leaderOutcomes.put(
+              key,
+              loadCacheEntry(key, ttl.hardTtlMs(), ttl.softTtlMs(), value, null)
+                ? WarmOutcome.STORED
+                : WarmOutcome.SUPERSEDED
+            );
           }
         }
       );
@@ -1835,9 +1826,7 @@ public class HotKeyCache {
     Map<String, WarmOutcome> immediate,
     Map<String, WarmOutcome> saturated,
     Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> flights,
-    Set<String> committed,
-    Set<String> declined,
-    Set<String> stored
+    Map<String, WarmOutcome> leaderOutcomes
   ) {
     Map<String, WarmOutcome> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(keys.size()));
     for (String key : keys) {
@@ -1852,17 +1841,19 @@ public class HotKeyCache {
         continue;
       }
       CompletableFuture<LoaderOutcome<VersionedValue>> flight = Objects.requireNonNull(flights.get(key), key);
-      WarmCommit commit = new WarmCommit();
-      commit.ran = committed.contains(key);
-      commit.declined = declined.contains(key);
-      commit.stored = stored.contains(key);
-      outcomes.put(key, warmOutcome(key, flight.join(), commit));
+      outcomes.put(key, warmOutcome(key, flight.join(), leaderOutcomes.get(key)));
     }
     return Collections.unmodifiableMap(outcomes);
   }
 
-  /** Groups cold prewarm keys by circuit-breaker shard without allocating a map for one shard. */
-  private void forEachWarmShard(List<String> keys, Consumer<List<String>> consumer) {
+  /**
+   * Groups cold prewarm keys by circuit-breaker shard without allocating a map for one shard.
+   *
+   * <p>The shard is resolved here once per key and handed to the flight layer with the group, which
+   * is why the batch entry point uses {@link SingleFlight#loadShardAsync}: re-deriving it there
+   * repeated one prefix-table scan and one dedup pass for an answer this walk already holds.
+   */
+  private void forEachWarmShard(List<String> keys, BiConsumer<String, List<String>> consumer) {
     String firstShard = singleFlight.shardOf(keys.get(0));
     boolean singleShard = true;
     for (int i = 1; i < keys.size(); i++) {
@@ -1872,16 +1863,14 @@ public class HotKeyCache {
       }
     }
     if (singleShard) {
-      consumer.accept(keys);
+      consumer.accept(firstShard, keys);
       return;
     }
     Map<String, List<String>> byShard = new LinkedHashMap<>();
     for (String key : keys) {
       byShard.computeIfAbsent(singleFlight.shardOf(key), ignored -> new ArrayList<>()).add(key);
     }
-    for (List<String> shardKeys : byShard.values()) {
-      consumer.accept(shardKeys);
-    }
+    byShard.forEach(consumer);
   }
 
   /**
@@ -1946,27 +1935,49 @@ public class HotKeyCache {
   }
 
   /**
-   * Performs the local invalidation sequence: records the tombstone watermark, invalidates
-   * SingleFlight, then removes the entry at or below {@code stamp} from L1 and cancels any
-   * scheduled renewal.
+   * Performs the local invalidation sequence inside the key's bin: records the tombstone watermark,
+   * invalidates SingleFlight, removes the entry at or below {@code stamp} from L1, then retires any
+   * scheduled renewal and refresh ticket outside the lock.
    *
-   * <p>A resident entry with a newer data version survived a concurrent write and is kept: the
-   * tombstone makes that write lose the next version comparison, not this one.
+   * <p><b>The stamp is judged before the tombstone is written.</b> A resident entry with a newer data
+   * version survived a concurrent write and is kept — and a stamp an earlier removal already
+   * covered condemns nothing when no resident is left. Recording the tombstone and dropping the
+   * flight unconditionally, before the guard, let a caller that stalled after allocating
+   * {@code stamp} kill the flight of a strictly newer write that landed meanwhile: the value this
+   * call refused to delete was rebuilt by nobody, because the load that would have rebuilt it had
+   * already been invalidated at an older stamp.
+   *
+   * <p>The order also covers the entry that is soft-expired but still resident: it is live for this
+   * guard, so a same-stamp invalidation hard-removes it instead of settling as already covered.
    *
    * @param key   the business key
    * @param stamp the invalidation stamp
    */
+  @SuppressWarnings("NullAway") // ConcurrentMap.compute passes nullable existing and returns null to remove
   private void dropLocal(String key, long stamp) {
-    entryLifecycle.recordInvalidation(key, stamp);
-    singleFlight.invalidate(key);
-    // A ticket queued before this removal and started after it would allocate a stamp above this
-    // one and could rebuild the entry from a snapshot that expired while the load ran: mark it
-    // superseded so it cannot resurrect a key the caller just invalidated.
-    backgroundRefresher.markSuperseded(key);
-    CacheEntry remaining = caffeineCache
+    long now = TimeSource.monotonicMillis();
+    boolean[] applied = { false };
+    caffeineCache
       .asMap()
-      .computeIfPresent(key, (k, entry) -> entry.getDataVersion() > stamp ? entry : null);
-    if (remaining == null) {
+      .compute(key, (k, existing) -> {
+        applied[0] = false;
+        boolean live = existing != null && !ttlPolicy.isLogicallyExpired(existing, now);
+        if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
+          return existing;
+        }
+        boolean alreadyCovered = entryLifecycle.staleAgainstInvalidation(key, stamp);
+        if (!live && alreadyCovered) {
+          return null;
+        }
+        if (!alreadyCovered) {
+          entryLifecycle.recordInvalidation(key, stamp);
+          singleFlight.invalidate(key);
+        }
+        applied[0] = true;
+        return null;
+      });
+    if (applied[0]) {
+      backgroundRefresher.markSuperseded(key);
       cancelWarm(key, stamp);
     }
   }
@@ -2147,26 +2158,6 @@ public class HotKeyCache {
     WarmScheduler scheduler = warmScheduler;
     if (scheduler != null) {
       scheduler.cancel(key, versionCeiling);
-    }
-  }
-
-  /**
-   * {@link CacheLoader} adapter wrapping a caller's one-shot {@link Supplier}.
-   *
-   * <p>Used by both planes that accept a bare supplier: a foreground {@code get(key, supplier, ...)}
-   * miss and the synchronous or background {@code refresh(key, supplier, ...)} renewal. It carries no
-   * per-key state — the supplier is already bound to its key — so one adapter serves either plane.
-   */
-  private record SupplierLoader(Supplier<?> reader) implements CacheLoader<String, Object> {
-    /**
-     * Invokes the wrapped supplier to produce a value for the key it is bound to.
-     *
-     * @param key ignored because the supplier is already bound to its key
-     * @return the supplied value, or {@code null}
-     */
-    @Override
-    public @Nullable Object load(String key) {
-      return reader.get();
     }
   }
 

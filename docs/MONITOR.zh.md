@@ -285,6 +285,11 @@ curl -s "$WORKER/actuator/hotkey-worker" | jq
     "active": 1234,
     "rejected": 12
   },
+  "detector": {
+    "activeWindows": 4321,
+    "rejectedNewKeys": 7,
+    "capacityEvictions": 3
+  },
   "cooling": {
     "scheduled": 900
   },
@@ -307,6 +312,8 @@ curl -s "$WORKER/actuator/hotkey-worker" | jq
 | `detection.rulesHash`                     | 生效规则指纹；用于快速核对多台 Worker 的规则配置是否一致。                                                 |
 | `detection.minHotCount`                   | 默认规则及非 `exact` 规则的最低晋升阈值（`exact` 规则走独立直查索引，先于此下界判断）。                    |
 | `hot.active` / `rejected`                 | 当前活跃 HOT 名额数与满员拒绝数；`active` 贴近上限且 `rejected` 持续增长时，应调大 `max-active-hot-keys`。 |
+| `detector.activeWindows`                  | 窗口表当前跟踪的窗口槽数量；若贴近 `max-tracked-keys` 且 `rejectedNewKeys` 持续上升，说明新 Key 正在被拒绝。 |
+| `detector.rejectedNewKeys` / `capacityEvictions` | 达到跟踪上限后的累计新 Key 拒绝数，以及空闲窗口容量驱逐数；拒绝数持续增长且表已满时，应调大 `max-tracked-keys`。 |
 | `cooling.scheduled`                       | 冷却时间轮中当前排期的检查任务数；正常应接近 `hot.active`，显著偏高说明冷却消费落后。                      |
 | `rules[].effectiveHotQps`                 | 按实际生效窗口反算的有效晋升 QPS（受取整影响可能与配置值相差 1）。                                         |
 | `rules[].matches`                         | 窗口累计访问达到该规则 `hotCount` 的上报次数。                                                             |

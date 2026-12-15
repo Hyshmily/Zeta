@@ -335,19 +335,20 @@ class WaveCounterKthShortcutTest {
   }
 
   /** Mirrors {@code promote()}: sweep -> estimate -> select with the given floor. */
-  private static Object runPass(WaveCounter c, Map<String, Long> snapshot, int floor) throws Exception {
+  private static Object runPass(WaveCounter c, Map<String, Long> counts, int floor) throws Exception {
     Object pass = newPass();
     passIntField(pass, "floor", floor);
     passIntField(pass, "threshold", floor); // promote() pre-sets threshold = floor
+    TideSnapshot snapshot = toSnapshot(counts, WINDOW_MS);
     Method sweep = WaveCounter.class.getDeclaredMethod("sweepHistogram", TideSnapshot.class, passType(), long.class);
     sweep.setAccessible(true);
-    sweep.invoke(c, toSnapshot(snapshot, WINDOW_MS), pass, WINDOW_MS);
+    sweep.invoke(c, snapshot, pass, WINDOW_MS);
     Method estimate = WaveCounter.class.getDeclaredMethod("estimateBoundary", passType());
     estimate.setAccessible(true);
     estimate.invoke(c, pass);
-    Method select = WaveCounter.class.getDeclaredMethod("selectBoundary", passType(), long.class);
+    Method select = WaveCounter.class.getDeclaredMethod("selectBoundary", passType(), TideSnapshot.class, long.class);
     select.setAccessible(true);
-    select.invoke(c, pass, WINDOW_MS);
+    select.invoke(c, pass, snapshot, WINDOW_MS);
     return pass;
   }
 

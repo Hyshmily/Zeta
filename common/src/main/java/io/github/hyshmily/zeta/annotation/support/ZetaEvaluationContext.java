@@ -353,21 +353,28 @@ public final class ZetaEvaluationContext implements EvaluationContext {
    * <p>Spring's reflective accessor treats a {@code Class} target as the type to introspect, so
    * {@code #root.targetClass.name} would resolve the represented class's own static {@code getName()}
    * instead of {@link Class#getName()}. This accessor keeps those two properties on the
-   * {@link Class} object itself; every other target delegates unchanged.
+   * {@link Class} object itself.
+   *
+   * <p><b>It is a specific accessor, not a reflective one.</b> Declaring {@link Class} as its target
+   * type is what lets SpEL route every other target straight to the one general reflective accessor:
+   * an accessor that named no target class is tried first for <em>everything</em>, so every ordinary
+   * property read would land on this one's inherited reflection cache first and, on a miss, run the
+   * identical scan again on the general accessor.
    */
-  private static final class ClassNameAccessor extends ReflectivePropertyAccessor {
+  private static final class ClassNameAccessor implements PropertyAccessor {
 
-    private ClassNameAccessor() {
-      super(false);
+    private static final Class<?>[] TARGET_TYPES = { Class.class };
+
+    private ClassNameAccessor() {}
+
+    @Override
+    public Class<?>[] getSpecificTargetClasses() {
+      return TARGET_TYPES;
     }
 
     @Override
-    public boolean canRead(@NonNull EvaluationContext context, @Nullable Object target, @NonNull String name)
-      throws AccessException {
-      if (target instanceof Class<?>) {
-        return "name".equals(name) || "simpleName".equals(name);
-      }
-      return super.canRead(context, target, name);
+    public boolean canRead(@NonNull EvaluationContext context, @Nullable Object target, @NonNull String name) {
+      return target instanceof Class<?> && isClassNameProperty(name);
     }
 
     @Override
@@ -380,18 +387,27 @@ public final class ZetaEvaluationContext implements EvaluationContext {
         if ("simpleName".equals(name)) {
           return new TypedValue(clazz.getSimpleName());
         }
-        throw new AccessException("Access to property '" + name + "' is not allowed on Class");
       }
-      return super.read(context, target, name);
+      throw new AccessException("Access to property '" + name + "' is not allowed on Class");
     }
 
     @Override
-    public PropertyAccessor createOptimalAccessor(
+    public boolean canWrite(@NonNull EvaluationContext context, @Nullable Object target, @NonNull String name) {
+      return false;
+    }
+
+    @Override
+    public void write(
       @NonNull EvaluationContext context,
       @Nullable Object target,
-      @NonNull String name
-    ) {
-      return target instanceof Class<?> ? this : super.createOptimalAccessor(context, target, name);
+      @NonNull String name,
+      @Nullable Object newValue
+    ) throws AccessException {
+      throw new AccessException("Access to property '" + name + "' is not allowed on Class");
+    }
+
+    private static boolean isClassNameProperty(String name) {
+      return "name".equals(name) || "simpleName".equals(name);
     }
   }
 

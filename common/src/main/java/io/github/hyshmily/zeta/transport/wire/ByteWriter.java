@@ -24,8 +24,9 @@ import org.jspecify.annotations.Nullable;
  * A grow-on-demand binary writer for the wire layout: fixed-width big-endian numbers, unsigned
  * varints for lengths and counts, UTF-8 strings with a varint byte length.
  *
- * <p>One writer builds one frame and is then discarded; {@link #toByteArray()} always copies, so a
- * frame never aliases a buffer a later write could touch.
+ * <p>One writer builds one frame and is then discarded. {@link #toByteArray()} always copies;
+ * {@link #takeBytes()} returns the internal buffer when the writer was sized exactly, which is how
+ * the codec encoders avoid a full-frame copy per message.
  */
 @Internal
 public final class ByteWriter {
@@ -49,19 +50,6 @@ public final class ByteWriter {
    */
   public void writeByte(int value) {
     ensure(1);
-    buffer[position++] = (byte) value;
-  }
-
-  /**
-   * Writes one four-byte big-endian int.
-   *
-   * @param value the value
-   */
-  public void writeInt(int value) {
-    ensure(Integer.BYTES);
-    buffer[position++] = (byte) (value >>> 24);
-    buffer[position++] = (byte) (value >>> 16);
-    buffer[position++] = (byte) (value >>> 8);
     buffer[position++] = (byte) value;
   }
 
@@ -143,6 +131,20 @@ public final class ByteWriter {
   }
 
   /**
+   * Returns the frame body and transfers ownership of the internal buffer to the caller: this
+   * writer must not be written to again after this call.
+   *
+   * <p>An encoder that sized its writer exactly (using {@link #utf8Length} and the varint size
+   * helpers) receives the buffer without the extra copy {@link #toByteArray()} always pays; a
+   * caller that over-sized pays one trimming copy at most.
+   *
+   * @return the frame body, owned by the caller
+   */
+  public byte[] takeBytes() {
+    return position == buffer.length ? buffer : Arrays.copyOf(buffer, position);
+  }
+
+  /**
    * Writes one string with a length bias, copying ASCII straight out of the {@link String} so a
    * cache key needs no intermediate array.
    *
@@ -200,6 +202,70 @@ public final class ByteWriter {
       }
     }
     return bytes;
+  }
+
+  /**
+   * Returns the encoded byte length of an unsigned varint for {@code value}.
+   *
+   * @param value the non-negative value
+   * @return 1 through 5 bytes
+   */
+  public static int varIntSize(int value) {
+    if ((value & ~0x7F) == 0) {
+      return 1;
+    }
+    if ((value & ~0x3FFF) == 0) {
+      return 2;
+    }
+    if ((value & ~0x1FFFFF) == 0) {
+      return 3;
+    }
+    if ((value & ~0xFFFFFFF) == 0) {
+      return 4;
+    }
+    return 5;
+  }
+
+  /**
+   * Returns the encoded byte length of an unsigned varlong for {@code value}.
+   *
+   * @param value the non-negative value
+   * @return 1 through 10 bytes
+   */
+  public static int varLongSize(long value) {
+    int size = 1;
+    while ((value & ~0x7FL) != 0L) {
+      size++;
+      value >>>= 7;
+    }
+    return size;
+  }
+
+  /**
+   * Returns the encoded byte length of a plain non-null string: its length varint plus its UTF-8
+   * bytes.
+   *
+   * @param value the text, never {@code null}
+   * @return the exact byte count {@link #writeString(String)} writes
+   */
+  public static int encodedStringSize(String value) {
+    int bytes = utf8Length(value);
+    return varIntSize(bytes) + bytes;
+  }
+
+  /**
+   * Returns the encoded byte length of a nullable string: {@code 1} for {@code null}, otherwise the
+   * length-plus-one varint plus its UTF-8 bytes.
+   *
+   * @param value the text, or {@code null}
+   * @return the exact byte count {@link #writeNullableString(String)} writes
+   */
+  public static int encodedNullableStringSize(@Nullable String value) {
+    if (value == null) {
+      return 1;
+    }
+    int bytes = utf8Length(value);
+    return varIntSize(bytes + 1) + bytes;
   }
 
   private static boolean isAscii(String value, int length) {

@@ -23,7 +23,6 @@ import io.github.hyshmily.zeta.heat.HotKeyContextFactory;
 import io.github.hyshmily.zeta.heat.HotKeyHandler;
 import io.github.hyshmily.zeta.heat.HotKeyListener;
 import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -211,6 +210,57 @@ class WorkerListenerSnapshotTest {
     assertThat(events).isEmpty();
   }
 
+  /**
+   * A chunk already parked on the dispatcher is state this node holds for the incarnation even
+   * though the lease table cannot show it yet. A sequence abandoned by a dropped link leaves such a
+   * chunk behind, and the reconnect's complete snapshot must still end the key it carries — asking
+   * only the lease table found nothing to revoke and let the parked grant land afterwards as a
+   * ghost HOT that never expires.
+   */
+  @Test
+  void aParkedChunkOfAnAbandonedSequenceIsEndedByTheNextCompleteSnapshot() {
+    WorkerListenerProperties parked = new WorkerListenerProperties();
+    parked.setJitterMs(300);
+    listener = newListener(parked);
+
+    // Sequence #1 is cut off after chunk 0: its grant for "ghost" is parked, not applied.
+    listener.onSnapshot(frame(1L, 0, false, new HotSnapshot.Entry("ghost", 3L)));
+    // Sequence #2, same incarnation and complete, no longer lists the key.
+    listener.onSnapshot(frame(2L, 0, true, new HotSnapshot.Entry("fresh", 3L)));
+
+    await(() -> events.contains("cool:ghost"));
+    assertThat(events)
+      .as("the parked grant applies first, and the reconnect's snapshot ends it afterwards")
+      .containsSubsequence("hot:ghost", "cool:ghost");
+    assertThat(heat.isClusterHot("ghost")).isFalse();
+    await(() -> heat.isClusterHot("fresh"));
+    assertThat(heat.isClusterHot("fresh")).isTrue();
+  }
+
+  /**
+   * The recorded epoch only moves forward. Two downlinks of one Worker overlap while a DNS record
+   * switches Pods, so an older epoch's frame can arrive after the current one; letting it rewind the
+   * record made the current epoch's next snapshot look like a first contact and skip the only pass
+   * that can end a parked grant.
+   */
+  @Test
+  void aLateFrameOfAnOlderEpochDoesNotHideTheReconciliationOfTheCurrentOne() {
+    WorkerListenerProperties parked = new WorkerListenerProperties();
+    parked.setJitterMs(300);
+    listener = newListener(parked);
+
+    // The current incarnation's chunk 0 parks "ghost" and records epoch 2.
+    listener.onSnapshot(frame(1L, 2L, 0, false, new HotSnapshot.Entry("ghost", 3L)));
+    // A frame of the previous incarnation arrives late, from the overlapping connection.
+    listener.onFrame(WireCodec.encodeDecision("stale", DecisionKind.HOT, 1L, 1L, 1L, NODE, APP));
+    // The current incarnation's complete set no longer lists the parked key.
+    listener.onSnapshot(frame(2L, 2L, 0, true, new HotSnapshot.Entry("fresh", 3L)));
+
+    await(() -> events.contains("cool:ghost"));
+    assertThat(heat.isClusterHot("ghost")).isFalse();
+    await(() -> heat.isClusterHot("fresh"));
+  }
+
   private WorkerListener newListener(WorkerListenerProperties properties) {
     // A non-empty listener list makes the notification branch run alongside the handler.
     return new WorkerListener(
@@ -225,14 +275,30 @@ class WorkerListenerSnapshotTest {
     );
   }
 
+  /**
+   * Seeds a lease the way production does — through the listener — so the node also records the
+   * incarnation. A lease written straight into {@link HeatDirectory} would leave {@code seenEpochs}
+   * empty, and the snapshot then treats the epoch as a first contact by design.
+   */
   private void seededLease(String key) {
-    heat.grant(new WorkerDecision(1L, key, DecisionStamp.hot(1L, NODE, EPOCH)));
-    assertThat(heat.isClusterHot(key)).isTrue();
+    listener.onFrame(WireCodec.encodeDecision(key, DecisionKind.HOT, 1L, EPOCH, 1L, NODE, APP));
+    await(() -> heat.isClusterHot(key));
+    events.clear();
   }
 
   private static WireFrame frame(long snapshotId, int chunkIndex, boolean last, HotSnapshot.Entry... entries) {
+    return frame(snapshotId, EPOCH, chunkIndex, last, entries);
+  }
+
+  private static WireFrame frame(
+    long snapshotId,
+    long epoch,
+    int chunkIndex,
+    boolean last,
+    HotSnapshot.Entry... entries
+  ) {
     return WireCodec.encodeHotSnapshot(
-      new HotSnapshot(snapshotId, NODE, EPOCH, 9L, chunkIndex, last, List.of(entries), APP)
+      new HotSnapshot(snapshotId, NODE, epoch, 9L, chunkIndex, last, List.of(entries), APP)
     );
   }
 

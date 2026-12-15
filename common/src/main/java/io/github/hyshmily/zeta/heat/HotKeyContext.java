@@ -281,8 +281,7 @@ public interface HotKeyContext {
    * @throws NullPointerException when {@code loader} is {@code null}
    */
   default CompletionStage<WarmOutcome> prewarm(Supplier<?> loader) {
-    Objects.requireNonNull(loader, "loader");
-    return prewarm(ignored -> loader.get());
+    return prewarm(CacheLoader.supplying(loader));
   }
 
   /**
@@ -302,8 +301,7 @@ public interface HotKeyContext {
    *                                  below 1 millisecond
    */
   default CompletionStage<WarmOutcome> prewarm(Supplier<?> loader, Duration hardTtl, @Nullable Duration softTtl) {
-    Objects.requireNonNull(loader, "loader");
-    return prewarm(ignored -> loader.get(), hardTtl, softTtl);
+    return prewarm(CacheLoader.supplying(loader), hardTtl, softTtl);
   }
 
   /**
@@ -364,8 +362,7 @@ public interface HotKeyContext {
    * @throws NullPointerException when {@code loader} is {@code null}
    */
   default CompletionStage<WarmOutcome> renew(Supplier<?> loader) {
-    Objects.requireNonNull(loader, "loader");
-    return renew(ignored -> loader.get());
+    return renew(CacheLoader.supplying(loader));
   }
 
   /**

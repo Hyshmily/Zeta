@@ -472,6 +472,13 @@ public class CircuitBreaker {
    * active slice are discarded without overwriting newer counts, while buckets older than the
    * closed-window floor or past the active window rotate atomically to {@code now}.
    *
+   * <p><b>Every rotation pays the liveness check.</b> A pre-close stale bucket and an expired ring
+   * slot are the same hazard — a stalled caller re-stamping a dead slice — so both take the cold
+   * path, which re-reads the live epoch, clock and window before the CAS. Resetting a below-floor
+   * bucket on the fast path left the one window a breaker passes through on recovery unguarded: a
+   * settlement sampled before a trip and executed after a full close could write its stale
+   * {@code (window, failure)} into a live slot and trip the healthy successor episode.
+   *
    * @param current the {@code CLOSED} epoch sampled by the caller
    * @param success {@code true} to increment successes, {@code false} to increment failures
    * @param now     the caller's monotonic clock sample
@@ -491,27 +498,28 @@ public class CircuitBreaker {
       long raw = buckets.get(index);
       long stored = raw >>> WINDOW_SHIFT;
       long forward = (stored - windowIndex) & WINDOW_MASK;
+      boolean belowFloor = filterFloor && isWindowBefore(stored, closedFloor);
       long next;
 
-      if (filterFloor && isWindowBefore(stored, closedFloor)) {
-        next = packBucket(window, increment);
-      } else if (forward == 0L) {
+      if (!belowFloor && forward == 0L) {
         if (((raw >>> shift) & COUNT_MASK) >= COUNT_MASK) {
           return false;
         }
         next = raw + increment;
-      } else if (forward <= bucketSize) {
+      } else if (!belowFloor && forward <= bucketSize) {
         // Bucket already advanced by at most one window; discard out-of-order late settlement.
         return false;
       } else {
-        // Cold path: sample the live clock and confirm the caller's epoch and window are still
-        // live, so a stalled caller cannot re-stamp a dead slice or overwrite a live bucket.
+        // Cold path (pre-close stale bucket or expired ring slot): sample the live clock and confirm
+        // the caller's epoch and window are still live, so a stalled caller cannot re-stamp a dead
+        // slice or overwrite a live bucket.
         if (currentEpoch() != current) {
           return false;
         }
         long liveWindow = effectiveSlice(current, monotonicMillis()) & WINDOW_MASK;
         if (
-          !isWithinWindow(liveWindow, window) || (forward <= HALF_WINDOW_RANGE && isWithinWindow(liveWindow, stored))
+          !isWithinWindow(liveWindow, window) ||
+          (!belowFloor && forward <= HALF_WINDOW_RANGE && isWithinWindow(liveWindow, stored))
         ) {
           return false;
         }

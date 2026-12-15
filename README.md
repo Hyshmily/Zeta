@@ -521,7 +521,7 @@ User user = zeta.get("user:1", userLoader);
 ```
 
 Factory helpers let you combine these seams without an anonymous class:
-`CacheLoader.admitting(load, isCacheable)`, `CacheLoader.reloading(load, reload[, isCacheable])`, `BatchCacheLoader.admitting(loadBatch, isCacheable)`, and `BatchCacheLoader.reloading(loadBatch, reloadBatch[, isCacheable])`. Batch loaders are shared across `zeta.getAll(...)`, `zeta.refreshAll(...)`, `zeta.warm().prewarmAll(...)`, and `zeta.warm().renewAll(...)` (with one batch call and one background permit per circuit-breaker shard on warm paths).
+`CacheLoader.admitting(load, isCacheable)`, `CacheLoader.reloading(load, reload[, isCacheable])`, `CacheLoader.supplying(load)` (adapts a key-free `Supplier`; the `Supplier` overloads of `get`/`refresh`/`warm` use the same adapter), `BatchCacheLoader.admitting(loadBatch, isCacheable)`, and `BatchCacheLoader.reloading(loadBatch, reloadBatch[, isCacheable])`. Batch loaders are shared across `zeta.getAll(...)`, `zeta.refreshAll(...)`, `zeta.warm().prewarmAll(...)`, and `zeta.warm().renewAll(...)` (with one batch call and one background permit per circuit-breaker shard on warm paths).
 
 **Framework Behavior Across Loader Registration States**:
 

@@ -122,12 +122,12 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
       }
       return List.of();
     }
+    failureLogged.set(false);
     if (records.isEmpty()) {
       log.debug("No SRV records for {} yet", service);
       return List.of();
     }
 
-    failureLogged.set(false);
     // One endpoint per node id: a repeated SRV target is the same pod announced twice, not two pods.
     Map<String, WorkerEndpoint> byNodeId = new HashMap<>(CollectionSizing.capacity(records.size()));
     for (String record : records) {

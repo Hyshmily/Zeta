@@ -609,7 +609,7 @@ public final class HeatDirectory {
 
   /** Whether two stamps name the same Worker incarnation. */
   private static boolean sameIncarnation(DecisionStamp first, DecisionStamp second) {
-    return first.sameNodeAs(second) && first.decisionEpoch() == second.decisionEpoch();
+    return first.sameIncarnationAs(second);
   }
 
   /**

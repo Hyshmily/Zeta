@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.cache.cachesupport.raw;
 
 import lombok.AccessLevel;
-import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.ToString;
 import org.jspecify.annotations.Nullable;
@@ -42,10 +41,16 @@ import org.jspecify.annotations.Nullable;
  * <p><b>The deadlines are monotonic instants</b> ({@code TimeSource.monotonicMillis()}), not epoch
  * milliseconds: they are minted and compared on the node that owns the entry, so they must never be
  * persisted, sent to a peer, or compared with {@link System#currentTimeMillis()}.
+ *
+ * <p><b>Identity is the entry's identity.</b> Every withdrawal is conditional on the exact instance
+ * that was written ({@code asMap().remove(key, stored)}), and every decision about a concurrent
+ * write is a {@code ==} comparison against the resident, so value equality would be worse than
+ * unused: {@code remove(key, stored)} would call it inside the L1 bin lock, where a coinciding
+ * version and deadline — an unversioned write, or two nodes colliding on one millisecond — would
+ * take it on to the value's own {@code equals}, an arbitrary user callback under that lock.
  */
 @Getter
 @ToString
-@EqualsAndHashCode
 public class CacheEntry {
 
   /**
@@ -132,7 +137,6 @@ public class CacheEntry {
    * @param ttlMs the TTL duration in milliseconds
    * @return the packed encoding
    */
-  @SuppressWarnings("all")
   private static int encodeTtl(long ttlMs) {
     if (ttlMs == Long.MAX_VALUE) {
       return TTL_ENCODE_INFINITE;
@@ -230,7 +234,6 @@ public class CacheEntry {
    * Positive-integer ceiling division. Packing a millisecond TTL into whole seconds rounds the
    * decoded duration up, so it never falls below the lifetime the caller requested.
    */
-  @SuppressWarnings("all")
   private static long ceilDiv(long value, long divisor) {
     return value / divisor + (value % divisor == 0 ? 0 : 1);
   }

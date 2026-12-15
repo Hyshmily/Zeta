@@ -39,7 +39,6 @@ import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
 import io.github.hyshmily.zeta.model.ZetaCacheStats;
-import io.github.hyshmily.zeta.policy.KeyPattern;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.KeyPolicyView;
 import io.github.hyshmily.zeta.policy.ResolvedKeyPolicy;
@@ -868,7 +867,7 @@ public class DefaultZeta implements Zeta {
 
     @Override
     public KeyPolicyView resolvePattern(String pattern) {
-      return KeyPolicyView.of(policies.resolvePattern(KeyPattern.parse(pattern)), policies.isWarmEnabled());
+      return KeyPolicyView.of(policies.resolvePattern(pattern), policies.isWarmEnabled());
     }
 
     @Override

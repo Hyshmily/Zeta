@@ -520,7 +520,7 @@ User user = zeta.get("user:1", userLoader);
 ```
 
 若只需组合上述接缝，可直接调用静态工厂，无需匿名内部类：
-`CacheLoader.admitting(load, isCacheable)`、`CacheLoader.reloading(load, reload[, isCacheable])`、`BatchCacheLoader.admitting(loadBatch, isCacheable)` 与 `BatchCacheLoader.reloading(loadBatch, reloadBatch[, isCacheable])`。同一 `BatchCacheLoader` 可复用于 `zeta.getAll(...)`、`zeta.refreshAll(...)`、`zeta.warm().prewarmAll(...)` 与 `zeta.warm().renewAll(...)`（在预热/续期路径上每个熔断器分片仅发起一次批量调用并消耗一个后台许可）。
+`CacheLoader.admitting(load, isCacheable)`、`CacheLoader.reloading(load, reload[, isCacheable])`、`CacheLoader.supplying(load)`（把无参 `Supplier` 适配为 `CacheLoader`；`get`/`refresh`/`warm` 的 `Supplier` 重载使用同一适配语义）、`BatchCacheLoader.admitting(loadBatch, isCacheable)` 与 `BatchCacheLoader.reloading(loadBatch, reloadBatch[, isCacheable])`。同一 `BatchCacheLoader` 可复用于 `zeta.getAll(...)`、`zeta.refreshAll(...)`、`zeta.warm().prewarmAll(...)` 与 `zeta.warm().renewAll(...)`（在预热/续期路径上每个熔断器分片仅发起一次批量调用并消耗一个后台许可）。
 
 **不同 Loader 注册状态下的框架行为**：
 

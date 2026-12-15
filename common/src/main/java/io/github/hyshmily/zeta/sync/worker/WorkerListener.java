@@ -97,6 +97,20 @@ public class WorkerListener {
   private final ConcurrentHashMap<SnapshotKey, SnapshotAssembly> snapshots = new ConcurrentHashMap<>();
 
   /**
+   * Highest epoch this node has seen from each Worker — one entry per Worker that ever sent a
+   * decision or a snapshot — advanced monotonically and never lowered.
+   *
+   * <p>The difference check is only meaningful inside one incarnation: a lease or a queued decision
+   * of a previous epoch can never match the new snapshot's fence, so every candidate it produced on
+   * a cold start or a Worker restart would be a no-op revocation submitted into some other key's
+   * queue. Recording the epoch here turns those two cases into one map read. It is monotonic because
+   * the opposite direction is a real race, not a hypothesis: two downlinks of one Worker overlap
+   * while a DNS record switches Pods, and an older epoch's frame arriving late would otherwise make
+   * the current epoch's snapshot look like a first contact and skip its reconciliation.
+   */
+  private final ConcurrentHashMap<String, Long> seenEpochs = new ConcurrentHashMap<>();
+
+  /**
    * Creates a Worker decision listener and wires the passive lease-end callback on
    * {@code heatDirectory}.
    *
@@ -166,9 +180,16 @@ public class WorkerListener {
    * @param frame the received frame, never {@code null}
    */
   public void onFrame(WireFrame frame) {
+    if (closed) {
+      return;
+    }
     WorkerDecision decision = WireCodec.decodeDecision(frame, decisionTenant);
     if (decision == null) {
       return;
+    }
+    DecisionStamp stamp = decision.stamp();
+    if (stamp.hasNodeId()) {
+      recordEpoch(Objects.requireNonNull(stamp.decisionNodeId()), stamp.decisionEpoch());
     }
     DecisionKind kind = decision.kind();
     DispatchTask task = new LiveDecision(decision, false);
@@ -203,6 +224,13 @@ public class WorkerListener {
    * {@link SnapshotRevoke} per key, so the queued HOT applies first and the revoke then ends it at
    * its own version.
    *
+   * <p><b>The difference check runs only inside a known incarnation.</b> {@code seenEpochs} is
+   * advanced before anything is queued, and the value it held before that write decides: a snapshot
+   * whose epoch this node already served may have leases or queued decisions here, while the first
+   * snapshot of an incarnation it never heard from has nothing to reconcile. That gate is also what
+   * keeps a cluster-wide cold start from walking the lease table once per connecting Worker on the
+   * transport thread.
+   *
    * <p>A chunk that arrives out of order breaks its sequence: the missing chunk's keys would be
    * revoked as absent, so a broken assembly grants what it received and reconciles nothing.
    *
@@ -217,24 +245,42 @@ public class WorkerListener {
       return;
     }
 
+    // Advance the epoch before anything is queued: a chunk parked on the dispatcher is state this
+    // node holds for the incarnation even though the lease table cannot show it yet, and a late
+    // frame of an older epoch must never move the record backwards.
+    long previousEpoch = recordEpoch(chunk.workerId(), chunk.epoch());
     SnapshotKey sequence = new SnapshotKey(chunk.workerId(), chunk.snapshotId());
     applySnapshotEntries(chunk);
     if (chunk.chunkIndex() == 0 && chunk.lastChunk()) {
       snapshots.remove(sequence);
-      reconcileAbsent(chunk.workerId(), chunk.epoch(), chunk.fenceVersion(), keysOf(chunk));
-    } else {
-      SnapshotAssembly assembly =
-        chunk.chunkIndex() == 0
-          ? snapshots.compute(sequence, (id, previous) -> new SnapshotAssembly(chunk))
-          : snapshots.get(sequence);
-      if (assembly != null && assembly.append(chunk)) {
-        snapshots.remove(sequence, assembly);
-        reconcileAbsent(chunk.workerId(), chunk.epoch(), assembly.fenceVersion(), assembly.seenKeys());
-      } else if (assembly != null && assembly.broken()) {
-        snapshots.remove(sequence, assembly);
+      if (previousEpoch == chunk.epoch()) {
+        reconcileAbsent(chunk.workerId(), chunk.epoch(), chunk.fenceVersion(), keysOf(chunk));
       }
+      return;
     }
-    pruneSnapshotAssemblies();
+
+    boolean inserted = false;
+    SnapshotAssembly assembly;
+    if (chunk.chunkIndex() == 0) {
+      assembly = snapshots.compute(sequence, (id, previous) ->
+        new SnapshotAssembly(chunk, previousEpoch == chunk.epoch())
+      );
+      inserted = true;
+    } else {
+      assembly = snapshots.get(sequence);
+    }
+    if (assembly != null && assembly.append(chunk)) {
+      snapshots.remove(sequence, assembly);
+      if (assembly.hadPriorState()) {
+        reconcileAbsent(chunk.workerId(), chunk.epoch(), assembly.fenceVersion(), assembly.takeSeenKeys());
+      }
+    } else if (assembly != null && assembly.broken()) {
+      snapshots.remove(sequence, assembly);
+    } else if (inserted) {
+      // Only a new assembly can push the table over its cap, so the sweep runs there; mid-sequence
+      // chunks would repeat the whole traversal for nothing, and maintain() covers abandonment.
+      pruneSnapshotAssemblies();
+    }
   }
 
   /** Returns the most recently dropped foreign sender app name, or {@code null} if none. */
@@ -492,13 +538,7 @@ public class WorkerListener {
    * @return {@code true} when both name one node and one epoch
    */
   private static boolean sameIncarnation(DecisionStamp first, DecisionStamp second) {
-    String nodeId = first.decisionNodeId();
-    return (
-      nodeId != null &&
-      !nodeId.isBlank() &&
-      nodeId.equals(second.decisionNodeId()) &&
-      first.decisionEpoch() == second.decisionEpoch()
-    );
+    return first.sameIncarnationAs(second);
   }
 
   /**
@@ -594,8 +634,41 @@ public class WorkerListener {
   }
 
   /**
+   * Monotonically records the highest epoch this node has seen from one Worker and returns the
+   * epoch it knew before this call ({@code -1} when it knew none).
+   *
+   * <p>It is the "already submitted work for it" half of the difference check's precondition: a
+   * queued HOT or snapshot chunk is not yet a lease, so the lease table cannot answer for it, but a
+   * snapshot that arrives afterwards must still be allowed to end it. Both callers advance the
+   * record before they queue anything, so the returned value is the gate a complete snapshot reads
+   * — and it can only grow: a late decision or chunk of an older epoch, which two overlapping
+   * downlinks during a Pod switch make possible, never moves the record back and never makes the
+   * current epoch's snapshot look like a first contact.
+   *
+   * @param workerId the sending Worker
+   * @param epoch    the incarnation the frame named
+   * @return the highest epoch known before this call, or {@code -1} when this node knew none
+   */
+  private long recordEpoch(String workerId, long epoch) {
+    Long current = seenEpochs.get(workerId);
+    if (current != null && current >= epoch) {
+      return current;
+    }
+    long[] previous = { -1L };
+    seenEpochs.compute(workerId, (id, existing) -> {
+      if (existing == null) {
+        previous[0] = -1L;
+        return epoch;
+      }
+      previous[0] = existing;
+      return Math.max(existing, epoch);
+    });
+    return previous[0];
+  }
+
+  /**
    * Queues one ordered revocation for every key of this incarnation that a complete snapshot did
-   * not list.
+   * not list. The caller has already proved that this node may hold state of the incarnation.
    *
    * <p>Candidates come from two places because a lease and its decision are not the same thing: the
    * lease table holds what was already applied, and the dispatcher's active keys hold what may not
@@ -607,15 +680,16 @@ public class WorkerListener {
    * @param present      the keys the snapshot listed
    */
   private void reconcileAbsent(String workerId, long epoch, long fenceVersion, Set<String> present) {
-    Set<String> candidates = new LinkedHashSet<>();
-    for (HeatLease lease : heatDirectory.absentLeases(workerId, epoch, fenceVersion, present)) {
+    List<HeatLease> absentLeases = heatDirectory.absentLeases(workerId, epoch, fenceVersion, present);
+    Set<String> candidates = new LinkedHashSet<>(CollectionSizing.capacity(absentLeases.size()));
+    for (HeatLease lease : absentLeases) {
       candidates.add(lease.key());
     }
-    for (Object key : dispatcher.activeKeys()) {
+    dispatcher.forEachActiveKey(key -> {
       if (key instanceof String cacheKey && !present.contains(cacheKey)) {
         candidates.add(cacheKey);
       }
-    }
+    });
     for (String cacheKey : candidates) {
       if (dispatcher.submitControl(cacheKey, new SnapshotRevoke(cacheKey, workerId, epoch, fenceVersion))) {
         continue;
@@ -631,6 +705,11 @@ public class WorkerListener {
   /**
    * Drops chunk sequences that will never complete: a downlink that died mid-walk leaves an
    * assembly behind, and nothing else would ever remove it.
+   *
+   * <p>Runs on the engine's periodic maintenance tick ({@link #maintain()}), not only when the next
+   * chunk happens to arrive: a Worker that sent half a sequence and then went away sends no further
+   * chunk, so a pass gated on arrivals would pin that key set for the life of the process — exactly
+   * what the age bound exists to prevent.
    *
    * <p>The age bound and the cap are independent. An abandoned assembly is one map entry however
    * many keys it holds, so a sweep gated on the entry count would never revisit it: one half-sent
@@ -658,6 +737,20 @@ public class WorkerListener {
         return;
       }
       snapshots.remove(oldest);
+    }
+  }
+
+  /**
+   * Periodic maintenance owned by the engine's shared tick: drops snapshot assemblies whose
+   * sequence will never complete.
+   *
+   * <p>Hanging this on the tick that already runs {@link HeatDirectory#cleanUp()} costs no thread
+   * and no second schedule — the same pass that reclaims a dead Worker's leases also reclaims the
+   * half-received snapshot that Worker left behind.
+   */
+  public void maintain() {
+    if (!closed) {
+      pruneSnapshotAssemblies();
     }
   }
 
@@ -712,6 +805,14 @@ public class WorkerListener {
     private final long epoch;
     private final long fenceVersion;
 
+    /**
+     * Whether this node had already served the incarnation when the sequence started. The difference
+     * check is meaningless otherwise, and it is decided once — at chunk {@code 0}, before the epoch
+     * record is advanced — because a later chunk cannot tell whether the state it might reconcile
+     * predates the sequence.
+     */
+    private final boolean hadPriorState;
+
     @GuardedBy("this")
     private final Set<String> seenKeys = new HashSet<>();
 
@@ -721,11 +822,16 @@ public class WorkerListener {
     @GuardedBy("this")
     private boolean broken;
 
+    /** Set once the last chunk was appended or the key set was handed off; no later chunk may mutate it. */
+    @GuardedBy("this")
+    private boolean completed;
+
     private volatile long lastActivityMonoMs;
 
-    SnapshotAssembly(HotSnapshot first) {
+    SnapshotAssembly(HotSnapshot first, boolean hadPriorState) {
       this.epoch = first.epoch();
       this.fenceVersion = first.fenceVersion();
+      this.hadPriorState = hadPriorState;
       this.lastActivityMonoMs = TimeSource.monotonicMillis();
     }
 
@@ -735,23 +841,48 @@ public class WorkerListener {
      */
     synchronized boolean append(HotSnapshot chunk) {
       lastActivityMonoMs = TimeSource.monotonicMillis();
-      if (broken || chunk.epoch() != epoch || chunk.fenceVersion() != fenceVersion || chunk.chunkIndex() != nextChunk) {
+      if (
+        broken ||
+        completed ||
+        chunk.epoch() != epoch ||
+        chunk.fenceVersion() != fenceVersion ||
+        chunk.chunkIndex() != nextChunk
+      ) {
         broken = true;
         return false;
       }
+      boolean last = chunk.lastChunk();
       nextChunk++;
       for (HotSnapshot.Entry entry : chunk.entries()) {
         seenKeys.add(entry.key());
       }
-      return chunk.lastChunk();
+      completed = last;
+      return last;
     }
 
     long fenceVersion() {
       return fenceVersion;
     }
 
-    synchronized Set<String> seenKeys() {
-      return Set.copyOf(seenKeys);
+    boolean hadPriorState() {
+      return hadPriorState;
+    }
+
+    /**
+     * Hands the assembled key set to the caller that completed the sequence.
+     *
+     * <p>Ownership, not a copy: the caller drops the assembly from {@link #snapshots} in the same
+     * step, so no other thread can append to or read this set again — and the whole snapshot's keys
+     * are not duplicated at the one moment the peak heap already holds them.
+     *
+     * @return the sequence's keys, owned by the caller
+     */
+    synchronized Set<String> takeSeenKeys() {
+      // Seal the assembly before handing out its set: a thread that obtained the assembly before
+      // it was removed from the map may still call append(), which must not mutate the set while
+      // the caller iterates it.
+      completed = true;
+      return seenKeys;
     }
 
     synchronized boolean broken() {

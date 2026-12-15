@@ -71,7 +71,8 @@ class WaveCounterQuiescenceGateTest {
   private static boolean readFlag(WaveCounter c) {
     try {
       Object reservoir = declaredField(WaveCounter.class, "reservoir").get(c);
-      Field state = reservoir.getClass().getDeclaredField("state");
+      // The state word lives in the reservoir's cycle block (a superclass of Reservoir).
+      Field state = declaredField(reservoir.getClass(), "state");
       state.setAccessible(true);
       return ((int) state.get(reservoir) & (1 << 30)) != 0;
     } catch (ReflectiveOperationException e) {

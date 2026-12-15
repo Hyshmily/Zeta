@@ -20,7 +20,6 @@ import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -192,17 +191,19 @@ public class KeyDispatcher<T> implements AutoCloseable {
   }
 
   /**
-   * Returns the keys that currently own an active {@link KeyWorker} — queued, running, or parked on
-   * start jitter — as a stable snapshot.
+   * Runs {@code action} once per key that currently owns an active {@link KeyWorker} — queued,
+   * running, or parked on start jitter — over the live key set.
    *
    * <p>A caller that must reason about "every task this key still has to run" needs this: the task
    * itself is not observable once submitted, and a decision that is queued but not applied is
-   * invisible to any state the task would have changed.
+   * invisible to any state the task would have changed. The traversal is intentionally zero-copy
+   * and weakly consistent: a snapshot of a reconnect-sized hot set allocates a full hash table at
+   * the peak moment of a snapshot walk, only for the caller to drop it after one pass.
    *
-   * @return an immutable snapshot of the ordering keys with pending or running work
+   * @param action the action invoked with each ordering key
    */
-  public Set<Object> activeKeys() {
-    return Set.copyOf(queues.keySet());
+  public void forEachActiveKey(Consumer<Object> action) {
+    queues.keySet().forEach(action);
   }
 
   /**

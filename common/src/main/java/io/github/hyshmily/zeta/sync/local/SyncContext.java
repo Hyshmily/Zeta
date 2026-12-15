@@ -802,7 +802,8 @@ public class SyncContext {
    * entry, so it could not refuse; if that entry expired or was evicted while the loader ran, this
    * write would create a cold entry. A key whose prewarm trigger (or the global warm switch) does
    * not accept it must not be filled by a peer REFRESH — that is what keeps a cold REFRESH a
-   * prewarm instead of a write mirror.
+   * prewarm instead of a write mirror. The gate is sampled once before the bin lock, for the same
+   * reason {@code evict} samples heat there; with prewarm off it is two boolean tests.
    *
    * @param key            the affected business key
    * @param version        the effective data version stamp
@@ -812,6 +813,10 @@ public class SyncContext {
    */
   @SuppressWarnings("NullAway") // EntryMutations.apply passes nullable existing; result[0] captures the write outcome
   private WriteResult writePeerValue(String key, long version, Object value, ResolvedKeyPolicy resolvedPolicy) {
+    // Heat is sampled before the bin lock, exactly as evict() does: a cluster-heat probe prunes a
+    // dead Worker's lease through clusterLeases and submits to notifyExecutor, so asking inside the
+    // mapping function nests a second table's bin lock and a task submission under this one.
+    boolean coldAllowed = canColdRefresh(resolvedPolicy, key);
     WriteResult[] result = new WriteResult[1];
     EntryMutations.Applied applied = EntryMutations.apply(cache, key, existing -> {
       if (entryLifecycle.staleAgainstInvalidation(key, version)) {
@@ -833,7 +838,7 @@ public class SyncContext {
       } else {
         // Peer broadcasts carry no TTL; an absent entry is created under the key's static contract
         // only when the cold gate admits the key.
-        if (!canColdRefresh(resolvedPolicy, key)) {
+        if (!coldAllowed) {
           result[0] = WriteResult.degraded(DegradeReason.ABSENT_NOT_PREWARMABLE);
           return existing;
         }
@@ -913,6 +918,11 @@ public class SyncContext {
   private int evict(String key, long version, boolean softExpireHot) {
     int[] outcome = { EVICT_HARD };
     long now = TimeSource.monotonicMillis();
+    // Heat is an asynchronous suggestion, never part of the eviction invariant, so it is sampled
+    // before the bin lock. Asking inside the mapping function would nest a second Caffeine table's
+    // bin lock (a cluster-heat probe prunes a dead Worker's lease) and a notify submission under
+    // this one, on every synced eviction.
+    boolean hot = softExpireHot && heatView != null && heatView.isHot(key);
     cache
       .asMap()
       .compute(key, (k, existing) -> {
@@ -937,9 +947,7 @@ public class SyncContext {
           // Entry is already absent, but a scheduled warm task may still be armed.
           return null;
         }
-        if (
-          resident != null && softExpireHot && existing.getSoftTtlMs() > 0L && heatView != null && heatView.isHot(key)
-        ) {
+        if (resident != null && hot && existing.getSoftTtlMs() > 0L) {
           outcome[0] = EVICT_SOFT_EXPIRED;
           if (ttlPolicy.isSoftExpired(existing, now)) {
             return existing;
@@ -1012,6 +1020,10 @@ public class SyncContext {
    * peer order, admits and prunes before recording, then records, kills flights, sweeps once and
    * fires {@code afterClear} with one shared event list.
    *
+   * <p>The flights and the sweep run before the per-event skip hooks, because those hooks are user
+   * code: running them first let a slow hook keep cleared entries resident and observable after the
+   * batch had already been accepted.
+   *
    * @param events the granted clear events
    * @param policy the sync policy
    */
@@ -1058,6 +1070,11 @@ public class SyncContext {
       return;
     }
     long effectiveFull = fullAdvanced ? acceptedFull : 0L;
+    // Clean up before the per-event callbacks: both depend only on the watermarks that already
+    // landed, and a slow skip hook must not delay the sweep — nor observe entries this clear is
+    // about to remove as still resident.
+    killClearedFlights(effectiveFull, advancedPrefixes);
+    int removed = sweep(effectiveFull, advancedPrefixes);
     List<SyncEvent> appliedEvents = new ArrayList<>(accepted.size());
     for (SyncEvent event : accepted) {
       long appliedStamp = appliedClearStamp(event, effectiveFull, advancedPrefixes);
@@ -1067,8 +1084,6 @@ public class SyncContext {
         appliedEvents.add(event.withVersion(appliedStamp));
       }
     }
-    killClearedFlights(effectiveFull, advancedPrefixes);
-    int removed = sweep(effectiveFull, advancedPrefixes);
     fireAfterClear(appliedEvents, removed);
   }
 
@@ -1683,8 +1698,28 @@ public class SyncContext {
       }
     } finally {
       if (!drained) {
+        boolean resubmit;
         synchronized (fallbackSweepLock) {
-          fallbackSweepRunning = false;
+          resubmit = pendingFallbackFullStamp > 0L || pendingFallbackPrefixes != null;
+          if (!resubmit) {
+            fallbackSweepRunning = false;
+          }
+        }
+        if (resubmit) {
+          // An Error escaped the sweep after concurrent refusals merged into the pending set; the
+          // loop never saw them, so a replacement drain must be submitted instead of clearing the
+          // flag and leaving those watermarks unswept forever.
+          Runnable task = this::drainFallbackSweep;
+          try {
+            sweepExecutor.execute(task);
+          } catch (RejectedExecutionException ignored) {
+            task.run();
+          } catch (RuntimeException | Error failure) {
+            synchronized (fallbackSweepLock) {
+              fallbackSweepRunning = false;
+            }
+            throw failure;
+          }
         }
       }
     }

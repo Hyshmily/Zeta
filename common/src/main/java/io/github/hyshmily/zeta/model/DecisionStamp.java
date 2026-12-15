@@ -104,6 +104,21 @@ public record DecisionStamp(
   }
 
   /**
+   * Whether both stamps were produced by the same Worker <em>incarnation</em>: one node and one
+   * epoch.
+   *
+   * <p>The epoch is part of the identity because a restarted Worker restarts its version counter
+   * too, so two stamps of different epochs belong to incomparable version spaces even when they name
+   * the same node. Comparison of decision versions is only meaningful within one incarnation.
+   *
+   * @param other the other stamp
+   * @return whether both stamps name the same non-blank node id and the same epoch
+   */
+  public boolean sameIncarnationAs(DecisionStamp other) {
+    return sameNodeAs(other) && decisionEpoch == other.decisionEpoch;
+  }
+
+  /**
    * Whether this lease is a COOL decision.
    *
    * @return {@code true} for a COOL lease

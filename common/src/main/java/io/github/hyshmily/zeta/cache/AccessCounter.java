@@ -33,7 +33,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.DisposableBean;
@@ -113,8 +113,12 @@ public class AccessCounter implements InitializingBean, DisposableBean {
   /**
    * Reads excluded from worker reporting, batched until the next tide drains them into the
    * detector leg. Swapped wholesale on drain so the map never grows with the process's key space.
+   *
+   * <p>{@link LongAdder}, not {@code AtomicLong}: a single hot key's non-reporting reads are the
+   * one place this counter is contended on a cache hit, and a striped adder keeps them off one
+   * cache line's CAS while an uncontended key still pays only the adder's base field.
    */
-  private volatile ConcurrentHashMap<String, AtomicLong> localOnlyReads = new ConcurrentHashMap<>();
+  private volatile ConcurrentHashMap<String, LongAdder> localOnlyReads = new ConcurrentHashMap<>();
 
   /** Armed one-shot task flushing {@link #detectorAccumulator} even when traffic goes idle. */
   @GuardedBy("this")
@@ -209,10 +213,10 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       counter.count(cacheKey, TOPK_INCR);
       return;
     }
-    ConcurrentHashMap<String, AtomicLong> reads = localOnlyReads;
-    AtomicLong existing = reads.get(cacheKey);
+    ConcurrentHashMap<String, LongAdder> reads = localOnlyReads;
+    LongAdder existing = reads.get(cacheKey);
     if (existing != null) {
-      existing.incrementAndGet();
+      existing.increment();
       return;
     }
     // Drop a brand-new key once the buffer is at its bound: the map is swapped on every tide, so a
@@ -220,7 +224,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     if (reads.size() >= maxAccumulatedKeys) {
       return;
     }
-    reads.computeIfAbsent(cacheKey, unused -> new AtomicLong()).incrementAndGet();
+    reads.computeIfAbsent(cacheKey, unused -> new LongAdder()).increment();
   }
 
   /**
@@ -423,7 +427,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * {@link ArrayIndexOutOfBoundsException} on the tide thread and abort the whole tide.
    */
   private TideSnapshot drainLocalOnlyReads() {
-    ConcurrentHashMap<String, AtomicLong> drained = localOnlyReads;
+    ConcurrentHashMap<String, LongAdder> drained = localOnlyReads;
     if (drained.isEmpty()) {
       return TideSnapshot.empty(1L);
     }
@@ -433,8 +437,8 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     long[] counts = new long[capacity];
     long sum = 0L;
     int size = 0;
-    for (Map.Entry<String, AtomicLong> entry : drained.entrySet()) {
-      long count = entry.getValue().getAndSet(0L);
+    for (Map.Entry<String, LongAdder> entry : drained.entrySet()) {
+      long count = entry.getValue().sumThenReset();
       if (count > 0L) {
         if (size == keys.length) {
           int grown = keys.length + Math.max(16, keys.length >>> 1);
@@ -606,14 +610,29 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       rehash(dense);
     }
 
+    /**
+     * Merges one key's count, probing before it grows: the index table is at least twice the dense
+     * capacity, so a table that is full of entries still has half its slots free and an existing
+     * key within reach of the probe. Growing on {@code size == keys.length} before the probe meant a
+     * working set that settles at exactly the current capacity — 1024, 2048, 4096 — doubled again on
+     * the first sight of an old key in every burst, then paid a full rehash to get there.
+     *
+     * @param key   the accessed business key
+     * @param count the accesses to add
+     */
     void merge(String key, long count) {
-      if (size == keys.length) {
-        grow();
-      }
-      int slot = spread(key.hashCode()) & mask;
+      int hash = spread(key.hashCode());
+      int slot = hash & mask;
       while (true) {
         int entry = index[slot];
         if (entry == 0) {
+          if (size == keys.length) {
+            grow();
+            slot = hash & mask;
+            while (index[slot] != 0) {
+              slot = (slot + 1) & mask;
+            }
+          }
           keys[size] = key;
           counts[size] = count;
           index[slot] = ++size;

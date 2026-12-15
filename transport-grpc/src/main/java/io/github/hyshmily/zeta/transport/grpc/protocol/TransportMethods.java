@@ -15,7 +15,6 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.protocol;
 
-import io.github.hyshmily.zeta.transport.wire.ByteReader;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.Context;
 import io.grpc.Drainable;
@@ -186,12 +185,14 @@ public final class TransportMethods {
     @Override
     public Ack parse(InputStream stream) {
       byte[] bytes = readBytes(stream, ACK_MAX_BYTES);
-      ByteReader reader = new ByteReader(bytes, 0);
-      Ack ack = new Ack(reader.readInt());
-      if (reader.remaining() != 0) {
-        throw new IllegalArgumentException("Trailing bytes in Ack message");
+      if (bytes.length != Integer.BYTES) {
+        throw new IllegalArgumentException(
+          "Malformed Ack message: expected " + Integer.BYTES + " bytes, got " + bytes.length
+        );
       }
-      return ack;
+      int accepted =
+        ((bytes[0] & 0xFF) << 24) | ((bytes[1] & 0xFF) << 16) | ((bytes[2] & 0xFF) << 8) | (bytes[3] & 0xFF);
+      return new Ack(accepted);
     }
   }
 
@@ -227,12 +228,14 @@ public final class TransportMethods {
         return out;
       }
 
-      ByteArrayOutputStream out = new ByteArrayOutputStream();
-      byte[] chunk = new byte[Math.min(READ_CHUNK_BYTES, maxBytes)];
+      ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 8 * 1024));
+      byte[] chunk = new byte[Math.max(1, Math.min(READ_CHUNK_BYTES, maxBytes))];
 
       int total = 0;
       for (;;) {
-        int read = stream.read(chunk);
+        // Never read more than one byte past the ceiling: an oversized message is rejected without
+        // buffering its tail, and the buffer starts at a sane capacity instead of the 32-byte default.
+        int read = stream.read(chunk, 0, Math.min(chunk.length, maxBytes - total + 1));
         if (read < 0) {
           return out.toByteArray();
         }

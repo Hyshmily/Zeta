@@ -454,7 +454,7 @@ public class ZetaMicrometerAutoConfiguration {
       counter(registry, "zeta.sync.invalidate.dropped.total", bb, BroadcastBuffer::invalidatesDropped);
     });
     singleFlightProvider.ifAvailable(sf -> {
-      gauge(registry, "zeta.stall.source.degraded.stopped", sf, s -> s.isBreakerOpen() ? 1L : 0L);
+      gauge(registry, "zeta.stall.source.degraded.stopped", sf, s -> s.isBreakerDegraded() ? 1L : 0L);
       counter(registry, "zeta.stall.source.degraded.timeouts.total", sf, SingleFlight::loadTimeoutCount);
     });
   }

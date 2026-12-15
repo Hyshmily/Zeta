@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.transport.grpc;
 
 import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 
 /**
  * The resolved stream tuning both ends of a connection need: frame limits, the two per-session
@@ -49,6 +50,44 @@ public record TransportTuning(
 ) {
   /** Divisor of the margin the server leaves below the client's ping interval. */
   private static final long PERMIT_DENOMINATOR = 4L;
+
+  /**
+   * Validates the record's invariants for direct constructions, mirroring the property bounds so a
+   * hand-built tuning cannot configure a server grpc-netty clamps differently from what it says.
+   *
+   * @throws IllegalArgumentException when a value is outside its supported range or the permit
+   *                                  reaches the ping interval
+   */
+  public TransportTuning {
+    if (maxInboundMessageBytes < 1024 || maxInboundMessageBytes > WireFrame.MAX_FRAME_BYTES) {
+      throw new IllegalArgumentException(
+        "maxInboundMessageBytes must be in [1024, " + WireFrame.MAX_FRAME_BYTES + "], got " + maxInboundMessageBytes
+      );
+    }
+    if (outboundCapacity < 1) {
+      throw new IllegalArgumentException("outboundCapacity must be >= 1, got " + outboundCapacity);
+    }
+    if (outboundQueueBytes < 1024) {
+      throw new IllegalArgumentException("outboundQueueBytes must be >= 1024, got " + outboundQueueBytes);
+    }
+    if (flowControlWindowBytes < 65_535) {
+      throw new IllegalArgumentException("flowControlWindowBytes must be >= 65535, got " + flowControlWindowBytes);
+    }
+    if (keepAliveMillis < 10_000L) {
+      throw new IllegalArgumentException("keepAliveMillis must be >= 10000, got " + keepAliveMillis);
+    }
+    if (keepAliveTimeoutMillis < 10L) {
+      throw new IllegalArgumentException("keepAliveTimeoutMillis must be >= 10, got " + keepAliveTimeoutMillis);
+    }
+    if (permitKeepAliveMillis < 0L || permitKeepAliveMillis >= keepAliveMillis) {
+      throw new IllegalArgumentException(
+        "permitKeepAliveMillis must be in [0, keepAliveMillis), got " +
+          permitKeepAliveMillis +
+          " with keepAliveMillis=" +
+          keepAliveMillis
+      );
+    }
+  }
 
   /**
    * Resolves the tuning a deployment configured.

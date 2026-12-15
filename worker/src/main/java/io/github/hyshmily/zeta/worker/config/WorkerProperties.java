@@ -90,7 +90,7 @@ public class WorkerProperties {
   private final Heartbeat heartbeat = new Heartbeat();
 
   @Valid
-  private Detection detection = new Detection();
+  private final Detection detection = new Detection();
 
   /**
    * Decision delivery: two bounded queues drained by one thread under token buckets
@@ -162,21 +162,21 @@ public class WorkerProperties {
     private boolean enabled = true;
 
     @Valid
-    private Window window = new Window();
+    private final Window window = new Window();
 
     /** Rule used for keys nothing else matches. Required in full when detection is enabled. */
     @Valid
-    private Defaults defaults = new Defaults();
+    private final Defaults defaults = new Defaults();
 
     /** Rules in configuration order; precedence is computed at startup. */
     @Valid
     private List<Rule> rules = new ArrayList<>();
 
     @Valid
-    private Cooling cooling = new Cooling();
+    private final Cooling cooling = new Cooling();
 
     @Valid
-    private Limits limits = new Limits();
+    private final Limits limits = new Limits();
   }
 
   /** The one sliding window every rule shares. */

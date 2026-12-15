@@ -948,6 +948,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      */
     private RenewOutcome settleLoaded(VersionedValue loaded, boolean hard) {
       RenewOutcome[] outcome = { RenewOutcome.Skipped.SOFT_REFRESH };
+      CacheEntry[] written = { null };
       cache
         .asMap()
         .compute(key, (k, entry) -> {
@@ -987,8 +988,15 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           if (hard) {
             outcome[0] = new RenewOutcome.Applied(updated);
           }
+          written[0] = updated;
           return updated;
         });
+      CacheEntry stored = written[0];
+      if (stored != null && entryLifecycle.discardIfCleared(key, stored)) {
+        // A clear/invalidation watermark recorded while this load was in flight covered the write
+        // after its in-lock check; drop the just-written instance instead of leaving it resurrected.
+        outcome[0] = RenewOutcome.Skipped.INVALIDATED;
+      }
       return outcome[0];
     }
 

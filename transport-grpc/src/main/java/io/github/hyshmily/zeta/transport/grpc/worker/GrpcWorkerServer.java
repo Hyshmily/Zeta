@@ -38,6 +38,7 @@ import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -140,6 +141,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
   @GuardedBy("lifecycleLock")
   private boolean closed;
 
+  /** Set when the first {@link #start()} begins: handlers and session hooks must be registered before it. */
+  @GuardedBy("lifecycleLock")
+  private boolean started;
+
+  /** Set by {@link #stopAccepting()} so a later {@link #start()} cannot re-open the admission gate. */
+  @GuardedBy("lifecycleLock")
+  private boolean acceptStopped;
+
   /**
    * Set by {@link #stopAccepting()}. An inbound frame that arrives afterwards is dropped: the planes
    * it feeds are stopping in the phases that follow, so a promote or abort it produced would be
@@ -189,7 +198,17 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * @return this server, for chaining
    */
   public GrpcWorkerServer on(WireFrame.Tag tag, Consumer<WireFrame> handler) {
-    handlers[tag.code()] = handler;
+    Objects.requireNonNull(tag, "tag must not be null");
+    Objects.requireNonNull(handler, "handler must not be null");
+    synchronized (lifecycleLock) {
+      if (started || closed) {
+        throw new IllegalStateException("register plane handlers before start()");
+      }
+      if (handlers[tag.code()] != null) {
+        throw new IllegalStateException("a handler is already registered for tag " + tag);
+      }
+      handlers[tag.code()] = handler;
+    }
     return this;
   }
 
@@ -212,8 +231,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
     @Nullable Supplier<WireFrame> greeting,
     @Nullable Consumer<FrameSender> hook
   ) {
-    this.greeting = greeting;
-    this.sessionOpened = hook;
+    synchronized (lifecycleLock) {
+      if (started || closed) {
+        throw new IllegalStateException("register session hooks before start()");
+      }
+      this.greeting = greeting;
+      this.sessionOpened = hook;
+    }
     return this;
   }
 
@@ -231,6 +255,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       if (server != null) {
         return;
       }
+      started = true;
       // gRPC's default application executor is one shared unbounded cached pool for every channel
       // and server in the JVM. Under a report burst that pool grows a thread per concurrent
       // callback; a Worker with hundreds of App sessions would pay the context switches, not the
@@ -250,7 +275,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       // fields name, so a callback must never observe a started server with no executor.
       callExecutor = calls;
       drainExecutor = drains;
-      accepting = true;
+      accepting = !acceptStopped;
       try {
         started = NettyServerBuilder.forPort(port)
           .executor(calls)
@@ -333,10 +358,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * <p>Idempotent, and safe before {@link #start()}.
    */
   public void stopAccepting() {
+    Server current;
+    synchronized (lifecycleLock) {
+      acceptStopped = true;
+      current = server;
+    }
     synchronized (uplinkLock) {
       accepting = false;
     }
-    Server current = server;
     if (current != null) {
       current.shutdown();
     }
@@ -534,8 +563,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
         // A peer half-close triggers this callback while the same call may already be ending in the
         // close sweep. Only one terminal signal may reach the peer.
         if (handle.finished.compareAndSet(false, true)) {
-          call.onNext(new TransportMethods.Ack(accepted));
-          call.onCompleted();
+          try {
+            call.onNext(new TransportMethods.Ack(accepted));
+            call.onCompleted();
+          } catch (RuntimeException e) {
+            // The peer cancelled between the CAS and the terminal write; the call is already dead.
+            log.debug("Uplink closed before its terminal ack could be sent", e);
+          }
         }
       }
     };

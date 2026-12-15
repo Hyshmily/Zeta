@@ -115,7 +115,12 @@ public class HotHitBenchmark {
     }
 
     @Override
-    public boolean isBreakerOpen() {
+    public boolean isBreakerDegraded() {
+      return false;
+    }
+
+    @Override
+    public boolean isBreakerDegraded(String cacheKey) {
       return false;
     }
 

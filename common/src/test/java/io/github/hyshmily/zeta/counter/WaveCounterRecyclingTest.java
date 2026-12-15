@@ -31,7 +31,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.LongAdder;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -454,7 +453,7 @@ class WaveCounterRecyclingTest {
     assertThat(ceils).as("dead writer still registered until the tide reaps it").isNotNull();
 
     @SuppressWarnings("unchecked")
-    ConcurrentHashMap<String, LongAdder> table = reservoirMap(counter);
+    ConcurrentHashMap<String, WaveCounter.ColdAdder> table = reservoirMap(counter);
     Method m = ceils.getClass().getDeclaredMethod("drainFinal", WaveCounter.class, WaveCounter.Reservoir.class);
     m.setAccessible(true);
     m.invoke(ceils, counter, reservoirOf(counter));
@@ -486,7 +485,7 @@ class WaveCounterRecyclingTest {
     assertThat(claimedSlots).as("precondition: local map non-empty").isPositive();
 
     @SuppressWarnings("unchecked")
-    ConcurrentHashMap<String, LongAdder> table = reservoirMap(counter);
+    ConcurrentHashMap<String, WaveCounter.ColdAdder> table = reservoirMap(counter);
     Method m = ceils.getClass().getDeclaredMethod("tryDrainInto", WaveCounter.class, WaveCounter.Reservoir.class);
     m.setAccessible(true);
     assertThat((boolean) m.invoke(ceils, counter, reservoirOf(counter))).as("tryLock drain should succeed").isTrue();
@@ -689,11 +688,11 @@ class WaveCounterRecyclingTest {
   }
 
   @SuppressWarnings("unchecked")
-  private static ConcurrentHashMap<String, LongAdder> reservoirMap(WaveCounter counter) throws Exception {
+  private static ConcurrentHashMap<String, WaveCounter.ColdAdder> reservoirMap(WaveCounter counter) throws Exception {
     Object reservoir = reservoirOf(counter);
-    java.lang.reflect.Field mapField = reservoir.getClass().getDeclaredField("map");
-    mapField.setAccessible(true);
-    return (ConcurrentHashMap<String, LongAdder>) mapField.get(reservoir);
+    // The table reference lives in the reservoir's table block (a superclass of Reservoir).
+    java.lang.reflect.Field mapField = ceilsField(reservoir.getClass(), "map");
+    return (ConcurrentHashMap<String, WaveCounter.ColdAdder>) mapField.get(reservoir);
   }
 
   /**

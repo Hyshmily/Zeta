@@ -178,20 +178,24 @@ class HotKeyEndpointTest {
     when(registry.rejected()).thenReturn(12L);
     CoolingScheduler cooling = mock(CoolingScheduler.class);
     when(cooling.scheduled()).thenReturn(900);
+    SlidingWindowDetector detector = mock(SlidingWindowDetector.class);
+    when(detector.activeWindows()).thenReturn(4321);
+    when(detector.rejectedNewKeys()).thenReturn(7L);
+    when(detector.capacityEvictions()).thenReturn(3L);
 
-    HotKeyEndpoint endpoint = newEndpoint(
-      rules,
-      registry,
-      cooling,
-      mock(SlidingWindowDetector.class),
-      KeyRedactor.of(true)
-    );
+    HotKeyEndpoint endpoint = newEndpoint(rules, registry, cooling, detector, KeyRedactor.of(true));
 
     Map<String, Object> summary = endpoint.info(null);
 
     Map<String, Object> detection = (Map<String, Object>) summary.get("detection");
     assertThat(detection).containsOnlyKeys("window", "minHotCount", "rulesHash");
     assertThat(detection).containsEntry("window", "992ms/16");
+
+    Map<String, Object> table = (Map<String, Object>) summary.get("detector");
+    assertThat(table).containsOnlyKeys("activeWindows", "rejectedNewKeys", "capacityEvictions");
+    assertThat(table).containsEntry("activeWindows", 4321);
+    assertThat(table).containsEntry("rejectedNewKeys", 7L);
+    assertThat(table).containsEntry("capacityEvictions", 3L);
 
     Map<String, Object> hot = (Map<String, Object>) summary.get("hot");
     assertThat(hot).containsOnlyKeys("active", "rejected");

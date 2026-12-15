@@ -19,13 +19,8 @@ import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.InterruptingAsync;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.io.Serial;
+import java.util.concurrent.*;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
@@ -149,7 +144,18 @@ public final class BackgroundReloader {
     // breaker state from *before* its own load — a successful HALF_OPEN probe still holding its
     // slot, or a failed probe still admitting traffic. Chaining publishes the settled breaker
     // state before any caller callback observes the same outcome.
-    return execution.whenComplete((value, failure) -> admission.settle(failure));
+    //
+    // A cancellation is our own shutdown cancelling the task, never a source outcome: the
+    // execution future completes exceptionally with it before the reader runs. Settling it as a
+    // failure would charge the outage of a pool going down to the backend, exactly as the blocking
+    // entry point already avoids.
+    return execution.whenComplete((value, failure) -> {
+      if (failure instanceof CancellationException) {
+        admission.abandoned();
+      } else {
+        admission.settle(failure);
+      }
+    });
   }
 
   /**
@@ -175,6 +181,12 @@ public final class BackgroundReloader {
    * @throws RejectedExecutionException when the load pool refused the task
    */
   public <T> @Nullable T reloadNow(String key, Supplier<? extends T> reader) {
+    // A caller that is already interrupted can never finish its wait, so it must not spend a probe
+    // slot or a pool task first: the submission would be cancelled at `get()` and the whole
+    // admission cycle would be paid for a load that could not run.
+    if (Thread.currentThread().isInterrupted()) {
+      throw asReloadFailure(key, new InterruptedException("reload caller already interrupted"));
+    }
     Admission admission = admit(key);
     if (!admission.admitted()) {
       throw new BreakerOpenException(key);
@@ -306,6 +318,7 @@ public final class BackgroundReloader {
    */
   public static final class BreakerOpenException extends RuntimeException {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     /**
@@ -323,6 +336,7 @@ public final class BackgroundReloader {
    */
   public static final class ReloadTimeoutException extends RuntimeException {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     private final transient String key;
@@ -332,7 +346,9 @@ public final class BackgroundReloader {
      * @param timeoutMs the budget it exceeded
      */
     public ReloadTimeoutException(String key, long timeoutMs) {
-      super("background reload exceeded its " + timeoutMs + "ms budget for key: " + key);
+      // A degradation signal the caller converts into a local invalidation, never an API error: a
+      // timeout storm would otherwise pay a full stack capture per key, for a trace nobody reads.
+      super("background reload exceeded its " + timeoutMs + "ms budget for key: " + key, null, false, false);
       this.key = key;
     }
 
@@ -348,6 +364,7 @@ public final class BackgroundReloader {
    */
   public static final class ReloadFailureException extends RuntimeException {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     /**

@@ -69,6 +69,15 @@ class WorkerPropertiesTest {
       .hasMessageContaining("zeta.worker.broadcast");
   }
 
+  @Test
+  void anEmptyDetectionBlockIsRejectedLikeEveryOtherFinalNest() throws Exception {
+    StandardEnvironment environment = yaml("zeta:\n  worker:\n    detection:\n");
+
+    assertThatThrownBy(() -> bind(environment))
+      .isInstanceOf(BindException.class)
+      .hasMessageContaining("zeta.worker.detection");
+  }
+
   private static StandardEnvironment yaml(String document) throws Exception {
     List<PropertySource<?>> loaded = new YamlPropertySourceLoader().load(
       "empty-block",
