@@ -19,6 +19,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.cachesupport.TransactionSupport;
+import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
@@ -52,7 +53,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
-import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
@@ -578,29 +578,34 @@ public class HotKeyCache {
     Function<Set<String>, Map<String, VersionedValue>> stamped = stampedBatch(loader::reloadBatch);
 
     RuntimeException[] shardFailure = { null };
-    forEachWarmShard(cold, (shard, shardKeys) -> {
-      if (shardFailure[0] != null) {
-        return;
-      }
-      try {
-        warmShardAsync(
-          shard,
-          shardKeys,
-          loader,
-          stamped,
-          ttlResolver,
-          leaderOutcomes,
-          flights,
-          saturatedOutcomes,
-          shardGates
-        );
-      } catch (RuntimeException failure) {
-        // Keep the all-or-nothing shape of the returned stage: a shard that refuses synchronously
-        // must fail the future instead of escaping to the caller and leaving later shards
-        // undispatched; gates already started still release their permits.
-        shardFailure[0] = failure;
-      }
-    });
+    CircuitBreakerRegistry.forEachShard(
+      cold,
+      singleFlight::shardOf,
+      (shard, shardKeys) -> {
+        if (shardFailure[0] != null) {
+          return;
+        }
+        try {
+          warmShardAsync(
+            shard,
+            shardKeys,
+            loader,
+            stamped,
+            ttlResolver,
+            leaderOutcomes,
+            flights,
+            saturatedOutcomes,
+            shardGates
+          );
+        } catch (RuntimeException failure) {
+          // Keep the all-or-nothing shape of the returned stage: a shard that refuses synchronously
+          // must fail the future instead of escaping to the caller and leaving later shards
+          // undispatched; gates already started still release their permits.
+          shardFailure[0] = failure;
+        }
+      },
+      null
+    );
 
     CompletableFuture<Void> allDone = shardGates.isEmpty()
       ? null
@@ -1010,9 +1015,8 @@ public class HotKeyCache {
     @Nullable CacheLoader<String, T> loader,
     GetPolicy options
   ) {
-    CacheLoader<String, Object> source = loader != null
-      ? (CacheLoader<String, Object>) loader
-      : CacheLoader.supplying(Objects.requireNonNull(reader));
+    CacheLoader<String, Object> source =
+      loader != null ? (CacheLoader<String, Object>) loader : CacheLoader.supplying(Objects.requireNonNull(reader));
     return ReadContext.of(source, options);
   }
 
@@ -1758,7 +1762,7 @@ public class HotKeyCache {
   /** Submits one shard of a batch prewarm behind a single background permit. */
   private <T> void warmShardAsync(
     String shard,
-    List<String> shardKeys,
+    Collection<String> shardKeys,
     BatchCacheLoader<String, T> loader,
     Function<Set<String>, Map<String, VersionedValue>> stamped,
     Function<String, TtlContract> ttlResolver,
@@ -1844,33 +1848,6 @@ public class HotKeyCache {
       outcomes.put(key, warmOutcome(key, flight.join(), leaderOutcomes.get(key)));
     }
     return Collections.unmodifiableMap(outcomes);
-  }
-
-  /**
-   * Groups cold prewarm keys by circuit-breaker shard without allocating a map for one shard.
-   *
-   * <p>The shard is resolved here once per key and handed to the flight layer with the group, which
-   * is why the batch entry point uses {@link SingleFlight#loadShardAsync}: re-deriving it there
-   * repeated one prefix-table scan and one dedup pass for an answer this walk already holds.
-   */
-  private void forEachWarmShard(List<String> keys, BiConsumer<String, List<String>> consumer) {
-    String firstShard = singleFlight.shardOf(keys.get(0));
-    boolean singleShard = true;
-    for (int i = 1; i < keys.size(); i++) {
-      if (!firstShard.equals(singleFlight.shardOf(keys.get(i)))) {
-        singleShard = false;
-        break;
-      }
-    }
-    if (singleShard) {
-      consumer.accept(firstShard, keys);
-      return;
-    }
-    Map<String, List<String>> byShard = new LinkedHashMap<>();
-    for (String key : keys) {
-      byShard.computeIfAbsent(singleFlight.shardOf(key), ignored -> new ArrayList<>()).add(key);
-    }
-    byShard.forEach(consumer);
   }
 
   /**

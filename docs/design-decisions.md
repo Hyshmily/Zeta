@@ -5939,7 +5939,7 @@ healthy family queued behind a sick one trips with it, and a sick family's keys 
 a healthy one bypass an open breaker and keep hitting the failing source. It also spends one
 `HALF_OPEN` probe on a batch that belongs to neither domain. Grouping by
 `CircuitBreakerRegistry.shardOf` costs a grouping map only when the batch actually spans shards.
-Owner: `SingleFlight.loadBatch`, `CircuitBreakerRegistry.shardOf`.
+Owner: `SingleFlight.loadBatch`, `CircuitBreakerRegistry.forEachShard`.
 
 Owner: `SingleFlight`, `HotKeyCache` (`dropLocal`, `dropAndBroadcastInvalidate`,
 `putThrough`, `putLocal`, `refresh`).
@@ -8131,8 +8131,10 @@ commit's verdict _is_ the caller's answer, so the intermediate vocabulary only r
 grouped them again — deduplicating an already distinct list into a fresh `LinkedHashSet` and hashing
 every key through the same table a second time. `loadShardAsync` takes the shard and its keys as the
 caller resolved them, so a reconnect prewarm of a few thousand keys pays one grouping instead of
-two. Owner: `HotKeyCache.warmOutcome`, `warmAsync`, `warmBatchAsync`, `forEachWarmShard`,
-`SingleFlight.loadShardAsync`.
+two. The grouping walk is one `CircuitBreakerRegistry.forEachShard` shared with the batch read and
+the background refresh, so a change to the single-shard fast path cannot reach one batch path and
+miss another. Owner: `HotKeyCache.warmOutcome`, `warmAsync`, `warmBatchAsync`,
+`CircuitBreakerRegistry.forEachShard`, `SingleFlight.loadShardAsync`.
 
 **Diagnostic probes are quiet at the Caffeine level.** `peek`, `peekEntry`, `peekAll` and
 `peekEntries` read through `getIfPresentQuietly`: `getIfPresent` feeds the W-TinyLFU sketch, the

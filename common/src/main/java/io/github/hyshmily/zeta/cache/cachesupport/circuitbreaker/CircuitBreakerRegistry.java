@@ -20,7 +20,15 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.util.Internal;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -119,6 +127,48 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    */
   public CircuitBreaker breakerForShard(String shard) {
     return breakers.get(shard, prefix -> new CircuitBreaker(config, spec));
+  }
+
+  /**
+   * Visits {@code keys} once per circuit-breaker shard, in first-seen shard order, without
+   * allocating a grouping map when every key shares one shard.
+   *
+   * <p>A multi-shard batch runs {@code beforeMultiShard} once before the first group is visited.
+   * The consumer receives the caller's collection untouched for a single-shard batch and a
+   * first-seen-ordered list per shard otherwise.
+   *
+   * @param keys             the non-empty keys to group
+   * @param shardOf          the shard rule
+   * @param consumer         receives each shard and its keys
+   * @param beforeMultiShard run once before dispatching a batch that spans shards, or {@code null}
+   */
+  public static void forEachShard(
+    Collection<String> keys,
+    Function<? super String, String> shardOf,
+    BiConsumer<String, Collection<String>> consumer,
+    @Nullable Runnable beforeMultiShard
+  ) {
+    Iterator<String> it = keys.iterator();
+    String firstShard = shardOf.apply(it.next());
+    boolean singleShard = true;
+    while (it.hasNext()) {
+      if (!firstShard.equals(shardOf.apply(it.next()))) {
+        singleShard = false;
+        break;
+      }
+    }
+    if (singleShard) {
+      consumer.accept(firstShard, keys);
+      return;
+    }
+    if (beforeMultiShard != null) {
+      beforeMultiShard.run();
+    }
+    Map<String, List<String>> keysPerShard = new LinkedHashMap<>();
+    for (String key : keys) {
+      keysPerShard.computeIfAbsent(shardOf.apply(key), ignored -> new ArrayList<>()).add(key);
+    }
+    keysPerShard.forEach(consumer);
   }
 
   /**

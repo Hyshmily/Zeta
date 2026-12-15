@@ -518,7 +518,7 @@ public class SingleFlight {
    */
   public <T> Map<String, CompletableFuture<LoaderOutcome<T>>> loadShardAsync(
     String shard,
-    List<String> distinctShardKeys,
+    Collection<String> distinctShardKeys,
     Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
     BiConsumer<String, ? super T> leaderCommit
   ) {
@@ -580,7 +580,12 @@ public class SingleFlight {
     if (distinct.isEmpty()) {
       return outcomes;
     }
-    forEachShard(distinct, null, (shard, shardKeys) -> settleIsolatedShard(shard, shardKeys, batchReader, outcomes));
+    CircuitBreakerRegistry.forEachShard(
+      distinct,
+      breakerRegistry::shardOf,
+      (shard, shardKeys) -> settleIsolatedShard(shard, shardKeys, batchReader, outcomes),
+      null
+    );
     return outcomes;
   }
 
@@ -1055,10 +1060,11 @@ public class SingleFlight {
     BiConsumer<String, ? super T> leaderCommit
   ) {
     Map<String, InFlight> flights = new LinkedHashMap<>(CollectionSizing.capacity(distinct.size()));
-    forEachShard(
+    CircuitBreakerRegistry.forEachShard(
       distinct,
-      () -> rejectReentrant(distinct),
-      (shard, shardKeys) -> dispatchShard(shard, shardKeys, flights, batchReader, callerRuns, leaderCommit)
+      breakerRegistry::shardOf,
+      (shard, shardKeys) -> dispatchShard(shard, shardKeys, flights, batchReader, callerRuns, leaderCommit),
+      () -> rejectReentrant(distinct)
     );
     return flights;
   }
@@ -1088,7 +1094,7 @@ public class SingleFlight {
    */
   private <T> void dispatchShard(
     String shard,
-    List<String> keys,
+    Collection<String> keys,
     Map<String, InFlight> flights,
     Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
     boolean callerRuns,
@@ -1121,7 +1127,7 @@ public class SingleFlight {
    * @param flights accumulator receiving one flight (or sentinel) per key
    * @return the batch to dispatch, or {@code null} when nothing was elected
    */
-  private @Nullable BatchExecution electShard(String shard, List<String> keys, Map<String, InFlight> flights) {
+  private @Nullable BatchExecution electShard(String shard, Collection<String> keys, Map<String, InFlight> flights) {
     List<String> candidates = null;
     for (String key : keys) {
       InFlight reusable = inFlightLoads.getIfPresent(key);
@@ -1474,7 +1480,7 @@ public class SingleFlight {
    */
   private <T> void settleIsolatedShard(
     String shard,
-    List<String> keys,
+    Collection<String> keys,
     Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
     Map<String, LoaderOutcome<T>> outcomes
   ) {
@@ -1497,7 +1503,9 @@ public class SingleFlight {
     boolean settled = false;
     try {
       Set<String> requested =
-        keys.size() == 1 ? Collections.singleton(keys.get(0)) : Collections.unmodifiableSet(new LinkedHashSet<>(keys));
+        keys.size() == 1
+          ? Collections.singleton(keys.iterator().next())
+          : Collections.unmodifiableSet(new LinkedHashSet<>(keys));
       // Snapshot before settling the breaker: a custom map whose get() throws is a source failure,
       // matching executeBatchTask.
       Map<String, T> loaded = snapshotBatchResult(requested, batchReader.apply(requested));
@@ -1561,40 +1569,6 @@ public class SingleFlight {
     Set<String> seen = new LinkedHashSet<>(CollectionSizing.capacity(size));
     seen.addAll(cacheKeys);
     return seen.size() == size ? cacheKeys : List.copyOf(seen);
-  }
-
-  /**
-   * Invokes {@code consumer} once per circuit-breaker shard, avoiding grouping-map allocation on
-   * the common single-shard batch. When multiple shards are present, runs {@code beforeMultiShard}
-   * once before dispatching the first shard.
-   */
-  private void forEachShard(
-    List<String> distinct,
-    @Nullable Runnable beforeMultiShard,
-    BiConsumer<String, List<String>> consumer
-  ) {
-    String firstShard = breakerRegistry.shardOf(distinct.get(0));
-    boolean singleShard = true;
-    for (int i = 1; i < distinct.size(); i++) {
-      if (!firstShard.equals(breakerRegistry.shardOf(distinct.get(i)))) {
-        singleShard = false;
-        break;
-      }
-    }
-    if (singleShard) {
-      consumer.accept(firstShard, distinct);
-      return;
-    }
-    if (beforeMultiShard != null) {
-      beforeMultiShard.run();
-    }
-    Map<String, List<String>> shards = new LinkedHashMap<>();
-    for (String key : distinct) {
-      shards.computeIfAbsent(breakerRegistry.shardOf(key), shard -> new ArrayList<>()).add(key);
-    }
-    for (Map.Entry<String, List<String>> shard : shards.entrySet()) {
-      consumer.accept(shard.getKey(), shard.getValue());
-    }
   }
 
   /**

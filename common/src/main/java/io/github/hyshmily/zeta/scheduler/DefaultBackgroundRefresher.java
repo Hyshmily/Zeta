@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.scheduler;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
@@ -27,7 +28,6 @@ import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
@@ -200,8 +200,11 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     if (softTtls.isEmpty()) {
       return;
     }
-    forEachShard(softTtls.keySet(), (shard, shardKeys) ->
-      submitSoftShard(shard, shardKeys, softTtls, batchReader, admission)
+    CircuitBreakerRegistry.forEachShard(
+      softTtls.keySet(),
+      reloader::shardOf,
+      (shard, shardKeys) -> submitSoftShard(shard, shardKeys, softTtls, batchReader, admission),
+      null
     );
   }
 
@@ -250,37 +253,13 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     if (cacheKeys.isEmpty()) {
       return Collections.unmodifiableMap(outcomes);
     }
-    forEachShard(cacheKeys, (shard, shardKeys) -> submitHardShard(shard, shardKeys, batchReader, admission, outcomes));
+    CircuitBreakerRegistry.forEachShard(
+      cacheKeys,
+      reloader::shardOf,
+      (shard, shardKeys) -> submitHardShard(shard, shardKeys, batchReader, admission, outcomes),
+      null
+    );
     return Collections.unmodifiableMap(outcomes);
-  }
-
-  /**
-   * Groups {@code keys} by circuit-breaker shard, invoking {@code consumer} directly without
-   * allocating a grouping map when every key shares one shard.
-   */
-  private void forEachShard(Collection<String> keys, BiConsumer<String, Collection<String>> consumer) {
-    String firstShard = null;
-    boolean singleShard = true;
-    for (String key : keys) {
-      String shard = reloader.shardOf(key);
-      if (firstShard == null) {
-        firstShard = shard;
-      } else if (!firstShard.equals(shard)) {
-        singleShard = false;
-        break;
-      }
-    }
-    if (singleShard) {
-      consumer.accept(Objects.requireNonNull(firstShard), keys);
-      return;
-    }
-    Map<String, List<String>> byShard = new LinkedHashMap<>();
-    for (String key : keys) {
-      byShard.computeIfAbsent(reloader.shardOf(key), ignored -> new ArrayList<>()).add(key);
-    }
-    for (Map.Entry<String, List<String>> shard : byShard.entrySet()) {
-      consumer.accept(shard.getKey(), shard.getValue());
-    }
   }
 
   /**
