@@ -76,14 +76,10 @@ class TransportTuningTest {
 
   @Test
   void theRecordRejectsValuesThatBypassTheDerivedPermit() {
-    assertThatThrownBy(() ->
-      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 30_000L)
-    )
+    assertThatThrownBy(() -> new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 30_000L))
       .as("a permit equal to the ping interval would reject every ping from an in-sync peer")
       .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() ->
-      new TransportTuning(512, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L)
-    )
+    assertThatThrownBy(() -> new TransportTuning(512, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L))
       .as("the frame limit is bounded by the wire frame ceiling")
       .isInstanceOf(IllegalArgumentException.class);
   }

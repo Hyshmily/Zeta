@@ -1194,7 +1194,11 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // anyway (its local data has to wait for a tide regardless).
     // A writer that had no map during the probe passes -1: the map it may
     // acquire here has never seen this key, so the walk starts at its home slot.
-    if (isBeaconMember(h, 1) && (m != null || (m = acquireLocal()) != null) && m.addOrBypass(this, key, delta, h, probeStart)) {
+    if (
+      isBeaconMember(h, 1) &&
+      (m != null || (m = acquireLocal()) != null) &&
+      m.addOrBypass(this, key, delta, h, probeStart)
+    ) {
       return;
     }
     // The cheapest possible path (plain CHM increment). A cold writer

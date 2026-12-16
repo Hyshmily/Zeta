@@ -19,7 +19,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -34,7 +33,7 @@ class NoRedisInvalidateTest {
   @DisplayName("get -> invalidate -> get reloads from the source")
   void invalidate_thenReadReloads() {
     try (StampTestSupport support = new StampTestSupport()) {
-      GetPolicy options = GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH);
+      GetPolicy options = GetPolicy.defaults();
       AtomicInteger reads = new AtomicInteger();
 
       assertThat((Object) support.cache.get("k", () -> "v" + reads.incrementAndGet(), options)).isEqualTo("v1");

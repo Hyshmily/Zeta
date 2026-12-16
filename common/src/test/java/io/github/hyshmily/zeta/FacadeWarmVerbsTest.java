@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -34,6 +33,7 @@ import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.KeyPattern;
@@ -66,7 +66,7 @@ class FacadeWarmVerbsTest {
   @BeforeEach
   void setUp() {
     properties = new ZetaProperties();
-    policies = new KeyPolicyRegistry(properties, null);
+    policies = new KeyPolicyRegistry(properties);
     cache = mock(HotKeyCache.class);
     zeta = new DefaultZeta(cache, null, null, policies, null);
   }
@@ -143,6 +143,44 @@ class FacadeWarmVerbsTest {
         .join()
     ).isEqualTo(WarmOutcome.STORED);
     verify(cache).warmAsync(eq(SECOND), any(), eq(20_000L), eq(0L));
+  }
+
+  @Test
+  @DisplayName("1-arg Duration prewarm and prewarmAll inherit global default soft TTL")
+  void prewarmAndPrewarmAllOneDurationOverloadsInheritGlobalSoftTtl() {
+    properties.setSoftTtlMs(7_000L);
+    when(cache.warmAsync(anyString(), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
+    when(cache.warmBatchAsync(eq(List.of(KEY)), any(), any())).thenAnswer(inv -> {
+      Function<String, TtlContract> resolver = inv.getArgument(2);
+      assertThat(resolver.apply(KEY)).isEqualTo(new TtlContract(20_000L, 7_000L));
+      return CompletableFuture.completedStage(Map.of(KEY, WarmOutcome.STORED));
+    });
+
+    assertThat(
+      zeta
+        .warm()
+        .prewarm(KEY, key -> "v", Duration.ofSeconds(20))
+        .toCompletableFuture()
+        .join()
+    ).isEqualTo(WarmOutcome.STORED);
+    verify(cache).warmAsync(eq(KEY), any(), eq(20_000L), eq(7_000L));
+
+    assertThat(
+      zeta
+        .warm()
+        .prewarm(SECOND, () -> "v", Duration.ofSeconds(20))
+        .toCompletableFuture()
+        .join()
+    ).isEqualTo(WarmOutcome.STORED);
+    verify(cache).warmAsync(eq(SECOND), any(), eq(20_000L), eq(7_000L));
+
+    assertThat(
+      zeta
+        .warm()
+        .prewarmAll(List.of(KEY), batch -> Map.of(), Duration.ofSeconds(20))
+        .toCompletableFuture()
+        .join()
+    ).containsExactly(Map.entry(KEY, WarmOutcome.STORED));
   }
 
   @Test
@@ -254,7 +292,8 @@ class FacadeWarmVerbsTest {
 
   @Test
   @DisplayName("renew and renewAll support caller-supplied loaders and skip absent entries")
-  void renewAllWithCallerLoaderAggregatesOutcomes() {
+  void renewWithCallerLoaderAndPatternRenewAllSkipAbsentEntries() {
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null);
     when(cache.hasLiveEntry(KEY)).thenReturn(true);
     when(cache.hasLiveEntry(SECOND)).thenReturn(false);
     when(cache.renewAsync(eq(KEY), any())).thenReturn(WarmOutcome.STORED.stage());
@@ -266,11 +305,14 @@ class FacadeWarmVerbsTest {
         .toCompletableFuture()
         .join()
     ).isEqualTo(WarmOutcome.STORED);
-    Map<String, WarmOutcome> outcomes = zeta
-      .warm()
-      .renewAll(List.of(KEY, SECOND), (CacheLoader<String, ?>) key -> "v")
-      .toCompletableFuture()
-      .join();
+    assertThat(
+      zeta
+        .warm()
+        .renew(SECOND, key -> "v")
+        .toCompletableFuture()
+        .join()
+    ).isEqualTo(WarmOutcome.ABSENT_OR_EXPIRED);
+    Map<String, WarmOutcome> outcomes = zeta.warm().renewAll(List.of(KEY, SECOND)).toCompletableFuture().join();
 
     assertThat(outcomes).containsExactly(
       Map.entry(KEY, WarmOutcome.STORED),
@@ -280,7 +322,7 @@ class FacadeWarmVerbsTest {
   }
 
   @Test
-  @DisplayName("renewAll with a batch loader spends one batched renewal and collapses duplicates")
+  @DisplayName("renewAll with a batch loader compiles without cast and collapses duplicates")
   void renewAllWithABatchLoaderDelegatesOnce() {
     when(cache.renewBatchAsync(any(), any())).thenReturn(
       CompletableFuture.completedFuture(Map.of(KEY, WarmOutcome.STORED))
@@ -288,7 +330,7 @@ class FacadeWarmVerbsTest {
 
     Map<String, WarmOutcome> outcomes = zeta
       .warm()
-      .renewAll(Arrays.asList(KEY, KEY, " "), (BatchCacheLoader<String, ?>) keys -> Map.of())
+      .renewAll(Arrays.asList(KEY, KEY, " "), keys -> Map.of())
       .toCompletableFuture()
       .join();
 
@@ -303,7 +345,7 @@ class FacadeWarmVerbsTest {
 
     Map<String, WarmOutcome> outcomes = zeta
       .warm()
-      .renewAll(List.of(KEY), (BatchCacheLoader<String, ?>) keys -> Map.of())
+      .renewAll(List.of(KEY), keys -> Map.of())
       .toCompletableFuture()
       .join();
 
@@ -314,11 +356,12 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("refreshAll rejects the whole batch before submitting when a pattern declares no loader")
   void refreshAllWithoutAPatternLoaderRejectsBeforeSubmitting() {
-    assertThatThrownBy(() -> zeta.refreshAll(List.of(KEY), false))
+    assertThatThrownBy(() -> zeta.refreshAll(List.of(KEY), RefreshPolicy.defaults()))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("no pattern declares a background loader for key 'users:42'");
 
-    verify(cache, never()).refresh(anyString(), any(Supplier.class), anyBoolean(), any());
+    verify(cache, never()).refresh(anyString(), any(Supplier.class), any(RefreshPolicy.class), any());
+    verify(cache, never()).refresh(anyString(), any(CacheLoader.class), any(RefreshPolicy.class), any());
   }
 
   @Test
@@ -326,10 +369,10 @@ class FacadeWarmVerbsTest {
   void refreshAllFansOutThroughThePatternLoader() {
     policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null);
 
-    zeta.refreshAll(List.of(KEY, SECOND), false);
+    zeta.refreshAll(List.of(KEY, SECOND), RefreshPolicy.defaults());
 
-    verify(cache).refresh(eq(KEY), any(CacheLoader.class), eq(false), any());
-    verify(cache).refresh(eq(SECOND), any(CacheLoader.class), eq(false), any());
+    verify(cache).refresh(eq(KEY), any(CacheLoader.class), eq(RefreshPolicy.defaults()), any());
+    verify(cache).refresh(eq(SECOND), any(CacheLoader.class), eq(RefreshPolicy.defaults()), any());
   }
 
   @Test

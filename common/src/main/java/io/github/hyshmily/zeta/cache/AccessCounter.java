@@ -57,7 +57,7 @@ import org.springframework.beans.factory.InitializingBean;
  * <p><b>Tag-mode routing.</b> {@link Zeta.TagMode#RECORD} feeds the shared {@link WaveCounter};
  * {@link Zeta.TagMode#DETECT_ONLY} updates the sketch directly via
  * {@link HotKeyDetector#addDirect}; {@link Zeta.TagMode#REPORT_ONLY} publishes directly to the
- * reporter without entering the local sketch; {@link Zeta.TagMode#SILENT} is a no-op.
+ * reporter without entering the local sketch.
  *
  * <p><b>Non-reporting reads stay off the read thread's sketch locks.</b> A read whose
  * {@code GetPolicy.report} is {@code false} is batched into the detector leg and drained on the
@@ -239,9 +239,6 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       case RECORD -> counter.count(cacheKey, count);
       case DETECT_ONLY -> detector.addDirect(cacheKey, count);
       case REPORT_ONLY -> addReportOnly(cacheKey, count);
-      case SILENT -> {
-        // Intentionally ignored.
-      }
     }
   }
 
@@ -259,9 +256,6 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       case RECORD -> keyCounts.forEach(counter::count);
       case DETECT_ONLY -> ingestSafely(keyCounts);
       case REPORT_ONLY -> addReportOnlyBatch(keyCounts);
-      case SILENT -> {
-        // Intentionally ignored.
-      }
     }
   }
 

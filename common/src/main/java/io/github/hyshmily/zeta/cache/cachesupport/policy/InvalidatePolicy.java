@@ -22,8 +22,9 @@ import java.util.Objects;
  * <b>when</b> it runs. The annotation layer prebuilds one instance per plan and
  * reuses it for every invocation; the record is immutable, so sharing is safe.
  *
- * <p>One of three closed option records, matching the read side
- * ({@link GetPolicy}) and the write side ({@link PutPolicy}).
+ * <p>One of four closed option records, matching the read side
+ * ({@link GetPolicy}), the write side ({@link PutPolicy}) and the refresh side
+ * ({@link RefreshPolicy}).
  *
  * <h2>Scope</h2>
  * {@link Scope#LOCAL} removes this instance's entry only; {@link Scope#REMOTE}

@@ -30,18 +30,13 @@ import org.jspecify.annotations.Nullable;
  * {@code HeatDirectory}, the COOL-run reducer advances it, and {@code VersionGuard} compares it.
  * A {@code null} stamp is the local origin.
  *
- * @param decisionVersion the causal decision version; {@code 0} when unallocated
- * @param decisionNodeId  the Worker node ID that produced the decision, or
- *                        {@code null} when the message carried none
- * @param decisionEpoch   the epoch (restart counter) of the decision Worker
- * @param kind            the operation the lease establishes
+ * @param version the causal decision version; {@code 0} when unallocated
+ * @param nodeId  the Worker node ID that produced the decision, or
+ *                {@code null} when the message carried none
+ * @param epoch   the epoch (restart counter) of the decision Worker
+ * @param kind    the operation the lease establishes
  */
-public record DecisionStamp(
-  long decisionVersion,
-  @Nullable String decisionNodeId,
-  long decisionEpoch,
-  DecisionKind kind
-) {
+public record DecisionStamp(long version, @Nullable String nodeId, long epoch, DecisionKind kind) {
   /** Rejects a null kind; the lease type is part of the wire contract. */
   public DecisionStamp {
     Objects.requireNonNull(kind, "kind must not be null");
@@ -50,25 +45,25 @@ public record DecisionStamp(
   /**
    * Creates a HOT decision lease.
    *
-   * @param decisionVersion the causal decision version
-   * @param decisionNodeId  the Worker node ID
-   * @param decisionEpoch   the Worker incarnation epoch
+   * @param version the causal decision version
+   * @param nodeId  the Worker node ID
+   * @param epoch   the Worker incarnation epoch
    * @return a HOT stamp
    */
-  public static DecisionStamp hot(long decisionVersion, @Nullable String decisionNodeId, long decisionEpoch) {
-    return new DecisionStamp(decisionVersion, decisionNodeId, decisionEpoch, DecisionKind.HOT);
+  public static DecisionStamp hot(long version, @Nullable String nodeId, long epoch) {
+    return new DecisionStamp(version, nodeId, epoch, DecisionKind.HOT);
   }
 
   /**
    * Creates a COOL decision lease.
    *
-   * @param decisionVersion the causal decision version
-   * @param decisionNodeId  the Worker node ID
-   * @param decisionEpoch   the Worker incarnation epoch
+   * @param version the causal decision version
+   * @param nodeId  the Worker node ID
+   * @param epoch   the Worker incarnation epoch
    * @return a COOL stamp
    */
-  public static DecisionStamp cool(long decisionVersion, @Nullable String decisionNodeId, long decisionEpoch) {
-    return new DecisionStamp(decisionVersion, decisionNodeId, decisionEpoch, DecisionKind.COOL);
+  public static DecisionStamp cool(long version, @Nullable String nodeId, long epoch) {
+    return new DecisionStamp(version, nodeId, epoch, DecisionKind.COOL);
   }
 
   /**
@@ -88,7 +83,7 @@ public record DecisionStamp(
    * @return whether the node id is present and non-blank
    */
   public boolean hasNodeId() {
-    return decisionNodeId != null && !decisionNodeId.isBlank();
+    return nodeId != null && !nodeId.isBlank();
   }
 
   /**
@@ -99,8 +94,8 @@ public record DecisionStamp(
    * @return whether both carry the same non-blank node id
    */
   public boolean sameNodeAs(DecisionStamp other) {
-    String nodeId = decisionNodeId;
-    return nodeId != null && !nodeId.isBlank() && nodeId.equals(other.decisionNodeId);
+    String id = nodeId;
+    return id != null && !id.isBlank() && id.equals(other.nodeId);
   }
 
   /**
@@ -115,7 +110,7 @@ public record DecisionStamp(
    * @return whether both stamps name the same non-blank node id and the same epoch
    */
   public boolean sameIncarnationAs(DecisionStamp other) {
-    return sameNodeAs(other) && decisionEpoch == other.decisionEpoch;
+    return sameNodeAs(other) && epoch == other.epoch;
   }
 
   /**

@@ -95,11 +95,11 @@ class OptionRecordsTest {
     void copySettersKeepOtherKnobs() {
       PutPolicy policy = PutPolicy.defaults().withHardTtl(60_000).withSoftTtl(5_000).withSync(true);
 
-      assertThat(policy.hardTtlMs().getAsLong()).isEqualTo(60_000L);
-      assertThat(policy.softTtlMs().getAsLong()).isEqualTo(5_000L);
+      assertThat(policy.hardTtlMs()).isEqualTo(60_000L);
+      assertThat(policy.softTtlMs()).isEqualTo(5_000L);
       assertThat(policy.sync()).isTrue();
       assertThat(PutPolicy.defaults().sync()).isFalse();
-      assertThat(PutPolicy.defaults().hardTtlMs().getAsLong()).isZero();
+      assertThat(PutPolicy.defaults().hardTtlMs()).isZero();
       assertThatThrownBy(() -> PutPolicy.defaults().withHardTtl(-2L)).isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -107,19 +107,19 @@ class OptionRecordsTest {
     @DisplayName("the named factories declare a permanent or a paired lifetime without a sentinel at the call site")
     void namedFactories() {
       PutPolicy permanent = PutPolicy.permanentHardTtl();
-      assertThat(permanent.hardTtlMs().getAsLong()).isEqualTo(Long.MAX_VALUE);
+      assertThat(permanent.hardTtlMs()).isEqualTo(Long.MAX_VALUE);
 
       PutPolicy paired = PutPolicy.synced(java.time.Duration.ofSeconds(30), null);
-      assertThat(paired.hardTtlMs().getAsLong()).isEqualTo(30_000L);
-      assertThat(paired.softTtlMs().getAsLong()).as("null disables the soft window").isEqualTo(-1L);
+      assertThat(paired.hardTtlMs()).isEqualTo(30_000L);
+      assertThat(paired.softTtlMs()).as("null disables the soft window").isEqualTo(-1L);
       assertThat(paired.sync()).isTrue();
 
       PutPolicy syncedSingle = PutPolicy.synced(java.time.Duration.ofSeconds(15));
-      assertThat(syncedSingle.hardTtlMs().getAsLong()).isEqualTo(15_000L);
-      assertThat(syncedSingle.softTtlMs().getAsLong()).isZero();
+      assertThat(syncedSingle.hardTtlMs()).isEqualTo(15_000L);
+      assertThat(syncedSingle.softTtlMs()).isZero();
       assertThat(syncedSingle.sync()).isTrue();
 
-      assertThat(PutPolicy.ofTtl(java.time.Duration.ofSeconds(5)).hardTtlMs().getAsLong()).isEqualTo(5_000L);
+      assertThat(PutPolicy.ofTtl(java.time.Duration.ofSeconds(5)).hardTtlMs()).isEqualTo(5_000L);
       assertThatThrownBy(() -> PutPolicy.ofTtl(null)).isInstanceOf(NullPointerException.class);
       assertThatThrownBy(() -> PutPolicy.synced(null)).isInstanceOf(NullPointerException.class);
     }
@@ -132,11 +132,11 @@ class OptionRecordsTest {
     @Test
     @DisplayName("-1 disables soft and is rejected on hard")
     void minusOneDisablesSoftAndIsRejectedOnHard() {
-      assertThat(GetPolicy.create(0L, -1L, true, StalePolicy.SOFT_REFRESH).softTtlMs().getAsLong()).isEqualTo(-1L);
-      assertThatThrownBy(() -> GetPolicy.create(-1L, 0L, true, StalePolicy.SOFT_REFRESH))
+      assertThat(GetPolicy.defaults().withSoftTtl(-1L).softTtlMs().getAsLong()).isEqualTo(-1L);
+      assertThatThrownBy(() -> GetPolicy.defaults().withHardTtl(-1L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("out of range");
-      assertThatThrownBy(() -> GetPolicy.create(0L, -2L, true, StalePolicy.SOFT_REFRESH))
+      assertThatThrownBy(() -> GetPolicy.defaults().withSoftTtl(-2L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("out of range");
     }
@@ -144,7 +144,7 @@ class OptionRecordsTest {
     @Test
     @DisplayName("a negative hard TTL override is rejected at construction")
     void otherNegativeTtlsAreRejected() {
-      assertThatThrownBy(() -> GetPolicy.create(-5L, 0L, true, StalePolicy.SOFT_REFRESH))
+      assertThatThrownBy(() -> GetPolicy.defaults().withHardTtl(-5L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("out of range");
     }
@@ -156,15 +156,13 @@ class OptionRecordsTest {
         .isInstanceOf(NullPointerException.class)
         .hasMessageContaining("stalePolicy must not be null");
       assertThatThrownBy(() -> GetPolicy.defaults().withStalePolicy(null)).isInstanceOf(NullPointerException.class);
-      assertThat(GetPolicy.create(0L, 0L, true, null).stalePolicy()).isEqualTo(StalePolicy.SOFT_REFRESH);
     }
 
     @Test
     @DisplayName("zero means 'use the configured default', not an error")
     void zeroIsAccepted() {
-      assertThatCode(() -> GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)).doesNotThrowAnyException();
-      assertThat(GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)).isSameAs(GetPolicy.defaults());
-      assertThat(GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH).hardTtlMs().getAsLong()).isZero();
+      assertThatCode(() -> GetPolicy.defaults().withHardTtl(0L).withSoftTtl(0L)).doesNotThrowAnyException();
+      assertThat(GetPolicy.defaults().hardTtlMs().getAsLong()).isZero();
     }
 
     @Test

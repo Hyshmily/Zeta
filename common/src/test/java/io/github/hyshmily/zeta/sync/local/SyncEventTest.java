@@ -42,9 +42,9 @@ class SyncEventTest {
   }
 
   @Test
-  void isValue_shouldCoverRefreshOnly() {
-    assertThat(keyEvent("users:42").isValue()).isTrue();
-    assertThat(new SyncEvent(1L, "users:42", SyncType.INVALIDATE, 1L).isValue()).isFalse();
+  void isRefresh_shouldCoverRefreshOnly() {
+    assertThat(keyEvent("users:42").isRefresh()).isTrue();
+    assertThat(new SyncEvent(1L, "users:42", SyncType.INVALIDATE, 1L).isRefresh()).isFalse();
   }
 
   @Test
@@ -103,5 +103,20 @@ class SyncEventTest {
     assertThatThrownBy(() -> new SyncEvent(1L, "users:", SyncType.INVALIDATE_ALL, 1L)).isInstanceOf(
       IllegalArgumentException.class
     );
+  }
+
+  @Test
+  void stripPrefix_shouldReturnSuffixOrNullAndValidatePrefixEvenForTableWideClear() {
+    assertThat(keyEvent("users:42").stripPrefix("users:")).isEqualTo("42");
+    assertThat(keyEvent("users:42").stripPrefix("orders:")).isNull();
+    assertThat(keyEvent("users_audit:1").stripPrefix("users:")).isNull();
+    assertThat(prefixClear("users:vip:").stripPrefix("users:")).isEqualTo("vip:");
+
+    SyncEvent clearAll = new SyncEvent(3L, null, SyncType.INVALIDATE_ALL, 3L);
+    assertThat(clearAll.stripPrefix("users:")).isNull();
+    assertThatThrownBy(() -> clearAll.stripPrefix(" ")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> clearAll.stripPrefix(null)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> keyEvent("users:42").stripPrefix(" ")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> keyEvent("users:42").stripPrefix(null)).isInstanceOf(IllegalArgumentException.class);
   }
 }

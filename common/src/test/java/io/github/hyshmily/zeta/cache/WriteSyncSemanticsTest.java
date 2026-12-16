@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.cache;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import java.util.LinkedHashMap;
@@ -134,7 +135,7 @@ class WriteSyncSemanticsTest {
               }
               return "fresh";
             },
-            false,
+            RefreshPolicy.defaults(),
             null
           )
         );
@@ -166,7 +167,7 @@ class WriteSyncSemanticsTest {
   @DisplayName("a synced refresh still asks peers to reload the value")
   void syncedRefreshRecordsAReloadHint() {
     try (StampTestSupport support = new StampTestSupport()) {
-      support.cache.refresh("k", () -> "v", true, null);
+      support.cache.refresh("k", () -> "v", RefreshPolicy.synced(), null);
 
       assertThat(support.refreshRecords).hasSize(1);
       assertThat(support.refreshRecords.get(0).key()).isEqualTo("k");

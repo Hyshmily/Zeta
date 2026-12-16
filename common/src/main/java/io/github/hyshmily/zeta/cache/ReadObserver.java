@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.cache;
 
 import io.github.hyshmily.zeta.counter.TideSnapshot;
+import io.github.hyshmily.zeta.util.Internal;
 
 /**
  * Receives the keys a completed access-counter tide observed as actually read. The counter owns
@@ -26,6 +27,7 @@ import io.github.hyshmily.zeta.counter.TideSnapshot;
  * probe inside cache hits for deployments that keep only a few key families warm. Excluded keys are
  * buffered and delivered as their own tide batch instead.
  */
+@Internal
 @FunctionalInterface
 public interface ReadObserver {
   /**

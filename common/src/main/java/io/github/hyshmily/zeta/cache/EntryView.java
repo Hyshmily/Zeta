@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.cache;
 
+import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.Objects;
 import org.jspecify.annotations.Nullable;
@@ -29,14 +30,9 @@ import org.jspecify.annotations.Nullable;
  * <p>{@link #value()} is the entry's own reference, not a copy. Callers and policies must treat it
  * as read-only; mutating a value in place bypasses the cache's copy-on-write discipline.
  *
- * <p><b>The two deadline components are node-local monotonic instants</b> (the axis
- * {@code TtlPolicy} stamps and judges): compare or subtract them against
- * {@link TimeSource#monotonicMillis()} only. They are not epoch milliseconds, they are meaningless
- * on another node or after a restart, and {@link Long#MAX_VALUE} on either deadline means that
- * window never closes ({@code softExpireAtMs == Long.MAX_VALUE} when soft expiry is disabled;
- * {@code hardExpireAtMs == Long.MAX_VALUE} for a permanent entry). For common status checks prefer
- * {@link #isLive()}, {@link #isFresh()}, {@link #isStale()}, {@link #hasSoftTtl()},
- * {@link #isPermanent()}, {@link #remainingHardMs()} and {@link #remainingSoftMs()}.
+ * <p>Lifetime and expiry status are queried through {@link #isLive()}, {@link #isFresh()},
+ * {@link #isStale()}, {@link #hasSoftTtl()}, {@link #isPermanent()}, {@link #remainingHardMs()},
+ * {@link #remainingSoftMs()}, {@link #softExpired()} and {@link #hardExpired()}.
  *
  * <h2>Usage</h2>
  * <pre>{@code
@@ -49,24 +45,79 @@ import org.jspecify.annotations.Nullable;
  *   }
  * }
  * }</pre>
- *
- * @param value             the cached value, or {@code null} when the entry carries none
- * @param dataVersion       the data stamp ({@code 0} = unknown)
- * @param softExpireAtMs    the node-local monotonic soft-expiry instant, {@link Long#MAX_VALUE} when
- *                          the soft window is disabled or never closes
- * @param hardExpireAtMs    the node-local monotonic hard-expiry instant, {@link Long#MAX_VALUE} for
- *                          a permanent entry
- * @param softExpired       whether the soft window was closed at snapshot time
- * @param logicallyExpired  whether the hard expiry had passed at snapshot time
  */
-public record EntryView(
-  @Nullable Object value,
-  long dataVersion,
-  long softExpireAtMs,
-  long hardExpireAtMs,
-  boolean softExpired,
-  boolean logicallyExpired
-) {
+public final class EntryView {
+
+  private final long dataVersion;
+  private final long softExpireAtMs;
+  private final long hardExpireAtMs;
+  private final boolean softExpired;
+  private final boolean hardExpired;
+  private final @Nullable Object value;
+
+  /**
+   * Creates an entry snapshot from a single monotonic-clock sample.
+   *
+   * @param value          the cached value, or {@code null} when the entry carries none
+   * @param dataVersion    the data stamp ({@code 0} = unknown)
+   * @param softExpireAtMs node-local monotonic soft-expiry instant ({@link Long#MAX_VALUE} = disabled)
+   * @param hardExpireAtMs node-local monotonic hard-expiry instant ({@link Long#MAX_VALUE} = permanent)
+   * @param softExpired    whether the soft window had closed at snapshot time
+   * @param hardExpired    whether the hard expiry had passed at snapshot time
+   */
+  @Internal
+  public EntryView(
+    @Nullable Object value,
+    long dataVersion,
+    long softExpireAtMs,
+    long hardExpireAtMs,
+    boolean softExpired,
+    boolean hardExpired
+  ) {
+    this.value = value;
+    this.dataVersion = dataVersion;
+    this.softExpireAtMs = softExpireAtMs;
+    this.hardExpireAtMs = hardExpireAtMs;
+    this.softExpired = softExpired;
+    this.hardExpired = hardExpired;
+  }
+
+  /**
+   * Returns the cached value, or {@code null} when the entry carries none.
+   *
+   * @return the cached value
+   */
+  public @Nullable Object value() {
+    return value;
+  }
+
+  /**
+   * Returns the data stamp ({@code 0} = unknown).
+   *
+   * @return the entry's data version stamp
+   */
+  public long dataVersion() {
+    return dataVersion;
+  }
+
+  /**
+   * Returns whether the soft window had closed at snapshot time.
+   *
+   * @return {@code true} if soft-expired at snapshot time
+   */
+  public boolean softExpired() {
+    return softExpired;
+  }
+
+  /**
+   * Returns whether the hard expiry had passed at snapshot time.
+   *
+   * @return {@code true} if hard-expired at snapshot time
+   */
+  public boolean hardExpired() {
+    return hardExpired;
+  }
+
   /**
    * The cached value as {@code type}, or {@code null} when the entry carries none or carries another
    * type.
@@ -102,14 +153,14 @@ public record EntryView(
 
   /**
    * Whether a snapshot represents a servable entry: present and not past its hard deadline. The
-   * null-safe form of {@code view != null && !view.logicallyExpired()}, so a policy does not
-   * repeat the pair — and cannot get it wrong by testing only one half.
+   * null-safe form of {@code view != null && !view.hardExpired()}, so a policy does not repeat the
+   * pair — and cannot get it wrong by testing only one half.
    *
    * @param view the snapshot, or {@code null} for an absent key
    * @return whether the entry is servable
    */
   public static boolean isLive(@Nullable EntryView view) {
-    return view != null && !view.logicallyExpired();
+    return view != null && !view.hardExpired();
   }
 
   /**
@@ -120,7 +171,7 @@ public record EntryView(
    * @return whether the entry is servable
    */
   public boolean isLive() {
-    return !logicallyExpired;
+    return !hardExpired;
   }
 
   /**
@@ -129,13 +180,13 @@ public record EntryView(
    *
    * <p>{@link #isLive()} alone cannot answer it — a live entry may be past its soft deadline and
    * still servable — and {@link #softExpired()} alone cannot either, because it says nothing about
-   * the hard deadline. Composing the two flags is the only correct test, so the record composes
-   * them once instead of leaving every caller to get the pair right.
+   * the hard deadline. Composing the two flags is the only correct test, so this view composes them
+   * once instead of leaving every caller to get the pair right.
    *
    * @return whether the entry is live and not soft-expired
    */
   public boolean isFresh() {
-    return !logicallyExpired && !softExpired;
+    return !hardExpired && !softExpired;
   }
 
   /**
@@ -145,12 +196,12 @@ public record EntryView(
    * @return whether the entry is live and soft-expired
    */
   public boolean isStale() {
-    return !logicallyExpired && softExpired;
+    return !hardExpired && softExpired;
   }
 
   /**
-   * Whether the entry was stored with a permanent hard lifetime ({@code Long.MAX_VALUE} on the hard
-   * axis), so nothing but an explicit eviction or invalidation removes it.
+   * Whether the entry was stored with a permanent hard lifetime, so nothing but an explicit
+   * eviction or invalidation removes it.
    *
    * @return whether the hard window never closes
    */
@@ -159,9 +210,7 @@ public record EntryView(
   }
 
   /**
-   * The remaining hard lifetime as of this call, clamped at zero. The deadline is a node-local
-   * monotonic instant, so it is measured against {@link TimeSource#monotonicMillis()} on the
-   * caller's behalf: an external caller never has to touch that clock itself.
+   * The remaining hard lifetime as of this call, clamped at zero.
    *
    * @return the remaining hard lifetime in milliseconds, or {@link Long#MAX_VALUE} when the hard
    *         window never closes
@@ -182,5 +231,53 @@ public record EntryView(
 
   private static long remainingMs(long expireAtMs) {
     return expireAtMs == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, expireAtMs - TimeSource.monotonicMillis());
+  }
+
+  @Override
+  public boolean equals(@Nullable Object o) {
+    if (this == o) {
+      return true;
+    }
+    if (!(o instanceof EntryView other)) {
+      return false;
+    }
+    return (
+      dataVersion == other.dataVersion &&
+      softExpireAtMs == other.softExpireAtMs &&
+      hardExpireAtMs == other.hardExpireAtMs &&
+      softExpired == other.softExpired &&
+      hardExpired == other.hardExpired &&
+      Objects.equals(value, other.value)
+    );
+  }
+
+  @Override
+  public int hashCode() {
+    int result = Objects.hashCode(value);
+    result = 31 * result + Long.hashCode(dataVersion);
+    result = 31 * result + Long.hashCode(softExpireAtMs);
+    result = 31 * result + Long.hashCode(hardExpireAtMs);
+    result = 31 * result + Boolean.hashCode(softExpired);
+    result = 31 * result + Boolean.hashCode(hardExpired);
+    return result;
+  }
+
+  @Override
+  public String toString() {
+    return (
+      "EntryView[value=" +
+      value +
+      ", dataVersion=" +
+      dataVersion +
+      ", softExpired=" +
+      softExpired +
+      ", hardExpired=" +
+      hardExpired +
+      ", permanent=" +
+      isPermanent() +
+      ", hasSoftTtl=" +
+      hasSoftTtl() +
+      "]"
+    );
   }
 }

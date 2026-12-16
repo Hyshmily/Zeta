@@ -148,8 +148,8 @@ class HotKeyCacheSingleFlightLifecycleTest {
       }
     };
 
-    String first = hotKeyCache.get("k", loader, GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH));
-    String second = hotKeyCache.get("k", loader, GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH));
+    String first = hotKeyCache.get("k", loader, GetPolicy.defaults());
+    String second = hotKeyCache.get("k", loader, GetPolicy.defaults());
 
     assertThat(first).isEqualTo("v1");
     assertThat(second).isEqualTo("v2");
@@ -174,11 +174,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
     HotKeyCache shortLived = buildCache(props);
 
     AtomicInteger calls = new AtomicInteger();
-    String first = shortLived.get(
-      "k",
-      key -> "v" + calls.incrementAndGet(),
-      GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)
-    );
+    String first = shortLived.get("k", key -> "v" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
     assertThat(first).isEqualTo("v1");
 
     // Outlive the 150 ms hard TTL (±5 % jitter) while staying far inside the
@@ -186,11 +182,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
     // future would serve the stale value.
     Thread.sleep(400);
 
-    String second = shortLived.get(
-      "k",
-      key -> "v" + calls.incrementAndGet(),
-      GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)
-    );
+    String second = shortLived.get("k", key -> "v" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
     assertThat(second).as("the expired entry's completed future must not be replayed").isEqualTo("v2");
     assertThat(calls.get()).isEqualTo(2);
   }
@@ -230,7 +222,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
             }
             return "v" + calls.incrementAndGet();
           },
-          GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)
+          GetPolicy.defaults().returnStale()
         )
       );
       assertThat(loadEntered.await(5, TimeUnit.SECONDS))
@@ -249,11 +241,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
         .isNull();
 
       // The next read is a clean miss: fresh load, no replay of v1.
-      String next = hotKeyCache.get(
-        "guarded",
-        () -> "w" + calls.incrementAndGet(),
-        GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)
-      );
+      String next = hotKeyCache.get("guarded", () -> "w" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
       assertThat(next).isEqualTo("w2");
       assertThat(calls.get()).isEqualTo(2);
     } finally {
@@ -304,7 +292,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
             }
             return "v";
           },
-          GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)
+          GetPolicy.defaults()
         )
       );
       assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
@@ -316,7 +304,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
             entered2.countDown();
             return "v-duplicate";
           },
-          GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)
+          GetPolicy.defaults()
         )
       );
       // Deterministic merge precondition: T2's get() must reach the dedup
@@ -342,7 +330,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
           calls.incrementAndGet();
           return "v-reload";
         },
-        GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)
+        GetPolicy.defaults()
       );
       assertThat(third).isEqualTo("v");
       assertThat(calls.get()).as("T3 must hit L1, not re-invoke the loader").isEqualTo(1);

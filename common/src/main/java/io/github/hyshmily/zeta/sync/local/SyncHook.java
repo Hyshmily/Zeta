@@ -30,8 +30,8 @@ import java.util.List;
  * <p><b>Exactly-one terminal callback contract.</b> Every event admitted into the ordered sync
  * dispatcher reaches exactly one method on each hook:
  * <ul>
- *   <li>{@link #afterValueApplied(SyncEvent, EntryView)} — a peer {@code REFRESH} wrote a value.</li>
- *   <li>{@link #afterValueDegraded(SyncEvent, DegradeReason, DegradeEffect)} — a peer
+ *   <li>{@link #afterRefresh(SyncEvent, EntryView)} — a peer {@code REFRESH} wrote a value.</li>
+ *   <li>{@link #afterRefreshDegraded(SyncEvent, DegradeReason, DegradeEffect)} — a peer
  *       {@code REFRESH} collapsed into a versioned local invalidation (hard removal or soft-expire
  *       close of a hot entry).</li>
  *   <li>{@link #afterInvalidate(SyncEvent)} — a peer {@code INVALIDATE} took effect.</li>
@@ -41,7 +41,7 @@ import java.util.List;
  * </ul>
  *
  * <p><b>Threading.</b> Non-load callbacks run on the per-key ordered sync dispatcher; post-load
- * {@link SyncType#REFRESH} callbacks ({@code afterValueApplied}, {@code afterValueDegraded}, and
+ * {@link SyncType#REFRESH} callbacks ({@code afterRefresh}, {@code afterRefreshDegraded}, and
  * post-load {@code onSkipped}) run on the dedicated refresh executor. Callbacks never run on the
  * inbound network stream thread. Events refused by a saturated dispatcher execute inline
  * {@code fallbackEvict} without firing hooks so stream delivery is never stalled.
@@ -54,7 +54,7 @@ import java.util.List;
  * SyncHook syncAuditHook(MeterRegistry meters) {
  *   return new SyncHook() {
  *     @Override
- *     public void afterValueDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {
+ *     public void afterRefreshDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {
  *       meters.counter(
  *         "app.sync.degraded",
  *         "reason", reason.name(),
@@ -86,7 +86,7 @@ public interface SyncHook {
    * @param event the applied event ({@code event.type() == SyncType.REFRESH})
    * @param entry read-only snapshot of the committed entry; never {@code null}
    */
-  default void afterValueApplied(SyncEvent event, EntryView entry) {}
+  default void afterRefresh(SyncEvent event, EntryView entry) {}
 
   /**
    * Called after a peer {@link SyncType#REFRESH} was applied as a versioned local invalidation
@@ -102,7 +102,7 @@ public interface SyncHook {
    * @param reason why no value was written
    * @param effect whether the resident was hard-removed or soft-expired
    */
-  default void afterValueDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {}
+  default void afterRefreshDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {}
 
   /**
    * Called after a peer {@link SyncType#INVALIDATE} was applied locally.
@@ -137,7 +137,7 @@ public interface SyncHook {
    * {@link #onSkipped(SyncEvent, SkipReason)}.
    *
    * <p>Events that collapsed into a local invalidation instead of doing nothing report
-   * {@link DegradeReason} through {@link #afterValueDegraded(SyncEvent, DegradeReason, DegradeEffect)}.
+   * {@link DegradeReason} through {@link #afterRefreshDegraded(SyncEvent, DegradeReason, DegradeEffect)}.
    */
   enum SkipReason {
     /** A live resident entry already carries an equal (for REFRESH) or strictly newer version. */
@@ -158,35 +158,35 @@ public interface SyncHook {
 
   /**
    * Why a peer {@link SyncType#REFRESH} collapsed into a versioned local invalidation, reported
-   * through {@link #afterValueDegraded(SyncEvent, DegradeReason, DegradeEffect)}.
+   * through {@link #afterRefreshDegraded(SyncEvent, DegradeReason, DegradeEffect)}.
    */
   enum DegradeReason {
     /** The key's resolved policy declares no background loader. */
     NO_LOADER,
 
     /** The background loader returned {@code null}. */
-    VALUE_NOT_FOUND,
+    EMPTY,
 
     /** {@code CacheLoader.isCacheable} declined (or threw for) the loaded or transformed value. */
-    VALUE_DECLINED_BY_LOADER,
+    DECLINED,
 
     /** {@link SyncPolicy} requested {@link SyncPolicy.Admission#INVALIDATE_LOCAL} or {@link SyncPolicy.ValueAction#INVALIDATE}. */
-    DEGRADED_TO_INVALIDATE,
+    POLICY_INVALIDATED,
 
     /** The key is absent (or expired before commit) and not eligible for cold prewarm. */
-    ABSENT_NOT_PREWARMABLE,
+    NOT_PREWARMABLE,
 
     /** The async refresh executor rejected submission under backpressure. */
-    REFRESH_REJECTED,
+    SATURATED,
 
     /** The key's circuit breaker denied the reload, so the origin source was not queried. */
-    REFRESH_SUPPRESSED_BREAKER,
+    BREAKER_OPEN,
 
     /** The background reload exceeded its configured timeout budget. */
-    REFRESH_TIMEOUT,
+    TIMEOUT,
 
     /** The background reload failed with an exception or executor shutdown interruption. */
-    REFRESH_FAILED,
+    FAILED,
   }
 
   /**

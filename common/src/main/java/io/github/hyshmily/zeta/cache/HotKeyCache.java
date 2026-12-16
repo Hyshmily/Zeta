@@ -25,11 +25,11 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.LoadStatus;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryMutations;
@@ -214,8 +214,21 @@ public class HotKeyCache {
   }
 
   /**
+   * Type-safe form of {@link #peek(String)}: returns the resident value when it is an instance of
+   * {@code type}, or {@code null} when absent, hard-expired, or of another type.
+   *
+   * @param cacheKey the business key to inspect
+   * @param type     the expected value class
+   * @param <T>      the expected value type
+   * @return the resident value cast to {@code type}, or {@code null}
+   */
+  public <T> @Nullable T peek(String cacheKey, Class<T> type) {
+    return unwrapAs(residentEntry(cacheKey), type);
+  }
+
+  /**
    * The diagnostic counterpart of {@link #peek(String)}: the resident entry as a snapshot carrying
-   * its value, data version and both deadlines, or {@code null} when none is servable.
+   * its value, data version and remaining lifetimes, or {@code null} when none is servable.
    *
    * <p>The probe is quiet — no request count, no access record, no load — and a hard-expired entry is
    * evicted on the way out exactly as {@link #peek(String)} would do. A caller that only wants the
@@ -240,6 +253,19 @@ public class HotKeyCache {
    */
   public <T> Map<String, T> peekAll(List<String> cacheKeys) {
     return peekBatch(cacheKeys, (entry, ignored) -> unwrap(entry));
+  }
+
+  /**
+   * Type-safe form of {@link #peekAll(List)}: quietly inspects each validated, distinct key against
+   * one monotonic clock sample, omitting absent, hard-expired, and mismatched-type entries.
+   *
+   * @param cacheKeys the validated, distinct business keys to inspect
+   * @param type      the expected value class
+   * @param <T>       the expected value type
+   * @return insertion-ordered map of servable key → value matching {@code type}
+   */
+  public <T> Map<String, T> peekAll(List<String> cacheKeys, Class<T> type) {
+    return peekBatch(cacheKeys, (entry, ignored) -> unwrapAs(entry, type));
   }
 
   /**
@@ -800,12 +826,12 @@ public class HotKeyCache {
    *
    * @param cacheKey the business key to refresh
    * @param reader   the value supplier
-   * @param sync     {@code true} to broadcast the refreshed value to peers
+   * @param policy   peer sync and active-transaction timing options
    * @param contract the pattern's declared lifetime, or {@code null} when the caller has none
    * @param <V>      the value type
    */
-  public <V> void refresh(String cacheKey, Supplier<V> reader, boolean sync, @Nullable TtlContract contract) {
-    refresh(cacheKey, CacheLoader.supplying(reader), sync, contract);
+  public <V> void refresh(String cacheKey, Supplier<V> reader, RefreshPolicy policy, @Nullable TtlContract contract) {
+    refresh(cacheKey, CacheLoader.supplying(reader), policy, contract);
   }
 
   /**
@@ -814,17 +840,17 @@ public class HotKeyCache {
    *
    * @param cacheKey the business key to refresh
    * @param loader   the typed loader supplying the refreshed value
-   * @param sync     {@code true} to broadcast the refreshed value to peers
+   * @param policy   peer sync and active-transaction timing options
    * @param contract the pattern's declared lifetime, or {@code null} when the caller has none
    * @param <V>      the value type
    */
   public <V> void refresh(
     String cacheKey,
     CacheLoader<String, V> loader,
-    boolean sync,
+    RefreshPolicy policy,
     @Nullable TtlContract contract
   ) {
-    TransactionSupport.run(false, () -> executeRefreshNow(cacheKey, loader, sync, contract));
+    TransactionSupport.run(policy.immediate(), () -> executeRefreshNow(cacheKey, loader, policy.sync(), contract));
   }
 
   /**
@@ -834,17 +860,19 @@ public class HotKeyCache {
    *
    * @param cacheKeys        the validated, distinct, non-empty business keys to refresh
    * @param loader           the batch loader producing refreshed values and admission verdicts
-   * @param sync             {@code true} to broadcast a REFRESH hint for each applied entry
+   * @param policy           peer sync and active-transaction timing options
    * @param contractResolver resolves the pattern's declared lifetime for an absent key
    * @param <V>              the value type
    */
   public <V> void refreshAll(
     List<String> cacheKeys,
     BatchCacheLoader<String, V> loader,
-    boolean sync,
+    RefreshPolicy policy,
     Function<String, @Nullable TtlContract> contractResolver
   ) {
-    TransactionSupport.run(false, () -> executeRefreshAllNow(cacheKeys, loader, sync, contractResolver));
+    TransactionSupport.run(policy.immediate(), () ->
+      executeRefreshAllNow(cacheKeys, loader, policy.sync(), contractResolver)
+    );
   }
 
   /**
@@ -928,6 +956,22 @@ public class HotKeyCache {
   @SuppressWarnings("unchecked")
   public static <T> @Nullable T unwrap(@Nullable CacheEntry raw) {
     return raw != null ? (T) raw.getValue() : null;
+  }
+
+  /**
+   * Extracts the user-facing value from a {@link CacheEntry} when it is an instance of {@code type}.
+   *
+   * @param raw  the cache entry, or {@code null}
+   * @param type the expected value class
+   * @param <T>  the expected value type
+   * @return the stored value cast to {@code type}, or {@code null}
+   */
+  public static <T> @Nullable T unwrapAs(@Nullable CacheEntry raw, Class<T> type) {
+    if (raw == null) {
+      return null;
+    }
+    Object value = raw.getValue();
+    return type.isInstance(value) ? type.cast(value) : null;
   }
 
   /**
@@ -1178,9 +1222,10 @@ public class HotKeyCache {
    *
    * <p>Two deduplication rules, both about not drowning the real cause: an exception instance
    * shared by several keys (one reader failure for a whole shard) is attached once by identity,
-   * and a {@link ZetaSuppressedException} is attached at most once per {@link LoadStatus}, because
-   * every suppressed key constructs its own instance from the same machinery — fifty timed-out
-   * keys must not produce forty-nine copies of the same "load suppressed" trace.
+   * and a {@link ZetaSuppressedException} is attached at most once per
+   * {@link ZetaSuppressedException.Reason}, because every suppressed key constructs its own instance
+   * from the same machinery — fifty timed-out keys must not produce forty-nine copies of the same
+   * "load suppressed" trace.
    *
    * @param cacheKeys the keys whose outcomes were resolved
    * @param loaded    the flight outcomes by key
@@ -1196,7 +1241,7 @@ public class HotKeyCache {
   ) {
     Throwable failure = null;
     Set<Throwable> attached = null;
-    Set<LoadStatus> suppressedStatuses = null;
+    Set<ZetaSuppressedException.Reason> suppressedReasons = null;
     for (String key : cacheKeys) {
       try {
         T value = resolveLoaded(key, loaded.get(key), report);
@@ -1207,7 +1252,7 @@ public class HotKeyCache {
         if (failure == null) {
           failure = e;
           if (e instanceof ZetaSuppressedException suppressed) {
-            suppressedStatuses = EnumSet.of(suppressed.getStatus());
+            suppressedReasons = EnumSet.of(suppressed.reason());
           }
           continue;
         }
@@ -1227,10 +1272,10 @@ public class HotKeyCache {
           continue;
         }
         if (e instanceof ZetaSuppressedException suppressed) {
-          if (suppressedStatuses == null) {
-            suppressedStatuses = EnumSet.noneOf(LoadStatus.class);
+          if (suppressedReasons == null) {
+            suppressedReasons = EnumSet.noneOf(ZetaSuppressedException.Reason.class);
           }
-          if (!suppressedStatuses.add(suppressed.getStatus())) {
+          if (!suppressedReasons.add(suppressed.reason())) {
             continue;
           }
         }
@@ -1285,11 +1330,9 @@ public class HotKeyCache {
       // breaker recorded the success, so a stale copy would be served for a key the source has
       // already denied.
       case SOURCE_EMPTY -> null;
-      case SUPPRESSED_BREAKER, SUPPRESSED_TIMEOUT, SUPPRESSED_EXECUTOR -> resolveSuppressed(
-        key,
-        outcome.status(),
-        report
-      );
+      case SUPPRESSED_BREAKER -> resolveSuppressed(key, ZetaSuppressedException.Reason.BREAKER_OPEN, report);
+      case SUPPRESSED_TIMEOUT -> resolveSuppressed(key, ZetaSuppressedException.Reason.TIMEOUT, report);
+      case SUPPRESSED_EXECUTOR -> resolveSuppressed(key, ZetaSuppressedException.Reason.EXECUTOR_SATURATED, report);
       case FAILED -> resolveFailed(key, outcome.cause(), report);
     };
   }
@@ -1299,19 +1342,19 @@ public class HotKeyCache {
    * {@link ZetaSuppressedException} so callers can distinguish suppression from empty data.
    *
    * @param key    the business key
-   * @param status the suppression reason
+   * @param reason the suppression reason
    * @param report whether reads feed worker reporting
    * @param <T>    the expected value type
    * @return the hard-valid stale value
    * @throws ZetaSuppressedException if no hard-valid stale entry exists
    */
-  private <T> T resolveSuppressed(String key, LoadStatus status, boolean report) {
+  private <T> T resolveSuppressed(String key, ZetaSuppressedException.Reason reason, boolean report) {
     T stale = serveStaleEntry(key, report);
     if (stale != null) {
-      log.debug("HotKeyCache load suppressed for key={} (status={}; returning the stale entry)", key, status);
+      log.debug("HotKeyCache load suppressed for key={} (reason={}; returning the stale entry)", key, reason);
       return stale;
     }
-    throw new ZetaSuppressedException(key, status);
+    throw new ZetaSuppressedException(key, reason);
   }
 
   /** Allocates a pre-read stamp and loads one key from {@code ctx}. */

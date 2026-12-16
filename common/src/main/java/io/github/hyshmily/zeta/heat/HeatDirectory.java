@@ -188,7 +188,7 @@ public final class HeatDirectory {
     LeaseOutcome[] result = new LeaseOutcome[1];
     clusterLeases
       .asMap()
-      .compute(decision.cacheKey(), (key, existing) -> {
+      .compute(decision.key(), (key, existing) -> {
         // Liveness is judged inside the bin lock at the same instant as the resident, so an
         // incoming decision from a dead incarnation never installs a lease or strips a same-node
         // resident's version stamp.
@@ -250,7 +250,7 @@ public final class HeatDirectory {
    * @return whether the lease was revoked, the ended lease and why, and the skip reason when not
    */
   public LeaseOutcome revoke(WorkerDecision decision) {
-    String key = decision.cacheKey();
+    String key = decision.key();
     DecisionStamp incoming = decision.stamp();
     reconcileRingForCrossNodeCool(key, incoming);
 
@@ -389,12 +389,7 @@ public final class HeatDirectory {
           return existing;
         }
         ended[0] = existing;
-        DecisionStamp tombstone = new DecisionStamp(
-          existing.stamp().decisionVersion(),
-          workerId,
-          epoch,
-          DecisionKind.COOL
-        );
+        DecisionStamp tombstone = new DecisionStamp(existing.stamp().version(), workerId, epoch, DecisionKind.COOL);
         return new HeatLease(k, tombstone, TimeSource.monotonicMillis());
       });
     return ended[0];
@@ -489,16 +484,16 @@ public final class HeatDirectory {
     for (Map.Entry<String, HeatLease> entry : clusterLeases.asMap().entrySet()) {
       HeatLease lease = entry.getValue();
       DecisionStamp stamp = lease.stamp();
-      String nodeId = stamp.decisionNodeId();
+      String nodeId = stamp.nodeId();
       if (!lease.hot() || nodeId == null || nodeId.isBlank()) {
         continue;
       }
-      if (!isCurrentIncarnation(nodeId, stamp.decisionEpoch(), now)) {
+      if (!isCurrentIncarnation(nodeId, stamp.epoch(), now)) {
         if (clusterLeases.asMap().remove(entry.getKey(), lease)) {
           notifyPassiveEnd(lease);
         }
       } else {
-        survivingMinEpochs.merge(nodeId, stamp.decisionEpoch(), Math::min);
+        survivingMinEpochs.merge(nodeId, stamp.epoch(), Math::min);
       }
     }
     // Re-anchor every tracked Worker from what this sweep actually saw, never from a fresh health
@@ -532,11 +527,11 @@ public final class HeatDirectory {
    * counter so a concurrent {@link #cleanUp} sweep cannot drop a freshly granted Worker.
    */
   private void trackEpoch(DecisionStamp stamp) {
-    String nodeId = stamp.decisionNodeId();
+    String nodeId = stamp.nodeId();
     if (nodeId == null || nodeId.isBlank() || healthView == null) {
       return;
     }
-    long epoch = stamp.decisionEpoch();
+    long epoch = stamp.epoch();
     trackedEpochs.compute(nodeId, (workerId, existing) -> {
       if (existing == null) {
         return new TrackedWorker(epoch);
@@ -571,7 +566,7 @@ public final class HeatDirectory {
   }
 
   private boolean isIncarnationAlive(DecisionStamp stamp) {
-    return isIncarnationAlive(stamp.decisionNodeId(), stamp.decisionEpoch());
+    return isIncarnationAlive(stamp.nodeId(), stamp.epoch());
   }
 
   /**
@@ -600,11 +595,7 @@ public final class HeatDirectory {
       return false;
     }
     DecisionStamp stamp = lease.stamp();
-    return (
-      stamp.decisionEpoch() == epoch &&
-      stamp.decisionVersion() <= fenceVersion &&
-      workerId.equals(stamp.decisionNodeId())
-    );
+    return stamp.epoch() == epoch && stamp.version() <= fenceVersion && workerId.equals(stamp.nodeId());
   }
 
   /** Whether two stamps name the same Worker incarnation. */
@@ -618,7 +609,7 @@ public final class HeatDirectory {
    * observed the restart yet.
    */
   private static boolean isSameNodeNewerEpoch(HeatLease lease, DecisionStamp incoming) {
-    return lease.stamp().sameNodeAs(incoming) && incoming.decisionEpoch() > lease.stamp().decisionEpoch();
+    return lease.stamp().sameNodeAs(incoming) && incoming.epoch() > lease.stamp().epoch();
   }
 
   /**
@@ -632,8 +623,8 @@ public final class HeatDirectory {
     }
 
     HeatLease snapshot = clusterLeases.policy().getIfPresentQuietly(key);
-    String owner = snapshot == null ? null : snapshot.stamp().decisionNodeId();
-    String sender = incoming.decisionNodeId();
+    String owner = snapshot == null ? null : snapshot.stamp().nodeId();
+    String sender = incoming.nodeId();
     if (owner == null || owner.isBlank() || sender == null || sender.isBlank()) {
       return;
     }
@@ -653,7 +644,7 @@ public final class HeatDirectory {
     }
 
     DecisionStamp owner = lease.stamp();
-    String ownerNode = owner.decisionNodeId();
+    String ownerNode = owner.nodeId();
     if (ownerNode == null || ownerNode.isBlank() || !incoming.hasNodeId() || owner.sameNodeAs(incoming)) {
       return false;
     }

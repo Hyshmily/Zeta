@@ -90,7 +90,7 @@ class KeepWarmTest {
     hotKeyCache = mock(HotKeyCache.class);
     detector = mock(HotKeyDetector.class);
     cluster = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
     policies.registerProgrammaticPattern(
       PATTERN,
       HeatTrigger.OFF,
@@ -133,7 +133,7 @@ class KeepWarmTest {
     ZetaProperties configured = new ZetaProperties();
     configured.getWarm().getKeepWarm().setMinWindowMs(2_000L);
     configured.getWarm().getKeepWarm().setLeadMaxMs(1_000L);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(configured, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(configured);
     policies.registerProgrammaticPattern(
       PATTERN,
       HeatTrigger.OFF,
@@ -253,7 +253,7 @@ class KeepWarmTest {
   private void useLocalKeepWarmTrigger() {
     ZetaProperties localProps = new ZetaProperties();
     localProps.getWarm().getKeepWarm().setTrigger(HeatTrigger.LOCAL);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(localProps, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(localProps);
     policies.registerProgrammaticPattern(
       PATTERN,
       HeatTrigger.OFF,
@@ -380,7 +380,7 @@ class KeepWarmTest {
    */
   @Test
   void onLocalAdmitted_shouldArmTheResidentThePrewarmInstalled() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
     policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.LOCAL, key -> "renewed", null);
     when(detector.contains(KEY)).thenReturn(true);
     CompletableFuture<WarmOutcome> prewarm = new CompletableFuture<>();
@@ -406,7 +406,7 @@ class KeepWarmTest {
 
   @Test
   void onLocalAdmitted_shouldArmWhenWarmReportsAlreadyResident() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
     policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.LOCAL, key -> "renewed", null);
     when(detector.contains(KEY)).thenReturn(true);
     CompletableFuture<WarmOutcome> prewarm = new CompletableFuture<>();

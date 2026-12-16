@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.transport.grpc;
 
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.Internal;
 
 /**
  * The resolved stream tuning both ends of a connection need: frame limits, the two per-session
@@ -38,6 +39,7 @@ import io.github.hyshmily.zeta.transport.wire.WireFrame;
  * @param keepAliveWithoutCalls  whether pings are sent while no call is active
  * @param permitKeepAliveMillis  the fastest ping interval the server accepts from a client
  */
+@Internal
 public record TransportTuning(
   int maxInboundMessageBytes,
   int outboundCapacity,

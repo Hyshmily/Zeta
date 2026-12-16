@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.Internal;
 import io.grpc.stub.ServerCallStreamObserver;
 import java.util.ArrayDeque;
 import java.util.HashMap;
@@ -61,6 +62,7 @@ import org.jspecify.annotations.Nullable;
  * is identity-checked. Closing a session runs its hook outside {@link #registryLock}, so a stream
  * callback can never deadlock against a concurrent open or broadcast.
  */
+@Internal
 public final class SessionRegistry {
 
   private static final Session[] EMPTY = new Session[0];

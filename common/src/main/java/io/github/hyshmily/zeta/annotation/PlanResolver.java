@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.policy.KeyPattern;
+import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.Merge;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.GenericArrayType;
@@ -53,8 +54,9 @@ import org.springframework.util.ReflectionUtils;
  * interceptor.
  *
  * <p>Resolution serves as the fail-fast boundary: a missing or blank key expression, a {@code
- * void}/{@code Void} return type, conflicting verbs, an invalidate declaration that names both a key
- * and a prefix (or neither), an unparsable SpEL expression, an unknown variable, or a pre-body
+ * void}/{@code Void} return type, conflicting verbs, an invalidate declaration that does not name
+ * exactly one of {@code key}, {@code keys}, or {@code prefix}, an unparsable SpEL expression, an
+ * unknown variable, or a pre-body
  * {@code #result} reference fails bean creation rather than waiting for the first request.
  * Annotation lookup reads each method's or type's own {@code DIRECT} declarations through Spring's
  * {@link MergedAnnotations}, so composed annotations and {@code @AliasFor} overrides resolve
@@ -73,6 +75,7 @@ import org.springframework.util.ReflectionUtils;
  * built, before {@code BeanPostProcessor} registration completes, so it takes nothing but the bean
  * factory: no registry and no engine is instantiated ahead of post-processing.
  */
+@Internal
 public final class PlanResolver {
 
   private static final String ZETA_CACHED = "@ZetaCached";
@@ -1415,7 +1418,7 @@ public final class PlanResolver {
      * @return the prebuilt write policy
      */
     PutPolicy writePolicy(boolean sync) {
-      return PutPolicy.create(hard.evaluate(null), soft.evaluate(null), sync);
+      return new PutPolicy(hard.evaluate(null), soft.evaluate(null), sync);
     }
   }
 
@@ -1423,52 +1426,52 @@ public final class PlanResolver {
    * Structural target shape of one {@link ZetaInvalidate} declaration.
    */
   private enum TargetShape {
-    PREFIX,
-    EACH_KEY,
-    SINGLE;
+    KEY,
+    KEYS,
+    PREFIX;
 
     /**
-     * Validates the mutual-exclusion rules among {@code key}, {@code prefix} and {@code eachKey},
+     * Validates the mutual-exclusion rules among {@code key}, {@code keys} and {@code prefix},
      * and classifies the target shape.
      *
      * <p>A declaration must name exactly one target. "Remove nothing" is never what an author
      * meant, and letting it pass would leave a permanently stale entry behind a declaration that
-     * looks correct; naming both a key and a prefix is two removals with one condition, which the
-     * plan cannot order or report.
+     * looks correct; naming multiple targets combines independent operations under one condition,
+     * which the plan cannot order or report.
      *
      * @param invalidate the invalidation annotation
      * @param method     the annotated method for error diagnostics
      * @return the classified {@link TargetShape}
-     * @throws IllegalStateException when the attribute combination is contradictory
+     * @throws IllegalStateException when zero or more than one target is non-blank
      */
     static TargetShape classify(ZetaInvalidate invalidate, Method method) {
-      boolean eachKey = invalidate.eachKey();
-      boolean blankKey = invalidate.key().isBlank();
-      boolean blankPrefix = invalidate.prefix().isBlank();
-      if (!blankKey && !blankPrefix) {
+      boolean hasKey = !invalidate.key().isBlank();
+      boolean hasKeys = !invalidate.keys().isBlank();
+      boolean hasPrefix = !invalidate.prefix().isBlank();
+      int count = (hasKey ? 1 : 0) + (hasKeys ? 1 : 0) + (hasPrefix ? 1 : 0);
+      if (count == 0) {
+        throw new IllegalStateException(
+          ZETA_INVALIDATE + " on " + method + " declares none of key, keys, or prefix; declare exactly one target"
+        );
+      }
+      if (count > 1) {
         throw new IllegalStateException(
           ZETA_INVALIDATE +
             " on " +
             method +
-            " declares both key = \"" +
+            " declares multiple targets (key = \"" +
             invalidate.key() +
-            "\" and prefix = \"" +
+            "\", keys = \"" +
+            invalidate.keys() +
+            "\", prefix = \"" +
             invalidate.prefix() +
-            "\"; declare one target"
+            "\"); key, keys, and prefix are mutually exclusive"
         );
       }
-      if (eachKey && blankKey) {
-        throw new IllegalStateException(ZETA_INVALIDATE + " on " + method + " requires key when eachKey = true");
-      }
-      if (blankKey && blankPrefix) {
-        throw new IllegalStateException(
-          ZETA_INVALIDATE + " on " + method + " declares neither key nor prefix; declare one target"
-        );
-      }
-      if (!blankPrefix) {
+      if (hasPrefix) {
         return PREFIX;
       }
-      return eachKey ? EACH_KEY : SINGLE;
+      return hasKeys ? KEYS : KEY;
     }
   }
 
@@ -1758,8 +1761,8 @@ public final class PlanResolver {
           policy,
           condition
         );
-        case EACH_KEY -> eachKeyOperation(resultAllowed, policy, invalidate, condition);
-        case SINGLE -> CachePlan.Invalidate.Operation.single(
+        case KEYS -> keysOperation(resultAllowed, policy, invalidate, condition);
+        case KEY -> CachePlan.Invalidate.Operation.single(
           key(invalidate.key(), "cache key", resultAllowed),
           policy,
           condition
@@ -1768,18 +1771,18 @@ public final class PlanResolver {
     }
 
     /**
-     * Builds an {@code eachKey} invalidation operation that expands an array or iterable into
+     * Builds a {@code keys} invalidation operation that expands an array or iterable into
      * individual keys.
      */
-    private CachePlan.Invalidate.Operation eachKeyOperation(
+    private CachePlan.Invalidate.Operation keysOperation(
       boolean resultAllowed,
       InvalidatePolicy policy,
       ZetaInvalidate invalidate,
       CompiledExpression condition
     ) {
-      CompiledExpression expression = compiled(invalidate.key(), "cache key", resultAllowed);
+      CompiledExpression expression = compiled(invalidate.keys(), "cache keys", resultAllowed);
       int slot = expression.directArgumentSlot(specific, bindings);
-      return CachePlan.Invalidate.Operation.eachKey(expression, slot, policy, condition);
+      return CachePlan.Invalidate.Operation.keys(expression, slot, policy, condition);
     }
 
     private CachePlan.Key key(String raw, boolean resultAllowed) {
@@ -1812,7 +1815,7 @@ public final class PlanResolver {
     private CachePlan.Ttl ttl(String role, String raw, boolean resultAllowed, boolean disableAllowed) {
       if (raw.contains("${")) {
         // A resolved placeholder is data: the attribute author wrote a property key, not SpEL, so
-        // the value must already be an integer literal and is never compiled as expression source.
+        // the value must be a TTL literal or duration and is never compiled as expression source.
         return CachePlan.Ttl.ofLiteral(role, resolvePlaceholders(role, raw, specific), specific, disableAllowed);
       }
       return CachePlan.Ttl.of(

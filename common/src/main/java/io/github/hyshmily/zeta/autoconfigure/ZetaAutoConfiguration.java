@@ -26,7 +26,6 @@ import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.constants.ZetaConstants;
@@ -312,19 +311,13 @@ public class ZetaAutoConfiguration {
    * shards by the same longest-prefix rule. The lifetime and the loader have one owner — the
    * programmatic registration — while the two triggers also accept a YAML override.
    *
-   * @param properties            the HotKey configuration properties (never {@code null})
-   * @param clusterLoaderProvider the optional deployment-wide warmable loader
+   * @param properties the HotKey configuration properties (never {@code null})
    * @return a new policy registry
    */
   @Bean
   @ConditionalOnMissingBean
-  public KeyPolicyRegistry keyPolicyRegistry(
-    ZetaProperties properties,
-    ObjectProvider<CacheLoader<String, Object>> clusterLoaderProvider
-  ) {
-    // Deferred: the loader bean may depend on the cache engine, and resolving it here would close
-    // a cycle through this registry.
-    return KeyPolicyRegistry.withDeferredLoader(properties, clusterLoaderProvider);
+  public KeyPolicyRegistry keyPolicyRegistry(ZetaProperties properties) {
+    return new KeyPolicyRegistry(properties);
   }
 
   /**
@@ -785,7 +778,6 @@ public class ZetaAutoConfiguration {
     return () -> {
       DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
       configurers.orderedStream().forEach(configurer -> configurer.configure(registry));
-      registry.assertFullyRegistered();
       binders.orderedStream().forEach(WarmLoaderBinder::bindAll);
       policies.validateAndFreeze();
 

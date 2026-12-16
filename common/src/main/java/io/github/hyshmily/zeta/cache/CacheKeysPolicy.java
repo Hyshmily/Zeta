@@ -135,6 +135,20 @@ public final class CacheKeysPolicy {
   }
 
   /**
+   * Strips {@code prefix} from {@code key} if {@code key} starts with it.
+   *
+   * @param prefix the family prefix (must not be {@code null} or blank)
+   * @param key    the business key
+   * @return the remaining suffix after {@code prefix}, or {@code null} when {@code key} does not
+   *         start with {@code prefix}
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
+   */
+  public static @Nullable String stripPrefix(String prefix, String key) {
+    requireValidPrefix(prefix);
+    return key.startsWith(prefix) ? key.substring(prefix.length()) : null;
+  }
+
+  /**
    * Filters a caller-supplied key collection down to its distinct valid elements, keeping the first
    * occurrence of each key in input order.
    *

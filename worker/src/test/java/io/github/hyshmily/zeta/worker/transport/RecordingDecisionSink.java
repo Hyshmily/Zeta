@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.worker.transport;
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.ByteReader;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -86,7 +87,7 @@ public final class RecordingDecisionSink implements FrameSender {
     byte[] bytes = frame.bytes();
     ByteReader reader = new ByteReader(bytes, 1);
     reader.readNullableString();
-    DecisionKind kind = DecisionKind.fromWire(reader.readByte());
+    DecisionKind kind = WireCodec.decodeDecisionKind(reader.readByte());
     long version = reader.readLong();
     reader.readLong();
     reader.readLong();

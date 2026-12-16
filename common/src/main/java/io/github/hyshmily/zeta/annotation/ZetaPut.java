@@ -147,32 +147,52 @@ public @interface ZetaPut {
   String unless() default "";
 
   /**
-   * Hard TTL override for the entry this write creates: a literal millisecond
-   * count or a SpEL expression (with {@code #result} bound when it reads it —
-   * see {@link #key()}). Empty and {@code "0"} inherit {@code zeta.local.hard-ttl-ms} (a hard
-   * TTL has no off state, so the soft window's {@code "-1"} sentinel is rejected); every positive
-   * value is the lifetime in milliseconds (up to the encodable ceiling {@code 2147483647000} ms),
-   * and {@link Long#MAX_VALUE} is permanent. A malformed expression, a digits-only literal outside
-   * the {@code long} range, a constant expression that evaluates to a negative (a likely 32-bit
-   * overflow), or an unknown SpEL variable (when parameter names are discoverable) fails startup;
-   * a runtime evaluation failure propagates, and a result that is not exactly representable as a
-   * {@code long} or exceeds the encodable ceiling fails instead of wrapping. Supports
-   * {@code ${...}} placeholders.
+   * Hard TTL override for the entry this write creates.
    *
-   * @return the hard TTL literal or expression
+   * <p>Accepted forms (surrounding whitespace is trimmed):
+   * <ul>
+   * <li>Empty/blank or {@code "0"}: inherits {@code zeta.local.hard-ttl-ms}.</li>
+   * <li>Human-readable durations: {@code "500ms"}, {@code "30s"}, {@code "5m"}, {@code "1h"},
+   * {@code "7d"} (case-insensitive suffixes {@code ms}, {@code s}, {@code m}, {@code h}, {@code d})
+   * and ISO-8601 durations ({@code "PT5M"}, {@code "P7D"} via {@link java.time.Duration#parse}).
+   * Non-positive ({@code <= 0}) or overflowing durations fail with
+   * {@link IllegalArgumentException}.</li>
+   * <li>{@code "permanent"} (case-insensitive, {@code hardTtl} only) or {@link Long#MAX_VALUE}:
+   * permanent entry.</li>
+   * <li>Integer milliseconds (optionally signed): positive values up to the encodable ceiling
+   * {@code 2147483647000} ms; {@code "-1"} and {@code "off"} are rejected because a hard TTL has
+   * no off state.</li>
+   * <li>{@code ${...}} placeholders (for example {@code "${app.cache.ttl:5m}"}): resolved to text
+   * before literal/duration parsing and never compiled as SpEL.</li>
+   * <li>SpEL expressions (with {@code #result} bound when read — see {@link #key()}): evaluated
+   * after the body once the result is non-null and not vetoed by {@link #unless()}, returning a
+   * {@link java.time.Duration} (at least 1ms and fitting in {@code long} millis), a {@link Number}
+   * (exact integral milliseconds), or a {@link String} parsed under the same
+   * literal/keyword/duration rules. Malformed expressions, unknown variables, or out-of-range
+   * constant folds fail startup; runtime evaluation failures and out-of-range values
+   * propagate.</li>
+   * </ul>
+   *
+   * @return the hard TTL literal, duration, placeholder, or expression
    */
   String hardTtl() default "";
 
   /**
-   * Soft TTL override for the entry this write creates — how long, in milliseconds, the entry is
-   * served without revalidation before a background refresh is armed. Supports literals,
-   * {@code ${...}} placeholders, and SpEL expressions (with {@code #result} bound) under the same
-   * parsing and evaluation rules as {@link #hardTtl()}, evaluated independently: {@code "-1"}
-   * disables the soft window outright, {@code ""} or {@code "0"} inherits
-   * {@code zeta.local.soft-ttl-ms}, a positive value is the soft window (up to
-   * {@code 2147483647000} ms), and {@link Long#MAX_VALUE} means the entry never goes stale.
+   * Soft TTL override for the entry this write creates — how long the entry is served without
+   * revalidation before a background refresh is armed.
    *
-   * @return the soft TTL literal or expression
+   * <p>Supports the same forms and evaluation rules as {@link #hardTtl()}: human-readable
+   * durations ({@code "500ms"}, {@code "30s"}, {@code "5m"}, {@code "1h"}, {@code "7d"}), ISO-8601
+   * durations ({@code "PT5M"}), integer milliseconds, {@code ${...}} placeholders, and SpEL
+   * expressions (with {@code #result} bound) returning {@link java.time.Duration}, {@link Number},
+   * or a duration/keyword {@link String}.
+   *
+   * <p>Keyword rules specific to {@code softTtl}: {@code "off"} (case-insensitive, {@code softTtl}
+   * only) and {@code "-1"} disable the soft window outright, {@code ""} or {@code "0"} inherits
+   * {@code zeta.local.soft-ttl-ms}, positive durations extend up to {@code 2147483647000} ms, and
+   * {@code "permanent"} is rejected on {@code softTtl}.
+   *
+   * @return the soft TTL literal, duration, placeholder, or expression
    */
   String softTtl() default "";
 

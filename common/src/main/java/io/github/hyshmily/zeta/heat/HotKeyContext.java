@@ -165,9 +165,21 @@ public interface HotKeyContext {
   }
 
   /**
+   * Strips {@code prefix} from {@link #key()} when it matches, or returns {@code null} otherwise.
+   *
+   * @param prefix the key prefix to strip, non-null and non-blank
+   * @return the key suffix after {@code prefix}, or {@code null} when {@link #key()} does not
+   *         start with {@code prefix}
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
+   */
+  default @Nullable String stripPrefix(String prefix) {
+    return CacheKeysPolicy.stripPrefix(prefix, key());
+  }
+
+  /**
    * A snapshot of the resident entry, or {@code null} when none is resident. A resident past its
-   * hard deadline is still returned, with {@code logicallyExpired} set, so a handler can tell
-   * "absent" from "present but unusable"; {@link #hasLiveEntry()} is the servable-only form.
+   * hard deadline is still returned, with {@link EntryView#hardExpired()} set, so a handler can
+   * tell "absent" from "present but unusable"; {@link #hasLiveEntry()} is the servable-only form.
    *
    * <p>The snapshot is advisory: the entry may change before an action applies. {@code value()} is
    * the entry's own reference, not a copy — treat it as read-only.
@@ -179,7 +191,7 @@ public interface HotKeyContext {
 
   /**
    * Whether a servable entry is resident: present and not past its hard deadline. This is the
-   * precondition for {@link #armKeepWarm()}; a logically expired entry is not live, even though
+   * precondition for {@link #armKeepWarm()}; a hard-expired entry is not live, even though
    * {@link #entry()} still returns it.
    *
    * @return whether the key has a live resident
@@ -285,6 +297,25 @@ public interface HotKeyContext {
   }
 
   /**
+   * Load a missing entry through a caller-supplied supplier and store it with an explicit hard
+   * lifetime, inheriting the global soft-refresh window ({@code zeta.local.soft-ttl-ms}) — the
+   * key-free form of {@link #prewarm(CacheLoader, Duration)}.
+   *
+   * <p>To disable the soft window explicitly, use {@link #prewarm(Supplier, Duration, Duration)}
+   * with {@code softTtl = null}.
+   *
+   * @param loader  the warmable supplier, invoked with no argument
+   * @param hardTtl the hard lifetime to store the prewarmed value with, at least 1 millisecond
+   * @return a {@link CompletionStage} carrying the terminal outcome
+   * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
+   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond or above the
+   *                                  encodable maximum
+   */
+  default CompletionStage<WarmOutcome> prewarm(Supplier<?> loader, Duration hardTtl) {
+    return prewarm(CacheLoader.supplying(loader), hardTtl);
+  }
+
+  /**
    * Load a missing entry through a caller-supplied supplier and store it under explicit durations —
    * the key-free form of {@link #prewarm(CacheLoader, Duration, Duration)}.
    *
@@ -305,16 +336,37 @@ public interface HotKeyContext {
   }
 
   /**
+   * Load a missing entry through a caller-supplied loader and store it with an explicit hard
+   * lifetime, inheriting the global soft-refresh window ({@code zeta.local.soft-ttl-ms}).
+   *
+   * <p>To disable the soft window explicitly, use {@link #prewarm(CacheLoader, Duration, Duration)}
+   * with {@code softTtl = null}.
+   *
+   * <p>{@code hardTtl} is validated before the load is submitted, so an invalid argument fails
+   * without querying the source. Like {@link #prewarm()}, it never arms keep-warm: the store is a
+   * prewarm, not a renewal.
+   *
+   * @param loader  the warmable loader; it is invoked with the business key
+   * @param hardTtl the hard lifetime to store the prewarmed value with, at least 1 millisecond
+   * @return a {@link CompletionStage} carrying the terminal outcome
+   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond or above the
+   *                                  encodable maximum
+   * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
+   */
+  CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, Duration hardTtl);
+
+  /**
    * Load a missing entry through a caller-supplied loader and store it under explicit durations.
    *
    * <p>The form a handler uses when the value's lifetime comes from the call rather than a prefix
    * rule.
    *
-   * <p><b>Durations, not millisecond sentinels.</b> This is the only explicit-lifetime prewarm, and
-   * it speaks one vocabulary: a {@link Duration} for each window, {@code null} for "no soft window",
-   * and no argument for "inherit" — never a resolved millisecond sentinel, which reads as a
-   * declaration in the option records ({@code -1} = disabled) and as a duration elsewhere
-   * ({@code 0} = disabled).
+   * <p><b>Durations, not millisecond sentinels.</b> The explicit-lifetime prewarm overloads speak
+   * one vocabulary: a {@link Duration} for each window, {@code null} for "no soft window", omitting
+   * {@code softTtl} via {@link #prewarm(CacheLoader, Duration)} for "inherit the global soft
+   * window", and no duration argument for "inherit the pattern contract" — never a resolved
+   * millisecond sentinel, which reads as a declaration in the option records ({@code -1} =
+   * disabled) and as a duration elsewhere ({@code 0} = disabled).
    *
    * <p>Both durations are validated before the load is submitted, so an invalid argument fails
    * without querying the source. Like {@link #prewarm()}, it never arms keep-warm: the store is a

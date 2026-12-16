@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.cache.cachesupport.loader;
 import java.util.Objects;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
@@ -76,7 +77,7 @@ import org.jspecify.annotations.Nullable;
  *     key -> quoteService.fetchInTx(key),
  *     quoteService::fetchReadOnly
  * );
- * zeta.refresh("quotes:AAPL", quoteLoader, true);
+ * zeta.refresh("quotes:AAPL", quoteLoader, RefreshPolicy.synced());
  * }</pre>
  *
  * @param <K> the key type accepted by this loader ({@code String} on the
@@ -202,6 +203,25 @@ public interface CacheLoader<K, V> {
   }
 
   /**
+   * A loader that loads through {@code load} and admits values through {@code cacheable};
+   * {@link #reload} delegates to {@code load}.
+   *
+   * @param load      the foreground loader
+   * @param cacheable the value-only admission predicate
+   * @param <K>       the key type
+   * @param <V>       the value type
+   * @return a loader combining both seams
+   * @throws NullPointerException when either argument is {@code null}
+   */
+  static <K, V> CacheLoader<K, V> admitting(
+    Function<? super K, ? extends @Nullable V> load,
+    Predicate<? super V> cacheable
+  ) {
+    Objects.requireNonNull(cacheable, "cacheable");
+    return reloading(load, load, (key, value) -> value != null && cacheable.test(value));
+  }
+
+  /**
    * A loader whose background refresh goes through {@code reload} while a foreground miss goes
    * through {@code load} — the two-seam form for a loader that must not replay the caller's
    * context on a refresh, and admits every value.
@@ -253,7 +273,7 @@ public interface CacheLoader<K, V> {
    * // Reusable loader bound to one lookup argument, with an explicit TTL policy:
    * CacheLoader<String, User> byId = CacheLoader.supplying(() -> repo.findById(42L));
    * zeta.get("users:42", byId, GetPolicy.ofTtl(Duration.ofMinutes(5)));
-   * zeta.refresh("users:42", byId, true);
+   * zeta.refresh("users:42", byId, RefreshPolicy.synced());
    * }</pre>
    *
    * @param supplier the value source, invoked with no argument; may return {@code null}
@@ -268,6 +288,34 @@ public interface CacheLoader<K, V> {
       @Override
       public @Nullable V load(K key) {
         return supplier.get();
+      }
+    };
+  }
+
+  /**
+   * Adapts a key-free {@link Supplier} with a value-only admission predicate: {@code load} and
+   * {@code reload} both invoke {@code supplier.get()}, and {@code isCacheable} tests non-null
+   * values against {@code cacheable}.
+   *
+   * @param supplier  the value source, invoked with no argument; may return {@code null}
+   * @param cacheable the value-only admission predicate
+   * @param <K>       the key type (ignored by the returned loader)
+   * @param <V>       the value type
+   * @return a loader combining the supplier and admission predicate
+   * @throws NullPointerException when either argument is {@code null}
+   */
+  static <K, V> CacheLoader<K, V> supplying(Supplier<? extends @Nullable V> supplier, Predicate<? super V> cacheable) {
+    Objects.requireNonNull(supplier, "supplier");
+    Objects.requireNonNull(cacheable, "cacheable");
+    return new CacheLoader<>() {
+      @Override
+      public @Nullable V load(K key) {
+        return supplier.get();
+      }
+
+      @Override
+      public boolean isCacheable(K key, V value) {
+        return value != null && cacheable.test(value);
       }
     };
   }

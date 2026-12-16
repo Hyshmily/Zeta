@@ -20,6 +20,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -64,7 +65,7 @@ import org.jspecify.annotations.Nullable;
  * );
  *
  * // Same SPI powers batch refresh and async batch prewarm without N+1 queries
- * zeta.refreshAll(keys, loader, true);
+ * zeta.refreshAll(keys, loader, RefreshPolicy.synced());
  * zeta.warm().prewarmAll(keys, loader);
  * }</pre>
  *
@@ -137,6 +138,25 @@ public interface BatchCacheLoader<K, V> {
     BiPredicate<? super K, ? super V> isCacheable
   ) {
     return reloading(loadBatch, loadBatch, isCacheable);
+  }
+
+  /**
+   * A batch loader that loads through {@code loadBatch} and admits values through
+   * {@code isCacheable}; {@link #reloadBatch} stays the default (delegating to {@code loadBatch}).
+   *
+   * @param loadBatch   the foreground batch loader
+   * @param isCacheable the value-only admission predicate
+   * @param <K>         the key type
+   * @param <V>         the value type
+   * @return a batch loader combining both seams
+   * @throws NullPointerException when either argument is {@code null}
+   */
+  static <K, V> BatchCacheLoader<K, V> admitting(
+    Function<? super Set<K>, ? extends @Nullable Map<K, V>> loadBatch,
+    Predicate<? super V> isCacheable
+  ) {
+    Objects.requireNonNull(isCacheable, "isCacheable");
+    return admitting(loadBatch, (key, value) -> value != null && isCacheable.test(value));
   }
 
   /**

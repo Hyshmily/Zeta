@@ -35,10 +35,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
-import org.springframework.beans.factory.ObjectProvider;
 
 /**
  * The one resolution point for a key's TTL and background-warming contract.
@@ -91,12 +89,9 @@ public final class KeyPolicyRegistry {
   /** Serializes every writer against the freeze; see the class's thread-safety note. */
   private final Object writeLock = new Object();
   private final Map<KeyPattern, TriggerOverride> yamlOverrides;
-  private final Supplier<@Nullable CacheLoader<String, Object>> deploymentLoaderSource;
   private final ConcurrentMap<KeyPattern, ProgrammaticWarm> programmatic = new ConcurrentHashMap<>();
 
-  private volatile @Nullable CacheLoader<String, Object> deploymentLoader;
   private volatile @Nullable CacheLoader<String, Object> fallbackLoader;
-  private volatile boolean deploymentLoaderResolved;
   /**
    * The frozen policies, the default policy and the scheduler aggregates, published as one immutable
    * object so a reader cannot observe two generations at once.
@@ -104,40 +99,13 @@ public final class KeyPolicyRegistry {
   private volatile @Nullable FrozenSnapshot frozen;
 
   /**
-   * Creates the registry over an already-built deployment loader.
-   *
-   * @param properties   the live configuration supplying global defaults
-   * @param globalLoader the optional deployment-wide warmable loader
-   * @throws IllegalArgumentException when a configured override name is not a legal pattern
-   */
-  public KeyPolicyRegistry(ZetaProperties properties, @Nullable CacheLoader<String, Object> globalLoader) {
-    this(properties, () -> globalLoader);
-  }
-
-  /**
-   * Creates the registry over a deployment loader that is only resolved when the snapshot is
-   * published, which is the wiring a container uses: the loader bean may depend on the cache engine,
-   * and resolving it here would close a cycle.
+   * Creates the registry from the configured global defaults and overrides.
    *
    * @param properties the live configuration supplying global defaults
-   * @param provider   the provider holding the optional deployment-wide loader
-   * @return the registry
    * @throws IllegalArgumentException when a configured override name is not a legal pattern
    */
-  public static KeyPolicyRegistry withDeferredLoader(
-    ZetaProperties properties,
-    ObjectProvider<CacheLoader<String, Object>> provider
-  ) {
-    Supplier<@Nullable CacheLoader<String, Object>> source = provider::getIfAvailable;
-    return new KeyPolicyRegistry(properties, source);
-  }
-
-  private KeyPolicyRegistry(
-    ZetaProperties properties,
-    Supplier<@Nullable CacheLoader<String, Object>> deploymentLoaderSource
-  ) {
-    this.properties = properties;
-    this.deploymentLoaderSource = deploymentLoaderSource;
+  public KeyPolicyRegistry(ZetaProperties properties) {
+    this.properties = Objects.requireNonNull(properties, "properties");
     this.yamlOverrides = buildOverrides(properties.getWarm().getOverrides());
   }
 
@@ -239,14 +207,16 @@ public final class KeyPolicyRegistry {
    * Registers the deployment-wide fallback used when a key matches no pattern that declares a
    * loader.
    *
-   * @param loader the fallback loader, or {@code null} to clear it
+   * @param loader the fallback loader (never {@code null})
+   * @throws NullPointerException  when {@code loader} is {@code null}
    * @throws IllegalStateException when the registry is already frozen, or a fallback loader is
    *                               already registered
    */
-  public void setFallbackLoader(@Nullable CacheLoader<String, Object> loader) {
+  public void setFallbackLoader(CacheLoader<String, Object> loader) {
+    Objects.requireNonNull(loader, "loader");
     synchronized (writeLock) {
       assertNotFrozen("set the fallback loader");
-      if (fallbackLoader != null && loader != null) {
+      if (fallbackLoader != null) {
         throw new IllegalStateException("a fallback loader is already registered; keep one registration");
       }
       this.fallbackLoader = loader;
@@ -346,10 +316,10 @@ public final class KeyPolicyRegistry {
         if (validateOverrides && !coveredByDeclaration(override, declaredPrefixes)) {
           // A narrowing override legitimately introduces a pattern nothing else declares, as long as a
           // declared prefix covers it. One that nothing covers can never take effect unless a fallback
-          // or deployment-wide loader serves its keys — so it is a warning there and a startup failure
-          // otherwise: an emergency stop that silently does nothing is the accident this check prevents.
+          // loader serves its keys — so it is a warning there and a startup failure otherwise: an
+          // emergency stop that silently does nothing is the accident this check prevents.
           String display = CacheKeysPolicy.formatForLog(override.raw());
-          if (globalFallbackLoader() == null) {
+          if (fallbackLoader == null) {
             throw new IllegalStateException(
               "zeta.local.warm.overrides names unknown pattern '" +
                 display +
@@ -479,7 +449,7 @@ public final class KeyPolicyRegistry {
   private ResolvedKeyPolicy resolved(Declared declared) {
     @SuppressWarnings("unchecked")
     CacheLoader<String, Object> loader =
-      declared.loader() != null ? (CacheLoader<String, Object>) declared.loader() : globalFallbackLoader();
+      declared.loader() != null ? (CacheLoader<String, Object>) declared.loader() : fallbackLoader;
     return new ResolvedKeyPolicy(
       declared.ttl() != null ? declared.ttl() : defaultTtlContract(),
       declared.prewarm() != null ? declared.prewarm() : globalPrewarm(),
@@ -568,6 +538,27 @@ public final class KeyPolicyRegistry {
    */
   public KeyPolicyView view(String cacheKey) {
     return KeyPolicyView.of(resolve(cacheKey), isWarmEnabled());
+  }
+
+  /**
+   * Resolves one parsed pattern's policy into the loader-free public projection, adding the live
+   * global warm switch.
+   *
+   * @param pattern the parsed pattern
+   * @return the resolved TTL, triggers, sources and loader presence, plus the live warm switch
+   */
+  public KeyPolicyView viewPattern(KeyPattern pattern) {
+    return KeyPolicyView.of(resolvePattern(pattern), isWarmEnabled());
+  }
+
+  /**
+   * Projects the global default policy into the loader-free public view, adding the live global
+   * warm switch.
+   *
+   * @return the global default policy projection
+   */
+  public KeyPolicyView defaultView() {
+    return KeyPolicyView.of(defaultPolicy(), isWarmEnabled());
   }
 
   /**
@@ -728,27 +719,8 @@ public final class KeyPolicyRegistry {
       Source.GLOBAL,
       globalKeepWarm(),
       Source.GLOBAL,
-      globalFallbackLoader()
+      fallbackLoader
     );
-  }
-
-  /** Programmatic fallback loader first, else the deployment-wide loader bean. */
-  private @Nullable CacheLoader<String, Object> globalFallbackLoader() {
-    CacheLoader<String, Object> fallback = fallbackLoader;
-    return fallback != null ? fallback : deploymentLoader();
-  }
-
-  /** The deployment-wide loader, resolved once so a provider lookup never repeats on the hot path. */
-  private @Nullable CacheLoader<String, Object> deploymentLoader() {
-    if (!deploymentLoaderResolved) {
-      synchronized (writeLock) {
-        if (!deploymentLoaderResolved) {
-          deploymentLoader = deploymentLoaderSource.get();
-          deploymentLoaderResolved = true;
-        }
-      }
-    }
-    return deploymentLoader;
   }
 
   /**

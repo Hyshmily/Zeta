@@ -452,31 +452,7 @@ zeta:
 
 ### Facade Interface: `Zeta`
 
-Inject the `Zeta` bean to access the full programmatic API:
-
-- **Reads & Batch Reads**: `get` / `getAll` read from L1 on hit, coalesce concurrent misses via `SingleFlight` (`BatchCacheLoader` executes one batch load per circuit-breaker shard), and participate in hotkey counting.
-- **Stats-Quiet Probes**: `peek`, `peekEntry`, `peekAll`, and `peekEntries` inspect L1 without loading, counting hits/misses, or feeding hotkey detection (`EntryView` exposes `valueAs(type)`, `isLive()`, `isStale()`, `remainingHardMs()`, etc.).
-- **Writes & Invalidations**: `put`, `putAll`, `invalidate`, `clearAll`, and `clearPrefix` support `PutPolicy` / `InvalidatePolicy` (including `sync` broadcasts and Spring transaction `afterCommit` deferral).
-- **Explicit Refresh**: `refresh` / `refreshAll` reload entries immediately (from a `Supplier`, `CacheLoader`, `BatchCacheLoader`, or each key's registered pattern loader) and optionally broadcast `REFRESH` to peers when `sync = true` (value-only: preserves each live entry's existing TTL contract).
-- **Sub-Planes**: `zeta.warm()` (`Zeta.Warm`) exposes `prewarm` / `prewarmAll`, `renew` / `renewAll`, and policy/state inspection (`resolve`, `resolvePattern`, `defaultPolicy`, `isEnabled`, `isKeepWarmArmed`); `zeta.detector()` inspects local Top-K and cluster `HeatLease`s; `zeta.stats()` exposes read-only counters; `zeta.unsafe()` provides raw Caffeine access with explicit `forgetDedup`.
-
-```java
-// Batch read with explicit TTL; coalesces concurrent misses per key across SingleFlight
-Map<String, User> users = zeta.getAll(userKeys, userRepo::findAllByKeys, GetPolicy.ofTtl(Duration.ofMinutes(5)));
-
-// Stats-quiet snapshot probe (no load, no hotkey counting, no side effects)
-EntryView view = zeta.peekEntry("users:42");
-Map<String, EntryView> views = zeta.peekEntries(userKeys);
-
-// Immediate refresh (pass sync = true to broadcast REFRESH hints to peers; uses pattern's registered loader if omitted)
-zeta.refresh("users:42", true);
-zeta.refreshAll(userKeys, userRepo::findAllByKeys, true);
-
-// Async warming sub-plane: cold prewarm and resident renewal (single or batch) without blocking caller threads
-CompletionStage<Map<String, WarmOutcome>> prewarmed = zeta.warm().prewarmAll(userKeys, userRepo::findAllByKeys);
-CompletionStage<WarmOutcome> renewed = zeta.warm().renew("users:42");
-KeyPolicyView resolved = zeta.warm().resolve("users:42");
-```
+Inject the `Zeta` bean (Spring bean name `zeta`) to access the full programmatic API:
 
 ### `CacheLoader` & `BatchCacheLoader` SPI
 
@@ -498,7 +474,7 @@ Map<String, User> batch = zeta.getAll(keys, userRepository::findAllByKeys);
 CacheLoader<String, User> userLoader = new CacheLoader<>() {
   @Override
   public User load(String key) {
-    // Foreground miss: runs on the caller stack when GetPolicy.callerRunsLoader is enabled,
+    // Foreground miss: runs on the caller stack when GetPolicy.defaults().callerRuns() is enabled,
     // allowing access to caller transactions or security context
     return userRepository.findByKey(key);
   }
@@ -520,84 +496,90 @@ CacheLoader<String, User> userLoader = new CacheLoader<>() {
 User user = zeta.get("user:1", userLoader);
 ```
 
-Factory helpers let you combine these seams without an anonymous class:
-`CacheLoader.admitting(load, isCacheable)`, `CacheLoader.reloading(load, reload[, isCacheable])`, `CacheLoader.supplying(load)` (adapts a key-free `Supplier`; the `Supplier` overloads of `get`/`refresh`/`warm` use the same adapter), `BatchCacheLoader.admitting(loadBatch, isCacheable)`, and `BatchCacheLoader.reloading(loadBatch, reloadBatch[, isCacheable])`. Batch loaders are shared across `zeta.getAll(...)`, `zeta.refreshAll(...)`, `zeta.warm().prewarmAll(...)`, and `zeta.warm().renewAll(...)` (with one batch call and one background permit per circuit-breaker shard on warm paths).
 
 **Framework Behavior Across Loader Registration States**:
 
-| Framework Component                              | Loader Registered for the Key's Pattern (or `fallbackLoader` Matched)                                        | No Loader Registered                                                                                                                                                                                         |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `HotKeyHandler` prewarm                          | Asynchronously loads missing values and arms keep-warm for resident entries; snapshots arm keep-warm only    | Skips prewarming; `HOT` still triggers `HotKeyListener` normally                                                                                                                                             |
-| `CacheSyncListener` (peer `REFRESH`)             | Asynchronously reloads from origin and updates L1 by version                                                 | Degrades to versioned local invalidation (`NO_LOADER` when a live resident exists or cold prewarm is eligible; `ABSENT_NOT_PREWARMABLE` when absent/hard-expired and not prewarmable); reloaded on next read |
-| `SyncPolicy.settle` (peer `REFRESH` commit hook) | Invoked after reload completes to transform or intercept the result (re-checks `isCacheable` if transformed) | Not invoked (already degraded to local invalidation due to missing Loader)                                                                                                                                   |
+| Framework Component                              | Loader Registered for the Key's Pattern (or `fallbackLoader` Matched)                                        | No Loader Registered                                                                                                                                                                                  |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyHandler` prewarm                          | Asynchronously loads missing values and arms keep-warm for resident entries; snapshots arm keep-warm only    | Skips prewarming; `HOT` still triggers `HotKeyListener` normally                                                                                                                                      |
+| `CacheSyncListener` (peer `REFRESH`)             | Asynchronously reloads from origin and updates L1 by version                                                 | Degrades to versioned local invalidation (`NO_LOADER` when a live resident exists or cold prewarm is eligible; `NOT_PREWARMABLE` when absent/hard-expired and not prewarmable); reloaded on next read |
+| `SyncPolicy.settle` (peer `REFRESH` commit hook) | Invoked after reload completes to transform or intercept the result (re-checks `isCacheable` if transformed) | Not invoked (already degraded to local invalidation due to missing Loader)                                                                                                                            |
 
 ### Programmatic Prewarm Registration (`ZetaWarmConfigurer`)
 
-Background triggers (`prewarm` / `keep-warm`) and pattern static TTLs live centrally by key pattern—registered via `ZetaWarmConfigurer` or overridden operationally via `zeta.local.warm.overrides`—while background loaders can come either from `@ZetaCached(warmPattern = ...)` (for simple invertible read methods) or from `ZetaWarmConfigurer` (for complex key mappings, custom `CacheLoader`, pattern TTL overrides, or `fallbackLoader`). A pattern is either an exact business key (`"home_banner"`) or a business-key prefix written with a trailing `*` (`"users:*"`), and the loader receives that business key as plain text. Once all configurers finish running, the registry is frozen at startup and rejects runtime mutations:
+Background triggers (`prewarm` / `keep-warm`) and pattern static TTLs live centrally by key pattern—registered via `ZetaWarmConfigurer` or overridden operationally via `zeta.local.warm.overrides`—while background loaders can come either from `@ZetaCached(warmPattern = ...)` (for simple invertible read methods) or from `ZetaWarmConfigurer` (for complex key mappings, custom `CacheLoader`, pattern TTL overrides, or `fallbackLoader`; Zeta never auto-detects standalone `@Bean CacheLoader<String, Object>` beans). A pattern is either an exact business key (`"home_banner"`) or a business-key prefix written with a trailing `*` (`"users:*"`), configured through the Lambda DSL `registry.pattern(pattern, rule -> ...)` that seals and publishes automatically when the lambda returns. Once all configurers finish running, the registry is frozen at startup and rejects runtime mutations:
 
 ```java
 @Configuration
 public class WarmConfiguration {
 
   @Bean
-  ZetaWarmConfigurer warmConfig(UserRepository userRepo, QuoteFeed quoteFeed, GenericSource fallbackSource) {
+  ZetaWarmConfigurer warmConfig(
+    UserRepository userRepo,
+    OrderRepository orderRepo,
+    BannerRepository bannerRepo,
+    GenericSource fallbackSource
+  ) {
     return (registry) -> {
-      // 1. Prefix pattern: the loader receives the business key itself ("users:42"), the same text
-      // the caller wrote into the cache. Nothing is prefixed, encoded, decoded or unwrapped.
-      registry
-        .pattern("users:*")
-        .loader(
-          new CacheLoader<String, User>() {
-            @Override
-            public User load(String key) {
-              return userRepo.findByCacheKey(key);
+      // 1. Prefix pattern with full key loader: the loader receives the business key itself ("users:42").
+      // Nothing is prefixed, encoded, decoded or unwrapped.
+      registry.pattern("users:*", (rule) ->
+        rule
+          .loader(
+            new CacheLoader<String, User>() {
+              @Override
+              public User load(String key) {
+                return userRepo.findByCacheKey(key);
+              }
+
+              @Override
+              public boolean isCacheable(String key, User user) {
+                return user.isActive();
+              }
             }
+          )
+          .prewarm(HeatTrigger.CLUSTER) // OFF | LOCAL | CLUSTER | ANY
+          .keepWarm(HeatTrigger.ANY) // Independent of softTtl; must be explicitly enabled
+          .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+      );
 
-            @Override
-            public boolean isCacheable(String key, User user) {
-              return user.isActive();
-            }
-          }
-        )
-        .prewarm(HeatTrigger.CLUSTER) // OFF | LOCAL | CLUSTER | ANY
-        .keepWarm(HeatTrigger.ANY) // Independent of softTtl; must be explicitly enabled
-        .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
-        .register();
+      // 2. Prefix pattern with suffixLoader: strips "orders:" so the loader receives only "42"
+      registry.pattern("orders:*", (rule) ->
+        rule.suffixLoader(orderRepo::findById).prewarm(HeatTrigger.ANY).keepWarm(HeatTrigger.CLUSTER)
+      );
 
-      // 2. Prefix pattern with a plain function loader; quotes:* covers "quotes:AAPL" and "quotes:MSFT"
-      registry
-        .pattern("quotes:*")
-        .loader(quoteFeed::snapshot)
-        .prewarm(HeatTrigger.ANY)
-        .keepWarm(HeatTrigger.CLUSTER)
-        .register();
+      // 3. Exact pattern with key-free Supplier loader and permanent hard TTL (optional soft window)
+      registry.pattern("home_banner", (rule) ->
+        rule.loader(bannerRepo::loadCurrent).ttlPermanent(Duration.ofSeconds(30)).warm(HeatTrigger.CLUSTER)
+      );
 
-      // 3. Static lifetime for a pattern with no programmatic trigger: prewarm, renewal and a
+      // 4. Static lifetime for a pattern with no programmatic trigger: prewarm, renewal and a
       // peer-written value are all built under this TTL instead of the global zeta.local.hard-ttl-ms
-      registry.pattern("flash:*").ttl(Duration.ofSeconds(30)).register();
+      registry.pattern("flash:*", (rule) -> rule.ttl(Duration.ofSeconds(30)));
 
-      // 4. Global fallback Loader: applies only to keys no declared pattern governs (e.g., dynamic multi-tenant prefixes)
+      // 5. Global fallback Loader: applies only to keys no declared pattern governs (e.g., dynamic multi-tenant prefixes)
       registry.fallbackLoader(fallbackSource::load);
     };
   }
 }
 ```
 
-| Registration Method       | Parameter Passed to Loader               | Use Case                                                                |
-| ------------------------- | ---------------------------------------- | ----------------------------------------------------------------------- |
-| `.pattern("users:*")`     | The business key as written (`users:42`) | A prefix family: every key that starts with `users:`                    |
-| `.pattern("home_banner")` | The business key (`home_banner`)         | One exact entry                                                         |
-| `.fallbackLoader(loader)` | The business key                         | Keys no declared pattern governs, such as dynamic multi-tenant prefixes |
+| Registration Method                         | Parameter Passed to Loader               | Use Case                                                                |
+| ------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------- |
+| `.pattern("users:*", p -> p.loader(...))`   | The business key as written (`users:42`) | A prefix family: every key that starts with `users:`                    |
+| `.pattern("orders:*", p -> p.suffixLoader)` | The suffix after the prefix (`42`)       | A prefix family whose loader expects only the ID/suffix                 |
+| `.pattern("home_banner", p -> p.loader(s))` | None (`Supplier`) or exact key           | One exact entry or key-free singleton source                            |
+| `.fallbackLoader(loader)`                   | The business key                         | Keys no declared pattern governs, such as dynamic multi-tenant prefixes |
 
 ## Declarative Annotations
 
 Zeta provides declarative annotations similar in style to Spring Cache, with stricter semantics:
 
-| Annotation        | Target                          | Core Semantics                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ----------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ZetaCached`     | Method, Annotation Type         | Read-through: returns immediately on hit; on miss executes once and caches non-`null` results. `key` is mandatory and its SpEL result is the literal cache key. `condition` runs before key evaluation; `Optional<T>` is unwrapped automatically. `stalePolicy` (`SOFT_REFRESH` / `REVALIDATE` / `RETURN`) and `report` control stale handling and Worker reporting. Optional `warmPattern` registers the method itself as its key pattern's background loader when invertible (0-arg exact key or 1 invertible scalar arg for a trailing-`*` prefix; background triggers and static pattern TTLs stay in `ZetaWarmConfigurer` / `zeta.local.warm.overrides`). |
-| `@ZetaPut`        | Method, Annotation Type         | Write-through: executes method body first, then caches non-`null` results. `key` is mandatory and supports `#result` (evaluated post-return); defaults to `sync = false` (local-only, like `PutPolicy.defaults()`). May carry `@ZetaInvalidate` removals on the same method.                                                                                                                                                                                                                                                                                                                                                                                   |
-| `@ZetaInvalidate` | Method, Annotation (Repeatable) | Cache invalidation: runs after method return by default (supports `#result`); `beforeInvocation = true` invalidates beforehand. Targets exactly one of `key` (with optional `eachKey` batch expansion) or `prefix` (`clearPrefix` semantics); declaring both or neither fails startup.                                                                                                                                                                                                                                                                                                                                                                         |
+| Annotation        | Target                          | Core Semantics                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ----------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ZetaCached`     | Method, Annotation Type         | Read-through: returns immediately on hit; on miss executes once and caches non-`null` results. `key` is mandatory and its SpEL result is the literal cache key. `condition` runs before key evaluation; `Optional<T>` is unwrapped automatically. `hardTtl` / `softTtl` accept readable duration literals (`"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"7d"`, `"PT5M"`), `"permanent"` (`hardTtl` only), `"off"` (`softTtl` only), integer ms, `${...}` placeholders, or SpEL returning `Duration` / `Number` / `String`. `stalePolicy` (`SOFT_REFRESH` / `REVALIDATE` / `RETURN`) and `report` control stale handling and Worker reporting. Optional `warmPattern` registers the method itself as its key pattern's background loader when invertible (0-arg exact key or 1 invertible scalar arg for a trailing-`*` prefix; background triggers and static pattern TTLs stay in `ZetaWarmConfigurer` / `zeta.local.warm.overrides`). |
+| `@ZetaPut`        | Method, Annotation Type         | Write-through: executes method body first, then caches non-`null` results. `key` is mandatory and supports `#result` (evaluated post-return); `hardTtl` / `softTtl` accept the same duration, keyword, placeholder, and SpEL forms as `@ZetaCached`; defaults to `sync = false` (local-only, like `PutPolicy.defaults()`). May carry `@ZetaInvalidate` removals on the same method.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `@ZetaInvalidate` | Method, Annotation (Repeatable) | Cache invalidation: runs after method return by default (supports `#result`); `beforeInvocation = true` invalidates beforehand. Targets strictly one of `key` (`invalidate`), `keys` (array/`Iterable` batch via `invalidateAll`), or `prefix` (`clearPrefix` semantics); declaring none or more than one fails startup.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 ### Composed Annotations
 
@@ -606,7 +588,7 @@ Supports `@AliasFor` to encapsulate domain-specific cache annotations with ident
 ```java
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)
-@ZetaCached(hardTtl = "3600000", softTtl = "-1")
+@ZetaCached(hardTtl = "1h", softTtl = "off")
 public @interface DictCached {
   @AliasFor(annotation = ZetaCached.class, attribute = "key")
   String key() default "'dict:' + #code";
@@ -621,12 +603,14 @@ public @interface DictCached {
 public class CatalogService {
 
   // key / hardTtl / softTtl all support ${...} placeholders (resolved once at startup)
+  // hardTtl / softTtl accept readable durations ("500ms", "30s", "5m", "1h", "7d", "PT5M"),
+  // keywords ("permanent" on hardTtl, "off" on softTtl), integer ms, and SpEL returning Duration / Number / String.
   // key is required: there is no implicit default key, so write the business key out.
   // The expression's result is stored verbatim — "catalog:7:1" here — and every non-null scalar is
   // accepted (String.valueOf), while arrays, Collections and Maps are rejected as a top-level key.
   @ZetaCached(
     key = "'${app.cache.catalog:catalog}:' + #categoryId + ':' + #page",
-    hardTtl = "${app.cache.catalog-ttl:120000}"
+    hardTtl = "${app.cache.catalog-ttl:2m}"
   )
   public PageResult<Product> listProducts(Long categoryId, Set<String> tags, int page) {
     return productRepository.findByCategory(categoryId, tags, page);
@@ -643,11 +627,11 @@ public class CatalogService {
 @Service
 public class OrderReadService {
 
-  // softTtl = 10s: returns stale value immediately after soft expiry and coalesces a single background refresh
-  // hardTtl supports dynamic SpEL: evaluated only on miss or refresh; zero overhead on L1 hit path
+  // softTtl = "10s": returns stale value immediately after soft expiry and coalesces a single background refresh
+  // hardTtl supports dynamic SpEL (returning Duration, Number, or duration String): evaluated only on miss or refresh; zero overhead on L1 hit path
   // Note: background refresh invokes the target method directly via reflection, bypassing outer transaction/security aspects;
   // do not configure softTtl on methods that depend on request-scoped context
-  @ZetaCached(key = "'orders:' + #orderId", softTtl = "10000", hardTtl = "#isVip ? 120000 : 60000")
+  @ZetaCached(key = "'orders:' + #orderId", softTtl = "10s", hardTtl = "#isVip ? '2m' : '1m'")
   public Order getOrder(String orderId, boolean isVip) {
     return orderRepository.findById(orderId);
   }
@@ -695,12 +679,12 @@ public class AccountWriteService {
   // 1. Write-back by generated ID after insert, with dynamic TTL and result veto
   // The key is mandatory; a key referencing #result is evaluated post-return, so write the prefix yourself
   // unless = true or #result.id null skips the write; sync = true writes locally and broadcasts a versioned
-  // INVALIDATE to peers (payload-free; supports infinite hardTtl)
+  // INVALIDATE to peers (payload-free; supports "permanent" hardTtl)
   @ZetaPut(
     key = "'accounts:' + #result.id",
     unless = "#result.status != 'ACTIVE'",
-    hardTtl = "#result.isVip() ? 3600000 : 600000",
-    softTtl = "30000",
+    hardTtl = "#result.isVip() ? '1h' : '10m'",
+    softTtl = "30s",
     sync = true
   )
   public Account createAccount(AccountDraft draft) {
@@ -715,8 +699,8 @@ public class AccountWriteService {
     key = "'user_sessions:' + #token",
     condition = "#token != null",
     sync = false,
-    hardTtl = "1800000",
-    softTtl = "-1"
+    hardTtl = "30m",
+    softTtl = "off"
   )
   public Optional<UserSession> refreshLocalSession(String token) {
     return sessionClient.fetchRemoteSession(token);
@@ -737,14 +721,14 @@ public class InventoryWriteService {
     inventoryRepository.decrease(skuId, quantity);
   }
 
-  // eachKey = true: expands arrays or Iterables for batch invalidation (up to 1024 elements per call).
-  // Every element is one complete business key, and key must be declared explicitly.
-  @ZetaInvalidate(key = "#skuKeys", eachKey = true, condition = "#skuKeys != null")
+  // keys: expands arrays or Iterables via invalidateAll (up to 1024 distinct elements per call).
+  // Every element is one complete business key, and key / keys / prefix are strictly mutually exclusive.
+  @ZetaInvalidate(keys = "#skuKeys", condition = "#skuKeys != null")
   public void deleteAll(String[] skuKeys) {
     inventoryRepository.deleteAll(skuKeys);
   }
 
-  // prefix: clears the whole family through clearPrefix, and is mutually exclusive with key / eachKey.
+  // prefix: clears the whole family through clearPrefix, and is strictly mutually exclusive with key / keys.
   // End the prefix with a separator — "inventory" would also sweep "inventory_audit:1"
   @ZetaInvalidate(prefix = "'inventory:'")
   public void rebuildInventory() {
@@ -800,17 +784,17 @@ public class ZetaObserverConfiguration {
 
 **Callback Trigger Quick Reference**:
 
-| Extension Interface | Callback Method                             | Trigger Condition & Enum Values                                                                                                                                                                                                                                                                                                            |
-| ------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `HotKeyListener`    | `onHot(lease, newlyHot, fromSnapshot)`      | Valid `HOT` lease granted (`newlyHot` is `false` on lease renewal broadcasts)                                                                                                                                                                                                                                                              |
-| `HotKeyListener`    | `onCool(lease, reason, fromSnapshot)`       | Active `HOT` lease ended (`HeatLease.EndReason`): `COOL`, `INCARNATION_DEAD`, `EVICTED`                                                                                                                                                                                                                                                    |
-| `HotKeyListener`    | `onHotSkipped(decision, reason)`            | `HOT` rejected (`DecisionSkipReason`): `VERSION_STALE`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                                                                                                                    |
-| `HotKeyListener`    | `onCoolSkipped(decision, reason)`           | `COOL` rejected (`DecisionSkipReason`): `VERSION_STALE`, `GHOST_COOL`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                                                                                                     |
-| `SyncHook`          | `afterValueApplied(event, entry)`           | Peer `REFRESH` reloaded successfully and wrote to L1                                                                                                                                                                                                                                                                                       |
-| `SyncHook`          | `afterValueDegraded(event, reason, effect)` | Value sync degraded to local invalidation (`SyncHook.DegradeReason`, with a `SyncHook.DegradeEffect` of `REMOVED` / `SOFT_EXPIRED`): `NO_LOADER`, `VALUE_NOT_FOUND`, `VALUE_DECLINED_BY_LOADER`, `DEGRADED_TO_INVALIDATE`, `ABSENT_NOT_PREWARMABLE`, `REFRESH_REJECTED`, `REFRESH_SUPPRESSED_BREAKER`, `REFRESH_TIMEOUT`, `REFRESH_FAILED` |
-| `SyncHook`          | `afterInvalidate(event)`                    | Peer `INVALIDATE` applied                                                                                                                                                                                                                                                                                                                  |
-| `SyncHook`          | `afterClear(clears, affectedEntries)`       | Merged batch clear scan completed                                                                                                                                                                                                                                                                                                          |
-| `SyncHook`          | `onSkipped(event, reason)`                  | Sync event not applied (`SyncHook.SkipReason`): `VERSION_STALE`, `INVALIDATION_TOMBSTONE`, `COVERED_BY_NEWER_EVENT`, `POLICY_REJECTED`, `POLICY_FAILED`                                                                                                                                                                                    |
+| Extension Interface | Callback Method                               | Trigger Condition & Enum Values                                                                                                                                                                                                                                    |
+| ------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `HotKeyListener`    | `onHot(HotEvent)`                             | Valid `HOT` lease granted (`HotKeyListener.HotEvent`: `lease()`, `key()`, `stamp()`, `newlyHot()`, `fromSnapshot()`, `inPrefix()`, `stripPrefix()`; `newlyHot()` is `false` on lease renewal broadcasts)                                                           |
+| `HotKeyListener`    | `onCool(CoolEvent)`                           | Active `HOT` lease ended (`HotKeyListener.CoolEvent`: `lease()`, `key()`, `stamp()`, `reason()`, `fromSnapshot()`, `inPrefix()`, `stripPrefix()`; `HeatLease.EndReason`: `COOL`, `INCARNATION_DEAD`, `EVICTED`)                                                    |
+| `HotKeyListener`    | `onHotSkipped(decision, reason)`              | `HOT` rejected (`DecisionSkipReason`): `VERSION_STALE`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD` (`WorkerDecision` exposes `key()`, `stamp()`, `kind()`, `isHot()`, `isCool()`, `inPrefix()`, `stripPrefix()`)                                              |
+| `HotKeyListener`    | `onCoolSkipped(decision, reason)`             | `COOL` rejected (`DecisionSkipReason`): `VERSION_STALE`, `GHOST_COOL`, `COVERED_BY_NEWER_DECISION`, `INCARNATION_DEAD`                                                                                                                                             |
+| `SyncHook`          | `afterRefresh(event, entry)`                  | Peer `REFRESH` reloaded successfully and wrote to L1                                                                                                                                                                                                               |
+| `SyncHook`          | `afterRefreshDegraded(event, reason, effect)` | Peer `REFRESH` degraded to local invalidation (`SyncHook.DegradeReason`, with `SyncHook.DegradeEffect` of `REMOVED` / `SOFT_EXPIRED`): `NO_LOADER`, `EMPTY`, `DECLINED`, `POLICY_INVALIDATED`, `NOT_PREWARMABLE`, `SATURATED`, `BREAKER_OPEN`, `TIMEOUT`, `FAILED` |
+| `SyncHook`          | `afterInvalidate(event)`                      | Peer `INVALIDATE` applied                                                                                                                                                                                                                                          |
+| `SyncHook`          | `afterClear(clears, affectedEntries)`         | Merged batch clear scan completed                                                                                                                                                                                                                                  |
+| `SyncHook`          | `onSkipped(event, reason)`                    | Sync event not applied (`SyncHook.SkipReason`): `VERSION_STALE`, `INVALIDATION_TOMBSTONE`, `COVERED_BY_NEWER_EVENT`, `POLICY_REJECTED`, `POLICY_FAILED`                                                                                                            |
 
 ---
 
@@ -844,10 +828,10 @@ public class ZetaStrategyConfiguration {
         if (context.fromSnapshot()) {
           return;
         }
-        if (context.inPrefix("flash:")) {
-          // Dynamic TTL: write with durations known at invocation time. The loader receives the business
-          // key itself (e.g. "flash:42"); there is no envelope to strip and nothing to decode.
-          context.prewarm((key) -> flashSaleLoader.load(key), Duration.ofSeconds(30), Duration.ofSeconds(10));
+        String flashId = context.stripPrefix("flash:");
+        if (flashId != null) {
+          // 1-arg Duration inherits the global default soft TTL; 2-arg (hardTtl, null) disables soft TTL
+          context.prewarm(() -> flashSaleLoader.load(context.key()), Duration.ofSeconds(30), Duration.ofSeconds(10));
           return;
         }
         context.prewarm(); // The key pattern's prewarm policy + static TTL
@@ -876,7 +860,7 @@ public class ZetaStrategyConfiguration {
           return event.affectsPrefix("users:") ? Admission.PROCEED : Admission.SKIP;
         }
         // Reject cross-node origin reload for the orders family; invalidate locally instead
-        if (event.isValue() && event.affectsPrefix("orders:")) {
+        if (event.isRefresh() && event.affectsPrefix("orders:")) {
           return Admission.INVALIDATE_LOCAL;
         }
         return event.affectsPrefix("users:") ? Admission.PROCEED : Admission.SKIP;
@@ -903,16 +887,16 @@ public class ZetaStrategyConfiguration {
 
 **`SyncPolicy.Admission` & `SyncPolicy.ValueAction` Semantics**:
 
-| Admission Decision (`SyncPolicy.Admission`) | `REFRESH`                                                                      | `INVALIDATE`                               | `INVALIDATE_ALL` / `INVALIDATE_PREFIX`                |
-| ------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------ | ----------------------------------------------------- |
-| `PROCEED`                                   | Triggers origin reload, then passes result to `settle`                         | Evicts local entry by version              | Records watermark and joins merged scan               |
-| `INVALIDATE_LOCAL`                          | Skips origin reload; degrades to local invalidation (`DEGRADED_TO_INVALIDATE`) | Same as `PROCEED` (already a delete)       | Same as `PROCEED` (already a local scan)              |
-| `SKIP`                                      | Leaves entry unchanged (`POLICY_REJECTED`)                                     | Leaves entry unchanged (`POLICY_REJECTED`) | Excludes this clear from the scan (`POLICY_REJECTED`) |
+| Admission Decision (`SyncPolicy.Admission`) | `REFRESH`                                                                  | `INVALIDATE`                               | `INVALIDATE_ALL` / `INVALIDATE_PREFIX`                |
+| ------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------ | ----------------------------------------------------- |
+| `PROCEED`                                   | Triggers origin reload, then passes result to `settle`                     | Evicts local entry by version              | Records watermark and joins merged scan               |
+| `INVALIDATE_LOCAL`                          | Skips origin reload; degrades to local invalidation (`POLICY_INVALIDATED`) | Same as `PROCEED` (already a delete)       | Same as `PROCEED` (already a local scan)              |
+| `SKIP`                                      | Leaves entry unchanged (`POLICY_REJECTED`)                                 | Leaves entry unchanged (`POLICY_REJECTED`) | Excludes this clear from the scan (`POLICY_REJECTED`) |
 
 | Value Decision (`SyncPolicy.ValueAction`) | Effective Behavior                                                                                           |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `SyncPolicy.ValueAction.apply(val)`       | Writes at the event version after re-checking guards and `isCacheable`; degrades to invalidation if rejected |
-| `SyncPolicy.ValueAction.INVALIDATE`       | Discards the reloaded value and invalidates locally by version (`DEGRADED_TO_INVALIDATE`)                    |
+| `SyncPolicy.ValueAction.INVALIDATE`       | Discards the reloaded value and invalidates locally by version (`POLICY_INVALIDATED`)                        |
 | `SyncPolicy.ValueAction.SKIP`             | Keeps the resident local entry unchanged (`POLICY_REJECTED`)                                                 |
 
 ## Monitoring & Documentation

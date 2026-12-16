@@ -216,7 +216,7 @@ public class ZetaFacadeAutoConfiguration {
   @ConditionalOnMissingBean
   @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
   @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
-  public Zeta hotKey(
+  public Zeta zeta(
     ObjectProvider<HotKeyCache> hotKeyCacheProvider,
     ObjectProvider<TopK> appTopKProvider,
     @Qualifier("heavyKeeper") ObjectProvider<TopK> defaultTopKProvider,

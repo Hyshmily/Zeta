@@ -85,12 +85,12 @@ public record SyncEvent(long id, @Nullable String key, SyncType type, long versi
   }
 
   /**
-   * Returns {@code true} when this event carries a value reload path ({@link SyncType#REFRESH}).
+   * Returns {@code true} when this event reloads a cached entry ({@link SyncType#REFRESH}).
    *
    * @return {@code true} for {@link SyncType#REFRESH}
    */
-  public boolean isValue() {
-    return type.isValue();
+  public boolean isRefresh() {
+    return type.isRefresh();
   }
 
   /**
@@ -132,6 +132,23 @@ public record SyncEvent(long id, @Nullable String key, SyncType type, long versi
     return type == SyncType.INVALIDATE_PREFIX
       ? target.startsWith(prefix) || prefix.startsWith(target)
       : target.startsWith(prefix);
+  }
+
+  /**
+   * Strips {@code prefix} from {@link #key()} when this event carries a matching key or prefix, or
+   * returns {@code null} for {@link SyncType#INVALIDATE_ALL} or a non-matching key.
+   *
+   * @param prefix the key prefix to strip (non-null, non-blank)
+   * @return the suffix of {@link #key()} after {@code prefix}, or {@code null} when {@link #key()}
+   *         is {@code null} or does not start with {@code prefix}
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
+   */
+  public @Nullable String stripPrefix(String prefix) {
+    if (key == null) {
+      CacheKeysPolicy.requireValidPrefix(prefix);
+      return null;
+    }
+    return CacheKeysPolicy.stripPrefix(prefix, key);
   }
 
   /**

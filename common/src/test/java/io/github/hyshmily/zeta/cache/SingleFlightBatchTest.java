@@ -76,10 +76,10 @@ class SingleFlightBatchTest {
    */
   private static CircuitBreakerRegistry shardedBreakers() {
     ZetaProperties properties = new ZetaProperties();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
     DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*").disableWarm().register();
-    warm.pattern("orders:*").disableWarm().register();
+    warm.pattern("users:*", rule -> rule.disableWarm());
+    warm.pattern("orders:*", rule -> rule.disableWarm());
     policies.validateAndFreeze();
     return new CircuitBreakerRegistry(properties.getCircuitBreaker(), 100, policies);
   }

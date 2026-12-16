@@ -24,40 +24,23 @@ import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import org.junit.jupiter.api.Test;
 
 /**
- * The decision model: the lease kind and its admission flags, the flat key's prefix view, and the
- * enum's explicit wire codes. Frame decoding is covered by {@code WireCodecTest}.
+ * The decision model: the lease kind predicates and the flat key's prefix helpers. Wire encoding
+ * and decoding are covered by {@code WireCodecTest}.
  */
 class WorkerDecisionTest {
 
-  /** The kind is the lease's operation, so the accessors cannot disagree with it. */
+  /** The kind is read from the stamp, so the HOT/COOL predicates cannot disagree with it. */
   @Test
-  void theKindIsReadFromTheStamp() {
+  void theKindAndPredicatesAreReadFromTheStamp() {
     WorkerDecision hot = decision(DecisionKind.HOT);
     WorkerDecision cool = decision(DecisionKind.COOL);
 
     assertThat(hot.kind()).isEqualTo(DecisionKind.HOT);
     assertThat(hot.isHot()).isTrue();
+    assertThat(hot.isCool()).isFalse();
     assertThat(cool.kind()).isEqualTo(DecisionKind.COOL);
     assertThat(cool.isHot()).isFalse();
-  }
-
-  /** Every constant keeps a stable wire code, and an undefined code names no operation. */
-  @Test
-  void decisionKindRoundTripsEveryWireCode() {
-    for (DecisionKind kind : DecisionKind.values()) {
-      assertThat(DecisionKind.fromWire(kind.wireCode())).isSameAs(kind);
-    }
-    assertThat(DecisionKind.fromWire((byte) 0)).isNull();
-    assertThat(DecisionKind.fromWire((byte) 7)).isNull();
-  }
-
-  /** HOT needs the start-jitter loader park; COOL is the budget-exempt control signal. */
-  @Test
-  void decisionKindFlagsMatchTheAdmissionContract() {
-    assertThat(DecisionKind.HOT.isControl()).isFalse();
-    assertThat(DecisionKind.HOT.needsJitter()).isTrue();
-    assertThat(DecisionKind.COOL.isControl()).isTrue();
-    assertThat(DecisionKind.COOL.needsJitter()).isFalse();
+    assertThat(cool.isCool()).isTrue();
   }
 
   /** The decision carries the business key verbatim: there is nothing to decode. */
@@ -66,8 +49,8 @@ class WorkerDecisionTest {
     WorkerDecision decision = new WorkerDecision(7L, "users:42", stamp(DecisionKind.HOT));
 
     assertThat(decision.id()).isEqualTo(7L);
-    assertThat(decision.cacheKey()).isEqualTo("users:42");
-    assertThat(decision.stamp().decisionVersion()).isEqualTo(9L);
+    assertThat(decision.key()).isEqualTo("users:42");
+    assertThat(decision.stamp().version()).isEqualTo(9L);
     assertThat(decision.stamp().kind()).isEqualTo(DecisionKind.HOT);
   }
 
@@ -91,6 +74,17 @@ class WorkerDecisionTest {
     WorkerDecision decision = new WorkerDecision(1L, "users:42", stamp(DecisionKind.HOT));
 
     assertThatThrownBy(() -> decision.inPrefix(null)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void stripPrefix_returnsSuffixOnMatchNullOtherwiseAndRejectsInvalidPrefix() {
+    WorkerDecision decision = new WorkerDecision(1L, "users:42", stamp(DecisionKind.HOT));
+
+    assertThat(decision.stripPrefix("users:")).isEqualTo("42");
+    assertThat(decision.stripPrefix("orders:")).isNull();
+    assertThat(new WorkerDecision(1L, "users_audit:1", stamp(DecisionKind.HOT)).stripPrefix("users:")).isNull();
+    assertThatThrownBy(() -> decision.stripPrefix(" ")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> decision.stripPrefix(null)).isInstanceOf(IllegalArgumentException.class);
   }
 
   /** A blank cache key names no valid L1 entry and is refused at construction. */

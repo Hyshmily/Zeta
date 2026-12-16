@@ -76,7 +76,7 @@ class HotKeyContextTest {
       CacheEntry entry = table.getIfPresent(invocation.<String>getArgument(0));
       return entry != null && !livePolicy.isLogicallyExpired(entry);
     });
-    policies = new KeyPolicyRegistry(properties, null);
+    policies = new KeyPolicyRegistry(properties);
     detector = mock(HotKeyDetector.class);
     heatView = new HeatView(null, detector);
     decision = new WorkerDecision(1L, KEY, DecisionStamp.hot(1L, "worker-1", 1L));
@@ -325,6 +325,7 @@ class HotKeyContextTest {
     );
 
     assertThat(context.entry()).isNotNull();
+    assertThat(context.entry().hardExpired()).isTrue();
     assertThat(context.hasLiveEntry()).isFalse();
   }
 
@@ -406,8 +407,49 @@ class HotKeyContextTest {
     HotKeyContext context = context(mock(WarmScheduler.class));
 
     assertThat(context.decision()).isSameAs(decision);
-    assertThat(context.key()).isEqualTo(decision.cacheKey());
+    assertThat(context.key()).isEqualTo(decision.key());
     assertThat(context.key()).isEqualTo(KEY);
+  }
+
+  @Test
+  void stripPrefix_shouldReturnSuffixOnMatchNullOtherwiseAndRejectInvalidPrefix() {
+    HotKeyContext context = context(mock(WarmScheduler.class));
+
+    assertThat(context.stripPrefix("users:")).isEqualTo("u-1");
+    assertThat(context.stripPrefix("orders:")).isNull();
+    assertThat(context.stripPrefix("users_audit:")).isNull();
+    assertThatThrownBy(() -> context.stripPrefix("   ")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> context.stripPrefix(null)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void prewarmWithHardTtlOnly_shouldInheritGlobalDefaultSoftTtl() {
+    properties.setSoftTtlMs(15_000L);
+    WarmScheduler scheduler = mock(WarmScheduler.class);
+    when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
+      WarmOutcome.STORED.stage()
+    );
+    HotKeyContext context = context(scheduler);
+
+    assertThat(context.prewarm(LOADER, Duration.ofMinutes(1)).toCompletableFuture().join()).isEqualTo(
+      WarmOutcome.STORED
+    );
+    assertThat(
+      context
+        .prewarm(() -> "v", Duration.ofMinutes(2))
+        .toCompletableFuture()
+        .join()
+    ).isEqualTo(WarmOutcome.STORED);
+    assertThat(context.prewarm(LOADER, Duration.ofMinutes(1), null).toCompletableFuture().join()).isEqualTo(
+      WarmOutcome.STORED
+    );
+
+    verify(cache).warmAsync(KEY, LOADER, 60_000L, 15_000L);
+    verify(cache).warmAsync(eq(KEY), any(CacheLoader.class), eq(120_000L), eq(15_000L));
+    verify(cache).warmAsync(KEY, LOADER, 60_000L, 0L);
+    assertThatThrownBy(() -> context.prewarm(LOADER, Duration.ZERO))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("hardTtl");
   }
 
   @Test

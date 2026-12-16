@@ -91,7 +91,7 @@ public record KeyPolicyView(
    * @return the loader-less projection
    * @throws NullPointerException when {@code policy} is {@code null}
    */
-  public static KeyPolicyView of(ResolvedKeyPolicy policy, boolean warmEnabled) {
+  static KeyPolicyView of(ResolvedKeyPolicy policy, boolean warmEnabled) {
     Objects.requireNonNull(policy, "policy");
     return new KeyPolicyView(
       policy.ttl(),

@@ -88,7 +88,7 @@ class TransportRoundTripTest {
     WireFrame delivered = poll(received);
     assertThat(delivered.tag()).isEqualTo(WireFrame.TAG_DECISION);
     assertThat(delivered.bytes()).isEqualTo(decision.bytes());
-    assertThat(WireCodec.decodeDecision(delivered, app -> true).cacheKey()).isEqualTo("user:42");
+    assertThat(WireCodec.decodeDecision(delivered, app -> true).key()).isEqualTo("user:42");
   }
 
   @Test

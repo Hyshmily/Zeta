@@ -25,8 +25,10 @@ import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -280,10 +282,45 @@ class CachePlanTest {
   }
 
   @Test
-  @DisplayName("eachKey accepts 1024 distinct keys followed by a duplicate or null")
-  void eachKeyLimitCountsDistinctKeys() {
+  @DisplayName("a dynamic Duration SpEL expression evaluates to milliseconds for read and write policies")
+  void dynamicDurationExpressionEvaluates() {
     Method method = method("oneArg", String.class);
-    Operation operation = eachKeyOperation(method);
+    CachePlan.Ttl dynamicHard = ttl("hardTtl", "#p0", method, false);
+    CachePlan.Ttl dynamicSoft = ttl("softTtl", "T(java.time.Duration).ofSeconds(5)", method, true);
+    ZetaEvaluationContext context = ZetaEvaluationContext.create(
+      null,
+      Fixture.class,
+      method,
+      new Object[] { Duration.ofMinutes(2) },
+      bindings(method),
+      SUPPORT,
+      false
+    );
+
+    assertThat(dynamicHard.evaluate(context)).isEqualTo(120_000L);
+    assertThat(dynamicSoft.evaluate(null)).isEqualTo(5_000L);
+
+    CachePlan.Write write = CachePlan.Write.of(
+      method,
+      bindings(method),
+      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method)),
+      CompiledExpression.ABSENT,
+      CompiledExpression.ABSENT,
+      dynamicHard,
+      dynamicSoft,
+      true,
+      null,
+      List.of(),
+      false
+    );
+    assertThat(write.policy(context)).isEqualTo(new PutPolicy(120_000L, 5_000L, true));
+  }
+
+  @Test
+  @DisplayName("keys accepts 1024 distinct keys followed by a duplicate or null")
+  void keysLimitCountsDistinctKeys() {
+    Method method = method("oneArg", String.class);
+    Operation operation = keysOperation(method);
     List<Long> ids = new ArrayList<>();
     for (long i = 0; i < 1024; i++) {
       ids.add(i);
@@ -295,10 +332,10 @@ class CachePlanTest {
   }
 
   @Test
-  @DisplayName("eachKey rejects 1025 distinct keys")
-  void eachKeyRejectsTheNextDistinctKey() {
+  @DisplayName("keys rejects 1025 distinct keys")
+  void keysRejectsTheNextDistinctKey() {
     Method method = method("oneArg", String.class);
-    Operation operation = eachKeyOperation(method);
+    Operation operation = keysOperation(method);
     List<Long> ids = new ArrayList<>();
     for (long i = 0; i <= 1024; i++) {
       ids.add(i);
@@ -329,7 +366,7 @@ class CachePlanTest {
       new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
       CompiledExpression.ABSENT
     );
-    Operation conditioned = Operation.eachKey(
+    Operation conditioned = Operation.keys(
       compiled("#p0", method),
       0,
       new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
@@ -346,8 +383,8 @@ class CachePlanTest {
       .isEqualTo(Phase.AFTER_BODY);
   }
 
-  private static Operation eachKeyOperation(Method method) {
-    return Operation.eachKey(
+  private static Operation keysOperation(Method method) {
+    return Operation.keys(
       compiled("#p0", method),
       0,
       new InvalidatePolicy(InvalidatePolicy.Scope.LOCAL, false),

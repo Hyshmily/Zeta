@@ -33,6 +33,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.WarmRegistry;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -394,10 +395,10 @@ class DefaultBackgroundRefresherTest {
   @Test
   void triggerBackgroundRefreshBatch_isolatesShardFailuresAndClosesRetryWindows() {
     ZetaProperties properties = new ZetaProperties();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
     DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*").disableWarm().register();
-    warm.pattern("orders:*").disableWarm().register();
+    warm.pattern("users:*", WarmRegistry.KeyRegistration::disableWarm);
+    warm.pattern("orders:*", WarmRegistry.KeyRegistration::disableWarm);
     policies.validateAndFreeze();
     CircuitBreakerRegistry sharded = new CircuitBreakerRegistry(properties.getCircuitBreaker(), 100, policies);
     DefaultBackgroundRefresher shardedRefresher = new DefaultBackgroundRefresher(

@@ -25,7 +25,7 @@ import java.util.Objects;
  * <p><b>Two shapes, one syntax.</b> {@code "users:*"} means {@code key.startsWith("users:")}, and
  * {@code "home_banner"} means {@code key.equals("home_banner")}. The trailing-star form exists so a
  * YAML override ({@code zeta.local.warm.overrides}) and a programmatic registration
- * ({@link WarmRegistry#pattern(String)}) spell one rule the same way, and so a reader can tell
+ * ({@link WarmRegistry#pattern(String, java.util.function.Consumer)}) spell one rule the same way, and so a reader can tell
  * "this rule covers a family" from "this rule covers one key" without consulting the matcher.
  *
  * <p><b>Three refusals, all at parse time.</b> A middle wildcard ({@code "users:*:profile"}) and a

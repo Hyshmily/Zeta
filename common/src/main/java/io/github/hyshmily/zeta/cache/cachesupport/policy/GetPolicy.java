@@ -27,10 +27,11 @@ import org.jspecify.annotations.Nullable;
  * Immutable per-invocation read options: pure data carrying the resolved
  * storage-side decisions for a single cache <em>read</em> operation.
  *
- * <p>One of three closed option records: each record carries exactly the knobs
+ * <p>One of four closed option records: each record carries exactly the knobs
  * its call family honors, so passing a read knob to a write is a compile error
  * instead of a silent no-op. The write side is {@link PutPolicy}, the
- * invalidation side {@link InvalidatePolicy}.
+ * invalidation side {@link InvalidatePolicy}, and the refresh side
+ * {@link RefreshPolicy}.
  *
  * <p><b>Copy setters are named {@code with*}, never {@code set*}.</b> Every knob is replaced by
  * returning a new instance and leaving the receiver unchanged, so a prebuilt policy stays safe to
@@ -84,8 +85,7 @@ import org.jspecify.annotations.Nullable;
  *                      default, {@code -1} = disabled); evaluated at most once per cache call
  * @param stalePolicy   what to do when the cached entry is soft-expired (stale); never
  *                      {@code null} — the canonical constructor and {@link #withStalePolicy}
- *                      reject {@code null}, while {@link #create} defaults {@code null} to
- *                      {@link StalePolicy#SOFT_REFRESH}
+ *                      reject {@code null}
  * @param report           whether to allow reporting this access to the Worker for hot-key
  *                         detection
  * @param callerRunsLoader whether the loader must execute on the calling thread while
@@ -186,54 +186,6 @@ public record GetPolicy(
     if (hardTtlMs == null) hardTtlMs = ZERO;
     if (softTtlMs == null) softTtlMs = ZERO;
     Objects.requireNonNull(stalePolicy, "stalePolicy must not be null; use StalePolicy.SOFT_REFRESH");
-  }
-
-  /**
-   * Builds full options from static TTL values and all explicit
-   * cache-control knobs.
-   *
-   * @param hardTtlMs     hard TTL override ({@code 0} = configured default;
-   *                      {@link Long#MAX_VALUE} for permanent entry)
-   * @param softTtlMs     soft TTL override ({@code 0} = configured default, {@code -1} = disabled)
-   * @param reportEnabled whether to allow reporting this access to the Worker
-   * @param stalePolicy   what to do on soft-expire (stale) entries, or {@code null} to take
-   *                      {@link StalePolicy#SOFT_REFRESH}
-   * @return a new options instance
-   */
-  public static GetPolicy create(
-    long hardTtlMs,
-    long softTtlMs,
-    boolean reportEnabled,
-    @Nullable StalePolicy stalePolicy
-  ) {
-    return create(hardTtlMs, softTtlMs, reportEnabled, stalePolicy, false);
-  }
-
-  /**
-   * Builds full options from static TTL values, with an explicit loader-thread requirement.
-   *
-   * @param hardTtlMs        hard TTL override ({@code 0} = configured default)
-   * @param softTtlMs        soft TTL override ({@code 0} = configured default, {@code -1} = disabled)
-   * @param reportEnabled    whether to allow reporting this access to the Worker
-   * @param stalePolicy      what to do on soft-expire (stale) entries, or {@code null} for
-   *                         {@link StalePolicy#SOFT_REFRESH}
-   * @param callerRunsLoader whether the loader must execute on the calling thread
-   * @return a new options instance
-   */
-  public static GetPolicy create(
-    long hardTtlMs,
-    long softTtlMs,
-    boolean reportEnabled,
-    @Nullable StalePolicy stalePolicy,
-    boolean callerRunsLoader
-  ) {
-    StalePolicy resolved = stalePolicy != null ? stalePolicy : StalePolicy.SOFT_REFRESH;
-    if (
-      hardTtlMs == 0L && softTtlMs == 0L && reportEnabled && resolved == StalePolicy.SOFT_REFRESH && !callerRunsLoader
-    ) {
-      return DEFAULTS;
-    }
-    return new GetPolicy(ttlSupplier(hardTtlMs), softTtlSupplier(softTtlMs), resolved, reportEnabled, callerRunsLoader);
   }
 
   /**

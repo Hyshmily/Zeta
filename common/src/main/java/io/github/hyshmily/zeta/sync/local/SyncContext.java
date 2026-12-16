@@ -305,7 +305,7 @@ public class SyncContext {
         return;
       }
       case INVALIDATE_LOCAL -> {
-        degradeToInvalidate(event, key, version, DegradeReason.DEGRADED_TO_INVALIDATE, coveredVersion == 0L);
+        degradeToInvalidate(event, key, version, DegradeReason.POLICY_INVALIDATED, coveredVersion == 0L);
         return;
       }
       case PROCEED -> {
@@ -315,7 +315,7 @@ public class SyncContext {
 
     ResolvedKeyPolicy resolvedPolicy = policies.resolve(key);
     if (!EntryView.isLive(current) && !canColdRefresh(resolvedPolicy, key)) {
-      degradeToInvalidate(event, key, version, DegradeReason.ABSENT_NOT_PREWARMABLE, coveredVersion == 0L);
+      degradeToInvalidate(event, key, version, DegradeReason.NOT_PREWARMABLE, coveredVersion == 0L);
       return;
     }
 
@@ -395,7 +395,7 @@ public class SyncContext {
       // The resident expired or was evicted while the loader ran. The gate that admitted this task
       // at enqueue time must hold again at the moment of the write, or a warm-disabled family
       // receives the cold entry a peer REFRESH must never create.
-      return degradeOrYieldIfSuperseded(task, DegradeReason.ABSENT_NOT_PREWARMABLE, coveredVersion, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.NOT_PREWARMABLE, coveredVersion, slot);
     }
 
     long[] rejectedCovered = { 0L };
@@ -418,7 +418,7 @@ public class SyncContext {
       return rejectOrYieldIfSuperseded(event, key, version, SkipReason.POLICY_REJECTED, coveredVersion, slot);
     }
     if (action instanceof ValueAction.Invalidate) {
-      return degradeOrYieldIfSuperseded(task, DegradeReason.DEGRADED_TO_INVALIDATE, coveredVersion, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.POLICY_INVALIDATED, coveredVersion, slot);
     }
 
     // ValueAction is sealed to Skip, Invalidate and Apply, so this is the apply case.
@@ -426,7 +426,7 @@ public class SyncContext {
     // Skip redundant loader admission on an unchanged REFRESH value (already admitted by the
     // refresh task before it resolved the value).
     if (resolved != value && !admitsValue(task.loader(), key, resolved)) {
-      return degradeOrYieldIfSuperseded(task, DegradeReason.VALUE_DECLINED_BY_LOADER, coveredVersion, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.DECLINED, coveredVersion, slot);
     }
 
     WriteResult write = writePeerValue(key, version, resolved, task.resolvedPolicy());
@@ -442,7 +442,7 @@ public class SyncContext {
       SkipReason refusal = Objects.requireNonNull(write.refusal(), "a refused write names its skip reason");
       return settleStaleValue(event, key, version, refusal, coveredVersion, slot);
     }
-    fireAfterValueApplied(event, write.current());
+    fireAfterRefresh(event, write.current());
     return version;
   }
 
@@ -574,7 +574,7 @@ public class SyncContext {
       refreshExecutor.execute(() -> drainAsyncRefresh(task, slot));
     } catch (RuntimeException | Error failure) {
       boolean rejected = failure instanceof RejectedExecutionException;
-      degradeSlot(task.key(), slot, task, 0L, rejected ? DegradeReason.REFRESH_REJECTED : DegradeReason.REFRESH_FAILED);
+      degradeSlot(task.key(), slot, task, 0L, rejected ? DegradeReason.SATURATED : DegradeReason.FAILED);
       if (!rejected) {
         throw failure;
       }
@@ -656,7 +656,7 @@ public class SyncContext {
             log.warn("Async refresh failed: key={}", task.key(), e);
             satisfiedUpTo = degradeToInvalidate(
               task,
-              DegradeReason.REFRESH_FAILED,
+              DegradeReason.FAILED,
               effectiveCovered(activeCovered, slot) == 0L
             );
           }
@@ -677,12 +677,12 @@ public class SyncContext {
         return;
       }
       // The worker was interrupted with a task still in hand: settle it without another load.
-      degradeSlot(first.key(), slot, current, activeCovered, DegradeReason.REFRESH_FAILED);
+      degradeSlot(first.key(), slot, current, activeCovered, DegradeReason.FAILED);
       current = null;
       completedNormally = true;
     } finally {
       if (!completedNormally) {
-        degradeSlot(first.key(), slot, current, activeCovered, DegradeReason.REFRESH_FAILED);
+        degradeSlot(first.key(), slot, current, activeCovered, DegradeReason.FAILED);
       }
     }
   }
@@ -711,7 +711,7 @@ public class SyncContext {
     if (!EntryView.isLive(preLoad) && !canColdRefresh(task.resolvedPolicy(), task.key())) {
       // The entry may have expired or been evicted while this task waited in the refresh queue, so
       // the cold-load policy is re-checked here instead of only at apply time.
-      return degradeOrYieldIfSuperseded(task, DegradeReason.ABSENT_NOT_PREWARMABLE, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.NOT_PREWARMABLE, activeCovered, slot);
     }
 
     Object loaded;
@@ -728,11 +728,7 @@ public class SyncContext {
         return 0L;
       }
       DegradeReason reason = reloadFailureReason(e);
-      if (
-        reason == DegradeReason.REFRESH_REJECTED ||
-        reason == DegradeReason.REFRESH_SUPPRESSED_BREAKER ||
-        isInterruptFailure(e)
-      ) {
+      if (reason == DegradeReason.SATURATED || reason == DegradeReason.BREAKER_OPEN || isInterruptFailure(e)) {
         // Refusals, denied breakers, and shutdown interrupts are expected edges without a source error.
         log.debug("refresh: skipped for key={} ({})", task.key(), reason);
       } else {
@@ -746,10 +742,10 @@ public class SyncContext {
       return 0L;
     }
     if (loaded == null) {
-      return degradeOrYieldIfSuperseded(task, DegradeReason.VALUE_NOT_FOUND, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.EMPTY, activeCovered, slot);
     }
     if (!admitsValue(task.loader(), task.key(), loaded)) {
-      return degradeOrYieldIfSuperseded(task, DegradeReason.VALUE_DECLINED_BY_LOADER, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.DECLINED, activeCovered, slot);
     }
     return finishValue(task, loaded, activeCovered, slot);
   }
@@ -764,15 +760,15 @@ public class SyncContext {
    */
   private static DegradeReason reloadFailureReason(RuntimeException failure) {
     if (failure instanceof RejectedExecutionException) {
-      return DegradeReason.REFRESH_REJECTED;
+      return DegradeReason.SATURATED;
     }
     if (failure instanceof BackgroundReloader.BreakerOpenException) {
-      return DegradeReason.REFRESH_SUPPRESSED_BREAKER;
+      return DegradeReason.BREAKER_OPEN;
     }
     if (failure instanceof BackgroundReloader.ReloadTimeoutException) {
-      return DegradeReason.REFRESH_TIMEOUT;
+      return DegradeReason.TIMEOUT;
     }
-    return DegradeReason.REFRESH_FAILED;
+    return DegradeReason.FAILED;
   }
 
   /**
@@ -839,7 +835,7 @@ public class SyncContext {
         // Peer broadcasts carry no TTL; an absent entry is created under the key's static contract
         // only when the cold gate admits the key.
         if (!coldAllowed) {
-          result[0] = WriteResult.degraded(DegradeReason.ABSENT_NOT_PREWARMABLE);
+          result[0] = WriteResult.degraded(DegradeReason.NOT_PREWARMABLE);
           return existing;
         }
         hardTtl = resolvedPolicy.ttl().hardTtlMs();
@@ -1358,7 +1354,7 @@ public class SyncContext {
     if (reportIfEvictSkipped(event, outcome)) {
       return version;
     }
-    fireAfterValueDegraded(
+    fireAfterRefreshDegraded(
       event,
       reason,
       outcome == EVICT_SOFT_EXPIRED ? DegradeEffect.SOFT_EXPIRED : DegradeEffect.REMOVED
@@ -1945,7 +1941,7 @@ public class SyncContext {
    * Reports a successfully applied peer value after the L1 write settles. The entry is snapshotted at
    * call time so hooks observe the value that was written, not a later concurrent mutation.
    */
-  private void fireAfterValueApplied(SyncEvent event, @Nullable CacheEntry entry) {
+  private void fireAfterRefresh(SyncEvent event, @Nullable CacheEntry entry) {
     if (hooks.isEmpty() || entry == null) {
       return;
     }
@@ -1953,7 +1949,7 @@ public class SyncContext {
       ttlPolicy.view(entry, TimeSource.monotonicMillis()),
       "a non-null entry yields a snapshot"
     );
-    fireHooks("afterValueApplied", eventKey(event), hook -> hook.afterValueApplied(event, view));
+    fireHooks("afterRefresh", eventKey(event), hook -> hook.afterRefresh(event, view));
   }
 
   /**
@@ -1984,11 +1980,11 @@ public class SyncContext {
    * Reports that a value event was downgraded to a versioned eviction. The reason is the original
    * refusal; a stale eviction is reported as a skip instead and does not reach this hook.
    */
-  private void fireAfterValueDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {
+  private void fireAfterRefreshDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {
     if (hooks.isEmpty()) {
       return;
     }
-    fireHooks("afterValueDegraded", eventKey(event), hook -> hook.afterValueDegraded(event, reason, effect));
+    fireHooks("afterRefreshDegraded", eventKey(event), hook -> hook.afterRefreshDegraded(event, reason, effect));
   }
 
   /**

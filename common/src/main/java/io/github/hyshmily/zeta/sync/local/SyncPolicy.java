@@ -42,7 +42,7 @@ import org.jspecify.annotations.Nullable;
  *       refresh executor, re-checks staleness and cold-refresh policy, and calls
  *       {@link #settle(Context, Object)} with the resolved value. Unresolvable loads (missing
  *       loader, breaker open, timeout, null result, or loader error) never reach {@code settle};
- *       they degrade to local invalidation and fire {@link SyncHook#afterValueDegraded}.</li>
+ *       they degrade to local invalidation and fire {@link SyncHook#afterRefreshDegraded}.</li>
  * </ol>
  *
  * <p><b>Registration &amp; example.</b> Expose a Spring {@code @Bean} implementing this interface
@@ -61,7 +61,7 @@ import org.jspecify.annotations.Nullable;
  *         return event.affectsPrefix("users:") ? Admission.PROCEED : Admission.SKIP;
  *       }
  *       // Avoid spending a source reload on peer REFRESH for cold keys; evict locally instead.
- *       if (event.isValue() && !context.isHot()) {
+ *       if (event.isRefresh() && !context.isHot()) {
  *         return Admission.INVALIDATE_LOCAL;
  *       }
  *       return Admission.PROCEED;
@@ -99,7 +99,7 @@ public interface SyncPolicy {
    *       for {@code INVALIDATE}, sweep for clears).</li>
    *   <li>{@link Admission#INVALIDATE_LOCAL} — on {@link SyncType#REFRESH}, skip the loader and
    *       invalidate locally at the event's version (reporting
-   *       {@link SyncHook.DegradeReason#DEGRADED_TO_INVALIDATE}); on {@link SyncType#INVALIDATE} or
+   *       {@link SyncHook.DegradeReason#POLICY_INVALIDATED}); on {@link SyncType#INVALIDATE} or
    *       a clear, treated as {@link Admission#PROCEED} because those operations already remove
    *       local entries.</li>
    *   <li>{@link Admission#SKIP} — leave the local entry untouched and report
@@ -155,7 +155,7 @@ public interface SyncPolicy {
      * Returns a read-only snapshot of the resident L1 entry for {@link SyncEvent#key()}, or
      * {@code null} when the key is absent or the event is a clear.
      *
-     * <p>The snapshot is advisory and may include a logically expired entry (check
+     * <p>The snapshot is advisory and may include a hard-expired entry (check
      * {@link #hasLiveEntry()} for servability); the framework re-checks every version and tombstone
      * guard atomically when applying the decision.
      *
@@ -168,7 +168,7 @@ public interface SyncPolicy {
      * Returns {@code true} when a live, servable entry is resident (present and not past its hard
      * TTL). Always {@code false} for clear events.
      *
-     * @return {@code true} when {@link #entry()} is non-null and not logically expired
+     * @return {@code true} when {@link #entry()} is non-null and not hard-expired
      */
     default boolean hasLiveEntry() {
       return EntryView.isLive(entry());
@@ -264,7 +264,7 @@ public interface SyncPolicy {
 
     /**
      * Discard the resolved value and apply a versioned local invalidation instead (reporting
-     * {@link SyncHook.DegradeReason#DEGRADED_TO_INVALIDATE}). Use the singleton
+     * {@link SyncHook.DegradeReason#POLICY_INVALIDATED}). Use the singleton
      * {@link #INVALIDATE}.
      */
     final class Invalidate implements ValueAction {

@@ -120,6 +120,34 @@ class BatchLoadAdmissionTest {
     }
   }
 
+  @Test
+  @DisplayName("BatchCacheLoader.admitting(Function, Predicate) admits only non-null predicate-passing values")
+  void valueOnlyBatchAdmittingSkipsNullAndDeclinedValuesInGetAll() {
+    try (StampTestSupport support = new StampTestSupport(null)) {
+      BatchCacheLoader<String, String> loader = BatchCacheLoader.admitting(
+        keys -> {
+          Map<String, String> out = new LinkedHashMap<>();
+          out.put("admit", "ok-1");
+          out.put("decline", "skip-2");
+          out.put("missing", null);
+          return out;
+        },
+        value -> value.startsWith("ok-")
+      );
+
+      Map<String, String> result = support.cache.getAll(
+        List.of("admit", "decline", "missing"),
+        loader,
+        GetPolicy.defaults()
+      );
+
+      assertThat(result).containsExactlyInAnyOrderEntriesOf(Map.of("admit", "ok-1", "decline", "skip-2"));
+      assertThat(support.cache.<String>peek("admit")).isEqualTo("ok-1");
+      assertThat(support.cache.<String>peek("decline")).isNull();
+      assertThat(support.cache.<String>peek("missing")).isNull();
+    }
+  }
+
   /** A batch loader that records each loadBatch / reloadBatch call and admits per test. */
   private static final class RecordingBatchLoader implements BatchCacheLoader<String, String> {
 

@@ -21,9 +21,8 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.util.Internal;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -37,9 +36,6 @@ import org.jspecify.annotations.Nullable;
 public final class DefaultWarmRegistry implements WarmRegistry {
 
   private final KeyPolicyRegistry policies;
-
-  /** Builders created and not yet published; startup-only, single-threaded by contract. */
-  private final List<Registration> pending = new ArrayList<>();
 
   private DefaultWarmRegistry(KeyPolicyRegistry policies) {
     this.policies = policies;
@@ -55,34 +51,16 @@ public final class DefaultWarmRegistry implements WarmRegistry {
     return new DefaultWarmRegistry(policies);
   }
 
-  /**
-   * Rejects every builder that was created and never published. Called once after all configurers
-   * ran and before the policy registry freezes, so a forgotten {@link KeyRegistration#register()}
-   * fails startup with the pattern instead of silently dropping the declaration.
-   *
-   * @throws IllegalStateException when a builder was never registered
-   */
-  public void assertFullyRegistered() {
-    if (pending.isEmpty()) {
-      return;
-    }
-    StringBuilder patterns = new StringBuilder();
-    for (Registration registration : pending) {
-      if (!patterns.isEmpty()) {
-        patterns.append(", ");
-      }
-      patterns.append('\'').append(CacheKeysPolicy.formatForLog(registration.pattern.raw())).append('\'');
-    }
-    throw new IllegalStateException(
-      "warm pattern declarations were never registered: " + patterns + "; call register() on each builder"
-    );
-  }
-
   @Override
-  public KeyRegistration pattern(String pattern) {
+  public void pattern(String pattern, Consumer<KeyRegistration> spec) {
+    Objects.requireNonNull(spec, "spec");
     Registration registration = new Registration(KeyPattern.parse(pattern));
-    pending.add(registration);
-    return registration;
+    try {
+      spec.accept(registration);
+    } finally {
+      registration.seal();
+    }
+    registration.publish();
   }
 
   @Override
@@ -96,8 +74,7 @@ public final class DefaultWarmRegistry implements WarmRegistry {
   /** One pattern's declaration: both triggers, the TTL vocabulary, one loader and one publication. */
   private final class Registration implements KeyRegistration {
 
-    /** The parsed pattern; visible to {@link #assertFullyRegistered()} for its message. */
-    final KeyPattern pattern;
+    private final KeyPattern pattern;
 
     /** The declared soft window ({@code 0} = inherit the global default, {@code -1} = disabled). */
     private long softTtlMs;
@@ -105,8 +82,8 @@ public final class DefaultWarmRegistry implements WarmRegistry {
     /** The declared static hard TTL in milliseconds ({@code 0} = undeclared). */
     private long hardTtlMs;
 
-    /** Set by {@link #register()}; a second publication is a caller error, not a no-op. */
-    private boolean registered;
+    /** Set once the configuring lambda exits; blocks escaped-builder mutations afterwards. */
+    private boolean sealed;
 
     private @Nullable HeatTrigger prewarm;
     private @Nullable HeatTrigger keepWarm;
@@ -120,14 +97,14 @@ public final class DefaultWarmRegistry implements WarmRegistry {
 
     @Override
     public KeyRegistration prewarm(HeatTrigger trigger) {
-      assertNotRegistered();
+      assertOpen();
       this.prewarm = Objects.requireNonNull(trigger, "trigger");
       return this;
     }
 
     @Override
     public KeyRegistration keepWarm(HeatTrigger trigger) {
-      assertNotRegistered();
+      assertOpen();
       this.keepWarm = Objects.requireNonNull(trigger, "trigger");
       return this;
     }
@@ -168,7 +145,7 @@ public final class DefaultWarmRegistry implements WarmRegistry {
      * @param softMs the declared soft window in the declaration vocabulary
      */
     private void declareTtl(long hardMs, long softMs) {
-      assertNotRegistered();
+      assertOpen();
       if (this.hardTtlMs != 0L) {
         throw new IllegalStateException(
           "pattern '" + displayPattern() + "' TTL is already declared; keep one declaration"
@@ -181,7 +158,7 @@ public final class DefaultWarmRegistry implements WarmRegistry {
     @Override
     @SuppressWarnings("unchecked")
     public KeyRegistration loader(CacheLoader<String, ?> loader) {
-      assertNotRegistered();
+      assertOpen();
       if (this.loader != null) {
         throw new IllegalStateException("pattern '" + displayPattern() + "' loader is already set");
       }
@@ -189,10 +166,47 @@ public final class DefaultWarmRegistry implements WarmRegistry {
       return this;
     }
 
-    private void assertNotRegistered() {
-      if (registered) {
+    @Override
+    @SuppressWarnings("unchecked")
+    public KeyRegistration suffixLoader(CacheLoader<String, ?> loader) {
+      assertOpen();
+      if (!pattern.prefix()) {
         throw new IllegalStateException(
-          "pattern '" + displayPattern() + "' is already registered; one builder publishes exactly once"
+          "pattern '" + displayPattern() + "' is an exact key, not a prefix pattern; use loader(...) instead"
+        );
+      }
+      if (this.loader != null) {
+        throw new IllegalStateException("pattern '" + displayPattern() + "' loader is already set");
+      }
+      CacheLoader<String, Object> delegate = (CacheLoader<String, Object>) Objects.requireNonNull(loader, "loader");
+      int prefixLength = pattern.literal().length();
+      this.loader = new CacheLoader<>() {
+        @Override
+        public @Nullable Object load(String key) {
+          return delegate.load(key.substring(prefixLength));
+        }
+
+        @Override
+        public @Nullable Object reload(String key) {
+          return delegate.reload(key.substring(prefixLength));
+        }
+
+        @Override
+        public boolean isCacheable(String key, Object value) {
+          return delegate.isCacheable(key.substring(prefixLength), value);
+        }
+      };
+      return this;
+    }
+
+    void seal() {
+      sealed = true;
+    }
+
+    private void assertOpen() {
+      if (sealed) {
+        throw new IllegalStateException(
+          "pattern '" + displayPattern() + "' registration scope is closed; configure it inside pattern(pattern, spec)"
         );
       }
     }
@@ -205,12 +219,9 @@ public final class DefaultWarmRegistry implements WarmRegistry {
      * Publish this declaration. A builder must declare a loader, a trigger or a TTL; the pattern is
      * handed to the registry exactly as written.
      *
-     * @throws IllegalStateException when the builder declares none of a loader, a trigger and a TTL,
-     *                               or when it was already published
+     * @throws IllegalStateException when the builder declares none of a loader, a trigger and a TTL
      */
-    @Override
-    public void register() {
-      assertNotRegistered();
+    void publish() {
       if (loader == null && prewarm == null && keepWarm == null && hardTtlMs == 0L) {
         throw new IllegalStateException("pattern '" + displayPattern() + "' declares no loader, no trigger and no TTL");
       }
@@ -218,8 +229,6 @@ public final class DefaultWarmRegistry implements WarmRegistry {
       // publishes a concrete lifetime rather than the declaration vocabulary.
       TtlContract ttl = hardTtlMs == 0L ? null : policies.resolveDeclaredTtl(hardTtlMs, softTtlMs);
       policies.registerProgrammaticPattern(pattern, prewarm, keepWarm, loader, ttl);
-      pending.remove(this);
-      registered = true;
     }
   }
 }

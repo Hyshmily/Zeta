@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.cache.cachesupport.loader;
 
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
+import io.github.hyshmily.zeta.util.Internal;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -29,6 +30,7 @@ import org.jspecify.annotations.Nullable;
  * @param status the outcome classification (never {@code null})
  * @param cause  the reader failure; non-null iff {@code status == FAILED}
  */
+@Internal
 public record LoaderOutcome<T>(@Nullable T value, LoadStatus status, @Nullable Throwable cause) {
   /** The shared no-data outcome: no value, no cause, one instance per JVM. */
   private static final LoaderOutcome<?> SOURCE_EMPTY = new LoaderOutcome<>(null, LoadStatus.SOURCE_EMPTY, null);

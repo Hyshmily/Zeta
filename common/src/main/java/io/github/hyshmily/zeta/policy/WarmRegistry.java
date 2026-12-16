@@ -17,6 +17,9 @@ package io.github.hyshmily.zeta.policy;
 
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import java.time.Duration;
+import java.util.Objects;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -31,42 +34,45 @@ import org.jspecify.annotations.Nullable;
  * {@code "users:admin"}) inherits any undeclared loader, TTL or trigger from its nearest wider
  * prefix ({@code "users:*"}), and falls back to global {@code zeta.local.*} defaults otherwise.
  *
- * <p><b>The loader receives the business key verbatim.</b> A loader bound to {@code "users:*"} is
- * handed {@code "users:42"} exactly as written, with no envelope or decoding layer. Every builder
- * returned by {@link #pattern(String)} must finish with {@link KeyRegistration#register()}; an
- * unregistered builder fails startup instead of silently dropping the rule.
+ * <p><b>The loader receives the business key verbatim (or its suffix).</b> A
+ * {@link KeyRegistration#loader(CacheLoader)} bound to {@code "users:*"} is handed {@code "users:42"}
+ * exactly as written, with no envelope or decoding layer; use
+ * {@link KeyRegistration#suffixLoader(CacheLoader)} on a prefix pattern when the loader only needs
+ * the suffix after the prefix ({@code "42"}). Every declaration runs inside
+ * {@link #pattern(String, Consumer)} and publishes automatically when the lambda returns.
  *
  * <pre>{@code
- * registry.pattern("users:*")
+ * registry.pattern("users:*", rule -> rule
  *   .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1)) // hard=5m, soft=1m
  *   .warm(HeatTrigger.ANY)
- *   .loader(key -> userRepo.findById(key.substring("users:".length())))
- *   .register();
+ *   .suffixLoader(userId -> userRepo.findById(userId)));
  *
- * registry.pattern("users:vip:*")
- *   .ttl(Duration.ofMinutes(30), null) // hard=30m, soft disabled; inherits loader & triggers
- *   .register();
+ * registry.pattern("users:vip:*", rule -> rule
+ *   .ttl(Duration.ofMinutes(30), null)); // hard=30m, soft disabled; inherits loader & triggers
  *
- * registry.pattern("home_banner")
+ * registry.pattern("home_banner", rule -> rule
  *   .ttlPermanent(Duration.ofSeconds(30))
  *   .prewarm(HeatTrigger.CLUSTER)
  *   .keepWarm(HeatTrigger.LOCAL)
- *   .loader(CacheLoader.admitting(ignored -> bannerRepo.load(), Banner::isPublished))
- *   .register();
+ *   .loader(CacheLoader.supplying(bannerRepo::load, Banner::isPublished)));
  *
  * registry.fallbackLoader(key -> genericRepo.load(key));
  * }</pre>
  */
 public interface WarmRegistry {
   /**
-   * Start declaring one key pattern. Call {@link KeyRegistration#register()} to publish the rule.
+   * Declare one key pattern. The {@code spec} callback configures a scoped {@link KeyRegistration}
+   * builder that publishes automatically when {@code spec} returns normally and seals immediately
+   * afterwards.
    *
    * @param pattern {@code "users:*"} for a prefix family, or an exact business key
-   * @return the self-typed builder for this declaration
+   * @param spec    configures the pattern's triggers, TTL contract, and/or loader (never {@code null})
+   * @throws NullPointerException     when {@code spec} is {@code null}
    * @throws IllegalArgumentException when {@code pattern} is blank, a bare {@code "*"}, or carries
    *                                  a {@code '*'} anywhere but its last character
+   * @throws IllegalStateException    when {@code spec} declares no loader, no trigger and no TTL
    */
-  KeyRegistration pattern(String pattern);
+  void pattern(String pattern, Consumer<KeyRegistration> spec);
 
   /**
    * Register a deployment-wide fallback loader for keys no pattern (or ancestor prefix) provides a
@@ -83,8 +89,9 @@ public interface WarmRegistry {
   void fallbackLoader(CacheLoader<String, ?> loader);
 
   /**
-   * Self-typed builder for one pattern's triggers, cold-path TTL contract and optional background
-   * loader. Setters may be chained in any order and must end with {@link #register()}.
+   * Scoped builder for one pattern's triggers, cold-path TTL contract and optional background
+   * loader. Setters may be chained in any order inside {@link #pattern(String, Consumer)} and are
+   * sealed once the callback returns.
    */
   interface KeyRegistration {
     /**
@@ -191,17 +198,36 @@ public interface WarmRegistry {
      * @param loader the background loader (never {@code null})
      * @return this builder
      * @throws NullPointerException  when {@code loader} is {@code null}
-     * @throws IllegalStateException when a loader is already set on this builder
+     * @throws IllegalStateException when a loader is already set on this builder or its scope is
+     *                               closed
      */
     KeyRegistration loader(CacheLoader<String, ?> loader);
 
     /**
-     * Publish the declaration to the registry. Every builder must be published exactly once; an
-     * unpublished builder fails startup.
+     * Bind a key-free background loader (such as a singleton or method reference), equivalent to
+     * {@code loader(CacheLoader.supplying(loader))}.
      *
-     * @throws IllegalStateException when the builder declares no loader, no trigger and no TTL, or
-     *                               when it was already published
+     * @param loader the background supplier (never {@code null})
+     * @return this builder
+     * @throws NullPointerException  when {@code loader} is {@code null}
+     * @throws IllegalStateException when a loader is already set on this builder or its scope is
+     *                               closed
      */
-    void register();
+    default KeyRegistration loader(Supplier<?> loader) {
+      return loader(CacheLoader.supplying(Objects.requireNonNull(loader, "loader")));
+    }
+
+    /**
+     * Bind a suffix-scoped background loader on a prefix pattern ({@code "users:*"}). The
+     * pattern's literal prefix (e.g. {@code "users:"}) is stripped before invoking {@code load},
+     * {@code reload}, and {@code isCacheable}.
+     *
+     * @param loader the background loader receiving the key suffix (never {@code null})
+     * @return this builder
+     * @throws NullPointerException  when {@code loader} is {@code null}
+     * @throws IllegalStateException when this pattern is an exact key, a loader is already set on
+     *                               this builder, or its scope is closed
+     */
+    KeyRegistration suffixLoader(CacheLoader<String, ?> loader);
   }
 }

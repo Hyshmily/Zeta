@@ -70,12 +70,12 @@ class MalformedMessageDroppedTest {
   private static WireFrame decisionFrame(WorkerDecision decision, String appName) {
     DecisionStamp stamp = decision.stamp();
     return WireCodec.encodeDecision(
-      decision.cacheKey(),
+      decision.key(),
       stamp.kind(),
-      stamp.decisionVersion(),
-      stamp.decisionEpoch(),
+      stamp.version(),
+      stamp.epoch(),
       decision.id(),
-      stamp.decisionNodeId(),
+      stamp.nodeId(),
       appName
     );
   }

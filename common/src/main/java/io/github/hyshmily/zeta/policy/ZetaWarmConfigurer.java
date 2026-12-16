@@ -31,18 +31,18 @@ package io.github.hyshmily.zeta.policy;
  * @Bean
  * ZetaWarmConfigurer warmConfigurer(UserRepository users, BannerRepository banners) {
  *   return registry -> {
- *     registry.pattern("users:*")
- *       .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
- *       .warm(HeatTrigger.ANY)
- *       .loader(key -> users.findById(key.substring("users:".length())))
- *       .register();
+ *     registry.pattern("users:*", rule ->
+ *       rule.ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+ *         .warm(HeatTrigger.ANY)
+ *         .loader(key -> users.findById(key.substring("users:".length())))
+ *     );
  *
- *     registry.pattern("home_banner")
- *       .ttlPermanent(Duration.ofSeconds(30))
- *       .prewarm(HeatTrigger.CLUSTER)
- *       .keepWarm(HeatTrigger.ANY)
- *       .loader(ignored -> banners.loadHomeBanner())
- *       .register();
+ *     registry.pattern("home_banner", rule ->
+ *       rule.ttlPermanent(Duration.ofSeconds(30))
+ *         .prewarm(HeatTrigger.CLUSTER)
+ *         .keepWarm(HeatTrigger.ANY)
+ *         .loader(ignored -> banners.loadHomeBanner())
+ *     );
  *   };
  * }
  * }</pre>

@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.counter;
 
 import io.github.hyshmily.zeta.util.CollectionSizing;
+import io.github.hyshmily.zeta.util.Internal;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -40,6 +41,7 @@ import java.util.Map;
  * @param totalSum sum of the positive counts in this window
  * @param windowMs measured monotonic accumulation window in milliseconds (positive)
  */
+@Internal
 public record TideSnapshot(String[] keys, long[] counts, int size, long totalSum, long windowMs) {
   private static final String[] EMPTY_KEYS = new String[0];
   private static final long[] EMPTY_COUNTS = new long[0];

@@ -65,12 +65,12 @@ class WorkerListenerSnapshotTest {
     handler = new HotKeyHandler() {
       @Override
       public void onHot(HotKeyContext context) {
-        events.add("hot:" + context.decision().cacheKey());
+        events.add("hot:" + context.decision().key());
       }
 
       @Override
       public void onCool(HotKeyContext context) {
-        events.add("cool:" + context.decision().cacheKey());
+        events.add("cool:" + context.decision().key());
       }
     };
     contexts = (decision, newlyHot, lease, endedLease, endReason, fromSnapshot) ->
@@ -282,7 +282,7 @@ class WorkerListenerSnapshotTest {
    */
   private void seededLease(String key) {
     listener.onFrame(WireCodec.encodeDecision(key, DecisionKind.HOT, 1L, EPOCH, 1L, NODE, APP));
-    await(() -> heat.isClusterHot(key));
+    await(() -> heat.isClusterHot(key) && events.contains("hot:" + key));
     events.clear();
   }
 
@@ -312,7 +312,7 @@ class WorkerListenerSnapshotTest {
           case "decision" -> decision;
           case "newlyHot" -> newlyHot;
           case "fromSnapshot" -> fromSnapshot;
-          case "toString" -> "HotKeyContext[" + decision.cacheKey() + "]";
+          case "toString" -> "HotKeyContext[" + decision.key() + "]";
           case "hashCode" -> System.identityHashCode(proxy);
           case "equals" -> proxy == args[0];
           default -> defaultValue(method.getReturnType());

@@ -191,11 +191,11 @@ zeta:
 | -------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `zeta.local.in-flight-max-size`        | `50000`     | `>= 1`。SingleFlight 并发去重表容量上限。                                                                                                                                                                                                                                                                                                                                            |
 | `zeta.local.in-flight-ttl-seconds`     | `5`         | `>= 1`。去重条目保留时长，建议高于下游最慢数据源响应时间；实际生效值取 `max(in-flight-ttl-seconds, timeout + 1)`。                                                                                                                                                                                                                                                                   |
-| `zeta.local.in-flight-timeout-seconds` | `3`         | `>= 1`。单次加载执行超时（秒）。超时标记为 `SUPPRESSED_TIMEOUT`：有未硬过期旧值时降级返回，否则抛出 `ZetaSuppressedException`。                                                                                                                                                                                                                                                      |
+| `zeta.local.in-flight-timeout-seconds` | `3`         | `>= 1`。单次加载执行超时（秒）。超时时优先降级返回未硬过期的旧值，否则抛出 `ZetaSuppressedException`（`Reason.TIMEOUT`）。                                                                                                                                                                                                                                                           |
 | `zeta.local.executor-core-pool-size`   | `8`         | `>= 1`。刷新扇出池及两个专用池的默认核心线程数。                                                                                                                                                                                                                                                                                                                                     |
 | `zeta.local.executor-max-pool-size`    | `32`        | 必须 `>= executor-core-pool-size`。默认最大线程数。                                                                                                                                                                                                                                                                                                                                  |
 | `zeta.local.executor-queue-capacity`   | `2000`      | `>= 1`。默认队列容量。                                                                                                                                                                                                                                                                                                                                                               |
-| `zeta.local.executor-rejection`        | `abort`     | `abort`（抛出拒绝异常）或 `caller-runs`（由提交线程执行）。**仅作用于刷新扇出池**；加载池与发送池固定为 `abort`，加载池拒收时按 `SUPPRESSED_EXECUTOR` 降级返回旧值或抛出 `ZetaSuppressedException`。                                                                                                                                                                                 |
+| `zeta.local.executor-rejection`        | `abort`     | `abort`（抛出拒绝异常）或 `caller-runs`（由提交线程执行）。**仅作用于刷新扇出池**；加载池与发送池固定为 `abort`，加载池拒收时优先降级返回未硬过期的旧值，否则抛出 `ZetaSuppressedException`（`Reason.EXECUTOR_SATURATED`）。                                                                                                                                                         |
 | `zeta.local.load-executor-*`           | `0`（继承） | `core-pool-size` / `max-pool-size` / `queue-capacity`。独立调整慢数据源加载池，不影响广播发送；`load-executor-queue-capacity` 同时由 `peerRefreshExecutor` 继承，且 `load-executor-max-pool-size` 用于派生并上限钳制 `effectiveRefreshMaxPools()`；有效 `max` 须 `>=` 有效 `core`。                                                                                                  |
 | `zeta.local.send-executor-*`           | `0`（继承） | `core-pool-size` / `max-pool-size` / `queue-capacity`。广播发送专用池覆盖参数；有效 `max` 须 `>=` 有效 `core`。                                                                                                                                                                                                                                                                      |
 | `zeta.local.refresh-max-pools`         | `0`（自动） | `>= 0`。后台重载最大并发数：同时作为 `DefaultBackgroundRefresher` 的共享并发信号量（覆盖软过期后台刷新、主动刷新及预热许可）以及 `peerRefreshExecutor` 的核心/最大线程数。`0` 取有效加载池最大线程数的一半（至少为 1）；超出加载池上限时自动收敛，防止后台刷新饿死前台读未命中。                                                                                                     |
@@ -205,7 +205,7 @@ zeta:
 
 ## 5. 熔断保护（Circuit Breaker）
 
-熔断器挂在 `SingleFlight` 回源路径上，按该 Key 命中的模式独立分片统计与熔断（分片取精确模式，其次最长匹配前缀，均未命中则落共享 `_default` 桶），防止单个下游数据源故障拖垮全局。分片熔断打开后，新的回源请求会直接被抑制（记为 `SUPPRESSED_BREAKER`）：读路径优先返回仍在硬有效期内的陈旧条目；无可用旧值时直接抛出 `ZetaSuppressedException`，不伪装成缓存未命中。
+熔断器挂在 `SingleFlight` 回源路径上，按该 Key 命中的模式独立分片统计与熔断（分片取精确模式，其次最长匹配前缀，均未命中则落共享 `_default` 桶），防止单个下游数据源故障拖垮全局。分片熔断打开后，新的回源请求会直接被抑制：读路径优先返回仍在硬有效期内的陈旧条目；无可用旧值时直接抛出 `ZetaSuppressedException`（`Reason.BREAKER_OPEN`），不伪装成缓存未命中。
 
 开启熔断会改变读路径的失败语义，因此**默认关闭**，建议在下游易发生超时雪崩时按需启用。
 
@@ -392,11 +392,11 @@ zeta:
 
 ## 9. 多节点缓存同步
 
-开启 `zeta.sync.enabled` 后，`put(..., PutPolicy.synced())`、`refresh(..., sync = true)`、`invalidate` 与 `clearAll` 会向同 `app-name` 的其余实例广播 `INVALIDATE` 或 `REFRESH` 帧。
+开启 `zeta.sync.enabled` 后，`put(..., PutPolicy.synced())`、`refresh(..., RefreshPolicy.synced())`、`invalidate`、`invalidateAll`、`clearPrefix` 与 `clearAll` 会向同 `app-name` 的其余实例广播 `INVALIDATE` 或 `REFRESH` 帧。
 
 - **无载荷同步，兼容永久 TTL**：同步帧只带版本号、不携带业务值——同步写仅通知对端按版本删除旧副本，因此**永久硬 TTL（`Long.MAX_VALUE`）与同步写完全兼容**；`refresh` 则通知对端用自身 Loader 回源更新。
 - **缺值 `REFRESH` 规则**：若对端本地原本没有该条目，仅当全局总开关 `zeta.local.warm.enabled=true` 开启、本对端自身热度满足该 Key 模式的 `prewarm` 触发源且具备可用 Loader 时才会冷加载（按模式解析出的 TTL 契约写入，未显式声明时继承父前缀或全局 `zeta.local.hard-ttl-ms` / `soft-ttl-ms` 默认值）；否则自动降级为带版本的 `INVALIDATE`。已有驻留条目则直接继承原有 TTL 策略完成刷新。
-- **默认本地生效**：`refresh(key)` / `refresh(key, loader)` 与 `refreshAll(...)` 默认只更新本节点，显式传入 `sync = true` 才会广播。
+- **默认本地生效**：`refresh(key)` / `refresh(key, loader)` 与 `refreshAll(...)` 默认只更新本节点（`RefreshPolicy.defaults()`），显式传入 `RefreshPolicy.synced()`（或 `syncedImmediate()`）才会广播。
 
 ```yaml
 zeta:

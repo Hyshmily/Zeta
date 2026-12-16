@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import java.util.Objects;
+import org.jspecify.annotations.Nullable;
 
 /**
  * One Worker HOT/COOL lifecycle decision for a single flat business cache key.
@@ -38,28 +39,28 @@ import java.util.Objects;
  * public void onHotSkipped(WorkerDecision decision, DecisionSkipReason reason) {
  *   if (decision.inPrefix("users:")) {
  *     log.debug("Skipped {} for key={} (v={}, reason={})",
- *       decision.kind(), decision.cacheKey(), decision.stamp().decisionVersion(), reason);
+ *       decision.kind(), decision.key(), decision.stamp().version(), reason);
  *   }
  * }
  * }</pre>
  *
- * @param id       time-sortable message trace identifier (originating Worker wall-clock ms, or
- *                 {@code 0L} when omitted)
- * @param cacheKey the affected business key; must not be {@code null} or blank
- * @param stamp    the Worker decision stamp (version, node id, epoch, and {@link DecisionKind});
- *                 must not be {@code null}
+ * @param id    time-sortable message trace identifier (originating Worker wall-clock ms, or
+ *              {@code 0L} when omitted)
+ * @param key   the affected business key; must not be {@code null} or blank
+ * @param stamp the Worker decision stamp (version, node id, epoch, and {@link DecisionKind});
+ *              must not be {@code null}
  */
-public record WorkerDecision(long id, String cacheKey, DecisionStamp stamp) {
+public record WorkerDecision(long id, String key, DecisionStamp stamp) {
   /**
-   * Validates that {@code cacheKey} is non-null/non-blank and {@code stamp} is non-null.
+   * Validates that {@code key} is non-null/non-blank and {@code stamp} is non-null.
    *
-   * @throws NullPointerException     when {@code cacheKey} or {@code stamp} is {@code null}
-   * @throws IllegalArgumentException when {@code cacheKey} is blank
+   * @throws NullPointerException     when {@code key} or {@code stamp} is {@code null}
+   * @throws IllegalArgumentException when {@code key} is blank
    */
   public WorkerDecision {
-    Objects.requireNonNull(cacheKey, "cacheKey must not be null");
-    if (cacheKey.isBlank()) {
-      throw new IllegalArgumentException("cacheKey must not be blank");
+    Objects.requireNonNull(key, "key must not be null");
+    if (key.isBlank()) {
+      throw new IllegalArgumentException("key must not be blank");
     }
     Objects.requireNonNull(stamp, "stamp must not be null");
   }
@@ -74,6 +75,11 @@ public record WorkerDecision(long id, String cacheKey, DecisionStamp stamp) {
     return stamp.isHot();
   }
 
+  /** Returns {@code true} if this decision revokes a HOT lease. */
+  public boolean isCool() {
+    return stamp.isCool();
+  }
+
   /**
    * Whether the affected key sits under {@code prefix}.
    *
@@ -82,10 +88,22 @@ public record WorkerDecision(long id, String cacheKey, DecisionStamp stamp) {
    * A listener can still tag or partition decisions by prefix without any decoding step.
    *
    * @param prefix the key prefix to test, non-null and non-blank
-   * @return whether {@link #cacheKey()} starts with {@code prefix}
+   * @return whether {@link #key()} starts with {@code prefix}
    * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
    */
   public boolean inPrefix(String prefix) {
-    return CacheKeysPolicy.startsWith(prefix, cacheKey);
+    return CacheKeysPolicy.startsWith(prefix, key);
+  }
+
+  /**
+   * Strips {@code prefix} from {@link #key()} when it matches, or returns {@code null} otherwise.
+   *
+   * @param prefix the key prefix to strip, non-null and non-blank
+   * @return the key suffix after {@code prefix}, or {@code null} when {@link #key()} does not
+   *         start with {@code prefix}
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
+   */
+  public @Nullable String stripPrefix(String prefix) {
+    return CacheKeysPolicy.stripPrefix(prefix, key);
   }
 }

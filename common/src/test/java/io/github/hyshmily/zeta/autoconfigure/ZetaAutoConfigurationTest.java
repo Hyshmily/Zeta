@@ -24,11 +24,14 @@ import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
+import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
+import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.ZetaWarmConfigurer;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -42,6 +45,8 @@ import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.assertj.AssertableApplicationContext;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
 /**
  * Tests for {@link ZetaAutoConfiguration}.
@@ -72,6 +77,8 @@ class ZetaAutoConfigurationTest {
       assertThat(ctx.getBean("hotKeyExecutor")).isInstanceOf(Executor.class);
       assertThat(ctx).hasSingleBean(HotKeyCache.class);
       assertThat(ctx).hasSingleBean(Zeta.class);
+      assertThat(ctx).hasBean("zeta");
+      assertThat(ctx).doesNotHaveBean("hotKey");
       assertThat(ctx).hasBean("warmRegistryFinalizer");
       assertThat(ctx.getBean("warmRegistryFinalizer")).isInstanceOf(SmartInitializingSingleton.class);
     });
@@ -224,6 +231,8 @@ class ZetaAutoConfigurationTest {
     runner.run(ctx -> {
       assertThat(ctx).hasSingleBean(HotKeyCache.class);
       assertThat(ctx).hasSingleBean(Zeta.class);
+      assertThat(ctx).hasBean("zeta");
+      assertThat(ctx).doesNotHaveBean("hotKey");
       assertThat(ctx).hasBean("warmRegistryFinalizer");
       assertThat(ctx.getBean("warmRegistryFinalizer")).isInstanceOf(SmartInitializingSingleton.class);
     });
@@ -338,5 +347,46 @@ class ZetaAutoConfigurationTest {
   /** Minimal NORMAL entry with pure logical expiry (never time-evicted). */
   private static CacheEntry plainEntry(String value) {
     return EntryDraft.blank(null).value(value).version(0).hardExpiryAt(Long.MAX_VALUE).build();
+  }
+
+  @Test
+  void warmConfigurerFallbackLoader_isRegisteredInPolicyRegistry() {
+    runner
+      .withUserConfiguration(FallbackLoaderConfiguration.class)
+      .run(ctx -> {
+        KeyPolicyRegistry policies = ctx.getBean(KeyPolicyRegistry.class);
+        assertThat(policies.defaultPolicy().hasLoader()).isTrue();
+        assertThat(policies.resolve("any:42").loader()).isNotNull();
+        assertThat(policies.resolve("any:42").loader().load("any:42")).isEqualTo("fallback-any:42");
+      });
+  }
+
+  @Test
+  void standaloneCacheLoaderBean_isNotPickedUpAsFallbackLoader() {
+    runner
+      .withUserConfiguration(StandaloneLoaderConfiguration.class)
+      .run(ctx -> {
+        KeyPolicyRegistry policies = ctx.getBean(KeyPolicyRegistry.class);
+        assertThat(policies.defaultPolicy().hasLoader()).isFalse();
+        assertThat(policies.resolve("any:42").loader()).isNull();
+      });
+  }
+
+  @Configuration(proxyBeanMethods = false)
+  static class FallbackLoaderConfiguration {
+
+    @Bean
+    ZetaWarmConfigurer fallbackConfigurer() {
+      return registry -> registry.fallbackLoader(key -> "fallback-" + key);
+    }
+  }
+
+  @Configuration(proxyBeanMethods = false)
+  static class StandaloneLoaderConfiguration {
+
+    @Bean
+    CacheLoader<String, Object> standaloneLoader() {
+      return key -> "orphan-" + key;
+    }
   }
 }

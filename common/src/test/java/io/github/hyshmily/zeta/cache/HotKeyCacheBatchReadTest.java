@@ -167,10 +167,10 @@ class HotKeyCacheBatchReadTest {
   void aFailingLazyTtlSupplierIsEvaluatedOnceAcrossMultiShardBatch() {
     TimeSource.start();
     ZetaProperties props = new ZetaProperties();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
     DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*").disableWarm().register();
-    warm.pattern("orders:*").disableWarm().register();
+    warm.pattern("users:*", rule -> rule.disableWarm());
+    warm.pattern("orders:*", rule -> rule.disableWarm());
     policies.validateAndFreeze();
 
     ExecutorService loaderPool = Executors.newCachedThreadPool();
@@ -319,7 +319,7 @@ class HotKeyCacheBatchReadTest {
       assertThat(bgTask).isNotNull();
 
       // Foreground REVALIDATE installs a newer entry and must mark the in-flight renewal superseded.
-      String loaded = cache.get(key, () -> "v2", GetPolicy.create(20L, -1L, true, StalePolicy.REVALIDATE));
+      String loaded = cache.get(key, () -> "v2", GetPolicy.defaults().withHardTtl(20L).disableSoftTtl().revalidate());
       assertThat(loaded).isEqualTo("v2");
       assertThat(l1.getIfPresent(key).getValue()).isEqualTo("v2");
 
@@ -345,10 +345,10 @@ class HotKeyCacheBatchReadTest {
   void multiShardGetAllPromotesFatalErrorOverRuntimeException() {
     TimeSource.start();
     ZetaProperties props = new ZetaProperties();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
     DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*").disableWarm().register();
-    warm.pattern("orders:*").disableWarm().register();
+    warm.pattern("users:*", rule -> rule.disableWarm());
+    warm.pattern("orders:*", rule -> rule.disableWarm());
     policies.validateAndFreeze();
 
     ExecutorService loaderPool = Executors.newCachedThreadPool();
@@ -399,10 +399,10 @@ class HotKeyCacheBatchReadTest {
   void warmBatchAsyncBatchesOneCallAndOnePermitPerShardAndCoalescesWithForegroundReads() throws Exception {
     TimeSource.start();
     ZetaProperties props = new ZetaProperties();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
     DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*").disableWarm().register();
-    warm.pattern("orders:*").disableWarm().register();
+    warm.pattern("users:*", rule -> rule.disableWarm());
+    warm.pattern("orders:*", rule -> rule.disableWarm());
     policies.validateAndFreeze();
 
     ExecutorService loaderPool = Executors.newCachedThreadPool();

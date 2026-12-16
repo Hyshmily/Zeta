@@ -15,7 +15,6 @@
  */
 package io.github.hyshmily.zeta.cache;
 
-import static io.github.hyshmily.zeta.constants.ZetaConstants.TOPK_INCR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -129,17 +128,6 @@ class AccessCounterRecordTest {
   }
 
   @Test
-  void silentRunsNothing() {
-    AccessCounter counter = counter();
-
-    counter.record("k", 5L, Zeta.TagMode.SILENT);
-
-    assertThat(counter.pendingKeyCount()).isZero();
-    verify(detector, never()).addDirect(anyString(), anyLong());
-    verify(reporter, never()).publishDirect(anyMap());
-  }
-
-  @Test
   void recordAllRecordFeedsTheMergedReservoir() {
     AccessCounter counter = counter();
 
@@ -172,16 +160,5 @@ class AccessCounterRecordTest {
     verify(reporter).publishDirect(batch);
     assertThat(counter.pendingKeyCount()).isZero();
     verify(detector, never()).addDirect(anyString(), anyLong());
-  }
-
-  @Test
-  void recordAllSilentRunsNothing() {
-    AccessCounter counter = counter();
-
-    counter.recordAll(Map.of("a", 2L), Zeta.TagMode.SILENT);
-
-    verify(detector, never()).ingest(anyMap());
-    verify(detector, never()).addDirect(anyString(), anyLong());
-    verify(reporter, never()).publishDirect(anyMap());
   }
 }

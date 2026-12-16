@@ -16,19 +16,19 @@
 package io.github.hyshmily.zeta.cache.cachesupport.policy;
 
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import java.time.Duration;
-import java.util.function.LongSupplier;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Immutable per-invocation write options, carrying the resolved storage-side
  * decisions for a single cache <em>write</em> operation.
  *
- * <p>One of three closed option records: each record carries exactly the knobs
+ * <p>One of four closed option records: each record carries exactly the knobs
  * its call family honors. The write family honors TTL overrides and cluster
  * sync control — nothing else — so write options <em>cannot</em> name a
- * reader, a stale-policy, or failure semantics. The read side is
- * {@link GetPolicy}, the invalidation side {@link InvalidatePolicy}.
+ * reader, a stale-policy, or failure semantics. The sibling policies are
+ * {@link GetPolicy}, {@link InvalidatePolicy}, and {@link RefreshPolicy}.
  *
  * <h2>Sync semantics</h2>
  * {@code sync} controls whether peers are told to drop their copy of the key
@@ -60,26 +60,28 @@ import org.jspecify.annotations.Nullable;
  * zeta.put("config:tax-rate", rate, PutPolicy.permanentHardTtl().withSync(true));
  * }</pre>
  *
- * @param hardTtlMs lazy hard TTL override in milliseconds ({@code 0} = use the
- *                  configured default); evaluated at most once per cache call
- * @param softTtlMs lazy soft TTL override in milliseconds ({@code 0} = use the configured default,
- *                  {@code -1} = disabled); evaluated at most once per cache call
+ * @param hardTtlMs hard TTL override in milliseconds ({@code 0} = use the configured default,
+ *                  {@link Long#MAX_VALUE} = permanent)
+ * @param softTtlMs soft TTL override in milliseconds ({@code 0} = use the configured default,
+ *                  {@code -1} = disabled)
  * @param sync      whether peers are told to invalidate this key
  */
-public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean sync) {
+public record PutPolicy(long hardTtlMs, long softTtlMs, boolean sync) {
   /** Singleton carrying cluster-sync semantics with no TTL override. */
-  private static final PutPolicy SYNC = new PutPolicy(GetPolicy.ZERO, GetPolicy.ZERO, true);
-
+  private static final PutPolicy SYNC = new PutPolicy(0L, 0L, true);
   /** Singleton carrying all-default semantics (no TTL override, local-only). */
-  private static final PutPolicy DEFAULTS = new PutPolicy(GetPolicy.ZERO, GetPolicy.ZERO, false);
+  private static final PutPolicy DEFAULTS = new PutPolicy(0L, 0L, false);
 
   /**
-   * Compact constructor: {@code null} suppliers are normalized to a zero
-   * supplier so accessors never return {@code null}.
+   * Compact constructor: validates the declared hard and soft TTL overrides.
+   *
+   * @throws IllegalArgumentException when {@code hardTtlMs} is negative or unencodable, or when
+   *                                  {@code softTtlMs} is negative other than {@code -1} or
+   *                                  unencodable
    */
   public PutPolicy {
-    if (hardTtlMs == null) hardTtlMs = GetPolicy.ZERO;
-    if (softTtlMs == null) softTtlMs = GetPolicy.ZERO;
+    CacheEntry.requireDeclaredHardTtl(hardTtlMs, "hardTtlMs");
+    CacheEntry.requireDeclaredSoftTtl(softTtlMs, "softTtlMs");
   }
 
   /**
@@ -180,11 +182,7 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    * @return a new options instance
    */
   public static PutPolicy create(long hardTtlMs, long softTtlMs, boolean sync) {
-    if (hardTtlMs == 0L && softTtlMs == 0L) {
-      // The all-default pair is one of the two shared instances; nothing to build.
-      return sync ? SYNC : DEFAULTS;
-    }
-    return new PutPolicy(GetPolicy.ttlSupplier(hardTtlMs), GetPolicy.softTtlSupplier(softTtlMs), sync);
+    return of(hardTtlMs, softTtlMs, sync);
   }
 
   /**
@@ -198,18 +196,7 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    *                                  packed maximum other than {@link Long#MAX_VALUE}
    */
   public PutPolicy withHardTtl(long hardTtlMs) {
-    return new PutPolicy(GetPolicy.ttlSupplier(hardTtlMs), softTtlMs, sync);
-  }
-
-  /**
-   * Copy setter for a lazy hard TTL supplier; this instance is unchanged.
-   *
-   * @param hardTtlMs the lazy override, or {@code null} for no override
-   * @return a new policy carrying the other knobs unchanged
-   */
-  @SuppressWarnings("NullAway") // the compact constructor normalizes a null supplier to a zero one
-  public PutPolicy withHardTtl(@Nullable LongSupplier hardTtlMs) {
-    return new PutPolicy(hardTtlMs, softTtlMs, sync);
+    return of(hardTtlMs, softTtlMs, sync);
   }
 
   /**
@@ -222,7 +209,7 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    *                                  packed maximum other than {@link Long#MAX_VALUE}
    */
   public PutPolicy withSoftTtl(long softTtlMs) {
-    return new PutPolicy(hardTtlMs, GetPolicy.softTtlSupplier(softTtlMs), sync);
+    return of(hardTtlMs, softTtlMs, sync);
   }
 
   /**
@@ -289,21 +276,10 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    */
   public PutPolicy withTtl(Duration hardTtl, @Nullable Duration softTtl) {
     return new PutPolicy(
-      GetPolicy.ttlSupplier(TtlPolicy.requireDurationMs(hardTtl, "hardTtl")),
-      GetPolicy.softTtlSupplier(softTtl),
+      TtlPolicy.requireDurationMs(hardTtl, "hardTtl"),
+      softTtl == null ? -1L : TtlPolicy.requireDurationMs(softTtl, "softTtl"),
       sync
     );
-  }
-
-  /**
-   * Copy setter for a lazy soft TTL supplier; this instance is unchanged.
-   *
-   * @param softTtlMs the lazy override, or {@code null} for no override
-   * @return a new policy carrying the other knobs unchanged
-   */
-  @SuppressWarnings("NullAway") // the compact constructor normalizes a null supplier to a zero one
-  public PutPolicy withSoftTtl(@Nullable LongSupplier softTtlMs) {
-    return new PutPolicy(hardTtlMs, softTtlMs, sync);
   }
 
   /**
@@ -313,10 +289,11 @@ public record PutPolicy(LongSupplier hardTtlMs, LongSupplier softTtlMs, boolean 
    * @return a new policy carrying the TTL overrides unchanged
    */
   public PutPolicy withSync(boolean sync) {
-    // The no-TTL pair is the shared ZERO supplier, so flipping the flag on a defaults-built instance
-    // must land on the same singleton the factory returns: otherwise two identical option sets
-    // compare unequal purely because one of them was assembled instead of looked up.
-    if (hardTtlMs == GetPolicy.ZERO && softTtlMs == GetPolicy.ZERO) {
+    return of(hardTtlMs, softTtlMs, sync);
+  }
+
+  private static PutPolicy of(long hardTtlMs, long softTtlMs, boolean sync) {
+    if (hardTtlMs == 0L && softTtlMs == 0L) {
       return sync ? SYNC : DEFAULTS;
     }
     return new PutPolicy(hardTtlMs, softTtlMs, sync);

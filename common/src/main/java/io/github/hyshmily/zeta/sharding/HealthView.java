@@ -16,12 +16,14 @@
 package io.github.hyshmily.zeta.sharding;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.util.Internal;
 import java.util.Set;
 
 /**
  * Cluster-wide view of Worker health, maintained by consuming periodic
  * {@link WorkerHeartbeatMessage} broadcasts from all Worker nodes.
  */
+@Internal
 public interface HealthView {
   /** Sentinel returned by {@link #epochOf} for Workers with no health record. */
   long UNKNOWN_EPOCH = -1L;

@@ -35,21 +35,20 @@ class KeyPolicyRegistryTest {
   @Test
   @DisplayName("two coexisting prefixes resolve by the longer one")
   void longestPrefixWins() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry
-      .pattern("users:*")
-      .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
-      .warm(HeatTrigger.LOCAL)
-      .loader(key -> "plain:" + key)
-      .register();
-    registry
-      .pattern("users:vip:*")
-      .ttl(Duration.ofMinutes(30), Duration.ofMinutes(5))
-      .warm(HeatTrigger.CLUSTER)
-      .loader(key -> "vip:" + key)
-      .register();
-    registry.assertFullyRegistered();
+    registry.pattern("users:*", rule ->
+      rule
+        .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+        .warm(HeatTrigger.LOCAL)
+        .loader(key -> "plain:" + key)
+    );
+    registry.pattern("users:vip:*", rule ->
+      rule
+        .ttl(Duration.ofMinutes(30), Duration.ofMinutes(5))
+        .warm(HeatTrigger.CLUSTER)
+        .loader(key -> "vip:" + key)
+    );
     policies.validateAndFreeze();
 
     ResolvedKeyPolicy vip = policies.resolve("users:vip:1");
@@ -72,24 +71,11 @@ class KeyPolicyRegistryTest {
   @Test
   @DisplayName("an exact key beats the prefix that would otherwise cover it")
   void exactPatternBeatsPrefix() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry
-      .pattern("home:*")
-      .prewarm(HeatTrigger.LOCAL)
-      .loader(key -> "family:" + key)
-      .register();
-    registry
-      .pattern("home_banner")
-      .prewarm(HeatTrigger.CLUSTER)
-      .loader(key -> "banner")
-      .register();
-    registry
-      .pattern("home:featured")
-      .prewarm(HeatTrigger.CLUSTER)
-      .loader(key -> "featured")
-      .register();
-    registry.assertFullyRegistered();
+    registry.pattern("home:*", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "family:" + key));
+    registry.pattern("home_banner", rule -> rule.prewarm(HeatTrigger.CLUSTER).loader(key -> "banner"));
+    registry.pattern("home:featured", rule -> rule.prewarm(HeatTrigger.CLUSTER).loader(key -> "featured"));
     policies.validateAndFreeze();
 
     ResolvedKeyPolicy banner = policies.resolve("home_banner");
@@ -117,15 +103,14 @@ class KeyPolicyRegistryTest {
   void childInheritsFromItsParentPrefix() {
     ZetaProperties properties = new ZetaProperties();
     override(properties, "users:vip:*", HeatTrigger.OFF, null);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry
-      .pattern("users:*")
-      .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
-      .warm(HeatTrigger.ANY)
-      .loader(key -> "v:" + key)
-      .register();
-    registry.assertFullyRegistered();
+    registry.pattern("users:*", rule ->
+      rule
+        .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+        .warm(HeatTrigger.ANY)
+        .loader(key -> "v:" + key)
+    );
     policies.validateAndFreeze();
 
     ResolvedKeyPolicy vip = policies.resolve("users:vip:1");
@@ -144,14 +129,9 @@ class KeyPolicyRegistryTest {
   void disabledChildVetoesKeepWarm() {
     ZetaProperties properties = new ZetaProperties();
     override(properties, "users:vip:*", null, HeatTrigger.OFF);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry
-      .pattern("users:*")
-      .warm(HeatTrigger.ANY)
-      .loader(key -> "v:" + key)
-      .register();
-    registry.assertFullyRegistered();
+    registry.pattern("users:*", rule -> rule.warm(HeatTrigger.ANY).loader(key -> "v:" + key));
     policies.validateAndFreeze();
 
     assertThat(policies.resolveForKeepWarm("users:vip:1")).as("the child's veto holds").isNull();
@@ -162,19 +142,10 @@ class KeyPolicyRegistryTest {
   @Test
   @DisplayName("the breaker shards exactly as the policy resolves")
   void shardFollowsThePolicy() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry
-      .pattern("users:*")
-      .prewarm(HeatTrigger.LOCAL)
-      .loader(key -> "v")
-      .register();
-    registry
-      .pattern("home_banner")
-      .prewarm(HeatTrigger.LOCAL)
-      .loader(key -> "v")
-      .register();
-    registry.assertFullyRegistered();
+    registry.pattern("users:*", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
+    registry.pattern("home_banner", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
     policies.validateAndFreeze();
 
     assertThat(policies.shardOf("users:42")).isEqualTo("users:");
@@ -188,10 +159,9 @@ class KeyPolicyRegistryTest {
   @Test
   @DisplayName("an active trigger without a loader fails startup")
   void activeTriggerWithoutLoaderFailsStartup() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry.pattern("users:*").warm(HeatTrigger.ANY).register();
-    registry.assertFullyRegistered();
+    registry.pattern("users:*", rule -> rule.warm(HeatTrigger.ANY));
 
     assertThatThrownBy(policies::validateAndFreeze)
       .isInstanceOf(IllegalStateException.class)
@@ -203,7 +173,7 @@ class KeyPolicyRegistryTest {
   void unknownOverrideFailsStartup() {
     ZetaProperties properties = new ZetaProperties();
     override(properties, "orders:*", HeatTrigger.OFF, null);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
 
     assertThatThrownBy(policies::validateAndFreeze)
       .isInstanceOf(IllegalStateException.class)
@@ -215,15 +185,14 @@ class KeyPolicyRegistryTest {
   void resolvePatternAnswersTheEffectiveChild() {
     ZetaProperties properties = new ZetaProperties();
     override(properties, "users:vip:*", HeatTrigger.OFF, null);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry
-      .pattern("users:*")
-      .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
-      .warm(HeatTrigger.ANY)
-      .loader(key -> "v:" + key)
-      .register();
-    registry.assertFullyRegistered();
+    registry.pattern("users:*", rule ->
+      rule
+        .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+        .warm(HeatTrigger.ANY)
+        .loader(key -> "v:" + key)
+    );
     policies.validateAndFreeze();
 
     ResolvedKeyPolicy vipRule = policies.resolvePattern("users:vip:*");
@@ -240,13 +209,12 @@ class KeyPolicyRegistryTest {
   }
 
   @Test
-  @DisplayName("the global default carries the deployment loader and the configured lifetime")
+  @DisplayName("the global default carries no implicit loader and keeps the configured lifetime")
   void defaultPolicyServesUnmatchedKeys() {
     ZetaProperties properties = new ZetaProperties();
     properties.setHardTtlMs(120_000L);
     properties.setSoftTtlMs(30_000L);
-    CacheLoader<String, Object> globalLoader = key -> "global:" + key;
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties, globalLoader);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
     policies.validateAndFreeze();
 
     ResolvedKeyPolicy policy = policies.resolve("orders:9");
@@ -254,14 +222,13 @@ class KeyPolicyRegistryTest {
     assertThat(policy.ttl().hardTtlMs()).isEqualTo(120_000L);
     assertThat(policy.ttl().softTtlMs()).isEqualTo(30_000L);
     assertThat(policy.prewarmSource()).isEqualTo(KeyPolicyView.Source.GLOBAL);
-    assertThat(policy.loader()).isNotNull();
-    assertThat(policy.loader().load("orders:9")).isEqualTo("global:orders:9");
+    assertThat(policy.loader()).isNull();
   }
 
   @Test
   @DisplayName("a declaration after the freeze is refused instead of silently dropped")
   void registrationAfterFreezeIsRefused() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     CacheLoader<String, Object> loader = key -> "v";
     policies.validateAndFreeze();
 
@@ -296,14 +263,9 @@ class KeyPolicyRegistryTest {
   @Test
   @DisplayName("an exact-only pattern activates keep-warm and local prewarm aggregates")
   void exactOnlyPatternActivatesAggregates() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry
-      .pattern("home_banner")
-      .warm(HeatTrigger.LOCAL)
-      .loader(key -> "banner")
-      .register();
-    registry.assertFullyRegistered();
+    registry.pattern("home_banner", rule -> rule.warm(HeatTrigger.LOCAL).loader(key -> "banner"));
     policies.validateAndFreeze();
 
     assertThat(policies.hasActiveKeepWarm()).isTrue();
@@ -317,14 +279,9 @@ class KeyPolicyRegistryTest {
   void yamlOverrideCoversRegisteredExactPatternAndFallbackLoader() {
     ZetaProperties exactProps = new ZetaProperties();
     override(exactProps, "home_banner", HeatTrigger.OFF, HeatTrigger.LOCAL);
-    KeyPolicyRegistry exactPolicies = new KeyPolicyRegistry(exactProps, null);
+    KeyPolicyRegistry exactPolicies = new KeyPolicyRegistry(exactProps);
     DefaultWarmRegistry exactRegistry = DefaultWarmRegistry.create(exactPolicies);
-    exactRegistry
-      .pattern("home_banner")
-      .warm(HeatTrigger.ANY)
-      .loader(key -> "banner")
-      .register();
-    exactRegistry.assertFullyRegistered();
+    exactRegistry.pattern("home_banner", rule -> rule.warm(HeatTrigger.ANY).loader(key -> "banner"));
     exactPolicies.validateAndFreeze();
 
     ResolvedKeyPolicy banner = exactPolicies.resolvePattern(KeyPattern.parse("home_banner"));
@@ -335,10 +292,9 @@ class KeyPolicyRegistryTest {
 
     ZetaProperties fallbackProps = new ZetaProperties();
     override(fallbackProps, "orders:*", HeatTrigger.LOCAL, null);
-    KeyPolicyRegistry fallbackPolicies = new KeyPolicyRegistry(fallbackProps, null);
+    KeyPolicyRegistry fallbackPolicies = new KeyPolicyRegistry(fallbackProps);
     DefaultWarmRegistry fallbackRegistry = DefaultWarmRegistry.create(fallbackPolicies);
     fallbackRegistry.fallbackLoader(key -> "fb:" + key);
-    fallbackRegistry.assertFullyRegistered();
     fallbackPolicies.validateAndFreeze();
 
     assertThat(fallbackPolicies.resolve("orders:9").prewarm()).isEqualTo(HeatTrigger.LOCAL);
@@ -348,16 +304,15 @@ class KeyPolicyRegistryTest {
   @Test
   @DisplayName("an exact pattern with the same literal as a prefix inherits deterministically regardless of order")
   void exactWithPrefixLiteralInheritsRegardlessOfRegistrationOrder() {
-    KeyPolicyRegistry exactFirst = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry exactFirst = new KeyPolicyRegistry(new ZetaProperties());
     DefaultWarmRegistry exactFirstRegistry = DefaultWarmRegistry.create(exactFirst);
-    exactFirstRegistry.pattern("users:").prewarm(HeatTrigger.CLUSTER).register();
-    exactFirstRegistry
-      .pattern("users:*")
-      .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
-      .warm(HeatTrigger.LOCAL)
-      .loader(key -> "family:" + key)
-      .register();
-    exactFirstRegistry.assertFullyRegistered();
+    exactFirstRegistry.pattern("users:", rule -> rule.prewarm(HeatTrigger.CLUSTER));
+    exactFirstRegistry.pattern("users:*", rule ->
+      rule
+        .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+        .warm(HeatTrigger.LOCAL)
+        .loader(key -> "family:" + key)
+    );
     exactFirst.validateAndFreeze();
 
     ResolvedKeyPolicy exact = exactFirst.resolve("users:");
@@ -374,29 +329,17 @@ class KeyPolicyRegistryTest {
     ZetaProperties properties = new ZetaProperties();
     override(properties, "   ", HeatTrigger.OFF, null);
 
-    assertThatThrownBy(() -> new KeyPolicyRegistry(properties, null)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> new KeyPolicyRegistry(properties)).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
   @DisplayName("shardOf matches the longest-prefix rule even before freeze")
   void shardOfMatchesResolveBeforeFreeze() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
-    registry
-      .pattern("users:*")
-      .prewarm(HeatTrigger.LOCAL)
-      .loader(key -> "v")
-      .register();
-    registry
-      .pattern("users:vip:*")
-      .prewarm(HeatTrigger.LOCAL)
-      .loader(key -> "v")
-      .register();
-    registry
-      .pattern("home_banner")
-      .prewarm(HeatTrigger.LOCAL)
-      .loader(key -> "v")
-      .register();
+    registry.pattern("users:*", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
+    registry.pattern("users:vip:*", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
+    registry.pattern("home_banner", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
 
     assertThat(policies.shardOf("users:42")).isEqualTo("users:");
     assertThat(policies.shardOf("users:vip:7")).isEqualTo("users:vip:");
@@ -408,7 +351,7 @@ class KeyPolicyRegistryTest {
   @Test
   @DisplayName("a second fallback loader registration throws IllegalStateException")
   void duplicateFallbackLoaderThrowsIllegalState() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     policies.setFallbackLoader(key -> "first");
 
     assertThatThrownBy(() -> policies.setFallbackLoader(key -> "second"))

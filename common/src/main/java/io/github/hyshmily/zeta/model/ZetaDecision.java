@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.model;
 
+import io.github.hyshmily.zeta.util.Internal;
 import java.util.Objects;
 
 /**
@@ -48,6 +49,7 @@ import java.util.Objects;
  * @param cacheKey        the affected cache key (never {@code null})
  * @param decisionVersion causal version allocated under the per-key lock; {@code 0} when unallocated
  */
+@Internal
 public record ZetaDecision(DecisionKind kind, String cacheKey, long decisionVersion) {
   /**
    * Fails at construction when {@code kind} or {@code cacheKey} is null: neither can be serialized

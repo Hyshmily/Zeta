@@ -153,7 +153,7 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
 
   /**
    * Quietly snapshots a resident key: no access is recorded, and a resident past its hard deadline
-   * is returned with {@code logicallyExpired} set instead of being evicted.
+   * is returned with {@code hardExpired} set instead of being evicted.
    *
    * @param table the L1 table
    * @param key   the business key

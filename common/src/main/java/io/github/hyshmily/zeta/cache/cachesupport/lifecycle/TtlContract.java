@@ -72,9 +72,65 @@ public record TtlContract(long hardTtlMs, long softTtlMs) {
    * @throws NullPointerException     when {@code hardTtl} is {@code null}
    */
   public static TtlContract of(Duration hardTtl, @Nullable Duration softTtl) {
-    return new TtlContract(
-      TtlPolicy.requireDurationMs(hardTtl, "hardTtl"),
-      softTtl == null ? 0L : TtlPolicy.requireDurationMs(softTtl, "softTtl")
-    );
+    return new TtlContract(TtlPolicy.requireDurationMs(hardTtl, "hardTtl"), softTtlMs(softTtl));
+  }
+
+  /**
+   * Resolves a single hard lifetime into a contract with soft expiry disabled ({@code 0}).
+   *
+   * @param hardTtl the hard lifetime, at least 1 millisecond
+   * @return the resolved contract with soft expiry disabled
+   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond, not representable
+   *                                  as a {@code long} millisecond count, or above the packed
+   *                                  maximum
+   * @throws NullPointerException     when {@code hardTtl} is {@code null}
+   */
+  public static TtlContract of(Duration hardTtl) {
+    return of(hardTtl, null);
+  }
+
+  /**
+   * Returns a permanent contract ({@code hardTtlMs == Long.MAX_VALUE}) with soft expiry disabled.
+   *
+   * @return a permanent contract with no soft window
+   */
+  public static TtlContract permanent() {
+    return new TtlContract(Long.MAX_VALUE, 0L);
+  }
+
+  /**
+   * Returns a permanent contract ({@code hardTtlMs == Long.MAX_VALUE}) with an optional soft
+   * refresh window.
+   *
+   * @param softTtl the soft window, or {@code null} to disable it
+   * @return a permanent contract with the resolved soft window
+   * @throws IllegalArgumentException when a non-null {@code softTtl} is below 1 millisecond, not
+   *                                  representable as a {@code long} millisecond count, or above
+   *                                  the packed maximum
+   */
+  public static TtlContract permanent(@Nullable Duration softTtl) {
+    return new TtlContract(Long.MAX_VALUE, softTtlMs(softTtl));
+  }
+
+  private static long softTtlMs(@Nullable Duration softTtl) {
+    return softTtl == null ? 0L : TtlPolicy.requireDurationMs(softTtl, "softTtl");
+  }
+
+  /**
+   * Returns whether this contract declares a permanent hard lifetime ({@link Long#MAX_VALUE}).
+   *
+   * @return {@code true} when entries never hard-expire
+   */
+  public boolean isPermanent() {
+    return hardTtlMs == Long.MAX_VALUE;
+  }
+
+  /**
+   * Returns whether this contract enables a soft refresh window ({@code softTtlMs > 0}).
+   *
+   * @return {@code true} when a soft window is configured
+   */
+  public boolean hasSoftTtl() {
+    return softTtlMs > 0L;
   }
 }

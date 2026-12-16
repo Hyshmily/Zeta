@@ -20,7 +20,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.heat.HeatDirectory;
-import io.github.hyshmily.zeta.heat.HeatLease;
 import io.github.hyshmily.zeta.heat.HotKeyContext;
 import io.github.hyshmily.zeta.heat.HotKeyContextFactory;
 import io.github.hyshmily.zeta.heat.HotKeyHandler;
@@ -106,12 +105,12 @@ class WorkerListenerBatchFoldTest {
 
     @Override
     public void onHot(HotKeyContext context) {
-      versions.add(context.decision().stamp().decisionVersion());
+      versions.add(context.decision().stamp().version());
     }
 
     @Override
     public void onCool(HotKeyContext context) {
-      versions.add(context.decision().stamp().decisionVersion());
+      versions.add(context.decision().stamp().version());
     }
   }
 
@@ -172,13 +171,13 @@ class WorkerListenerBatchFoldTest {
     List<String> events = new ArrayList<>();
     HotKeyListener observer = new HotKeyListener() {
       @Override
-      public void onHot(HeatLease lease, boolean newlyHot, boolean fromSnapshot) {
-        events.add("HOT:" + lease.stamp().decisionEpoch());
+      public void onHot(HotEvent event) {
+        events.add("HOT:" + event.stamp().epoch());
       }
 
       @Override
-      public void onCool(HeatLease lease, HeatLease.EndReason reason, boolean fromSnapshot) {
-        events.add("COOL:" + lease.stamp().decisionEpoch() + ":" + reason);
+      public void onCool(CoolEvent event) {
+        events.add("COOL:" + event.stamp().epoch() + ":" + event.reason());
       }
     };
     WorkerListener listener = listener(new RecordingHandler(), List.of(observer));

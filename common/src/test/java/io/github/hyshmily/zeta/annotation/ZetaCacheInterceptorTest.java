@@ -39,8 +39,10 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -64,6 +66,8 @@ import org.springframework.aop.support.DefaultPointcutAdvisor;
 import org.springframework.aop.support.DelegatingIntroductionInterceptor;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.StandardEnvironment;
 import org.springframework.expression.spel.SpelEvaluationException;
 
 @DisplayName("ZetaCacheInterceptor")
@@ -2945,6 +2949,217 @@ class ZetaCacheInterceptorTest {
     assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(5_000L);
   }
 
+  static class DurationLiteralsReader {
+
+    @ZetaCached(key = "'ms:' + #p0", hardTtl = "500ms", softTtl = "30s")
+    public String msAndSec(String id) {
+      return id;
+    }
+
+    @ZetaCached(key = "'min:' + #p0", hardTtl = "5m", softTtl = "off")
+    public String minAndOff(String id) {
+      return id;
+    }
+
+    @ZetaCached(key = "'hr:' + #p0", hardTtl = "1h", softTtl = "PT5M")
+    public String hourAndIso(String id) {
+      return id;
+    }
+
+    @ZetaCached(key = "'perm:' + #p0", hardTtl = "permanent", softTtl = "7d")
+    public String permanentAndDays(String id) {
+      return id;
+    }
+
+    @ZetaCached(key = "'dyn:' + #p0", hardTtl = "#p1", softTtl = "#p2")
+    public String dynamicDuration(String id, Duration hard, Duration soft) {
+      return id;
+    }
+  }
+
+  static class DurationLiteralsWriter {
+
+    @ZetaPut(key = "'put-ms:' + #p0", hardTtl = "500ms", softTtl = "30s")
+    public String msAndSec(String id) {
+      return id;
+    }
+
+    @ZetaPut(key = "'put-min:' + #p0", hardTtl = "5m", softTtl = "off")
+    public String minAndOff(String id) {
+      return id;
+    }
+
+    @ZetaPut(key = "'put-hr:' + #p0", hardTtl = "1h", softTtl = "PT5M")
+    public String hourAndIso(String id) {
+      return id;
+    }
+
+    @ZetaPut(key = "'put-perm:' + #p0", hardTtl = "permanent", softTtl = "7d")
+    public String permanentAndDays(String id) {
+      return id;
+    }
+
+    @ZetaPut(key = "'put-dyn:' + #p0", hardTtl = "#p1", softTtl = "#p2")
+    public String dynamicDuration(String id, Duration hard, Duration soft) {
+      return id;
+    }
+  }
+
+  static class DefaultPlaceholderDurationReader {
+
+    @ZetaCached(key = "'ph:' + #p0", hardTtl = "${app.ttl:5m}", softTtl = "${app.soft:off}")
+    public String read(String id) {
+      return id;
+    }
+
+    @ZetaPut(key = "'ph-put:' + #p0", hardTtl = "${app.ttl:5m}", softTtl = "${app.soft:30s}")
+    public String write(String id) {
+      return id;
+    }
+  }
+
+  static class HardOffReader {
+
+    @ZetaCached(key = "'u:' + #p0", hardTtl = "off")
+    public String load(String id) {
+      return id;
+    }
+  }
+
+  static class SoftPermanentReader {
+
+    @ZetaCached(key = "'u:' + #p0", softTtl = "permanent")
+    public String load(String id) {
+      return id;
+    }
+  }
+
+  static class ZeroDurationWriter {
+
+    @ZetaPut(key = "'u:' + #p0", hardTtl = "0s")
+    public String save(String id) {
+      return id;
+    }
+  }
+
+  static class NegativeDurationReader {
+
+    @ZetaCached(key = "'u:' + #p0", softTtl = "-5s")
+    public String load(String id) {
+      return id;
+    }
+  }
+
+  static class IsoZeroDurationReader {
+
+    @ZetaCached(key = "'u:' + #p0", hardTtl = "PT0S")
+    public String load(String id) {
+      return id;
+    }
+  }
+
+  static class InvalidDurationLiteralWriter {
+
+    @ZetaPut(key = "'u:' + #p0", hardTtl = "5w")
+    public String save(String id) {
+      return id;
+    }
+  }
+
+  @Test
+  @DisplayName("@ZetaCached and @ZetaPut accept duration literals, keywords, and dynamic Duration SpEL")
+  void durationLiteralsKeywordsAndDynamicDurationWorkOnReadAndWrite() {
+    DurationLiteralsReader reader = proxy(new DurationLiteralsReader());
+
+    missRunsBody();
+    reader.msAndSec("1");
+    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(500L);
+    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(30_000L);
+
+    missRunsBody();
+    reader.minAndOff("1");
+    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(300_000L);
+    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(-1L);
+    assertThat(lastOptions.stalePolicy()).isEqualTo(StalePolicy.RETURN);
+
+    missRunsBody();
+    reader.hourAndIso("1");
+    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(3_600_000L);
+    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(300_000L);
+
+    missRunsBody();
+    reader.permanentAndDays("1");
+    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(Long.MAX_VALUE);
+    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(7L * 86_400_000L);
+
+    missRunsBody();
+    reader.dynamicDuration("1", Duration.ofMinutes(2), Duration.ofSeconds(15));
+    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(120_000L);
+    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(15_000L);
+
+    missRunsBody();
+    reader.dynamicDuration("1", Duration.ZERO, Duration.ofSeconds(1));
+    assertThatThrownBy(() -> lastOptions.hardTtlMs().getAsLong()).isInstanceOf(IllegalArgumentException.class);
+
+    DurationLiteralsWriter writer = proxy(new DurationLiteralsWriter());
+    ArgumentCaptor<PutPolicy> putOpts = ArgumentCaptor.forClass(PutPolicy.class);
+
+    writer.msAndSec("1");
+    writer.minAndOff("1");
+    writer.hourAndIso("1");
+    writer.permanentAndDays("1");
+    writer.dynamicDuration("1", Duration.ofMinutes(3), Duration.ofSeconds(20));
+
+    verify(zeta, times(5)).put(anyString(), any(), putOpts.capture());
+    List<PutPolicy> captured = putOpts.getAllValues();
+    assertThat(captured.get(0)).isEqualTo(new PutPolicy(500L, 30_000L, false));
+    assertThat(captured.get(1)).isEqualTo(new PutPolicy(300_000L, -1L, false));
+    assertThat(captured.get(2)).isEqualTo(new PutPolicy(3_600_000L, 300_000L, false));
+    assertThat(captured.get(3)).isEqualTo(new PutPolicy(Long.MAX_VALUE, 7L * 86_400_000L, false));
+    assertThat(captured.get(4)).isEqualTo(new PutPolicy(180_000L, 20_000L, false));
+  }
+
+  @Test
+  @DisplayName("${app.ttl:5m} placeholders resolve defaults and property overrides to duration millis")
+  void durationPlaceholderWithDefaultResolves() {
+    StandardEnvironment env = new StandardEnvironment();
+    DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
+    beanFactory.addEmbeddedValueResolver(env::resolveRequiredPlaceholders);
+    resolver = new PlanResolver(beanFactory);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
+
+    DefaultPlaceholderDurationReader defaulted = proxy(new DefaultPlaceholderDurationReader());
+    missRunsBody();
+    defaulted.read("1");
+    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(300_000L);
+    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(-1L);
+
+    ArgumentCaptor<PutPolicy> putOpts = ArgumentCaptor.forClass(PutPolicy.class);
+    defaulted.write("1");
+    verify(zeta).put(eq("ph-put:1"), eq("1"), putOpts.capture());
+    assertThat(putOpts.getValue()).isEqualTo(new PutPolicy(300_000L, 30_000L, false));
+
+    env.getPropertySources().addFirst(new MapPropertySource("override", Map.of("app.ttl", "45s")));
+    resolver = new PlanResolver(beanFactory);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
+    missRunsBody();
+    proxy(new DefaultPlaceholderDurationReader()).read("2");
+    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(45_000L);
+  }
+
+  @Test
+  @DisplayName("invalid, non-positive, soft-permanent, and hard-off TTL declarations fail startup")
+  void invalidAndMisplacedDurationKeywordsFailStartup() {
+    assertRejectedAtStartup(() -> proxy(new HardOffReader()), "hardTtl", "cannot be disabled");
+    assertRejectedAtStartup(() -> proxy(new SoftPermanentReader()), "softTtl", "cannot be permanent");
+    assertRejectedAtStartup(() -> proxy(new InvalidDurationLiteralWriter()), "hardTtl");
+    assertThatThrownBy(() -> proxy(new ZeroDurationWriter())).hasRootCauseInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> proxy(new NegativeDurationReader())).hasRootCauseInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> proxy(new IsoZeroDurationReader())).hasRootCauseInstanceOf(IllegalArgumentException.class);
+  }
+
   static class ResultKeyReader {
 
     @ZetaCached(key = "'users:' + (#result.id)")
@@ -3074,7 +3289,7 @@ class ZetaCacheInterceptorTest {
     assertThat(target.calls).hasValue(1);
     verify(zeta).put(eq(key("users", "42")), eq("saved-42"), options.capture());
     assertThat(options.getValue().sync()).as("the write default is local-only, like PutPolicy").isFalse();
-    assertThat(options.getValue().hardTtlMs().getAsLong()).isZero();
+    assertThat(options.getValue().hardTtlMs()).isZero();
   }
 
   static class ConditionOnlyWriter {
@@ -3148,8 +3363,8 @@ class ZetaCacheInterceptorTest {
 
     verify(zeta).put(eq(key("users", "42")), eq("v"), options.capture());
     assertThat(options.getValue().sync()).isFalse();
-    assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(60_000L);
-    assertThat(options.getValue().softTtlMs().getAsLong()).isEqualTo(5_000L);
+    assertThat(options.getValue().hardTtlMs()).isEqualTo(60_000L);
+    assertThat(options.getValue().softTtlMs()).isEqualTo(5_000L);
   }
 
   @Test
@@ -3163,8 +3378,8 @@ class ZetaCacheInterceptorTest {
 
     verify(zeta, times(2)).put(anyString(), any(), options.capture());
     assertThat(options.getAllValues().get(0)).isSameAs(options.getAllValues().get(1));
-    assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(60_000L);
-    assertThat(options.getValue().softTtlMs().getAsLong()).isEqualTo(5_000L);
+    assertThat(options.getValue().hardTtlMs()).isEqualTo(60_000L);
+    assertThat(options.getValue().softTtlMs()).isEqualTo(5_000L);
   }
 
   static class TypeReferenceTtlWriter {
@@ -3183,7 +3398,7 @@ class ZetaCacheInterceptorTest {
     proxy(new TypeReferenceTtlWriter()).save("42");
 
     verify(zeta).put(eq(key("users", "42")), eq("v"), options.capture());
-    assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(300_000L);
+    assertThat(options.getValue().hardTtlMs()).isEqualTo(300_000L);
   }
 
   static class DynamicTtlWriter {
@@ -3213,7 +3428,7 @@ class ZetaCacheInterceptorTest {
     verify(zeta).put(eq(key("users", "vip")), eq("v"), options.capture());
     assertThat(target.events).containsExactly("body", "ttl");
     assertThat(options.getValue().sync()).isFalse();
-    assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(1000L);
+    assertThat(options.getValue().hardTtlMs()).isEqualTo(1000L);
   }
 
   static class NullWriter {
@@ -3481,7 +3696,7 @@ class ZetaCacheInterceptorTest {
     Saved saved = proxy(new ResultKeyWriter()).save("u1");
 
     verify(zeta).put(eq(key("users", "id-u1")), eq(saved), options.capture());
-    assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(60_000L);
+    assertThat(options.getValue().hardTtlMs()).isEqualTo(60_000L);
   }
 
   static class NullResultKeyWriter {
@@ -3837,6 +4052,18 @@ class ZetaCacheInterceptorTest {
     verify(zeta, never()).invalidate(anyString(), any(InvalidatePolicy.class));
   }
 
+  static class KeyAndKeysInvalidator {
+
+    @ZetaInvalidate(key = "'users:' + #p0", keys = "#p1")
+    public void rename(String id, List<String> ids) {}
+  }
+
+  static class KeysAndPrefixInvalidator {
+
+    @ZetaInvalidate(keys = "#p0", prefix = "'users:'")
+    public void rename(List<String> ids) {}
+  }
+
   static class KeyAndPrefixInvalidator {
 
     @ZetaInvalidate(key = "'users:' + #p0", prefix = "'users:'")
@@ -3850,14 +4077,28 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a declaration naming both a key and a prefix fails startup")
-  void keyAndPrefixTogetherFailStartup() {
-    assertRejectedAtStartup(() -> proxy(new KeyAndPrefixInvalidator()), "declares both key", "declare one target");
+  @DisplayName("a declaration naming more than one target (key, keys, prefix) fails startup")
+  void multipleInvalidateTargetsFailStartup() {
+    assertRejectedAtStartup(
+      () -> proxy(new KeyAndKeysInvalidator()),
+      "declares multiple targets",
+      "mutually exclusive"
+    );
+    assertRejectedAtStartup(
+      () -> proxy(new KeysAndPrefixInvalidator()),
+      "declares multiple targets",
+      "mutually exclusive"
+    );
+    assertRejectedAtStartup(
+      () -> proxy(new KeyAndPrefixInvalidator()),
+      "declares multiple targets",
+      "mutually exclusive"
+    );
   }
 
   @Test
-  @DisplayName("a declaration naming neither a key nor a prefix fails startup")
+  @DisplayName("a declaration naming none of key, keys, or prefix fails startup")
   void missingTargetFailsStartup() {
-    assertRejectedAtStartup(() -> proxy(new NeitherTargetInvalidator()), "neither key nor prefix");
+    assertRejectedAtStartup(() -> proxy(new NeitherTargetInvalidator()), "declares none of key, keys, or prefix");
   }
 }

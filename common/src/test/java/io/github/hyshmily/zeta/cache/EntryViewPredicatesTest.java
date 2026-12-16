@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.cache;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.util.TimeSource;
 import org.junit.jupiter.api.DisplayName;
@@ -34,7 +35,12 @@ class EntryViewPredicatesTest {
     assertThat(view.isFresh()).isTrue();
     assertThat(view.isStale()).isFalse();
     assertThat(view.isLive()).isTrue();
+    assertThat(view.softExpired()).isFalse();
+    assertThat(view.hardExpired()).isFalse();
+    assertThat(view.hasSoftTtl()).isTrue();
     assertThat(view.isPermanent()).isFalse();
+    assertThat(view.remainingSoftMs()).isPositive();
+    assertThat(view.remainingHardMs()).isPositive();
   }
 
   @Test
@@ -45,6 +51,10 @@ class EntryViewPredicatesTest {
     assertThat(view.isFresh()).isFalse();
     assertThat(view.isStale()).isTrue();
     assertThat(view.isLive()).isTrue();
+    assertThat(view.softExpired()).isTrue();
+    assertThat(view.hardExpired()).isFalse();
+    assertThat(view.remainingSoftMs()).isZero();
+    assertThat(view.remainingHardMs()).isPositive();
   }
 
   @Test
@@ -55,14 +65,31 @@ class EntryViewPredicatesTest {
     assertThat(view.isFresh()).isFalse();
     assertThat(view.isStale()).isFalse();
     assertThat(view.isLive()).isFalse();
+    assertThat(view.hardExpired()).isTrue();
+    assertThat(view.remainingHardMs()).isZero();
   }
 
   @Test
-  @DisplayName("a permanent entry never closes its hard window")
+  @DisplayName("a permanent entry never closes its hard window and hasSoftTtl tracks Long.MAX_VALUE")
   void permanentEntry() {
     EntryView view = new EntryView("v", 1L, Long.MAX_VALUE, Long.MAX_VALUE, false, false);
 
     assertThat(view.isPermanent()).isTrue();
+    assertThat(view.hasSoftTtl()).isFalse();
     assertThat(view.isFresh()).isTrue();
+    assertThat(view.remainingSoftMs()).isEqualTo(Long.MAX_VALUE);
+    assertThat(view.remainingHardMs()).isEqualTo(Long.MAX_VALUE);
+  }
+
+  @Test
+  @DisplayName("valueAs casts matching values, returns null on mismatch or null value, and rejects null type")
+  void valueAsChecksTypeSafely() {
+    EntryView view = new EntryView("v", 1L, NOW + 1_000L, NOW + 5_000L, false, false);
+    EntryView empty = new EntryView(null, 1L, NOW + 1_000L, NOW + 5_000L, false, false);
+
+    assertThat(view.valueAs(String.class)).isEqualTo("v");
+    assertThat(view.valueAs(Integer.class)).isNull();
+    assertThat(empty.valueAs(String.class)).isNull();
+    assertThatThrownBy(() -> view.valueAs(null)).isInstanceOf(NullPointerException.class);
   }
 }

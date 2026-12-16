@@ -52,7 +52,7 @@ class AnnotatedWarmLoaderTest {
   /** Resolves the plan, binds the loader, freezes, and answers the pattern's loader. */
   private static CacheLoader<String, Object> loader(PlanResolver resolver, Object target, Method read, String pattern) {
     assertThat(resolver.matches(read, target.getClass())).isTrue();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     StaticListableBeanFactory beanFactory = new StaticListableBeanFactory(Map.of("target", target));
     new AnnotatedWarmLoader(beanFactory, resolver, policies).bindAll();
     policies.validateAndFreeze();
@@ -564,7 +564,7 @@ class AnnotatedWarmLoaderTest {
       resolver.matches(method(MultiScalarWarmService.class, "byUuid", UUID.class), MultiScalarWarmService.class)
     ).isTrue();
 
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     StaticListableBeanFactory beanFactory = new StaticListableBeanFactory(Map.of("target", target));
     new AnnotatedWarmLoader(beanFactory, resolver, policies).bindAll();
     policies.validateAndFreeze();
@@ -633,7 +633,7 @@ class AnnotatedWarmLoaderTest {
       resolver.matches(method(BeanUnlessWarmService.class, "load", String.class), BeanUnlessWarmService.class)
     ).isTrue();
 
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     new AnnotatedWarmLoader(beanFactory, resolver, policies).bindAll();
     policies.validateAndFreeze();
 
@@ -675,7 +675,7 @@ class AnnotatedWarmLoaderTest {
       assertThat(resolver.warmSpecs()).hasSize(1);
       assertThat(resolver.warmSpecs().get(0).beanClass()).isEqualTo(OverridePortImpl.class);
 
-      KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+      KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
       StaticListableBeanFactory beanFactory = new StaticListableBeanFactory(Map.of("impl", new OverridePortImpl()));
       new AnnotatedWarmLoader(beanFactory, resolver, policies).bindAll();
       policies.validateAndFreeze();

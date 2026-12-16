@@ -23,14 +23,14 @@ package io.github.hyshmily.zeta.sync.local;
  * {@link #INVALIDATE} events before dispatch) remain inside
  * {@link io.github.hyshmily.zeta.transport.wire.WireCodec}.
  *
- * <p>Prefer the semantic predicates {@link #isClear()} and {@link #isValue()} over enumerating
+ * <p>Prefer the semantic predicates {@link #isClear()} and {@link #isRefresh()} over enumerating
  * constants when writing policies or hooks:
  *
  * <pre>{@code
  * if (event.type().isClear()) {
  *   return event.affectsPrefix("users:") ? Admission.PROCEED : Admission.SKIP;
  * }
- * if (event.type().isValue() && !context.isHot()) {
+ * if (event.type().isRefresh() && !context.isHot()) {
  *   return Admission.INVALIDATE_LOCAL;
  * }
  * }</pre>
@@ -59,11 +59,11 @@ public enum SyncType {
   }
 
   /**
-   * Returns {@code true} when this operation carries a value reload path ({@link #REFRESH}).
+   * Returns {@code true} when this operation reloads a cached entry ({@link #REFRESH}).
    *
    * @return {@code true} for {@link #REFRESH}
    */
-  public boolean isValue() {
+  public boolean isRefresh() {
     return this == REFRESH;
   }
 

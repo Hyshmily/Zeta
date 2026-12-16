@@ -16,18 +16,39 @@
 package io.github.hyshmily.zeta.exception;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.cache.cachesupport.loader.LoadStatus;
+import io.github.hyshmily.zeta.exception.ZetaSuppressedException.Reason;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class ZetaSuppressedExceptionTest {
 
-  @Test
-  void shouldExposeCacheKeyAndStatus() {
-    ZetaSuppressedException ex = new ZetaSuppressedException("user:42", LoadStatus.SUPPRESSED_BREAKER);
+  @ParameterizedTest
+  @EnumSource(Reason.class)
+  void exposesKeyAndReasonForEverySuppressionReason(Reason reason) {
+    ZetaSuppressedException ex = new ZetaSuppressedException("user:42", reason);
 
-    assertThat(ex.getCacheKey()).isEqualTo("user:42");
-    assertThat(ex.getStatus()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
-    assertThat(ex.getMessage()).contains("user:42").contains("SUPPRESSED_BREAKER");
+    assertThat(ex.key()).isEqualTo("user:42");
+    assertThat(ex.reason()).isEqualTo(reason);
+    assertThat(ex.getMessage()).contains("user:42").contains(reason.name());
+  }
+
+  @Test
+  void preservesCustomMessageAndRejectsNullArguments() {
+    ZetaSuppressedException custom = new ZetaSuppressedException("k", Reason.TIMEOUT, "custom diagnostic");
+
+    assertThat(custom.key()).isEqualTo("k");
+    assertThat(custom.reason()).isEqualTo(Reason.TIMEOUT);
+    assertThat(custom.getMessage()).isEqualTo("custom diagnostic");
+
+    assertThatThrownBy(() -> new ZetaSuppressedException(null, Reason.BREAKER_OPEN)).isInstanceOf(
+      NullPointerException.class
+    );
+    assertThatThrownBy(() -> new ZetaSuppressedException("k", null)).isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> new ZetaSuppressedException("k", Reason.EXECUTOR_SATURATED, null)).isInstanceOf(
+      NullPointerException.class
+    );
   }
 }

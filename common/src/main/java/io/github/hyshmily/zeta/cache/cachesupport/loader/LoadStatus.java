@@ -1,6 +1,7 @@
 package io.github.hyshmily.zeta.cache.cachesupport.loader;
 
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
+import io.github.hyshmily.zeta.util.Internal;
 
 /**
  * Outcome classification for a {@link SingleFlight} load.
@@ -21,6 +22,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlig
  *       An {@code InterruptedException} cause maps here.</li>
  * </ul>
  */
+@Internal
 public enum LoadStatus {
   /** Reader completed with a non-null value. */
   LOADED,

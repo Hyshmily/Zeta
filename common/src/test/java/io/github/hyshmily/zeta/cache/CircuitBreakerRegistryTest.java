@@ -103,19 +103,10 @@ class CircuitBreakerRegistryTest {
 
   /** The policy every shard test reads: one prefix family, one exact key, nothing else. */
   private static KeyPolicyRegistry frozenPolicies() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
     DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm
-      .pattern("users:*")
-      .prewarm(HeatTrigger.LOCAL)
-      .loader(key -> "v")
-      .register();
-    warm
-      .pattern("home_banner")
-      .prewarm(HeatTrigger.LOCAL)
-      .loader(key -> "v")
-      .register();
-    warm.assertFullyRegistered();
+    warm.pattern("users:*", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
+    warm.pattern("home_banner", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
     policies.validateAndFreeze();
     return policies;
   }

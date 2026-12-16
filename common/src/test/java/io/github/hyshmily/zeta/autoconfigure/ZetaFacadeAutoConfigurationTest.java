@@ -25,6 +25,7 @@ import static org.mockito.Mockito.when;
 import io.github.hyshmily.zeta.DefaultZeta;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
@@ -62,6 +63,8 @@ class ZetaFacadeAutoConfigurationTest {
     runner.run(ctx -> {
       assertThat(ctx).hasSingleBean(ZetaProperties.class);
       assertThat(ctx).hasSingleBean(Zeta.class);
+      assertThat(ctx).hasBean("zeta");
+      assertThat(ctx).doesNotHaveBean("hotKey");
       assertThat(ctx.getBean(Zeta.class).detector().localTopKeys(10)).isEmpty();
     });
   }
@@ -148,8 +151,8 @@ class ZetaFacadeAutoConfigurationTest {
         // Fan-out went through the injected executor — one task per key,
         // executed inline by the capturing pool (never the commonPool).
         assertThat(submitted).hasSize(2);
-        verify(cache).refresh(eq("k1"), any(Supplier.class), eq(false), any());
-        verify(cache).refresh(eq("k2"), any(Supplier.class), eq(false), any());
+        verify(cache).refresh(eq("k1"), any(Supplier.class), eq(RefreshPolicy.defaults()), any());
+        verify(cache).refresh(eq("k2"), any(Supplier.class), eq(RefreshPolicy.defaults()), any());
       });
   }
 

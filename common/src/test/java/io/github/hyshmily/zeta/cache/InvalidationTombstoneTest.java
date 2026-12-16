@@ -19,7 +19,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.sync.local.SyncType;
 import java.util.List;
@@ -43,7 +42,7 @@ class InvalidationTombstoneTest {
 
   /** Options with reporting off — keeps the harness free of Worker wiring. */
   private static GetPolicy options() {
-    return GetPolicy.create(0L, 0L, false, StalePolicy.SOFT_REFRESH);
+    return GetPolicy.defaults().noReport();
   }
 
   @Test

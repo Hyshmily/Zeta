@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.heat;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -60,7 +61,7 @@ class HeatDirectoryTest {
     assertThat(heat.grant(hot(1L, 1L)).newlyHot()).isTrue();
     assertThat(heat.grant(hot(2L, 1L)).newlyHot()).isFalse();
     assertThat(heat.isClusterHot(KEY)).isTrue();
-    assertThat(heat.liveStampOf(KEY).decisionVersion()).isEqualTo(2L);
+    assertThat(heat.liveStampOf(KEY).version()).isEqualTo(2L);
   }
 
   @Test
@@ -72,7 +73,7 @@ class HeatDirectoryTest {
 
     assertThat(result.applied()).isFalse();
     assertThat(result.skipReason()).isEqualTo(DecisionSkipReason.VERSION_STALE);
-    assertThat(heat.liveStampOf(KEY).decisionVersion()).isEqualTo(2L);
+    assertThat(heat.liveStampOf(KEY).version()).isEqualTo(2L);
   }
 
   @Test
@@ -84,11 +85,11 @@ class HeatDirectoryTest {
 
     assertThat(result.applied()).isTrue();
     assertThat(result.newlyHot()).isTrue();
-    assertThat(heat.liveStampOf(KEY).decisionEpoch()).isEqualTo(2L);
+    assertThat(heat.liveStampOf(KEY).epoch()).isEqualTo(2L);
     // The restarted Worker's lease is gone, and the replacement is the only record that could
     // report its end: the caller pairs the business onHot for incarnation 1 before the new grant.
     assertThat(result.endedLease()).isNotNull();
-    assertThat(result.endedLease().stamp().decisionEpoch()).isEqualTo(1L);
+    assertThat(result.endedLease().stamp().epoch()).isEqualTo(1L);
   }
 
   @Test
@@ -170,7 +171,7 @@ class HeatDirectoryTest {
     assertThat(result.applied()).isTrue();
     assertThat(result.endReason()).isEqualTo(HeatLease.EndReason.INCARNATION_DEAD);
     assertThat(result.endedLease()).isNotNull();
-    assertThat(result.endedLease().stamp().decisionEpoch()).isEqualTo(1L);
+    assertThat(result.endedLease().stamp().epoch()).isEqualTo(1L);
   }
 
   @Test
@@ -314,8 +315,8 @@ class HeatDirectoryTest {
     when(health.isCurrentIncarnation(eq(NODE), eq(1L), anyLong())).thenReturn(true);
     HeatDirectory heat = new HeatDirectory(1_000, 60_000L, Runnable::run, health, null);
     heat.setPassiveEndSink((lease, reason) -> {
-      endedEpochs.add(lease.stamp().decisionEpoch());
-      if (lease.stamp().decisionEpoch() == 1L) {
+      endedEpochs.add(lease.stamp().epoch());
+      if (lease.stamp().epoch() == 1L) {
         // Re-grant the same key under epoch 2 after the sweep iterator already passed this entry.
         heat.grant(hot(1L, 2L));
       }
@@ -337,5 +338,18 @@ class HeatDirectoryTest {
 
     assertThat(endedEpochs).containsExactly(1L, 2L);
     assertThat(heat.leaseOf(KEY)).isNull();
+  }
+
+  @Test
+  void stripPrefix_shouldReturnSuffixOnMatchAndNullOtherwise() {
+    HeatDirectory heat = directory(Runnable::run);
+    HeatLease lease = heat.grant(hot(1L, 1L)).grantedLease();
+    assertThat(lease).isNotNull();
+
+    assertThat(lease.stripPrefix("quotes:")).isEqualTo("q-1");
+    assertThat(lease.stripPrefix("orders:")).isNull();
+    assertThat(lease.stripPrefix("quotes_audit:")).isNull();
+    assertThatThrownBy(() -> lease.stripPrefix("   ")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> lease.stripPrefix(null)).isInstanceOf(IllegalArgumentException.class);
   }
 }

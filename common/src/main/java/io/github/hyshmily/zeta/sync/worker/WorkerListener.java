@@ -189,13 +189,14 @@ public class WorkerListener {
     }
     DecisionStamp stamp = decision.stamp();
     if (stamp.hasNodeId()) {
-      recordEpoch(Objects.requireNonNull(stamp.decisionNodeId()), stamp.decisionEpoch());
+      recordEpoch(Objects.requireNonNull(stamp.nodeId()), stamp.epoch());
     }
     DecisionKind kind = decision.kind();
     DispatchTask task = new LiveDecision(decision, false);
-    boolean accepted = kind.isControl()
-      ? dispatcher.submitControl(decision.cacheKey(), task)
-      : dispatcher.submit(decision.cacheKey(), task, 1, kind.needsJitter());
+    boolean accepted =
+      kind == DecisionKind.COOL
+        ? dispatcher.submitControl(decision.key(), task)
+        : dispatcher.submit(decision.key(), task, 1, kind == DecisionKind.HOT);
     if (!accepted) {
       onDispatchRejected(decision);
     }
@@ -347,7 +348,7 @@ public class WorkerListener {
 
     // Fold against the same liveness rule grant() applies so a dead incarnation's stamp cannot
     // suppress decisions from the replacement incarnation.
-    DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).decision().cacheKey());
+    DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).decision().key());
     if (effective != null && !sameIncarnation(effective, batch.get(0).decision().stamp())) {
       // A cross-node takeover. The resident lease still belongs to the prior owner, and the ring
       // may still route the key there, so folding `[HOT(newOwner), COOL(newOwner)]` into the COOL
@@ -439,8 +440,8 @@ public class WorkerListener {
       if (!listeners.isEmpty() && grantedLease != null) {
         // An applied HOT always carries its lease; the guard is what proves that to the compiler
         // instead of a dereference that would only fail on a broken invariant.
-        fireListeners("onHot", decision.cacheKey(), listener ->
-          listener.onHot(grantedLease, result.newlyHot(), fromSnapshot)
+        fireListeners("onHot", decision.key(), listener ->
+          listener.onHot(new HotKeyListener.HotEvent(grantedLease, result.newlyHot(), fromSnapshot))
         );
       }
     } else {
@@ -474,7 +475,7 @@ public class WorkerListener {
     WorkerDecision cool = new WorkerDecision(
       0L,
       lease.key(),
-      new DecisionStamp(lease.stamp().decisionVersion(), revoke.workerId(), revoke.epoch(), DecisionKind.COOL)
+      new DecisionStamp(lease.stamp().version(), revoke.workerId(), revoke.epoch(), DecisionKind.COOL)
     );
     // A snapshot reconciliation is exactly the "this did not happen just now" case: the lease was
     // granted while this instance was disconnected, so a handler must not treat the revoke as a
@@ -496,7 +497,7 @@ public class WorkerListener {
     if (heatDirectory.revoke(decision).endedLease() != null) {
       // A COOL leaves the value resident but stops justifying background warming; cancelling keeps
       // a scheduled task from reloading a key the control plane just classified as cold.
-      cancelColdRenewal(decision.cacheKey());
+      cancelColdRenewal(decision.key());
     }
   }
 
@@ -516,14 +517,14 @@ public class WorkerListener {
    */
   private static boolean isSameIncarnationBatch(List<LiveDecision> batch) {
     DecisionStamp first = batch.get(0).decision().stamp();
-    String nodeId = first.decisionNodeId();
+    String nodeId = first.nodeId();
     if (nodeId == null || nodeId.isBlank()) {
       return false;
     }
-    long epoch = first.decisionEpoch();
+    long epoch = first.epoch();
     for (int i = 1; i < batch.size(); i++) {
       DecisionStamp stamp = batch.get(i).decision().stamp();
-      if (!nodeId.equals(stamp.decisionNodeId()) || stamp.decisionEpoch() != epoch) {
+      if (!nodeId.equals(stamp.nodeId()) || stamp.epoch() != epoch) {
         return false;
       }
     }
@@ -573,9 +574,9 @@ public class WorkerListener {
       return;
     }
     if (decision.isHot()) {
-      fireListeners("onHotSkipped", decision.cacheKey(), listener -> listener.onHotSkipped(decision, reason));
+      fireListeners("onHotSkipped", decision.key(), listener -> listener.onHotSkipped(decision, reason));
     } else {
-      fireListeners("onCoolSkipped", decision.cacheKey(), listener -> listener.onCoolSkipped(decision, reason));
+      fireListeners("onCoolSkipped", decision.key(), listener -> listener.onCoolSkipped(decision, reason));
     }
   }
 
@@ -584,7 +585,9 @@ public class WorkerListener {
     if (listeners.isEmpty()) {
       return;
     }
-    fireListeners("onCool", lease.key(), listener -> listener.onCool(lease, reason, fromSnapshot));
+    fireListeners("onCool", lease.key(), listener ->
+      listener.onCool(new HotKeyListener.CoolEvent(lease, reason, fromSnapshot))
+    );
   }
 
   /** Dispatches a listener callback safely through {@link DecisionPlaneSupport#fireHooks}. */

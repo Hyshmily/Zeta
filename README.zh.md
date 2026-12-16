@@ -452,31 +452,7 @@ zeta:
 
 ### 门面接口 `Zeta`
 
-注入 `Zeta` Bean 即可调用完整编程式接口：
-
-- **读与批量读**：`get` / `getAll` 命中 L1 时直接返回，未命中经 `SingleFlight` 合并并发回源（`BatchCacheLoader` 按熔断器分片每次仅执行一次批量回源），并自动参与热点计数。
-- **零副作用探针**：`peek`、`peekEntry`、`peekAll` 与 `peekEntries` 仅探查 L1，不触发回源、不计入命中率统计，也不向热点检测器投喂访问（`EntryView` 提供 `valueAs(type)`、`isLive()`、`isStale()`、`remainingHardMs()` 等只读视图方法）。
-- **写与失效**：`put`、`putAll`、`invalidate`、`clearAll` 与 `clearPrefix` 支持 `PutPolicy` / `InvalidatePolicy`（包括跨实例 `sync` 广播以及 Spring 事务提交后 `afterCommit` 延迟发布）。
-- **主动刷新**：`refresh` / `refreshAll` 立即基于 `Supplier`、`CacheLoader`、`BatchCacheLoader` 或各 Key 模式已注册的后台 Loader 刷新条目，传入 `sync = true` 时同时向对端广播 `REFRESH`（仅更新值，沿用驻留条目的已有 TTL 契约）。
-- **子平面**：`zeta.warm()`（`Zeta.Warm`）提供 `prewarm` / `prewarmAll`、`renew` / `renewAll` 与只读策略/状态查询（`resolve`、`resolvePattern`、`defaultPolicy`、`isEnabled`、`isKeepWarmArmed`）；`zeta.detector()` 查询本地 Top-K 与集群 `HeatLease`；`zeta.stats()` 读取运行期统计；`zeta.unsafe()` 暴露底层 Caffeine 表并配套显式 `forgetDedup`。
-
-```java
-// 批量读并显式指定 TTL：并发未命中按 Key 经 SingleFlight 合并
-Map<String, User> users = zeta.getAll(userKeys, userRepo::findAllByKeys, GetPolicy.ofTtl(Duration.ofMinutes(5)));
-
-// 零副作用快照明细探测（不回源、不计热点、不计命中率）
-EntryView view = zeta.peekEntry("users:42");
-Map<String, EntryView> views = zeta.peekEntries(userKeys);
-
-// 立即刷新（sync = true 时向对端广播 REFRESH；省略 Loader 时复用模式已注册的后台 Loader）
-zeta.refresh("users:42", true);
-zeta.refreshAll(userKeys, userRepo::findAllByKeys, true);
-
-// 异步预热子平面：冷预热与驻留续期（单条或批量），不阻塞调用线程
-CompletionStage<Map<String, WarmOutcome>> prewarmed = zeta.warm().prewarmAll(userKeys, userRepo::findAllByKeys);
-CompletionStage<WarmOutcome> renewed = zeta.warm().renew("users:42");
-KeyPolicyView resolved = zeta.warm().resolve("users:42");
-```
+注入 `Zeta` Bean（Spring Bean 名称为 `zeta`）即可调用完整编程式接口：
 
 ### `CacheLoader` 与 `BatchCacheLoader` SPI
 
@@ -498,7 +474,7 @@ Map<String, User> batch = zeta.getAll(keys, userRepository::findAllByKeys);
 CacheLoader<String, User> userLoader = new CacheLoader<>() {
   @Override
   public User load(String key) {
-    // 前台未命中：开启 GetPolicy.callerRunsLoader 时在原调用栈执行，可访问调用方事务或安全上下文
+    // 前台未命中：开启 GetPolicy.defaults().callerRuns() 时在原调用栈执行，可访问调用方事务或安全上下文
     return userRepository.findByKey(key);
   }
 
@@ -519,84 +495,88 @@ CacheLoader<String, User> userLoader = new CacheLoader<>() {
 User user = zeta.get("user:1", userLoader);
 ```
 
-若只需组合上述接缝，可直接调用静态工厂，无需匿名内部类：
-`CacheLoader.admitting(load, isCacheable)`、`CacheLoader.reloading(load, reload[, isCacheable])`、`CacheLoader.supplying(load)`（把无参 `Supplier` 适配为 `CacheLoader`；`get`/`refresh`/`warm` 的 `Supplier` 重载使用同一适配语义）、`BatchCacheLoader.admitting(loadBatch, isCacheable)` 与 `BatchCacheLoader.reloading(loadBatch, reloadBatch[, isCacheable])`。同一 `BatchCacheLoader` 可复用于 `zeta.getAll(...)`、`zeta.refreshAll(...)`、`zeta.warm().prewarmAll(...)` 与 `zeta.warm().renewAll(...)`（在预热/续期路径上每个熔断器分片仅发起一次批量调用并消耗一个后台许可）。
-
 **不同 Loader 注册状态下的框架行为**：
 
-| 框架组件                                       | 该 Key 模式已注册 Loader（或命中 `fallbackLoader`）                   | 均未注册 Loader                                                                                                                                |
-| ---------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HotKeyHandler` 预热                           | 异步加载缺值，并为已驻留条目开启主动刷新；连接快照只开启主动刷新      | 跳过预热；`HOT` 仍正常触发 `HotKeyListener`                                                                                                    |
-| `CacheSyncListener`（对端 `REFRESH`）          | 异步回源并按版本更新 L1                                               | 降级为按版本本地失效（存在活跃驻留条目或允许冷预热时记 `NO_LOADER`；若缺失/硬过期且不可预热，则记 `ABSENT_NOT_PREWARMABLE`），下次读取时再回源 |
-| `SyncPolicy.settle`（对端 `REFRESH` 落库钩子） | 回源完成后进入 `settle`，可改写或拦截结果（改写后复检 `isCacheable`） | 不会进入此步骤（因无 Loader 可回源，已在上一步降级为本地失效）                                                                                 |
+| 框架组件                                       | 该 Key 模式已注册 Loader（或命中 `fallbackLoader`）                   | 均未注册 Loader                                                                                                                         |
+| ---------------------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyHandler` 预热                           | 异步加载缺值，并为已驻留条目开启主动刷新；连接快照只开启主动刷新      | 跳过预热；`HOT` 仍正常触发 `HotKeyListener`                                                                                             |
+| `CacheSyncListener`（对端 `REFRESH`）          | 异步回源并按版本更新 L1                                               | 降级为按版本本地失效（存在活跃驻留条目或允许冷预热时记 `NO_LOADER`；若缺失/硬过期且不可预热，则记 `NOT_PREWARMABLE`），下次读取时再回源 |
+| `SyncPolicy.settle`（对端 `REFRESH` 落库钩子） | 回源完成后进入 `settle`，可改写或拦截结果（改写后复检 `isCacheable`） | 不会进入此步骤（因无 Loader 可回源，已在上一步降级为本地失效）                                                                          |
 
 ### 编程式预热注册（`ZetaWarmConfigurer`）
 
-后台触发策略（`prewarm` / `keep-warm`）与模式级静态 TTL 均按 Key 模式集中配置——通过 `ZetaWarmConfigurer` 注册，或由运维在 `zeta.local.warm.overrides` 中覆盖触发器；而后台 Loader 既可以通过 `@ZetaCached(warmPattern = ...)`（适用于参数可逆的读方法）绑定，也可以在 `ZetaWarmConfigurer` 中声明（适用于复杂映射、自定义 `CacheLoader`、覆盖模式 TTL 或配置 `fallbackLoader`）。模式支持精确业务 Key（`"home_banner"`）或带尾部 `*` 的业务 Key 前缀（`"users:*"`），Loader 收到的就是这串业务 Key 原文。所有 Configurer 执行完毕后注册表在启动期冻结，不再接受运行时变更：
+后台触发策略（`prewarm` / `keep-warm`）与模式级静态 TTL 均按 Key 模式集中配置——通过 `ZetaWarmConfigurer` 注册，或由运维在 `zeta.local.warm.overrides` 中覆盖触发器；而后台 Loader 既可以通过 `@ZetaCached(warmPattern = ...)`（适用于参数可逆的读方法）绑定，也可以在 `ZetaWarmConfigurer` 中声明（适用于复杂映射、自定义 `CacheLoader`、覆盖模式 TTL 或配置 `fallbackLoader`；框架不会自动拾取独立的 `@Bean CacheLoader<String, Object>`）。模式支持精确业务 Key（`"home_banner"`）或带尾部 `*` 的业务 Key 前缀（`"users:*"`），通过 Lambda DSL `registry.pattern(pattern, rule -> ...)` 配置，Lambda 返回即自动发布并封存。所有 Configurer 执行完毕后注册表在启动期冻结，不再接受运行时变更：
 
 ```java
 @Configuration
 public class WarmConfiguration {
 
   @Bean
-  ZetaWarmConfigurer warmConfig(UserRepository userRepo, QuoteFeed quoteFeed, GenericSource fallbackSource) {
+  ZetaWarmConfigurer warmConfig(
+    UserRepository userRepo,
+    OrderRepository orderRepo,
+    BannerRepository bannerRepo,
+    GenericSource fallbackSource
+  ) {
     return (registry) -> {
-      // 1. 前缀模式：Loader 收到业务 Key 原文（"users:42"），即调用方写入缓存的那串字符。
-      // 不追加前缀，不做编码、解码或信封拆解。
-      registry
-        .pattern("users:*")
-        .loader(
-          new CacheLoader<String, User>() {
-            @Override
-            public User load(String key) {
-              return userRepo.findByCacheKey(key);
+      // 1. 前缀模式 + 全量 Key Loader：Loader 收到业务 Key 原文（"users:42"），不追加前缀或解码
+      registry.pattern("users:*", (rule) ->
+        rule
+          .loader(
+            new CacheLoader<String, User>() {
+              @Override
+              public User load(String key) {
+                return userRepo.findByCacheKey(key);
+              }
+
+              @Override
+              public boolean isCacheable(String key, User user) {
+                return user.isActive();
+              }
             }
+          )
+          .prewarm(HeatTrigger.CLUSTER) // OFF | LOCAL | CLUSTER | ANY
+          .keepWarm(HeatTrigger.ANY) // 与 softTtl 独立，需显式开启
+          .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+      );
 
-            @Override
-            public boolean isCacheable(String key, User user) {
-              return user.isActive();
-            }
-          }
-        )
-        .prewarm(HeatTrigger.CLUSTER) // OFF | LOCAL | CLUSTER | ANY
-        .keepWarm(HeatTrigger.ANY) // 与 softTtl 独立，需显式开启
-        .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
-        .register();
+      // 2. 前缀模式 + suffixLoader：剥离 "orders:" 前缀，Loader 仅接收后缀（如 "42"）
+      registry.pattern("orders:*", (rule) ->
+        rule.suffixLoader(orderRepo::findById).prewarm(HeatTrigger.ANY).keepWarm(HeatTrigger.CLUSTER)
+      );
 
-      // 2. 前缀模式 + 普通函数式 Loader：quotes:* 覆盖 "quotes:AAPL" 与 "quotes:MSFT"
-      registry
-        .pattern("quotes:*")
-        .loader(quoteFeed::snapshot)
-        .prewarm(HeatTrigger.ANY)
-        .keepWarm(HeatTrigger.CLUSTER)
-        .register();
+      // 3. 精确模式 + 无参 Supplier Loader 及永久硬 TTL（可选软窗口）
+      registry.pattern("home_banner", (rule) ->
+        rule.loader(bannerRepo::loadCurrent).ttlPermanent(Duration.ofSeconds(30)).warm(HeatTrigger.CLUSTER)
+      );
 
-      // 3. 为没有编程式触发器的模式声明静态时长：预热、续期与对端写入的条目都按此时长落盘，
+      // 4. 为没有编程式触发器的模式声明静态时长：预热、续期与对端写入的条目都按此时长落盘，
       // 而不是套用全局 zeta.local.hard-ttl-ms
-      registry.pattern("flash:*").ttl(Duration.ofSeconds(30)).register();
+      registry.pattern("flash:*", (rule) -> rule.ttl(Duration.ofSeconds(30)));
 
-      // 4. 全局兜底 Loader：仅对未命中任何已声明模式的 Key 生效（如动态多租户前缀）
+      // 5. 全局兜底 Loader：仅对未命中任何已声明模式的 Key 生效（如动态多租户前缀）
       registry.fallbackLoader(fallbackSource::load);
     };
   }
 }
 ```
 
-| 注册方法                  | Loader 接收参数             | 适用场景                                     |
-| ------------------------- | --------------------------- | -------------------------------------------- |
-| `.pattern("users:*")`     | 业务 Key 原文（`users:42`） | 前缀族：所有以 `users:` 开头的 Key           |
-| `.pattern("home_banner")` | 业务 Key（`home_banner`）   | 单个精确条目                                 |
-| `.fallbackLoader(loader)` | 业务 Key                    | 未命中任何已声明模式的 Key，如动态多租户前缀 |
+| 注册方法                                    | Loader 接收参数              | 适用场景                                     |
+| ------------------------------------------- | ---------------------------- | -------------------------------------------- |
+| `.pattern("users:*", p -> p.loader(...))`   | 业务 Key 原文（`users:42`）  | 前缀族：所有以 `users:` 开头的 Key           |
+| `.pattern("orders:*", p -> p.suffixLoader)` | 剥离前缀后的后缀（如 `42`）  | 仅需前缀后业务 ID 的前缀族                   |
+| `.pattern("home_banner", p -> p.loader(s))` | 无参（`Supplier`）或精确 Key | 单个精确条目或无参单例源                     |
+| `.fallbackLoader(loader)`                   | 业务 Key                     | 未命中任何已声明模式的 Key，如动态多租户前缀 |
 
 ## 声明式注解
 
 Zeta 提供与 Spring Cache 风格贴近、但语义更严谨的声明式注解体系：
 
-| 注解              | 作用目标                 | 核心语义                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ----------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ZetaCached`     | 方法、注解类型           | 读穿透：命中直接返回，未命中执行一次并缓存非 `null` 结果。`key` 必填，其 SpEL 结果即字面缓存 Key。`condition` 在 Key 解析前生效；`Optional<T>` 自动拆包存储领域值。`stalePolicy`（`SOFT_REFRESH` / `REVALIDATE` / `RETURN`）与 `report` 控制软过期处理与 Worker 上报。可选 `warmPattern` 在结构可逆时直接把该方法绑定为其 Key 模式的后台 Loader（零参精确 Key，或单可逆标量参数的尾部 `*` 前缀；预热/主动刷新触发器与模式级静态 TTL 仍归 `ZetaWarmConfigurer` / `zeta.local.warm.overrides` 管理）。 |
-| `@ZetaPut`        | 方法、注解类型           | 写穿透：先执行方法体再缓存非 `null` 结果。`key` 必填，支持引用 `#result`（方法体返回后求值）；默认 `sync = false` 仅本地写入（与 `PutPolicy.defaults()` 一致）；同一方法可同时声明 `@ZetaInvalidate` 清理关联缓存。                                                                                                                                                                                                                                                                                  |
-| `@ZetaInvalidate` | 方法、注解类型（可重复） | 缓存失效：默认方法体返回后执行（可用 `#result`）；`beforeInvocation = true` 改为前置失效。`key`（可配 `eachKey` 批量展开）与 `prefix`（走 `clearPrefix` 语义）互斥二选一；两者都空或都非空均在启动期失败。                                                                                                                                                                                                                                                                                           |
+| 注解              | 作用目标                 | 核心语义                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ----------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ZetaCached`     | 方法、注解类型           | 读穿透：命中直接返回，未命中执行一次并缓存非 `null` 结果。`key` 必填，其 SpEL 结果即字面缓存 Key。`condition` 在 Key 解析前生效；`Optional<T>` 自动拆包存储领域值。`hardTtl` / `softTtl` 支持可读时长字面量（`"500ms"`、`"30s"`、`"5m"`、`"1h"`、`"7d"`、`"PT5M"`）、关键字（`hardTtl` 支持 `"permanent"`，`softTtl` 支持 `"off"`）、整数毫秒、`${...}` 占位符以及返回 `Duration` / `Number` / `String` 的 SpEL 表达式。`stalePolicy`（`SOFT_REFRESH` / `REVALIDATE` / `RETURN`）与 `report` 控制软过期处理与 Worker 上报。可选 `warmPattern` 在结构可逆时直接把该方法绑定为其 Key 模式的后台 Loader（零参精确 Key，或单可逆标量参数的尾部 `*` 前缀；预热/主动刷新触发器与模式级静态 TTL 仍归 `ZetaWarmConfigurer` / `zeta.local.warm.overrides` 管理）。 |
+| `@ZetaPut`        | 方法、注解类型           | 写穿透：先执行方法体再缓存非 `null` 结果。`key` 必填，支持引用 `#result`（方法体返回后求值）；`hardTtl` / `softTtl` 支持与 `@ZetaCached` 相同的时长、关键字、占位符与 SpEL 形式；默认 `sync = false` 仅本地写入（与 `PutPolicy.defaults()` 一致）；同一方法可同时声明 `@ZetaInvalidate` 清理关联缓存。                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `@ZetaInvalidate` | 方法、注解类型（可重复） | 缓存失效：默认方法体返回后执行（可用 `#result`）；`beforeInvocation = true` 改为前置失效。`key`（单 Key `invalidate`）、`keys`（数组/`Iterable` 批量 `invalidateAll`）与 `prefix`（`clearPrefix` 语义）严格三选一互斥；未声明或声明多个均在启动期失败。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ### 组合注解
 
@@ -605,7 +585,7 @@ Zeta 提供与 Spring Cache 风格贴近、但语义更严谨的声明式注解�
 ```java
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)
-@ZetaCached(hardTtl = "3600000", softTtl = "-1")
+@ZetaCached(hardTtl = "1h", softTtl = "off")
 public @interface DictCached {
   @AliasFor(annotation = ZetaCached.class, attribute = "key")
   String key() default "'dict:' + #code";
@@ -620,12 +600,14 @@ public @interface DictCached {
 public class CatalogService {
 
   // key / hardTtl / softTtl 均支持 ${...} 占位符（启动期一次性解析）
+  // hardTtl / softTtl 支持可读时长（"500ms"、"30s"、"5m"、"1h"、"7d"、"PT5M"）、关键字（hardTtl 为 "permanent"，softTtl 为 "off"）、
+  // 整数毫秒以及返回 Duration / Number / String 的 SpEL 表达式。
   // key 必填：不存在隐式默认 Key，业务必须把 Key 写出来。
   // 表达式结果按原文作为缓存 Key（此处即 "catalog:7:1"）；其它非 null 标量走 String.valueOf，
   // 而数组、Collection、Map 作为顶层 Key 会被拒绝。
   @ZetaCached(
     key = "'${app.cache.catalog:catalog}:' + #categoryId + ':' + #page",
-    hardTtl = "${app.cache.catalog-ttl:120000}"
+    hardTtl = "${app.cache.catalog-ttl:2m}"
   )
   public PageResult<Product> listProducts(Long categoryId, Set<String> tags, int page) {
     return productRepository.findByCategory(categoryId, tags, page);
@@ -642,10 +624,10 @@ public class CatalogService {
 @Service
 public class OrderReadService {
 
-  // softTtl = 10s：软过期后立即返回陈旧值，并在后台合并执行单次刷新
-  // hardTtl 支持动态表达式：仅在未命中或刷新时求值，L1 命中路径零开销
+  // softTtl = "10s"：软过期后立即返回陈旧值，并在后台合并执行单次刷新
+  // hardTtl 支持动态表达式（返回 Duration、Number 或时长 String）：仅在未命中或刷新时求值，L1 命中路径零开销
   // 注意：后台刷新通过反射直接调用目标方法，不经过事务/安全等外层切面；依赖请求态的方法请勿配置 softTtl
-  @ZetaCached(key = "'orders:' + #orderId", softTtl = "10000", hardTtl = "#isVip ? 120000 : 60000")
+  @ZetaCached(key = "'orders:' + #orderId", softTtl = "10s", hardTtl = "#isVip ? '2m' : '1m'")
   public Order getOrder(String orderId, boolean isVip) {
     return orderRepository.findById(orderId);
   }
@@ -693,12 +675,12 @@ public class AccountWriteService {
   // 1. 插入后按自增主键回写，并支持动态 TTL 与结果否决
   // key 必填；引用 #result 的 Key 在方法体返回后求值，因此前缀须由业务自行写出
   // unless 为 true 或 #result.id 为 null 时跳过写入；sync = true 本地写入新值，并向对端实例广播
-  // 带版本的 INVALIDATE（不传输值，支持永久 hardTtl）
+  // 带版本的 INVALIDATE（不传输值，支持 "permanent" 永久 hardTtl）
   @ZetaPut(
     key = "'accounts:' + #result.id",
     unless = "#result.status != 'ACTIVE'",
-    hardTtl = "#result.isVip() ? 3600000 : 600000",
-    softTtl = "30000",
+    hardTtl = "#result.isVip() ? '1h' : '10m'",
+    softTtl = "30s",
     sync = true
   )
   public Account createAccount(AccountDraft draft) {
@@ -713,8 +695,8 @@ public class AccountWriteService {
     key = "'user_sessions:' + #token",
     condition = "#token != null",
     sync = false,
-    hardTtl = "1800000",
-    softTtl = "-1"
+    hardTtl = "30m",
+    softTtl = "off"
   )
   public Optional<UserSession> refreshLocalSession(String token) {
     return sessionClient.fetchRemoteSession(token);
@@ -735,14 +717,14 @@ public class InventoryWriteService {
     inventoryRepository.decrease(skuId, quantity);
   }
 
-  // eachKey = true：展开数组或 Iterable 批量失效（单次上限 1024 个元素）。
-  // 每个元素都必须是一条完整的业务 Key，且必须显式声明 key
-  @ZetaInvalidate(key = "#skuKeys", eachKey = true, condition = "#skuKeys != null")
+  // keys：展开数组或 Iterable 经 invalidateAll 批量失效（单次去重上限 1024 个元素）。
+  // 每个元素都必须是一条完整的业务 Key，且 key / keys / prefix 严格三选一互斥。
+  @ZetaInvalidate(keys = "#skuKeys", condition = "#skuKeys != null")
   public void deleteAll(String[] skuKeys) {
     inventoryRepository.deleteAll(skuKeys);
   }
 
-  // prefix：走 clearPrefix 清空整个 Key 族，与 key / eachKey 互斥。
+  // prefix：走 clearPrefix 清空整个 Key 族，与 key / keys 严格互斥。
   // 前缀必须以分隔符收尾——写成 "inventory" 会连 "inventory_audit:1" 一起清掉
   @ZetaInvalidate(prefix = "'inventory:'")
   public void rebuildInventory() {
@@ -798,17 +780,17 @@ public class ZetaObserverConfiguration {
 
 **回调触发时机速查**：
 
-| 扩展接口         | 回调方法                                    | 触发条件与枚举值                                                                                                                                                                                                                                                                                                     |
-| ---------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HotKeyListener` | `onHot(lease, newlyHot, fromSnapshot)`      | 有效 HOT 租约授予（重复续租广播时 `newlyHot` 为 `false`）                                                                                                                                                                                                                                                            |
-| `HotKeyListener` | `onCool(lease, reason, fromSnapshot)`       | 活跃 HOT 租约终止（`HeatLease.EndReason`）：`COOL`、`INCARNATION_DEAD`、`EVICTED`                                                                                                                                                                                                                                    |
-| `HotKeyListener` | `onHotSkipped(decision, reason)`            | HOT 被拒绝（`DecisionSkipReason`）：`VERSION_STALE`、`COVERED_BY_NEWER_DECISION`、`INCARNATION_DEAD`                                                                                                                                                                                                                 |
-| `HotKeyListener` | `onCoolSkipped(decision, reason)`           | COOL 被拒绝（`DecisionSkipReason`）：`VERSION_STALE`、`GHOST_COOL`、`COVERED_BY_NEWER_DECISION`、`INCARNATION_DEAD`                                                                                                                                                                                                  |
-| `SyncHook`       | `afterValueApplied(event, entry)`           | 对端 `REFRESH` 回源成功并写入 L1                                                                                                                                                                                                                                                                                     |
-| `SyncHook`       | `afterValueDegraded(event, reason, effect)` | 值同步降级为本地失效（`SyncHook.DegradeReason`，附带 `SyncHook.DegradeEffect` 的 `REMOVED` / `SOFT_EXPIRED`）：`NO_LOADER`、`VALUE_NOT_FOUND`、`VALUE_DECLINED_BY_LOADER`、`DEGRADED_TO_INVALIDATE`、`ABSENT_NOT_PREWARMABLE`、`REFRESH_REJECTED`、`REFRESH_SUPPRESSED_BREAKER`、`REFRESH_TIMEOUT`、`REFRESH_FAILED` |
-| `SyncHook`       | `afterInvalidate(event)`                    | 对端 `INVALIDATE` 已应用                                                                                                                                                                                                                                                                                             |
-| `SyncHook`       | `afterClear(clears, affectedEntries)`       | 批量 clear 合并扫描完成                                                                                                                                                                                                                                                                                              |
-| `SyncHook`       | `onSkipped(event, reason)`                  | 同步事件未生效（`SyncHook.SkipReason`）：`VERSION_STALE`、`INVALIDATION_TOMBSTONE`、`COVERED_BY_NEWER_EVENT`、`POLICY_REJECTED`、`POLICY_FAILED`                                                                                                                                                                     |
+| 扩展接口         | 回调方法                                      | 触发条件与枚举值                                                                                                                                                                                                                                    |
+| ---------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HotKeyListener` | `onHot(HotEvent)`                             | 有效 HOT 租约授予（`HotKeyListener.HotEvent`：`lease()`、`key()`、`stamp()`、`newlyHot()`、`fromSnapshot()`、`inPrefix()`、`stripPrefix()`；重复续租广播时 `newlyHot()` 为 `false`）                                                                |
+| `HotKeyListener` | `onCool(CoolEvent)`                           | 活跃 HOT 租约终止（`HotKeyListener.CoolEvent`：`lease()`、`key()`、`stamp()`、`reason()`、`fromSnapshot()`、`inPrefix()`、`stripPrefix()`；`HeatLease.EndReason`：`COOL`、`INCARNATION_DEAD`、`EVICTED`）                                           |
+| `HotKeyListener` | `onHotSkipped(decision, reason)`              | HOT 被拒绝（`DecisionSkipReason`）：`VERSION_STALE`、`COVERED_BY_NEWER_DECISION`、`INCARNATION_DEAD`（`WorkerDecision` 提供 `key()`、`stamp()`、`kind()`、`isHot()`、`isCool()`、`inPrefix()`、`stripPrefix()`）                                    |
+| `HotKeyListener` | `onCoolSkipped(decision, reason)`             | COOL 被拒绝（`DecisionSkipReason`）：`VERSION_STALE`、`GHOST_COOL`、`COVERED_BY_NEWER_DECISION`、`INCARNATION_DEAD`                                                                                                                                 |
+| `SyncHook`       | `afterRefresh(event, entry)`                  | 对端 `REFRESH` 回源成功并写入 L1                                                                                                                                                                                                                    |
+| `SyncHook`       | `afterRefreshDegraded(event, reason, effect)` | 对端 `REFRESH` 降级为本地失效（`SyncHook.DegradeReason`，附带 `SyncHook.DegradeEffect` 的 `REMOVED` / `SOFT_EXPIRED`）：`NO_LOADER`、`EMPTY`、`DECLINED`、`POLICY_INVALIDATED`、`NOT_PREWARMABLE`、`SATURATED`、`BREAKER_OPEN`、`TIMEOUT`、`FAILED` |
+| `SyncHook`       | `afterInvalidate(event)`                      | 对端 `INVALIDATE` 已应用                                                                                                                                                                                                                            |
+| `SyncHook`       | `afterClear(clears, affectedEntries)`         | 批量 clear 合并扫描完成                                                                                                                                                                                                                             |
+| `SyncHook`       | `onSkipped(event, reason)`                    | 同步事件未生效（`SyncHook.SkipReason`）：`VERSION_STALE`、`INVALIDATION_TOMBSTONE`、`COVERED_BY_NEWER_EVENT`、`POLICY_REJECTED`、`POLICY_FAILED`                                                                                                    |
 
 ---
 
@@ -842,10 +824,10 @@ public class ZetaStrategyConfiguration {
         if (context.fromSnapshot()) {
           return;
         }
-        if (context.inPrefix("flash:")) {
-          // 动态 TTL：使用本次调用已知的时长写入。Loader 收到的是业务 Key 原文（如 "flash:42"）；
-          // 没有信封可剥离，也没有任何解码步骤。
-          context.prewarm((key) -> flashSaleLoader.load(key), Duration.ofSeconds(30), Duration.ofSeconds(10));
+        String flashId = context.stripPrefix("flash:");
+        if (flashId != null) {
+          // 单参 Duration 继承全局默认软 TTL；双参 (hardTtl, null) 显式关闭软 TTL
+          context.prewarm(() -> flashSaleLoader.load(context.key()), Duration.ofSeconds(30), Duration.ofSeconds(10));
           return;
         }
         context.prewarm(); // 该 Key 模式的预热策略 + 静态 TTL
@@ -874,7 +856,7 @@ public class ZetaStrategyConfiguration {
           return event.affectsPrefix("users:") ? Admission.PROCEED : Admission.SKIP;
         }
         // orders 族拒绝跨节点回源，改为直接本地失效
-        if (event.isValue() && event.affectsPrefix("orders:")) {
+        if (event.isRefresh() && event.affectsPrefix("orders:")) {
           return Admission.INVALIDATE_LOCAL;
         }
         return event.affectsPrefix("users:") ? Admission.PROCEED : Admission.SKIP;
@@ -901,16 +883,16 @@ public class ZetaStrategyConfiguration {
 
 **`SyncPolicy.Admission` 与 `SyncPolicy.ValueAction` 语义对照**：
 
-| 准入决策 (`SyncPolicy.Admission`) | `REFRESH`                                          | `INVALIDATE`                      | `INVALIDATE_ALL` / `INVALIDATE_PREFIX`     |
-| --------------------------------- | -------------------------------------------------- | --------------------------------- | ------------------------------------------ |
-| `PROCEED`                         | 触发回源，成功后交由 `settle` 决定                 | 按版本驱逐本地条目                | 记录水位并参与合并扫描                     |
-| `INVALIDATE_LOCAL`                | 跳过回源，降级本地失效（`DEGRADED_TO_INVALIDATE`） | 等效 `PROCEED`（本身即删除）      | 等效 `PROCEED`（本身即本地扫描）           |
-| `SKIP`                            | 保持条目不变（`POLICY_REJECTED`）                  | 保持条目不变（`POLICY_REJECTED`） | 该条 clear 不参与扫描（`POLICY_REJECTED`） |
+| 准入决策 (`SyncPolicy.Admission`) | `REFRESH`                                      | `INVALIDATE`                      | `INVALIDATE_ALL` / `INVALIDATE_PREFIX`     |
+| --------------------------------- | ---------------------------------------------- | --------------------------------- | ------------------------------------------ |
+| `PROCEED`                         | 触发回源，成功后交由 `settle` 决定             | 按版本驱逐本地条目                | 记录水位并参与合并扫描                     |
+| `INVALIDATE_LOCAL`                | 跳过回源，降级本地失效（`POLICY_INVALIDATED`） | 等效 `PROCEED`（本身即删除）      | 等效 `PROCEED`（本身即本地扫描）           |
+| `SKIP`                            | 保持条目不变（`POLICY_REJECTED`）              | 保持条目不变（`POLICY_REJECTED`） | 该条 clear 不参与扫描（`POLICY_REJECTED`） |
 
 | 值处理决策 (`SyncPolicy.ValueAction`) | 生效行为                                                           |
 | ------------------------------------- | ------------------------------------------------------------------ |
 | `SyncPolicy.ValueAction.apply(val)`   | 按事件版本写入，写入前复检守卫与 `isCacheable`；被拒绝时降级为失效 |
-| `SyncPolicy.ValueAction.INVALIDATE`   | 丢弃回源值，按版本本地失效（`DEGRADED_TO_INVALIDATE`）             |
+| `SyncPolicy.ValueAction.INVALIDATE`   | 丢弃回源值，按版本本地失效（`POLICY_INVALIDATED`）                 |
 | `SyncPolicy.ValueAction.SKIP`         | 保持本地驻留条目不变（`POLICY_REJECTED`）                          |
 
 ## 监控与文档导航

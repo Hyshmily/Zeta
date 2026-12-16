@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.DefaultZeta;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.policy.KeyPattern;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import java.util.Arrays;
@@ -50,7 +51,7 @@ class FacadeReadWriteVerbsTest {
   void refreshUsesThePatternLoader() {
     try (StampTestSupport support = new StampTestSupport(null)) {
       AtomicInteger reloads = new AtomicInteger();
-      KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+      KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
       policies.registerProgrammaticPattern(
         KeyPattern.parse("users:*"),
         null,
@@ -76,7 +77,7 @@ class FacadeReadWriteVerbsTest {
   @DisplayName("refresh without a registered loader is a wiring error, not a silent no-op")
   void refreshWithoutALoaderFails() {
     try (StampTestSupport support = new StampTestSupport(null)) {
-      KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties(), null);
+      KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
       policies.registerProgrammaticPattern(KeyPattern.parse("users:*"), null, null, null, null);
       policies.validateAndFreeze();
       Zeta zeta = facade(support.cache, policies);
@@ -106,7 +107,7 @@ class FacadeReadWriteVerbsTest {
         (key, value) -> !"skip-b".equals(value)
       );
 
-      zeta.refreshAll(List.of("a", "b", "c", "a"), loader, true);
+      zeta.refreshAll(List.of("a", "b", "c", "a"), loader, RefreshPolicy.synced());
 
       assertThat(calls).as("single batch reload call, no N+1").hasValue(1);
       assertThat(support.cache.<String>peek("a")).isEqualTo("new-a");
@@ -192,6 +193,28 @@ class FacadeReadWriteVerbsTest {
       assertThat(support.l1.getIfPresent("expired")).as("hard-expired entry evicted on peek").isNull();
       assertThat(zeta.stats().hitCount()).as("batch peeks must stay stats-quiet").isZero();
       assertThat(zeta.stats().missCount()).isZero();
+    }
+  }
+
+  @Test
+  @DisplayName("typed peek and peekAll return matching types, drop mismatched types cleanly, and reject null Class")
+  void typedPeekAndPeekAllGuardTypesWithoutClassCastException() {
+    try (StampTestSupport support = new StampTestSupport(null)) {
+      Zeta zeta = facade(support.cache, null);
+      support.cache.putLocal("str", "hello", 60_000L, 0L);
+      support.cache.putLocal("num", 42, 60_000L, 0L);
+
+      String str = zeta.peek("str", String.class);
+      String mismatched = zeta.peek("num", String.class);
+      Map<String, String> strings = zeta.peekAll(List.of("str", "num", "absent"), String.class);
+
+      assertThat(str).isEqualTo("hello");
+      assertThat(mismatched).isNull();
+      assertThat(strings).containsExactly(Map.entry("str", "hello"));
+      assertThat(zeta.stats().hitCount()).isZero();
+      assertThat(zeta.stats().missCount()).isZero();
+      assertThatThrownBy(() -> zeta.peek("str", null)).isInstanceOf(NullPointerException.class);
+      assertThatThrownBy(() -> zeta.peekAll(List.of("str"), null)).isInstanceOf(NullPointerException.class);
     }
   }
 }

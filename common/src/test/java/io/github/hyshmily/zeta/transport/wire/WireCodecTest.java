@@ -88,17 +88,29 @@ class WireCodecTest {
 
   @Test
   void aDecisionRoundTripsItsStampAndTraceId() {
-    WorkerDecision original = new WorkerDecision(
-      3L,
-      "user:42",
-      new DecisionStamp(9L, "worker-1", 17L, DecisionKind.COOL)
-    );
+    for (DecisionKind kind : DecisionKind.values()) {
+      WorkerDecision original = new WorkerDecision(3L, "user:42", new DecisionStamp(9L, "worker-1", 17L, kind));
 
-    WorkerDecision decoded = WireCodec.decodeDecision(decisionFrame(original, "order"), ACCEPT_ALL);
+      WorkerDecision decoded = WireCodec.decodeDecision(decisionFrame(original, "order"), ACCEPT_ALL);
 
-    assertThat(decoded).isNotNull();
-    assertThat(decoded).isEqualTo(original);
-    assertThat(decoded.kind()).isEqualTo(DecisionKind.COOL);
+      assertThat(decoded).isNotNull();
+      assertThat(decoded).isEqualTo(original);
+      assertThat(decoded.kind()).isEqualTo(kind);
+    }
+  }
+
+  @Test
+  void decodeDecisionKind_roundTripsWireCodesAndRejectsUnknownBytes() {
+    byte hotWire = WireCodec.encodeDecision("k", DecisionKind.HOT, 1L, 1L, 1L, "w", "order").bytes()[1 +
+    ByteWriter.encodedNullableStringSize("order")];
+    byte coolWire = WireCodec.encodeDecision("k", DecisionKind.COOL, 1L, 1L, 1L, "w", "order").bytes()[1 +
+    ByteWriter.encodedNullableStringSize("order")];
+
+    assertThat(WireCodec.decodeDecisionKind(hotWire)).isEqualTo(DecisionKind.HOT);
+    assertThat(WireCodec.decodeDecisionKind(coolWire)).isEqualTo(DecisionKind.COOL);
+    assertThat(WireCodec.decodeDecisionKind((byte) 0)).isNull();
+    assertThat(WireCodec.decodeDecisionKind((byte) 7)).isNull();
+    assertThat(WireCodec.decodeDecisionKind((byte) -1)).isNull();
   }
 
   @Test
@@ -117,17 +129,21 @@ class WireCodecTest {
 
   @Test
   void anUnknownDecisionKindIsDropped() {
-    ByteWriter writer = new ByteWriter(32);
-    writer.writeByte(WireFrame.TAG_DECISION);
-    writer.writeNullableString("order");
-    writer.writeByte(9);
-    writer.writeLong(1L);
-    writer.writeLong(1L);
-    writer.writeLong(1L);
-    writer.writeNullableString("worker-1");
-    writer.writeString("k");
+    for (byte badCode : new byte[] { 0, 9, -1 }) {
+      ByteWriter writer = new ByteWriter(32);
+      writer.writeByte(WireFrame.TAG_DECISION);
+      writer.writeNullableString("order");
+      writer.writeByte(badCode);
+      writer.writeLong(1L);
+      writer.writeLong(1L);
+      writer.writeLong(1L);
+      writer.writeNullableString("worker-1");
+      writer.writeString("k");
 
-    assertThat(WireCodec.decodeDecision(new WireFrame(writer.toByteArray()), ACCEPT_ALL)).isNull();
+      assertThat(WireCodec.decodeDecision(new WireFrame(writer.toByteArray()), ACCEPT_ALL))
+        .as("unknown decision wire code %d", badCode)
+        .isNull();
+    }
   }
 
   @Test
@@ -334,12 +350,12 @@ class WireCodecTest {
   private static WireFrame decisionFrame(WorkerDecision decision, String appName) {
     DecisionStamp stamp = decision.stamp();
     return WireCodec.encodeDecision(
-      decision.cacheKey(),
+      decision.key(),
       stamp.kind(),
-      stamp.decisionVersion(),
-      stamp.decisionEpoch(),
+      stamp.version(),
+      stamp.epoch(),
       decision.id(),
-      stamp.decisionNodeId(),
+      stamp.nodeId(),
       appName
     );
   }

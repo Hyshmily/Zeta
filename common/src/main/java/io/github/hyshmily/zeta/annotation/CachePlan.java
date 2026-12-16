@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.annotation;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.support.*;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
@@ -29,8 +30,12 @@ import java.lang.reflect.Array;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.function.LongSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.expression.EvaluationContext;
@@ -122,7 +127,7 @@ sealed interface CachePlan {
         throw new IllegalStateException(
           "@ZetaCached on " +
             specific +
-            " declares stalePolicy = REVALIDATE but its soft TTL is a constant \"-1\"; a disabled soft window has nothing to revalidate"
+            " declares stalePolicy = REVALIDATE but its soft TTL is disabled (constant \"-1\" or \"off\"); a disabled soft window has nothing to revalidate"
         );
       }
       boolean mayArray = bindings.mayContainArray();
@@ -242,7 +247,7 @@ sealed interface CachePlan {
       if (prebuiltPolicy != null) {
         return prebuiltPolicy;
       }
-      return PutPolicy.create(hardTtl.evaluate(context), softTtl.evaluate(context), sync);
+      return new PutPolicy(hardTtl.evaluate(context), softTtl.evaluate(context), sync);
     }
   }
 
@@ -328,7 +333,7 @@ sealed interface CachePlan {
 
     /**
      * One declared removal. Its kind is exclusive, so an operation always names exactly one removal
-     * shape: one prefix's whole family, one exact key, or an expanded key batch.
+     * shape: one prefix's whole family, one exact key, or a key batch ({@code keys}).
      */
     @Slf4j
     static final class Operation {
@@ -337,10 +342,10 @@ sealed interface CachePlan {
       enum Kind {
         PREFIX,
         SINGLE,
-        EACH,
+        KEYS,
       }
 
-      private static final int MAX_EACH_KEYS = 1024;
+      private static final int MAX_KEYS = 1024;
 
       private final int slot;
       private final Kind kind;
@@ -376,14 +381,14 @@ sealed interface CachePlan {
         return create(-1, Kind.PREFIX, prefix.resultDependent(), policy, condition, prefix, null);
       }
 
-      static Operation eachKey(
+      static Operation keys(
         CompiledExpression expression,
         int slot,
         InvalidatePolicy policy,
         CompiledExpression condition
       ) {
         boolean resultDependent = slot < 0 && expression.referencesResult();
-        return create(slot, Kind.EACH, resultDependent, policy, condition, null, expression);
+        return create(slot, Kind.KEYS, resultDependent, policy, condition, null, expression);
       }
 
       /**
@@ -424,7 +429,7 @@ sealed interface CachePlan {
       private boolean kindReferencesRoot() {
         return switch (kind) {
           case PREFIX, SINGLE -> target().referencesRoot();
-          case EACH -> slot < 0 && expression().referencesRoot();
+          case KEYS -> slot < 0 && expression().referencesRoot();
         };
       }
 
@@ -443,7 +448,7 @@ sealed interface CachePlan {
       private boolean kindNeedsContext() {
         return switch (kind) {
           case PREFIX, SINGLE -> target().needsContext();
-          case EACH -> slot < 0 && expression().needsContext();
+          case KEYS -> slot < 0 && expression().needsContext();
         };
       }
 
@@ -455,7 +460,7 @@ sealed interface CachePlan {
       private boolean kindReadsArguments() {
         return switch (kind) {
           case PREFIX, SINGLE -> target().readsArguments();
-          case EACH -> slot >= 0 || expression().referencesInvocationContext();
+          case KEYS -> slot >= 0 || expression().referencesInvocationContext();
         };
       }
 
@@ -468,11 +473,11 @@ sealed interface CachePlan {
       Object resolve(Method specific, Object[] args, @Nullable ZetaEvaluationContext context, boolean afterBody) {
         return switch (kind) {
           case PREFIX, SINGLE -> afterBody ? target().resolveOrNull(args, context) : target().resolve(args, context);
-          case EACH -> resolveEach(args, specific, afterBody, context);
+          case KEYS -> resolveKeys(args, specific, afterBody, context);
         };
       }
 
-      private @Nullable Object resolveEach(
+      private @Nullable Object resolveKeys(
         Object[] args,
         Method specific,
         boolean afterBody,
@@ -481,7 +486,7 @@ sealed interface CachePlan {
         Object value = slot >= 0 ? args[slot] : expression().getValue(context);
         if (value == null) {
           if (!afterBody) {
-            throw nullKeyException(expression(), specific);
+            throw nullKeyException(expression(), specific, "cache keys");
           }
           return null;
         }
@@ -497,7 +502,7 @@ sealed interface CachePlan {
         switch (kind) {
           case PREFIX -> zeta.clearPrefix((String) resolved, policy);
           case SINGLE -> zeta.invalidate((String) resolved, policy);
-          case EACH -> zeta.invalidate(castKeys(resolved), policy);
+          case KEYS -> zeta.invalidateAll(castKeys(resolved), policy);
         }
       }
 
@@ -547,11 +552,11 @@ sealed interface CachePlan {
       }
 
       private CompiledExpression expression() {
-        return Objects.requireNonNull(expression, "an eachKey operation carries an expression");
+        return Objects.requireNonNull(expression, "a keys operation carries an expression");
       }
 
       /**
-       * Expands an array or iterable target into distinct keys, stopping at {@link #MAX_EACH_KEYS}.
+       * Expands an array or iterable target into distinct keys, stopping at {@link #MAX_KEYS}.
        * Null elements are skipped and insertion order is preserved so the resulting batch is stable.
        * The cap turns an unbounded SpEL result into a fail-fast declaration error instead of a large
        * invalidation burst.
@@ -561,7 +566,7 @@ sealed interface CachePlan {
           return expandIterable(specific, iterable);
         }
         if (!value.getClass().isArray()) {
-          throw new IllegalStateException("eachKey requires an array or Iterable, got " + value.getClass().getName());
+          throw new IllegalStateException("keys requires an array or Iterable, got " + value.getClass().getName());
         }
         return expandArray(specific, value);
       }
@@ -578,7 +583,7 @@ sealed interface CachePlan {
         }
         Set<String> keys = new LinkedHashSet<>(
           iterable instanceof Collection<?> collection
-            ? CollectionSizing.capacity(Math.min(collection.size(), MAX_EACH_KEYS))
+            ? CollectionSizing.capacity(Math.min(collection.size(), MAX_KEYS))
             : 16
         );
         addKey(specific, keys, first);
@@ -598,7 +603,7 @@ sealed interface CachePlan {
           String key = stringifyKey(first, specific);
           return key == null ? List.of() : List.of(key);
         }
-        Set<String> keys = new LinkedHashSet<>(CollectionSizing.capacity(Math.min(length, MAX_EACH_KEYS)));
+        Set<String> keys = new LinkedHashSet<>(CollectionSizing.capacity(Math.min(length, MAX_KEYS)));
         addKey(specific, keys, first);
         for (int i = 1; i < length; i++) {
           addKey(specific, keys, Array.get(array, i));
@@ -608,9 +613,9 @@ sealed interface CachePlan {
 
       private static void addKey(Method specific, Set<String> keys, @Nullable Object element) {
         String key = stringifyKey(element, specific);
-        if (key != null && keys.add(key) && keys.size() > MAX_EACH_KEYS) {
+        if (key != null && keys.add(key) && keys.size() > MAX_KEYS) {
           throw new IllegalStateException(
-            "eachKey on " + specific + " expands more than " + MAX_EACH_KEYS + " keys; split the batch"
+            "keys on " + specific + " expands more than " + MAX_KEYS + " keys; split the batch"
           );
         }
       }
@@ -864,18 +869,28 @@ sealed interface CachePlan {
    * One TTL attribute: a folded millisecond value, or the compiled expression evaluated lazily
    * against the current phase's context.
    *
-   * <p>The declaration vocabulary: {@code 0} inherits the configured default, {@code -1} disables a
-   * soft window, every positive value is used exactly as written, and {@code Long.MAX_VALUE} never
-   * expires. A hard TTL has no "off" state, so {@code -1} is refused there rather than folded into
-   * the default — a positive to inherit is {@code 0}, and an operator who wrote {@code -1} meant
-   * one of the two, never the configured default. Any other negative literal fails resolution; a
-   * negative dynamic result fails evaluation. Every rule exists because a silent fallback would turn
-   * a mistyped TTL into a lifetime nobody declared.
+   * <p>The declaration vocabulary: blank or {@code 0} inherits the configured default, {@code -1}
+   * or {@code "off"} disables a soft window, positive durations ({@code ms}/{@code s}/{@code m}/{@code h}/{@code d},
+   * ISO-8601 {@code PT...}/{@code P...}, or integer milliseconds) apply as written, and
+   * {@code "permanent"} or {@code Long.MAX_VALUE} never expires. A hard TTL has no off state, so
+   * {@code -1} and {@code "off"} are refused there; {@code "permanent"} is hard-only and refused for
+   * a soft TTL. Non-positive or overflowing duration literals fail with
+   * {@link IllegalArgumentException}.
    */
   final class Ttl implements LongSupplier {
 
-    /** The disable sentinel: a soft window is skipped where allowed, otherwise the default is used. */
+    /** The disable sentinel: a soft window is skipped where allowed, otherwise refused. */
     static final long DISABLE = -1L;
+
+    private static final Pattern ISO_DURATION_PATTERN = Pattern.compile(
+      "^[+-]?P(?:[+-]?[0-9]+D)?(?:T(?:[+-]?[0-9]+H)?(?:[+-]?[0-9]+M)?(?:[+-]?[0-9]+(?:[.,][0-9]+)?S)?)?$",
+      Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern SIMPLE_DURATION_PATTERN = Pattern.compile(
+      "^([+-]?)([0-9]+)(ms|s|m|h|d)$",
+      Pattern.CASE_INSENSITIVE
+    );
 
     private final long millis;
     private final String role;
@@ -943,17 +958,17 @@ sealed interface CachePlan {
 
     /**
      * Evaluate this TTL against the context of the current phase. A constant returns its folded
-     * value without a context; an absent dynamic result clamps to {@code 0} (use the configured
-     * default). A negative, floating-point or out-of-range result is a configuration error and is
-     * thrown, not silently degraded.
+     * value without a context; an absent dynamic result returns {@code 0} (inherit the configured
+     * default). Dynamic expressions may return {@link Duration}, {@link Number}, or {@link String};
+     * invalid, negative, or out-of-range results throw rather than silently degrading.
      */
     long evaluate(@Nullable ZetaEvaluationContext context) {
       CompiledExpression expr = expression;
       if (expr == null) {
         return millis;
       }
-      Number value = expr.getNumber(context);
-      return value == null ? 0L : toMillis(value, role, method, disableAllowed);
+      Object value = expr.getValue(context);
+      return value == null ? 0L : resolveValue(value, role, method, disableAllowed);
     }
 
     static Ttl of(
@@ -967,9 +982,9 @@ sealed interface CachePlan {
       boolean disableAllowed
     ) {
       String literal = normalizeLiteral(raw);
-      Ttl parsedLiteral = parseOptionalLiteral(role, method, literal, disableAllowed);
+      Long parsedLiteral = parseOptionalMillis(role, method, literal, disableAllowed);
       if (parsedLiteral != null) {
-        return parsedLiteral;
+        return constant(parsedLiteral, role, method, disableAllowed);
       }
       CompiledExpression compiled = CompiledExpression.of(
         literal,
@@ -989,16 +1004,16 @@ sealed interface CachePlan {
     /**
      * Resolves an attribute whose {@code ${...}} placeholder already produced its text.
      *
-     * <p>The resolved value is data, not expression source: only an optionally signed integer
-     * literal (with an optional {@code L} suffix) is accepted, and anything else fails startup with
-     * the role and method. Compiling it instead would let a configuration value such as
-     * {@code "1/0"} or {@code "T(java.lang.Runtime)"} run as code the annotation author never wrote.
+     * <p>The resolved value is data, not expression source: blank, keywords ({@code permanent} /
+     * {@code off}), integer millisecond literals, and human-readable or ISO-8601 duration literals
+     * are accepted, and anything else fails startup with the role and method rather than being
+     * compiled as code.
      */
     static Ttl ofLiteral(String role, @Nullable String raw, Method method, boolean disableAllowed) {
       String literal = normalizeLiteral(raw);
-      Ttl parsed = parseOptionalLiteral(role, method, literal, disableAllowed);
+      Long parsed = parseOptionalMillis(role, method, literal, disableAllowed);
       if (parsed != null) {
-        return parsed;
+        return constant(parsed, role, method, disableAllowed);
       }
       throw new IllegalStateException(
         role +
@@ -1006,7 +1021,7 @@ sealed interface CachePlan {
           literal +
           "' on " +
           method +
-          ", which is not an integer millisecond literal"
+          ", which is not a valid TTL literal or duration"
       );
     }
 
@@ -1014,33 +1029,122 @@ sealed interface CachePlan {
       return raw == null ? "" : raw.strip();
     }
 
-    private static @Nullable Ttl parseOptionalLiteral(
+    private static @Nullable Long parseOptionalMillis(
       String role,
       Method method,
       String literal,
       boolean disableAllowed
     ) {
       if (literal.isEmpty()) {
-        return constant(0L, role, method, disableAllowed);
+        return 0L;
       }
-      return tryParseLiteral(role, method, literal, disableAllowed);
+      if ("permanent".equalsIgnoreCase(literal)) {
+        if (!disableAllowed) {
+          return Long.MAX_VALUE;
+        }
+        throw cannotPermanent(role, method, literal);
+      }
+      if ("off".equalsIgnoreCase(literal)) {
+        if (disableAllowed) {
+          return DISABLE;
+        }
+        throw cannotDisable(role, method, literal);
+      }
+      Long integer = tryParseIntegerMillis(role, method, literal, disableAllowed);
+      if (integer != null) {
+        return integer;
+      }
+      Long simple = tryParseSimpleDuration(literal, role);
+      return simple != null ? simple : tryParseIsoDuration(literal, role);
     }
 
     /** Parses an optionally signed integer literal with an optional {@code L} suffix. */
-    private static @Nullable Ttl tryParseLiteral(String role, Method method, String literal, boolean disableAllowed) {
+    private static @Nullable Long tryParseIntegerMillis(
+      String role,
+      Method method,
+      String literal,
+      boolean disableAllowed
+    ) {
       String numeric =
         literal.endsWith("L") || literal.endsWith("l") ? literal.substring(0, literal.length() - 1) : literal;
       if (!isDigits(numeric)) {
         return null;
       }
       try {
-        return constantOf(Long.parseLong(numeric), role, method, literal, disableAllowed);
+        return validateIntegerMillis(Long.parseLong(numeric), role, method, literal, disableAllowed);
       } catch (NumberFormatException overflow) {
         throw new IllegalStateException(
           role + " literal '" + literal + "' on " + method + " exceeds the long range",
           overflow
         );
       }
+    }
+
+    /** Parses a human-readable ({@code ms}/{@code s}/{@code m}/{@code h}/{@code d}) duration. */
+    private static @Nullable Long tryParseSimpleDuration(String text, String role) {
+      Matcher matcher = SIMPLE_DURATION_PATTERN.matcher(text);
+      if (!matcher.matches()) {
+        return null;
+      }
+      if ("-".equals(matcher.group(1))) {
+        throw new IllegalArgumentException(role + " duration '" + text + "' must be positive (>= 1ms)");
+      }
+      long amount;
+      try {
+        amount = Long.parseLong(matcher.group(2));
+      } catch (NumberFormatException overflow) {
+        throw new IllegalArgumentException(
+          role + " duration '" + text + "' exceeds the long range of milliseconds",
+          overflow
+        );
+      }
+      if (amount == 0L) {
+        throw new IllegalArgumentException(role + " duration '" + text + "' must be positive (>= 1ms)");
+      }
+      long unitMs = switch (matcher.group(3).toLowerCase(Locale.ROOT)) {
+        case "ms" -> 1L;
+        case "s" -> 1_000L;
+        case "m" -> 60_000L;
+        case "h" -> 3_600_000L;
+        default -> 86_400_000L;
+      };
+      long millis;
+      try {
+        millis = Math.multiplyExact(amount, unitMs);
+      } catch (ArithmeticException overflow) {
+        throw new IllegalArgumentException(
+          role + " duration '" + text + "' exceeds the long range of milliseconds",
+          overflow
+        );
+      }
+      CacheEntry.requireEncodableTtl(millis, role);
+      return millis;
+    }
+
+    private static @Nullable Long tryParseIsoDuration(String text, String role) {
+      if (!hasDigit(text) || !ISO_DURATION_PATTERN.matcher(text).matches()) {
+        return null;
+      }
+      Duration duration;
+      try {
+        duration = Duration.parse(text);
+      } catch (DateTimeParseException invalid) {
+        throw new IllegalArgumentException(
+          role + " duration '" + text + "' is invalid or exceeds the long range of milliseconds",
+          invalid
+        );
+      }
+      return TtlPolicy.requireDurationMs(duration, role);
+    }
+
+    private static boolean hasDigit(String text) {
+      for (int i = 0; i < text.length(); i++) {
+        char ch = text.charAt(i);
+        if (ch >= '0' && ch <= '9') {
+          return true;
+        }
+      }
+      return false;
     }
 
     /** Evaluates a context-free expression once at resolution so the stored attribute is a constant. */
@@ -1051,20 +1155,37 @@ sealed interface CachePlan {
       boolean disableAllowed,
       CompiledExpression compiled
     ) {
+      Object value;
       try {
-        Number value = compiled.getNumber(null);
-        if (value == null) {
-          throw invalidValue(role, method, "null", "must be an integral number of milliseconds");
-        }
-        return toMillis(value, role, method, disableAllowed);
-      } catch (IllegalStateException invalid) {
-        throw invalid;
+        value = compiled.getValue(null);
       } catch (RuntimeException failure) {
         throw new IllegalStateException(
           role + " '" + literal + "' on " + method + " cannot be evaluated at startup",
           failure
         );
       }
+      if (value == null) {
+        throw invalidValue(role, method, "null", "must be a Duration, Number, or TTL String");
+      }
+      return resolveValue(value, role, method, disableAllowed);
+    }
+
+    private static long resolveValue(Object value, String role, Method method, boolean disableAllowed) {
+      if (value instanceof Duration duration) {
+        return TtlPolicy.requireDurationMs(duration, role);
+      }
+      if (value instanceof Number number) {
+        return toMillis(number, role, method, disableAllowed);
+      }
+      if (value instanceof String text) {
+        String normalized = normalizeLiteral(text);
+        Long parsed = parseOptionalMillis(role, method, normalized, disableAllowed);
+        if (parsed != null) {
+          return parsed;
+        }
+        throw invalidValue(role, method, "'" + normalized + "'", "must be a valid TTL literal or duration");
+      }
+      throw invalidValue(role, method, value, "must be a Duration, Number, or TTL String");
     }
 
     /**
@@ -1090,8 +1211,14 @@ sealed interface CachePlan {
       return true;
     }
 
-    /** Validates and folds a numeric TTL literal. */
-    private static Ttl constantOf(long millis, String role, Method method, String literal, boolean disableAllowed) {
+    /** Validates an integer TTL literal. */
+    private static long validateIntegerMillis(
+      long millis,
+      String role,
+      Method method,
+      String literal,
+      boolean disableAllowed
+    ) {
       if (millis < DISABLE) {
         throw new IllegalStateException(
           role +
@@ -1108,14 +1235,14 @@ sealed interface CachePlan {
         if (!disableAllowed) {
           throw cannotDisable(role, method, literal);
         }
-        return constant(DISABLE, role, method, disableAllowed);
+        return DISABLE;
       }
       try {
         CacheEntry.requireEncodableTtl(millis, role);
       } catch (IllegalArgumentException e) {
         throw new IllegalStateException(role + " '" + literal + "' on " + method + " is out of range: " + millis, e);
       }
-      return constant(millis, role, method, disableAllowed);
+      return millis;
     }
 
     /**
@@ -1175,7 +1302,21 @@ sealed interface CachePlan {
           literal +
           "' on " +
           method +
-          " cannot be disabled; a hard TTL always expires — use 0 to inherit the configured default, or a positive millisecond value"
+          " cannot be disabled; a hard TTL always expires — use 0 to inherit the configured default, or a positive duration"
+      );
+    }
+
+    /**
+     * Rejects {@code "permanent"} on a soft TTL: a soft window cannot be marked permanent via keyword.
+     */
+    private static IllegalStateException cannotPermanent(String role, Method method, Object literal) {
+      return new IllegalStateException(
+        role +
+          " '" +
+          literal +
+          "' on " +
+          method +
+          " cannot be permanent; use \"off\" or -1 to disable the soft window, or 0 to inherit the configured default"
       );
     }
 

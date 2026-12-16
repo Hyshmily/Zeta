@@ -125,7 +125,7 @@ record DefaultContext(
    */
   @Override
   public String key() {
-    return decision.cacheKey();
+    return decision.key();
   }
 
   /**
@@ -213,6 +213,18 @@ record DefaultContext(
   public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader) {
     Objects.requireNonNull(loader, "loader");
     return WarmGate.prewarm(key(), loader, policies, cache);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>{@code hardTtl} is validated before the load is submitted, via {@link WarmGate}; the soft
+   * window inherits {@code zeta.local.soft-ttl-ms}.
+   */
+  @Override
+  public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, Duration hardTtl) {
+    Objects.requireNonNull(loader, "loader");
+    return WarmGate.prewarm(key(), loader, hardTtl, policies, cache);
   }
 
   /**

@@ -32,7 +32,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
@@ -138,7 +138,7 @@ class HotKeyCacheRaceGuardTest {
       throw new RuntimeException(new InterruptedException("load cancelled"));
     };
 
-    assertThatThrownBy(() -> cache.get(KEY, interrupted, GetPolicy.create(0L, 0L, true, StalePolicy.RETURN)))
+    assertThatThrownBy(() -> cache.get(KEY, interrupted, GetPolicy.defaults().returnStale()))
       .as("null would let a caller create a default row over data the source never answered for")
       .hasCauseInstanceOf(InterruptedException.class);
     assertThat(table.getIfPresent(KEY)).isNull();
@@ -171,7 +171,9 @@ class HotKeyCacheRaceGuardTest {
       }
     };
 
-    cache.refreshAll(List.of("users:1", "users:2"), loader, false, key -> new TtlContract(60_000L, 0L));
+    cache.refreshAll(List.of("users:1", "users:2"), loader, RefreshPolicy.defaults(), key ->
+      new TtlContract(60_000L, 0L)
+    );
 
     assertThat(reloaded).containsExactly("users:1", "users:2");
     assertThat(table.getIfPresent("users:1").getValue()).as("declined key keeps its resident").isEqualTo("old-1");

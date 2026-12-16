@@ -15,8 +15,11 @@
  */
 package io.github.hyshmily.zeta.heat;
 
+import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.sync.worker.DecisionSkipReason;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import java.util.Objects;
+import org.jspecify.annotations.Nullable;
 
 /**
  * A best-effort observer of heat lease changes, for metrics, audit and business bookkeeping.
@@ -47,17 +50,17 @@ import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
  *   ConcurrentHashMap<String, DecisionStamp> active = new ConcurrentHashMap<>();
  *   return new HotKeyListener() {
  *     @Override
- *     public void onHot(HeatLease lease, boolean newlyHot, boolean fromSnapshot) {
- *       active.put(lease.key(), lease.stamp());
- *       if (newlyHot && !fromSnapshot && lease.inPrefix("flash:")) {
+ *     public void onHot(HotEvent event) {
+ *       active.put(event.key(), event.stamp());
+ *       if (event.newlyHot() && !event.fromSnapshot() && event.inPrefix("flash:")) {
  *         meters.counter("flash.hot.promotions").increment();
  *       }
  *     }
  *
  *     @Override
- *     public void onCool(HeatLease lease, HeatLease.EndReason reason, boolean fromSnapshot) {
+ *     public void onCool(CoolEvent event) {
  *       // Match by stamp so an asynchronous passive end never removes a newer lease.
- *       active.remove(lease.key(), lease.stamp());
+ *       active.remove(event.key(), event.stamp());
  *     }
  *   };
  * }
@@ -66,24 +69,91 @@ import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 @SuppressWarnings("unused")
 public interface HotKeyListener {
   /**
+   * Applied HOT lease transition handed to {@link #onHot(HotEvent)}.
+   *
+   * @param lease        the granted HOT lease (never {@code null})
+   * @param newlyHot     whether this grant changed the key from cold to hot; {@code false} for a
+   *                     repeat broadcast or a takeover that continued a live lease
+   * @param fromSnapshot whether the decision was replayed from a connect-time {@code HotSnapshot}
+   *                     rather than broadcast live
+   */
+  record HotEvent(HeatLease lease, boolean newlyHot, boolean fromSnapshot) {
+    /** Validates that {@code lease} is non-null. */
+    public HotEvent {
+      Objects.requireNonNull(lease, "lease");
+    }
+
+    /** Returns the business key from {@link #lease()}. */
+    public String key() {
+      return lease.key();
+    }
+
+    /** Returns the Worker decision stamp from {@link #lease()}. */
+    public DecisionStamp stamp() {
+      return lease.stamp();
+    }
+
+    /** Returns whether {@link #key()} starts with {@code prefix}. */
+    public boolean inPrefix(String prefix) {
+      return lease.inPrefix(prefix);
+    }
+
+    /** Strips {@code prefix} from {@link #key()} when it matches, or returns {@code null}. */
+    public @Nullable String stripPrefix(String prefix) {
+      return lease.stripPrefix(prefix);
+    }
+  }
+
+  /**
+   * Ended HOT lease transition handed to {@link #onCool(CoolEvent)}.
+   *
+   * @param lease        the lease that ended (never {@code null})
+   * @param reason       why the lease ended (never {@code null})
+   * @param fromSnapshot whether the end was derived from a connect-time {@code HotSnapshot}
+   */
+  record CoolEvent(HeatLease lease, HeatLease.EndReason reason, boolean fromSnapshot) {
+    /** Validates that {@code lease} and {@code reason} are non-null. */
+    public CoolEvent {
+      Objects.requireNonNull(lease, "lease");
+      Objects.requireNonNull(reason, "reason");
+    }
+
+    /** Returns the business key from {@link #lease()}. */
+    public String key() {
+      return lease.key();
+    }
+
+    /** Returns the Worker decision stamp from {@link #lease()}. */
+    public DecisionStamp stamp() {
+      return lease.stamp();
+    }
+
+    /** Returns whether {@link #key()} starts with {@code prefix}. */
+    public boolean inPrefix(String prefix) {
+      return lease.inPrefix(prefix);
+    }
+
+    /** Strips {@code prefix} from {@link #key()} when it matches, or returns {@code null}. */
+    public @Nullable String stripPrefix(String prefix) {
+      return lease.stripPrefix(prefix);
+    }
+  }
+
+  /**
    * A HOT decision was applied to the lease table. Fires for every applied HOT, including a repeat
    * broadcast that renews a live lease, so a listener that counts "newly hot keys" must gate on
-   * {@code newlyHot} itself.
+   * {@link HotEvent#newlyHot()} itself.
    *
    * <p><b>The lease, not the decision.</b> The applied lease carries the key, the stamp and the
    * grant time, which is what a listener records; the raw decision is what the lease table
    * <em>accepted</em>, and the two differ exactly where a listener would otherwise have to re-derive
    * the difference (a takeover replaced a dead lease, a snapshot replays a prior decision). A HOT that the
    * table refused never reaches this method — it reports {@link #onHotSkipped} instead — so
-   * {@code lease} is always a live grant.
+   * {@link HotEvent#lease()} is always a live grant.
    *
-   * @param lease        the granted HOT lease
-   * @param newlyHot     whether this grant changed the key from cold to hot; {@code false} for a
-   *                     repeat broadcast or a takeover that continued a live lease
-   * @param fromSnapshot whether the decision was replayed from a connect-time {@code HotSnapshot}
-   *                     rather than broadcast live
+   * @param event the applied HOT lease transition
    */
-  default void onHot(HeatLease lease, boolean newlyHot, boolean fromSnapshot) {}
+  default void onHot(HotEvent event) {}
 
   /**
    * A live HOT lease ended. Fires only when there was a lease to end. A COOL that merely wrote its
@@ -93,17 +163,15 @@ public interface HotKeyListener {
    * cluster COOL from an incarnation death and a table eviction, so a listener can tell "the cluster
    * cooled it" from "we dropped the lease".
    *
-   * <p><b>{@code fromSnapshot} is not a detail.</b> A lease ended by a connect-time snapshot
-   * reconciliation was granted while this instance was disconnected, so the event is an
+   * <p><b>{@link CoolEvent#fromSnapshot()} is not a detail.</b> A lease ended by a connect-time
+   * snapshot reconciliation was granted while this instance was disconnected, so the event is an
    * after-the-fact correction, not a transition observed in real time. Without the flag a listener
    * cannot tell "the cluster just cooled this" from "we just learned it was cooled while we were
    * away", and a business counter that treats them alike double-counts on every reconnect.
    *
-   * @param lease        the lease that ended, with its key, version and epoch
-   * @param reason       why it ended
-   * @param fromSnapshot whether the end was derived from a connect-time {@code HotSnapshot}
+   * @param event the ended HOT lease transition
    */
-  default void onCool(HeatLease lease, HeatLease.EndReason reason, boolean fromSnapshot) {}
+  default void onCool(CoolEvent event) {}
 
   /**
    * A HOT decision was refused before it could change the lease table. Nothing was applied, so no

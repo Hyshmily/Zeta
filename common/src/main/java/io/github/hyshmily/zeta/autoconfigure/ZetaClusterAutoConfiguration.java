@@ -232,8 +232,8 @@ public class ZetaClusterAutoConfiguration {
      * and no refresher simply means a peer write has no in-flight ticket to supersede.
      *
      * <p>The registry is a required collaborator: every key resolves against it, so a peer REFRESH
-     * finds its pattern contract (or the global default backed by any deployment-wide
-     * {@code CacheLoader} bean) through one policy lookup.
+     * finds its pattern contract (or the global default backed by a registered fallback loader)
+     * through one policy lookup.
      *
      * @param hotLocalCache        the L1 table
      * @param entryLifecycle       the entry lifecycle

@@ -36,11 +36,11 @@ package io.github.hyshmily.zeta.policy;
  *
  * <pre>{@code
  * // Prewarm only on cluster HOT, renew on either local or cluster heat:
- * registry.pattern("users:*")
- *   .prewarm(HeatTrigger.CLUSTER)
- *   .keepWarm(HeatTrigger.ANY)
- *   .loader(key -> userRepo.findById(key.substring("users:".length())))
- *   .register();
+ * registry.pattern("users:*", rule ->
+ *   rule.prewarm(HeatTrigger.CLUSTER)
+ *     .keepWarm(HeatTrigger.ANY)
+ *     .loader(key -> userRepo.findById(key.substring("users:".length())))
+ * );
  * }</pre>
  */
 public enum HeatTrigger {

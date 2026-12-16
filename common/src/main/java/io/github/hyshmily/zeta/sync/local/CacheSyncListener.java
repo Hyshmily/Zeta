@@ -213,9 +213,9 @@ public class CacheSyncListener {
     Object key = event.isClear() ? CLEAR_DISPATCH_KEY : Objects.requireNonNull(event.key());
     // Control operations (INVALIDATE and clears) bypass the global budget; REFRESH values carry a
     // budget weight and start-jitter park to spread peer source reloads.
-    boolean accepted = !event.isValue()
-      ? dispatcher.submitControl(key, event)
-      : dispatcher.submit(key, event, 1 + (frameSize >> KB_SHIFT), true);
+    boolean accepted = event.isRefresh()
+      ? dispatcher.submit(key, event, 1 + (frameSize >> KB_SHIFT), true)
+      : dispatcher.submitControl(key, event);
     if (!accepted) {
       onDispatchRejected(event);
     }

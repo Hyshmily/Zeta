@@ -198,47 +198,56 @@ public @interface ZetaCached {
 
   /**
    * Hard TTL override: the absolute lifetime of the entry this method creates.
-   * Either a literal millisecond count ({@code "60000"}) or a SpEL expression
-   * ({@code "#vip ? 600000 : 60000"}).
    *
-   * <p>Empty and {@code "0"} inherit {@code zeta.local.hard-ttl-ms}, every positive value is the
-   * lifetime in milliseconds (up to the encodable ceiling {@code 2147483647000} ms), and
-   * {@link Long#MAX_VALUE} means the entry never expires. A hard TTL cannot be switched off, so
-   * {@code "-1"} — the soft window's disable sentinel — is rejected instead of being folded into the
-   * default.
-   *
-   * <p>
-   * A literal — optionally signed — is folded to a constant at method
-   * resolution and surrounding whitespace is ignored; a negative literal
-   * fails startup, and so does a digits-only literal outside the {@code long}
-   * range. Supports {@code ${...}} placeholders. An expression is compiled once; a
-   * context-free expression is folded at resolution, and a negative fold
-   * fails startup because SpEL's integer arithmetic overflows at 32 bits. A dynamic expression is
-   * evaluated lazily — only when the engine actually needs it (entry creation, renewal, or a
-   * soft-expire refresh), never on a plain hit. A malformed expression or
-   * an unknown SpEL variable fails startup; at evaluation time a negative result
-   * fails instead of falling back to the default, and a {@code BigInteger} or
-   * {@code BigDecimal} result that is not exactly representable as a {@code long} fails instead of
-   * wrapping into a positive lifetime.
-   * {@code #result} is not available here (the same reason as {@link #key()}).
+   * <p>Accepted forms (surrounding whitespace is trimmed):
+   * <ul>
+   * <li>Empty/blank or {@code "0"}: inherits {@code zeta.local.hard-ttl-ms}.</li>
+   * <li>Human-readable durations: {@code "500ms"}, {@code "30s"}, {@code "5m"}, {@code "1h"},
+   * {@code "7d"} (case-insensitive suffixes {@code ms}, {@code s}, {@code m}, {@code h}, {@code d})
+   * and ISO-8601 durations ({@code "PT5M"}, {@code "P7D"} via {@link java.time.Duration#parse}).
+   * Non-positive ({@code <= 0}) or overflowing durations fail with
+   * {@link IllegalArgumentException}.</li>
+   * <li>{@code "permanent"} (case-insensitive, {@code hardTtl} only) or {@link Long#MAX_VALUE}: the
+   * entry never expires.</li>
+   * <li>Integer milliseconds (optionally signed): positive values up to the encodable ceiling
+   * {@code 2147483647000} ms. A hard TTL cannot be switched off, so {@code "-1"} and {@code "off"}
+   * are rejected; other negative numbers and digits-only literals outside {@code long} fail
+   * startup.</li>
+   * <li>{@code ${...}} placeholders (for example {@code "${app.cache.ttl:5m}"}): resolved to text
+   * before literal/duration parsing and never compiled as SpEL.</li>
+   * <li>SpEL expressions (for example {@code "#vip ? '10m' : '5m'"} or
+   * {@code "T(java.time.Duration).ofMinutes(5)"}): compiled once; context-free expressions fold at
+   * resolution, while dynamic expressions evaluate lazily only when creating, renewing, or
+   * refreshing an entry (never on a plain hit). An expression may return a
+   * {@link java.time.Duration} (at least 1ms and fitting in {@code long} millis), a {@link Number}
+   * (exact integral milliseconds), or a {@link String} parsed under the same
+   * literal/keyword/duration rules. {@code #result} is not available here (the same reason as
+   * {@link #key()}).</li>
+   * </ul>
    *
    * <p>This is the lifetime of the entry a <b>call</b> creates. A cold prewarm of the same key has
    * no invocation to evaluate the expression in, so it stores under the pattern's static TTL.
    *
-   * @return the hard TTL literal or expression
+   * @return the hard TTL literal, duration, placeholder, or expression
    */
   String hardTtl() default "";
 
   /**
-   * Soft TTL override — how long, in milliseconds, the entry is served without revalidation before
-   * a background refresh is armed. Supports literals, {@code ${...}} placeholders, and SpEL
-   * expressions under the same parsing and evaluation rules as {@link #hardTtl()}, evaluated
-   * independently: {@code "-1"} disables the soft window outright (no warming path resurrects it),
-   * {@code ""} or {@code "0"} inherits {@code zeta.local.soft-ttl-ms}, a positive value is the soft
-   * window (up to {@code 2147483647000} ms), and {@link Long#MAX_VALUE} means the entry never goes
-   * stale.
+   * Soft TTL override — how long the entry is served without revalidation before a background
+   * refresh is armed.
    *
-   * @return the soft TTL literal or expression
+   * <p>Supports the same forms and evaluation rules as {@link #hardTtl()}: human-readable
+   * durations ({@code "500ms"}, {@code "30s"}, {@code "5m"}, {@code "1h"}, {@code "7d"}), ISO-8601
+   * durations ({@code "PT5M"}), integer milliseconds, {@code ${...}} placeholders, and dynamic SpEL
+   * expressions returning {@link java.time.Duration}, {@link Number}, or a duration/keyword
+   * {@link String}.
+   *
+   * <p>Keyword rules specific to {@code softTtl}: {@code "off"} (case-insensitive, {@code softTtl}
+   * only) and {@code "-1"} disable the soft window outright (no warming path resurrects it),
+   * {@code ""} or {@code "0"} inherits {@code zeta.local.soft-ttl-ms}, positive durations extend up
+   * to {@code 2147483647000} ms, and {@code "permanent"} is rejected on {@code softTtl}.
+   *
+   * @return the soft TTL literal, duration, placeholder, or expression
    */
   String softTtl() default "";
 
@@ -296,9 +305,9 @@ public @interface ZetaCached {
    * serves the stale value and never refreshes.
    *
    * <p>{@code REVALIDATE} requires a soft window: a method whose {@code softTtl} is a constant
-   * {@code "-1"} has none, so the combination fails startup rather than silently degrading to
-   * {@code RETURN}. A {@code softTtl} that only resolves at call time cannot be judged here; the
-   * engine then keeps the declaration and applies the disabled-window rule at runtime.
+   * {@code "-1"} or {@code "off"} has none, so the combination fails startup rather than silently
+   * degrading to {@code RETURN}. A {@code softTtl} that only resolves at call time cannot be judged
+   * here; the engine then keeps the declaration and applies the disabled-window rule at runtime.
    *
    * @return the stale-entry policy for this read
    */

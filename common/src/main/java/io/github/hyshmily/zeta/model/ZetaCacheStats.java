@@ -82,4 +82,24 @@ public record ZetaCacheStats(long hitCount, long missCount, double hitRate, long
   public ZetaCacheStats(long hitCount, long missCount, long evictionCount, long estimatedSize) {
     this(hitCount, missCount, 0.0d, evictionCount, estimatedSize);
   }
+
+  /**
+   * Returns the total number of request-level lookups ({@code hitCount + missCount}).
+   *
+   * @return total request count
+   */
+  public long requestCount() {
+    return hitCount + missCount;
+  }
+
+  /**
+   * Returns the request-level miss rate in {@code [0.0, 1.0]}, or {@code 0.0} if no requests have
+   * been made yet.
+   *
+   * @return miss rate in {@code [0.0, 1.0]}
+   */
+  public double missRate() {
+    long total = requestCount();
+    return total == 0L ? 0.0d : (double) missCount / total;
+  }
 }

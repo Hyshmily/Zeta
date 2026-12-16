@@ -25,7 +25,8 @@ import java.lang.annotation.Target;
 
 /**
  * Declares "this call makes that key wrong" — the declarative form of
- * {@link io.github.hyshmily.zeta.Zeta#invalidate(String, InvalidatePolicy)} or
+ * {@link io.github.hyshmily.zeta.Zeta#invalidate(String, InvalidatePolicy)},
+ * {@link io.github.hyshmily.zeta.Zeta#invalidateAll(java.util.Collection, InvalidatePolicy)}, or
  * {@link io.github.hyshmily.zeta.Zeta#clearPrefix(String, InvalidatePolicy)}.
  *
  * <p>
@@ -34,11 +35,12 @@ import java.lang.annotation.Target;
  * Peer convergence is best-effort and bounded by TTL, not by latency.
  *
  * <p>
- * <b>Exactly one target.</b> A declaration removes one key ({@link #key()}), one key per element of
- * an array or {@code Iterable} ({@link #key()} with {@link #eachKey()}), or every key under a prefix
- * ({@link #prefix()}). The three are mutually exclusive, and a declaration that names none of them
- * fails startup: "remove nothing" is never what an author meant, and letting it pass would leave a
- * permanently stale entry behind a declaration that looks correct.
+ * <b>Exactly one target.</b> A declaration removes one key ({@link #key()}), a batch of keys from
+ * an array or {@code Iterable} ({@link #keys()}), or every key under a prefix ({@link #prefix()}).
+ * The three are strictly mutually exclusive — mapping to {@code invalidate}, {@code invalidateAll},
+ * and {@code clearPrefix} — and a declaration that names none or more than one fails startup:
+ * "remove nothing" is never what an author meant, and letting it pass would leave a permanently
+ * stale entry behind a declaration that looks correct.
  *
  * <p>
  * <b>Key or prefix, never both.</b> A key is one entry's exact text ({@code "'users:' + #id"}), and
@@ -104,7 +106,7 @@ import java.lang.annotation.Target;
  * }
  *
  * @ZetaInvalidate(key = "'users:' + #id")
- * @ZetaInvalidate(key = "#emailKeys", eachKey = true)
+ * @ZetaInvalidate(keys = "#emailKeys")
  * void delete(String id, List<String> emailKeys) {
  *   repository.delete(id);
  * }
@@ -140,28 +142,50 @@ public @interface ZetaInvalidate {
    * form, is itself evaluated after the body. Once a condition defers resolution
    * past the body, a null key is a no-op removal rather than a pre-body failure.
    *
-   * <p>Empty means "this declaration does not target one key", which is only legal beside a
-   * non-empty {@link #prefix()}. A blank resolved key is a configuration error, exactly as on
-   * {@link ZetaCached#key()}.
+   * <p>Empty means "this declaration does not target one key", which is legal only when
+   * {@link #keys()} or {@link #prefix()} is declared instead ({@code key}, {@code keys}, and
+   * {@code prefix} are strictly mutually exclusive). A blank resolved key is a configuration error,
+   * exactly as on {@link ZetaCached#key()}.
    *
-   * @return the key expression, or empty when the declaration targets a prefix
+   * @return the key expression, or empty when the declaration targets {@link #keys()} or
+   *         {@link #prefix()}
    */
   String key() default "";
+
+  /**
+   * SpEL expression resolving the keys to remove — the declarative form of
+   * {@link io.github.hyshmily.zeta.Zeta#invalidateAll(java.util.Collection, InvalidatePolicy)}.
+   *
+   * <p>The expression is evaluated in the same phase as {@link #key()} and may read {@code #result}
+   * under the same rules. It must resolve to an array or an {@link Iterable}; every non-null
+   * element is converted to one key and removed in one engine batch call. An empty collection is a
+   * no-op; more than 1024 distinct keys fails the call instead of building an unbounded key list. A
+   * top-level {@code null} fails when resolved before the body and is a no-op when resolved after
+   * it.
+   *
+   * <p>{@link #key()}, {@code keys}, and {@link #prefix()} are strictly mutually exclusive (mapping
+   * respectively to {@code invalidate}, {@code invalidateAll}, and {@code clearPrefix}).
+   *
+   * @return the keys expression, or empty when the declaration targets {@link #key()} or
+   *         {@link #prefix()}
+   */
+  String keys() default "";
 
   /**
    * SpEL expression resolving the prefix whose whole family is removed — the declarative form of
    * {@link io.github.hyshmily.zeta.Zeta#clearPrefix(String, InvalidatePolicy)}.
    *
    * <p>The expression is evaluated in the same phase as a key of the same declaration and may read
-   * {@code #result} under the same rules. It is mutually exclusive with {@link #key()} and
-   * {@link #eachKey()}.
+   * {@code #result} under the same rules. {@link #key()}, {@link #keys()}, and {@code prefix} are
+   * strictly mutually exclusive.
    *
    * <p><b>Overlapping prefixes.</b> A flat key space has no delimiter discipline, so
    * {@code "'users:'"} also collects {@code users:vip:1} — which is what makes one clear of a wide
    * family safe. The reverse does not hold: clearing {@code "'users:vip:'"} leaves the rest of the
    * users family alone.
    *
-   * @return the prefix expression, or empty when the declaration targets a key
+   * @return the prefix expression, or empty when the declaration targets {@link #key()} or
+   *         {@link #keys()}
    */
   String prefix() default "";
 
@@ -201,21 +225,4 @@ public @interface ZetaInvalidate {
    * @return the invalidation scope
    */
   InvalidatePolicy.Scope scope() default InvalidatePolicy.Scope.BOTH;
-
-  /**
-   * Whether the key expression selects many keys. When {@code true}, the
-   * expression must resolve to an array or an {@link Iterable}; every non-null
-   * element is converted to one key and removed in one engine batch
-   * call. An empty collection is a no-op; more than 1024 distinct keys fails the
-   * call instead of building an unbounded key list. A top-level {@code null} is
-   * a configuration error when resolved before the body and a no-op when
-   * resolved after it.
-   *
-   * <p>
-   * Requires {@link #key()}, and is mutually exclusive with {@link #prefix()}: a prefix sweep has
-   * its own shape and cannot expand element keys.
-   *
-   * @return {@code true} to invalidate one key per resolved element
-   */
-  boolean eachKey() default false;
 }

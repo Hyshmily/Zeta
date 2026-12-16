@@ -25,7 +25,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.util.clock.StampClock;
@@ -45,7 +44,7 @@ import org.junit.jupiter.api.Test;
 class RefusedMutationTest {
 
   private static GetPolicy options() {
-    return GetPolicy.create(0L, 0L, false, StalePolicy.SOFT_REFRESH);
+    return GetPolicy.defaults().noReport();
   }
 
   /** A clock returning {@code 6, 7, 7, 8, ...}: the caller fixes the stamp under test. */

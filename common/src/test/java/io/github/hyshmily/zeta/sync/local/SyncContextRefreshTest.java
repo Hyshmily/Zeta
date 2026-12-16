@@ -82,7 +82,7 @@ class SyncContextRefreshTest {
     properties = new ZetaProperties();
     table = Caffeine.newBuilder().build();
     lifecycle = new EntryLifecycle(table, properties);
-    policies = new KeyPolicyRegistry(properties, null);
+    policies = new KeyPolicyRegistry(properties);
     detector = mock(HotKeyDetector.class);
     heatView = new HeatView(null, detector);
     skips = new ArrayList<>();
@@ -99,7 +99,7 @@ class SyncContextRefreshTest {
 
     assertThat(table.getIfPresent(KEY)).isNull();
     verifyNoInteractions(loader);
-    assertThat(degraded).containsExactly(DegradeReason.ABSENT_NOT_PREWARMABLE);
+    assertThat(degraded).containsExactly(DegradeReason.NOT_PREWARMABLE);
   }
 
   @Test
@@ -114,7 +114,7 @@ class SyncContextRefreshTest {
 
     assertThat(table.getIfPresent(KEY)).isNull();
     verifyNoInteractions(loader);
-    assertThat(degraded).containsExactly(DegradeReason.ABSENT_NOT_PREWARMABLE);
+    assertThat(degraded).containsExactly(DegradeReason.NOT_PREWARMABLE);
   }
 
   @Test
@@ -158,7 +158,7 @@ class SyncContextRefreshTest {
     context.apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(degraded).containsExactly(DegradeReason.REFRESH_FAILED);
+    assertThat(degraded).containsExactly(DegradeReason.FAILED);
   }
 
   @Test
@@ -170,7 +170,7 @@ class SyncContextRefreshTest {
     context.apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(degraded).containsExactly(DegradeReason.VALUE_NOT_FOUND);
+    assertThat(degraded).containsExactly(DegradeReason.EMPTY);
   }
 
   @Test
@@ -193,7 +193,7 @@ class SyncContextRefreshTest {
     context.apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(degraded).containsExactly(DegradeReason.VALUE_DECLINED_BY_LOADER);
+    assertThat(degraded).containsExactly(DegradeReason.DECLINED);
   }
 
   @Test
@@ -229,7 +229,7 @@ class SyncContextRefreshTest {
 
     assertThat(loader.loads.get()).isZero();
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(degraded).containsExactly(DegradeReason.REFRESH_REJECTED);
+    assertThat(degraded).containsExactly(DegradeReason.SATURATED);
   }
 
   @Test
@@ -265,7 +265,7 @@ class SyncContextRefreshTest {
 
     assertThat(loader.loads.get()).isZero();
     assertThat(loader.reloads.get()).isZero();
-    assertThat(degraded).containsExactly(DegradeReason.ABSENT_NOT_PREWARMABLE);
+    assertThat(degraded).containsExactly(DegradeReason.NOT_PREWARMABLE);
   }
 
   /**
@@ -367,7 +367,7 @@ class SyncContextRefreshTest {
 
   /**
    * A peer REFRESH shares the breaker-gated reload path with local reads: a denied load reaches no
-   * source and degrades with {@link DegradeReason#REFRESH_SUPPRESSED_BREAKER}.
+   * source and degrades with {@link DegradeReason#BREAKER_OPEN}.
    */
   @Test
   void aRefreshSuppressedByTheBreaker_shouldNotCallTheLoader() {
@@ -379,7 +379,7 @@ class SyncContextRefreshTest {
 
     assertThat(loader.reloads.get()).isZero();
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(degraded).containsExactly(DegradeReason.REFRESH_SUPPRESSED_BREAKER);
+    assertThat(degraded).containsExactly(DegradeReason.BREAKER_OPEN);
   }
 
   /**
@@ -412,7 +412,7 @@ class SyncContextRefreshTest {
     context(Runnable::run, bounded).apply(refresh(2L), new SyncPolicy() {});
 
     assertThat(table.getIfPresent(KEY)).isNull();
-    assertThat(degraded).containsExactly(DegradeReason.REFRESH_TIMEOUT);
+    assertThat(degraded).containsExactly(DegradeReason.TIMEOUT);
   }
 
   @Test
@@ -848,10 +848,10 @@ class SyncContextRefreshTest {
   ) {
     SyncHook hook = new SyncHook() {
       @Override
-      public void afterValueApplied(SyncEvent event, EntryView entry) {}
+      public void afterRefresh(SyncEvent event, EntryView entry) {}
 
       @Override
-      public void afterValueDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {
+      public void afterRefreshDegraded(SyncEvent event, DegradeReason reason, DegradeEffect effect) {
         degraded.add(reason);
       }
 

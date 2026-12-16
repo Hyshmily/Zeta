@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.cache;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -33,7 +32,7 @@ class NoRedisReadThenWriteTest {
   @DisplayName("get -> put -> get reads the written value")
   void readThenWrite_thenReadSeesTheWrite() {
     try (StampTestSupport support = new StampTestSupport()) {
-      GetPolicy options = GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH);
+      GetPolicy options = GetPolicy.defaults();
 
       assertThat((Object) support.cache.get("k", () -> "v1", options)).isEqualTo("v1");
       support.cache.putThrough("k", "v2", 0L, 0L);

@@ -33,7 +33,7 @@ import org.jspecify.annotations.Nullable;
  *   <li><b>Decision space</b> — {@link #shouldSkipForWorker} for both HOT and COOL
  *       leases. {@code nodeId} and {@code epoch} are node-local: a different node id
  *       accepts on arrival, while the same node compares epoch and then
- *       {@code decisionVersion}.</li>
+ *       {@code version}.</li>
  *   <li><b>Data space</b> — {@link #shouldSkipValueWrite} (an equal stamp skips) and
  *       {@link #shouldSkipRemoval} (an equal stamp applies), one numeric
  *       comparison over {@code dataVersion} (design decisions: version stamps).</li>
@@ -85,11 +85,11 @@ public final class VersionGuard {
    * <ol>
    * <li>No existing entry → accept (return false)</li>
    *   <li><b>Missing or blank nodeId on either side → accept.</b> Two anonymous
-   *       decisions are not provably from the same Worker; their epoch and
-   *       decisionVersion counters are node-local and not comparable.</li>
+   *       decisions are not provably from the same Worker; their {@code epoch} and
+   *       {@code version} counters are node-local and not comparable.</li>
    *   <li><b>Different nodeId → accept unconditionally.</b> Both the epoch
    *       (a per-Worker restart counter seeded from that Worker's own wall
-   *       clock at boot) and the decisionVersion (a per-Worker counter starting
+   *       clock at boot) and the version (a per-Worker counter starting
    *       at 0) are <em>node-local</em> quantities; neither is comparable
    *       across Workers, so arrival order — last-writer-wins — is the only
    *       sound tie-break (design decisions: version comparison).</li>
@@ -116,8 +116,8 @@ public final class VersionGuard {
       return false;
     }
 
-    long residentEpoch = resident.decisionEpoch();
-    long incomingEpoch = incoming.decisionEpoch();
+    long residentEpoch = resident.epoch();
+    long incomingEpoch = incoming.epoch();
     // Same Worker: epoch is a monotone incarnation counter, so it is comparable.
     if (incomingEpoch > residentEpoch) {
       return false;
@@ -126,7 +126,7 @@ public final class VersionGuard {
       return epochRollback(incoming, residentEpoch, incomingEpoch);
     }
 
-    return resident.decisionVersion() >= incoming.decisionVersion();
+    return resident.version() >= incoming.version();
   }
 
   /** Records one stale-incarnation skip: a same-node decision below the resident epoch. */
@@ -140,7 +140,7 @@ public final class VersionGuard {
         "restart mean the epoch file was lost — point zeta.worker.epoch-file at a persistent volume",
       residentEpoch,
       incomingEpoch,
-      incoming.decisionNodeId()
+      incoming.nodeId()
     );
     return true;
   }

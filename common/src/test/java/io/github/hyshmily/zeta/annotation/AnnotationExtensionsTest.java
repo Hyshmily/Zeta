@@ -501,30 +501,30 @@ class AnnotationExtensionsTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    /** {@code eachKey} element values are keys as they are: an id list is not a family. */
-    @ZetaInvalidate(key = "#p0", eachKey = true)
+    /** {@code keys} element values are keys as they are: an id list is not a family. */
+    @ZetaInvalidate(keys = "#p0")
     public void delete(long[] ids) {
       calls.incrementAndGet();
     }
   }
 
   @Test
-  @DisplayName("eachKey expands a primitive array once per distinct element and skips an empty batch")
-  void eachKeyExpandsPrimitiveArray() {
+  @DisplayName("keys expands a primitive array once per distinct element and skips an empty batch")
+  void keysExpandsPrimitiveArray() {
     BatchInvalidator target = new BatchInvalidator();
     BatchInvalidator service = proxy(target);
 
     service.delete(new long[] { 1L, 2L, 2L });
-    verify(zeta).invalidate(eq(List.of("1", "2")), any(InvalidatePolicy.class));
+    verify(zeta).invalidateAll(eq(List.of("1", "2")), any(InvalidatePolicy.class));
 
     service.delete(new long[0]);
-    verify(zeta, times(1)).invalidate(anyList(), any(InvalidatePolicy.class));
+    verify(zeta, times(1)).invalidateAll(anyList(), any(InvalidatePolicy.class));
     assertThat(target.calls).hasValue(2);
   }
 
   @Test
-  @DisplayName("a null eachKey collection fails before the body")
-  void nullEachKeyCollectionFailsBeforeBody() {
+  @DisplayName("a null keys collection fails before the body")
+  void nullKeysCollectionFailsBeforeBody() {
     BatchInvalidator target = new BatchInvalidator();
     BatchInvalidator service = proxy(target);
 
@@ -532,21 +532,21 @@ class AnnotationExtensionsTest {
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("resolved to null");
     assertThat(target.calls).hasValue(0);
-    verify(zeta, never()).invalidate(anyList(), any(InvalidatePolicy.class));
+    verify(zeta, never()).invalidateAll(anyList(), any(InvalidatePolicy.class));
   }
 
   static class ConstantBatchInvalidator {
 
-    @ZetaInvalidate(key = "{'users:a','users:b'}", eachKey = true)
+    @ZetaInvalidate(keys = "{'users:a','users:b'}")
     public void delete() {}
   }
 
   @Test
-  @DisplayName("a constant eachKey expression expands without an invocation context")
-  void constantEachKeyExpandsWithoutAContext() {
+  @DisplayName("a constant keys expression expands without an invocation context")
+  void constantKeysExpandsWithoutAContext() {
     proxy(new ConstantBatchInvalidator()).delete();
 
-    verify(zeta).invalidate(eq(List.of(key("users", "a"), key("users", "b"))), any(InvalidatePolicy.class));
+    verify(zeta).invalidateAll(eq(List.of(key("users", "a"), key("users", "b"))), any(InvalidatePolicy.class));
   }
 
   static class PrefixSweep {
@@ -702,32 +702,30 @@ class AnnotationExtensionsTest {
     assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("blank string");
   }
 
-  static class BadEachKeyWithoutKeyInvalidator {
+  static class KeysAndPrefixInvalidator {
 
-    @ZetaInvalidate(prefix = "'users:'", eachKey = true)
-    public void delete(String id) {}
+    @ZetaInvalidate(keys = "#ids", prefix = "'users:'")
+    public void delete(List<String> ids) {}
   }
 
-  static class ErasableEachKeyInvalidator {
+  static class ErasableKeysInvalidator {
 
-    @ZetaInvalidate(key = "#keys", eachKey = true)
+    @ZetaInvalidate(keys = "#keys")
     public void delete(Object keys) {}
   }
 
   @Test
-  @DisplayName("eachKey accepts Object and generic keys whose runtime type can be a collection")
-  void eachKeyAcceptsErasableKeyTypes() {
-    assertThat(catchThrowable(() -> proxy(new ErasableEachKeyInvalidator()))).isNull();
+  @DisplayName("keys accepts Object and generic keys whose runtime type can be a collection")
+  void keysAcceptsErasableKeyTypes() {
+    assertThat(catchThrowable(() -> proxy(new ErasableKeysInvalidator()))).isNull();
   }
 
   @Test
-  @DisplayName("an eachKey declaration requires a key")
-  void eachKeyWithoutKeyFailsStartup() {
-    Throwable thrown = catchThrowable(() -> proxy(new BadEachKeyWithoutKeyInvalidator()));
+  @DisplayName("keys and prefix on the same @ZetaInvalidate fail startup")
+  void keysAndPrefixTogetherFailStartup() {
+    Throwable thrown = catchThrowable(() -> proxy(new KeysAndPrefixInvalidator()));
     assertThat(thrown).isNotNull();
-    assertThat(rootCause(thrown))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("requires key when eachKey = true");
+    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("mutually exclusive");
   }
 
   static class BrokenThenGoodInvalidator {

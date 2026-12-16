@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.exception.ZetaModeException;
 import io.github.hyshmily.zeta.heat.HeatLease;
@@ -37,13 +38,12 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Public facade of the Zeta library — the sole API entry point, shaped as
- * the Caffeine-style minimal surface: three data verbs
- * (<b>get / put / invalidate</b>), each with one closed options record
+ * the Caffeine-style minimal surface: four data verbs
+ * (<b>get / put / invalidate / refresh</b>), each with one closed options record
  * ({@link GetPolicy}, {@link PutPolicy},
- * {@link InvalidatePolicy}), their batch forms ({@code getAll}, {@code putAll},
- * the collection and clear invalidations), the value-only renewal verbs
- * ({@code refresh} / {@code refreshAll}), the stats-quiet {@code peek} probe
- * and the low-frequency administrative views.
+ * {@link InvalidatePolicy}, {@link RefreshPolicy}), their batch forms ({@code getAll}, {@code putAll},
+ * {@code invalidateAll}, {@code clearPrefix}, {@code clearAll}, {@code refreshAll}),
+ * the stats-quiet {@code peek} probes and the low-frequency administrative views.
  *
  * <ul>
  *   <li><b>Data plane</b> (this interface): reads return the generic value
@@ -75,7 +75,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>
  * <b>Sync semantics:</b> {@code sync} knobs ({@link PutPolicy#synced()},
- * {@link InvalidatePolicy#localOnly()}) control <b>cross-instance
+ * {@link RefreshPolicy#synced()}, {@link InvalidatePolicy#localOnly()}) control <b>cross-instance
  * synchronization</b> — a fire-and-forget fan-out tolerated by TTL convergence,
  * never a blocking wait for peer acknowledgement.
  *
@@ -118,7 +118,7 @@ import org.jspecify.annotations.Nullable;
  * zeta.clearPrefix("users:");
  *
  * // Value-only refresh and proactive async warming
- * zeta.refreshAll(keys, repo::findAllByKeys, true);
+ * zeta.refreshAll(keys, repo::findAllByKeys, RefreshPolicy.synced());
  * zeta.warm().prewarmAll(keys, repo::findAllByKeys);
  * }</pre>
  */
@@ -135,8 +135,6 @@ public interface Zeta {
     DETECT_ONLY,
     /** Direct Worker report only; skip the local add. */
     REPORT_ONLY,
-    /** Neither (validated no-op). */
-    SILENT,
   }
 
   /**
@@ -145,8 +143,8 @@ public interface Zeta {
    *
    * <p>{@link TagMode#RECORD} feeds the shared {@code WaveCounter}, so the hint is merged
    * with concurrent reads and reported on the normal tide; {@code DETECT_ONLY} updates the
-   * local sketch directly, {@code REPORT_ONLY} publishes directly and {@code SILENT} is a
-   * no-op. No mode touches the L1 cache or invokes a reader.
+   * local sketch directly, and {@code REPORT_ONLY} publishes directly. No mode touches the L1
+   * cache or invokes a reader.
    *
    * <p>Fire-and-forget: a saturated or shedding detector drops the hint instead of throwing.
    *
@@ -252,6 +250,20 @@ public interface Zeta {
   <T> @Nullable T peek(String cacheKey);
 
   /**
+   * Type-safe counterpart of {@link #peek(String)}: returns the resident L1 value when it is an
+   * instance of {@code type}, or {@code null} when absent, hard-expired, or of another type.
+   *
+   * @param cacheKey the key to look up
+   * @param type     the expected value class (never {@code null})
+   * @param <T>      the value type
+   * @return the resident value cast to {@code type}, or {@code null}
+   * @throws ZetaModeException        when no cache is available (Worker-only mode)
+   * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+   * @throws NullPointerException     when {@code type} is {@code null}
+   */
+  <T> @Nullable T peek(String cacheKey, Class<T> type);
+
+  /**
    * Inspect the resident entry without loading, refreshing, counting a request or feeding detection —
    * the diagnostic counterpart of {@link #peek(String)}.
    *
@@ -298,6 +310,20 @@ public interface Zeta {
    * @throws NullPointerException when {@code cacheKeys} is {@code null}
    */
   <T> Map<String, T> peekAll(Collection<String> cacheKeys);
+
+  /**
+   * Type-safe batch counterpart of {@link #peekAll(Collection)}: quietly inspects each distinct
+   * valid key against one monotonic clock sample, omitting absent, hard-expired, and mismatched-type
+   * entries.
+   *
+   * @param cacheKeys the keys to inspect; null and blank elements are skipped
+   * @param type      the expected value class (never {@code null})
+   * @param <T>       the value type
+   * @return an insertion-ordered map of key → resident value matching {@code type}
+   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @throws NullPointerException when {@code cacheKeys} or {@code type} is {@code null}
+   */
+  <T> Map<String, T> peekAll(Collection<String> cacheKeys, Class<T> type);
 
   /**
    * Batch form of {@link #peekEntry(String)}: quietly snapshots each distinct valid key against one
@@ -669,7 +695,7 @@ public interface Zeta {
    *                  {@link InvalidatePolicy#defaults()})
    * @throws ZetaModeException when no cache is available (Worker-only mode)
    */
-  void invalidate(Collection<String> cacheKeys, @Nullable InvalidatePolicy options);
+  void invalidateAll(Collection<String> cacheKeys, @Nullable InvalidatePolicy options);
 
   /**
    * Invalidate a collection of keys with the default options (cluster sync on).
@@ -677,8 +703,8 @@ public interface Zeta {
    * @param cacheKeys the keys to invalidate; null and blank elements are skipped
    * @throws ZetaModeException when no cache is available (Worker-only mode)
    */
-  default void invalidate(Collection<String> cacheKeys) {
-    invalidate(cacheKeys, InvalidatePolicy.defaults());
+  default void invalidateAll(Collection<String> cacheKeys) {
+    invalidateAll(cacheKeys, InvalidatePolicy.defaults());
   }
 
   /**
@@ -773,23 +799,23 @@ public interface Zeta {
 
   /**
    * Reload the given key from a zero-argument value source and apply it under the value-only
-   * contract of {@link #refresh(String, CacheLoader, boolean)}.
+   * contract of {@link #refresh(String, CacheLoader, RefreshPolicy)}.
    *
-   * <p>It is the supplier-shaped form of {@link #refresh(String, CacheLoader, boolean)}:
+   * <p>It is the supplier-shaped form of {@link #refresh(String, CacheLoader, RefreshPolicy)}:
    * {@code isCacheable} is always {@code true} (every non-{@code null} result is stored) and the
    * background refresh seam is the same supplier. Pass a {@link CacheLoader} when the refresh needs
    * a per-key admission rule or a background distinct from the foreground load.
    *
    * @param cacheKey the key to refresh
    * @param reader   the zero-argument value supplier, run on the caller thread (or the after-commit
-   *                 thread inside a transaction)
-   * @param sync     whether to broadcast a REFRESH hint so peers reload the key
+   *                 thread inside a transaction unless {@link RefreshPolicy#immediate()} is set)
+   * @param policy   the refresh options ({@code null} = {@link RefreshPolicy#defaults()})
    * @param <V>      the value type
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
    * @throws IllegalArgumentException when the key is blank
    * @throws NullPointerException     when the reader is null
    */
-  <V> void refresh(String cacheKey, Supplier<V> reader, boolean sync);
+  <V> void refresh(String cacheKey, Supplier<V> reader, @Nullable RefreshPolicy policy);
 
   /**
    * Reload the given key through {@link CacheLoader#reload} and apply it under
@@ -819,22 +845,23 @@ public interface Zeta {
    *     key -> repo.findInTx(key),
    *     repo::findReadOnly
    * );
-   * zeta.refresh("users:42", loader, true); // reloads via reload(), broadcasts REFRESH
+   * zeta.refresh("users:42", loader, RefreshPolicy.synced());          // reloads via reload(), broadcasts REFRESH
+   * zeta.refresh("users:42", loader, RefreshPolicy.syncedImmediate()); // bypasses tx afterCommit deferral
    * }</pre>
    *
    * @param cacheKey the key to refresh
    * @param loader   the loader whose {@code reload} produces the value
-   * @param sync     whether to broadcast a REFRESH hint so peers reload the key
+   * @param policy   the refresh options ({@code null} = {@link RefreshPolicy#defaults()})
    * @param <V>      the value type
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
    * @throws IllegalArgumentException when the key is blank
    * @throws NullPointerException     when the loader is null
    */
-  <V> void refresh(String cacheKey, CacheLoader<String, V> loader, boolean sync);
+  <V> void refresh(String cacheKey, CacheLoader<String, V> loader, @Nullable RefreshPolicy policy);
 
   /**
    * Refresh the given key locally.
-   * Equivalent to {@code refresh(cacheKey, reader, false)}.
+   * Equivalent to {@code refresh(cacheKey, reader, RefreshPolicy.defaults())}.
    *
    * @param cacheKey the key to refresh
    * @param reader   the value supplier
@@ -842,12 +869,12 @@ public interface Zeta {
    * @throws ZetaModeException when no cache is available (Worker-only mode)
    */
   default <V> void refresh(String cacheKey, Supplier<V> reader) {
-    refresh(cacheKey, reader, false);
+    refresh(cacheKey, reader, RefreshPolicy.defaults());
   }
 
   /**
    * Refresh the given key locally through {@code CacheLoader#reload}.
-   * Equivalent to {@code refresh(cacheKey, loader, false)}.
+   * Equivalent to {@code refresh(cacheKey, loader, RefreshPolicy.defaults())}.
    *
    * @param cacheKey the key to refresh
    * @param loader   the loader whose {@code reload} produces the value
@@ -855,44 +882,44 @@ public interface Zeta {
    * @throws ZetaModeException when no cache is available (Worker-only mode)
    */
   default <V> void refresh(String cacheKey, CacheLoader<String, V> loader) {
-    refresh(cacheKey, loader, false);
+    refresh(cacheKey, loader, RefreshPolicy.defaults());
   }
 
   /**
    * Reload the given key through its pattern's registered background loader and apply it under the
-   * value-only contract of {@link #refresh(String, CacheLoader, boolean)}.
+   * value-only contract of {@link #refresh(String, CacheLoader, RefreshPolicy)}.
    *
    * <p>The form for a caller that owns no loader of its own — an admin endpoint, a scheduled task, a
    * message handler — and only knows the key. The loader is the one the key's pattern declared in a
    * {@code ZetaWarmConfigurer} registration; a key no pattern covers falls back to the
-   * deployment-wide loader, and a pattern that declared none is a wiring error rather than a silent
-   * no-op. The pattern's
+   * registry's {@code fallbackLoader}, and a pattern that declared none is a wiring error rather
+   * than a silent no-op. The pattern's
    * {@link io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader#isCacheable admission}
    * still applies, so a declined value leaves the resident entry untouched.
    *
    * @param cacheKey the key to refresh
-   * @param sync     whether to broadcast a REFRESH hint so peers reload the key
+   * @param policy   the refresh options ({@code null} = {@link RefreshPolicy#defaults()})
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
    * @throws IllegalArgumentException when {@code cacheKey} is null or blank
    * @throws IllegalStateException    when the key's pattern declares no background loader
    */
-  void refresh(String cacheKey, boolean sync);
+  void refresh(String cacheKey, @Nullable RefreshPolicy policy);
 
   /**
    * Refresh the given key locally through its pattern's registered background loader.
-   * Equivalent to {@code refresh(cacheKey, false)}.
+   * Equivalent to {@code refresh(cacheKey, RefreshPolicy.defaults())}.
    *
    * @param cacheKey the key to refresh
    * @throws ZetaModeException     when no cache is available (Worker-only mode)
    * @throws IllegalStateException when the key's pattern declares no background loader
    */
   default void refresh(String cacheKey) {
-    refresh(cacheKey, false);
+    refresh(cacheKey, RefreshPolicy.defaults());
   }
 
   /**
-   * Batch variant of {@link #refresh(String, Supplier, boolean)}: refreshes
-   * heterogeneous keys whose sources are per-key closures, all under one sync flag.
+   * Batch variant of {@link #refresh(String, Supplier, RefreshPolicy)}: refreshes
+   * heterogeneous keys whose sources are per-key closures, all under one shared policy.
    *
    * <p>Per-key isolation: one failing loader does not abort the batch — a failed
    * key is collected and the fan-out keeps submitting while the executor
@@ -912,21 +939,21 @@ public interface Zeta {
    * inline on the calling thread.
    *
    * @param loaders a map of key → value supplier
-   * @param sync    whether to broadcast a REFRESH hint per applied key
+   * @param policy  the shared refresh options ({@code null} = {@link RefreshPolicy#defaults()})
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
    * @throws IllegalArgumentException when a key is null or blank
    * @throws NullPointerException     when the map or a loader is null
    */
-  void refreshAll(Map<String, ? extends Supplier<?>> loaders, boolean sync);
+  void refreshAll(Map<String, ? extends Supplier<?>> loaders, @Nullable RefreshPolicy policy);
 
   /**
    * Batch refresh with the local-only default.
-   * Equivalent to {@code refreshAll(loaders, false)}.
+   * Equivalent to {@code refreshAll(loaders, RefreshPolicy.defaults())}.
    *
    * @param loaders a map of key → value supplier
    */
   default void refreshAll(Map<String, ? extends Supplier<?>> loaders) {
-    refreshAll(loaders, false);
+    refreshAll(loaders, RefreshPolicy.defaults());
   }
 
   /**
@@ -941,38 +968,38 @@ public interface Zeta {
    *
    * <pre>{@code
    * // Reload a batch in one query and broadcast REFRESH hints to peers
-   * zeta.refreshAll(List.of("users:1", "users:2"), repo::findAllByKeys, true);
+   * zeta.refreshAll(List.of("users:1", "users:2"), repo::findAllByKeys, RefreshPolicy.synced());
    * }</pre>
    *
    * @param cacheKeys the keys to refresh; null and blank elements are skipped
    * @param loader    the batch loader whose {@code reloadBatch} produces refreshed values
-   * @param sync      whether to broadcast a REFRESH hint per applied key
+   * @param policy    the shared refresh options ({@code null} = {@link RefreshPolicy#defaults()})
    * @param <V>       the value type
    * @throws ZetaModeException    when no cache is available (Worker-only mode)
    * @throws NullPointerException when {@code cacheKeys} or {@code loader} is {@code null}
    */
-  <V> void refreshAll(Collection<String> cacheKeys, BatchCacheLoader<String, V> loader, boolean sync);
+  <V> void refreshAll(Collection<String> cacheKeys, BatchCacheLoader<String, V> loader, @Nullable RefreshPolicy policy);
 
   /**
    * Batch refresh through one {@link BatchCacheLoader}, local-only.
-   * Equivalent to {@code refreshAll(cacheKeys, loader, false)}.
+   * Equivalent to {@code refreshAll(cacheKeys, loader, RefreshPolicy.defaults())}.
    *
    * @param cacheKeys the keys to refresh; null and blank elements are skipped
    * @param loader    the batch loader whose {@code reloadBatch} produces refreshed values
    * @param <V>       the value type
    */
   default <V> void refreshAll(Collection<String> cacheKeys, BatchCacheLoader<String, V> loader) {
-    refreshAll(cacheKeys, loader, false);
+    refreshAll(cacheKeys, loader, RefreshPolicy.defaults());
   }
 
   /**
    * Batch refresh through each key's own pattern-registered loader — the batch form of
-   * {@link #refresh(String, boolean)}.
+   * {@link #refresh(String, RefreshPolicy)}.
    *
    * <p>The shape a message handler or a binlog replay actually has: a list of keys and nothing else,
    * with the loader already bound by a {@code ZetaWarmConfigurer} pattern registration. Building one
    * closure per key just to fit
-   * {@link #refreshAll(Map, boolean)} is the work this overload removes, and looping
+   * {@link #refreshAll(Map, RefreshPolicy)} is the work this overload removes, and looping
    * {@code refresh(key)} serially loses the fan-out.
    *
    * <p><b>All-or-nothing wiring validation.</b> Every key is validated and its pattern loader
@@ -987,22 +1014,22 @@ public interface Zeta {
    * batch runs on the refresh executor (a single key runs inline).
    *
    * @param cacheKeys the keys to refresh; null and blank elements are skipped
-   * @param sync      whether to broadcast a REFRESH hint per applied key
+   * @param policy    the shared refresh options ({@code null} = {@link RefreshPolicy#defaults()})
    * @throws ZetaModeException     when no cache or policy registry is available
    * @throws IllegalStateException when any key's pattern declares no background loader
    * @throws NullPointerException  when {@code cacheKeys} is {@code null}
    */
-  void refreshAll(Collection<String> cacheKeys, boolean sync);
+  void refreshAll(Collection<String> cacheKeys, @Nullable RefreshPolicy policy);
 
   /**
    * Batch refresh through each key's pattern loader, local-only.
-   * Equivalent to {@code refreshAll(cacheKeys, false)}.
+   * Equivalent to {@code refreshAll(cacheKeys, RefreshPolicy.defaults())}.
    *
    * @param cacheKeys the keys to refresh; null and blank elements are skipped
    * @throws IllegalStateException when any key's pattern declares no background loader
    */
   default void refreshAll(Collection<String> cacheKeys) {
-    refreshAll(cacheKeys, false);
+    refreshAll(cacheKeys, RefreshPolicy.defaults());
   }
 
   /**
@@ -1090,6 +1117,34 @@ public interface Zeta {
     }
 
     /**
+     * Load a cold key through a caller-supplied loader with an explicit hard lifetime (inheriting
+     * the configured default soft window), without blocking the caller.
+     *
+     * @param cacheKey the business key to warm
+     * @param loader   the background loader; receives the business key
+     * @param hardTtl  the hard lifetime (at least 1 millisecond)
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null/blank or {@code hardTtl} is invalid
+     * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
+     */
+    CompletionStage<WarmOutcome> prewarm(String cacheKey, CacheLoader<String, ?> loader, Duration hardTtl);
+
+    /**
+     * Key-free form of {@link #prewarm(String, CacheLoader, Duration)}. Equivalent to
+     * {@code prewarm(cacheKey, CacheLoader.supplying(loader), hardTtl)}.
+     *
+     * @param cacheKey the business key to warm
+     * @param loader   the background value supplier
+     * @param hardTtl  the hard lifetime (at least 1 millisecond)
+     * @return a stage completing with the terminal outcome
+     * @throws IllegalArgumentException when {@code cacheKey} is null/blank or {@code hardTtl} is invalid
+     * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
+     */
+    default CompletionStage<WarmOutcome> prewarm(String cacheKey, Supplier<?> loader, Duration hardTtl) {
+      return prewarm(cacheKey, CacheLoader.supplying(loader), hardTtl);
+    }
+
+    /**
      * Load a cold key through a caller-supplied loader and store it under explicit durations,
      * without blocking the caller.
      *
@@ -1163,6 +1218,26 @@ public interface Zeta {
     CompletionStage<Map<String, WarmOutcome>> prewarmAll(
       Collection<String> cacheKeys,
       BatchCacheLoader<String, ?> loader
+    );
+
+    /**
+     * Batch cold prewarm through one {@link BatchCacheLoader} under an explicit hard lifetime
+     * (inheriting the configured default soft window) — the batch counterpart of
+     * {@link #prewarm(String, CacheLoader, Duration)}. The duration is validated upfront regardless
+     * of whether warming is enabled or {@code cacheKeys} is empty.
+     *
+     * @param cacheKeys the business keys to warm; null and blank elements are skipped
+     * @param loader    the batch background loader
+     * @param hardTtl   the hard lifetime (at least 1 millisecond)
+     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
+     * @throws IllegalArgumentException when {@code hardTtl} is invalid
+     * @throws NullPointerException     when {@code cacheKeys}, {@code loader} or {@code hardTtl} is
+     *                                  {@code null}
+     */
+    CompletionStage<Map<String, WarmOutcome>> prewarmAll(
+      Collection<String> cacheKeys,
+      BatchCacheLoader<String, ?> loader,
+      Duration hardTtl
     );
 
     /**
@@ -1245,17 +1320,6 @@ public interface Zeta {
     CompletionStage<Map<String, WarmOutcome>> renewAll(Collection<String> cacheKeys);
 
     /**
-     * Batch form of {@link #renew(String, CacheLoader)} using one caller-supplied loader across all
-     * distinct valid keys.
-     *
-     * @param cacheKeys the business keys to renew
-     * @param loader    the shared background loader
-     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
-     * @throws NullPointerException when {@code cacheKeys} or {@code loader} is {@code null}
-     */
-    CompletionStage<Map<String, WarmOutcome>> renewAll(Collection<String> cacheKeys, CacheLoader<String, ?> loader);
-
-    /**
      * Batch renewal through one {@link BatchCacheLoader}: renews every resident key among
      * {@code cacheKeys} in <b>one {@link BatchCacheLoader#reloadBatch} call and one background
      * permit per circuit-breaker shard</b>, re-arming each entry's own declared hard and soft
@@ -1268,11 +1332,6 @@ public interface Zeta {
      * <pre>{@code
      * zeta.warm().renewAll(flashSaleKeys, productRepo::findAllByKeys);
      * }</pre>
-     *
-     * <p>The two loader shapes are both one-argument functional interfaces, so an
-     * <b>implicitly typed lambda</b> is ambiguous here: write
-     * {@code (BatchCacheLoader<String, ?>) keys -> ...} or pass a method reference / typed
-     * variable.
      *
      * @param cacheKeys the business keys to renew; null and blank elements are skipped
      * @param loader    the batch background loader

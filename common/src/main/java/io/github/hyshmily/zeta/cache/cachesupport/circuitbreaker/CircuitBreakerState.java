@@ -15,6 +15,8 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker;
 
+import io.github.hyshmily.zeta.util.Internal;
+
 /**
  * Circuit breaker lifecycle states.
  *
@@ -22,6 +24,7 @@ package io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker;
  * OPEN — fast-fail, requests are blocked.
  * HALF_OPEN — probe state, limited requests allowed to test recovery.
  */
+@Internal
 public enum CircuitBreakerState {
   CLOSED,
   HALF_OPEN,

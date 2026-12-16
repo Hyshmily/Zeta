@@ -794,7 +794,7 @@ public class ZetaProperties {
      * {@code "users:vip:*": prewarm: OFF} inherits the wider rule's loader and TTL) or introduce a
      * pattern under one, but it never carries a loader or a lifetime — a second owner of either
      * would leave one declaration silently inert. An entry that names no declared pattern and sits
-     * under no declared prefix fails startup unless a fallback or deployment-wide loader could still
+     * under no declared prefix fails startup unless a registered {@code fallbackLoader} could still
      * serve it, because such an override can never take effect.
      */
     @Valid

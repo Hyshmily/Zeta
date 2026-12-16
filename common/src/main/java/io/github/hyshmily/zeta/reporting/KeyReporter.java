@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.reporting;
 import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop;
 import io.github.hyshmily.zeta.transport.ReportSink;
+import io.github.hyshmily.zeta.util.Internal;
 import java.util.Map;
 import org.jspecify.annotations.Nullable;
 
@@ -28,6 +29,7 @@ import org.jspecify.annotations.Nullable;
  * one flat {@link TideSnapshot} per window to {@link #publishBatch(TideSnapshot)}; the reporter
  * owns routing, batching and the feed-loop cadence tuner (design decisions: reporting).
  */
+@Internal
 public interface KeyReporter {
   /**
    * Publish one flushed counting batch: group the counts by target Worker (consistent-hash

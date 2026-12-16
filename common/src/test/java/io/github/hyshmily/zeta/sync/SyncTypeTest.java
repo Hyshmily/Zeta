@@ -38,19 +38,19 @@ class SyncTypeTest {
     );
   }
 
-  /** Semantic predicates partition the four operations cleanly between clears, values, and single removals. */
+  /** Semantic predicates partition the four operations cleanly between clears, refreshes, and single removals. */
   @Test
   void syncTypePredicatesClassifyEveryOperation() {
     assertThat(SyncType.INVALIDATE.isClear()).isFalse();
-    assertThat(SyncType.INVALIDATE.isValue()).isFalse();
+    assertThat(SyncType.INVALIDATE.isRefresh()).isFalse();
 
     assertThat(SyncType.REFRESH.isClear()).isFalse();
-    assertThat(SyncType.REFRESH.isValue()).isTrue();
+    assertThat(SyncType.REFRESH.isRefresh()).isTrue();
 
     assertThat(SyncType.INVALIDATE_ALL.isClear()).isTrue();
-    assertThat(SyncType.INVALIDATE_ALL.isValue()).isFalse();
+    assertThat(SyncType.INVALIDATE_ALL.isRefresh()).isFalse();
 
     assertThat(SyncType.INVALIDATE_PREFIX.isClear()).isTrue();
-    assertThat(SyncType.INVALIDATE_PREFIX.isValue()).isFalse();
+    assertThat(SyncType.INVALIDATE_PREFIX.isRefresh()).isFalse();
   }
 }

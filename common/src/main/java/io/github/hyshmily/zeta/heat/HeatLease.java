@@ -43,7 +43,7 @@ import org.jspecify.annotations.Nullable;
  * HeatLease lease = zeta.detector().clusterLease("users:42");
  * if (lease != null && lease.inPrefix("users:")) {
  *   log.info("hot key={} owner={} epoch={} age={}",
- *       lease.key(), lease.stamp().decisionNodeId(), lease.stamp().decisionEpoch(), lease.age());
+ *       lease.key(), lease.stamp().nodeId(), lease.stamp().epoch(), lease.age());
  * }
  * }</pre>
  */
@@ -96,6 +96,18 @@ public final class HeatLease {
    */
   public boolean inPrefix(String prefix) {
     return CacheKeysPolicy.startsWith(prefix, key);
+  }
+
+  /**
+   * Strips {@code prefix} from {@link #key()} when it matches, or returns {@code null} otherwise.
+   *
+   * @param prefix the key prefix to strip, non-null and non-blank
+   * @return the key suffix after {@code prefix}, or {@code null} when {@link #key()} does not
+   *         start with {@code prefix}
+   * @throws IllegalArgumentException when {@code prefix} is {@code null} or blank
+   */
+  public @Nullable String stripPrefix(String prefix) {
+    return CacheKeysPolicy.stripPrefix(prefix, key);
   }
 
   /**

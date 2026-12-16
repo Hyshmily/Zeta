@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.raw;
 
+import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import org.jspecify.annotations.Nullable;
 
@@ -46,6 +47,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>The draft is single-threaded by contract: create, shape, build on one thread.
  */
+@Internal
 public final class EntryDraft {
 
   /**

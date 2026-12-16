@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import io.grpc.Context;
 import io.grpc.Contexts;
@@ -81,6 +82,7 @@ import org.jspecify.annotations.Nullable;
  * it permits client pings at {@link TransportTuning#permitKeepAliveMillis()} so the ping limiter
  * cannot answer an App's own keep-alive with {@code GOAWAY too_many_pings}.
  */
+@Internal
 @Slf4j
 public final class GrpcWorkerServer implements AutoCloseable {
 

@@ -306,18 +306,18 @@ curl -s "$WORKER/actuator/hotkey-worker" | jq
 }
 ```
 
-| 字段                                      | 诊断意义                                                                                                   |
-| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `detection.window`                        | 实际生效窗口时长与对齐分片数（非原始配置值）。                                                             |
-| `detection.rulesHash`                     | 生效规则指纹；用于快速核对多台 Worker 的规则配置是否一致。                                                 |
-| `detection.minHotCount`                   | 默认规则及非 `exact` 规则的最低晋升阈值（`exact` 规则走独立直查索引，先于此下界判断）。                    |
-| `hot.active` / `rejected`                 | 当前活跃 HOT 名额数与满员拒绝数；`active` 贴近上限且 `rejected` 持续增长时，应调大 `max-active-hot-keys`。 |
-| `detector.activeWindows`                  | 窗口表当前跟踪的窗口槽数量；若贴近 `max-tracked-keys` 且 `rejectedNewKeys` 持续上升，说明新 Key 正在被拒绝。 |
+| 字段                                             | 诊断意义                                                                                                         |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `detection.window`                               | 实际生效窗口时长与对齐分片数（非原始配置值）。                                                                   |
+| `detection.rulesHash`                            | 生效规则指纹；用于快速核对多台 Worker 的规则配置是否一致。                                                       |
+| `detection.minHotCount`                          | 默认规则及非 `exact` 规则的最低晋升阈值（`exact` 规则走独立直查索引，先于此下界判断）。                          |
+| `hot.active` / `rejected`                        | 当前活跃 HOT 名额数与满员拒绝数；`active` 贴近上限且 `rejected` 持续增长时，应调大 `max-active-hot-keys`。       |
+| `detector.activeWindows`                         | 窗口表当前跟踪的窗口槽数量；若贴近 `max-tracked-keys` 且 `rejectedNewKeys` 持续上升，说明新 Key 正在被拒绝。     |
 | `detector.rejectedNewKeys` / `capacityEvictions` | 达到跟踪上限后的累计新 Key 拒绝数，以及空闲窗口容量驱逐数；拒绝数持续增长且表已满时，应调大 `max-tracked-keys`。 |
-| `cooling.scheduled`                       | 冷却时间轮中当前排期的检查任务数；正常应接近 `hot.active`，显著偏高说明冷却消费落后。                      |
-| `rules[].effectiveHotQps`                 | 按实际生效窗口反算的有效晋升 QPS（受取整影响可能与配置值相差 1）。                                         |
-| `rules[].matches`                         | 窗口累计访问达到该规则 `hotCount` 的上报次数。                                                             |
-| `rules[].promotions` / `aborts` / `cools` | 归属该规则的累计 HOT 晋升次数、未送达任何 App 而撤销归还名额的次数，以及完成冷却的次数。                   |
+| `cooling.scheduled`                              | 冷却时间轮中当前排期的检查任务数；正常应接近 `hot.active`，显著偏高说明冷却消费落后。                            |
+| `rules[].effectiveHotQps`                        | 按实际生效窗口反算的有效晋升 QPS（受取整影响可能与配置值相差 1）。                                               |
+| `rules[].matches`                                | 窗口累计访问达到该规则 `hotCount` 的上报次数。                                                                   |
+| `rules[].promotions` / `aborts` / `cools`        | 归属该规则的累计 HOT 晋升次数、未送达任何 App 而撤销归还名额的次数，以及完成冷却的次数。                         |
 
 ### 4.2 单 Key 窗口状态
 

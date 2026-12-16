@@ -79,17 +79,6 @@ public final class WarmGate {
   }
 
   /**
-   * Validates and converts caller-supplied warming lifetimes into a resolved {@link TtlContract}.
-   *
-   * @param hardTtl the hard lifetime (at least 1 millisecond)
-   * @param softTtl the soft window, or {@code null} to disable it
-   * @return the resolved TTL contract
-   */
-  public static TtlContract resolveTtl(Duration hardTtl, @Nullable Duration softTtl) {
-    return TtlContract.of(hardTtl, softTtl);
-  }
-
-  /**
    * Admits and submits a cold prewarm through a caller-supplied loader under the key's resolved
    * TTL contract.
    *
@@ -106,6 +95,29 @@ public final class WarmGate {
     HotKeyCache cache
   ) {
     return prewarmWith(key, loader, null, policies, cache);
+  }
+
+  /**
+   * Admits and submits a cold prewarm through a caller-supplied loader with an explicit hard
+   * lifetime, inheriting the global soft-refresh window. The duration is validated before any
+   * switch or residency check so invalid arguments fail consistently regardless of runtime state.
+   *
+   * @param key      the validated business key to warm
+   * @param loader   the validated caller loader
+   * @param hardTtl  the hard lifetime (at least 1 millisecond)
+   * @param policies the key policy registry
+   * @param cache    the L1 engine
+   * @return a stage carrying the terminal outcome
+   */
+  public static CompletionStage<WarmOutcome> prewarm(
+    String key,
+    CacheLoader<String, ?> loader,
+    Duration hardTtl,
+    KeyPolicyRegistry policies,
+    HotKeyCache cache
+  ) {
+    TtlContract ttl = policies.resolveDeclaredTtl(TtlPolicy.requireDurationMs(hardTtl, "hardTtl"), 0L);
+    return prewarmWith(key, loader, ttl, policies, cache);
   }
 
   /**
@@ -129,7 +141,7 @@ public final class WarmGate {
     KeyPolicyRegistry policies,
     HotKeyCache cache
   ) {
-    return prewarmWith(key, loader, resolveTtl(hardTtl, softTtl), policies, cache);
+    return prewarmWith(key, loader, TtlContract.of(hardTtl, softTtl), policies, cache);
   }
 
   private static CompletionStage<WarmOutcome> prewarmWith(

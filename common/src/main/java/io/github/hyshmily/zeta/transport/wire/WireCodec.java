@@ -51,6 +51,10 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public final class WireCodec {
 
+  /** Wire operation codes carried in decision frames; explicit values are independent of enum order. */
+  private static final byte DECISION_WIRE_HOT = 1;
+  private static final byte DECISION_WIRE_COOL = 2;
+
   /** Wire operation codes carried in sync frames; explicit values are independent of enum order. */
   private static final byte SYNC_WIRE_INVALIDATE = 1;
   private static final byte SYNC_WIRE_REFRESH = 2;
@@ -72,11 +76,7 @@ public final class WireCodec {
     int size = message.size();
     String[] keys = message.keys();
     long[] counts = message.counts();
-    int capacity =
-      1 +
-      ByteWriter.encodedStringSize(message.appName()) +
-      Long.BYTES * 3 +
-      ByteWriter.varIntSize(size);
+    int capacity = 1 + ByteWriter.encodedStringSize(message.appName()) + Long.BYTES * 3 + ByteWriter.varIntSize(size);
     for (int i = 0; i < size; i++) {
       capacity += ByteWriter.encodedStringSize(keys[i]) + ByteWriter.varLongSize(counts[i]);
     }
@@ -187,7 +187,7 @@ public final class WireCodec {
     );
     writer.writeByte(WireFrame.TAG_DECISION);
     writer.writeNullableString(appName);
-    writer.writeByte(kind.wireCode());
+    writer.writeByte(decisionWireCode(kind));
     writer.writeLong(version);
     writer.writeLong(epoch);
     writer.writeLong(id);
@@ -212,7 +212,7 @@ public final class WireCodec {
     if (!acceptApp.test(reader.readNullableString())) {
       return null;
     }
-    DecisionKind kind = DecisionKind.fromWire(reader.readByte());
+    DecisionKind kind = decodeDecisionKind(reader.readByte());
     if (kind == null) {
       return null;
     }
@@ -467,9 +467,7 @@ public final class WireCodec {
     long id,
     List<SyncEntry> entries
   ) {
-    int capacity =
-      syncHeadSize(appName, originInstance, originNodeId) +
-      ByteWriter.varIntSize(entries.size());
+    int capacity = syncHeadSize(appName, originInstance, originNodeId) + ByteWriter.varIntSize(entries.size());
     for (SyncEntry entry : entries) {
       capacity += ByteWriter.encodedStringSize(entry.key()) + Long.BYTES;
     }
@@ -484,11 +482,7 @@ public final class WireCodec {
   }
 
   /** Exact byte count of {@link #writeSyncHead}. */
-  private static int syncHeadSize(
-    @Nullable String appName,
-    String originInstance,
-    long originNodeId
-  ) {
+  private static int syncHeadSize(@Nullable String appName, String originInstance, long originNodeId) {
     return (
       1 +
       ByteWriter.encodedNullableStringSize(appName) +
@@ -585,6 +579,28 @@ public final class WireCodec {
       return null;
     }
     return new BatchSync(origin, originNodeId, entries, maxVersion);
+  }
+
+  private static byte decisionWireCode(DecisionKind kind) {
+    return switch (kind) {
+      case HOT -> DECISION_WIRE_HOT;
+      case COOL -> DECISION_WIRE_COOL;
+    };
+  }
+
+  /**
+   * Decodes one decision kind byte from the wire.
+   *
+   * @param code the received wire byte
+   * @return the decision kind, or {@code null} when {@code code} is undefined
+   */
+  @Internal
+  public static @Nullable DecisionKind decodeDecisionKind(byte code) {
+    return switch (code) {
+      case DECISION_WIRE_HOT -> DecisionKind.HOT;
+      case DECISION_WIRE_COOL -> DecisionKind.COOL;
+      default -> null;
+    };
   }
 
   private static byte syncWireCode(SyncType type) {

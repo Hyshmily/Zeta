@@ -15,9 +15,9 @@
  */
 package io.github.hyshmily.zeta.exception;
 
-import io.github.hyshmily.zeta.cache.cachesupport.loader.LoadStatus;
+import io.github.hyshmily.zeta.util.Internal;
 import java.io.Serial;
-import lombok.Getter;
+import java.util.Objects;
 
 /**
  * A read-path load was suppressed by protection machinery (breaker, per-load timeout,
@@ -31,27 +31,67 @@ import lombok.Getter;
  * load exception — never a {@code null} that would answer "no such key" for a source nobody asked.
  * Keeps its stack trace (a diagnostic, not hot-path control flow).
  */
-@Getter
 public class ZetaSuppressedException extends IllegalStateException {
 
   @Serial
   private static final long serialVersionUID = 1L;
 
   /** Which protection machinery suppressed the load. */
-  private final LoadStatus status;
+  public enum Reason {
+    /** Circuit breaker open — the loader was never invoked. */
+    BREAKER_OPEN,
+    /** Reader exceeded the per-load timeout and was interrupted. */
+    TIMEOUT,
+    /** Executor saturated and rejected the load before any data-source call. */
+    EXECUTOR_SATURATED,
+  }
 
   /** The key whose load was suppressed. */
-  private final String cacheKey;
+  private final String key;
+
+  /** Which protection machinery suppressed the load. */
+  private final Reason reason;
 
   /**
-   * Creates a suppression failure for the given key.
+   * Creates a suppression failure for the given key and reason with a default diagnostic message.
    *
-   * @param cacheKey the key whose load was suppressed
-   * @param status   the suppression reason (a {@code SUPPRESSED_*} status)
+   * @param key    the key whose load was suppressed
+   * @param reason the suppression reason
    */
-  public ZetaSuppressedException(String cacheKey, LoadStatus status) {
-    super("Load suppressed (" + status + ") for key=" + cacheKey);
-    this.status = status;
-    this.cacheKey = cacheKey;
+  @Internal
+  public ZetaSuppressedException(String key, Reason reason) {
+    this(key, reason, "Load suppressed (" + reason + ") for key=" + key);
+  }
+
+  /**
+   * Creates a suppression failure for the given key, reason, and diagnostic message.
+   *
+   * @param key     the key whose load was suppressed
+   * @param reason  the suppression reason
+   * @param message the diagnostic message
+   */
+  @Internal
+  public ZetaSuppressedException(String key, Reason reason, String message) {
+    super(Objects.requireNonNull(message, "message"));
+    this.key = Objects.requireNonNull(key, "key");
+    this.reason = Objects.requireNonNull(reason, "reason");
+  }
+
+  /**
+   * Returns the key whose load was suppressed.
+   *
+   * @return the suppressed key
+   */
+  public String key() {
+    return key;
+  }
+
+  /**
+   * Returns which protection machinery suppressed the load.
+   *
+   * @return the suppression reason
+   */
+  public Reason reason() {
+    return reason;
   }
 }

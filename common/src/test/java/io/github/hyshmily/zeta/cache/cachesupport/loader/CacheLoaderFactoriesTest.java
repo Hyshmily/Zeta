@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -40,6 +41,18 @@ class CacheLoaderFactoriesTest {
     assertThat(loader.isCacheable("a", "v-a")).isTrue();
     assertThat(loader.isCacheable("b", "v-b")).as("the predicate reads the key, not only the value").isFalse();
     assertThat(loader.isCacheable("a", "other")).isFalse();
+  }
+
+  @Test
+  @DisplayName("value-only admitting ignores null values, delegates reload to load, and checks predicate")
+  void valueOnlyAdmittingRejectsNullValues() {
+    CacheLoader<String, String> loader = CacheLoader.admitting(key -> "v-" + key, value -> value.startsWith("v-"));
+
+    assertThat(loader.load("a")).isEqualTo("v-a");
+    assertThat(loader.reload("a")).isEqualTo("v-a");
+    assertThat(loader.isCacheable("a", "v-a")).isTrue();
+    assertThat(loader.isCacheable("a", "other")).isFalse();
+    assertThat(loader.isCacheable("a", null)).as("null values are never admitted").isFalse();
   }
 
   @Test
@@ -80,9 +93,31 @@ class CacheLoaderFactoriesTest {
   }
 
   @Test
+  @DisplayName("supplying with a predicate checks non-null values and never admits null")
+  void supplyingWithPredicateRejectsNullValues() {
+    AtomicInteger calls = new AtomicInteger();
+    CacheLoader<String, String> loader = CacheLoader.supplying(
+      () -> "v-" + calls.incrementAndGet(),
+      value -> value.endsWith("-1")
+    );
+
+    assertThat(loader.load("a")).isEqualTo("v-1");
+    assertThat(loader.reload("ignored")).isEqualTo("v-2");
+    assertThat(loader.isCacheable("a", "v-1")).isTrue();
+    assertThat(loader.isCacheable("a", "v-2")).isFalse();
+    assertThat(loader.isCacheable("a", null)).as("null values are never admitted").isFalse();
+  }
+
+  @Test
   @DisplayName("a null seam is rejected at the factory, not at the first load")
   void nullSeamsAreRejected() {
     assertThatThrownBy(() -> CacheLoader.admitting(null, (key, value) -> true)).isInstanceOf(
+      NullPointerException.class
+    );
+    assertThatThrownBy(() -> CacheLoader.admitting(null, (Predicate<String>) value -> true)).isInstanceOf(
+      NullPointerException.class
+    );
+    assertThatThrownBy(() -> CacheLoader.<String, String>admitting(key -> key, (Predicate<String>) null)).isInstanceOf(
       NullPointerException.class
     );
     assertThatThrownBy(() -> CacheLoader.reloading(key -> key, null)).isInstanceOf(NullPointerException.class);
@@ -90,6 +125,8 @@ class CacheLoaderFactoriesTest {
       .as("the three-seam form takes a real predicate, not a null shortcut")
       .isInstanceOf(NullPointerException.class);
     assertThatThrownBy(() -> CacheLoader.supplying(null)).isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> CacheLoader.supplying(null, value -> true)).isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> CacheLoader.supplying(() -> "v", null)).isInstanceOf(NullPointerException.class);
   }
 
   @Test
@@ -104,6 +141,20 @@ class CacheLoaderFactoriesTest {
     assertThat(loader.reloadBatch(Set.of("a"))).containsEntry("a", "v-a");
     assertThat(loader.isCacheable("a", "v-a")).isTrue();
     assertThat(loader.isCacheable("b", "v-b")).isFalse();
+  }
+
+  @Test
+  @DisplayName("batch value-only admitting filters on value while keeping loadBatch as reloadBatch")
+  void batchValueOnlyAdmittingChecksValuePredicate() {
+    BatchCacheLoader<String, String> loader = BatchCacheLoader.admitting(
+      keys -> Map.of("a", "v-a", "b", "skip"),
+      value -> value.startsWith("v-")
+    );
+
+    assertThat(loader.loadBatch(Set.of("a"))).containsEntry("a", "v-a");
+    assertThat(loader.reloadBatch(Set.of("a"))).containsEntry("a", "v-a");
+    assertThat(loader.isCacheable("a", "v-a")).isTrue();
+    assertThat(loader.isCacheable("b", "skip")).isFalse();
   }
 
   @Test
@@ -130,6 +181,12 @@ class CacheLoaderFactoriesTest {
   @DisplayName("batch factories reject null seams at construction")
   void batchNullSeamsAreRejected() {
     assertThatThrownBy(() -> BatchCacheLoader.admitting(null, (key, value) -> true)).isInstanceOf(
+      NullPointerException.class
+    );
+    assertThatThrownBy(() -> BatchCacheLoader.admitting(null, (Predicate<String>) value -> true)).isInstanceOf(
+      NullPointerException.class
+    );
+    assertThatThrownBy(() -> BatchCacheLoader.admitting(keys -> Map.of(), (Predicate<String>) null)).isInstanceOf(
       NullPointerException.class
     );
     assertThatThrownBy(() -> BatchCacheLoader.reloading(keys -> Map.of(), null)).isInstanceOf(

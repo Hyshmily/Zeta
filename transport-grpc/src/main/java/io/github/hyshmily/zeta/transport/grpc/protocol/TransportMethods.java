@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.transport.grpc.protocol;
 
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.Internal;
 import io.grpc.Context;
 import io.grpc.Drainable;
 import io.grpc.KnownLength;
@@ -46,6 +47,7 @@ import java.nio.charset.StandardCharsets;
  * <p>The metadata values travel as {@code -bin} headers so any legal {@code zeta.app-name} — UTF-8,
  * spaces, punctuation — survives the wire unchanged.
  */
+@Internal
 public final class TransportMethods {
 
   /**

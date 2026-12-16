@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.cache;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import java.util.ArrayList;
 import java.util.List;
@@ -45,7 +44,7 @@ class PreReadStampLowerBoundTest {
           support.cache.putThrough("k", "written", 0L, 0L);
           return "loaded";
         },
-        GetPolicy.create(0L, 0L, true, StalePolicy.SOFT_REFRESH)
+        GetPolicy.defaults()
       );
 
       assertThat(served).isEqualTo("loaded");

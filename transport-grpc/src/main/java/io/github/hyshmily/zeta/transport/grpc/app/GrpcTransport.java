@@ -19,6 +19,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import io.grpc.*;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
@@ -58,6 +59,7 @@ import org.jspecify.annotations.Nullable;
  * exceed this transport's 10 s ceiling, and the same call asks the resolver for a fresh address when
  * a StatefulSet pod has been rescheduled under the same DNS name.
  */
+@Internal
 @Slf4j
 public final class GrpcTransport implements AutoCloseable {
 
