@@ -42,8 +42,9 @@ import org.jspecify.annotations.Nullable;
  * (<b>get / put / invalidate / refresh</b>), each with one closed options record
  * ({@link GetPolicy}, {@link PutPolicy},
  * {@link InvalidatePolicy}, {@link RefreshPolicy}), their batch forms ({@code getAll}, {@code putAll},
- * {@code invalidateAll}, {@code clearPrefix}, {@code clearAll}, {@code refreshAll}),
- * the stats-quiet {@code peek} probes and the low-frequency administrative views.
+ * {@code invalidateAll}, {@code clearPrefix}, {@code clearAll}, {@code refreshAll}), the
+ * cache-only request read {@code lookup} / {@code lookupAll}, the stats-quiet {@code peek} probes
+ * and the low-frequency administrative views.
  *
  * <ul>
  *   <li><b>Data plane</b> (this interface): reads return the generic value
@@ -53,7 +54,9 @@ import org.jspecify.annotations.Nullable;
  *       selects the same policy as the verb's no-options overload. Batch reads
  *       ({@link #getAll(Collection, BatchCacheLoader, GetPolicy)}) load misses and
  *       refresh soft-expired entries in one source call per circuit-breaker shard,
- *       omitting keys with no value (missing key = miss). A refresh renews a value without
+ *       omitting keys with no value (missing key = miss). The cache-only request read
+ *       ({@link #lookup(String, boolean)}) serves fresh L1 values and counts hits and misses
+ *       without loading or refreshing. A refresh renews a value without
  *       touching the entry's lifecycle policy; a TTL change is a {@code put}.</li>
  *   <li><b>Key addressing</b>: a key is the business {@code String} the caller wrote — there is no
  *       envelope and nothing to encode. An annotated method's {@code key} expression produces that
@@ -239,7 +242,7 @@ public interface Zeta {
    *
    * <p>A soft-expired entry is served as-is: no refresh is armed and no request is counted. A
    * hard-expired entry is evicted and answers {@code null}, as does an absent key. A request path
-   * uses {@link #get}.
+   * uses {@link #get} (read-through) or {@link #lookup(String, boolean)} (cache-only).
    *
    * @param cacheKey the key to look up
    * @param <T>      the value type
@@ -346,6 +349,107 @@ public interface Zeta {
   Map<String, EntryView> peekEntries(Collection<String> cacheKeys);
 
   /**
+   * Request-path cache-only read: serves a fresh resident L1 value and counts it exactly as a
+   * {@link #get} hit would, or counts one request miss and answers {@code null} — with no loader.
+   *
+   * <p><b>Fresh-only, cache-aside read.</b> The call returns a value only when the entry is resident
+   * and neither hard- nor soft-expired. An absent, hard-expired, soft-expired or empty entry counts
+   * one request miss and returns {@code null}; a hard-expired entry is evicted on the way out and a
+   * soft-expired entry stays resident (another read may still serve it as stale). It never invokes
+   * a loader, enters SingleFlight, consults a circuit breaker, arms a background refresh or offers
+   * warming, and it takes no TTL options: freshness belongs to the entry writer ({@link #put} or a
+   * read-through loader), not to this read.
+   *
+   * <p><b>A hit is counted like a {@code get} hit.</b> {@code requestHits} increments and the access
+   * is recorded; {@code report} controls only whether the hit enters the Worker reporting plane
+   * (local detection still observes it, as for {@code get}). A miss increments {@code requestMisses}
+   * and records no access (a key seen only through misses is invisible to detection until a value is
+   * served). Unlike {@link #peek(String)}, this is the table's normal read path, so real request
+   * traffic counts toward L1 recency.
+   *
+   * <p><b>This is the request read, not a probe.</b> On {@code null} the caller loads and processes
+   * its own value and stores it with {@link #put}; do not follow {@code null} with
+   * {@link #get(String, CacheLoader, GetPolicy)} — that counts the same miss twice. A cache-aside
+   * load has no SingleFlight coalescing, and the subsequent {@code put} is an explicit write that
+   * does not consult a loader's {@code isCacheable}. Under this verb a soft-expired entry is never
+   * served stale without a refresh; a concurrent {@code get} with a loader may still serve it stale
+   * and refresh it.
+   *
+   * <p>{@code report = false} keeps a served hit out of the Worker detection plane (a maintenance
+   * read); the default overload passes {@code true}.
+   *
+   * <pre>{@code
+   * User user = zeta.lookup("users:42");
+   * if (user == null) {
+   *   user = repo.loadAndProcess(42L);
+   *   zeta.put("users:42", user, PutPolicy.ofTtl(Duration.ofMinutes(5), Duration.ofSeconds(30)));
+   * }
+   * }</pre>
+   *
+   * @param cacheKey the business key to read
+   * @param report   whether a served hit enters the Worker reporting plane
+   * @param <V>      the value type
+   * @return the fresh resident value, or {@code null} on a miss
+   * @throws ZetaModeException        when no cache is available (Worker-only mode)
+   * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+   */
+  <V> @Nullable V lookup(String cacheKey, boolean report);
+
+  /**
+   * Cache-only request read with detection reporting enabled — shorthand for
+   * {@link #lookup(String, boolean)} with {@code report = true}.
+   *
+   * @param cacheKey the business key to read
+   * @param <V>      the value type
+   * @return the fresh resident value, or {@code null} on a miss
+   * @throws ZetaModeException        when no cache is available (Worker-only mode)
+   * @throws IllegalArgumentException when {@code cacheKey} is null or blank
+   */
+  default <V> @Nullable V lookup(String cacheKey) {
+    return lookup(cacheKey, true);
+  }
+
+  /**
+   * Batch form of {@link #lookup(String, boolean)}: one monotonic clock sample for the whole call,
+   * one request hit and access record per fresh served value, one request miss per key that cannot
+   * serve, and an insertion-ordered map of the served values.
+   *
+   * <p>Null and blank keys are skipped and duplicates collapse in first-seen order; each distinct
+   * valid key is counted exactly once. Absent, hard-expired, soft-expired and empty entries are
+   * misses and omitted from the result map (hard-expired entries are evicted; soft-expired entries
+   * stay resident). Like the single-key form it never loads, enters SingleFlight, consults a circuit
+   * breaker, refreshes or warms, and a key omitted from the result is the caller's cue to
+   * load and store it with {@link #put}; do not pass those misses to {@link #get} or
+   * {@link #getAll}, or the miss is counted twice.
+   *
+   * <pre>{@code
+   * Map<String, User> cached = zeta.lookupAll(List.of("users:1", "users:2"));
+   * }</pre>
+   *
+   * @param cacheKeys the keys to read; null and blank elements are skipped and duplicates collapsed
+   * @param report    whether served hits enter the Worker reporting plane
+   * @param <V>       the value type
+   * @return an insertion-ordered map of key → fresh resident value; misses are omitted
+   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @throws NullPointerException when {@code cacheKeys} is {@code null}
+   */
+  <V> Map<String, V> lookupAll(Collection<String> cacheKeys, boolean report);
+
+  /**
+   * Batch cache-only request read with detection reporting enabled — shorthand for
+   * {@link #lookupAll(Collection, boolean)} with {@code report = true}.
+   *
+   * @param cacheKeys the keys to read; null and blank elements are skipped
+   * @param <V>       the value type
+   * @return an insertion-ordered map of key → fresh resident value; misses are omitted
+   * @throws ZetaModeException    when no cache is available (Worker-only mode)
+   * @throws NullPointerException when {@code cacheKeys} is {@code null}
+   */
+  default <V> Map<String, V> lookupAll(Collection<String> cacheKeys) {
+    return lookupAll(cacheKeys, true);
+  }
+
+  /**
    * One-off get with a typed loader: the loader (including its
    * {@link CacheLoader#isCacheable admission} decision) travels with the
    * call; options carry only TTL/semantics overrides. The admission filter
@@ -353,12 +457,12 @@ public interface Zeta {
    * override it through the read options; {@code GetPolicy} carries no
    * filter at all.
    *
-   * <p><b>No cache-only form.</b> There is no {@code get(key)} overload: a lookup that must not
-   * load or refresh is {@link #peek}, which is a diagnostic probe — it counts no request and feeds
-   * no detection, so it must not serve a request path either (a hot key read only through it would
-   * cool while still hot). A request read carries its source so a miss can be answered under
-   * SingleFlight, the pre-read version stamp and the loader's admission, none of which a bare
-   * lookup can provide.
+   * <p><b>Read-through only.</b> There is no {@code get(key)} overload without a source: this verb
+   * always loads on a miss so the answer can be produced under SingleFlight, the pre-read version
+   * stamp and the loader's admission. A request-path cache-aside read whose source the caller owns
+   * is {@link #lookup(String, boolean)} (fresh-only, counted, no load); {@link #peek(String)} is
+   * the stats-quiet diagnostic probe and must not serve a request path (a hot key read only through
+   * it would cool while still hot).
    *
    * <p>The engine calls {@link CacheLoader#reload} (not {@link CacheLoader#load})
    * for its background refresh.

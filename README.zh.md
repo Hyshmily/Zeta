@@ -74,6 +74,9 @@ zeta.tagAll(Map.of("product:123", 3L, "product:456", 1L));
 
 // 纯内存探测：不触发回源，也不产生热点计数与上报副作用
 Product cached = zeta.peek("product:123");
+
+// 缓存旁路请求读：L1 命中按 get 处理并计数
+Product product = zeta.lookup("product:123");
 ```
 
 - **本地层（默认开启）**：所有 Key 读未命中均通过 `SingleFlight` 自动合并并发回源，降低数据源压力。同时，每个实例在本地进入前 N 的热点 Key 会被标记，作为其 Key 模式预热/主动刷新策略的本地信号，并对外输出可观测指标。
@@ -469,6 +472,9 @@ Zeta 不内置数据库或 RPC 客户端。单 Key 回源与刷新通过 `io.git
 User simple = zeta.get("user:1", () -> userRepository.findByKey("user:1"));
 
 Map<String, User> batch = zeta.getAll(keys, userRepository::findAllByKeys);
+
+// 缓存旁路请求读：不传 loader 也按 get 口径计命中/未命中；未命中后由调用方自行回源并显式 put
+Map<String, User> cached = zeta.lookupAll(keys);
 
 // 完整控制：区分前后台回源并按 Key 过滤准入
 CacheLoader<String, User> userLoader = new CacheLoader<>() {

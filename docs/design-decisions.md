@@ -1125,12 +1125,14 @@ failure with the rest attached as suppressed (an identical throwable is never at
 Throwing mid-batch would strand the followers that joined this leader's load, leaving every one
 of them with a value this node never wrote.
 
-**A null reader is a cache-only read on both engine paths.** The single-key engine read already
+**A null reader is an engine-level cache-only read on both engine paths.** The single-key engine read already
 accepted a null reader as "serve L1 and the breaker-open stale fallback, load nothing"; the batch
 path now applies the same rule instead of building `k -> reader.apply(k)` and failing with an NPE
 on a soft-expired hit or a miss. The facade still rejects a null reader at its own boundary; this
 is the engine's internal contract, kept symmetric so a direct `HotKeyCache` caller cannot observe a
-different answer from the two forms. Owner: `HotKeyCache.batchHit`, `loadAndCache`.
+different answer from the two forms. Unlike the public fresh-only `lookup`, this internal path
+still serves soft-expired entries and breaker stale fallbacks and feeds the load branch; it is a
+degenerate source, not the cache-aside request verb. Owner: `HotKeyCache.batchHit`, `loadAndCache`.
 
 **Stale-first beats fail-fast, but a suppression is never a miss.** A breaker-open **failed** load
 degrades instead of throwing only when a hard-valid stale entry exists: the read serves it and
@@ -7478,20 +7480,50 @@ answer `null` and fall through to the unchanged full path, so stale-while-revali
 and the caller-affine body keep working exactly as before. Owner: `HotKeyCache.getIfFresh`,
 `ZetaCacheInterceptor.read`.
 
-**The fresh-hit probe never reaches the facade.** `Zeta` has no partial read: its read surface is
-`get` (loads, refreshes, counts hit or miss) and `peek` (serves the resident value without loading,
-refreshing or counting). A public partial read has no correct standalone use — a caller that stops
-at `null` counts the hits and none of the misses, inflating the hit rate, and reports a
-stale-but-servable entry as absent, losing the availability `get` provides while it refreshes
-behind the caller; a caller that answers `null` with `get` should have called `get` in the first
-place. The name states the predicate, `fresh` (inside the soft window), not `present`: a resident
-past its soft deadline is present and still answers `null`, whereas Caffeine's `getIfPresent` would
-serve it. A cache-only `get` overload cannot replace the probe either: `readThrough` counts a miss
-whenever it cannot serve — with no source it still increments `requestMisses` and resolves to
-`null` — so the read that follows would count the same miss twice, and under the default
-`SOFT_REFRESH` a `get` without a loader serves the stale value and skips the refresh entirely. A
-dynamic TTL would also rebuild the `GetPolicy` and its two suppliers before the hit is known to
-need neither. Owner: `Zeta`, `HotKeyCache.getIfFresh`.
+**The fresh-hit probe stays internal; the cache-only request read is its own verb.** `Zeta` does
+not expose `getIfFresh`: it answers `null` for a soft-expired entry without counting the miss, so a
+public caller that stopped at `null` would count the hits and none of the misses, inflating the hit
+rate, and report a stale-but-servable entry as absent, losing the availability `get` provides
+while it refreshes behind the caller; a caller that answers `null` with `get` should have called
+`get` in the first place. The name states the predicate, `fresh` (inside the soft window), not
+`present`: a resident past its soft deadline is present and still answers `null`, whereas
+Caffeine's `getIfPresent` would serve it. Its `report` flag and the partial read stay internal, and
+its caller — the interceptor — keeps its own miss / full-path ownership. Owner: `Zeta`,
+`HotKeyCache.getIfFresh`.
+
+**The cache-only request read is a distinct verb, never a `get` overload.** `lookup(key, report)`
+and `lookupAll(keys, report)` (with a `report = true` default overload) are the public cache-aside
+request read: a fresh resident is served and counted exactly like a `get` hit (`requestHits` plus
+an access record; `report` controls only entry into the Worker reporting plane, and the hit stays on
+the table's normal read path so real traffic feeds L1 recency), and every absent, hard-expired,
+soft-expired or empty outcome increments `requestMisses` once and answers `null` / omits the key.
+It never invokes a loader, enters SingleFlight, consults a breaker, allocates a `ReadContext`,
+arms a refresh, offers warming or applies loader admission, and accepts no TTL options. A
+hard-expired entry is evicted on the way out; a soft-expired entry stays resident because another
+`get` may still serve it as stale. The failure it closes: an application with its own cache-aside source had only
+`get(loader)` (forced to wrap its source as a loader, with no counted cache-only read when it
+chose not to cache) or `peek` (no counting, no detection, so a hot key read only through it cools
+while still hot). Why this is not the previously rejected cache-only `get`: the old objections were
+partial counting (this counts one outcome per distinct key, including misses), silent stale service
+(a soft-expired entry is a miss here, never served stale without a refresh) and ambiguous policy
+semantics (no `GetPolicy`, so no default `SOFT_REFRESH` hole and no write-time TTL pretending to be
+read-time). The double-count trap remains a caller contract, documented and tested: a `null` from
+`lookup` is the caller's cue to load and `put`, not to call `get` on the same key. Owner:
+`Zeta.lookup`, `Zeta.lookupAll`, `DefaultZeta`, `HotKeyCache.lookup`, `HotKeyCache.lookupAll`.
+
+**Ruled out: read-time TTL and value-passing on `lookup` / `get`.** A per-call `hardTtlMs` /
+`softTtlMs` on `lookup` has nothing to act on — entry TTLs are resolved at write time by `put` or a
+read-through load (`commitRead` / `commitReload`), and a loader-less lookup never writes or
+refreshes. A read-time max age would need a `writtenAt` field on `CacheEntry` (the stored deadlines
+include subtractive jitter and cannot be reversed) and would establish a second freshness truth per
+caller; it was not worth the layout and semantic cost while no caller requires different freshness
+for one key. A `get(key, value)` overload would treat a caller-precomputed value as a load result:
+the pre-read stamp is allocated when `get` starts, so a value computed before a concurrent
+invalidation would be stamped newer and resurrect past it; a captured supplier also renews the same
+stale value under default `SOFT_REFRESH`, and SingleFlight silently discards every other caller's
+value. Callers own values through `put` (or `lookup` + load + `put`); sources that must be loaded
+belong inside the loader so SingleFlight, the pre-read stamp and refresh stay valid. Owner:
+`Zeta`, `DefaultZeta`, `HotKeyCache.lookup`, `HotKeyCache.lookupAll`.
 
 **The batch read honours the same thread affinity.** `DefaultZeta.getAll` forwards the caller's
 `GetPolicy` instance directly to `HotKeyCache.getAll` without rebuilding it (`GetPolicy.create` was
@@ -7992,11 +8024,13 @@ Owner: `KeyPattern`, `KeyPolicyRegistry`, `ResolvedKeyPolicy`, `KeyPolicyView`, 
 
 ## API surface
 
-**Four data verbs, two quiet probes, one raw escape hatch.**
+**Four data verbs, two quiet probes, one cache-only request read, one raw escape hatch.**
 
 ```java
 V        get(key, loader|reader, GetPolicy)            // read-through; null = miss
 Map<K,V> getAll(keys, batchLoader, GetPolicy)          // batch: one call per shard, admission + batched soft reload
+V        lookup(key, report)                           // cache-only fresh request read; counts hit/miss, no load/refresh
+Map<K,V> lookupAll(keys, report)                       // batch cache-only read; one clock sample, distinct valid keys
 void     put(key, value, PutPolicy)                    // local by default; synced() = cluster invalidation
 void     invalidate(key, InvalidatePolicy)             // sync on by default
 void     invalidateAll(keys, InvalidatePolicy)         // distinct valid keys batched per chunk

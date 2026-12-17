@@ -74,6 +74,9 @@ zeta.tagAll(Map.of("product:123", 3L, "product:456", 1L));
 
 // Pure in-memory probe: triggers no origin load and produces no hotkey counting or reporting side effects
 Product cached = zeta.peek("product:123");
+
+// Cache-aside request read: fresh L1 hits are served and counted like get
+Product product = zeta.lookup("product:123");
 ```
 
 - **Local Tier (Enabled by Default)**: All cache misses automatically coalesce concurrent origin loads via `SingleFlight` to reduce pressure on downstream data sources. Meanwhile, keys entering an instance's local Top-K are marked as local signals for the prewarm/keep-warm policy of their key pattern and exposed as observability metrics.
@@ -470,6 +473,9 @@ User simple = zeta.get("user:1", () -> userRepository.findByKey("user:1"));
 
 Map<String, User> batch = zeta.getAll(keys, userRepository::findAllByKeys);
 
+// Cache-aside request read: counts hit/miss like get without a loader; on a miss the caller loads and puts explicitly
+Map<String, User> cached = zeta.lookupAll(keys);
+
 // Full control: distinguish foreground vs. background loads and filter cache admission per key
 CacheLoader<String, User> userLoader = new CacheLoader<>() {
   @Override
@@ -495,7 +501,6 @@ CacheLoader<String, User> userLoader = new CacheLoader<>() {
 
 User user = zeta.get("user:1", userLoader);
 ```
-
 
 **Framework Behavior Across Loader Registration States**:
 

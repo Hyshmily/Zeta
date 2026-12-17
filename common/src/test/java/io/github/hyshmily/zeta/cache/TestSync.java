@@ -82,7 +82,9 @@ final class TestSync {
     @Nullable StampClock stampClock
   ) {
     KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
-    policies.setFallbackLoader(loader);
+    if (loader != null) {
+      policies.setFallbackLoader(loader);
+    }
     this.context = new SyncContext(
       cache,
       lifecycle,

@@ -246,6 +246,17 @@ public class DefaultZeta implements Zeta {
   }
 
   @Override
+  public <V> @Nullable V lookup(String cacheKey, boolean report) {
+    return requireAppCache("lookup", cacheKey).lookup(cacheKey, report);
+  }
+
+  @Override
+  public <V> Map<String, V> lookupAll(Collection<String> cacheKeys, boolean report) {
+    Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+    return requireAppCache("lookupAll").lookupAll(distinctValidKeys(cacheKeys), report);
+  }
+
+  @Override
   public void put(String cacheKey, Object value, @Nullable PutPolicy options) {
     requireValidKey(cacheKey);
     // Null is never cached: a null put is a caller error.

@@ -336,6 +336,72 @@ public class HotKeyCache {
   }
 
   /**
+   * Request-path cache-only read: serves a fresh resident L1 value and counts it exactly as a
+   * {@code get} hit would, or counts one request miss and answers {@code null} — without a loader.
+   *
+   * <p><b>Fresh-only, and no load.</b> A resident serves only when it is neither hard- nor
+   * soft-expired. This is the cache-aside request read: the caller owns the source and the write.
+   * It never invokes a loader, enters SingleFlight, consults a circuit breaker, arms a refresh or
+   * offers warming. A soft-expired entry is a miss here and stays resident (another read may still
+   * serve it as stale); a hard-expired entry is evicted on the way out, as on every read.
+   *
+   * <p><b>The miss is counted, and only this call does.</b> Every absent, hard-expired,
+   * soft-expired or empty entry increments {@code requestMisses} once. This call is the request
+   * read, not a pre-check to follow with {@link #get(String, CacheLoader, GetPolicy)} — that would
+   * count the same miss twice.
+   *
+   * <p>A served hit is recorded exactly as {@code get} records one: {@code requestHits} plus one
+   * access record under {@code report}. A miss records no access, so a key seen only through
+   * misses is not fed to hot-key detection until a value is served. Unlike {@link #peek(String)},
+   * this read uses the table's normal read path, so real request traffic contributes to L1 recency
+   * and eviction policy as a {@code get} does.
+   *
+   * @param cacheKey the validated business key to read
+   * @param report   whether a served hit enters the Worker reporting plane
+   * @param <T>      the expected value type
+   * @return the fresh resident value, or {@code null} on a miss
+   */
+  public <T> @Nullable T lookup(String cacheKey, boolean report) {
+    T value = getIfFresh(cacheKey, report);
+    if (value == null) {
+      requestMisses.increment();
+    }
+    return value;
+  }
+
+  /**
+   * Batch form of {@link #lookup(String, boolean)}: one monotonic clock sample for the whole batch,
+   * one request hit (and access record under {@code report}) per fresh served value, one request
+   * miss per key that cannot serve, and an insertion-ordered result map omitting misses.
+   *
+   * <p>The same fresh-only, no-load contract as {@code lookup}: no loader, SingleFlight, breaker,
+   * refresh or warming. Each key is counted once; keys are assumed validated and distinct by the
+   * caller's boundary contract (the facade collapses duplicates and skips null/blank elements).
+   *
+   * @param cacheKeys the validated, distinct business keys to read
+   * @param report    whether served hits enter the Worker reporting plane
+   * @param <T>       the expected value type
+   * @return insertion-ordered map of key → fresh resident value; missing keys are omitted
+   */
+  public <T> Map<String, T> lookupAll(List<String> cacheKeys, boolean report) {
+    if (cacheKeys.isEmpty()) {
+      return Map.of();
+    }
+    long now = TimeSource.monotonicMillis();
+    Map<String, T> results = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
+    for (String key : cacheKeys) {
+      CacheEntry entry = caffeineCache.getIfPresent(key);
+      T value = entry != null ? freshHit(key, entry, now, report) : null;
+      if (value != null) {
+        results.put(key, value);
+      } else {
+        requestMisses.increment();
+      }
+    }
+    return results.isEmpty() ? Map.of() : results;
+  }
+
+  /**
    * Serves a fresh L1 hit: the loader-free hit branch of
    * {@link #get(String, CacheLoader, GetPolicy)}, with no read context, no TTL evaluation, no load
    * and no refresh.
@@ -360,11 +426,21 @@ public class HotKeyCache {
    */
   public <T> @Nullable T getIfFresh(String cacheKey, boolean report) {
     CacheEntry entry = caffeineCache.getIfPresent(cacheKey);
-    if (entry == null) {
-      return null;
-    }
+    return entry != null ? freshHit(cacheKey, entry, TimeSource.monotonicMillis(), report) : null;
+  }
 
-    long now = TimeSource.monotonicMillis();
+  /**
+   * Serves a fresh hit from an already-fetched entry: evicts a hard-expired entry, rejects a
+   * soft-expired or empty one, and records the served hit under {@code report}.
+   *
+   * @param cacheKey the validated business key
+   * @param entry    the entry read from L1 (never {@code null})
+   * @param now      the per-call monotonic-millisecond sample
+   * @param report   whether the hit enters the Worker reporting plane
+   * @param <T>      the expected value type
+   * @return the fresh value, or {@code null} when the entry cannot serve
+   */
+  private <T> @Nullable T freshHit(String cacheKey, CacheEntry entry, long now, boolean report) {
     CacheEntry live = entryLifecycle.evictIfExpired(cacheKey, entry, now);
     if (live == null || ttlPolicy.isSoftExpired(live, now)) {
       return null;

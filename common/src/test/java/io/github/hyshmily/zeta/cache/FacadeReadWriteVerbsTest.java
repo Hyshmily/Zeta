@@ -35,7 +35,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Pins the facade verbs that carry no loader of their own: a refresh through the key's registered
- * pattern loader, a loader-shaped refresh batch, the prefix sweep and the diagnostic entry snapshot.
+ * pattern loader, a loader-shaped refresh batch, the prefix sweep, the diagnostic entry snapshot
+ * and the cache-only request read.
  */
 @DisplayName("Zeta refresh, clearPrefix and peekEntry verbs")
 class FacadeReadWriteVerbsTest {
@@ -215,6 +216,51 @@ class FacadeReadWriteVerbsTest {
       assertThat(zeta.stats().missCount()).isZero();
       assertThatThrownBy(() -> zeta.peek("str", null)).isInstanceOf(NullPointerException.class);
       assertThatThrownBy(() -> zeta.peekAll(List.of("str"), null)).isInstanceOf(NullPointerException.class);
+    }
+  }
+
+  @Test
+  @DisplayName("lookup serves fresh hits, counts every miss, and leaves stale entries resident")
+  void lookupServesFreshAndCountsMisses() throws InterruptedException {
+    try (StampTestSupport support = new StampTestSupport(null)) {
+      Zeta zeta = facade(support.cache, null);
+      support.cache.putLocal("fresh", "v-fresh", 60_000L, 30_000L);
+      support.cache.putLocal("stale", "v-stale", 60_000L, 1L);
+      support.cache.putLocal("expired", "v-expired", 1L, -1L);
+      Thread.sleep(5L);
+
+      assertThat(zeta.<String>lookup("fresh")).isEqualTo("v-fresh");
+      assertThat(zeta.<String>lookup("stale")).isNull();
+      assertThat(zeta.<String>lookup("expired")).isNull();
+      assertThat(zeta.<String>lookup("absent")).isNull();
+      assertThat(zeta.<String>lookup("fresh")).isEqualTo("v-fresh");
+
+      assertThat(zeta.stats().hitCount()).isEqualTo(2);
+      assertThat(zeta.stats().missCount()).isEqualTo(3);
+      assertThat(support.cache.<String>peek("stale")).isEqualTo("v-stale");
+      assertThat(support.l1.getIfPresent("expired")).as("hard-expired evicted on lookup").isNull();
+    }
+  }
+
+  @Test
+  @DisplayName("lookupAll skips invalid keys, collapses duplicates once, and keeps insertion order")
+  void lookupAllDedupsAndCountsOncePerKey() throws InterruptedException {
+    try (StampTestSupport support = new StampTestSupport(null)) {
+      Zeta zeta = facade(support.cache, null);
+      support.cache.putLocal("fresh", "v-fresh", 60_000L, 30_000L);
+      support.cache.putLocal("alpha", "v-alpha", 60_000L, 30_000L);
+      support.cache.putLocal("stale", "v-stale", 60_000L, 1L);
+      support.cache.putLocal("expired", "v-expired", 1L, -1L);
+      Thread.sleep(5L);
+
+      Map<String, String> values = zeta.lookupAll(
+        Arrays.asList("fresh", null, " ", "stale", "alpha", "expired", "absent", "fresh")
+      );
+
+      assertThat(values).containsExactly(Map.entry("fresh", "v-fresh"), Map.entry("alpha", "v-alpha"));
+      assertThat(zeta.stats().hitCount()).isEqualTo(2);
+      assertThat(zeta.stats().missCount()).isEqualTo(3);
+      assertThatThrownBy(() -> zeta.lookupAll(null)).isInstanceOf(NullPointerException.class);
     }
   }
 }

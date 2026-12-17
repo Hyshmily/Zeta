@@ -141,6 +141,44 @@ class ZetaTest {
   }
 
   @Test
+  void lookup_shouldDelegateWithReportFlagAndDefaultTrue() {
+    when(hotKeyCache.lookup("key1", true)).thenReturn("value");
+    when(hotKeyCache.lookup("key2", false)).thenReturn(null);
+
+    assertThat(zeta.<String>lookup("key1")).isEqualTo("value");
+    assertThat(zeta.<String>lookup("key2", false)).isNull();
+
+    verify(hotKeyCache).lookup("key1", true);
+    verify(hotKeyCache).lookup("key2", false);
+    assertThatThrownBy(() -> zeta.lookup(" ", true)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> zeta.lookup(null)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void lookupAll_shouldDropInvalidCollapseDuplicatesAndForwardReportFlag() {
+    when(hotKeyCache.lookupAll(List.of("k1", "k2"), true)).thenReturn(Map.of("k1", "v1"));
+    when(hotKeyCache.lookupAll(List.of("k3"), false)).thenReturn(Map.of());
+
+    Map<String, String> result = zeta.lookupAll(Arrays.asList("k1", null, " ", "k2", "k1"));
+    Map<String, String> unreported = zeta.lookupAll(List.of("k3"), false);
+
+    assertThat(result).containsExactly(Map.entry("k1", "v1"));
+    assertThat(unreported).isEmpty();
+    verify(hotKeyCache).lookupAll(List.of("k1", "k2"), true);
+    verify(hotKeyCache).lookupAll(List.of("k3"), false);
+    assertThatThrownBy(() -> zeta.lookupAll(null)).isInstanceOf(NullPointerException.class);
+  }
+
+  @Test
+  void lookup_andLookupAll_shouldThrowInWorkerMode() {
+    Zeta workerOnly = new DefaultZeta(null, null, null, null, null);
+
+    assertThatThrownBy(() -> workerOnly.lookup("k")).isInstanceOf(ZetaModeException.class);
+    assertThatThrownBy(() -> workerOnly.lookupAll(List.of())).isInstanceOf(ZetaModeException.class);
+    assertThatThrownBy(() -> workerOnly.lookupAll(List.of("k"), true)).isInstanceOf(ZetaModeException.class);
+  }
+
+  @Test
   void get_withReader_shouldDelegateToCache() {
     when(hotKeyCache.get(anyString(), any(Supplier.class), any(GetPolicy.class))).thenReturn("value");
     assertThat(zeta.get("key1", () -> "loaded", GetPolicy.defaults())).isEqualTo("value");
