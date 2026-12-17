@@ -1053,11 +1053,14 @@ count and made maintenance reads look like traffic to the eviction policy. Owner
 `HotKeyCache`, `KeepWarm`, `DefaultBackgroundRefresher`, `VersionGuard`.
 
 **The single-key and batch paths share the stale-policy decision.** Both probe once, judge hard
-expiry against one `now`, and apply the same `StalePolicy`: `RETURN` serves, `REVALIDATE` reloads
-on the calling thread, and `SOFT_REFRESH` serves while arming one background refresh. A
-soft-expired batch hit reuses the single-key refresh helper, so the two paths cannot disagree on
-when a hit is a hit. The hard-expiry eviction is identity-guarded and never touches the dedup
-flight: expiry is not a mutation.
+expiry against one `now`, and translate the verdict of the single exhaustive `decideHit` switch
+(`HitDecision`: `MISS`, `SERVE`, `SERVE_AND_ARM`): `RETURN` serves, `REVALIDATE` reloads on the
+calling thread, and `SOFT_REFRESH` serves while `shouldArmSoftRefresh` arms one background refresh.
+A new policy value fails compilation at that switch instead of silently falling between separate
+serve and arm predicates. A soft-expired batch hit reuses the same confirmation helper
+(`confirmSoftRefreshEntry`), so the two paths cannot disagree on when a hit is a hit. The
+hard-expiry eviction is identity-guarded and never touches the dedup flight: expiry is not a
+mutation.
 
 **The hit path arms a refresh without a second L1 read in the common case.** The soft-expiry test
 is a comparison on the entry the caller already holds, and it is false for the overwhelming
@@ -1132,7 +1135,8 @@ on a soft-expired hit or a miss. The facade still rejects a null reader at its o
 is the engine's internal contract, kept symmetric so a direct `HotKeyCache` caller cannot observe a
 different answer from the two forms. Unlike the public fresh-only `lookup`, this internal path
 still serves soft-expired entries and breaker stale fallbacks and feeds the load branch; it is a
-degenerate source, not the cache-aside request verb. Owner: `HotKeyCache.batchHit`, `loadAndCache`.
+degenerate source, not the cache-aside request verb. Owner: `HotKeyCache.serveHit`, `getAll`,
+`loadAndCache`.
 
 **Stale-first beats fail-fast, but a suppression is never a miss.** A breaker-open **failed** load
 degrades instead of throwing only when a hard-valid stale entry exists: the read serves it and
@@ -1171,18 +1175,19 @@ a hit; a key that reaches the loader is a miss. Raw Caffeine counters are availa
 `unsafe().raw().stats()` and are not the same number.
 
 **One access record per served read.** The access is recorded wherever the value is actually served:
-the plain hit in `readThrough`, the batch fast path in `batchGet`, the completed load in
-`resolveLoaded`, and the degraded stale serve in `serveStaleEntry`. A read whose entry expired
-mid-flight is a miss that happened to be fast, not a hit that returned nothing: the batch path
-counts the miss and the reload records the hit once. The stale-serve record keeps the hot-key
-signal alive through an outage window — a key hot enough to be read throughout the outage must not
-stop looking hot exactly when the Worker needs to know.
+a cache hit in `serveHit` (shared by `readThrough`, `getAll`, `getIfFresh`, and `lookupAll`),
+the completed load in `resolveLoaded`, and the degraded stale serve in `serveStaleEntry`. A read
+whose entry expired mid-flight is a miss that happened to be fast, not a hit that returned
+nothing: the batch path counts the miss and the reload records the hit once. The stale-serve record
+keeps the hot-key signal alive through an outage window — a key hot enough to be read throughout
+the outage must not stop looking hot exactly when the Worker needs to know.
 
 **Batch reads dedup their keys.** A repeated key is probed, counted and loaded once, so one
 logical read cannot be counted twice or start a second load for a key already in flight.
 
-Owner: `HotKeyCache` (`readThrough`, `batchGet`, `loadAndCache`, `resolveLoaded`,
-`resolveSuppressed`, `resolveFailed`, `serveStaleEntry`), `SingleFlight`.
+Owner: `HotKeyCache` (`serveHit`, `decideHit`, `shouldArmSoftRefresh`, `readThrough`, `getAll`,
+`loadAndCache`, `resolveLoaded`, `resolveSuppressed`, `resolveFailed`, `serveStaleEntry`),
+`SingleFlight`.
 
 ---
 

@@ -309,7 +309,7 @@ public class HotKeyCache {
    * @return whether the key has a live resident
    */
   public boolean hasLiveEntry(String cacheKey) {
-    return ttlPolicy.isLive(caffeineCache.policy().getIfPresentQuietly(cacheKey));
+    return ttlPolicy.isLive(quietEntry(cacheKey));
   }
 
   /**
@@ -390,10 +390,9 @@ public class HotKeyCache {
     long now = TimeSource.monotonicMillis();
     Map<String, T> results = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
     for (String key : cacheKeys) {
-      CacheEntry entry = caffeineCache.getIfPresent(key);
-      T value = entry != null ? freshHit(key, entry, now, report) : null;
-      if (value != null) {
-        results.put(key, value);
+      CacheEntry hit = serveFreshHit(key, now, report);
+      if (hit != null) {
+        results.put(key, requireValue(hit));
       } else {
         requestMisses.increment();
       }
@@ -425,34 +424,8 @@ public class HotKeyCache {
    * @return the fresh value, or {@code null} when the caller must take the full read path
    */
   public <T> @Nullable T getIfFresh(String cacheKey, boolean report) {
-    CacheEntry entry = caffeineCache.getIfPresent(cacheKey);
-    return entry != null ? freshHit(cacheKey, entry, TimeSource.monotonicMillis(), report) : null;
-  }
-
-  /**
-   * Serves a fresh hit from an already-fetched entry: evicts a hard-expired entry, rejects a
-   * soft-expired or empty one, and records the served hit under {@code report}.
-   *
-   * @param cacheKey the validated business key
-   * @param entry    the entry read from L1 (never {@code null})
-   * @param now      the per-call monotonic-millisecond sample
-   * @param report   whether the hit enters the Worker reporting plane
-   * @param <T>      the expected value type
-   * @return the fresh value, or {@code null} when the entry cannot serve
-   */
-  private <T> @Nullable T freshHit(String cacheKey, CacheEntry entry, long now, boolean report) {
-    CacheEntry live = entryLifecycle.evictIfExpired(cacheKey, entry, now);
-    if (live == null || ttlPolicy.isSoftExpired(live, now)) {
-      return null;
-    }
-
-    T value = unwrap(live);
-    if (value == null) {
-      return null;
-    }
-
-    recordHit(cacheKey, report);
-    return value;
+    CacheEntry hit = serveFreshHit(cacheKey, TimeSource.monotonicMillis(), report);
+    return hit != null ? requireValue(hit) : null;
   }
 
   /**
@@ -507,33 +480,28 @@ public class HotKeyCache {
     if (cacheKeys.isEmpty()) {
       return Map.of();
     }
-    int size = cacheKeys.size();
-    Map<String, T> results = new LinkedHashMap<>(CollectionSizing.capacity(size));
-    StalePolicy stalePolicy = options.stalePolicy();
-    long now = TimeSource.monotonicMillis();
-    boolean report = options.report();
-    Map<String, CacheEntry> staleHits = null;
     List<String> misses = null;
+    int size = cacheKeys.size();
+    boolean report = options.report();
+    long now = TimeSource.monotonicMillis();
+    Map<String, CacheEntry> staleHits = null;
+    StalePolicy stalePolicy = options.stalePolicy();
+    Map<String, T> results = new LinkedHashMap<>(CollectionSizing.capacity(size));
 
     for (int i = 0; i < size; i++) {
       String key = cacheKeys.get(i);
-      CacheEntry entry = caffeineCache.getIfPresent(key);
-      CacheEntry live = entry != null ? entryLifecycle.evictIfExpired(key, entry, now) : null;
+      CacheEntry live = lookupServableEntry(key, now);
       if (live != null) {
-        boolean softExpired = ttlPolicy.isSoftExpired(live, now);
-        if (!(softExpired && stalePolicy == StalePolicy.REVALIDATE)) {
-          T value = unwrap(live);
-          if (value != null) {
-            recordHit(key, report);
-            if (softExpired && stalePolicy == StalePolicy.SOFT_REFRESH && !backgroundRefresher.isRefreshing(key)) {
-              if (staleHits == null) {
-                staleHits = new LinkedHashMap<>();
-              }
-              staleHits.put(key, live);
+        HitDecision decision = serveHit(key, live, now, stalePolicy, report);
+        if (decision != HitDecision.MISS) {
+          if (shouldArmSoftRefresh(key, decision)) {
+            if (staleHits == null) {
+              staleHits = new LinkedHashMap<>();
             }
-            results.put(key, value);
-            continue;
+            staleHits.put(key, live);
           }
+          results.put(key, requireValue(live));
+          continue;
         }
       }
       requestMisses.increment();
@@ -588,8 +556,7 @@ public class HotKeyCache {
     long hardTtl,
     long softTtl
   ) {
-    CacheEntry live = caffeineCache.policy().getIfPresentQuietly(key);
-    if (ttlPolicy.isLive(live)) {
+    if (hasLiveEntry(key)) {
       return WarmOutcome.ALREADY_RESIDENT.stage();
     }
     if (!backgroundRefresher.tryAcquirePermit()) {
@@ -604,13 +571,9 @@ public class HotKeyCache {
     CompletableFuture<LoaderOutcome<VersionedValue>> flight;
     try {
       flight = singleFlight.loadAsync(key, reader, value -> {
-        if (!admitsValue(loader, key, value.value())) {
-          leaderOutcome[0] = WarmOutcome.DECLINED;
-        } else {
-          leaderOutcome[0] = loadCacheEntry(key, hardTtl, softTtl, value, null)
-            ? WarmOutcome.STORED
-            : WarmOutcome.SUPERSEDED;
-        }
+        leaderOutcome[0] = admitsValue(loader, key, value.value())
+          ? storeWarm(key, value, hardTtl, softTtl)
+          : WarmOutcome.DECLINED;
       });
     } catch (RuntimeException | Error failure) {
       // Nothing was submitted, so the permit must not stay checked out: the limiter is shared.
@@ -648,13 +611,12 @@ public class HotKeyCache {
     if (keys.isEmpty()) {
       return CompletableFuture.completedStage(Map.of());
     }
+    List<String> cold = null;
     long now = TimeSource.monotonicMillis();
     Map<String, WarmOutcome> immediate = null;
-    List<String> cold = null;
     for (int i = 0, size = keys.size(); i < size; i++) {
       String key = keys.get(i);
-      CacheEntry live = caffeineCache.policy().getIfPresentQuietly(key);
-      if (live != null && !ttlPolicy.isLogicallyExpired(live, now)) {
+      if (liveQuietEntry(key, now) != null) {
         if (immediate == null) {
           immediate = new LinkedHashMap<>(CollectionSizing.capacity(size));
         }
@@ -669,69 +631,7 @@ public class HotKeyCache {
     if (cold == null) {
       return CompletableFuture.completedStage(Collections.unmodifiableMap(Objects.requireNonNull(immediate)));
     }
-
-    Map<String, WarmOutcome> immediateOutcomes = immediate != null ? immediate : Map.of();
-    Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> flights = new LinkedHashMap<>(
-      CollectionSizing.capacity(cold.size())
-    );
-    Map<String, WarmOutcome> saturatedOutcomes = new HashMap<>();
-    Map<String, WarmOutcome> leaderOutcomes = new ConcurrentHashMap<>(CollectionSizing.capacity(cold.size()));
-    List<CompletableFuture<Void>> shardGates = new ArrayList<>();
-    Function<Set<String>, Map<String, VersionedValue>> stamped = stampedBatch(loader::reloadBatch);
-
-    RuntimeException[] shardFailure = { null };
-    CircuitBreakerRegistry.forEachShard(
-      cold,
-      singleFlight::shardOf,
-      (shard, shardKeys) -> {
-        if (shardFailure[0] != null) {
-          return;
-        }
-        try {
-          warmShardAsync(
-            shard,
-            shardKeys,
-            loader,
-            stamped,
-            ttlResolver,
-            leaderOutcomes,
-            flights,
-            saturatedOutcomes,
-            shardGates
-          );
-        } catch (RuntimeException failure) {
-          // Keep the all-or-nothing shape of the returned stage: a shard that refuses synchronously
-          // must fail the future instead of escaping to the caller and leaving later shards
-          // undispatched; gates already started still release their permits.
-          shardFailure[0] = failure;
-        }
-      },
-      null
-    );
-
-    CompletableFuture<Void> allDone = shardGates.isEmpty()
-      ? null
-      : shardGates.size() == 1
-        ? shardGates.get(0)
-        : CompletableFuture.allOf(shardGates.toArray(CompletableFuture[]::new));
-    if (shardFailure[0] != null) {
-      RuntimeException failure = shardFailure[0];
-      CompletableFuture<Map<String, WarmOutcome>> failed = new CompletableFuture<>();
-      if (allDone == null) {
-        failed.completeExceptionally(failure);
-      } else {
-        allDone.whenComplete((ignored, error) -> failed.completeExceptionally(failure));
-      }
-      return failed;
-    }
-    if (allDone == null) {
-      return CompletableFuture.completedStage(
-        assembleWarmOutcomes(keys, immediateOutcomes, saturatedOutcomes, flights, leaderOutcomes)
-      );
-    }
-    return allDone.thenApply(ignored ->
-      assembleWarmOutcomes(keys, immediateOutcomes, saturatedOutcomes, flights, leaderOutcomes)
-    );
+    return new BatchWarm<>(keys, cold, loader, ttlResolver, immediate != null ? immediate : Map.of()).run();
   }
 
   /**
@@ -812,9 +712,7 @@ public class HotKeyCache {
         if (leaderOutcome != null) {
           yield leaderOutcome;
         }
-        yield ttlPolicy.isLive(caffeineCache.policy().getIfPresentQuietly(key))
-          ? WarmOutcome.STORED
-          : WarmOutcome.SUPERSEDED;
+        yield hasLiveEntry(key) ? WarmOutcome.STORED : WarmOutcome.SUPERSEDED;
       }
       case SOURCE_EMPTY -> WarmOutcome.EMPTY;
       case SUPPRESSED_BREAKER -> WarmOutcome.BREAKER_OPEN;
@@ -822,6 +720,16 @@ public class HotKeyCache {
       case SUPPRESSED_EXECUTOR -> WarmOutcome.SATURATED;
       case FAILED -> WarmOutcome.FAILED;
     };
+  }
+
+  /**
+   * Stores one admitted prewarm value under the resolved TTLs and returns the leader's original
+   * verdict: {@link WarmOutcome#STORED} when the write landed, {@link WarmOutcome#SUPERSEDED} when
+   * the version guard refused it. Shared by the single-key and batch prewarm leaders so the two
+   * paths cannot report different outcomes for the same landing store.
+   */
+  private WarmOutcome storeWarm(String key, VersionedValue value, long hardTtl, long softTtl) {
+    return loadCacheEntry(key, hardTtl, softTtl, value, null) ? WarmOutcome.STORED : WarmOutcome.SUPERSEDED;
   }
 
   /** Translates one renewal result into the public outcome vocabulary. */
@@ -1051,6 +959,40 @@ public class HotKeyCache {
   }
 
   /**
+   * Quietly reads L1 without updating Caffeine stats, read buffer, or TinyLFU recency.
+   *
+   * @param key the business key to probe
+   * @return the raw entry (possibly logically expired), or {@code null} when absent
+   */
+  private @Nullable CacheEntry quietEntry(String key) {
+    return caffeineCache.policy().getIfPresentQuietly(key);
+  }
+
+  /**
+   * Quietly probes L1 and returns the resident only when hard-live, without evicting expired
+   * entries or touching Caffeine stats / recency.
+   *
+   * @param key the business key to probe
+   * @return the hard-live entry, or {@code null}
+   */
+  private @Nullable CacheEntry liveQuietEntry(String key) {
+    return liveQuietEntry(key, TimeSource.monotonicMillis());
+  }
+
+  /**
+   * Quietly probes L1 and returns the resident only when hard-live at {@code now}, without evicting
+   * expired entries or touching Caffeine stats / recency.
+   *
+   * @param key the business key to probe
+   * @param now the per-call monotonic-millisecond sample
+   * @return the hard-live entry, or {@code null}
+   */
+  private @Nullable CacheEntry liveQuietEntry(String key, long now) {
+    CacheEntry entry = quietEntry(key);
+    return entry != null && !ttlPolicy.isLogicallyExpired(entry, now) ? entry : null;
+  }
+
+  /**
    * Probes L1 for {@code key} and evicts it if logically expired, without touching request stats
    * or access counting.
    *
@@ -1065,11 +1007,92 @@ public class HotKeyCache {
   private @Nullable CacheEntry residentEntry(String key, long now) {
     // Quietly: a diagnostic peek must not feed Caffeine's TinyLFU sketch, recency or stats, or a
     // dashboard polling it would keep cold keys alive and skew the eviction policy it inspects.
-    CacheEntry entry = caffeineCache.policy().getIfPresentQuietly(key);
-    if (entry == null) {
-      return null;
+    return entryLifecycle.evictIfExpired(key, quietEntry(key), now);
+  }
+
+  /** The stale-policy verdict for a hard-live, non-empty entry. */
+  private enum HitDecision {
+    MISS,
+    SERVE,
+    SERVE_AND_ARM,
+  }
+
+  /**
+   * Classifies a hard-live, non-empty entry against {@code stalePolicy} and {@code now}: the one
+   * exhaustive policy switch every read path shares, so a new {@link StalePolicy} value fails
+   * compilation here instead of silently falling between the serve and arm checks.
+   */
+  private HitDecision decideHit(CacheEntry live, long now, StalePolicy stalePolicy) {
+    return switch (stalePolicy) {
+      case RETURN -> HitDecision.SERVE;
+      case REVALIDATE -> ttlPolicy.isSoftExpired(live, now) ? HitDecision.MISS : HitDecision.SERVE;
+      case SOFT_REFRESH -> ttlPolicy.isSoftExpired(live, now) ? HitDecision.SERVE_AND_ARM : HitDecision.SERVE;
+    };
+  }
+
+  /**
+   * Resolves an already-fetched L1 entry into a hard-live, non-empty entry, evicting a hard-expired
+   * resident.
+   */
+  private @Nullable CacheEntry servableEntry(String cacheKey, CacheEntry entry, long now) {
+    CacheEntry live = entryLifecycle.evictIfExpired(cacheKey, entry, now);
+    return live != null && live.getValue() != null ? live : null;
+  }
+
+  /** Looks up {@code cacheKey} through the normal L1 path and resolves a servable resident. */
+  private @Nullable CacheEntry lookupServableEntry(String cacheKey, long now) {
+    CacheEntry entry = caffeineCache.getIfPresent(cacheKey);
+    return entry != null ? servableEntry(cacheKey, entry, now) : null;
+  }
+
+  /**
+   * Applies {@code stalePolicy} to a live entry and records the served hit under {@code report}; a
+   * {@link HitDecision#MISS} records nothing.
+   *
+   * @param cacheKey    the validated business key
+   * @param live        the hard-live, non-empty entry
+   * @param now         the per-call monotonic-millisecond sample
+   * @param stalePolicy the read's stale policy ({@code REVALIDATE} for fresh-only reads)
+   * @param report      whether a served hit enters the Worker reporting plane
+   * @return the policy verdict for this entry
+   */
+  private HitDecision serveHit(String cacheKey, CacheEntry live, long now, StalePolicy stalePolicy, boolean report) {
+    HitDecision decision = decideHit(live, now, stalePolicy);
+    if (decision != HitDecision.MISS) {
+      recordHit(cacheKey, report);
     }
-    return entryLifecycle.evictIfExpired(key, entry, now);
+    return decision;
+  }
+
+  /**
+   * Convenience for fresh-only lookups: returns the served entry under
+   * {@link StalePolicy#REVALIDATE}, or {@code null} on a miss.
+   */
+  private @Nullable CacheEntry serveFreshHit(String cacheKey, long now, boolean report) {
+    CacheEntry live = lookupServableEntry(cacheKey, now);
+    return live != null && serveHit(cacheKey, live, now, StalePolicy.REVALIDATE, report) != HitDecision.MISS
+      ? live
+      : null;
+  }
+
+  /**
+   * Whether a served hit should arm a background soft refresh: only when the stale-policy verdict
+   * already selected {@link HitDecision#SERVE_AND_ARM} and no refresh is already in flight.
+   * Checking the ticket table here avoids building a loader, a {@link ReadContext}, or evaluating a
+   * SpEL TTL supplier only to have the trigger refused.
+   *
+   * @param cacheKey the validated business key
+   * @param decision the policy verdict from {@link #serveHit}
+   * @return whether to arm a background soft refresh
+   */
+  private boolean shouldArmSoftRefresh(String cacheKey, HitDecision decision) {
+    return decision == HitDecision.SERVE_AND_ARM && !backgroundRefresher.isRefreshing(cacheKey);
+  }
+
+  /** Extracts the guaranteed non-null value from an entry already verified by {@link #serveHit}. */
+  @SuppressWarnings("unchecked")
+  private static <T> T requireValue(CacheEntry entry) {
+    return (T) Objects.requireNonNull(entry.getValue());
   }
 
   /**
@@ -1096,22 +1119,14 @@ public class HotKeyCache {
     CacheEntry entry = caffeineCache.getIfPresent(key);
     if (entry != null) {
       long now = TimeSource.monotonicMillis();
-      CacheEntry live = entryLifecycle.evictIfExpired(key, entry, now);
+      CacheEntry live = servableEntry(key, entry, now);
       if (live != null) {
-        boolean softExpired = ttlPolicy.isSoftExpired(live, now);
-        StalePolicy policy = softExpired ? options.stalePolicy() : null;
-        if (policy != StalePolicy.REVALIDATE) {
-          T value = unwrap(live);
-          if (value != null) {
-            recordHit(key, options.report());
-            if (policy == StalePolicy.SOFT_REFRESH && !backgroundRefresher.isRefreshing(key)) {
-              // The ticket table is the dedup, so a hit while a refresh is already in flight would
-              // build a loader, a ReadContext and (for a SpEL TTL) evaluate the expression only to
-              // have the trigger refused.
-              refreshSoftExpire(key, live, readContext(reader, loader, options), now);
-            }
-            return value;
+        HitDecision decision = serveHit(key, live, now, options.stalePolicy(), options.report());
+        if (decision != HitDecision.MISS) {
+          if (shouldArmSoftRefresh(key, decision)) {
+            refreshSoftExpire(key, live, readContext(reader, loader, options), now);
           }
+          return requireValue(live);
         }
       }
     }
@@ -1141,6 +1156,16 @@ public class HotKeyCache {
   }
 
   /**
+   * Re-verifies via a quiet probe that {@code key} is still resident and soft-expired at
+   * {@code now}, returning the entry to refresh or {@code null} when a concurrent write or
+   * eviction superseded {@code observed}.
+   */
+  private @Nullable CacheEntry confirmSoftRefreshEntry(String key, CacheEntry observed, long now) {
+    CacheEntry current = quietEntry(key);
+    return current != null && (current == observed || ttlPolicy.isSoftExpired(current, now)) ? current : null;
+  }
+
+  /**
    * Re-verifies entry residency and soft expiry before submitting a background soft refresh to
    * {@link #backgroundRefresher}.
    *
@@ -1150,12 +1175,12 @@ public class HotKeyCache {
    * @param now   the per-call clock sample
    */
   private void refreshSoftExpire(String key, CacheEntry entry, ReadContext ctx, long now) {
-    CacheLoader<String, Object> source = Objects.requireNonNull(ctx.loader());
-    CacheEntry current = caffeineCache.policy().getIfPresentQuietly(key);
-    if (current == null || (current != entry && !ttlPolicy.isSoftExpired(current, now))) {
+    CacheEntry current = confirmSoftRefreshEntry(key, entry, now);
+    if (current == null) {
       return;
     }
     long softTtl = ttlPolicy.resolveRefreshSoftTtl(current, ctx.softTtlMs());
+    CacheLoader<String, Object> source = Objects.requireNonNull(ctx.loader());
     backgroundRefresher.triggerBackgroundRefresh(
       key,
       VersionedValue.stampedReload(key, source, stampClock),
@@ -1177,8 +1202,8 @@ public class HotKeyCache {
     Map<String, Long> softTtls = new LinkedHashMap<>(CollectionSizing.capacity(staleHits.size()));
     for (Map.Entry<String, CacheEntry> hit : staleHits.entrySet()) {
       String key = hit.getKey();
-      CacheEntry current = caffeineCache.policy().getIfPresentQuietly(key);
-      if (current != null && (current == hit.getValue() || ttlPolicy.isSoftExpired(current, now))) {
+      CacheEntry current = confirmSoftRefreshEntry(key, hit.getValue(), now);
+      if (current != null) {
         softTtls.put(key, ttlPolicy.resolveRefreshSoftTtl(current, ctx.softTtlMs()));
       }
     }
@@ -1315,9 +1340,7 @@ public class HotKeyCache {
     boolean report,
     Map<String, T> into
   ) {
-    Throwable failure = null;
-    Set<Throwable> attached = null;
-    Set<ZetaSuppressedException.Reason> suppressedReasons = null;
+    BatchFailures failures = null;
     for (String key : cacheKeys) {
       try {
         T value = resolveLoaded(key, loaded.get(key), report);
@@ -1325,59 +1348,15 @@ public class HotKeyCache {
           into.put(key, value);
         }
       } catch (RuntimeException | Error e) {
-        if (failure == null) {
-          failure = e;
-          if (e instanceof ZetaSuppressedException suppressed) {
-            suppressedReasons = EnumSet.of(suppressed.reason());
-          }
-          continue;
-        }
-        if (failure == e) {
-          continue;
-        }
-        // Never bury a fatal Error as a suppressed exception beneath a RuntimeException.
-        if (!(failure instanceof Error) && e instanceof Error) {
-          Throwable previous = failure;
-          failure = e;
-          if (attached == null) {
-            attached = Collections.newSetFromMap(new IdentityHashMap<>());
-          }
-          attached.add(failure);
-          attached.add(previous);
-          attachSuppressed(failure, previous);
-          continue;
-        }
-        if (e instanceof ZetaSuppressedException suppressed) {
-          if (suppressedReasons == null) {
-            suppressedReasons = EnumSet.noneOf(ZetaSuppressedException.Reason.class);
-          }
-          if (!suppressedReasons.add(suppressed.reason())) {
-            continue;
-          }
-        }
-        if (attached == null) {
-          attached = Collections.newSetFromMap(new IdentityHashMap<>());
-          attached.add(failure);
-        }
-        if (attached.add(e)) {
-          attachSuppressed(failure, e);
+        if (failures == null) {
+          failures = new BatchFailures(e);
+        } else {
+          failures.record(e);
         }
       }
     }
-    if (failure instanceof RuntimeException runtime) {
-      throw runtime;
-    }
-    if (failure instanceof Error error) {
-      throw error;
-    }
-  }
-
-  /** Attaches a secondary failure without letting diagnostics replace the primary failure. */
-  private static void attachSuppressed(Throwable primary, Throwable secondary) {
-    try {
-      primary.addSuppressed(secondary);
-    } catch (RuntimeException | Error ignored) {
-      // Best-effort diagnostics: preserve the primary failure.
+    if (failures != null) {
+      failures.rethrow();
     }
   }
 
@@ -1491,11 +1470,7 @@ public class HotKeyCache {
    * @return the stale value, or {@code null} if absent or hard-expired
    */
   private <T> @Nullable T serveStaleEntry(String key, boolean report) {
-    CacheEntry stale = caffeineCache.policy().getIfPresentQuietly(key);
-    if (stale == null) {
-      return null;
-    }
-    T value = unwrap(entryLifecycle.evictIfExpired(key, stale, TimeSource.monotonicMillis()));
+    T value = unwrap(residentEntry(key));
     if (value == null) {
       return null;
     }
@@ -1581,12 +1556,11 @@ public class HotKeyCache {
     @Nullable TtlContract contract
   ) {
     long stamp = nextStamp();
-    CacheEntry sampled = caffeineCache.policy().getIfPresentQuietly(key);
-    CacheEntry sampledLive = ttlPolicy.isLive(sampled) ? sampled : null;
+    CacheEntry sampled = liveQuietEntry(key);
     // Fallbacks only: a resident installed while the load is in I/O owns the write and its own TTL
     // must win. Reading the live resident again inside the bin lock is what closes that gap.
-    long fallbackHardTtlMs = sampledLive != null ? sampledLive.getHardTtlMs() : defaultHardTtlMs(contract);
-    long fallbackSoftTtlMs = sampledLive != null ? sampledLive.getSoftTtlMs() : defaultSoftTtlMs(contract);
+    long fallbackHardTtlMs = sampled != null ? sampled.getHardTtlMs() : defaultHardTtlMs(contract);
+    long fallbackSoftTtlMs = sampled != null ? sampled.getSoftTtlMs() : defaultSoftTtlMs(contract);
 
     V value = loader.reload(key);
 
@@ -1620,8 +1594,8 @@ public class HotKeyCache {
     long[] sampledHard = new long[size];
     long[] sampledSoft = new long[size];
     for (int i = 0; i < size; i++) {
-      CacheEntry sampled = caffeineCache.policy().getIfPresentQuietly(keys.get(i));
-      if (sampled != null && !ttlPolicy.isLogicallyExpired(sampled, now)) {
+      CacheEntry sampled = liveQuietEntry(keys.get(i), now);
+      if (sampled != null) {
         sampledHard[i] = sampled.getHardTtlMs();
         sampledSoft[i] = sampled.getSoftTtlMs();
       } else {
@@ -1672,7 +1646,7 @@ public class HotKeyCache {
       if (entryLifecycle.staleAgainstInvalidation(key, version)) {
         return false;
       }
-      CacheEntry current = caffeineCache.policy().getIfPresentQuietly(key);
+      CacheEntry current = quietEntry(key);
       return current == null || current.getDataVersion() <= version;
     });
   }
@@ -1876,97 +1850,6 @@ public class HotKeyCache {
       log.warn("BatchCacheLoader.isCacheable failed for key={}, treating the value as declined", key, e);
       return false;
     }
-  }
-
-  /** Submits one shard of a batch prewarm behind a single background permit. */
-  private <T> void warmShardAsync(
-    String shard,
-    Collection<String> shardKeys,
-    BatchCacheLoader<String, T> loader,
-    Function<Set<String>, Map<String, VersionedValue>> stamped,
-    Function<String, TtlContract> ttlResolver,
-    Map<String, WarmOutcome> leaderOutcomes,
-    Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> flights,
-    Map<String, WarmOutcome> saturatedOutcomes,
-    List<CompletableFuture<Void>> shardGates
-  ) {
-    if (!backgroundRefresher.tryAcquirePermit()) {
-      for (String key : shardKeys) {
-        saturatedOutcomes.put(key, WarmOutcome.SATURATED);
-      }
-      return;
-    }
-    boolean releaseScheduled = false;
-    try {
-      Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> shardFlights = singleFlight.loadShardAsync(
-        shard,
-        shardKeys,
-        stamped,
-        (key, value) -> {
-          // The leader runs the commit for this key, whatever the verdict: this is the batch form
-          // of the single-key leader outcome, so a write the version guard refuses does not look
-          // like a follower observing another write's resident and report STORED.
-          if (!admitsBatchValue(loader, key, value.value())) {
-            leaderOutcomes.put(key, WarmOutcome.DECLINED);
-          } else {
-            TtlContract ttl = ttlResolver.apply(key);
-            leaderOutcomes.put(
-              key,
-              loadCacheEntry(key, ttl.hardTtlMs(), ttl.softTtlMs(), value, null)
-                ? WarmOutcome.STORED
-                : WarmOutcome.SUPERSEDED
-            );
-          }
-        }
-      );
-      if (shardFlights.isEmpty()) {
-        // Every key must have an outcome in flights for assembleWarmOutcomes; empty shardFlights
-        // means no flight entered the table, so record sourceEmpty() and release the permit now.
-        for (String key : shardKeys) {
-          flights.put(key, CompletableFuture.completedFuture(LoaderOutcome.<VersionedValue>sourceEmpty()));
-        }
-        backgroundRefresher.releasePermit();
-        return;
-      }
-      CompletableFuture<?>[] raw = shardFlights.values().toArray(CompletableFuture[]::new);
-      CompletableFuture<Void> gate = CompletableFuture.allOf(raw).whenComplete((ignored, error) ->
-        backgroundRefresher.releasePermit()
-      );
-      releaseScheduled = true;
-      flights.putAll(shardFlights);
-      shardGates.add(gate);
-    } catch (RuntimeException | Error failure) {
-      if (!releaseScheduled) {
-        backgroundRefresher.releasePermit();
-      }
-      throw failure;
-    }
-  }
-
-  /** Assembles per-key batch prewarm outcomes in original input order after all shards settle. */
-  private Map<String, WarmOutcome> assembleWarmOutcomes(
-    List<String> keys,
-    Map<String, WarmOutcome> immediate,
-    Map<String, WarmOutcome> saturated,
-    Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> flights,
-    Map<String, WarmOutcome> leaderOutcomes
-  ) {
-    Map<String, WarmOutcome> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(keys.size()));
-    for (String key : keys) {
-      WarmOutcome fixed = immediate.get(key);
-      if (fixed != null) {
-        outcomes.put(key, fixed);
-        continue;
-      }
-      WarmOutcome refused = saturated.get(key);
-      if (refused != null) {
-        outcomes.put(key, refused);
-        continue;
-      }
-      CompletableFuture<LoaderOutcome<VersionedValue>> flight = Objects.requireNonNull(flights.get(key), key);
-      outcomes.put(key, warmOutcome(key, flight.join(), leaderOutcomes.get(key)));
-    }
-    return Collections.unmodifiableMap(outcomes);
   }
 
   /**
@@ -2254,6 +2137,166 @@ public class HotKeyCache {
     WarmScheduler scheduler = warmScheduler;
     if (scheduler != null) {
       scheduler.cancel(key, versionCeiling);
+    }
+  }
+
+  /**
+   * Coordinates one {@link #warmBatchAsync} dispatch across circuit-breaker shards: tracks
+   * per-shard permits, flight handles, leader commit verdicts, and synchronous dispatch failures.
+   *
+   * <p><b>Threading.</b> Dispatch runs synchronously on the calling thread inside {@link #run()}:
+   * {@code saturated}, {@code flights}, {@code shardGates} and {@code shardFailure} are confined
+   * to it. Only {@code leaderOutcomes} is written from leader-commit callbacks on loader threads,
+   * which is why it alone is concurrent; reading it in {@link #assembleOutcomes()} is ordered after
+   * the gates complete.
+   */
+  private final class BatchWarm<T> {
+
+    private final List<String> keys;
+    private final List<String> cold;
+    private final BatchCacheLoader<String, T> loader;
+    private final Map<String, WarmOutcome> immediate;
+    private final Map<String, WarmOutcome> leaderOutcomes;
+    private final Function<String, TtlContract> ttlResolver;
+    private final Map<String, WarmOutcome> saturated = new HashMap<>();
+    private final Function<Set<String>, Map<String, VersionedValue>> stamped;
+    private final List<CompletableFuture<Void>> shardGates = new ArrayList<>();
+    private final Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> flights;
+
+    private @Nullable RuntimeException shardFailure;
+
+    BatchWarm(
+      List<String> keys,
+      List<String> cold,
+      BatchCacheLoader<String, T> loader,
+      Function<String, TtlContract> ttlResolver,
+      Map<String, WarmOutcome> immediate
+    ) {
+      int capacity = CollectionSizing.capacity(cold.size());
+      this.keys = keys;
+      this.cold = cold;
+      this.loader = loader;
+      this.immediate = immediate;
+      this.ttlResolver = ttlResolver;
+      this.stamped = stampedBatch(loader::reloadBatch);
+      this.flights = new LinkedHashMap<>(capacity);
+      this.leaderOutcomes = new ConcurrentHashMap<>(capacity);
+    }
+
+    CompletionStage<Map<String, WarmOutcome>> run() {
+      CircuitBreakerRegistry.forEachShard(cold, singleFlight::shardOf, this::dispatchShardSafely, null);
+      return awaitOutcomes();
+    }
+
+    private void dispatchShardSafely(String shard, Collection<String> shardKeys) {
+      if (shardFailure != null) {
+        return;
+      }
+      try {
+        dispatchShard(shard, shardKeys);
+      } catch (RuntimeException failure) {
+        // Keep the all-or-nothing shape of the returned stage: a shard that refuses synchronously
+        // must fail the future instead of escaping to the caller and leaving later shards
+        // undispatched; gates already started still release their permits.
+        shardFailure = failure;
+      }
+    }
+
+    private void dispatchShard(String shard, Collection<String> shardKeys) {
+      if (!backgroundRefresher.tryAcquirePermit()) {
+        for (String key : shardKeys) {
+          saturated.put(key, WarmOutcome.SATURATED);
+        }
+        return;
+      }
+      boolean releaseScheduled = false;
+      try {
+        Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> shardFlights = singleFlight.loadShardAsync(
+          shard,
+          shardKeys,
+          stamped,
+          this::commitLeader
+        );
+        if (shardFlights.isEmpty()) {
+          // Every key must have an outcome in flights for assembleOutcomes; empty shardFlights
+          // means no flight entered the table, so record sourceEmpty() and release the permit now.
+          for (String key : shardKeys) {
+            flights.put(key, CompletableFuture.completedFuture(LoaderOutcome.<VersionedValue>sourceEmpty()));
+          }
+          backgroundRefresher.releasePermit();
+          return;
+        }
+        CompletableFuture<?>[] raw = shardFlights.values().toArray(CompletableFuture[]::new);
+        CompletableFuture<Void> gate = CompletableFuture.allOf(raw).whenComplete((ignored, error) ->
+          backgroundRefresher.releasePermit()
+        );
+        releaseScheduled = true;
+        flights.putAll(shardFlights);
+        shardGates.add(gate);
+      } catch (RuntimeException | Error failure) {
+        if (!releaseScheduled) {
+          backgroundRefresher.releasePermit();
+        }
+        throw failure;
+      }
+    }
+
+    private void commitLeader(String key, VersionedValue value) {
+      // The leader runs the commit for this key, whatever the verdict: a write the version guard
+      // refuses must report SUPERSEDED rather than looking like a follower observing another
+      // write's resident and reporting STORED.
+      if (!admitsBatchValue(loader, key, value.value())) {
+        leaderOutcomes.put(key, WarmOutcome.DECLINED);
+        return;
+      }
+      TtlContract ttl = ttlResolver.apply(key);
+      leaderOutcomes.put(key, storeWarm(key, value, ttl.hardTtlMs(), ttl.softTtlMs()));
+    }
+
+    private CompletionStage<Map<String, WarmOutcome>> awaitOutcomes() {
+      RuntimeException failure = shardFailure;
+      CompletableFuture<Void> allDone = combineGates();
+      if (failure != null) {
+        CompletableFuture<Map<String, WarmOutcome>> failed = new CompletableFuture<>();
+        if (allDone == null) {
+          failed.completeExceptionally(failure);
+        } else {
+          allDone.whenComplete((ignored, error) -> failed.completeExceptionally(failure));
+        }
+        return failed;
+      }
+      if (allDone == null) {
+        return CompletableFuture.completedStage(assembleOutcomes());
+      }
+      return allDone.thenApply(ignored -> assembleOutcomes());
+    }
+
+    private @Nullable CompletableFuture<Void> combineGates() {
+      if (shardGates.isEmpty()) {
+        return null;
+      }
+      return shardGates.size() == 1
+        ? shardGates.get(0)
+        : CompletableFuture.allOf(shardGates.toArray(CompletableFuture[]::new));
+    }
+
+    private Map<String, WarmOutcome> assembleOutcomes() {
+      Map<String, WarmOutcome> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(keys.size()));
+      for (String key : keys) {
+        WarmOutcome fixed = immediate.get(key);
+        if (fixed != null) {
+          outcomes.put(key, fixed);
+          continue;
+        }
+        WarmOutcome refused = saturated.get(key);
+        if (refused != null) {
+          outcomes.put(key, refused);
+          continue;
+        }
+        CompletableFuture<LoaderOutcome<VersionedValue>> flight = Objects.requireNonNull(flights.get(key), key);
+        outcomes.put(key, warmOutcome(key, flight.join(), leaderOutcomes.get(key)));
+      }
+      return Collections.unmodifiableMap(outcomes);
     }
   }
 
