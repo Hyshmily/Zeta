@@ -87,9 +87,14 @@ import org.jspecify.annotations.Nullable;
  * and negative TTLs or top-K limits are rejected before any cache work — {@link IllegalArgumentException}
  * for a null or blank key, a non-positive tag count, a negative TTL, a negative top-K limit or another invalid
  * value; {@link NullPointerException} for a null required callback, value or collection
- * argument. A read policy's TTL suppliers are lazy (see {@link GetPolicy}); a negative
- * result is rejected when the read first needs that TTL, because a plain cache hit never
- * evaluates the supplier at all.
+ * argument.
+ *
+ * <p>
+ * <b>Entry lifetime.</b> A read accepts no TTL: an entry's hard and soft lifetimes are decided
+ * when it is created — an explicit {@code put}/{@code @ZetaPut} declares them through
+ * {@link PutPolicy}; an implicit fill (a read-through miss, a refresh of an absent key, a prewarm
+ * or a peer REFRESH) stores under the key's pattern TTL contract (or the global default). Reads,
+ * refreshes and renewals never rewrite a resident entry's declared durations.
  *
  * <p>
  * <b>Thread safety:</b> all methods are thread-safe. A read is linearized at its own
@@ -113,7 +118,7 @@ import org.jspecify.annotations.Nullable;
  * <pre>{@code
  * // Read-through (single key and batch — one source call per circuit-breaker shard)
  * User user = zeta.get("users:42", () -> repo.findById(42L));
- * Map<String, User> users = zeta.getAll(keys, repo::findAllByKeys, GetPolicy.ofTtl(Duration.ofMinutes(5)));
+ * Map<String, User> users = zeta.getAll(keys, repo::findAllByKeys);
  *
  * // Cache write and invalidation
  * zeta.put("users:42", updated, PutPolicy.synced(Duration.ofMinutes(5)));
@@ -452,10 +457,9 @@ public interface Zeta {
   /**
    * One-off get with a typed loader: the loader (including its
    * {@link CacheLoader#isCacheable admission} decision) travels with the
-   * call; options carry only TTL/semantics overrides. The admission filter
-   * is derived from the loader's {@code isCacheable}, so a caller cannot
-   * override it through the read options; {@code GetPolicy} carries no
-   * filter at all.
+   * call; options carry only read-behavior knobs (stale policy, reporting, caller-runs). The
+   * admission filter is derived from the loader's {@code isCacheable}, so a caller cannot
+   * override it through the read options; {@code GetPolicy} carries no filter at all.
    *
    * <p><b>Read-through only.</b> There is no {@code get(key)} overload without a source: this verb
    * always loads on a miss so the answer can be produced under SingleFlight, the pre-read version
@@ -475,16 +479,17 @@ public interface Zeta {
    * security context — therefore requires caller-runs and must not expect its
    * {@code load} to be replayed.
    *
-   * <p>The options' TTL suppliers are lazy: a plain cache hit never evaluates
-   * them, and a negative result is rejected with
-   * {@link IllegalArgumentException} when the read first needs that TTL.
+   * <p><b>No TTL on a read.</b> A value loaded on a miss is stored under the key's pattern TTL
+   * contract (declared through {@code ZetaWarmConfigurer} or the read annotation's static
+   * {@code hardTtl}/{@code softTtl}), or the global defaults when no pattern declares one. To
+   * declare a lifetime for a value your application wrote, use {@link #put(String, Object, PutPolicy)}.
    *
    * <pre>{@code
    * CacheLoader<String, User> loader = CacheLoader.admitting(
    *     key -> repo.findByKey(key),
    *     (key, user) -> !user.isDraft()
    * );
-   * User user = zeta.get("users:42", loader, GetPolicy.ofTtl(Duration.ofMinutes(5), Duration.ofSeconds(30)));
+   * User user = zeta.get("users:42", loader, GetPolicy.defaults());
    * }</pre>
    *
    * @param cacheKey the key to retrieve
@@ -515,7 +520,7 @@ public interface Zeta {
    * already holds the key).
    *
    * <pre>{@code
-   * User user = zeta.get("users:42", () -> repo.findById(42L), GetPolicy.ofTtl(Duration.ofMinutes(5)));
+   * User user = zeta.get("users:42", () -> repo.findById(42L), GetPolicy.defaults());
    * }</pre>
    *
    * @param cacheKey the key to retrieve
@@ -568,8 +573,8 @@ public interface Zeta {
    * admit-all semantics; use {@link BatchCacheLoader#admitting} or
    * {@link BatchCacheLoader#reloading} when custom admission or a separate reload seam is needed.
    *
-   * <p>All keys share one read context whose TTL suppliers remain lazy — a batch of pure fresh hits
-   * evaluates no TTL supplier. Null and blank keys are skipped and omitted from the result. A key
+   * <p>All keys share one read context. Misses are stored under each key's pattern TTL contract
+   * (or the global default). Null and blank keys are skipped and omitted from the result. A key
    * omitted from (or mapped to {@code null} in) the returned map is an empty read (neither stored
    * nor returned); unrequested keys in the returned map are ignored, and a {@code null} map is
    * treated as empty.
@@ -599,8 +604,7 @@ public interface Zeta {
    * // Plain lambda / method reference: misses and soft refreshes batch by circuit-breaker shard
    * Map<String, User> users = zeta.getAll(
    *     List.of("users:1", "users:2", "users:3"),
-   *     repo::findAllByKeys,
-   *     GetPolicy.ofTtl(Duration.ofMinutes(5), Duration.ofSeconds(30))
+   *     repo::findAllByKeys
    * );
    *
    * // Custom per-key admission and separate stateless reload seam
@@ -621,8 +625,6 @@ public interface Zeta {
    * @return a map of key → loaded or cached value; keys with no value are omitted
    * @throws ZetaModeException        when no cache is available (Worker-only mode)
    * @throws NullPointerException     when {@code cacheKeys} or {@code loader} is {@code null}
-   * @throws IllegalArgumentException when a TTL in {@code options} is negative, rejected when the
-   *                                  read first needs that TTL
    * @throws RuntimeException         the first failure; remaining keys and healthy shards are still
    *                                  processed and distinct secondary failures attached as
    *                                  suppressed
@@ -1221,74 +1223,6 @@ public interface Zeta {
     }
 
     /**
-     * Load a cold key through a caller-supplied loader with an explicit hard lifetime (inheriting
-     * the configured default soft window), without blocking the caller.
-     *
-     * @param cacheKey the business key to warm
-     * @param loader   the background loader; receives the business key
-     * @param hardTtl  the hard lifetime (at least 1 millisecond)
-     * @return a stage completing with the terminal outcome
-     * @throws IllegalArgumentException when {@code cacheKey} is null/blank or {@code hardTtl} is invalid
-     * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
-     */
-    CompletionStage<WarmOutcome> prewarm(String cacheKey, CacheLoader<String, ?> loader, Duration hardTtl);
-
-    /**
-     * Key-free form of {@link #prewarm(String, CacheLoader, Duration)}. Equivalent to
-     * {@code prewarm(cacheKey, CacheLoader.supplying(loader), hardTtl)}.
-     *
-     * @param cacheKey the business key to warm
-     * @param loader   the background value supplier
-     * @param hardTtl  the hard lifetime (at least 1 millisecond)
-     * @return a stage completing with the terminal outcome
-     * @throws IllegalArgumentException when {@code cacheKey} is null/blank or {@code hardTtl} is invalid
-     * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
-     */
-    default CompletionStage<WarmOutcome> prewarm(String cacheKey, Supplier<?> loader, Duration hardTtl) {
-      return prewarm(cacheKey, CacheLoader.supplying(loader), hardTtl);
-    }
-
-    /**
-     * Load a cold key through a caller-supplied loader and store it under explicit durations,
-     * without blocking the caller.
-     *
-     * @param cacheKey the business key to warm
-     * @param loader   the background loader; receives the business key
-     * @param hardTtl  the hard lifetime (at least 1 millisecond)
-     * @param softTtl  the soft window, or {@code null} to disable it
-     * @return a stage completing with the terminal outcome
-     * @throws IllegalArgumentException when {@code cacheKey} is null/blank or a duration is invalid
-     * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
-     */
-    CompletionStage<WarmOutcome> prewarm(
-      String cacheKey,
-      CacheLoader<String, ?> loader,
-      Duration hardTtl,
-      @Nullable Duration softTtl
-    );
-
-    /**
-     * Key-free form of {@link #prewarm(String, CacheLoader, Duration, Duration)}. Equivalent to
-     * {@code prewarm(cacheKey, CacheLoader.supplying(loader), hardTtl, softTtl)}.
-     *
-     * @param cacheKey the business key to warm
-     * @param loader   the background value supplier
-     * @param hardTtl  the hard lifetime (at least 1 millisecond)
-     * @param softTtl  the soft window, or {@code null} to disable it
-     * @return a stage completing with the terminal outcome
-     * @throws IllegalArgumentException when {@code cacheKey} is null/blank or a duration is invalid
-     * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
-     */
-    default CompletionStage<WarmOutcome> prewarm(
-      String cacheKey,
-      Supplier<?> loader,
-      Duration hardTtl,
-      @Nullable Duration softTtl
-    ) {
-      return prewarm(cacheKey, CacheLoader.supplying(loader), hardTtl, softTtl);
-    }
-
-    /**
      * Batch form of {@link #prewarm(String)} for startup warm-up or pre-promotion warming through
      * each key's registered pattern loader. Null and blank keys are skipped and duplicates are
      * coalesced in input order.
@@ -1322,56 +1256,6 @@ public interface Zeta {
     CompletionStage<Map<String, WarmOutcome>> prewarmAll(
       Collection<String> cacheKeys,
       BatchCacheLoader<String, ?> loader
-    );
-
-    /**
-     * Batch cold prewarm through one {@link BatchCacheLoader} under an explicit hard lifetime
-     * (inheriting the configured default soft window) — the batch counterpart of
-     * {@link #prewarm(String, CacheLoader, Duration)}. The duration is validated upfront regardless
-     * of whether warming is enabled or {@code cacheKeys} is empty.
-     *
-     * @param cacheKeys the business keys to warm; null and blank elements are skipped
-     * @param loader    the batch background loader
-     * @param hardTtl   the hard lifetime (at least 1 millisecond)
-     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
-     * @throws IllegalArgumentException when {@code hardTtl} is invalid
-     * @throws NullPointerException     when {@code cacheKeys}, {@code loader} or {@code hardTtl} is
-     *                                  {@code null}
-     */
-    CompletionStage<Map<String, WarmOutcome>> prewarmAll(
-      Collection<String> cacheKeys,
-      BatchCacheLoader<String, ?> loader,
-      Duration hardTtl
-    );
-
-    /**
-     * Batch cold prewarm through one {@link BatchCacheLoader} under explicit lifetimes — the batch
-     * counterpart of {@link #prewarm(String, CacheLoader, Duration, Duration)}. Both durations are
-     * validated upfront regardless of whether warming is enabled or {@code cacheKeys} is empty.
-     *
-     * <pre>{@code
-     * zeta.warm().prewarmAll(
-     *     flashSaleKeys,
-     *     productRepo::findAllByKeys,
-     *     Duration.ofMinutes(10),
-     *     Duration.ofMinutes(1)
-     * );
-     * }</pre>
-     *
-     * @param cacheKeys the business keys to warm; null and blank elements are skipped
-     * @param loader    the batch background loader
-     * @param hardTtl   the hard lifetime (at least 1 millisecond)
-     * @param softTtl   the soft window, or {@code null} to disable it
-     * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
-     * @throws IllegalArgumentException when a duration is invalid
-     * @throws NullPointerException     when {@code cacheKeys}, {@code loader} or {@code hardTtl} is
-     *                                  {@code null}
-     */
-    CompletionStage<Map<String, WarmOutcome>> prewarmAll(
-      Collection<String> cacheKeys,
-      BatchCacheLoader<String, ?> loader,
-      Duration hardTtl,
-      @Nullable Duration softTtl
     );
 
     /**

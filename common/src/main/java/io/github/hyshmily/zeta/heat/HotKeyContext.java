@@ -20,7 +20,6 @@ import io.github.hyshmily.zeta.cache.EntryView;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.KeyPolicyView;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
-import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -260,9 +259,9 @@ public interface HotKeyContext {
   CompletionStage<WarmOutcome> prewarm();
 
   /**
-   * Load a missing entry through a caller-supplied loader and store it under the key's static TTL.
-   * The prewarm trigger is deliberately not consulted: a handler that reaches this method has
-   * already decided to spend the load.
+   * Load a missing entry through a caller-supplied loader and store it under the key's static TTL
+   * (the pattern's declared contract, or the global default). The prewarm trigger is deliberately
+   * not consulted: a handler that reaches this method has already decided to spend the load.
    *
    * <p>The loader must be safe to call without the original invocation (no request-scoped state)
    * and must not block the dispatcher thread. It receives the <b>business</b> key, exactly as
@@ -295,93 +294,6 @@ public interface HotKeyContext {
   default CompletionStage<WarmOutcome> prewarm(Supplier<?> loader) {
     return prewarm(CacheLoader.supplying(loader));
   }
-
-  /**
-   * Load a missing entry through a caller-supplied supplier and store it with an explicit hard
-   * lifetime, inheriting the global soft-refresh window ({@code zeta.local.soft-ttl-ms}) — the
-   * key-free form of {@link #prewarm(CacheLoader, Duration)}.
-   *
-   * <p>To disable the soft window explicitly, use {@link #prewarm(Supplier, Duration, Duration)}
-   * with {@code softTtl = null}.
-   *
-   * @param loader  the warmable supplier, invoked with no argument
-   * @param hardTtl the hard lifetime to store the prewarmed value with, at least 1 millisecond
-   * @return a {@link CompletionStage} carrying the terminal outcome
-   * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
-   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond or above the
-   *                                  encodable maximum
-   */
-  default CompletionStage<WarmOutcome> prewarm(Supplier<?> loader, Duration hardTtl) {
-    return prewarm(CacheLoader.supplying(loader), hardTtl);
-  }
-
-  /**
-   * Load a missing entry through a caller-supplied supplier and store it under explicit durations —
-   * the key-free form of {@link #prewarm(CacheLoader, Duration, Duration)}.
-   *
-   * <p>The form a handler uses when the value's lifetime comes from the call rather than a prefix
-   * rule, and the supplier has no argument to read.
-   *
-   * @param loader  the warmable supplier, invoked with no argument
-   * @param hardTtl the hard lifetime to store the prewarmed value with, at least 1 millisecond
-   * @param softTtl the soft window, or {@code null} to disable it
-   * @return a {@link CompletionStage} carrying the terminal outcome
-   * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
-   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond or above the
-   *                                  encodable maximum, or {@code softTtl} is non-null and
-   *                                  below 1 millisecond
-   */
-  default CompletionStage<WarmOutcome> prewarm(Supplier<?> loader, Duration hardTtl, @Nullable Duration softTtl) {
-    return prewarm(CacheLoader.supplying(loader), hardTtl, softTtl);
-  }
-
-  /**
-   * Load a missing entry through a caller-supplied loader and store it with an explicit hard
-   * lifetime, inheriting the global soft-refresh window ({@code zeta.local.soft-ttl-ms}).
-   *
-   * <p>To disable the soft window explicitly, use {@link #prewarm(CacheLoader, Duration, Duration)}
-   * with {@code softTtl = null}.
-   *
-   * <p>{@code hardTtl} is validated before the load is submitted, so an invalid argument fails
-   * without querying the source. Like {@link #prewarm()}, it never arms keep-warm: the store is a
-   * prewarm, not a renewal.
-   *
-   * @param loader  the warmable loader; it is invoked with the business key
-   * @param hardTtl the hard lifetime to store the prewarmed value with, at least 1 millisecond
-   * @return a {@link CompletionStage} carrying the terminal outcome
-   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond or above the
-   *                                  encodable maximum
-   * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
-   */
-  CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, Duration hardTtl);
-
-  /**
-   * Load a missing entry through a caller-supplied loader and store it under explicit durations.
-   *
-   * <p>The form a handler uses when the value's lifetime comes from the call rather than a prefix
-   * rule.
-   *
-   * <p><b>Durations, not millisecond sentinels.</b> The explicit-lifetime prewarm overloads speak
-   * one vocabulary: a {@link Duration} for each window, {@code null} for "no soft window", omitting
-   * {@code softTtl} via {@link #prewarm(CacheLoader, Duration)} for "inherit the global soft
-   * window", and no duration argument for "inherit the pattern contract" — never a resolved
-   * millisecond sentinel, which reads as a declaration in the option records ({@code -1} =
-   * disabled) and as a duration elsewhere ({@code 0} = disabled).
-   *
-   * <p>Both durations are validated before the load is submitted, so an invalid argument fails
-   * without querying the source. Like {@link #prewarm()}, it never arms keep-warm: the store is a
-   * prewarm, not a renewal.
-   *
-   * @param loader  the warmable loader; it is invoked with the business key
-   * @param hardTtl the hard lifetime to store the prewarmed value with, at least 1 millisecond
-   * @param softTtl the soft window, or {@code null} to disable it
-   * @return a {@link CompletionStage} carrying the terminal outcome
-   * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond or above the
-   *                                  encodable maximum, or {@code softTtl} is non-null and below
-   *                                  1 millisecond
-   * @throws NullPointerException     when {@code loader} or {@code hardTtl} is {@code null}
-   */
-  CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, Duration hardTtl, @Nullable Duration softTtl);
 
   /**
    * Reload the resident entry through the key's loader and re-arm both of its declared lifetimes,

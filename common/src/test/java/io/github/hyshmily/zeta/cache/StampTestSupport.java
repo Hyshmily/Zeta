@@ -25,6 +25,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
@@ -77,14 +78,18 @@ final class StampTestSupport implements AutoCloseable {
   final List<SyncEntry> refreshRecords = new ArrayList<>();
 
   StampTestSupport() {
-    this(null);
+    this(null, null);
   }
 
   /**
    * @param providedClock the clock to use, or {@code null} for a Mockito stub
    *                      over an incrementing counter
    */
-  StampTestSupport(StampClock providedClock) {
+  StampTestSupport(@Nullable StampClock providedClock) {
+    this(providedClock, null);
+  }
+
+  StampTestSupport(@Nullable StampClock providedClock, @Nullable Function<String, TtlContract> patternTtlResolver) {
     l1 = Caffeine.newBuilder().maximumSize(100).build();
     clock = providedClock != null ? providedClock : mock(StampClock.class);
     if (providedClock == null) {
@@ -162,7 +167,8 @@ final class StampTestSupport implements AutoCloseable {
       ),
       accessCounter,
       new RecordingBroadcastBuffer(),
-      clock
+      clock,
+      patternTtlResolver
     );
   }
 

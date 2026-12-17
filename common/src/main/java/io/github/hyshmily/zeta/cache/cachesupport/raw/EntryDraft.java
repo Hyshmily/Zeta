@@ -32,7 +32,7 @@ import org.jspecify.annotations.Nullable;
  * <p><b>Value discipline.</b> {@link #value} stores the value as passed (no codec), so building
  * inside a {@code compute} callback is always lock-safe.
  *
- * <p><b>TTL semantics.</b> Durations passed to {@link #ttl}/{@link #softTtl} are already resolved
+ * <p><b>TTL semantics.</b> Durations passed to {@link #ttl} are already resolved
  * to their final intent — hard is positive or {@link Long#MAX_VALUE} (permanent), soft is
  * {@code 0} (disabled) or positive ({@link Long#MAX_VALUE} = never stale). A {@code 0} hard TTL
  * is a caller bug and is rejected here: the declaration vocabulary ({@code 0} = inherit,
@@ -164,9 +164,7 @@ public final class EntryDraft {
    * Sets both active durations and computes their deadlines through the injected arithmetic.
    *
    * <p>A soft TTL longer than the hard one is accepted, not rejected: the hard expiry evicts the
-   * entry before the soft window opens, so the soft deadline simply never triggers. Rejecting it
-   * would forbid the legitimate single-field update ({@link #softTtl}) that extends one side of a
-   * live entry.
+   * entry before the soft window opens, so the soft deadline simply never triggers.
    *
    * @param hardTtlMs the resolved hard TTL (positive, or {@link Long#MAX_VALUE})
    * @param softTtlMs the resolved soft TTL ({@code 0} = disabled)
@@ -185,18 +183,12 @@ public final class EntryDraft {
   }
 
   /**
-   * Sets only the soft duration and computes its deadline — the soft-refresh pattern. The hard
-   * deadline and duration are untouched, which is what keeps a caller's hard bound absolute
-   * across a stale-while-revalidate refresh.
+   * Recomputes only the soft deadline from the entry's stored soft duration, leaving both durations
+   * and the hard deadline untouched — the soft-refresh pattern.
    *
-   * @param softTtlMs the resolved soft TTL ({@code 0} = disabled, {@link Long#MAX_VALUE} = never
-   *                  stale)
    * @return this draft
-   * @throws IllegalArgumentException when the value is negative or unencodable
    */
-  public EntryDraft softTtl(long softTtlMs) {
-    CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
-    this.softTtlMs = softTtlMs;
+  public EntryDraft rearmSoftExpiry() {
     this.softExpireAtMs = arithmetic.softExpireAt(softTtlMs);
     return this;
   }

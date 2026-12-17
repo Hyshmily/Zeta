@@ -19,30 +19,28 @@ import java.time.Duration;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The resolved hard/soft lifetime baseline one pattern declares for its cold path: prewarm, an
- * absent-key refresh and a cold peer {@code REFRESH}.
+ * The resolved hard/soft lifetime baseline one pattern declares for its implicit fills: read-through
+ * misses, prewarm, an absent-key refresh, renewal and a cold peer {@code REFRESH}.
  *
  * <p>A contract is a property of a pattern, not of a value: every entry of {@code quotes} shares one
  * hard and soft baseline. The policy registry records declarations and resolves them against the
- * live global configuration, so a prewarm, a renewal and a peer value write can construct an entry
- * under the lifetime the application declared instead of the deployment default.
+ * live global configuration, so an implicit fill can construct an entry under the lifetime the
+ * application declared instead of the deployment default.
  *
- * <p><b>The cold path, not the call path.</b> An entry created by a call takes the annotation's own
- * {@code hardTtl}/{@code softTtl}, which may be a per-call expression the registry cannot see. This
- * contract is what the paths without an invocation store under; a pattern whose two declarations
- * disagree makes one key live differently depending on who wrote it, so declare one value when that
- * matters.
+ * <p><b>Explicit writes override it.</b> {@code zeta.put} and {@code @ZetaPut} supply their own
+ * lifetimes through {@link io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy}; a
+ * {@code @ZetaCached} method that declares its own static {@code hardTtl}/{@code softTtl}
+ * overrides only the side(s) it declares and inherits any {@code 0} side from this contract.
  *
- * <p>Callers read this record through {@link io.github.hyshmily.zeta.policy.KeyPolicyView#ttl()};
- * explicit-duration warming APIs accept a {@code Duration} pair and resolve it with
- * {@link #of(Duration, Duration)}.
+ * <p>Callers read this record through {@link io.github.hyshmily.zeta.policy.KeyPolicyView#ttl()},
+ * and {@link io.github.hyshmily.zeta.policy.WarmRegistry} accepts {@code Duration} pairs resolved
+ * with {@link #of(Duration, Duration)}.
  *
  * <pre>{@code
  * TtlContract contract = zeta.warm().resolve("users:vip:42").ttl();
  * long hardMs = contract.hardTtlMs(); // resolved, positive or Long.MAX_VALUE
  * long softMs = contract.softTtlMs(); // 0 means the soft window is disabled
  *
- * // Build a contract from the same Duration vocabulary the warming verbs accept:
  * TtlContract custom = TtlContract.of(Duration.ofMinutes(5), Duration.ofSeconds(30));
  * TtlContract hardOnly = TtlContract.of(Duration.ofMinutes(5), null);
  * }</pre>
@@ -53,9 +51,8 @@ import org.jspecify.annotations.Nullable;
  */
 public record TtlContract(long hardTtlMs, long softTtlMs) {
   /**
-   * Resolves a {@link Duration} pair into a contract using the same rules as the explicit-duration
-   * warming verbs: the hard lifetime is required and at least one millisecond; the soft window is
-   * optional and {@code null} disables it.
+   * Resolves a {@link Duration} pair into a contract: the hard lifetime is required and at least
+   * one millisecond; the soft window is optional and {@code null} disables it.
    *
    * <p>Both durations are validated eagerly at this boundary instead of being truncated into a
    * sentinel ({@code Duration.ZERO} is below 1 ms and is rejected rather than read as "inherit").

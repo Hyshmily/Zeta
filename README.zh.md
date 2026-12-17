@@ -556,7 +556,7 @@ public class WarmConfiguration {
         rule.loader(bannerRepo::loadCurrent).ttlPermanent(Duration.ofSeconds(30)).warm(HeatTrigger.CLUSTER)
       );
 
-      // 4. 为没有编程式触发器的模式声明静态时长：预热、续期与对端写入的条目都按此时长落盘，
+      // 4. 为没有编程式触发器的模式声明静态时长：读未命中回填、预热、续期与对端写入的条目都按此时长落盘，
       // 而不是套用全局 zeta.local.hard-ttl-ms
       registry.pattern("flash:*", (rule) -> rule.ttl(Duration.ofSeconds(30)));
 
@@ -578,11 +578,11 @@ public class WarmConfiguration {
 
 Zeta 提供与 Spring Cache 风格贴近、但语义更严谨的声明式注解体系：
 
-| 注解              | 作用目标                 | 核心语义                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ----------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ZetaCached`     | 方法、注解类型           | 读穿透：命中直接返回，未命中执行一次并缓存非 `null` 结果。`key` 必填，其 SpEL 结果即字面缓存 Key。`condition` 在 Key 解析前生效；`Optional<T>` 自动拆包存储领域值。`hardTtl` / `softTtl` 支持可读时长字面量（`"500ms"`、`"30s"`、`"5m"`、`"1h"`、`"7d"`、`"PT5M"`）、关键字（`hardTtl` 支持 `"permanent"`，`softTtl` 支持 `"off"`）、整数毫秒、`${...}` 占位符以及返回 `Duration` / `Number` / `String` 的 SpEL 表达式。`stalePolicy`（`SOFT_REFRESH` / `REVALIDATE` / `RETURN`）与 `report` 控制软过期处理与 Worker 上报。可选 `warmPattern` 在结构可逆时直接把该方法绑定为其 Key 模式的后台 Loader（零参精确 Key，或单可逆标量参数的尾部 `*` 前缀；预热/主动刷新触发器与模式级静态 TTL 仍归 `ZetaWarmConfigurer` / `zeta.local.warm.overrides` 管理）。 |
-| `@ZetaPut`        | 方法、注解类型           | 写穿透：先执行方法体再缓存非 `null` 结果。`key` 必填，支持引用 `#result`（方法体返回后求值）；`hardTtl` / `softTtl` 支持与 `@ZetaCached` 相同的时长、关键字、占位符与 SpEL 形式；默认 `sync = false` 仅本地写入（与 `PutPolicy.defaults()` 一致）；同一方法可同时声明 `@ZetaInvalidate` 清理关联缓存。                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `@ZetaInvalidate` | 方法、注解类型（可重复） | 缓存失效：默认方法体返回后执行（可用 `#result`）；`beforeInvocation = true` 改为前置失效。`key`（单 Key `invalidate`）、`keys`（数组/`Iterable` 批量 `invalidateAll`）与 `prefix`（`clearPrefix` 语义）严格三选一互斥；未声明或声明多个均在启动期失败。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 注解              | 作用目标                 | 核心语义                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ZetaCached`     | 方法、注解类型           | 读穿透：命中直接返回，未命中执行一次并缓存非 `null` 结果。`key` 必填，其 SpEL 结果即字面缓存 Key。`condition` 在 Key 解析前生效；`Optional<T>` 自动拆包存储领域值。`hardTtl` / `softTtl` 是**静态**寿命声明：支持可读时长字面量（`"500ms"`、`"30s"`、`"5m"`、`"1h"`、`"7d"`、`"PT5M"`）、关键字（`hardTtl` 支持 `"permanent"`，`softTtl` 支持 `"off"`）、整数毫秒、`${...}` 占位符以及启动期求值的无调用态 SpEL 表达式（依赖参数/`#root`/Bean 的表达式在启动期失败；按调用变化的 TTL 请用 `@ZetaPut`）。声明 `warmPattern` 时该静态 TTL 同时登记为该模式的 `TtlContract`，读回填、预热、刷新与续期共享同一寿命。`stalePolicy`（`SOFT_REFRESH` / `REVALIDATE` / `RETURN`）与 `report` 控制软过期处理与 Worker 上报。可选 `warmPattern` 在结构可逆时直接把该方法绑定为其 Key 模式的后台 Loader（零参精确 Key，或单可逆标量参数的尾部 `*` 前缀；预热/主动刷新触发器仍归 `ZetaWarmConfigurer` / `zeta.local.warm.overrides` 管理）。 |
+| `@ZetaPut`        | 方法、注解类型           | 写穿透：先执行方法体再缓存非 `null` 结果。`key` 必填，支持引用 `#result`（方法体返回后求值）；`hardTtl` / `softTtl` 支持与 `@ZetaCached` 相同的时长、关键字与占位符形式，并支持依赖调用态（含 `#result`）的 SpEL 表达式；默认 `sync = false` 仅本地写入（与 `PutPolicy.defaults()` 一致）；同一方法可同时声明 `@ZetaInvalidate` 清理关联缓存。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `@ZetaInvalidate` | 方法、注解类型（可重复） | 缓存失效：默认方法体返回后执行（可用 `#result`）；`beforeInvocation = true` 改为前置失效。`key`（单 Key `invalidate`）、`keys`（数组/`Iterable` 批量 `invalidateAll`）与 `prefix`（`clearPrefix` 语义）严格三选一互斥；未声明或声明多个均在启动期失败。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### 组合注解
 
@@ -607,7 +607,7 @@ public class CatalogService {
 
   // key / hardTtl / softTtl 均支持 ${...} 占位符（启动期一次性解析）
   // hardTtl / softTtl 支持可读时长（"500ms"、"30s"、"5m"、"1h"、"7d"、"PT5M"）、关键字（hardTtl 为 "permanent"，softTtl 为 "off"）、
-  // 整数毫秒以及返回 Duration / Number / String 的 SpEL 表达式。
+  // 整数毫秒以及启动期求值的无调用态 SpEL 表达式（依赖参数/Bean 的表达式会被拒绝；动态 TTL 请用 @ZetaPut）。
   // key 必填：不存在隐式默认 Key，业务必须把 Key 写出来。
   // 表达式结果按原文作为缓存 Key（此处即 "catalog:7:1"）；其它非 null 标量走 String.valueOf，
   // 而数组、Collection、Map 作为顶层 Key 会被拒绝。
@@ -626,15 +626,15 @@ public class CatalogService {
   }
 }
 
-// 2. 软过期（Stale-While-Revalidate）+ 动态 TTL
+// 2. 软过期（Stale-While-Revalidate）+ 模式级静态 TTL
 @Service
 public class OrderReadService {
 
   // softTtl = "10s"：软过期后立即返回陈旧值，并在后台合并执行单次刷新
-  // hardTtl 支持动态表达式（返回 Duration、Number 或时长 String）：仅在未命中或刷新时求值，L1 命中路径零开销
+  // hardTtl 只声明静态寿命（按类别的不同寿命写进 Key 前缀并在 ZetaWarmConfigurer 中声明模式 TTL）；按调用变化的 TTL 属于 @ZetaPut
   // 注意：后台刷新通过反射直接调用目标方法，不经过事务/安全等外层切面；依赖请求态的方法请勿配置 softTtl
-  @ZetaCached(key = "'orders:' + #orderId", softTtl = "10s", hardTtl = "#isVip ? '2m' : '1m'")
-  public Order getOrder(String orderId, boolean isVip) {
+  @ZetaCached(key = "'orders:' + #orderId", softTtl = "10s", hardTtl = "1m")
+  public Order getOrder(String orderId) {
     return orderRepository.findById(orderId);
   }
 }
@@ -662,7 +662,7 @@ public class BannerReadService {
 
   // 精确业务 Key 只需字面量表达式。
   // 声明 warmPattern 会直接将本方法绑定为 "home_banner" 的后台 Loader，
-  // 预热/主动刷新触发器与模式级静态 TTL 则集中在 ZetaWarmConfigurer 或 zeta.local.warm.overrides 中配置。
+  // 预热/主动刷新触发器（以及额外模式 TTL）则集中在 ZetaWarmConfigurer 或 zeta.local.warm.overrides 中配置。
   // 前缀模式（如 warmPattern = "users:*"、key = "'users:' + #id"）要求仅含单个可逆标量参数；
   // 多参数 Key 或依赖事务/安全等外层切面的方法请改用 ZetaWarmConfigurer 注册。
   @ZetaCached(key = "'home_banner'", warmPattern = "home_banner", report = true)
@@ -832,8 +832,8 @@ public class ZetaStrategyConfiguration {
         }
         String flashId = context.stripPrefix("flash:");
         if (flashId != null) {
-          // 单参 Duration 继承全局默认软 TTL；双参 (hardTtl, null) 显式关闭软 TTL
-          context.prewarm(() -> flashSaleLoader.load(context.key()), Duration.ofSeconds(30), Duration.ofSeconds(10));
+          // 预热使用 Key 所属模式的静态 TTL（由 ZetaWarmConfigurer 的 pattern.ttl(...) 声明）
+          context.prewarm(() -> flashSaleLoader.load(context.key()));
           return;
         }
         context.prewarm(); // 该 Key 模式的预热策略 + 静态 TTL

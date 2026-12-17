@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.TransactionSupport;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
@@ -33,7 +34,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryMutations;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.ReadContext;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.exception.ZetaSuppressedException;
 import io.github.hyshmily.zeta.heat.WarmOutcome;
@@ -74,8 +74,8 @@ import org.jspecify.annotations.Nullable;
  * prewarm store is deliberately not offered: it arms no renewal.
  *
  * <p><b>Boundary validation.</b> Callers ({@link Zeta} facade and annotation interceptor) validate
- * keys and resolve TTL overrides before entering this class, so all methods assume non-null,
- * non-blank keys.
+ * keys before entering this class, so all methods assume non-null, non-blank keys. Read fills
+ * resolve their lifetime here (plan declaration, then pattern contract, then global default).
  */
 @Slf4j
 @Internal
@@ -118,6 +118,12 @@ public class HotKeyCache {
   private volatile @Nullable WarmScheduler warmScheduler;
 
   /**
+   * Resolves a key's pattern TTL contract for an implicit fill (read-through miss); {@code null}
+   * when no policy registry is wired, leaving the global defaults as the only lifetime.
+   */
+  private final @Nullable Function<String, TtlContract> patternTtlResolver;
+
+  /**
    * Creates the L1 cache orchestrator.
    *
    * @param caffeineCache       underlying L1 Caffeine table
@@ -127,6 +133,8 @@ public class HotKeyCache {
    * @param accessCounter       shared read-path counter for detection and reporting
    * @param broadcastBuffer     sync-plane send outlet for REFRESH and INVALIDATE
    * @param stampClock          node-local {@code dataVersion} stamp allocator
+   * @param patternTtlResolver  optional resolver for pattern TTL contracts, or {@code null} to use
+   *                            global defaults
    */
   public HotKeyCache(
     Cache<String, CacheEntry> caffeineCache,
@@ -135,7 +143,8 @@ public class HotKeyCache {
     BackgroundRefresher backgroundRefresher,
     AccessCounter accessCounter,
     BroadcastBuffer broadcastBuffer,
-    StampClock stampClock
+    StampClock stampClock,
+    @Nullable Function<String, TtlContract> patternTtlResolver
   ) {
     this.caffeineCache = caffeineCache;
     this.singleFlight = singleFlight;
@@ -145,6 +154,7 @@ public class HotKeyCache {
     this.broadcastBuffer = broadcastBuffer;
     this.stampClock = stampClock;
     this.ttlPolicy = entryLifecycle.ttlPolicy();
+    this.patternTtlResolver = patternTtlResolver;
   }
 
   /**
@@ -402,8 +412,8 @@ public class HotKeyCache {
 
   /**
    * Serves a fresh L1 hit: the loader-free hit branch of
-   * {@link #get(String, CacheLoader, GetPolicy)}, with no read context, no TTL evaluation, no load
-   * and no refresh.
+   * {@link #get(String, CacheLoader, GetPolicy)}, with no loader allocation, no load and no
+   * refresh.
    *
    * <p>The value is returned only when the entry is resident and neither hard- nor soft-expired, so
    * a caller that would have to build per-invocation state for the loader can skip it entirely. The
@@ -431,18 +441,17 @@ public class HotKeyCache {
   /**
    * Retrieves a value using a plain {@link Supplier} on misses, admitting every non-null result.
    *
-   * <p>It is the single-loader path with {@link CacheLoader#supplying}: TTL suppliers in
-   * {@code options} are evaluated lazily only on misses or soft refreshes, never on plain hits, and
-   * {@code null} results are never cached.
+   * <p>It is the single-loader path with {@link CacheLoader#supplying}: a miss stores under the
+   * key's pattern TTL contract (or the global default), and {@code null} results are never cached.
    *
    * @param cacheKey the business key to retrieve
    * @param reader   the non-null miss supplier
-   * @param options  per-invocation read policy and lazy TTL suppliers
+   * @param options  per-invocation read policy
    * @param <T>      the expected value type
    * @return the cached or loaded value, or {@code null} on a miss
    */
   public <T> @Nullable T get(String cacheKey, Supplier<T> reader, GetPolicy options) {
-    return readThrough(cacheKey, reader, null, options);
+    return readThrough(cacheKey, reader, null, options, null);
   }
 
   /**
@@ -451,12 +460,33 @@ public class HotKeyCache {
    *
    * @param cacheKey the business key to retrieve
    * @param loader   the typed loader for misses and refreshes
-   * @param options  per-invocation read policy and lazy TTL suppliers
+   * @param options  per-invocation read policy
    * @param <T>      the expected value type
    * @return the cached or loaded value, or {@code null} on a miss
    */
   public <T> @Nullable T get(String cacheKey, CacheLoader<String, T> loader, GetPolicy options) {
-    return readThrough(cacheKey, null, loader, options);
+    return readThrough(cacheKey, null, loader, options, null);
+  }
+
+  /**
+   * Declarative read overload: as {@link #get(String, CacheLoader, GetPolicy)}, storing a miss
+   * under {@code declaredTtl} when the plan declares a static lifetime (inheriting any {@code 0}
+   * side from the key's pattern contract or global default).
+   *
+   * @param cacheKey    the business key to retrieve
+   * @param loader      the typed loader for misses and refreshes
+   * @param options     per-invocation read policy
+   * @param declaredTtl the plan's static lifetime declaration, or {@code null} when it declares none
+   * @param <T>         the expected value type
+   * @return the cached or loaded value, or {@code null} on a miss
+   */
+  public <T> @Nullable T get(
+    String cacheKey,
+    CacheLoader<String, T> loader,
+    GetPolicy options,
+    @Nullable TtlDeclaration declaredTtl
+  ) {
+    return readThrough(cacheKey, null, loader, options, declaredTtl);
   }
 
   /**
@@ -467,8 +497,7 @@ public class HotKeyCache {
    *
    * <p>Every miss elects its own SingleFlight entry so concurrent single-key {@link #get} calls and
    * concurrent {@code getAll} calls coalesce in both directions. Values land in L1 per key through
-   * the version and invalidation guards. Pure fresh hits allocate no {@link ReadContext} and
-   * evaluate no TTL supplier.
+   * the version and invalidation guards. Pure fresh hits allocate no loader or refresh state.
    *
    * @param cacheKeys the validated, distinct business keys
    * @param loader    the batch loader for misses, admission and background refreshes
@@ -511,14 +540,11 @@ public class HotKeyCache {
       misses.add(key);
     }
 
-    if (staleHits != null || misses != null) {
-      ReadContext ctx = ReadContext.of(null, options);
-      if (staleHits != null) {
-        triggerBatchSoftRefresh(staleHits, loader, ctx, now);
-      }
-      if (misses != null) {
-        fillBatch(misses, loader, ctx, report, results);
-      }
+    if (staleHits != null) {
+      triggerBatchSoftRefresh(staleHits, loader, now);
+    }
+    if (misses != null) {
+      fillBatch(misses, loader, options, results);
     }
     return results;
   }
@@ -1078,8 +1104,8 @@ public class HotKeyCache {
   /**
    * Whether a served hit should arm a background soft refresh: only when the stale-policy verdict
    * already selected {@link HitDecision#SERVE_AND_ARM} and no refresh is already in flight.
-   * Checking the ticket table here avoids building a loader, a {@link ReadContext}, or evaluating a
-   * SpEL TTL supplier only to have the trigger refused.
+   * Checking the ticket table here avoids building a loader adapter only to have the trigger
+   * refused.
    *
    * @param cacheKey the validated business key
    * @param decision the policy verdict from {@link #serveHit}
@@ -1099,22 +1125,24 @@ public class HotKeyCache {
    * Executes the single-key read-through flow: probes L1, enforces hard expiry, handles soft
    * expiry per {@link StalePolicy}, records stats/accesses, or falls through to SingleFlight.
    *
-   * <p>The supplier overload arrives as a reader rather than a loader so a plain hit allocates
-   * neither a {@link ReadContext} nor a {@link CacheLoader} adapter; only a miss or a soft refresh
-   * builds one through {@link CacheLoader#supplying}.
+   * <p>The supplier overload arrives as a reader rather than a loader so a plain hit allocates no
+   * {@link CacheLoader} adapter; only a miss or a soft refresh builds one through
+   * {@link CacheLoader#supplying}.
    *
-   * @param key     the business key
-   * @param reader  the key-free value source, when this is the supplier overload
-   * @param loader  the typed value source, when this is the loader overload
-   * @param options per-call read options
-   * @param <T>     the expected value type
+   * @param key         the business key
+   * @param reader      the key-free value source, when this is the supplier overload
+   * @param loader      the typed value source, when this is the loader overload
+   * @param options     per-call read options
+   * @param declaredTtl the plan's static lifetime declaration, or {@code null} when it declares none
+   * @param <T>         the expected value type
    * @return the served or loaded value, or {@code null}
    */
   private <T> @Nullable T readThrough(
     String key,
     @Nullable Supplier<T> reader,
     @Nullable CacheLoader<String, T> loader,
-    GetPolicy options
+    GetPolicy options,
+    @Nullable TtlDeclaration declaredTtl
   ) {
     CacheEntry entry = caffeineCache.getIfPresent(key);
     if (entry != null) {
@@ -1124,35 +1152,27 @@ public class HotKeyCache {
         HitDecision decision = serveHit(key, live, now, options.stalePolicy(), options.report());
         if (decision != HitDecision.MISS) {
           if (shouldArmSoftRefresh(key, decision)) {
-            refreshSoftExpire(key, live, readContext(reader, loader, options), now);
+            refreshSoftExpire(key, live, toLoader(reader, loader), now);
           }
           return requireValue(live);
         }
       }
     }
     requestMisses.increment();
-    return loadAndCache(key, readContext(reader, loader, options));
+    return loadAndCache(key, toLoader(reader, loader), options, declaredTtl);
   }
 
   /**
-   * Constructs a {@link ReadContext} lazily only when a miss or soft refresh requires one.
-   * Exactly one of {@code reader} or {@code loader} is non-null.
-   *
-   * @param reader  optional key-free value source
-   * @param loader  optional typed loader
-   * @param options per-call read options
-   * @param <T>     the value type
-   * @return the constructed {@link ReadContext}
+   * Adapts whichever non-null value source the caller supplied for a miss or soft refresh.
    */
   @SuppressWarnings("unchecked")
-  private <T> ReadContext readContext(
+  private static <T> CacheLoader<String, Object> toLoader(
     @Nullable Supplier<T> reader,
-    @Nullable CacheLoader<String, T> loader,
-    GetPolicy options
+    @Nullable CacheLoader<String, T> loader
   ) {
-    CacheLoader<String, Object> source =
-      loader != null ? (CacheLoader<String, Object>) loader : CacheLoader.supplying(Objects.requireNonNull(reader));
-    return ReadContext.of(source, options);
+    return loader != null
+      ? (CacheLoader<String, Object>) loader
+      : CacheLoader.supplying(Objects.requireNonNull(reader));
   }
 
   /**
@@ -1169,23 +1189,17 @@ public class HotKeyCache {
    * Re-verifies entry residency and soft expiry before submitting a background soft refresh to
    * {@link #backgroundRefresher}.
    *
-   * @param key   the business key
-   * @param entry the stale entry observed on the read path
-   * @param ctx   the per-call read context carrying the non-null loader
-   * @param now   the per-call clock sample
+   * @param key    the business key
+   * @param entry  the stale entry observed on the read path
+   * @param source the loader supplying the refreshed value and admission verdict
+   * @param now    the per-call clock sample
    */
-  private void refreshSoftExpire(String key, CacheEntry entry, ReadContext ctx, long now) {
-    CacheEntry current = confirmSoftRefreshEntry(key, entry, now);
-    if (current == null) {
+  private void refreshSoftExpire(String key, CacheEntry entry, CacheLoader<String, Object> source, long now) {
+    if (confirmSoftRefreshEntry(key, entry, now) == null) {
       return;
     }
-    long softTtl = ttlPolicy.resolveRefreshSoftTtl(current, ctx.softTtlMs());
-    CacheLoader<String, Object> source = Objects.requireNonNull(ctx.loader());
-    backgroundRefresher.triggerBackgroundRefresh(
-      key,
-      VersionedValue.stampedReload(key, source, stampClock),
-      value -> source.isCacheable(key, value),
-      softTtl
+    backgroundRefresher.triggerBackgroundRefresh(key, VersionedValue.stampedReload(key, source, stampClock), value ->
+      source.isCacheable(key, value)
     );
   }
 
@@ -1196,20 +1210,18 @@ public class HotKeyCache {
   private <T> void triggerBatchSoftRefresh(
     Map<String, CacheEntry> staleHits,
     BatchCacheLoader<String, T> loader,
-    ReadContext ctx,
     long now
   ) {
-    Map<String, Long> softTtls = new LinkedHashMap<>(CollectionSizing.capacity(staleHits.size()));
+    Set<String> keys = new LinkedHashSet<>(CollectionSizing.capacity(staleHits.size()));
     for (Map.Entry<String, CacheEntry> hit : staleHits.entrySet()) {
       String key = hit.getKey();
-      CacheEntry current = confirmSoftRefreshEntry(key, hit.getValue(), now);
-      if (current != null) {
-        softTtls.put(key, ttlPolicy.resolveRefreshSoftTtl(current, ctx.softTtlMs()));
+      if (confirmSoftRefreshEntry(key, hit.getValue(), now) != null) {
+        keys.add(key);
       }
     }
-    if (!softTtls.isEmpty()) {
+    if (!keys.isEmpty()) {
       backgroundRefresher.triggerBackgroundRefreshBatch(
-        softTtls,
+        keys,
         stampedBatch(loader::reloadBatch),
         batchAdmission(loader)
       );
@@ -1219,26 +1231,32 @@ public class HotKeyCache {
   /**
    * Loads a single cache miss through {@link #singleFlight} (or {@link SingleFlight#loadIsolated}
    * when running caller-affine inside a read-write transaction) and commits the loaded value under
-   * the caller's resolved TTLs.
+   * the lifetime resolved at commit time (plan declaration, pattern contract, or global default).
    *
-   * <p>The TTL overrides are resolved by the leader's commit, never before the flight: a follower
-   * waits for a result it did not produce, and a load that yields no value, is vetoed or is
-   * suppressed never creates an entry, so none of them may pay for a SpEL evaluation.
+   * <p>A follower waits for a result it did not produce, and a load that yields no value, is vetoed
+   * or is suppressed never creates an entry, so none of them resolves a fill TTL.
    *
-   * @param key the business key to load
-   * @param ctx the per-call read context carrying source, admission rule, and memoized TTLs
-   * @param <T> the expected value type
+   * @param key         the business key to load
+   * @param source      the loader supplying the value and admission verdict
+   * @param options     per-call read options
+   * @param declaredTtl the plan's static lifetime declaration, or {@code null} when it declares none
+   * @param <T>         the expected value type
    * @return the loaded or degraded value, or {@code null}
    */
-  private <T> @Nullable T loadAndCache(String key, ReadContext ctx) {
-    boolean uncommittedVisible = ctx.callerRunsLoader() && TransactionSupport.isReadWriteTransactionActive();
-    Supplier<VersionedValue> stampedReader = () -> stampedLoad(key, ctx);
+  private <T> @Nullable T loadAndCache(
+    String key,
+    CacheLoader<String, Object> source,
+    GetPolicy options,
+    @Nullable TtlDeclaration declaredTtl
+  ) {
+    boolean uncommittedVisible = options.callerRunsLoader() && TransactionSupport.isReadWriteTransactionActive();
+    Supplier<VersionedValue> stampedReader = () -> stampedLoad(key, source);
     LoaderOutcome<VersionedValue> outcome = uncommittedVisible
       ? singleFlight.loadIsolated(key, stampedReader, value -> {})
-      : singleFlight.load(key, stampedReader, ctx.callerRunsLoader(), value ->
-          commitRead(key, ctx.admits(key, value.value()), ctx, value)
+      : singleFlight.load(key, stampedReader, options.callerRunsLoader(), value ->
+          commitRead(key, source.isCacheable(key, value.value()), declaredTtl, value)
         );
-    return resolveLoaded(key, outcome, ctx.report());
+    return resolveLoaded(key, outcome, options.report());
   }
 
   /**
@@ -1255,27 +1273,25 @@ public class HotKeyCache {
    *
    * @param cacheKeys the missed business keys
    * @param loader    the caller's batch loader
-   * @param ctx       the call's read context (TTL memo, thread rule)
-   * @param report    whether reads feed worker reporting
+   * @param options   per-call read options
    * @param into      destination map receiving resolved non-null values
    * @param <T>       the value type
    */
   private <T> void fillBatch(
     List<String> cacheKeys,
     BatchCacheLoader<String, T> loader,
-    ReadContext ctx,
-    boolean report,
+    GetPolicy options,
     Map<String, T> into
   ) {
     Function<Set<String>, Map<String, VersionedValue>> stamped = stampedBatch(loader::loadBatch);
-    boolean uncommittedVisible = ctx.callerRunsLoader() && TransactionSupport.isReadWriteTransactionActive();
+    boolean uncommittedVisible = options.callerRunsLoader() && TransactionSupport.isReadWriteTransactionActive();
     BiPredicate<String, Object> admission = batchAdmission(loader);
     Map<String, LoaderOutcome<VersionedValue>> loaded = uncommittedVisible
       ? singleFlight.loadBatchIsolated(cacheKeys, stamped)
-      : singleFlight.loadBatch(cacheKeys, stamped, ctx.callerRunsLoader(), (key, value) ->
-          commitRead(key, admission.test(key, value.value()), ctx, value)
+      : singleFlight.loadBatch(cacheKeys, stamped, options.callerRunsLoader(), (key, value) ->
+          commitRead(key, admission.test(key, value.value()), null, value)
         );
-    mergeOutcomes(cacheKeys, loaded, report, into);
+    mergeOutcomes(cacheKeys, loaded, options.report(), into);
   }
 
   /**
@@ -1412,10 +1428,10 @@ public class HotKeyCache {
     throw new ZetaSuppressedException(key, reason);
   }
 
-  /** Allocates a pre-read stamp and loads one key from {@code ctx}. */
-  private @Nullable VersionedValue stampedLoad(String key, ReadContext ctx) {
+  /** Allocates a pre-read stamp and loads one key from {@code source}. */
+  private @Nullable VersionedValue stampedLoad(String key, CacheLoader<String, Object> source) {
     long stamp = nextStamp();
-    Object loaded = ctx.loadValue(key);
+    Object loaded = source.load(key);
     return loaded == null ? null : new VersionedValue(loaded, stamp);
   }
 
@@ -1762,28 +1778,44 @@ public class HotKeyCache {
   }
 
   /**
-   * Commits an admitted foreground read under the caller's lazily resolved TTLs and offers the
-   * applied entry to {@link #warmScheduler}.
+   * Commits an admitted foreground read under the entry's creation-time lifetime: the declaring
+   * plan's static TTL when it declared one (inheriting any {@code 0} side from the pattern
+   * contract), else the key's pattern TTL contract, else the live global defaults.
    *
-   * <p>Admission runs before TTL resolution so a declined value never evaluates SpEL TTL suppliers,
-   * and both deadlines resolve outside the L1 bin lock.
+   * <p>Admission runs before TTL resolution so a declined value never resolves a contract, and both
+   * deadlines resolve outside the L1 bin lock.
    *
-   * @param key       the business key
-   * @param cacheable the loader's admission verdict
-   * @param ctx       the read context supplying memoized lazy TTL overrides
-   * @param loaded    the loaded value paired with its pre-read stamp
+   * @param key         the business key
+   * @param cacheable   the loader's admission verdict
+   * @param declaredTtl the plan's optional static lifetime declaration
+   * @param loaded      the loaded value paired with its pre-read stamp
    */
-  private void commitRead(String key, boolean cacheable, ReadContext ctx, VersionedValue loaded) {
+  private void commitRead(String key, boolean cacheable, @Nullable TtlDeclaration declaredTtl, VersionedValue loaded) {
     if (!cacheable) {
       return;
     }
-    loadCacheEntry(
-      key,
-      ttlPolicy.resolveHardTtl(ctx.hardTtlMs()),
-      ttlPolicy.resolveSoftTtl(ctx.softTtlMs()),
-      loaded,
-      WarmSignal.READ
-    );
+    TtlContract fill = readFillTtl(key, declaredTtl);
+    loadCacheEntry(key, fill.hardTtlMs(), fill.softTtlMs(), loaded, WarmSignal.READ);
+  }
+
+  /**
+   * Resolves the lifetime a read-through fill creates its entry under: the declaring plan's static
+   * declaration first (inheriting any {@code 0} side from the key's pattern contract or live global
+   * defaults), else the pattern contract, else the live global defaults.
+   */
+  private TtlContract readFillTtl(String key, @Nullable TtlDeclaration declared) {
+    if (declared != null && declared.isComplete()) {
+      return new TtlContract(declared.hardTtlMs(), Math.max(0L, declared.softTtlMs()));
+    }
+    TtlContract base = patternTtl(key);
+    return declared == null ? base : declared.resolve(base);
+  }
+
+  private TtlContract patternTtl(String key) {
+    Function<String, TtlContract> resolver = patternTtlResolver;
+    return resolver != null
+      ? resolver.apply(key)
+      : new TtlContract(ttlPolicy.effectiveHardTtlMs(), ttlPolicy.effectiveSoftTtlMs());
   }
 
   /**

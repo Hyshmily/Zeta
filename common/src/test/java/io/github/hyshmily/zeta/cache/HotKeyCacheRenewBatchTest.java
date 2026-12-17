@@ -86,7 +86,8 @@ class HotKeyCacheRenewBatchTest {
       ),
       new AccessCounter(detector, null, scheduler, 50L, AccessCounter.DEFAULT_DETECTOR_INTERVAL_MS),
       new BroadcastBuffer(scheduler, null, 500, null),
-      new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS)
+      new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
+      null
     );
   }
 

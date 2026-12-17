@@ -34,7 +34,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
@@ -48,10 +47,11 @@ import org.springframework.aop.framework.AopProxyUtils;
  * The AOP {@link MethodInterceptor} backing {@link ZetaCached}, {@link ZetaPut}, and
  * {@link ZetaInvalidate}. {@link PlanResolver} compiles each method's plan once; on each
  * invocation this interceptor resolves the plan and key, then executes the corresponding operations
- * against the {@link Zeta} facade.
+ * against {@link HotKeyCache} and the {@link Zeta} facade.
  *
- * <p><b>The method body is the loader.</b> Reads delegate to {@link Zeta#get}, gaining soft-expiry
- * (stale-while-revalidate) and SingleFlight deduplication automatically. Exceptions thrown by the
+ * <p><b>The method body is the loader.</b> Reads delegate to {@link HotKeyCache#get}, gaining
+ * soft-expiry (stale-while-revalidate) and SingleFlight deduplication automatically. Exceptions
+ * thrown by the
  * method body propagate through the engine's failure path and are rethrown unchanged to the caller
  * (checked exceptions are wrapped internally and unwrapped on exit).
  *
@@ -85,7 +85,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   private static final AtomicInteger ACTIVE_BYPASSES = new AtomicInteger();
 
   private final Zeta zeta;
-  /** The L1 engine behind the loader-free fresh-hit fast path. */
+  /** The L1 engine serving annotated reads (fresh-hit probe and read-through). */
   private final HotKeyCache cache;
   private final PlanResolver resolver;
 
@@ -95,8 +95,8 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * <p>A fresh L1 hit is served by {@link HotKeyCache#getIfFresh(String, boolean)} before the
    * loader exists.
    *
-   * @param zeta     the cache facade executing all data verbs
-   * @param cache    the L1 engine for the fresh-hit fast path
+   * @param zeta     the cache facade executing write and invalidation verbs
+   * @param cache    the L1 engine serving annotated reads
    * @param resolver the plan resolver shared with the advisor
    */
   public ZetaCacheInterceptor(Zeta zeta, HotKeyCache cache, PlanResolver resolver) {
@@ -281,22 +281,22 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   }
 
   /**
-   * Executes a {@link CachePlan.Read} by delegating to {@link Zeta#get} with the method body
-   * wrapped in a {@link ReadLoader}.
+   * Executes a {@link CachePlan.Read} by delegating to the L1 engine with the method body wrapped
+   * in a {@link ReadLoader}.
    *
-   * <p>A fresh L1 hit is answered by {@link HotKeyCache#getIfFresh(String, boolean)} before the loader
-   * exists: the hit is the overwhelmingly common case, and a loader, its argument snapshot and its
-   * TTL suppliers are only worth building when the body can actually run. The probe records the
-   * access like {@code get} does, and answers {@code null} on a miss or a soft-expired entry, which
-   * then takes the full path below.
+   * <p>A fresh L1 hit is answered by {@link HotKeyCache#getIfFresh(String, boolean)} before the
+   * loader exists: the hit is the overwhelmingly common case, and a loader and its argument
+   * snapshot are only worth building when the body can actually run. The probe records the access
+   * like {@code get} does, and answers {@code null} on a miss or a soft-expired entry, which then
+   * takes the full path below.
    *
    * <p>Array arguments are snapshotted only when the signature can carry one and only when it can
    * change the answer: a rejected call, a key failure or an all-scalar signature never pays the
-   * copy. A plan with a soft window copies before {@code zeta.get}, because the retained loader may
+   * copy. A plan with a soft window copies before the read, because the retained loader may
    * refresh after the caller returns; a plan whose {@code softTtl = -1} disables every refresh
    * copies on a foreground miss instead. In both cases the condition and the key keep reading the
    * invocation's own arguments — one view for both — while the loader binds the snapshot, so a
-   * post-body {@code unless} or a lazy TTL cannot evaluate the array the body rewrites in place.
+   * post-body {@code unless} cannot evaluate the array the body rewrites in place.
    */
   private @Nullable Object read(
     MethodInvocation invocation,
@@ -315,14 +315,14 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       pre = preContext(plan, target, targetClass, args);
     }
     String key = plan.key().resolve(args, pre);
-    Object hit = cache.getIfFresh(key, plan.report());
+    Object hit = cache.getIfFresh(key, plan.policy().report());
     if (hit != null) {
       return plan.optional() ? Optional.of(hit) : hit;
     }
     Object[] view = plan.snapshotBeforeGet() ? ParameterBindings.snapshot(args) : args;
     ReadLoader loader = new ReadLoader(view, plan, targetClass, target, invocation, view == args ? pre : null);
     try {
-      Object value = zeta.get(key, loader, loader.readPolicy());
+      Object value = cache.get(key, loader, plan.policy(), plan.fillTtl());
       return plan.optional() ? Optional.ofNullable(value) : value;
     } catch (CheckedBodyFailure failure) {
       throw failure.original();
@@ -856,26 +856,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     }
 
     /**
-     * Returns the {@link GetPolicy} for this read: the prebuilt constant policy when both TTLs are
-     * context-free, or a policy backed by lazy TTL suppliers otherwise.
-     *
-     * @return the effective {@link GetPolicy}
-     */
-    GetPolicy readPolicy() {
-      GetPolicy prebuilt = plan.prebuiltPolicy();
-      if (prebuilt != null) {
-        return prebuilt;
-      }
-      return CachePlan.readPolicy(
-        ttlSupplier(plan.hardTtl()),
-        ttlSupplier(plan.softTtl()),
-        plan.softTtl().isDisabled(),
-        plan.stalePolicy(),
-        plan.report()
-      );
-    }
-
-    /**
      * Executes a foreground cache-miss load, resuming the invocation chain once on the calling
      * thread or falling back to reflective invocation on any other thread.
      *
@@ -889,7 +869,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       if (invocation != null && plan.snapshotOnMiss()) {
         // A hit never reaches this method, so a plan without a soft window pays the copy only when
         // the body can actually run. The copy still precedes proceed(): the body may rewrite the
-        // caller's array in place before a post-body unless or TTL reads it.
+        // caller's array in place before a post-body unless reads it.
         Object[] snapshot = ParameterBindings.snapshot(args);
         if (snapshot != args) {
           args = snapshot;
@@ -988,18 +968,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       MethodInvocation invocation = chain;
       chain = null;
       return invocation;
-    }
-
-    /**
-     * Returns a {@link LongSupplier} evaluating {@code ttl} on demand. A TTL that reads no
-     * invocation state is its own supplier, so no per-refresh context or lambda is allocated.
-     */
-    private LongSupplier ttlSupplier(CachePlan.Ttl ttl) {
-      LongSupplier supplier = ttl.staticSupplier();
-      if (supplier != null) {
-        return supplier;
-      }
-      return () -> ttl.evaluate(evaluationContext());
     }
 
     /**

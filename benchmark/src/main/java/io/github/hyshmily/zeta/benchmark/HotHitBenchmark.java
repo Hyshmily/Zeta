@@ -225,7 +225,16 @@ public class HotHitBenchmark {
     accessCounter = new AccessCounter(detector, reporter, scheduler, 50L, 500L);
     accessCounter.afterPropertiesSet();
     SingleFlight flight = new PassThroughFlight();
-    cachePlain = new HotKeyCache(caffeine, flight, entryLifecycle, refresher, accessCounter, broadcast, stampClock);
+    cachePlain = new HotKeyCache(
+      caffeine,
+      flight,
+      entryLifecycle,
+      refresher,
+      accessCounter,
+      broadcast,
+      stampClock,
+      null
+    );
 
     long farFuture = TimeSource.monotonicMillis() + 300_000;
     keys = new String[KEY_SPACE];

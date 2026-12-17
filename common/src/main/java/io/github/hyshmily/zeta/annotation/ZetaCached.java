@@ -92,7 +92,8 @@ import java.lang.annotation.Target;
  * {@code void}/{@code Void} return, an unparsable expression, an unknown SpEL
  * variable (when the method's parameter names are discoverable), an
  * out-of-range {@code #pN}/{@code #aN}, a digits-only TTL literal outside the
- * {@code long} range, a constant TTL expression that evaluates negative, or a pre-body
+ * {@code long} range, a constant TTL expression that evaluates negative, an invocation-dependent
+ * {@code hardTtl}/{@code softTtl} expression on a read, or a pre-body
  * {@code #result} fails startup, not the first
  * call. Every candidate method of the bean is checked on the first pointcut
  * question, including through a JDK proxy.</li>
@@ -116,10 +117,12 @@ import java.lang.annotation.Target;
  * <b>Warming is declared, never inferred.</b> A key expression has no pattern the layer could
  * derive on its own, so a method that should also be its family's background loader says so
  * explicitly with {@link #warmPattern()}; a method without one takes no part in prewarming or
- * renewal, and its triggers, static TTL and renewal window belong to
+ * renewal, and its triggers and renewal window belong to
  * {@link io.github.hyshmily.zeta.policy.ZetaWarmConfigurer} and {@code zeta.local.warm.overrides}.
- * The annotation's own {@link #hardTtl()}/{@link #softTtl()} apply to the entry a call creates; a
- * cold prewarm of the same key uses its pattern's lifetime.
+ * The annotation's own {@link #hardTtl()}/{@link #softTtl()} are a static lifetime declaration: they
+ * apply to the entry a call creates, and when the method declares {@code warmPattern} they are also
+ * registered as that pattern's TTL contract so prewarm, refresh and renewal share the same
+ * lifetime. Per-invocation TTL belongs to {@link ZetaPut}, not to a read.
  *
  * <p>
  * <b>{@code Optional} contracts.</b> A method returning {@code Optional<T>}
@@ -197,11 +200,18 @@ public @interface ZetaCached {
   String unless() default "";
 
   /**
-   * Hard TTL override: the absolute lifetime of the entry this method creates.
+   * Hard TTL declaration: the absolute lifetime of the entry this method creates.
+   *
+   * <p><b>Static only.</b> The declaration is resolved once at startup: a value that depends on
+   * the invocation (a parameter, {@code #root}, a Spring bean) is rejected when the bean is proxied,
+   * because a read never decides an entry's lifetime per call — use {@link ZetaPut} for a dynamic
+   * TTL. A method that declares {@code warmPattern} registers this lifetime as the pattern's TTL
+   * contract as well, so prewarm, refresh and renewal store under the same window.
    *
    * <p>Accepted forms (surrounding whitespace is trimmed):
    * <ul>
-   * <li>Empty/blank or {@code "0"}: inherits {@code zeta.local.hard-ttl-ms}.</li>
+   * <li>Empty/blank or {@code "0"}: inherits the key's pattern TTL contract, or {@code zeta.local.hard-ttl-ms}
+   * when no pattern declares one.</li>
    * <li>Human-readable durations: {@code "500ms"}, {@code "30s"}, {@code "5m"}, {@code "1h"},
    * {@code "7d"} (case-insensitive suffixes {@code ms}, {@code s}, {@code m}, {@code h}, {@code d})
    * and ISO-8601 durations ({@code "PT5M"}, {@code "P7D"} via {@link java.time.Duration#parse}).
@@ -215,39 +225,34 @@ public @interface ZetaCached {
    * startup.</li>
    * <li>{@code ${...}} placeholders (for example {@code "${app.cache.ttl:5m}"}): resolved to text
    * before literal/duration parsing and never compiled as SpEL.</li>
-   * <li>SpEL expressions (for example {@code "#vip ? '10m' : '5m'"} or
-   * {@code "T(java.time.Duration).ofMinutes(5)"}): compiled once; context-free expressions fold at
-   * resolution, while dynamic expressions evaluate lazily only when creating, renewing, or
-   * refreshing an entry (never on a plain hit). An expression may return a
-   * {@link java.time.Duration} (at least 1ms and fitting in {@code long} millis), a {@link Number}
-   * (exact integral milliseconds), or a {@link String} parsed under the same
-   * literal/keyword/duration rules. {@code #result} is not available here (the same reason as
-   * {@link #key()}).</li>
+   * <li>Context-free SpEL expressions (for example
+   * {@code "T(java.time.Duration).ofMinutes(5)"}): evaluated once at startup; an expression may
+   * return a {@link java.time.Duration} (at least 1ms and fitting in {@code long} millis), a
+   * {@link Number} (exact integral milliseconds), or a {@link String} parsed under the same
+   * literal/keyword/duration rules. Expressions that read invocation state are rejected at startup.</li>
    * </ul>
    *
-   * <p>This is the lifetime of the entry a <b>call</b> creates. A cold prewarm of the same key has
-   * no invocation to evaluate the expression in, so it stores under the pattern's static TTL.
-   *
-   * @return the hard TTL literal, duration, placeholder, or expression
+   * @return the hard TTL literal, duration, placeholder, or static expression
    */
   String hardTtl() default "";
 
   /**
-   * Soft TTL override — how long the entry is served without revalidation before a background
+   * Soft TTL declaration — how long the entry is served without revalidation before a background
    * refresh is armed.
    *
-   * <p>Supports the same forms and evaluation rules as {@link #hardTtl()}: human-readable
+   * <p>Supports the same static forms and evaluation rules as {@link #hardTtl()}: human-readable
    * durations ({@code "500ms"}, {@code "30s"}, {@code "5m"}, {@code "1h"}, {@code "7d"}), ISO-8601
-   * durations ({@code "PT5M"}), integer milliseconds, {@code ${...}} placeholders, and dynamic SpEL
-   * expressions returning {@link java.time.Duration}, {@link Number}, or a duration/keyword
-   * {@link String}.
+   * durations ({@code "PT5M"}), integer milliseconds, {@code ${...}} placeholders, and context-free
+   * SpEL expressions returning {@link java.time.Duration}, {@link Number}, or a duration/keyword
+   * {@link String}. Expressions that read invocation state are rejected at startup.
    *
    * <p>Keyword rules specific to {@code softTtl}: {@code "off"} (case-insensitive, {@code softTtl}
    * only) and {@code "-1"} disable the soft window outright (no warming path resurrects it),
-   * {@code ""} or {@code "0"} inherits {@code zeta.local.soft-ttl-ms}, positive durations extend up
-   * to {@code 2147483647000} ms, and {@code "permanent"} is rejected on {@code softTtl}.
+   * {@code ""} or {@code "0"} inherits the key's pattern TTL contract (or
+   * {@code zeta.local.soft-ttl-ms} when none declares one), positive durations extend up to
+   * {@code 2147483647000} ms, and {@code "permanent"} is rejected on {@code softTtl}.
    *
-   * @return the soft TTL literal, duration, placeholder, or expression
+   * @return the soft TTL literal, duration, placeholder, or static expression
    */
   String softTtl() default "";
 

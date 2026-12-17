@@ -51,46 +51,34 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public interface BackgroundRefresher {
   /**
-   * Triggers a soft-expire refresh: the value is replaced and only the soft window re-arms, so
-   * the caller's hard bound remains absolute. A refresh already in flight for the key dedups
-   * this request; a resident that is absent, hard-expired or newer than the load is left
-   * untouched. A failed or empty refresh closes the retry window at the existing hard deadline
-   * so every stale read does not re-hit the source.
+   * Triggers a soft-expire refresh: the value is replaced and only the soft window re-arms from the
+   * resident's own stored soft duration, so the caller's hard bound remains absolute. A refresh
+   * already in flight for the key dedups this request; a resident that is absent, hard-expired or
+   * newer than the load is left untouched. A failed or empty refresh closes the retry window at the
+   * existing hard deadline so every stale read does not re-hit the source.
    *
    * @param cacheKey  the key to refresh
    * @param reader    the loader; it must return a {@code VersionedValue} with a non-null value
    * @param admission the caller's {@code isCacheable} rule, applied to the loaded value
-   * @param softTtlMs the soft TTL to apply
    */
-  void triggerBackgroundRefresh(
-    String cacheKey,
-    Supplier<VersionedValue> reader,
-    Predicate<Object> admission,
-    long softTtlMs
-  );
+  void triggerBackgroundRefresh(String cacheKey, Supplier<VersionedValue> reader, Predicate<Object> admission);
 
   /**
    * Triggers a batched soft-expire refresh: keys are grouped by circuit-breaker shard and refreshed
    * in one source call per shard while keeping per-key ticket deduplication, write supersession and
    * soft-to-hard upgrade semantics intact.
    *
-   * @param softTtls    map from business key to resolved soft TTL in milliseconds
+   * @param cacheKeys   the business keys to refresh
    * @param batchReader source call invoked once per shard with an unmodifiable set of reserved keys
    * @param admission   per-key {@code isCacheable} rule applied before L1 writes
    */
   default void triggerBackgroundRefreshBatch(
-    Map<String, Long> softTtls,
+    Set<String> cacheKeys,
     Function<Set<String>, Map<String, VersionedValue>> batchReader,
     BiPredicate<String, Object> admission
   ) {
-    for (Map.Entry<String, Long> entry : softTtls.entrySet()) {
-      String key = entry.getKey();
-      triggerBackgroundRefresh(
-        key,
-        singleKeyReader(key, batchReader),
-        value -> admission.test(key, value),
-        entry.getValue()
-      );
+    for (String key : cacheKeys) {
+      triggerBackgroundRefresh(key, singleKeyReader(key, batchReader), value -> admission.test(key, value));
     }
   }
 
@@ -176,10 +164,9 @@ public interface BackgroundRefresher {
   /**
    * Whether a soft refresh or hard renewal currently holds the key's single in-flight ticket.
    *
-   * <p>A read path must ask this before building a read context for a soft-expired entry: while a
-   * refresh is in flight, a second trigger is refused by the ticket table anyway, so constructing
-   * the loader, the {@code ReadContext} and the TTL expression only to drop them is pure waste on
-   * the hottest possible window.
+   * <p>A read path must ask this before building a loader for a soft-expired entry: while a refresh
+   * is in flight, a second trigger is refused by the ticket table anyway, so constructing the loader
+   * only to drop it is pure waste on the hottest possible window.
    *
    * @param cacheKey the business key
    * @return whether the key has a refresh in flight

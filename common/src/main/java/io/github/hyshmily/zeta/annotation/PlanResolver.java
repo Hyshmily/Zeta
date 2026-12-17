@@ -17,7 +17,7 @@ package io.github.hyshmily.zeta.annotation;
 
 import io.github.hyshmily.zeta.annotation.support.*;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
@@ -1388,25 +1388,15 @@ public final class PlanResolver {
     }
 
     /**
-     * Returns whether both TTLs evaluate without a per-invocation context, so a read policy can
-     * prebuild its lazy suppliers rather than allocating a context-bound supplier per miss.
+     * Returns whether both TTLs are static with respect to the invocation: a literal, keyword,
+     * placeholder, constant expression, or a context-free expression that can be evaluated once at
+     * startup. A read declaration must be static; an invocation-dependent expression belongs to
+     * {@code @ZetaPut}.
      *
-     * @return {@code true} if neither TTL reads invocation state
+     * @return {@code true} if neither TTL reads invocation state or a Spring bean
      */
-    boolean bothContextFree() {
-      return !hard.needsContext() && !soft.needsContext();
-    }
-
-    /**
-     * Builds the precomputed {@link GetPolicy} for context-free read TTLs. The suppliers stay lazy:
-     * a dynamic expression is re-evaluated on each miss that actually creates an entry.
-     *
-     * @param stalePolicy the declared stale-entry policy
-     * @param report      whether reads feed the Worker detection plane
-     * @return the prebuilt read policy
-     */
-    GetPolicy readPolicy(StalePolicy stalePolicy, boolean report) {
-      return CachePlan.readPolicy(hard, soft, soft.isDisabled(), stalePolicy, report);
+    boolean bothStatic() {
+      return !hard.dependsOnInvocation() && !soft.dependsOnInvocation();
     }
 
     /**
@@ -1522,17 +1512,33 @@ public final class PlanResolver {
         }
       }
       TtlPair ttls = ttls(read.hardTtl(), read.softTtl(), false);
+      if (!ttls.bothStatic()) {
+        throw new IllegalStateException(
+          "@ZetaCached on " +
+            specific +
+            " declares a hardTtl/softTtl expression that depends on invocation state; a read-entry lifetime must be static (a literal, duration, placeholder, or context-free expression) — write the entry through @ZetaPut for a per-invocation TTL"
+        );
+      }
+      long hardTtlMs;
+      long softTtlMs;
+      try {
+        hardTtlMs = ttls.hard().evaluate(null);
+        softTtlMs = ttls.soft().evaluate(null);
+      } catch (RuntimeException failure) {
+        throw new IllegalStateException(
+          "@ZetaCached on " + specific + " has a hardTtl/softTtl expression that cannot be evaluated at startup",
+          failure
+        );
+      }
       CachePlan.Read plan = CachePlan.Read.of(
         specific,
         bindings,
         key(read.key(), false),
         compiled(read.condition(), "condition", false),
         compiled(read.unless(), "unless", true),
-        ttls.hard(),
-        ttls.soft(),
+        TtlDeclaration.ofDeclared(hardTtlMs, softTtlMs),
         read.stalePolicy(),
         read.report(),
-        ttls.bothContextFree() ? ttls.readPolicy(read.stalePolicy(), read.report()) : null,
         optional
       );
       if (warmPattern != null) {

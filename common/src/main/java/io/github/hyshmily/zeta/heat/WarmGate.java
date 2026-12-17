@@ -17,13 +17,11 @@ package io.github.hyshmily.zeta.heat;
 
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.ResolvedKeyPolicy;
 import io.github.hyshmily.zeta.util.Internal;
-import java.time.Duration;
 import java.util.concurrent.CompletionStage;
 import org.jspecify.annotations.Nullable;
 
@@ -80,7 +78,7 @@ public final class WarmGate {
 
   /**
    * Admits and submits a cold prewarm through a caller-supplied loader under the key's resolved
-   * TTL contract.
+   * TTL contract (its pattern declaration or the global default).
    *
    * @param key      the validated business key to warm
    * @param loader   the validated caller loader
@@ -91,63 +89,6 @@ public final class WarmGate {
   public static CompletionStage<WarmOutcome> prewarm(
     String key,
     CacheLoader<String, ?> loader,
-    KeyPolicyRegistry policies,
-    HotKeyCache cache
-  ) {
-    return prewarmWith(key, loader, null, policies, cache);
-  }
-
-  /**
-   * Admits and submits a cold prewarm through a caller-supplied loader with an explicit hard
-   * lifetime, inheriting the global soft-refresh window. The duration is validated before any
-   * switch or residency check so invalid arguments fail consistently regardless of runtime state.
-   *
-   * @param key      the validated business key to warm
-   * @param loader   the validated caller loader
-   * @param hardTtl  the hard lifetime (at least 1 millisecond)
-   * @param policies the key policy registry
-   * @param cache    the L1 engine
-   * @return a stage carrying the terminal outcome
-   */
-  public static CompletionStage<WarmOutcome> prewarm(
-    String key,
-    CacheLoader<String, ?> loader,
-    Duration hardTtl,
-    KeyPolicyRegistry policies,
-    HotKeyCache cache
-  ) {
-    TtlContract ttl = policies.resolveDeclaredTtl(TtlPolicy.requireDurationMs(hardTtl, "hardTtl"), 0L);
-    return prewarmWith(key, loader, ttl, policies, cache);
-  }
-
-  /**
-   * Admits and submits a cold prewarm through a caller-supplied loader under explicit durations.
-   * Both durations are validated before any switch or residency check so invalid arguments fail
-   * consistently regardless of runtime state.
-   *
-   * @param key      the validated business key to warm
-   * @param loader   the validated caller loader
-   * @param hardTtl  the hard lifetime (at least 1 millisecond)
-   * @param softTtl  the soft window, or {@code null} to disable it
-   * @param policies the key policy registry
-   * @param cache    the L1 engine
-   * @return a stage carrying the terminal outcome
-   */
-  public static CompletionStage<WarmOutcome> prewarm(
-    String key,
-    CacheLoader<String, ?> loader,
-    Duration hardTtl,
-    @Nullable Duration softTtl,
-    KeyPolicyRegistry policies,
-    HotKeyCache cache
-  ) {
-    return prewarmWith(key, loader, TtlContract.of(hardTtl, softTtl), policies, cache);
-  }
-
-  private static CompletionStage<WarmOutcome> prewarmWith(
-    String key,
-    CacheLoader<String, ?> loader,
-    @Nullable TtlContract explicitTtl,
     KeyPolicyRegistry policies,
     HotKeyCache cache
   ) {
@@ -157,7 +98,7 @@ public final class WarmGate {
     if (cache.hasLiveEntry(key)) {
       return WarmOutcome.ALREADY_RESIDENT.stage();
     }
-    TtlContract ttl = explicitTtl != null ? explicitTtl : policies.resolveTtl(key);
+    TtlContract ttl = policies.resolveTtl(key);
     return cache.warmAsync(key, erase(loader), ttl.hardTtlMs(), ttl.softTtlMs());
   }
 

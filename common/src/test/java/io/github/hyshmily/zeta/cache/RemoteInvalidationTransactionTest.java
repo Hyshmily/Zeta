@@ -57,7 +57,8 @@ class RemoteInvalidationTransactionTest {
       mock(BackgroundRefresher.class),
       mock(AccessCounter.class),
       broadcastBuffer,
-      new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS)
+      new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
+      null
     );
   }
 

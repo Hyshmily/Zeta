@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.annotation;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.support.*;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
@@ -33,7 +34,6 @@ import java.math.BigInteger;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
 import java.util.*;
-import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
@@ -77,6 +77,9 @@ sealed interface CachePlan {
   /**
    * {@code @ZetaCached}. {@code optional} is the one per-call decision resolved at plan time;
    * whether an {@code unless} is declared is a direct field query on the guard itself.
+   *
+   * <p>{@code fillTtl} is the plan's static lifetime declaration (null when both attributes inherit)
+   * and {@code policy} the prebuilt constant read options; neither is evaluated per call.
    */
   record Read(
     Method specific,
@@ -84,11 +87,8 @@ sealed interface CachePlan {
     Key key,
     CompiledExpression condition,
     CompiledExpression unless,
-    Ttl hardTtl,
-    Ttl softTtl,
-    StalePolicy stalePolicy,
-    boolean report,
-    @Nullable GetPolicy prebuiltPolicy,
+    @Nullable TtlDeclaration fillTtl,
+    GetPolicy policy,
     boolean needsRoot,
     boolean snapshotBeforeGet,
     boolean snapshotOnMiss,
@@ -98,11 +98,10 @@ sealed interface CachePlan {
      * Builds a read plan and settles its argument-snapshot policy.
      *
      * <p>A soft window may hand the retained loader to a background refresh after the caller
-     * returns, so array arguments must be copied before {@code zeta.get} when a soft window can be
-     * armed. A constant {@code softTtl = -1} guarantees no refresh, so the copy can wait until a
-     * foreground miss and be skipped entirely on a hit. On a miss it still precedes the body: only
-     * then can a post-body {@code unless} or dynamic hard TTL read the pre-body array after the body
-     * mutated it in place.
+     * returns, so array arguments must be copied before the read when a soft window can be armed. A
+     * constant {@code softTtl = -1} guarantees no refresh, so the copy can wait until a foreground
+     * miss and be skipped entirely on a hit. On a miss it still precedes the body: only then can a
+     * post-body {@code unless} read the pre-body array after the body mutated it in place.
      *
      * <p>A declared {@code REVALIDATE} on a method whose soft window is a constant {@code -1}
      * cannot be honored: there is no window to be stale against, so the plan refuses it here rather
@@ -114,15 +113,13 @@ sealed interface CachePlan {
       Key key,
       CompiledExpression condition,
       CompiledExpression unless,
-      Ttl hardTtl,
-      Ttl softTtl,
+      @Nullable TtlDeclaration fillTtl,
       StalePolicy stalePolicy,
       boolean report,
-      @Nullable GetPolicy prebuiltPolicy,
       boolean optional
     ) {
-      boolean needsRoot = anyReferencesRoot(key, condition, unless, hardTtl, softTtl);
-      boolean softDisabled = softTtl.isDisabled();
+      boolean needsRoot = anyReferencesRoot(key, condition, unless);
+      boolean softDisabled = fillTtl != null && fillTtl.isSoftDisabled();
       if (softDisabled && stalePolicy == StalePolicy.REVALIDATE) {
         throw new IllegalStateException(
           "@ZetaCached on " +
@@ -132,19 +129,15 @@ sealed interface CachePlan {
       }
       boolean mayArray = bindings.mayContainArray();
       boolean snapshotBeforeGet = mayArray && !softDisabled;
-      boolean snapshotOnMiss =
-        mayArray && softDisabled && (unless.referencesInvocationContext() || hardTtl.needsContext());
+      boolean snapshotOnMiss = mayArray && softDisabled && unless.referencesInvocationContext();
       return new Read(
         specific,
         bindings,
         key,
         condition,
         unless,
-        hardTtl,
-        softTtl,
-        stalePolicy,
-        report,
-        prebuiltPolicy,
+        fillTtl,
+        readPolicy(softDisabled, stalePolicy, report),
         needsRoot,
         snapshotBeforeGet,
         snapshotOnMiss,
@@ -673,6 +666,10 @@ sealed interface CachePlan {
     return new IllegalStateException(role + " '" + expression.raw() + "' resolved to null for " + method);
   }
 
+  private static boolean anyReferencesRoot(Key key, CompiledExpression condition, CompiledExpression unless) {
+    return condition.referencesRoot() || key.referencesRoot() || unless.referencesRoot();
+  }
+
   private static boolean anyReferencesRoot(
     Key key,
     CompiledExpression condition,
@@ -680,13 +677,7 @@ sealed interface CachePlan {
     Ttl hardTtl,
     Ttl softTtl
   ) {
-    return (
-      condition.referencesRoot() ||
-      key.referencesRoot() ||
-      unless.referencesRoot() ||
-      hardTtl.referencesRoot() ||
-      softTtl.referencesRoot()
-    );
+    return (anyReferencesRoot(key, condition, unless) || hardTtl.referencesRoot() || softTtl.referencesRoot());
   }
 
   /**
@@ -701,21 +692,13 @@ sealed interface CachePlan {
    * A caller-declared {@code REVALIDATE} on a disabled window is refused when the plan is built
    * ({@link Read#of}), so this method never has to arbitrate it.
    *
-   * @param hardTtlMs     the hard TTL supplier
-   * @param softTtlMs     the soft TTL supplier
-   * @param softDisabled  whether the declaration disables the soft window outright
-   * @param stalePolicy   the declared stale-entry policy
-   * @param report        whether reads feed the Worker detection plane
+   * @param softDisabled whether the declaration disables the soft window outright
+   * @param stalePolicy  the declared stale-entry policy
+   * @param report       whether reads feed the Worker detection plane
    * @return the read policy
    */
-  static GetPolicy readPolicy(
-    LongSupplier hardTtlMs,
-    LongSupplier softTtlMs,
-    boolean softDisabled,
-    StalePolicy stalePolicy,
-    boolean report
-  ) {
-    return new GetPolicy(hardTtlMs, softTtlMs, softDisabled ? StalePolicy.RETURN : stalePolicy, report, true);
+  static GetPolicy readPolicy(boolean softDisabled, StalePolicy stalePolicy, boolean report) {
+    return new GetPolicy(softDisabled ? StalePolicy.RETURN : stalePolicy, report, true);
   }
 
   /**
@@ -877,7 +860,7 @@ sealed interface CachePlan {
    * a soft TTL. Non-positive or overflowing duration literals fail with
    * {@link IllegalArgumentException}.
    */
-  final class Ttl implements LongSupplier {
+  final class Ttl {
 
     /** The disable sentinel: a soft window is skipped where allowed, otherwise refused. */
     static final long DISABLE = -1L;
@@ -935,25 +918,12 @@ sealed interface CachePlan {
     }
 
     /**
-     * Whether this TTL is the constant {@link #DISABLE} sentinel. A dynamic expression may still
-     * evaluate to it, so only a folded constant answers {@code true}.
+     * Whether this TTL can only be evaluated with per-invocation state (a parameter, {@code #root},
+     * {@code #result} or a Spring bean), so it is a write-time expression and illegal on a read
+     * declaration.
      */
-    boolean isDisabled() {
-      return expression == null && millis == DISABLE;
-    }
-
-    /**
-     * This TTL as a supplier evaluated without a per-invocation context, or {@code null} when the
-     * expression reads invocation state.
-     */
-    @Nullable
-    LongSupplier staticSupplier() {
-      return needsContext() ? null : this;
-    }
-
-    @Override
-    public long getAsLong() {
-      return evaluate(null);
+    boolean dependsOnInvocation() {
+      return expression != null && (expression.needsContext() || expression.referencesBean());
     }
 
     /**

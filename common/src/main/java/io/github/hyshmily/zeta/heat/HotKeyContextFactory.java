@@ -26,7 +26,6 @@ import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.scheduler.WarmSignal;
 import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.util.Internal;
-import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
 import org.jspecify.annotations.Nullable;
@@ -213,33 +212,6 @@ record DefaultContext(
   public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader) {
     Objects.requireNonNull(loader, "loader");
     return WarmGate.prewarm(key(), loader, policies, cache);
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>{@code hardTtl} is validated before the load is submitted, via {@link WarmGate}; the soft
-   * window inherits {@code zeta.local.soft-ttl-ms}.
-   */
-  @Override
-  public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader, Duration hardTtl) {
-    Objects.requireNonNull(loader, "loader");
-    return WarmGate.prewarm(key(), loader, hardTtl, policies, cache);
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Both durations are validated before the load is submitted, via {@link WarmGate}.
-   */
-  @Override
-  public CompletionStage<WarmOutcome> prewarm(
-    CacheLoader<String, ?> loader,
-    Duration hardTtl,
-    @Nullable Duration softTtl
-  ) {
-    Objects.requireNonNull(loader, "loader");
-    return WarmGate.prewarm(key(), loader, hardTtl, softTtl, policies, cache);
   }
 
   /**

@@ -672,6 +672,7 @@ public class ZetaAutoConfiguration {
    * @param accessCounter       the shared read-path counter (never {@code null})
    * @param broadcastBuffer     the sync-plane send outlet (never {@code null})
    * @param stampClock          the node-local data-stamp clock (never {@code null})
+   * @param policies            the key policy registry resolving pattern TTL contracts (never {@code null})
    * @return a new HotKeyCache instance with node-local stamping
    */
   @Bean
@@ -684,7 +685,8 @@ public class ZetaAutoConfiguration {
     BackgroundRefresher backgroundRefresher,
     AccessCounter accessCounter,
     BroadcastBuffer broadcastBuffer,
-    StampClock stampClock
+    StampClock stampClock,
+    KeyPolicyRegistry policies
   ) {
     return new HotKeyCache(
       hotLocalCache,
@@ -693,7 +695,8 @@ public class ZetaAutoConfiguration {
       backgroundRefresher,
       accessCounter,
       broadcastBuffer,
-      stampClock
+      stampClock,
+      policies::resolveTtl
     );
   }
 

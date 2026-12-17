@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import java.lang.reflect.Method;
@@ -115,6 +116,28 @@ class AnnotatedWarmLoaderTest {
     assertThat(loader.load("home_banner")).isEqualTo("banner-v1");
     assertThat(loader.load("home_banner:2")).as("a longer key is not this pattern's").isNull();
     assertThat(target.calls).hasValue(1);
+  }
+
+  static class StaticTtlWarmService {
+
+    @ZetaCached(key = "'users:' + #p0", warmPattern = "users:*", hardTtl = "5m", softTtl = "30s")
+    public String load(Long id) {
+      return "v-" + id;
+    }
+  }
+
+  @Test
+  @DisplayName("a warmPattern method registers its static annotation TTL as the pattern's contract")
+  void warmPatternRegistersTheStaticAnnotationTtl() throws Exception {
+    StaticTtlWarmService target = new StaticTtlWarmService();
+    PlanResolver resolver = resolver();
+    Method read = method(StaticTtlWarmService.class, "load", Long.class);
+    assertThat(resolver.matches(read, StaticTtlWarmService.class)).isTrue();
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
+    new AnnotatedWarmLoader(new StaticListableBeanFactory(Map.of("target", target)), resolver, policies).bindAll();
+    policies.validateAndFreeze();
+
+    assertThat(policies.resolveTtl("users:7")).isEqualTo(new TtlContract(300_000L, 30_000L));
   }
 
   static class AppendingService {

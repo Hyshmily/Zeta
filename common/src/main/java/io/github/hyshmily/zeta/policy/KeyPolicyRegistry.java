@@ -246,31 +246,33 @@ public final class KeyPolicyRegistry {
       return;
     }
     List<KeyPattern> patterns = declaredPatterns(true);
-    Map<KeyPattern, ResolvedKeyPolicy> byPattern = computeAll(patterns);
+    Map<KeyPattern, FrozenEntry> byPattern = computeAll(patterns);
 
     ResolvedKeyPolicy defaultPolicy = defaultPolicyOf();
     validateActivePolicy(null, defaultPolicy);
+    FrozenEntry defaultEntry = new FrozenEntry(defaultPolicy, false);
     boolean activeKeepWarm = isKeepWarmActive(defaultPolicy);
     boolean activeLocalPrewarm = isLocalPrewarmActive(defaultPolicy);
 
     List<KeyPattern> prefixes = new ArrayList<>();
-    Map<String, ResolvedKeyPolicy> exactPolicies = new LinkedHashMap<>();
+    Map<String, FrozenEntry> exactPolicies = new LinkedHashMap<>();
     for (KeyPattern pattern : patterns) {
-      ResolvedKeyPolicy policy = Objects.requireNonNull(byPattern.get(pattern));
+      FrozenEntry entry = Objects.requireNonNull(byPattern.get(pattern));
+      ResolvedKeyPolicy policy = entry.policy();
       validateActivePolicy(pattern, policy);
       activeKeepWarm |= isKeepWarmActive(policy);
       activeLocalPrewarm |= isLocalPrewarmActive(policy);
       if (pattern.prefix()) {
         prefixes.add(pattern);
       } else {
-        exactPolicies.put(pattern.literal(), policy);
+        exactPolicies.put(pattern.literal(), entry);
       }
     }
     // Longest first: patterns is ascending by literal length, so reading prefixes in reverse order
     // makes the runtime scan stop at the most specific match on its first hit.
     int prefixCount = prefixes.size();
     String[] literals = new String[prefixCount];
-    ResolvedKeyPolicy[] prefixPolicies = new ResolvedKeyPolicy[prefixCount];
+    FrozenEntry[] prefixPolicies = new FrozenEntry[prefixCount];
     for (int i = 0; i < prefixCount; i++) {
       KeyPattern pattern = prefixes.get(prefixCount - 1 - i);
       literals[i] = pattern.literal();
@@ -282,7 +284,7 @@ public final class KeyPolicyRegistry {
       literals,
       prefixPolicies,
       Map.copyOf(byPattern),
-      defaultPolicy,
+      defaultEntry,
       activeKeepWarm,
       activeLocalPrewarm
     );
@@ -362,13 +364,13 @@ public final class KeyPolicyRegistry {
    * @param patterns the declared patterns in ascending literal length
    * @return the merged policy per pattern
    */
-  private Map<KeyPattern, ResolvedKeyPolicy> computeAll(List<KeyPattern> patterns) {
-    Map<KeyPattern, ResolvedKeyPolicy> computed = new LinkedHashMap<>(CollectionSizing.capacity(patterns.size()));
+  private Map<KeyPattern, FrozenEntry> computeAll(List<KeyPattern> patterns) {
+    Map<KeyPattern, FrozenEntry> computed = new LinkedHashMap<>(CollectionSizing.capacity(patterns.size()));
     List<KeyPattern> computedPrefixes = new ArrayList<>();
     for (KeyPattern pattern : patterns) {
-      ResolvedKeyPolicy parent = nearestParent(pattern, computedPrefixes, computed);
+      FrozenEntry parent = nearestParent(pattern, computedPrefixes, computed);
       Declared merged = merge(ownDeclaration(pattern), parent);
-      computed.put(pattern, resolved(merged));
+      computed.put(pattern, new FrozenEntry(resolved(merged), merged.ttl() != null));
       if (pattern.prefix()) {
         computedPrefixes.add(pattern);
       }
@@ -380,10 +382,10 @@ public final class KeyPolicyRegistry {
    * The nearest wider prefix among the prefixes already computed: walking ascending-length order in
    * reverse hits the strictly longest parent prefix first.
    */
-  private static @Nullable ResolvedKeyPolicy nearestParent(
+  private static @Nullable FrozenEntry nearestParent(
     KeyPattern pattern,
     List<KeyPattern> computedPrefixes,
-    Map<KeyPattern, ResolvedKeyPolicy> computed
+    Map<KeyPattern, FrozenEntry> computed
   ) {
     for (int i = computedPrefixes.size() - 1; i >= 0; i--) {
       KeyPattern candidate = computedPrefixes.get(i);
@@ -396,19 +398,23 @@ public final class KeyPolicyRegistry {
 
   /**
    * Folds this pattern's own declaration over its parent's answer. The own value wins where it is
-   * declared; everything else — including the source attribution — is inherited unchanged.
+   * declared; everything else — including the source attribution — is inherited unchanged. A parent
+   * that carried no TTL declaration leaves {@code ttl} undeclared so live global TTL updates still
+   * reach the child.
    */
-  private static Declared merge(Declared own, @Nullable ResolvedKeyPolicy parent) {
+  private static Declared merge(Declared own, @Nullable FrozenEntry parent) {
     if (parent == null) {
       return own;
     }
+    ResolvedKeyPolicy base = parent.policy();
+    TtlContract inheritedTtl = parent.ttlDeclared() ? base.ttl() : null;
     return new Declared(
-      own.prewarm() != null ? own.prewarm() : parent.prewarm(),
-      own.prewarmSource() != null ? own.prewarmSource() : parent.prewarmSource(),
-      own.keepWarm() != null ? own.keepWarm() : parent.keepWarm(),
-      own.keepWarmSource() != null ? own.keepWarmSource() : parent.keepWarmSource(),
-      own.loader() != null ? own.loader() : parent.loader(),
-      own.ttl() != null ? own.ttl() : parent.ttl()
+      own.prewarm() != null ? own.prewarm() : base.prewarm(),
+      own.prewarmSource() != null ? own.prewarmSource() : base.prewarmSource(),
+      own.keepWarm() != null ? own.keepWarm() : base.keepWarm(),
+      own.keepWarmSource() != null ? own.keepWarmSource() : base.keepWarmSource(),
+      own.loader() != null ? own.loader() : base.loader(),
+      own.ttl() != null ? own.ttl() : inheritedTtl
     );
   }
 
@@ -570,13 +576,15 @@ public final class KeyPolicyRegistry {
    */
   public ResolvedKeyPolicy resolve(String cacheKey) {
     FrozenSnapshot snapshot = frozen;
-    return snapshot != null ? snapshot.resolve(cacheKey) : resolveUnfrozen(cacheKey);
+    return snapshot != null
+      ? livePolicy(snapshot.resolveEntry(cacheKey), snapshot.defaultTtl())
+      : resolveUnfrozen(cacheKey);
   }
 
   private ResolvedKeyPolicy resolveUnfrozen(String cacheKey) {
     List<KeyPattern> patterns = declaredPatterns(false);
     KeyPattern matched = bestPattern(patterns, cacheKey);
-    return matched != null ? Objects.requireNonNull(computeAll(patterns).get(matched)) : defaultPolicyOf();
+    return matched != null ? Objects.requireNonNull(computeAll(patterns).get(matched)).policy() : defaultPolicyOf();
   }
 
   /**
@@ -608,7 +616,7 @@ public final class KeyPolicyRegistry {
    */
   public ResolvedKeyPolicy defaultPolicy() {
     FrozenSnapshot snapshot = frozen;
-    return snapshot == null ? defaultPolicyOf() : snapshot.defaultPolicy();
+    return snapshot == null ? defaultPolicyOf() : livePolicy(snapshot.defaultEntry(), snapshot.defaultTtl());
   }
 
   /**
@@ -633,11 +641,11 @@ public final class KeyPolicyRegistry {
   public ResolvedKeyPolicy resolvePattern(KeyPattern pattern) {
     FrozenSnapshot snapshot = frozen;
     if (snapshot != null) {
-      ResolvedKeyPolicy declared = snapshot.byPattern().get(pattern);
-      return declared != null ? declared : snapshot.defaultPolicy();
+      FrozenEntry declared = snapshot.byPattern().get(pattern);
+      return livePolicy(declared != null ? declared : snapshot.defaultEntry(), snapshot.defaultTtl());
     }
-    ResolvedKeyPolicy declared = computeAll(declaredPatterns(false)).get(pattern);
-    return declared != null ? declared : defaultPolicyOf();
+    FrozenEntry declared = computeAll(declaredPatterns(false)).get(pattern);
+    return declared != null ? declared.policy() : defaultPolicyOf();
   }
 
   /**
@@ -656,7 +664,8 @@ public final class KeyPolicyRegistry {
       // Nothing can answer yes: no exact lookup, no prefix scan for the caller's key.
       return null;
     }
-    ResolvedKeyPolicy policy = snapshot != null ? snapshot.resolve(cacheKey) : resolveUnfrozen(cacheKey);
+    ResolvedKeyPolicy policy =
+      snapshot != null ? livePolicy(snapshot.resolveEntry(cacheKey), snapshot.defaultTtl()) : resolveUnfrozen(cacheKey);
     return isKeepWarmActive(policy) ? policy : null;
   }
 
@@ -667,7 +676,35 @@ public final class KeyPolicyRegistry {
    * @return the resolved TTL contract
    */
   public TtlContract resolveTtl(String cacheKey) {
-    return resolve(cacheKey).ttl();
+    FrozenSnapshot snapshot = frozen;
+    return snapshot != null
+      ? liveTtl(snapshot.resolveEntry(cacheKey), snapshot.defaultTtl())
+      : resolveUnfrozen(cacheKey).ttl();
+  }
+
+  private boolean matchesLiveDefault(TtlContract frozenDefault) {
+    return (
+      frozenDefault.hardTtlMs() == properties.getHardTtlMs() && frozenDefault.softTtlMs() == properties.getSoftTtlMs()
+    );
+  }
+
+  private ResolvedKeyPolicy livePolicy(FrozenEntry entry, TtlContract frozenDefault) {
+    if (entry.ttlDeclared() || matchesLiveDefault(frozenDefault)) {
+      return entry.policy();
+    }
+    ResolvedKeyPolicy base = entry.policy();
+    return new ResolvedKeyPolicy(
+      defaultTtlContract(),
+      base.prewarm(),
+      base.prewarmSource(),
+      base.keepWarm(),
+      base.keepWarmSource(),
+      base.loader()
+    );
+  }
+
+  private TtlContract liveTtl(FrozenEntry entry, TtlContract frozenDefault) {
+    return entry.ttlDeclared() || matchesLiveDefault(frozenDefault) ? entry.policy().ttl() : defaultTtlContract();
   }
 
   /**
@@ -783,26 +820,37 @@ public final class KeyPolicyRegistry {
   }
 
   /**
+   * One frozen pattern policy paired with whether its TTL came from a programmatic declaration (on
+   * itself or an ancestor) rather than the startup global default, so live global TTL updates take
+   * effect on undeclared patterns without rebuilding the snapshot.
+   */
+  private record FrozenEntry(ResolvedKeyPolicy policy, boolean ttlDeclared) {}
+
+  /**
    * The one immutable state a frozen registry publishes: an exact index, prefixes longest-first for
    * one-scan longest-prefix matching, every declaration for {@code resolvePattern}, the global
    * default and the scheduler aggregates.
    */
   private record FrozenSnapshot(
-    Map<String, ResolvedKeyPolicy> exactPolicies,
+    Map<String, FrozenEntry> exactPolicies,
     String[] prefixesDesc,
-    ResolvedKeyPolicy[] prefixPolicies,
-    Map<KeyPattern, ResolvedKeyPolicy> byPattern,
-    ResolvedKeyPolicy defaultPolicy,
+    FrozenEntry[] prefixPolicies,
+    Map<KeyPattern, FrozenEntry> byPattern,
+    FrozenEntry defaultEntry,
     boolean activeKeepWarm,
     boolean activeLocalPrewarm
   ) {
-    ResolvedKeyPolicy resolve(String cacheKey) {
-      ResolvedKeyPolicy exact = exactPolicies.get(cacheKey);
+    TtlContract defaultTtl() {
+      return defaultEntry.policy().ttl();
+    }
+
+    FrozenEntry resolveEntry(String cacheKey) {
+      FrozenEntry exact = exactPolicies.get(cacheKey);
       if (exact != null) {
         return exact;
       }
       int prefix = longestPrefixIndex(cacheKey);
-      return prefix < 0 ? defaultPolicy : prefixPolicies[prefix];
+      return prefix < 0 ? defaultEntry : prefixPolicies[prefix];
     }
 
     /** The shard: the exact key, else the longest matching prefix's literal, else the default. */

@@ -31,6 +31,7 @@ import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.*;
 import java.io.IOException;
@@ -47,7 +48,6 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongSupplier;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
@@ -87,6 +87,7 @@ class ZetaCacheInterceptorTest {
   private String lastKey;
   private CacheLoader<String, Object> lastLoader;
   private GetPolicy lastOptions;
+  private TtlDeclaration lastDeclaredTtl;
 
   /** Simulated L1 state: {@code hit} serves {@code hitValue} without running the loader. */
   private boolean hit;
@@ -104,10 +105,11 @@ class ZetaCacheInterceptorTest {
     cache = mock(HotKeyCache.class);
     resolver = new PlanResolver(null);
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       lastKey = invocation.getArgument(0);
       lastLoader = invocation.getArgument(1);
       lastOptions = invocation.getArgument(2);
+      lastDeclaredTtl = invocation.getArgument(3);
       if (hit) {
         return hitValue;
       }
@@ -211,8 +213,7 @@ class ZetaCacheInterceptorTest {
     assertThat(lastOptions.stalePolicy()).isEqualTo(StalePolicy.SOFT_REFRESH);
     assertThat(lastOptions.report()).isTrue();
     assertThat(lastOptions.callerRunsLoader()).isTrue();
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isZero();
-    assertThat(lastOptions.softTtlMs().getAsLong()).isZero();
+    assertThat(lastDeclaredTtl).as("a read with no TTL attributes declares no lifetime").isNull();
   }
 
   @Test
@@ -227,14 +228,14 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a fresh hit is served before a loader, its snapshot or its TTL suppliers exist")
+  @DisplayName("a fresh hit is served before a loader or its snapshot exists")
   void freshHitSkipsTheLoader() {
     UserReader target = new UserReader();
     when(cache.getIfFresh(key("users", "42"), true)).thenReturn("probe-42");
 
     assertThat(proxy(target).load("42")).isEqualTo("probe-42");
     assertThat(target.calls).hasValue(0);
-    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   @Test
@@ -256,7 +257,7 @@ class ZetaCacheInterceptorTest {
     when(cache.getIfFresh(key("users", "42"), true)).thenReturn(Optional.of("v-42"));
 
     assertThat(service.load("42")).isEqualTo(Optional.of(Optional.of("v-42")));
-    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   static class QuietReader {
@@ -267,7 +268,7 @@ class ZetaCacheInterceptorTest {
     }
   }
 
-  static class TtlService {
+  static class DynamicReadTtlService {
 
     @ZetaCached(key = "'users:' + (#p0)", hardTtl = "#p0 == 'vip' ? 1000 : 5", softTtl = "7")
     public String load(String id) {
@@ -276,18 +277,9 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("TTL attributes stay lazy: a digit literal is a constant, an expression is evaluated on demand")
-  void ttlOverridesAreLazy() {
-    TtlService service = proxy(new TtlService());
-
-    missRunsBody();
-    service.load("vip");
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(1000L);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(7L);
-
-    missRunsBody();
-    service.load("normal");
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(5L);
+  @DisplayName("an invocation-dependent read TTL is rejected at startup: a read never decides a lifetime")
+  void dynamicReadTtlIsRejectedAtStartup() {
+    assertRejectedAtStartup(() -> proxy(new DynamicReadTtlService()), "hardTtl/softTtl", "must be static", "@ZetaPut");
   }
 
   static class StaticTtlService {
@@ -299,35 +291,21 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("two constant TTLs prebuild one options instance: a read allocates no TTL supplier and no record")
-  void constantTtlsShareOnePrebuiltOptions() {
+  @DisplayName("static annotations build one read policy and one declared lifetime reused across calls")
+  void staticTtlsShareOnePrebuiltPolicy() {
     StaticTtlService service = proxy(new StaticTtlService());
 
     missRunsBody();
     service.load("a");
     GetPolicy first = lastOptions;
+    TtlDeclaration firstTtl = lastDeclaredTtl;
     missRunsBody();
     service.load("b");
 
     assertThat(lastOptions).isSameAs(first);
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(60_000L);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(5_000L);
-  }
-
-  @Test
-  @DisplayName("a mixed literal/expression pair reuses the prebuilt constant supplier across calls")
-  void mixedTtlsReuseTheConstantSupplier() {
-    TtlService service = proxy(new TtlService());
-
-    missRunsBody();
-    service.load("a");
-    GetPolicy first = lastOptions;
-    missRunsBody();
-    service.load("b");
-
-    assertThat(lastOptions).isNotSameAs(first);
-    assertThat(lastOptions.softTtlMs()).isSameAs(first.softTtlMs());
-    assertThat(lastOptions.hardTtlMs()).isNotSameAs(first.hardTtlMs());
+    assertThat(firstTtl.hardTtlMs()).isEqualTo(60_000L);
+    assertThat(firstTtl.softTtlMs()).isEqualTo(5_000L);
+    assertThat(lastDeclaredTtl).isEqualTo(firstTtl);
   }
 
   static class LiteralKeyReader {
@@ -505,7 +483,7 @@ class ZetaCacheInterceptorTest {
   @DisplayName("a broken key expression fails at proxy creation instead of the first call")
   void brokenKeyFailsAtStartup() {
     assertRejectedAtStartup(() -> proxy(new BrokenKeyService()), "cannot be parsed");
-    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   static class BrokenTtlService {
@@ -580,13 +558,9 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a runtime TTL failure is thrown to the caller")
-  void runtimeTtlFailureIsThrown() {
-    FailingTtlService service = proxy(new FailingTtlService());
-    missRunsBody();
-    service.load("42");
-
-    assertThatThrownBy(() -> lastOptions.hardTtlMs().getAsLong()).isInstanceOf(RuntimeException.class);
+  @DisplayName("a dynamic read TTL fails at proxy creation instead of evaluating at runtime")
+  void dynamicReadTtlFailsAtStartup() {
+    assertRejectedAtStartup(() -> proxy(new FailingTtlService()), "hardTtl/softTtl", "must be static");
   }
 
   static class ThrowingReader {
@@ -831,7 +805,7 @@ class ZetaCacheInterceptorTest {
   void inlineRefreshEvaluatesUnlessAgainstTheRefreshedValue() {
     InlineRefreshReader service = proxy(new InlineRefreshReader());
     AtomicReference<Boolean> admitted = new AtomicReference<>();
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       Object refreshed = loader.reload(invocation.getArgument(0));
       admitted.set(loader.isCacheable(invocation.getArgument(0), refreshed));
@@ -840,33 +814,6 @@ class ZetaCacheInterceptorTest {
 
     assertThat(service.load("42")).isEqualTo("stale");
     assertThat(admitted.get()).as("unless sees the refreshed value, not a stale binding").isFalse();
-  }
-
-  static class OffThreadTtlReader {
-
-    @ZetaCached(key = "'users:' + (#root.methodName + ':' + #p0)", hardTtl = "#p0.length()")
-    public String load(String id) {
-      return "v-" + id;
-    }
-  }
-
-  @Test
-  @DisplayName("a dynamic TTL supplier evaluated on another thread builds its own context")
-  void dynamicTtlEvaluatesOffTheInvocationThread() throws Exception {
-    OffThreadTtlReader service = proxy(new OffThreadTtlReader());
-    missRunsBody();
-    service.load("42");
-
-    // The key already built and cached the invocation thread's context; the
-    // engine may still evaluate the supplier later, on a refresh thread.
-    LongSupplier hardTtl = lastOptions.hardTtlMs();
-    AtomicLong evaluated = new AtomicLong(-1L);
-    Thread refresher = new Thread(() -> evaluated.set(hardTtl.getAsLong()));
-    refresher.start();
-    refresher.join(5_000);
-
-    assertThat(refresher.isAlive()).isFalse();
-    assertThat(evaluated).hasValue(2L);
   }
 
   static class ThrowingRefreshReader {
@@ -2692,13 +2639,15 @@ class ZetaCacheInterceptorTest {
     missRunsBody();
     service.load("42");
     GetPolicy first = lastOptions;
+    TtlDeclaration firstTtl = lastDeclaredTtl;
 
     missRunsBody();
     service.load("43");
 
-    assertThat(first.hardTtlMs().getAsLong()).isEqualTo(60_000L);
-    assertThat(first.softTtlMs().getAsLong()).isEqualTo(5_000L);
-    assertThat(lastOptions).as("both constants prebuild one options instance").isSameAs(first);
+    assertThat(firstTtl.hardTtlMs()).isEqualTo(60_000L);
+    assertThat(firstTtl.softTtlMs()).isEqualTo(5_000L);
+    assertThat(lastOptions).as("a static plan reuses one options instance").isSameAs(first);
+    assertThat(lastDeclaredTtl).isEqualTo(firstTtl);
   }
 
   static class SignedTtlReader {
@@ -2716,13 +2665,15 @@ class ZetaCacheInterceptorTest {
     missRunsBody();
     service.load("42");
     GetPolicy first = lastOptions;
+    TtlDeclaration firstTtl = lastDeclaredTtl;
 
     missRunsBody();
     service.load("43");
 
-    assertThat(first.hardTtlMs().getAsLong()).isZero();
-    assertThat(first.softTtlMs().getAsLong()).isEqualTo(5_000L);
-    assertThat(lastOptions).as("both signed literals stay constants").isSameAs(first);
+    assertThat(firstTtl.hardTtlMs()).isZero();
+    assertThat(firstTtl.softTtlMs()).isEqualTo(5_000L);
+    assertThat(lastOptions).as("a static plan reuses one options instance").isSameAs(first);
+    assertThat(lastDeclaredTtl).isEqualTo(firstTtl);
   }
 
   static class DisabledSoftTtlReader {
@@ -2740,7 +2691,7 @@ class ZetaCacheInterceptorTest {
     missRunsBody();
     service.load("42");
 
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(-1L);
+    assertThat(lastDeclaredTtl.softTtlMs()).isEqualTo(-1L);
   }
 
   @Test
@@ -2778,16 +2729,9 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a policy built per call still reports the disabled soft window")
-  void lazilyBuiltPolicyKeepsTheDisabledSoftWindow() {
-    DynamicHardTtlDisabledSoftReader service = proxy(new DynamicHardTtlDisabledSoftReader());
-    missRunsBody();
-    service.load("42", 5_000);
-
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(-1L);
-    assertThat(lastOptions.stalePolicy())
-      .as("a context-bound TTL must not lose the disable sentinel on the way to the engine")
-      .isEqualTo(StalePolicy.RETURN);
+  @DisplayName("a dynamic hard TTL with a disabled soft window is rejected at startup as a read TTL")
+  void dynamicHardTtlWithDisabledSoftIsRejectedAtStartup() {
+    assertRejectedAtStartup(() -> proxy(new DynamicHardTtlDisabledSoftReader()), "hardTtl/softTtl", "must be static");
   }
 
   static class DisabledSoftTtlLongLiteralReader {
@@ -2805,12 +2749,14 @@ class ZetaCacheInterceptorTest {
     missRunsBody();
     service.load("42");
     GetPolicy first = lastOptions;
+    TtlDeclaration firstTtl = lastDeclaredTtl;
 
     missRunsBody();
     service.load("43");
 
-    assertThat(first.softTtlMs().getAsLong()).isEqualTo(-1L);
-    assertThat(lastOptions).as("a suffixed sentinel is still a constant").isSameAs(first);
+    assertThat(firstTtl.softTtlMs()).isEqualTo(-1L);
+    assertThat(lastOptions).as("a static plan reuses one options instance").isSameAs(first);
+    assertThat(lastDeclaredTtl).isEqualTo(firstTtl);
   }
 
   static class NegativeHardTtlReader {
@@ -2856,13 +2802,15 @@ class ZetaCacheInterceptorTest {
     missRunsBody();
     service.load("42");
     GetPolicy first = lastOptions;
+    TtlDeclaration firstTtl = lastDeclaredTtl;
 
     missRunsBody();
     service.load("43");
 
-    assertThat(first.hardTtlMs().getAsLong()).isEqualTo(60_000L);
-    assertThat(first.softTtlMs().getAsLong()).isEqualTo(5_000L);
-    assertThat(lastOptions).as("both suffixed literals prebuild one options instance").isSameAs(first);
+    assertThat(firstTtl.hardTtlMs()).isEqualTo(60_000L);
+    assertThat(firstTtl.softTtlMs()).isEqualTo(5_000L);
+    assertThat(lastOptions).as("a static plan reuses one options instance").isSameAs(first);
+    assertThat(lastDeclaredTtl).isEqualTo(firstTtl);
   }
 
   static class UnaryPlusTtlReader {
@@ -2880,13 +2828,15 @@ class ZetaCacheInterceptorTest {
     missRunsBody();
     service.load("42");
     GetPolicy first = lastOptions;
+    TtlDeclaration firstTtl = lastDeclaredTtl;
 
     missRunsBody();
     service.load("43");
 
-    assertThat(first.hardTtlMs().getAsLong()).isEqualTo(60_000L);
-    assertThat(first.softTtlMs().getAsLong()).isEqualTo(5_000L);
-    assertThat(lastOptions).as("unary-plus literals are constants").isSameAs(first);
+    assertThat(firstTtl.hardTtlMs()).isEqualTo(60_000L);
+    assertThat(firstTtl.softTtlMs()).isEqualTo(5_000L);
+    assertThat(lastOptions).as("a static plan reuses one options instance").isSameAs(first);
+    assertThat(lastDeclaredTtl).isEqualTo(firstTtl);
   }
 
   static class ConstructorTtlReader {
@@ -2898,11 +2848,11 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a constructor TTL evaluates as a runtime expression")
+  @DisplayName("a context-free constructor TTL is folded once at startup")
   void constructorTtlEvaluates() {
     proxy(new ConstructorTtlReader()).load("42");
 
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(100L);
+    assertThat(lastDeclaredTtl.hardTtlMs()).isEqualTo(100L);
   }
 
   static class UnresolvedTtlPlaceholderReader {
@@ -2945,8 +2895,8 @@ class ZetaCacheInterceptorTest {
     proxy(new PlaceholderReader()).load("42");
 
     assertThat(lastKey).isEqualTo(key("users", "42"));
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(60_000L);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(5_000L);
+    assertThat(lastDeclaredTtl.hardTtlMs()).isEqualTo(60_000L);
+    assertThat(lastDeclaredTtl.softTtlMs()).isEqualTo(5_000L);
   }
 
   static class DurationLiteralsReader {
@@ -2970,6 +2920,9 @@ class ZetaCacheInterceptorTest {
     public String permanentAndDays(String id) {
       return id;
     }
+  }
+
+  static class DynamicDurationReadReader {
 
     @ZetaCached(key = "'dyn:' + #p0", hardTtl = "#p1", softTtl = "#p2")
     public String dynamicDuration(String id, Duration hard, Duration soft) {
@@ -3067,39 +3020,32 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("@ZetaCached and @ZetaPut accept duration literals, keywords, and dynamic Duration SpEL")
+  @DisplayName("@ZetaCached accepts static TTL forms while @ZetaPut also accepts dynamic Duration SpEL")
   void durationLiteralsKeywordsAndDynamicDurationWorkOnReadAndWrite() {
     DurationLiteralsReader reader = proxy(new DurationLiteralsReader());
 
     missRunsBody();
     reader.msAndSec("1");
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(500L);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(30_000L);
+    assertThat(lastDeclaredTtl.hardTtlMs()).isEqualTo(500L);
+    assertThat(lastDeclaredTtl.softTtlMs()).isEqualTo(30_000L);
 
     missRunsBody();
     reader.minAndOff("1");
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(300_000L);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(-1L);
+    assertThat(lastDeclaredTtl.hardTtlMs()).isEqualTo(300_000L);
+    assertThat(lastDeclaredTtl.softTtlMs()).isEqualTo(-1L);
     assertThat(lastOptions.stalePolicy()).isEqualTo(StalePolicy.RETURN);
 
     missRunsBody();
     reader.hourAndIso("1");
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(3_600_000L);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(300_000L);
+    assertThat(lastDeclaredTtl.hardTtlMs()).isEqualTo(3_600_000L);
+    assertThat(lastDeclaredTtl.softTtlMs()).isEqualTo(300_000L);
 
     missRunsBody();
     reader.permanentAndDays("1");
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(Long.MAX_VALUE);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(7L * 86_400_000L);
+    assertThat(lastDeclaredTtl.hardTtlMs()).isEqualTo(Long.MAX_VALUE);
+    assertThat(lastDeclaredTtl.softTtlMs()).isEqualTo(7L * 86_400_000L);
 
-    missRunsBody();
-    reader.dynamicDuration("1", Duration.ofMinutes(2), Duration.ofSeconds(15));
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(120_000L);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(15_000L);
-
-    missRunsBody();
-    reader.dynamicDuration("1", Duration.ZERO, Duration.ofSeconds(1));
-    assertThatThrownBy(() -> lastOptions.hardTtlMs().getAsLong()).isInstanceOf(IllegalArgumentException.class);
+    assertRejectedAtStartup(() -> proxy(new DynamicDurationReadReader()), "hardTtl/softTtl", "must be static");
 
     DurationLiteralsWriter writer = proxy(new DurationLiteralsWriter());
     ArgumentCaptor<PutPolicy> putOpts = ArgumentCaptor.forClass(PutPolicy.class);
@@ -3131,8 +3077,8 @@ class ZetaCacheInterceptorTest {
     DefaultPlaceholderDurationReader defaulted = proxy(new DefaultPlaceholderDurationReader());
     missRunsBody();
     defaulted.read("1");
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(300_000L);
-    assertThat(lastOptions.softTtlMs().getAsLong()).isEqualTo(-1L);
+    assertThat(lastDeclaredTtl.hardTtlMs()).isEqualTo(300_000L);
+    assertThat(lastDeclaredTtl.softTtlMs()).isEqualTo(-1L);
 
     ArgumentCaptor<PutPolicy> putOpts = ArgumentCaptor.forClass(PutPolicy.class);
     defaulted.write("1");
@@ -3144,7 +3090,7 @@ class ZetaCacheInterceptorTest {
     interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     missRunsBody();
     proxy(new DefaultPlaceholderDurationReader()).read("2");
-    assertThat(lastOptions.hardTtlMs().getAsLong()).isEqualTo(45_000L);
+    assertThat(lastDeclaredTtl.hardTtlMs()).isEqualTo(45_000L);
   }
 
   @Test
@@ -3617,42 +3563,9 @@ class ZetaCacheInterceptorTest {
   }
 
   @Test
-  @DisplayName("a dynamic TTL outside the long range is rejected, not wrapped")
-  void hugeNumericTtlIsRejected() {
-    NumberTtlReader service = proxy(new NumberTtlReader());
-
-    missRunsBody();
-    service.load("big", new BigInteger("9223372036854775808"));
-    assertThatThrownBy(() -> lastOptions.hardTtlMs().getAsLong()).isInstanceOf(IllegalStateException.class);
-
-    missRunsBody();
-    service.load("decimal", new BigDecimal("9223372036854775808"));
-    assertThatThrownBy(() -> lastOptions.hardTtlMs().getAsLong()).isInstanceOf(IllegalStateException.class);
-  }
-
-  @Test
-  @DisplayName("a floating-point dynamic TTL is rejected")
-  void floatingDynamicTtlIsRejected() {
-    NumberTtlReader service = proxy(new NumberTtlReader());
-
-    missRunsBody();
-    service.load("double", 1500.5d);
-    assertThatThrownBy(() -> lastOptions.hardTtlMs().getAsLong()).isInstanceOf(IllegalStateException.class);
-
-    missRunsBody();
-    service.load("float", 1500.5f);
-    assertThatThrownBy(() -> lastOptions.hardTtlMs().getAsLong()).isInstanceOf(IllegalStateException.class);
-  }
-
-  @Test
-  @DisplayName("a dynamic TTL outside the encodable range is rejected")
-  void dynamicUnencodableTtlIsRejected() {
-    NumberTtlReader service = proxy(new NumberTtlReader());
-
-    missRunsBody();
-    service.load("huge", 3_000_000_000_000L);
-
-    assertThatThrownBy(() -> lastOptions.hardTtlMs().getAsLong()).isInstanceOf(RuntimeException.class);
+  @DisplayName("a dynamic read TTL is rejected at startup regardless of the argument value")
+  void dynamicReadTtlIsRejectedBeforeCallTime() {
+    assertRejectedAtStartup(() -> proxy(new NumberTtlReader()), "hardTtl/softTtl", "must be static");
   }
 
   /** A generated-id entity: the id only exists after the body ran. */
@@ -4010,7 +3923,7 @@ class ZetaCacheInterceptorTest {
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("container")
       .hasMessageContaining("List");
-    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   static class NumberKeyReader {

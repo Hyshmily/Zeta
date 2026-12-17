@@ -161,7 +161,8 @@ class LookupRequestReadTest {
         ),
         accessCounter,
         new BroadcastBuffer(support.scheduler, null, 500, null),
-        support.clock
+        support.clock,
+        null
       );
       cache.putLocal("k", "v", 300_000, 30_000);
       clearInvocations(accessCounter);

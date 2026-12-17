@@ -121,8 +121,8 @@ class FacadeWarmVerbsTest {
   }
 
   @Test
-  @DisplayName("prewarm with caller loader or explicit durations delegates through WarmGate")
-  void prewarmWithCallerLoaderAndExplicitDurations() {
+  @DisplayName("prewarm with caller loader resolves the key's pattern lifetime through WarmGate")
+  void prewarmWithCallerLoaderUsesPatternLifetime() {
     policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlContract(45_000L, 5_000L));
     when(cache.warmAsync(anyString(), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
 
@@ -138,60 +138,11 @@ class FacadeWarmVerbsTest {
     assertThat(
       zeta
         .warm()
-        .prewarm(SECOND, key -> "v", Duration.ofSeconds(20), null)
+        .prewarm(SECOND, key -> "v")
         .toCompletableFuture()
         .join()
     ).isEqualTo(WarmOutcome.STORED);
-    verify(cache).warmAsync(eq(SECOND), any(), eq(20_000L), eq(0L));
-  }
-
-  @Test
-  @DisplayName("1-arg Duration prewarm and prewarmAll inherit global default soft TTL")
-  void prewarmAndPrewarmAllOneDurationOverloadsInheritGlobalSoftTtl() {
-    properties.setSoftTtlMs(7_000L);
-    when(cache.warmAsync(anyString(), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
-    when(cache.warmBatchAsync(eq(List.of(KEY)), any(), any())).thenAnswer(inv -> {
-      Function<String, TtlContract> resolver = inv.getArgument(2);
-      assertThat(resolver.apply(KEY)).isEqualTo(new TtlContract(20_000L, 7_000L));
-      return CompletableFuture.completedStage(Map.of(KEY, WarmOutcome.STORED));
-    });
-
-    assertThat(
-      zeta
-        .warm()
-        .prewarm(KEY, key -> "v", Duration.ofSeconds(20))
-        .toCompletableFuture()
-        .join()
-    ).isEqualTo(WarmOutcome.STORED);
-    verify(cache).warmAsync(eq(KEY), any(), eq(20_000L), eq(7_000L));
-
-    assertThat(
-      zeta
-        .warm()
-        .prewarm(SECOND, () -> "v", Duration.ofSeconds(20))
-        .toCompletableFuture()
-        .join()
-    ).isEqualTo(WarmOutcome.STORED);
-    verify(cache).warmAsync(eq(SECOND), any(), eq(20_000L), eq(7_000L));
-
-    assertThat(
-      zeta
-        .warm()
-        .prewarmAll(List.of(KEY), batch -> Map.of(), Duration.ofSeconds(20))
-        .toCompletableFuture()
-        .join()
-    ).containsExactly(Map.entry(KEY, WarmOutcome.STORED));
-  }
-
-  @Test
-  @DisplayName("prewarm with explicit durations rejects invalid durations even when warming is disabled")
-  void prewarmWithExplicitDurationsValidatesBeforeSwitch() {
-    properties.getWarm().setEnabled(false);
-
-    assertThatThrownBy(() -> zeta.warm().prewarm(KEY, () -> "v", Duration.ZERO, null))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("hardTtl");
-    verify(cache, never()).warmAsync(anyString(), any(), anyLong(), anyLong());
+    verify(cache).warmAsync(eq(SECOND), any(), eq(45_000L), eq(5_000L));
   }
 
   @Test
@@ -247,33 +198,27 @@ class FacadeWarmVerbsTest {
   }
 
   @Test
-  @DisplayName("prewarmAll with BatchCacheLoader and explicit durations validates durations before warm switch")
+  @DisplayName("prewarmAll with a batch loader resolves each key's pattern lifetime")
   @SuppressWarnings("unchecked")
-  void prewarmAllWithBatchLoaderAndExplicitDurations() {
+  void prewarmAllWithBatchLoaderResolvesPatternLifetime() {
     properties.getWarm().setEnabled(false);
     BatchCacheLoader<String, String> loader = keys -> Map.of();
 
-    assertThatThrownBy(() -> zeta.warm().prewarmAll(List.of(KEY), loader, Duration.ZERO, null))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("hardTtl");
-    assertThat(
-      zeta.warm().prewarmAll(List.of(KEY), loader, Duration.ofSeconds(30), null).toCompletableFuture().join()
-    ).containsExactly(Map.entry(KEY, WarmOutcome.DISABLED));
+    assertThat(zeta.warm().prewarmAll(List.of(KEY), loader).toCompletableFuture().join()).containsExactly(
+      Map.entry(KEY, WarmOutcome.DISABLED)
+    );
 
     properties.getWarm().setEnabled(true);
+    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlContract(20_000L, 5_000L));
     when(cache.warmBatchAsync(eq(List.of(KEY)), same(loader), any())).thenAnswer(inv -> {
       Function<String, TtlContract> resolver = inv.getArgument(2);
       assertThat(resolver.apply(KEY)).isEqualTo(new TtlContract(20_000L, 5_000L));
       return CompletableFuture.completedStage(Map.of(KEY, WarmOutcome.STORED));
     });
 
-    assertThat(
-      zeta
-        .warm()
-        .prewarmAll(List.of(KEY), loader, Duration.ofSeconds(20), Duration.ofSeconds(5))
-        .toCompletableFuture()
-        .join()
-    ).containsExactly(Map.entry(KEY, WarmOutcome.STORED));
+    assertThat(zeta.warm().prewarmAll(List.of(KEY), loader).toCompletableFuture().join()).containsExactly(
+      Map.entry(KEY, WarmOutcome.STORED)
+    );
   }
 
   @Test

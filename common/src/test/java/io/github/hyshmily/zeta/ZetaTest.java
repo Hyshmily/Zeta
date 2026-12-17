@@ -190,15 +190,6 @@ class ZetaTest {
   }
 
   @Test
-  void get_withTtl_shouldDelegateToCache() {
-    when(hotKeyCache.get(anyString(), any(Supplier.class), any(GetPolicy.class))).thenReturn("v");
-    assertThat(
-      zeta.get("key1", () -> "loaded", GetPolicy.ofTtl(Duration.ofMillis(1000L), Duration.ofMillis(100L)))
-    ).isEqualTo("v");
-    verify(hotKeyCache).get(anyString(), any(Supplier.class), any(GetPolicy.class));
-  }
-
-  @Test
   void get_nullOptions_shouldDefault() {
     when(hotKeyCache.get(anyString(), any(Supplier.class), any(GetPolicy.class))).thenReturn("v");
     assertThat(zeta.get("key1", () -> "loaded", null)).isEqualTo("v");
@@ -320,61 +311,16 @@ class ZetaTest {
     verify(hotKeyCache).getAll(eq(List.of("k1")), same(loader), eq(GetPolicy.defaults()));
   }
 
-  /**
-   * The facade evaluates no TTL supplier: a batch of pure hits must keep the {@link GetPolicy} lazy
-   * contract, so the caller's loader and policy travel to the engine untouched and
-   * {@code ReadContext} rejects a negative supplier result at first use.
-   */
   @Test
   @SuppressWarnings("unchecked")
-  void getAll_shouldNotEvaluateTheLazyTtlsBeforeTheEngine() {
-    when(hotKeyCache.getAll(anyList(), any(BatchCacheLoader.class), any(GetPolicy.class))).thenReturn(Map.of());
-    BatchCacheLoader<String, String> loader = keys -> Map.of();
-    AtomicInteger evaluations = new AtomicInteger();
-    GetPolicy negative = new GetPolicy(
-      () -> {
-        evaluations.incrementAndGet();
-        return 0L;
-      },
-      () -> {
-        evaluations.incrementAndGet();
-        return -2L;
-      },
-      StalePolicy.SOFT_REFRESH,
-      true,
-      false
-    );
-
-    zeta.getAll(List.of(), loader, negative);
-
-    verify(hotKeyCache).getAll(eq(List.of()), same(loader), same(negative));
-    assertThat(evaluations).as("the facade resolves no supplier; ReadContext owns the lazy validation").hasValue(0);
-  }
-
-  @Test
-  @SuppressWarnings("unchecked")
-  void getAll_shouldPassTheCallersLazyPolicyThroughUntouched() {
+  void getAll_shouldPassTheCallersPolicyThroughUntouched() {
     when(hotKeyCache.getAll(anyList(), any(BatchCacheLoader.class), any(GetPolicy.class))).thenReturn(Map.of());
     BatchCacheLoader<String, String> loader = keys -> Map.of("k1", "v", "k2", "v");
-    AtomicInteger evaluations = new AtomicInteger();
-    GetPolicy lazy = new GetPolicy(
-      () -> {
-        evaluations.incrementAndGet();
-        return 1_000L;
-      },
-      () -> {
-        evaluations.incrementAndGet();
-        return 100L;
-      },
-      StalePolicy.SOFT_REFRESH,
-      true,
-      false
-    );
+    GetPolicy policy = GetPolicy.defaults().noReport();
 
-    zeta.getAll(List.of("k1", "k2"), loader, lazy);
+    zeta.getAll(List.of("k1", "k2"), loader, policy);
 
-    verify(hotKeyCache).getAll(eq(List.of("k1", "k2")), same(loader), same(lazy));
-    assertThat(evaluations).as("the batch shares one lazy ReadContext inside the engine").hasValue(0);
+    verify(hotKeyCache).getAll(eq(List.of("k1", "k2")), same(loader), same(policy));
   }
 
   @Test

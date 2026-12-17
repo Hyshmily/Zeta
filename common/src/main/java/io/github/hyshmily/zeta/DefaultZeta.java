@@ -25,7 +25,6 @@ import io.github.hyshmily.zeta.cache.EntryView;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.TransactionSupport;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
@@ -47,7 +46,6 @@ import io.github.hyshmily.zeta.policy.KeyPolicyView;
 import io.github.hyshmily.zeta.policy.ResolvedKeyPolicy;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
-import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.BiPredicate;
@@ -780,25 +778,6 @@ public class DefaultZeta implements Zeta {
     }
 
     @Override
-    public CompletionStage<WarmOutcome> prewarm(String cacheKey, CacheLoader<String, ?> loader, Duration hardTtl) {
-      requireValidKey(cacheKey);
-      Objects.requireNonNull(loader, "loader must not be null");
-      return WarmGate.prewarm(cacheKey, loader, hardTtl, policies, cache);
-    }
-
-    @Override
-    public CompletionStage<WarmOutcome> prewarm(
-      String cacheKey,
-      CacheLoader<String, ?> loader,
-      Duration hardTtl,
-      @Nullable Duration softTtl
-    ) {
-      requireValidKey(cacheKey);
-      Objects.requireNonNull(loader, "loader must not be null");
-      return WarmGate.prewarm(cacheKey, loader, hardTtl, softTtl, policies, cache);
-    }
-
-    @Override
     public CompletionStage<Map<String, WarmOutcome>> prewarmAll(Collection<String> cacheKeys) {
       Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
       return warmAll(cacheKeys, key -> WarmGate.prewarm(key, policies, cache, null));
@@ -812,31 +791,6 @@ public class DefaultZeta implements Zeta {
       Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
       Objects.requireNonNull(loader, "loader must not be null");
       return runBatch(cacheKeys, keys -> cache.warmBatchAsync(keys, loader, policies::resolveTtl));
-    }
-
-    @Override
-    public CompletionStage<Map<String, WarmOutcome>> prewarmAll(
-      Collection<String> cacheKeys,
-      BatchCacheLoader<String, ?> loader,
-      Duration hardTtl
-    ) {
-      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
-      Objects.requireNonNull(loader, "loader must not be null");
-      TtlContract fixed = policies.resolveDeclaredTtl(TtlPolicy.requireDurationMs(hardTtl, "hardTtl"), 0L);
-      return runBatch(cacheKeys, keys -> cache.warmBatchAsync(keys, loader, ignored -> fixed));
-    }
-
-    @Override
-    public CompletionStage<Map<String, WarmOutcome>> prewarmAll(
-      Collection<String> cacheKeys,
-      BatchCacheLoader<String, ?> loader,
-      Duration hardTtl,
-      @Nullable Duration softTtl
-    ) {
-      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
-      Objects.requireNonNull(loader, "loader must not be null");
-      TtlContract fixed = TtlContract.of(hardTtl, softTtl);
-      return runBatch(cacheKeys, keys -> cache.warmBatchAsync(keys, loader, ignored -> fixed));
     }
 
     @Override

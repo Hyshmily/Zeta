@@ -234,46 +234,6 @@ class HotKeyContextTest {
   }
 
   @Test
-  void prewarmWithExplicitTtls_shouldRejectAnUnresolvedHardTtlBeforeLoading() {
-    HotKeyContext context = context(mock(WarmScheduler.class));
-
-    assertThatThrownBy(() -> context.prewarm(LOADER, Duration.ofMillis(0), null))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("hardTtl");
-    assertThatThrownBy(() -> context.prewarm(LOADER, Duration.ofMillis(-1), null))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("hardTtl");
-
-    verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
-  }
-
-  @Test
-  void prewarmWithExplicitTtls_shouldRejectANegativeSoftTtlBeforeLoading() {
-    HotKeyContext context = context(mock(WarmScheduler.class));
-
-    assertThatThrownBy(() -> context.prewarm(LOADER, Duration.ofMinutes(1), Duration.ofMillis(-1)))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("softTtl");
-
-    verify(cache, never()).warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong());
-  }
-
-  @Test
-  void prewarmWithExplicitTtls_shouldSubmitTheResolvedDurations() {
-    WarmScheduler scheduler = mock(WarmScheduler.class);
-    when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
-      WarmOutcome.STORED.stage()
-    );
-
-    assertThat(context(scheduler).prewarm(LOADER, Duration.ofMinutes(1), null).toCompletableFuture().join())
-      .as("null is the one spelling of no soft window")
-      .isEqualTo(WarmOutcome.STORED);
-
-    verify(cache).warmAsync(KEY, LOADER, 60_000L, 0L);
-    verify(scheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any(WarmSignal.class));
-  }
-
-  @Test
   void prewarmWithCallerLoader_withAResident_shouldReturnAlreadyResidentWithoutLoading() {
     table.put(KEY, resident(1L, 60_000L));
 
@@ -423,33 +383,15 @@ class HotKeyContextTest {
   }
 
   @Test
-  void prewarmWithHardTtlOnly_shouldInheritGlobalDefaultSoftTtl() {
-    properties.setSoftTtlMs(15_000L);
+  void prewarmWithCallerLoader_shouldStoreUnderTheKeyPatternTtl() {
+    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlContract(45_000L, 5_000L));
     WarmScheduler scheduler = mock(WarmScheduler.class);
     when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
       WarmOutcome.STORED.stage()
     );
-    HotKeyContext context = context(scheduler);
 
-    assertThat(context.prewarm(LOADER, Duration.ofMinutes(1)).toCompletableFuture().join()).isEqualTo(
-      WarmOutcome.STORED
-    );
-    assertThat(
-      context
-        .prewarm(() -> "v", Duration.ofMinutes(2))
-        .toCompletableFuture()
-        .join()
-    ).isEqualTo(WarmOutcome.STORED);
-    assertThat(context.prewarm(LOADER, Duration.ofMinutes(1), null).toCompletableFuture().join()).isEqualTo(
-      WarmOutcome.STORED
-    );
-
-    verify(cache).warmAsync(KEY, LOADER, 60_000L, 15_000L);
-    verify(cache).warmAsync(eq(KEY), any(CacheLoader.class), eq(120_000L), eq(15_000L));
-    verify(cache).warmAsync(KEY, LOADER, 60_000L, 0L);
-    assertThatThrownBy(() -> context.prewarm(LOADER, Duration.ZERO))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("hardTtl");
+    assertThat(context(scheduler).prewarm(LOADER).toCompletableFuture().join()).isEqualTo(WarmOutcome.STORED);
+    verify(cache).warmAsync(KEY, LOADER, 45_000L, 5_000L);
   }
 
   @Test

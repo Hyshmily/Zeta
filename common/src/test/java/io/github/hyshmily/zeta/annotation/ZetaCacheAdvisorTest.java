@@ -66,6 +66,7 @@ import org.springframework.core.Ordered;
 class ZetaCacheAdvisorTest {
 
   private Zeta zeta;
+  private HotKeyCache cache;
   private PlanResolver resolver;
   private ZetaCacheInterceptor interceptor;
   private ZetaCacheAdvisor advisor;
@@ -73,8 +74,9 @@ class ZetaCacheAdvisorTest {
   @BeforeEach
   void setUp() {
     zeta = mock(Zeta.class);
+    cache = mock(HotKeyCache.class);
     resolver = new PlanResolver(null);
-    interceptor = new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver);
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
     advisor = new ZetaCacheAdvisor(resolver);
     advisor.setAdvice(interceptor);
   }
@@ -103,7 +105,7 @@ class ZetaCacheAdvisorTest {
   }
 
   private void readRunsBody() {
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
@@ -154,7 +156,7 @@ class ZetaCacheAdvisorTest {
     SecuredService service = proxy(new SecuredService(), new SecurityAdvice());
 
     assertThatThrownBy(() -> service.load("42")).isInstanceOf(DeniedException.class);
-    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   /** Models {@code TransactionInterceptor}: default order, so it runs inside the cache advice. */
@@ -221,7 +223,7 @@ class ZetaCacheAdvisorTest {
     // entered; the body runs inside it (depth 1), which is the contract that
     // lets a cached method still see its transaction.
     int[] engineDepth = { -1 };
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       engineDepth[0] = depth[0];
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));

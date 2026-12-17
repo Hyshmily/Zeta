@@ -67,7 +67,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * The engine seam behind {@code getAll}: one source call per shard, one pre-read stamp for that
- * call, partial-map handling, lazy TTL memoization, and stale degradation / supersession rules.
+ * call, partial-map handling, and stale degradation / supersession rules.
  */
 class HotKeyCacheBatchReadTest {
 
@@ -164,69 +164,6 @@ class HotKeyCacheBatchReadTest {
   }
 
   @Test
-  void aFailingLazyTtlSupplierIsEvaluatedOnceAcrossMultiShardBatch() {
-    TimeSource.start();
-    ZetaProperties props = new ZetaProperties();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
-    DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*", rule -> rule.disableWarm());
-    warm.pattern("orders:*", rule -> rule.disableWarm());
-    policies.validateAndFreeze();
-
-    ExecutorService loaderPool = Executors.newCachedThreadPool();
-    ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-    CircuitBreakerRegistry breakers = new CircuitBreakerRegistry(props.getCircuitBreaker(), 100, policies);
-    SingleFlight singleFlight = new SingleFlight(1000, 10, 5, loaderPool, Runnable::run, breakers);
-    try {
-      Cache<String, CacheEntry> l1 = Caffeine.newBuilder().maximumSize(100).build();
-      EntryLifecycle lifecycle = new EntryLifecycle(l1, props);
-      HotKeyCache cache = realCache(
-        l1,
-        singleFlight,
-        lifecycle,
-        new DefaultBackgroundRefresher(
-          l1,
-          new BackgroundReloader(Runnable::run, Runnable::run, props.getRefreshTimeoutMs(), breakers),
-          lifecycle,
-          10
-        ),
-        scheduler
-      );
-
-      AtomicInteger evaluations = new AtomicInteger();
-      GetPolicy invalidLazy = new GetPolicy(
-        () -> {
-          evaluations.incrementAndGet();
-          return -1L;
-        },
-        () -> 0L,
-        StalePolicy.SOFT_REFRESH,
-        true,
-        false
-      );
-
-      assertThatThrownBy(() ->
-        cache.getAll(
-          List.of("users:1", "orders:1"),
-          keys -> {
-            String key = keys.iterator().next();
-            return Map.of(key, "v-" + key);
-          },
-          invalidLazy
-        )
-      )
-        .isInstanceOf(IllegalArgumentException.class)
-        .satisfies(failure -> assertThat(failure.getSuppressed()).isEmpty());
-
-      assertThat(evaluations).as("failed lazy TTL validation is memoized across the whole batch").hasValue(1);
-    } finally {
-      singleFlight.close();
-      loaderPool.shutdownNow();
-      scheduler.shutdownNow();
-    }
-  }
-
-  @Test
   void revalidateWithOpenBreakerDegradesPerKeyToHardValidStaleEntries() throws InterruptedException {
     TimeSource.start();
     ZetaProperties props = new ZetaProperties();
@@ -319,7 +256,7 @@ class HotKeyCacheBatchReadTest {
       assertThat(bgTask).isNotNull();
 
       // Foreground REVALIDATE installs a newer entry and must mark the in-flight renewal superseded.
-      String loaded = cache.get(key, () -> "v2", GetPolicy.defaults().withHardTtl(20L).disableSoftTtl().revalidate());
+      String loaded = cache.get(key, () -> "v2", GetPolicy.defaults().revalidate());
       assertThat(loaded).isEqualTo("v2");
       assertThat(l1.getIfPresent(key).getValue()).isEqualTo("v2");
 
@@ -518,7 +455,8 @@ class HotKeyCacheBatchReadTest {
       refresher,
       counter,
       new BroadcastBuffer(scheduler, null, 500, null),
-      clock
+      clock,
+      null
     );
   }
 }

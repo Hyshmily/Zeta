@@ -43,9 +43,6 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
 
-  /** Sentinel declared TTL meaning "inherit the configured default". */
-  public static final long INHERIT = 0L;
-
   /** Upper cap on the random jitter bound so {@code bound + 1} never overflows {@code long}. */
   private static final long MAX_JITTER_MS = Long.MAX_VALUE / 2;
 
@@ -276,20 +273,6 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
     }
     CacheEntry.requireEncodableTtl(millis, role);
     return millis;
-  }
-
-  /**
-   * Resolves the soft TTL for a background refresh: an explicit per-call override takes precedence,
-   * otherwise the entry's own stored soft TTL is preserved verbatim (including {@code 0} when
-   * disabled, never falling back to the global default).
-   *
-   * @param entry             the existing entry being refreshed
-   * @param softTtlOverrideMs the per-call override ({@code < 0} disables, {@code 0} derives from
-   *                          {@code entry})
-   * @return the effective soft TTL in milliseconds, or {@code 0} when disabled
-   */
-  public long resolveRefreshSoftTtl(CacheEntry entry, long softTtlOverrideMs) {
-    return softTtlOverrideMs != INHERIT ? resolveSoftTtl(softTtlOverrideMs) : entry.getSoftTtlMs();
   }
 
   /**

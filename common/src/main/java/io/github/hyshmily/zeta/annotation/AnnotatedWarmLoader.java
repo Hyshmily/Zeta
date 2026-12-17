@@ -20,6 +20,8 @@ import io.github.hyshmily.zeta.annotation.PlanResolver.WarmSpec;
 import io.github.hyshmily.zeta.annotation.support.CompiledExpression;
 import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.KeyPattern;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
@@ -161,12 +163,14 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     Class<?> targetClass = ProxySupport.targetClass(target, spec.plan().specific().getDeclaringClass());
     warnUnhonouredAdvice(spec, target, targetClass, chain);
     InvocableMethod invocable = resolver.targetMethod(spec.plan().specific(), target);
+    TtlDeclaration fillTtl = spec.plan().fillTtl();
+    TtlContract ttl = fillTtl == null ? null : policies.resolveDeclaredTtl(fillTtl.hardTtlMs(), fillTtl.softTtlMs());
     policies.registerProgrammaticPattern(
       spec.pattern(),
       null,
       null,
       new AnnotatedLoader(spec, target, invocable, resolver),
-      null
+      ttl
     );
   }
 

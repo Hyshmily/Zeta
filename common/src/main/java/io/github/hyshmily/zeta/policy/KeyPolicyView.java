@@ -47,7 +47,7 @@ import java.util.Objects;
  * zeta.warm().prewarm("users:vip:42");
  * }</pre>
  *
- * @param ttl            the resolved cold-path TTL contract (hard and soft baselines)
+ * @param ttl            the resolved pattern TTL contract (hard and soft baselines)
  * @param prewarm        the effective prewarm trigger
  * @param keepWarm       the effective keep-warm trigger
  * @param hasLoader      whether the governing policy resolves to a background loader

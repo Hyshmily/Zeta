@@ -32,6 +32,7 @@ import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
@@ -58,15 +59,17 @@ import org.springframework.core.annotation.AliasFor;
 class AnnotationExtensionsTest {
 
   private Zeta zeta;
+  private HotKeyCache cache;
   private PlanResolver resolver;
   private ZetaCacheInterceptor interceptor;
 
   @BeforeEach
   void setUp() {
     zeta = mock(Zeta.class);
+    cache = mock(HotKeyCache.class);
     resolver = new PlanResolver(null);
-    interceptor = new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver);
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
@@ -114,10 +117,10 @@ class AnnotationExtensionsTest {
 
     assertThat(service.load(null)).isNull();
     assertThat(target.calls).hasValue(1);
-    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
 
     assertThat(service.load("42")).isEqualTo("v-42");
-    verify(zeta).get(eq(key("users", "42")), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache).get(eq(key("users", "42")), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   static class ConditionalWrite {
@@ -157,7 +160,7 @@ class AnnotationExtensionsTest {
     BrokenConditionReader service = proxy(new BrokenConditionReader());
 
     assertThatThrownBy(() -> service.load("42")).isInstanceOf(RuntimeException.class);
-    verify(zeta, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   static class ConstantConditionReader {
@@ -173,7 +176,7 @@ class AnnotationExtensionsTest {
   void constantConditionUsesTheCache() {
     assertThat(proxy(new ConstantConditionReader()).load("42")).isEqualTo("v-42");
 
-    verify(zeta).get(eq(key("users", "42")), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache).get(eq(key("users", "42")), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   record Saved(String id, String status) {}
@@ -251,7 +254,7 @@ class AnnotationExtensionsTest {
     OptionalReader service = proxy(target);
     AtomicReference<Object> stored = new AtomicReference<>();
     AtomicReference<Boolean> cacheable = new AtomicReference<>();
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       Object value = loader.load(invocation.getArgument(0));
       stored.set(value);
@@ -282,7 +285,7 @@ class AnnotationExtensionsTest {
     EmptyOptionalReader target = new EmptyOptionalReader();
     EmptyOptionalReader service = proxy(target);
     AtomicReference<Boolean> cacheable = new AtomicReference<>();
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       Object value = loader.load(invocation.getArgument(0));
       cacheable.set(loader.isCacheable(invocation.getArgument(0), value));
@@ -298,7 +301,7 @@ class AnnotationExtensionsTest {
   @Test
   @DisplayName("an Optional hit is rewrapped without a second Optional layer")
   void optionalHitIsRewrapped() {
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenReturn("cached-42");
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenReturn("cached-42");
 
     assertThat(proxy(new OptionalReader()).load("42")).contains("cached-42");
   }
@@ -613,13 +616,14 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a composed annotation is discovered and carries the key and TTL")
+  @DisplayName("a composed annotation is discovered and carries the key and static TTL")
   void composedAnnotationCarriesKeyAndTtl() {
     ArgumentCaptor<GetPolicy> options = ArgumentCaptor.forClass(GetPolicy.class);
+    ArgumentCaptor<TtlDeclaration> ttl = ArgumentCaptor.forClass(TtlDeclaration.class);
     proxy(new ComposedConfigService()).load("42");
 
-    verify(zeta).get(eq(key("users", "42")), any(CacheLoader.class), options.capture());
-    assertThat(options.getValue().hardTtlMs().getAsLong()).isEqualTo(60_000L);
+    verify(cache).get(eq(key("users", "42")), any(CacheLoader.class), options.capture(), ttl.capture());
+    assertThat(ttl.getValue().hardTtlMs()).isEqualTo(60_000L);
   }
 
   @Test
@@ -627,7 +631,7 @@ class AnnotationExtensionsTest {
   void composedAliasOverridesTheKey() {
     proxy(new ComposedConfigService()).loadFixed("42");
 
-    verify(zeta).get(eq("users:fixed"), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache).get(eq("users:fixed"), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   @Test
@@ -648,13 +652,13 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a \"0\" TTL stays an explicit default")
-  void explicitZeroTtlStaysExplicit() {
-    ArgumentCaptor<GetPolicy> options = ArgumentCaptor.forClass(GetPolicy.class);
+  @DisplayName("a \"0\" TTL declares no lifetime and defers to the pattern/global default")
+  void explicitZeroTtlDefersToTheDefault() {
+    ArgumentCaptor<TtlDeclaration> ttl = ArgumentCaptor.forClass(TtlDeclaration.class);
     proxy(new MethodOverrideService()).load("42");
 
-    verify(zeta).get(eq(key("method-cache", "42")), any(CacheLoader.class), options.capture());
-    assertThat(options.getValue().hardTtlMs().getAsLong()).isZero();
+    verify(cache).get(eq(key("method-cache", "42")), any(CacheLoader.class), any(GetPolicy.class), ttl.capture());
+    assertThat(ttl.getValue()).isNull();
   }
 
   interface ConfigParentView {
@@ -674,7 +678,7 @@ class AnnotationExtensionsTest {
     ConfigChildView service = (ConfigChildView) proxy(new ConfigViewService());
 
     assertThat(service.load("42")).isEqualTo("v-42");
-    verify(zeta).get(eq(key("view-cache", "42")), any(CacheLoader.class), any(GetPolicy.class));
+    verify(cache).get(eq(key("view-cache", "42")), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   @Test

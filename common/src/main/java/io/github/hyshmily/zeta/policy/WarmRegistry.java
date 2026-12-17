@@ -89,7 +89,7 @@ public interface WarmRegistry {
   void fallbackLoader(CacheLoader<String, ?> loader);
 
   /**
-   * Scoped builder for one pattern's triggers, cold-path TTL contract and optional background
+   * Scoped builder for one pattern's triggers, pattern TTL contract and optional background
    * loader. Setters may be chained in any order inside {@link #pattern(String, Consumer)} and are
    * sealed once the callback returns.
    */
@@ -132,8 +132,9 @@ public interface WarmRegistry {
     }
 
     /**
-     * Declare the pattern's static hard lifetime for cold-path loads (prewarm, absent refresh and
-     * cold peer {@code REFRESH}), leaving the soft window to {@code zeta.local.soft-ttl-ms}.
+     * Declare the pattern's static hard lifetime for implicit fills (read-through misses, prewarm,
+     * absent refresh and cold peer {@code REFRESH}), leaving the soft window to
+     * {@code zeta.local.soft-ttl-ms}.
      *
      * <p>To disable the soft window explicitly, use {@link #ttl(Duration, Duration)} with
      * {@code softTtl = null}.
@@ -148,7 +149,7 @@ public interface WarmRegistry {
     KeyRegistration ttl(Duration hardTtl);
 
     /**
-     * Declare the pattern's static hard lifetime and soft window for cold-path loads.
+     * Declare the pattern's static hard lifetime and soft window for implicit fills.
      *
      * <p>Pass {@code softTtl = null} to disable the soft window explicitly (the builder equivalent
      * of {@code softTtl = -1} on {@code @ZetaCached}). A non-null value must be at least 1
@@ -165,8 +166,8 @@ public interface WarmRegistry {
     KeyRegistration ttl(Duration hardTtl, @Nullable Duration softTtl);
 
     /**
-     * Declare the pattern's cold-path entries permanent (no hard expiry), leaving the soft window
-     * to {@code zeta.local.soft-ttl-ms}.
+     * Declare the pattern's implicit-fill entries permanent (no hard expiry), leaving the soft
+     * window to {@code zeta.local.soft-ttl-ms}.
      *
      * @return this builder
      * @throws IllegalStateException when a TTL is already declared on this builder
@@ -174,7 +175,7 @@ public interface WarmRegistry {
     KeyRegistration ttlPermanent();
 
     /**
-     * Declare the pattern's cold-path entries permanent (no hard expiry), with an explicit soft
+     * Declare the pattern's implicit-fill entries permanent (no hard expiry), with an explicit soft
      * window or {@code null} to disable it.
      *
      * @param softTtl the soft window, or {@code null} to disable it

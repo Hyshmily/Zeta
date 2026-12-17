@@ -56,7 +56,7 @@ import org.jspecify.annotations.Nullable;
  *     repo::findAllByKeys,
  *     (key, user) -> !user.isDraft()
  * );
- * Map<String, User> loaded = zeta.getAll(keys, loader, GetPolicy.ofTtl(Duration.ofMinutes(5)));
+ * Map<String, User> loaded = zeta.getAll(keys, loader, GetPolicy.defaults());
  *
  * // Separate foreground load (reads request context) and background reload (stateless)
  * BatchCacheLoader<String, Price> priceLoader = BatchCacheLoader.reloading(

@@ -595,8 +595,7 @@ class KeepWarmTest {
     public void triggerBackgroundRefresh(
       String cacheKey,
       Supplier<VersionedValue> reader,
-      Predicate<Object> admission,
-      long softTtlMs
+      Predicate<Object> admission
     ) {}
 
     @Override

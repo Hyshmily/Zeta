@@ -21,7 +21,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The fully resolved policy for one key or pattern: its cold-path {@link TtlContract}, both
+ * The fully resolved policy for one key or pattern: its pattern {@link TtlContract}, both
  * effective warming triggers with their source layers, and the optional background
  * {@link CacheLoader}. Every non-loader field is concrete.
  *
@@ -38,7 +38,7 @@ import org.jspecify.annotations.Nullable;
  * facade's {@link io.github.hyshmily.zeta.Zeta.Warm} resolves and both extension points
  * ({@code HotKeyContext}, {@link io.github.hyshmily.zeta.sync.local.SyncPolicy.Context}) project.
  *
- * @param ttl            the resolved cold-path TTL baseline (hard and soft lifetimes)
+ * @param ttl            the resolved pattern TTL baseline (hard and soft lifetimes)
  * @param prewarm        the effective prewarm trigger
  * @param prewarmSource  the configuration layer that decided {@link #prewarm}
  * @param keepWarm       the effective keep-warm trigger

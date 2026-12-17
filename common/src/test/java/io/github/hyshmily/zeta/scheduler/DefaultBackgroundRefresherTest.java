@@ -35,9 +35,11 @@ import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.WarmRegistry;
 import io.github.hyshmily.zeta.util.TimeSource;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -88,7 +90,7 @@ class DefaultBackgroundRefresherTest {
 
   @Test
   void renewHard_shouldUpgradeAnInFlightSoftRefresh() {
-    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL, 30_000L);
+    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL);
 
     var renewal = refresher.renewHard(KEY, () -> new VersionedValue("hard", 3L), ACCEPT_ALL);
     runSubmitted();
@@ -111,7 +113,7 @@ class DefaultBackgroundRefresherTest {
     );
     long hardExpireAtMs = cache.getIfPresent(KEY).getHardExpireAtMs();
 
-    gated.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL, 30_000L);
+    gated.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL);
     Runnable task = submitted.poll();
     Thread soft = new Thread(task);
     soft.start();
@@ -160,7 +162,7 @@ class DefaultBackgroundRefresherTest {
       EntryDraft.blank(ttlPolicy).value("old").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(deadline).build()
     );
 
-    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 1L), ACCEPT_ALL, 30_000L);
+    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 1L), ACCEPT_ALL);
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
     sleepPast(deadline);
@@ -173,7 +175,7 @@ class DefaultBackgroundRefresherTest {
 
   @Test
   void softRefresh_shouldNotRebuildAnEvictedResident() {
-    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL, 30_000L);
+    refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL);
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
 
@@ -229,8 +231,7 @@ class DefaultBackgroundRefresherTest {
       () -> {
         throw new IllegalStateException("source down");
       },
-      ACCEPT_ALL,
-      30_000L
+      ACCEPT_ALL
     );
     runSubmitted();
 
@@ -251,8 +252,7 @@ class DefaultBackgroundRefresherTest {
       () -> {
         throw new IllegalStateException("source down");
       },
-      ACCEPT_ALL,
-      30_000L
+      ACCEPT_ALL
     );
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
@@ -365,11 +365,9 @@ class DefaultBackgroundRefresherTest {
     cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
     AtomicInteger calls = new AtomicInteger();
 
-    Map<String, Long> softTtls = new LinkedHashMap<>();
-    softTtls.put(k1, 30_000L);
-    softTtls.put(k2, 30_000L);
+    Set<String> keysToRefresh = new LinkedHashSet<>(List.of(k1, k2));
     refresher.triggerBackgroundRefreshBatch(
-      softTtls,
+      keysToRefresh,
       keys -> {
         calls.incrementAndGet();
         return Map.of(k1, new VersionedValue("fresh1", 2L), k2, new VersionedValue("fresh2", 2L));
@@ -412,12 +410,9 @@ class DefaultBackgroundRefresherTest {
     cache.put("users:2", EntryDraft.blank(ttlPolicy).value("u2").version(1L).ttl(60_000L, 30_000L).build());
     cache.put("orders:1", EntryDraft.blank(ttlPolicy).value("o1").version(1L).ttl(60_000L, 30_000L).build());
 
-    Map<String, Long> softTtls = new LinkedHashMap<>();
-    softTtls.put("users:1", 30_000L);
-    softTtls.put("users:2", 30_000L);
-    softTtls.put("orders:1", 30_000L);
+    Set<String> keysToRefresh = new LinkedHashSet<>(List.of("users:1", "users:2", "orders:1"));
     shardedRefresher.triggerBackgroundRefreshBatch(
-      softTtls,
+      keysToRefresh,
       keys -> {
         if (keys.iterator().next().startsWith("users:")) {
           throw new IllegalStateException("users down");
@@ -453,11 +448,9 @@ class DefaultBackgroundRefresherTest {
     );
     cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
 
-    Map<String, Long> softTtls = new LinkedHashMap<>();
-    softTtls.put(k1, 30_000L);
-    softTtls.put(k2, 30_000L);
+    Set<String> keysToRefresh = new LinkedHashSet<>(List.of(k1, k2));
     refresher.triggerBackgroundRefreshBatch(
-      softTtls,
+      keysToRefresh,
       keys -> Map.of(k1, new VersionedValue("fresh1", 2L), k2, new VersionedValue("fresh2", 2L)),
       (k, v) -> true
     );
@@ -482,10 +475,8 @@ class DefaultBackgroundRefresherTest {
     String k2 = "users:other";
     cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
 
-    Map<String, Long> softTtls = new LinkedHashMap<>();
-    softTtls.put(KEY, 30_000L);
-    softTtls.put(k2, 30_000L);
-    gated.triggerBackgroundRefreshBatch(softTtls, keys -> Map.of(), (k, v) -> true);
+    Set<String> keysToRefresh = new LinkedHashSet<>(List.of(KEY, k2));
+    gated.triggerBackgroundRefreshBatch(keysToRefresh, keys -> Map.of(), (k, v) -> true);
 
     assertThat(submitted).isEmpty();
     assertThat(cache.getIfPresent(KEY).getSoftExpireAtMs()).isEqualTo(cache.getIfPresent(KEY).getHardExpireAtMs());
@@ -507,10 +498,8 @@ class DefaultBackgroundRefresherTest {
     String k2 = "users:other";
     cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
 
-    Map<String, Long> softTtls = new LinkedHashMap<>();
-    softTtls.put(KEY, 30_000L);
-    softTtls.put(k2, 30_000L);
-    saturated.triggerBackgroundRefreshBatch(softTtls, keys -> Map.of(), (k, v) -> true);
+    Set<String> keysToRefresh = new LinkedHashSet<>(List.of(KEY, k2));
+    saturated.triggerBackgroundRefreshBatch(keysToRefresh, keys -> Map.of(), (k, v) -> true);
 
     assertThat(saturated.isRefreshing(KEY)).isFalse();
     assertThat(saturated.isRefreshing(k2)).isFalse();
@@ -526,12 +515,9 @@ class DefaultBackgroundRefresherTest {
     cache.put(emptyKey, EntryDraft.blank(ttlPolicy).value("old-e").version(1L).ttl(60_000L, 30_000L).build());
     cache.put(declinedKey, EntryDraft.blank(ttlPolicy).value("old-d").version(1L).ttl(60_000L, 30_000L).build());
 
-    Map<String, Long> softTtls = new LinkedHashMap<>();
-    softTtls.put(appliedKey, 30_000L);
-    softTtls.put(emptyKey, 30_000L);
-    softTtls.put(declinedKey, 30_000L);
+    Set<String> keysToRefresh = new LinkedHashSet<>(List.of(appliedKey, emptyKey, declinedKey));
     refresher.triggerBackgroundRefreshBatch(
-      softTtls,
+      keysToRefresh,
       keys -> Map.of(appliedKey, new VersionedValue("fresh-a", 2L), declinedKey, new VersionedValue("bad", 2L)),
       (k, v) -> !declinedKey.equals(k)
     );

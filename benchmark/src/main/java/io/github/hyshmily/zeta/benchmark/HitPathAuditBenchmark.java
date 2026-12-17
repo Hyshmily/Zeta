@@ -223,7 +223,8 @@ public class HitPathAuditBenchmark {
       refresher,
       accessCounter,
       broadcast,
-      clock
+      clock,
+      null
     );
 
     long now = TimeSource.monotonicMillis();

@@ -142,24 +142,25 @@ class ZetaAnnotationAutoConfigurationTest {
   }
 
   @Test
-  @DisplayName("end to end: an annotated bean is proxied and its read goes through the facade")
+  @DisplayName("end to end: an annotated bean is proxied and its read goes through the engine")
   void annotatedBeanIsProxied() {
     Zeta zeta = mock(Zeta.class);
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    HotKeyCache cache = mock(HotKeyCache.class);
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
 
     runner
       .withBean(Zeta.class, () -> zeta)
-      .withBean(HotKeyCache.class, () -> mock(HotKeyCache.class))
+      .withBean(HotKeyCache.class, () -> cache)
       .withUserConfiguration(ServiceConfiguration.class)
       .run(context -> {
         AnnotatedService service = context.getBean(AnnotatedService.class);
         assertThat(service.getClass()).isNotSameAs(AnnotatedService.class);
         assertThat(service.load("42")).isEqualTo("real-42");
         assertThat(service.calls()).isEqualTo(1);
-        verify(zeta).get(eq("users:42"), any(CacheLoader.class), any(GetPolicy.class));
+        verify(cache).get(eq("users:42"), any(CacheLoader.class), any(GetPolicy.class), any());
       });
   }
 }

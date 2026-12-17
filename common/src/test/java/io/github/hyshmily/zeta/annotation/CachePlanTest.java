@@ -32,7 +32,6 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.function.LongSupplier;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
@@ -128,8 +127,13 @@ class CachePlanTest {
   void theDisableSentinelIsRecognizedOnlyOnConstants() {
     Method method = method("noArgs");
 
-    assertThat(ttl("softTtl", "-1", method, true).isDisabled()).isTrue();
-    assertThat(ttl("softTtl", "-1 + 0", method, true).isDisabled()).as("a folded expression is a constant").isTrue();
+    CachePlan.Ttl literal = ttl("softTtl", "-1", method, true);
+    assertThat(literal.isConstant()).isTrue();
+    assertThat(literal.evaluate(null)).isEqualTo(CachePlan.Ttl.DISABLE);
+
+    CachePlan.Ttl folded = ttl("softTtl", "-1 + 0", method, true);
+    assertThat(folded.isConstant()).as("a folded expression is a constant").isTrue();
+    assertThat(folded.evaluate(null)).isEqualTo(CachePlan.Ttl.DISABLE);
   }
 
   /**
@@ -181,9 +185,7 @@ class CachePlanTest {
   @Test
   @DisplayName("a read policy carries the declared stale policy and report flag")
   void readPolicyCarriesTheDeclaredKnobs() {
-    LongSupplier zero = () -> 0L;
-
-    GetPolicy policy = CachePlan.readPolicy(zero, zero, false, StalePolicy.RETURN, false);
+    GetPolicy policy = CachePlan.readPolicy(false, StalePolicy.RETURN, false);
 
     assertThat(policy.stalePolicy()).isEqualTo(StalePolicy.RETURN);
     assertThat(policy.report()).isFalse();
@@ -193,13 +195,8 @@ class CachePlanTest {
   @Test
   @DisplayName("a disabled soft window overrides the declared stale policy")
   void disabledSoftWindowForcesReturn() {
-    LongSupplier zero = () -> 0L;
-
-    // REVALIDATE is refused when the plan is built; the supplier-level rule still has to hold for a
-    // soft TTL that only resolves at call time.
-    assertThat(CachePlan.readPolicy(zero, zero, true, StalePolicy.SOFT_REFRESH, true).stalePolicy()).isEqualTo(
-      StalePolicy.RETURN
-    );
+    // REVALIDATE is refused when the plan is built; the policy helper still forces RETURN.
+    assertThat(CachePlan.readPolicy(true, StalePolicy.SOFT_REFRESH, true).stalePolicy()).isEqualTo(StalePolicy.RETURN);
   }
 
   @Test
@@ -282,7 +279,7 @@ class CachePlanTest {
   }
 
   @Test
-  @DisplayName("a dynamic Duration SpEL expression evaluates to milliseconds for read and write policies")
+  @DisplayName("a dynamic Duration SpEL expression evaluates to milliseconds for a write policy")
   void dynamicDurationExpressionEvaluates() {
     Method method = method("oneArg", String.class);
     CachePlan.Ttl dynamicHard = ttl("hardTtl", "#p0", method, false);

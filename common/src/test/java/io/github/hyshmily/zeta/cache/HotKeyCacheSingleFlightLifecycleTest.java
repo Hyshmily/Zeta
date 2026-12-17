@@ -100,7 +100,8 @@ class HotKeyCacheSingleFlightLifecycleTest {
       ),
       new AccessCounter(detector, null, scheduler, 50L, AccessCounter.DEFAULT_DETECTOR_INTERVAL_MS),
       new BroadcastBuffer(scheduler, null, 500, null),
-      new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS)
+      new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
+      null
     );
   }
 
@@ -113,7 +114,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
   @Test
   @DisplayName("a caller-affine load inside a read-write transaction never stores, even after commit")
   void transactionalLoadDoesNotStore() {
-    GetPolicy policy = new GetPolicy(() -> 0L, () -> 0L, StalePolicy.SOFT_REFRESH, true, true);
+    GetPolicy policy = new GetPolicy(StalePolicy.SOFT_REFRESH, true, true);
     TransactionSynchronizationManager.initSynchronization();
     TransactionSynchronizationManager.setActualTransactionActive(true);
     try {

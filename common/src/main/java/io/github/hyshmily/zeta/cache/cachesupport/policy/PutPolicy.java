@@ -215,9 +215,11 @@ public record PutPolicy(long hardTtlMs, long softTtlMs, boolean sync) {
   /**
    * Copy setter: a new policy with the hard TTL replaced by a duration; this instance is unchanged.
    *
-   * <p>The {@link Duration} form carries a duration and nothing else — see
-   * {@link GetPolicy#withHardTtl(Duration)} for why a sub-millisecond value is rejected instead of
-   * truncated into the "inherit" sentinel.
+   * <p>The {@link Duration} form carries a duration and nothing else: it has no "inherit" spelling,
+   * because a policy that inherits simply does not call this setter. Sub-millisecond durations are
+   * rejected rather than truncated — {@code ofNanos(500)} would otherwise become {@code 0ms}, which
+   * the declaration vocabulary reads as "inherit the configured default", so a caller asking for a
+   * 500µs lifetime would silently get the deployment default.
    *
    * @param hardTtl the hard lifetime, at least 1 millisecond
    * @return a new policy carrying the other knobs unchanged

@@ -98,32 +98,21 @@ class BatchStampRangeTest {
   }
 
   @Test
-  void aBatchOfPureHits_shouldNotEvaluateTheTtlSuppliers() {
+  void aBatchOfPureHits_resolvesNoLifetime() {
     try (
       StampTestSupport support = new StampTestSupport(
         new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS)
       )
     ) {
       support.cache.get("k", () -> "v", GetPolicy.defaults());
-      AtomicInteger evaluations = new AtomicInteger();
-      GetPolicy policy = new GetPolicy(
-        () -> {
-          evaluations.incrementAndGet();
-          return 60_000L;
-        },
-        () -> {
-          evaluations.incrementAndGet();
-          return 0L;
-        },
-        StalePolicy.SOFT_REFRESH,
-        false,
-        false
+
+      Map<String, Object> result = support.cache.getAll(
+        List.of("k"),
+        keys -> Map.of(),
+        GetPolicy.defaults().noReport()
       );
 
-      Map<String, Object> result = support.cache.getAll(List.of("k"), keys -> Map.of(), policy);
-
       assertThat(result).containsEntry("k", "v");
-      assertThat(evaluations).as("a pure hit resolves no TTL").hasValue(0);
     }
   }
 

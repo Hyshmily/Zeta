@@ -44,12 +44,13 @@ class InterfaceViewPrecedenceTest {
 
   private ZetaCacheInterceptor interceptor() {
     Zeta zeta = mock(Zeta.class);
-    when(zeta.get(anyString(), any(CacheLoader.class), any(GetPolicy.class))).thenAnswer(invocation -> {
+    HotKeyCache cache = mock(HotKeyCache.class);
+    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       lastKey.set(invocation.getArgument(0));
       CacheLoader<String, Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
-    return new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver);
+    return new ZetaCacheInterceptor(zeta, cache, resolver);
   }
 
   private String call(ZetaCacheInterceptor interceptor, Class<?> first, Class<?> second) {

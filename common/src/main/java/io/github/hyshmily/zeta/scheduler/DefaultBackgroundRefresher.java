@@ -168,19 +168,14 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    *
    * @param cacheKey  the business key to refresh
    * @param reader    the value loader producing a stamped {@link VersionedValue}
-   * @param softTtlMs the resolved soft TTL in milliseconds for the refreshed entry
+   * @param admission the caller's {@code isCacheable} rule, applied to the loaded value
    */
   @Override
-  public void triggerBackgroundRefresh(
-    String cacheKey,
-    Supplier<VersionedValue> reader,
-    Predicate<Object> admission,
-    long softTtlMs
-  ) {
+  public void triggerBackgroundRefresh(String cacheKey, Supplier<VersionedValue> reader, Predicate<Object> admission) {
     if (refreshes.containsKey(cacheKey)) {
       return;
     }
-    submitSoft(cacheKey, softTtlMs, reader, admission);
+    submitSoft(cacheKey, reader, admission);
   }
 
   /**
@@ -193,17 +188,17 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    */
   @Override
   public void triggerBackgroundRefreshBatch(
-    Map<String, Long> softTtls,
+    Set<String> cacheKeys,
     Function<Set<String>, Map<String, VersionedValue>> batchReader,
     BiPredicate<String, Object> admission
   ) {
-    if (softTtls.isEmpty()) {
+    if (cacheKeys.isEmpty()) {
       return;
     }
     CircuitBreakerRegistry.forEachShard(
-      softTtls.keySet(),
+      cacheKeys,
       reloader::shardOf,
-      (shard, shardKeys) -> submitSoftShard(shard, shardKeys, softTtls, batchReader, admission),
+      (shard, shardKeys) -> submitSoftShard(shard, shardKeys, batchReader, admission),
       null
     );
   }
@@ -308,7 +303,6 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           key,
           STATE_HARD,
           snapshot,
-          0L,
           value -> admission.test(key, value),
           future,
           false
@@ -351,21 +345,15 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    * Reserves and submits a soft-refresh ticket without allocating a caller future.
    *
    * @param cacheKey  the business key
-   * @param softTtlMs the soft TTL to apply upon settlement
    * @param reader    the stamped value loader
    * @param admission the caller's {@code isCacheable} rule
    */
-  private void submitSoft(
-    String cacheKey,
-    long softTtlMs,
-    Supplier<VersionedValue> reader,
-    Predicate<Object> admission
-  ) {
+  private void submitSoft(String cacheKey, Supplier<VersionedValue> reader, Predicate<Object> admission) {
     CacheEntry snapshot = liveSnapshot(cacheKey);
     if (snapshot == null || !limiter.tryAcquire()) {
       return;
     }
-    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_SOFT, snapshot, softTtlMs, admission, null, true);
+    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_SOFT, snapshot, admission, null, true);
     if (refreshes.putIfAbsent(cacheKey, ticket) != null) {
       limiter.release();
       return;
@@ -380,7 +368,6 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   private void submitSoftShard(
     String shard,
     Collection<String> shardKeys,
-    Map<String, Long> softTtls,
     Function<Set<String>, Map<String, VersionedValue>> batchReader,
     BiPredicate<String, Object> admission
   ) {
@@ -401,12 +388,10 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           }
           permitHeld = new AtomicBoolean(true);
         }
-        long softTtlMs = Objects.requireNonNull(softTtls.get(key));
         RefreshTicket ticket = new RefreshTicket(
           key,
           STATE_SOFT,
           snapshot,
-          softTtlMs,
           value -> admission.test(key, value),
           null,
           false
@@ -594,7 +579,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       return raced != null ? raced.upgradeToHard() : LIMITER_SKIPPED;
     }
     CompletableFuture<RenewOutcome> hardFuture = new CompletableFuture<>();
-    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_HARD, snapshot, 0L, admission, hardFuture, true);
+    RefreshTicket ticket = new RefreshTicket(cacheKey, STATE_HARD, snapshot, admission, hardFuture, true);
     RefreshTicket raced = refreshes.putIfAbsent(cacheKey, ticket);
     if (raced != null) {
       limiter.release();
@@ -676,7 +661,6 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     private final String key;
     private final boolean ownsPermit;
     private final CacheEntry snapshot;
-    private final long refreshSoftTtlMs;
     /** The caller's {@code isCacheable} rule, applied to the loaded value before any write. */
     private final Predicate<Object> admission;
 
@@ -690,26 +674,23 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     /**
      * Creates a refresh ticket bound to a live resident snapshot.
      *
-     * @param key              the business key
-     * @param initialState     {@link #STATE_SOFT} or {@link #STATE_HARD}
-     * @param snapshot         the resident this ticket reserved, compared by identity on settlement
-     * @param refreshSoftTtlMs the soft TTL to apply on soft settlement
-     * @param admission        the caller's {@code isCacheable} rule
-     * @param hardFuture       pre-allocated future for hard renewals, or {@code null} for soft
-     * @param ownsPermit       {@code true} when retiring this ticket releases a limiter permit
+     * @param key          the business key
+     * @param initialState {@link #STATE_SOFT} or {@link #STATE_HARD}
+     * @param snapshot     the resident this ticket reserved, compared by identity on settlement
+     * @param admission    the caller's {@code isCacheable} rule
+     * @param hardFuture   pre-allocated future for hard renewals, or {@code null} for soft
+     * @param ownsPermit   {@code true} when retiring this ticket releases a limiter permit
      */
     private RefreshTicket(
       String key,
       int initialState,
       CacheEntry snapshot,
-      long refreshSoftTtlMs,
       Predicate<Object> admission,
       @Nullable CompletableFuture<RenewOutcome> hardFuture,
       boolean ownsPermit
     ) {
       this.key = key;
       this.snapshot = snapshot;
-      this.refreshSoftTtlMs = refreshSoftTtlMs;
       this.admission = admission;
       this.state = initialState;
       this.completion = hardFuture;
@@ -963,7 +944,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
             .editEntry(base)
             .value(loaded.value())
             .version(Math.max(base.getDataVersion(), loaded.dataVersion()));
-          CacheEntry updated = (hard ? draft.rearmExpiry() : draft.softTtl(refreshSoftTtlMs)).build();
+          CacheEntry updated = (hard ? draft.rearmExpiry() : draft.rearmSoftExpiry()).build();
           if (hard) {
             outcome[0] = new RenewOutcome.Applied(updated);
           }
@@ -988,8 +969,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      * whereas a peer REFRESH degradation keeps the resident intact while writing a higher tombstone
      * (design decisions: expiry and refresh).
      *
-     * <p>A permanent entry has no hard deadline to park the soft window on, so it re-arms with
-     * {@link #refreshSoftTtlMs} instead and stays refreshable.
+     * <p>A permanent entry has no hard deadline to park the soft window on, so it re-arms from its
+     * own stored soft duration instead and stays refreshable.
      */
     private void closeRetryWindow() {
       boolean[] closed = { false };
@@ -1001,8 +982,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           }
           closed[0] = true;
           EntryDraft draft = entryLifecycle.editEntry(entry);
-          if (entry.getHardExpireAtMs() == Long.MAX_VALUE && refreshSoftTtlMs > 0L) {
-            return draft.softTtl(refreshSoftTtlMs).build();
+          if (entry.getHardExpireAtMs() == Long.MAX_VALUE && entry.getSoftTtlMs() > 0L) {
+            return draft.rearmSoftExpiry().build();
           }
           return draft.softExpiryAt(entry.getHardExpireAtMs()).build();
         });

@@ -558,7 +558,7 @@ public class WarmConfiguration {
         rule.loader(bannerRepo::loadCurrent).ttlPermanent(Duration.ofSeconds(30)).warm(HeatTrigger.CLUSTER)
       );
 
-      // 4. Static lifetime for a pattern with no programmatic trigger: prewarm, renewal and a
+      // 4. Static lifetime for a pattern with no programmatic trigger: read-through misses, prewarm, renewal and a
       // peer-written value are all built under this TTL instead of the global zeta.local.hard-ttl-ms
       registry.pattern("flash:*", (rule) -> rule.ttl(Duration.ofSeconds(30)));
 
@@ -580,11 +580,11 @@ public class WarmConfiguration {
 
 Zeta provides declarative annotations similar in style to Spring Cache, with stricter semantics:
 
-| Annotation        | Target                          | Core Semantics                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ----------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ZetaCached`     | Method, Annotation Type         | Read-through: returns immediately on hit; on miss executes once and caches non-`null` results. `key` is mandatory and its SpEL result is the literal cache key. `condition` runs before key evaluation; `Optional<T>` is unwrapped automatically. `hardTtl` / `softTtl` accept readable duration literals (`"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"7d"`, `"PT5M"`), `"permanent"` (`hardTtl` only), `"off"` (`softTtl` only), integer ms, `${...}` placeholders, or SpEL returning `Duration` / `Number` / `String`. `stalePolicy` (`SOFT_REFRESH` / `REVALIDATE` / `RETURN`) and `report` control stale handling and Worker reporting. Optional `warmPattern` registers the method itself as its key pattern's background loader when invertible (0-arg exact key or 1 invertible scalar arg for a trailing-`*` prefix; background triggers and static pattern TTLs stay in `ZetaWarmConfigurer` / `zeta.local.warm.overrides`). |
-| `@ZetaPut`        | Method, Annotation Type         | Write-through: executes method body first, then caches non-`null` results. `key` is mandatory and supports `#result` (evaluated post-return); `hardTtl` / `softTtl` accept the same duration, keyword, placeholder, and SpEL forms as `@ZetaCached`; defaults to `sync = false` (local-only, like `PutPolicy.defaults()`). May carry `@ZetaInvalidate` removals on the same method.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `@ZetaInvalidate` | Method, Annotation (Repeatable) | Cache invalidation: runs after method return by default (supports `#result`); `beforeInvocation = true` invalidates beforehand. Targets strictly one of `key` (`invalidate`), `keys` (array/`Iterable` batch via `invalidateAll`), or `prefix` (`clearPrefix` semantics); declaring none or more than one fails startup.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Annotation        | Target                          | Core Semantics                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ZetaCached`     | Method, Annotation Type         | Read-through: returns immediately on hit; on miss executes once and caches non-`null` results. `key` is mandatory and its SpEL result is the literal cache key. `condition` runs before key evaluation; `Optional<T>` is unwrapped automatically. `hardTtl` / `softTtl` are **static** lifetime declarations: readable duration literals (`"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"7d"`, `"PT5M"`), `"permanent"` (`hardTtl` only), `"off"` (`softTtl` only), integer ms, `${...}` placeholders, or context-free SpEL evaluated at startup (expressions depending on invocation arguments/`#root`/beans fail startup; use `@ZetaPut` for a per-call TTL). Declaring `warmPattern` also registers this static TTL as the pattern's `TtlContract`, so read fills, prewarm, refresh and renewal share one lifetime. `stalePolicy` (`SOFT_REFRESH` / `REVALIDATE` / `RETURN`) and `report` control stale handling and Worker reporting. Optional `warmPattern` registers the method itself as its key pattern's background loader when invertible (0-arg exact key or 1 invertible scalar arg for a trailing-`*` prefix; background triggers stay in `ZetaWarmConfigurer` / `zeta.local.warm.overrides`). |
+| `@ZetaPut`        | Method, Annotation Type         | Write-through: executes method body first, then caches non-`null` results. `key` is mandatory and supports `#result` (evaluated post-return); `hardTtl` / `softTtl` accept the same duration, keyword, and placeholder forms as `@ZetaCached`, plus invocation-dependent SpEL expressions (including `#result`); defaults to `sync = false` (local-only, like `PutPolicy.defaults()`). May carry `@ZetaInvalidate` removals on the same method.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `@ZetaInvalidate` | Method, Annotation (Repeatable) | Cache invalidation: runs after method return by default (supports `#result`); `beforeInvocation = true` invalidates beforehand. Targets strictly one of `key` (`invalidate`), `keys` (array/`Iterable` batch via `invalidateAll`), or `prefix` (`clearPrefix` semantics); declaring none or more than one fails startup.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ### Composed Annotations
 
@@ -609,7 +609,7 @@ public class CatalogService {
 
   // key / hardTtl / softTtl all support ${...} placeholders (resolved once at startup)
   // hardTtl / softTtl accept readable durations ("500ms", "30s", "5m", "1h", "7d", "PT5M"),
-  // keywords ("permanent" on hardTtl, "off" on softTtl), integer ms, and SpEL returning Duration / Number / String.
+  // keywords ("permanent" on hardTtl, "off" on softTtl), integer ms, and startup-folded context-free SpEL (no arguments/beans; per-call TTL uses @ZetaPut).
   // key is required: there is no implicit default key, so write the business key out.
   // The expression's result is stored verbatim — "catalog:7:1" here — and every non-null scalar is
   // accepted (String.valueOf), while arrays, Collections and Maps are rejected as a top-level key.
@@ -628,16 +628,16 @@ public class CatalogService {
   }
 }
 
-// 2. Soft Expiration (Stale-While-Revalidate) + Dynamic TTL
+// 2. Soft Expiration (Stale-While-Revalidate) + pattern-level static TTL
 @Service
 public class OrderReadService {
 
   // softTtl = "10s": returns stale value immediately after soft expiry and coalesces a single background refresh
-  // hardTtl supports dynamic SpEL (returning Duration, Number, or duration String): evaluated only on miss or refresh; zero overhead on L1 hit path
+  // hardTtl is static (per-class lifetimes go in the key pattern's ZetaWarmConfigurer TTL); per-call TTL belongs to @ZetaPut
   // Note: background refresh invokes the target method directly via reflection, bypassing outer transaction/security aspects;
   // do not configure softTtl on methods that depend on request-scoped context
-  @ZetaCached(key = "'orders:' + #orderId", softTtl = "10s", hardTtl = "#isVip ? '2m' : '1m'")
-  public Order getOrder(String orderId, boolean isVip) {
+  @ZetaCached(key = "'orders:' + #orderId", softTtl = "10s", hardTtl = "1m")
+  public Order getOrder(String orderId) {
     return orderRepository.findById(orderId);
   }
 }
@@ -665,7 +665,7 @@ public class BannerReadService {
 
   // An exact business key needs no SpEL beyond a quoted literal.
   // Declaring warmPattern binds this method itself as the background loader for "home_banner",
-  // while prewarm/keep-warm triggers and static pattern TTLs live in ZetaWarmConfigurer or zeta.local.warm.overrides.
+  // while prewarm/keep-warm triggers (and any pattern TTL overrides) live in ZetaWarmConfigurer or zeta.local.warm.overrides.
   // Prefix patterns (e.g. warmPattern = "users:*", key = "'users:' + #id") require a single invertible scalar parameter;
   // multi-arg keys or methods needing caller-scoped advice register via ZetaWarmConfigurer instead.
   @ZetaCached(key = "'home_banner'", warmPattern = "home_banner", report = true)
@@ -835,8 +835,8 @@ public class ZetaStrategyConfiguration {
         }
         String flashId = context.stripPrefix("flash:");
         if (flashId != null) {
-          // 1-arg Duration inherits the global default soft TTL; 2-arg (hardTtl, null) disables soft TTL
-          context.prewarm(() -> flashSaleLoader.load(context.key()), Duration.ofSeconds(30), Duration.ofSeconds(10));
+          // Prewarm stores under the key pattern's static TTL (declared via ZetaWarmConfigurer pattern.ttl(...))
+          context.prewarm(() -> flashSaleLoader.load(context.key()));
           return;
         }
         context.prewarm(); // The key pattern's prewarm policy + static TTL

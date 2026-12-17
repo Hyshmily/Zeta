@@ -70,7 +70,7 @@ import org.jspecify.annotations.Nullable;
  *     key -> repo.findByKey(key),
  *     (key, value) -> !value.isDraft()
  * );
- * User current = zeta.get("users:42", loader, GetPolicy.ofTtl(Duration.ofMinutes(5)));
+ * User current = zeta.get("users:42", loader, GetPolicy.defaults());
  *
  * // Separate foreground load (with caller context) and background reload (stateless)
  * CacheLoader<String, Quote> quoteLoader = CacheLoader.reloading(
@@ -270,9 +270,9 @@ public interface CacheLoader<K, V> {
    * User user = zeta.get("users:42", () -> repo.findById(42L));
    * User same = zeta.get("users:42", CacheLoader.supplying(() -> repo.findById(42L)));
    *
-   * // Reusable loader bound to one lookup argument, with an explicit TTL policy:
+   * // Reusable loader bound to one lookup argument:
    * CacheLoader<String, User> byId = CacheLoader.supplying(() -> repo.findById(42L));
-   * zeta.get("users:42", byId, GetPolicy.ofTtl(Duration.ofMinutes(5)));
+   * zeta.get("users:42", byId);
    * zeta.refresh("users:42", byId, RefreshPolicy.synced());
    * }</pre>
    *

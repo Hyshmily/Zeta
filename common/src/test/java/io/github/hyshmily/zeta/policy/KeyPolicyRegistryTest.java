@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import java.time.Duration;
 import org.junit.jupiter.api.DisplayName;
@@ -369,6 +370,41 @@ class KeyPolicyRegistryTest {
     KeyPattern family = KeyPattern.parse("users:*");
     assertThatThrownBy(() -> family.matches(null)).isInstanceOf(NullPointerException.class);
     assertThatThrownBy(() -> family.isParentOf(null)).isInstanceOf(NullPointerException.class);
+  }
+
+  @Test
+  @DisplayName(
+    "live global TTL updates reach unmatched keys and TTL-less patterns after freeze while declared contracts hold"
+  )
+  void liveGlobalTtlUpdatesApplyToUnmatchedAndTtlLessPatternsAfterFreeze() {
+    ZetaProperties properties = new ZetaProperties();
+    properties.setHardTtlMs(60_000L);
+    properties.setSoftTtlMs(10_000L);
+    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
+    DefaultWarmRegistry registry = DefaultWarmRegistry.create(policies);
+    registry.pattern("vip:*", rule -> rule.ttl(Duration.ofMinutes(10), Duration.ofMinutes(1)).loader(key -> "v"));
+    registry.pattern("vip:gold:*", rule -> rule.prewarm(HeatTrigger.LOCAL));
+    registry.pattern("orders:*", rule -> rule.loader(key -> "v"));
+    registry.pattern("orders:fast:*", rule -> rule.prewarm(HeatTrigger.OFF));
+    policies.validateAndFreeze();
+
+    properties.setHardTtlMs(120_000L);
+    properties.setSoftTtlMs(25_000L);
+
+    TtlContract expectedLive = new TtlContract(120_000L, 25_000L);
+    assertThat(policies.defaultPolicy().ttl()).isEqualTo(expectedLive);
+    assertThat(policies.resolve("other:1").ttl()).isEqualTo(expectedLive);
+    assertThat(policies.resolveTtl("other:1")).isEqualTo(expectedLive);
+    assertThat(policies.resolve("orders:1").ttl()).isEqualTo(expectedLive);
+    assertThat(policies.resolveTtl("orders:1")).isEqualTo(expectedLive);
+    assertThat(policies.resolve("orders:fast:1").ttl()).isEqualTo(expectedLive);
+    assertThat(policies.resolveTtl("orders:fast:1")).isEqualTo(expectedLive);
+
+    TtlContract expectedDeclared = new TtlContract(600_000L, 60_000L);
+    assertThat(policies.resolve("vip:1").ttl()).isEqualTo(expectedDeclared);
+    assertThat(policies.resolveTtl("vip:1")).isEqualTo(expectedDeclared);
+    assertThat(policies.resolve("vip:gold:1").ttl()).isEqualTo(expectedDeclared);
+    assertThat(policies.resolveTtl("vip:gold:1")).isEqualTo(expectedDeclared);
   }
 
   /** Declares one operator override on {@code ZetaProperties}, the way a YAML document binds it. */

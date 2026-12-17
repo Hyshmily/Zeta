@@ -130,70 +130,29 @@ class OptionRecordsTest {
   class Get {
 
     @Test
-    @DisplayName("-1 disables soft and is rejected on hard")
-    void minusOneDisablesSoftAndIsRejectedOnHard() {
-      assertThat(GetPolicy.defaults().withSoftTtl(-1L).softTtlMs().getAsLong()).isEqualTo(-1L);
-      assertThatThrownBy(() -> GetPolicy.defaults().withHardTtl(-1L))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("out of range");
-      assertThatThrownBy(() -> GetPolicy.defaults().withSoftTtl(-2L))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("out of range");
-    }
-
-    @Test
-    @DisplayName("a negative hard TTL override is rejected at construction")
-    void otherNegativeTtlsAreRejected() {
-      assertThatThrownBy(() -> GetPolicy.defaults().withHardTtl(-5L))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("out of range");
-    }
-
-    @Test
     @DisplayName("a null stalePolicy is rejected by the canonical constructor and withStalePolicy")
     void nullStalePolicyIsRejected() {
-      assertThatThrownBy(() -> new GetPolicy(null, null, null, true, false))
+      assertThatThrownBy(() -> new GetPolicy(null, true, false))
         .isInstanceOf(NullPointerException.class)
         .hasMessageContaining("stalePolicy must not be null");
       assertThatThrownBy(() -> GetPolicy.defaults().withStalePolicy(null)).isInstanceOf(NullPointerException.class);
     }
 
     @Test
-    @DisplayName("zero means 'use the configured default', not an error")
-    void zeroIsAccepted() {
-      assertThatCode(() -> GetPolicy.defaults().withHardTtl(0L).withSoftTtl(0L)).doesNotThrowAnyException();
-      assertThat(GetPolicy.defaults().hardTtlMs().getAsLong()).isZero();
-    }
-
-    @Test
-    @DisplayName("copy setters return a new policy and validate the replaced TTL")
+    @DisplayName("copy setters return a new policy and leave the receiver unchanged")
     void copySettersAreImmutable() {
-      GetPolicy base = GetPolicy.defaults().withHardTtl(30_000).withSoftTtl(-1L).withReport(false);
+      GetPolicy base = GetPolicy.defaults().withReport(false).callerRuns();
 
-      assertThat(base.hardTtlMs().getAsLong()).isEqualTo(30_000L);
-      assertThat(base.softTtlMs().getAsLong()).isEqualTo(-1L);
       assertThat(base.report()).isFalse();
-      assertThat(GetPolicy.defaults().hardTtlMs().getAsLong()).isZero();
+      assertThat(base.callerRunsLoader()).isTrue();
       assertThat(GetPolicy.defaults().report()).isTrue();
-      assertThat(
-        GetPolicy.defaults()
-          .withHardTtl(() -> 7L)
-          .hardTtlMs()
-          .getAsLong()
-      ).isEqualTo(7L);
-      assertThatThrownBy(() -> GetPolicy.defaults().withHardTtl(-3L)).isInstanceOf(IllegalArgumentException.class);
+      assertThat(GetPolicy.defaults().callerRunsLoader()).isFalse();
+      assertThat(GetPolicy.defaults().withCallerRunsLoader(false).callerRunsLoader()).isFalse();
     }
 
     @Test
     @DisplayName("the named factories build one policy instead of two chained copies")
     void namedFactories() {
-      GetPolicy permanent = GetPolicy.permanentHardTtl();
-      assertThat(permanent.hardTtlMs().getAsLong()).isEqualTo(Long.MAX_VALUE);
-
-      GetPolicy paired = GetPolicy.ofTtl(java.time.Duration.ofSeconds(30), null);
-      assertThat(paired.hardTtlMs().getAsLong()).isEqualTo(30_000L);
-      assertThat(paired.softTtlMs().getAsLong()).as("null disables the soft window").isEqualTo(-1L);
-
       GetPolicy strict = GetPolicy.defaults().revalidate().noReport();
       assertThat(strict.stalePolicy()).isEqualTo(StalePolicy.REVALIDATE);
       assertThat(GetPolicy.defaults().returnStale().stalePolicy()).isEqualTo(StalePolicy.RETURN);
