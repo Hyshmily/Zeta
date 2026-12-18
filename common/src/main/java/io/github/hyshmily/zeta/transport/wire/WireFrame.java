@@ -16,8 +16,10 @@
 package io.github.hyshmily.zeta.transport.wire;
 
 import io.github.hyshmily.zeta.util.Internal;
+import java.util.Arrays;
 import java.util.Objects;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 /**
  * One encoded transport frame: the plane tag in {@code bytes[0]}, the plane's fields behind it.
@@ -86,8 +88,8 @@ public record WireFrame(byte[] bytes) {
    *
    * @param bytes the encoded frame, at least one byte, whose first byte is a plane tag
    */
-  public WireFrame(byte[] bytes) {
-    this.bytes = Objects.requireNonNull(bytes, "bytes must not be null");
+  public WireFrame {
+    Objects.requireNonNull(bytes, "bytes must not be null");
     if (bytes.length == 0) {
       throw new IllegalArgumentException("a wire frame needs at least its tag byte");
     }
@@ -109,6 +111,16 @@ public record WireFrame(byte[] bytes) {
    */
   public int size() {
     return bytes.length;
+  }
+
+  @Override
+  public boolean equals(@Nullable Object other) {
+    return this == other || (other instanceof WireFrame frame && Arrays.equals(bytes, frame.bytes));
+  }
+
+  @Override
+  public int hashCode() {
+    return Arrays.hashCode(bytes);
   }
 
   @Override

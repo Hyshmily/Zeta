@@ -172,20 +172,6 @@ public record PutPolicy(long hardTtlMs, long softTtlMs, boolean sync) {
   }
 
   /**
-   * Builds write options from static TTL overrides with explicit cluster sync
-   * control.
-   *
-   * @param hardTtlMs hard TTL override ({@code 0} = configured default;
-   *                  {@link Long#MAX_VALUE} for permanent entry)
-   * @param softTtlMs soft TTL override ({@code 0} = configured default, {@code -1} = disabled)
-   * @param sync      whether peers are told to invalidate this key
-   * @return a new options instance
-   */
-  public static PutPolicy create(long hardTtlMs, long softTtlMs, boolean sync) {
-    return of(hardTtlMs, softTtlMs, sync);
-  }
-
-  /**
    * Copy setter: a new policy with the hard TTL replaced by a static value; this instance is
    * unchanged.
    *
@@ -196,7 +182,7 @@ public record PutPolicy(long hardTtlMs, long softTtlMs, boolean sync) {
    *                                  packed maximum other than {@link Long#MAX_VALUE}
    */
   public PutPolicy withHardTtl(long hardTtlMs) {
-    return of(hardTtlMs, softTtlMs, sync);
+    return hardTtlMs == this.hardTtlMs ? this : of(hardTtlMs, softTtlMs, sync);
   }
 
   /**
@@ -209,7 +195,7 @@ public record PutPolicy(long hardTtlMs, long softTtlMs, boolean sync) {
    *                                  packed maximum other than {@link Long#MAX_VALUE}
    */
   public PutPolicy withSoftTtl(long softTtlMs) {
-    return of(hardTtlMs, softTtlMs, sync);
+    return softTtlMs == this.softTtlMs ? this : of(hardTtlMs, softTtlMs, sync);
   }
 
   /**
@@ -277,11 +263,9 @@ public record PutPolicy(long hardTtlMs, long softTtlMs, boolean sync) {
    * @throws NullPointerException     when {@code hardTtl} is {@code null}
    */
   public PutPolicy withTtl(Duration hardTtl, @Nullable Duration softTtl) {
-    return new PutPolicy(
-      TtlPolicy.requireDurationMs(hardTtl, "hardTtl"),
-      softTtl == null ? -1L : TtlPolicy.requireDurationMs(softTtl, "softTtl"),
-      sync
-    );
+    long hard = TtlPolicy.requireDurationMs(hardTtl, "hardTtl");
+    long soft = softTtl == null ? -1L : TtlPolicy.requireDurationMs(softTtl, "softTtl");
+    return hard == this.hardTtlMs && soft == this.softTtlMs ? this : of(hard, soft, sync);
   }
 
   /**
@@ -291,7 +275,7 @@ public record PutPolicy(long hardTtlMs, long softTtlMs, boolean sync) {
    * @return a new policy carrying the TTL overrides unchanged
    */
   public PutPolicy withSync(boolean sync) {
-    return of(hardTtlMs, softTtlMs, sync);
+    return sync == this.sync ? this : of(hardTtlMs, softTtlMs, sync);
   }
 
   private static PutPolicy of(long hardTtlMs, long softTtlMs, boolean sync) {

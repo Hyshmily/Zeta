@@ -146,10 +146,18 @@ public final class HotSnapshotPublisher {
     long fenceVersion = registry.lastDecisionVersion();
     long snapshotId = snapshotIds.incrementAndGet();
 
-    List<HotSnapshot.Entry> chunk = new ArrayList<>();
+    List<HE> entries = registry.hotEntries();
+    if (entries.isEmpty()) {
+      if (!send(target, frame(snapshotId, fenceVersion, 0, true, List.of()))) {
+        log.warn("Aborted HOT snapshot {} at final chunk {}: session outbound queue refused the frame", snapshotId, 0);
+      }
+      return;
+    }
+
+    List<HotSnapshot.Entry> chunk = new ArrayList<>(Math.min(entries.size(), 512));
     long chunkBytes = 0L;
     int chunkIndex = 0;
-    for (HE entry : registry.hotEntries()) {
+    for (HE entry : entries) {
       String key = entry.key();
       long version = broadcaster.publishedHotVersion(key, entry.version(), nowMs);
       if (version == 0L) {

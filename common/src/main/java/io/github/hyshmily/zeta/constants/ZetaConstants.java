@@ -26,19 +26,25 @@ import io.github.hyshmily.zeta.util.Internal;
  * {@link io.github.hyshmily.zeta.transport.wire.WireCodec}).
  */
 @Internal
-public interface ZetaConstants {
+public final class ZetaConstants {
+
+  private ZetaConstants() {}
+
   /** Logged at DEBUG when a sync operation is skipped because no publisher is available. */
-  String NO_SYNC_PUBLISHER_MESSAGE = "No sync publisher found, please enable zeta.sync";
+  public static final String NO_SYNC_PUBLISHER_MESSAGE = "No sync publisher found, please enable zeta.sync";
 
   /** Increment value applied to the local TopK frequency counter on each access. */
-  int TOPK_INCR = 1;
+  public static final int TOPK_INCR = 1;
 
   /** Thread name prefixes for zeta thread pools. */
   @Internal
-  interface Threads {
+  public static final class Threads {
+
+    private Threads() {}
+
     /** General zeta operations. */
-    String PREFIX_KEY = "zeta-";
+    public static final String PREFIX_KEY = "zeta-";
     /** Shared scheduler pool. */
-    String PREFIX_SCHEDULER = "zeta-scheduler";
+    public static final String PREFIX_SCHEDULER = "zeta-scheduler";
   }
 }

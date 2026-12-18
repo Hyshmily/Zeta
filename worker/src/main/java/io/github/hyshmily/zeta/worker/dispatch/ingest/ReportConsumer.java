@@ -121,7 +121,7 @@ public class ReportConsumer {
    * @param senderApp   the reporting application's name, or {@code null} when the frame declares none
    * @param timestamp   the batch's wall-clock send time
    * @param targetEpoch the incarnation the batch was addressed to
-   * @param size        the declared entry count, not yet validated
+   * @param size        the validated entry count from the decoder
    * @return {@code true} when the batch is worth decoding
    */
   private boolean acceptHeader(@Nullable String senderApp, long timestamp, long targetEpoch, int size) {
@@ -131,7 +131,7 @@ public class ReportConsumer {
     }
 
     if (!pipeline.enabled()) {
-      metrics.countDisabledReport(Math.max(0, size));
+      metrics.countDisabledReport(size);
       return false;
     }
 
@@ -206,6 +206,9 @@ public class ReportConsumer {
    */
   private static long ageMillis(long now, long timestamp) {
     long diff = now - timestamp;
-    return ((now ^ timestamp) & (now ^ diff)) < 0L ? Long.MAX_VALUE : diff;
+    if (((now ^ timestamp) & (now ^ diff)) < 0L) {
+      return now >= 0L ? Long.MAX_VALUE : Long.MIN_VALUE;
+    }
+    return diff;
   }
 }

@@ -168,6 +168,9 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
             if (plan != null) {
               return dispatch(invocation, plan, target, table.userClass(), arguments(invocation));
             }
+            if (!declaring.isInterface()) {
+              return invocation.proceed();
+            }
           } else if (
             table.userClass().isInterface() && target instanceof Advised && Proxy.isProxyClass(target.getClass())
           ) {
@@ -323,6 +326,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     ReadLoader loader = new ReadLoader(view, plan, targetClass, target, invocation, view == args ? pre : null);
     try {
       Object value = cache.get(key, loader, plan.policy(), plan.fillTtl());
+      loader.rethrowForegroundUnlessFailure();
       return plan.optional() ? Optional.ofNullable(value) : value;
     } catch (CheckedBodyFailure failure) {
       throw failure.original();
@@ -835,6 +839,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     private @Nullable MethodInvocation chain;
     private volatile @Nullable Thread invocationThread;
     private @Nullable ZetaEvaluationContext foregroundContext;
+    private @Nullable RuntimeException foregroundUnlessFailure;
     private volatile PlanResolver.@Nullable InvocableMethod invocable;
 
     /** Creates a loader bound to one foreground read invocation and its snapshotted arguments. */
@@ -923,8 +928,21 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       if (unless.absent()) {
         return true;
       }
-      ZetaEvaluationContext context = unless.needsGuardContext() ? evaluationContext().bindResult(value) : null;
-      return !unless.evalVeto(args, context);
+      try {
+        ZetaEvaluationContext context = unless.needsGuardContext() ? evaluationContext().bindResult(value) : null;
+        return !unless.evalVeto(args, context);
+      } catch (RuntimeException e) {
+        if (Thread.currentThread() == invocationThread) {
+          foregroundUnlessFailure = e;
+        }
+        throw e;
+      }
+    }
+
+    void rethrowForegroundUnlessFailure() {
+      if (foregroundUnlessFailure != null) {
+        throw foregroundUnlessFailure;
+      }
     }
 
     /**
@@ -937,6 +955,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       invocationThread = null;
       chain = null;
       foregroundContext = null;
+      foregroundUnlessFailure = null;
     }
 
     /**

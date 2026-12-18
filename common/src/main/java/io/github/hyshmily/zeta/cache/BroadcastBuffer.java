@@ -464,25 +464,29 @@ public class BroadcastBuffer implements DisposableBean {
    * @return {@code true} when the record is buffered, {@code false} when the entry cap dropped it
    */
   private boolean mergeInto(String key, long version) {
-    if (pendingSizeApprox.get() >= MAX_PENDING_ENTRIES && !pending.containsKey(key)) {
+    Long existing = pending.get(key);
+    if (existing != null && existing >= version) {
+      return true;
+    }
+    if (existing == null && pendingSizeApprox.get() >= MAX_PENDING_ENTRIES) {
       saturationDropCounter.incrementAndGet();
       return false;
     }
-    boolean[] accepted = { true };
-    pending.compute(key, (k, old) -> {
-      if (old == null) {
-        if (pendingSizeApprox.incrementAndGet() > MAX_PENDING_ENTRIES) {
-          // Concurrent inserts in other bins can overshoot the cap by one each; undo this one.
-          pendingSizeApprox.decrementAndGet();
-          saturationDropCounter.incrementAndGet();
-          accepted[0] = false;
-          return null;
+    return (
+      pending.compute(key, (k, old) -> {
+        if (old == null) {
+          if (pendingSizeApprox.incrementAndGet() > MAX_PENDING_ENTRIES) {
+            // Concurrent inserts in other bins can overshoot the cap by one each; undo this one.
+            pendingSizeApprox.decrementAndGet();
+            saturationDropCounter.incrementAndGet();
+            return null;
+          }
+          return version;
         }
-        return version;
-      }
-      return Math.max(version, old);
-    });
-    return accepted[0];
+        return Math.max(version, old);
+      }) !=
+      null
+    );
   }
 
   /**
@@ -624,22 +628,11 @@ public class BroadcastBuffer implements DisposableBean {
     if (pub == null) {
       return;
     }
-
-    long failed = 0L;
-    RuntimeException firstError = null;
+    RefreshBatch batch = new RefreshBatch(pub);
     for (Map.Entry<String, Long> entry : toFlush.entrySet()) {
-      try {
-        if (!pub.broadcastRefresh(entry.getKey(), entry.getValue())) {
-          failed++;
-        }
-      } catch (RuntimeException e) {
-        failed++;
-        if (firstError == null) {
-          firstError = e;
-        }
-      }
+      batch.send(entry.getKey(), entry.getValue());
     }
-    reportSendFailures(failed, toFlush.size(), firstError);
+    reportSendFailures(batch.failed, toFlush.size(), batch.firstError);
   }
 
   /**
@@ -653,12 +646,28 @@ public class BroadcastBuffer implements DisposableBean {
     if (pub == null) {
       return;
     }
-
-    long failed = 0L;
-    RuntimeException firstError = null;
+    RefreshBatch batch = new RefreshBatch(pub);
     for (SyncEntry item : toFlush) {
+      batch.send(item.key(), item.version());
+    }
+    reportSendFailures(batch.failed, toFlush.size(), batch.firstError);
+  }
+
+  private static final class RefreshBatch {
+
+    private final CacheSyncPublisher pub;
+    long failed;
+
+    @Nullable
+    RuntimeException firstError;
+
+    RefreshBatch(CacheSyncPublisher pub) {
+      this.pub = pub;
+    }
+
+    void send(String key, long version) {
       try {
-        if (!pub.broadcastRefresh(item.key(), item.version())) {
+        if (!pub.broadcastRefresh(key, version)) {
           failed++;
         }
       } catch (RuntimeException e) {
@@ -668,8 +677,6 @@ public class BroadcastBuffer implements DisposableBean {
         }
       }
     }
-
-    reportSendFailures(failed, toFlush.size(), firstError);
   }
 
   /**

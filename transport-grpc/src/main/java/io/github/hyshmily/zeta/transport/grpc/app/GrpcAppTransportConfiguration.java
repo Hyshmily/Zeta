@@ -80,7 +80,6 @@ public class GrpcAppTransportConfiguration {
    * @return the dispatcher, unresolved until the last singleton is ready
    */
   @Bean
-  @SuppressWarnings("all")
   DownlinkDispatcher grpcDownlinkDispatcher(
     ObjectProvider<WorkerListener> listeners,
     ObjectProvider<CacheSyncListener> syncListeners,
@@ -103,7 +102,6 @@ public class GrpcAppTransportConfiguration {
    */
   @Bean(destroyMethod = "close")
   @ConditionalOnMissingBean
-  @SuppressWarnings("all")
   public GrpcAppLinks grpcAppLinks(
     TransportProperties transport,
     ZetaAppProperties appProperties,

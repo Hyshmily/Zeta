@@ -168,6 +168,7 @@ public class WorkerListener {
     heatDirectory.setPassiveEndSink(null);
     dispatcher.close();
     snapshots.clear();
+    seenEpochs.clear();
   }
 
   /**
@@ -349,7 +350,7 @@ public class WorkerListener {
     // Fold against the same liveness rule grant() applies so a dead incarnation's stamp cannot
     // suppress decisions from the replacement incarnation.
     DecisionStamp effective = heatDirectory.liveStampOf(batch.get(0).decision().key());
-    if (effective != null && !sameIncarnation(effective, batch.get(0).decision().stamp())) {
+    if (effective != null && !effective.sameIncarnationAs(batch.get(0).decision().stamp())) {
       // A cross-node takeover. The resident lease still belongs to the prior owner, and the ring
       // may still route the key there, so folding `[HOT(newOwner), COOL(newOwner)]` into the COOL
       // alone would have that COOL rejected as a ghost — the prior owner's lease would survive, and
@@ -490,7 +491,7 @@ public class WorkerListener {
    * prewarm work never runs on the receiving thread.
    */
   private void onDispatchRejected(WorkerDecision decision) {
-    if (decision.isHot()) {
+    if (closed || decision.isHot()) {
       return;
     }
     coolDispatchRejections.increment();
@@ -529,17 +530,6 @@ public class WorkerListener {
       }
     }
     return true;
-  }
-
-  /**
-   * Whether two stamps come from the same Worker incarnation, the comparison the fold relies on.
-   *
-   * @param first  the resident lease's stamp
-   * @param second the incoming decision's stamp
-   * @return {@code true} when both name one node and one epoch
-   */
-  private static boolean sameIncarnation(DecisionStamp first, DecisionStamp second) {
-    return first.sameIncarnationAs(second);
   }
 
   /**
@@ -683,6 +673,9 @@ public class WorkerListener {
    * @param present      the keys the snapshot listed
    */
   private void reconcileAbsent(String workerId, long epoch, long fenceVersion, Set<String> present) {
+    if (closed) {
+      return;
+    }
     List<HeatLease> absentLeases = heatDirectory.absentLeases(workerId, epoch, fenceVersion, present);
     Set<String> candidates = new LinkedHashSet<>(CollectionSizing.capacity(absentLeases.size()));
     for (HeatLease lease : absentLeases) {
@@ -694,8 +687,14 @@ public class WorkerListener {
       }
     });
     for (String cacheKey : candidates) {
+      if (closed) {
+        return;
+      }
       if (dispatcher.submitControl(cacheKey, new SnapshotRevoke(cacheKey, workerId, epoch, fenceVersion))) {
         continue;
+      }
+      if (closed) {
+        return;
       }
       // A refused revocation still ends the lease — an unrefused ghost HOT would outlive the
       // Worker — but runs no user hook, exactly like a refused COOL.
@@ -817,7 +816,7 @@ public class WorkerListener {
     @GuardedBy("this")
     private boolean broken;
 
-    /** Set once the last chunk was appended or the key set was handed off; no later chunk may mutate it. */
+    /** Set once the last chunk was appended; no later chunk may mutate the seen-key set. */
     @GuardedBy("this")
     private boolean completed;
 
@@ -868,10 +867,6 @@ public class WorkerListener {
      * @return the sequence's keys, owned by the caller
      */
     synchronized Set<String> takeSeenKeys() {
-      // Seal the assembly before handing out its set: a thread that obtained the assembly before
-      // it was removed from the map may still call append(), which must not mutate the set while
-      // the caller iterates it.
-      completed = true;
       return seenKeys;
     }
 

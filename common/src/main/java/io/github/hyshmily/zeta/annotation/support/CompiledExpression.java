@@ -17,6 +17,8 @@ package io.github.hyshmily.zeta.annotation.support;
 
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
+import java.util.Collection;
+import java.util.Map;
 import java.util.Objects;
 import lombok.Getter;
 import org.jspecify.annotations.Nullable;
@@ -149,7 +151,8 @@ public final class CompiledExpression {
     String role,
     Method method,
     ParameterBindings bindings,
-    boolean resultAllowed
+    boolean resultAllowed,
+    boolean guard
   ) {
     String text = raw == null ? null : raw.strip();
     if (text == null || text.isEmpty()) {
@@ -166,7 +169,9 @@ public final class CompiledExpression {
       boolean pure =
         !inspector.referencesResult && !inspector.referencesInvocationContext && !inspector.referencesRuntimeCall;
       DirectPredicate predicate =
-        inspector.referencesResult || inspector.referencesRoot ? null : extractPredicate(root, method, true, bindings);
+        !guard || inspector.referencesResult || inspector.referencesRoot
+          ? null
+          : extractPredicate(root, method, true, bindings);
       return new CompiledExpression(
         text,
         pure,
@@ -283,6 +288,42 @@ public final class CompiledExpression {
       return -1;
     }
     return nonVarargsSlot(method, bindings, singleVariable);
+  }
+
+  /** A string-literal prefix concatenated with one non-varargs scalar parameter slot. */
+  public record PrefixedSlot(String prefix, int slot) {}
+
+  /**
+   * Recognizes {@code 'prefix:' + #arg} when {@code #arg} is a non-varargs scalar parameter, so
+   * key evaluation skips SpEL context allocation and AST interpretation.
+   */
+  public @Nullable PrefixedSlot prefixedArgumentSlot(Method method, ParameterBindings bindings) {
+    if (referencesResult() || referencesRoot() || !(expression instanceof SpelExpression spel)) {
+      return null;
+    }
+    SpelNode root = spel.getAST();
+    if (
+      !(root instanceof OpPlus) ||
+      root.getChildCount() != 2 ||
+      !(root.getChild(0) instanceof StringLiteral literal) ||
+      !(root.getChild(1) instanceof VariableReference ref)
+    ) {
+      return null;
+    }
+    int slot = nonVarargsSlot(method, bindings, variableName(ref));
+    if (slot < 0) {
+      return null;
+    }
+    Class<?> type = method.getParameterTypes()[slot];
+    if (
+      type.isArray() ||
+      Collection.class.isAssignableFrom(type) ||
+      Map.class.isAssignableFrom(type) ||
+      type == Object.class
+    ) {
+      return null;
+    }
+    return literal.getLiteralValue().getValue() instanceof String prefix ? new PrefixedSlot(prefix, slot) : null;
   }
 
   /**

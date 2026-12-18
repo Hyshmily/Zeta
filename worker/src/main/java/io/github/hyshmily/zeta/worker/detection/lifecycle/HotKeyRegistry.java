@@ -117,7 +117,7 @@ public class HotKeyRegistry {
     // so a collision serializes unrelated keys. The bounds keep a tiny deployment from allocating 4k
     // locks and a huge one from allocating a lock array larger than it can use.
     int wanted = Math.min(MAX_STRIPES, Math.max(MIN_STRIPES, capacity));
-    int stripeCount = Integer.highestOneBit(wanted - 1) << 1;
+    int stripeCount = 1 << (Integer.SIZE - Integer.numberOfLeadingZeros(wanted - 1));
     this.stripeMask = stripeCount - 1;
     this.stripes = new ReentrantLock[stripeCount];
     for (int i = 0; i < stripeCount; i++) {
@@ -136,13 +136,11 @@ public class HotKeyRegistry {
   }
 
   /**
-   * Undoes a promotion whose HOT decision never reached the wire.
+   * Whether the given promotion version still owns the key's HOT seat. Lock-free.
    *
-   * <p>
-   * A decision is produced under the stripe lock that performed its transition but submitted after
-   * the lock is released, so the key can cool — or cool and re-promote — before the decision reaches
-   * the delivery path. The promotion therefore stands exactly while its entry is still the one in the
-   * map; lock-free, so a call that races the removal sees either the live entry or its absence.
+   * <p>A decision is produced under the stripe lock that performed its transition but submitted
+   * after the lock is released, so the key can cool — or cool and re-promote — before delivery.
+   * The promotion stands exactly while its entry is still the one in the map.
    *
    * @param key     the cache key
    * @param version the promotion's decision version
@@ -390,9 +388,6 @@ public class HotKeyRegistry {
         lock.unlock();
       }
     }
-    // A late wheel may have missed its own wake while it was busy; one signal per sweep bounds
-    // that latency without re-linking a single still-owned node.
-    wheels.signalAll();
     return repaired;
   }
 
@@ -403,7 +398,6 @@ public class HotKeyRegistry {
    * @param entry the candidate entry
    * @return {@code true} when the scan should re-link the entry
    */
-  @SuppressWarnings("all")
   private static boolean needsRepair(HE entry) {
     return entry.wheelState == TimerWheel.UNSCHEDULED;
   }

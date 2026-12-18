@@ -20,7 +20,6 @@ import io.github.hyshmily.zeta.annotation.PlanResolver.WarmSpec;
 import io.github.hyshmily.zeta.annotation.support.CompiledExpression;
 import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.KeyPattern;
@@ -39,9 +38,11 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import lombok.extern.slf4j.Slf4j;
 import org.aopalliance.aop.Advice;
 import org.jspecify.annotations.Nullable;
@@ -76,33 +77,69 @@ import org.springframework.util.ClassUtils;
 @Slf4j
 public final class AnnotatedWarmLoader implements WarmLoaderBinder {
 
-  /** Two probes per string type (mixed case, punctuation, and edge whitespace) to catch lossy transforms. */
-  private static final Object[] STRING_PROBES = { "zeta-warm-probe", " Zeta_Warm_Probe_2 " };
-  private static final Object[] CHAR_PROBES = { 'x', 'Z' };
-  private static final Object[] BOOLEAN_PROBES = { Boolean.TRUE, Boolean.FALSE };
-  private static final Object[] BYTE_PROBES = { (byte) 7, (byte) -11 };
-  private static final Object[] SHORT_PROBES = { (short) 7, (short) -11 };
-  private static final Object[] INT_PROBES = { 7, -11 };
-  private static final Object[] LONG_PROBES = { 7L, -11L };
-  private static final Object[] FLOAT_PROBES = { 7.5f, -11.25f };
-  private static final Object[] DOUBLE_PROBES = { 7.5d, -11.25d };
-  private static final Object[] BIG_INTEGER_PROBES = { BigInteger.valueOf(7), BigInteger.valueOf(-11) };
-  private static final Object[] BIG_DECIMAL_PROBES = { new BigDecimal("7.5"), new BigDecimal("-11.25") };
-  private static final Object[] UUID_PROBES = {
-    UUID.fromString("00000000-0000-0000-0000-000000000007"),
-    UUID.fromString("12345678-9abc-def0-1234-56789abcdef0"),
-  };
-  private static final Object[] LOCAL_DATE_PROBES = { LocalDate.of(2000, 1, 1), LocalDate.of(2026, 12, 31) };
-  private static final Object[] LOCAL_TIME_PROBES = { LocalTime.of(12, 0), LocalTime.of(23, 59, 59) };
-  private static final Object[] LOCAL_DATE_TIME_PROBES = {
-    LocalDateTime.of(2000, 1, 1, 12, 0),
-    LocalDateTime.of(2026, 12, 31, 23, 59, 59),
-  };
-  private static final Object[] INSTANT_PROBES = {
-    Instant.parse("2000-01-01T12:00:00Z"),
-    Instant.parse("2026-12-31T23:59:59Z"),
-  };
-  private static final Object[] DURATION_PROBES = { Duration.ofSeconds(7), Duration.ofMinutes(11) };
+  private record ScalarCodec(Object[] probes, Function<String, @Nullable Object> parser) {}
+
+  /** Single source of truth for reversible scalar types: probe values and canonical parser. */
+  private static final Map<Class<?>, ScalarCodec> SCALAR_CODECS = Map.ofEntries(
+    Map.entry(String.class, new ScalarCodec(new Object[] { "zeta-warm-probe", " Zeta_Warm_Probe_2 " }, s -> s)),
+    Map.entry(Character.class, new ScalarCodec(new Object[] { 'x', 'Z' }, s -> s.length() == 1 ? s.charAt(0) : null)),
+    Map.entry(
+      Boolean.class,
+      new ScalarCodec(new Object[] { Boolean.TRUE, Boolean.FALSE }, s ->
+        "true".equals(s) || "false".equals(s) ? Boolean.valueOf(s) : null
+      )
+    ),
+    Map.entry(Byte.class, new ScalarCodec(new Object[] { (byte) 7, (byte) -11 }, Byte::valueOf)),
+    Map.entry(Short.class, new ScalarCodec(new Object[] { (short) 7, (short) -11 }, Short::valueOf)),
+    Map.entry(Integer.class, new ScalarCodec(new Object[] { 7, -11 }, Integer::valueOf)),
+    Map.entry(Long.class, new ScalarCodec(new Object[] { 7L, -11L }, Long::valueOf)),
+    Map.entry(Float.class, new ScalarCodec(new Object[] { 7.5f, -11.25f }, Float::valueOf)),
+    Map.entry(Double.class, new ScalarCodec(new Object[] { 7.5d, -11.25d }, Double::valueOf)),
+    Map.entry(
+      BigInteger.class,
+      new ScalarCodec(new Object[] { BigInteger.valueOf(7), BigInteger.valueOf(-11) }, BigInteger::new)
+    ),
+    Map.entry(
+      BigDecimal.class,
+      new ScalarCodec(new Object[] { new BigDecimal("7.5"), new BigDecimal("-11.25") }, BigDecimal::new)
+    ),
+    Map.entry(
+      UUID.class,
+      new ScalarCodec(
+        new Object[] {
+          UUID.fromString("00000000-0000-0000-0000-000000000007"),
+          UUID.fromString("12345678-9abc-def0-1234-56789abcdef0"),
+        },
+        UUID::fromString
+      )
+    ),
+    Map.entry(
+      LocalDate.class,
+      new ScalarCodec(new Object[] { LocalDate.of(2000, 1, 1), LocalDate.of(2026, 12, 31) }, LocalDate::parse)
+    ),
+    Map.entry(
+      LocalTime.class,
+      new ScalarCodec(new Object[] { LocalTime.of(12, 0), LocalTime.of(23, 59, 59) }, LocalTime::parse)
+    ),
+    Map.entry(
+      LocalDateTime.class,
+      new ScalarCodec(
+        new Object[] { LocalDateTime.of(2000, 1, 1, 12, 0), LocalDateTime.of(2026, 12, 31, 23, 59, 59) },
+        LocalDateTime::parse
+      )
+    ),
+    Map.entry(
+      Instant.class,
+      new ScalarCodec(
+        new Object[] { Instant.parse("2000-01-01T12:00:00Z"), Instant.parse("2026-12-31T23:59:59Z") },
+        Instant::parse
+      )
+    ),
+    Map.entry(
+      Duration.class,
+      new ScalarCodec(new Object[] { Duration.ofSeconds(7), Duration.ofMinutes(11) }, Duration::parse)
+    )
+  );
 
   /**
    * Advice that neither reads caller state nor changes the value a load produces. Naming it would
@@ -163,14 +200,12 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     Class<?> targetClass = ProxySupport.targetClass(target, spec.plan().specific().getDeclaringClass());
     warnUnhonouredAdvice(spec, target, targetClass, chain);
     InvocableMethod invocable = resolver.targetMethod(spec.plan().specific(), target);
-    TtlDeclaration fillTtl = spec.plan().fillTtl();
-    TtlContract ttl = fillTtl == null ? null : policies.resolveDeclaredTtl(fillTtl.hardTtlMs(), fillTtl.softTtlMs());
     policies.registerProgrammaticPattern(
       spec.pattern(),
       null,
       null,
       new AnnotatedLoader(spec, target, invocable, resolver),
-      ttl
+      spec.plan().fillTtl()
     );
   }
 
@@ -554,56 +589,9 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
    */
   static Object@Nullable [] probeValues(Class<?> type) {
     Class<?> boxed = ClassUtils.resolvePrimitiveIfNecessary(type);
-    if (boxed == String.class) {
-      return STRING_PROBES;
-    }
-    if (boxed == Character.class) {
-      return CHAR_PROBES;
-    }
-    if (boxed == Boolean.class) {
-      return BOOLEAN_PROBES;
-    }
-    if (boxed == Byte.class) {
-      return BYTE_PROBES;
-    }
-    if (boxed == Short.class) {
-      return SHORT_PROBES;
-    }
-    if (boxed == Integer.class) {
-      return INT_PROBES;
-    }
-    if (boxed == Long.class) {
-      return LONG_PROBES;
-    }
-    if (boxed == Float.class) {
-      return FLOAT_PROBES;
-    }
-    if (boxed == Double.class) {
-      return DOUBLE_PROBES;
-    }
-    if (boxed == BigInteger.class) {
-      return BIG_INTEGER_PROBES;
-    }
-    if (boxed == BigDecimal.class) {
-      return BIG_DECIMAL_PROBES;
-    }
-    if (boxed == UUID.class) {
-      return UUID_PROBES;
-    }
-    if (boxed == LocalDate.class) {
-      return LOCAL_DATE_PROBES;
-    }
-    if (boxed == LocalTime.class) {
-      return LOCAL_TIME_PROBES;
-    }
-    if (boxed == LocalDateTime.class) {
-      return LOCAL_DATE_TIME_PROBES;
-    }
-    if (boxed == Instant.class) {
-      return INSTANT_PROBES;
-    }
-    if (boxed == Duration.class) {
-      return DURATION_PROBES;
+    ScalarCodec codec = SCALAR_CODECS.get(boxed);
+    if (codec != null) {
+      return codec.probes();
     }
     if (boxed.isEnum()) {
       Object[] constants = boxed.getEnumConstants();
@@ -644,56 +632,9 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
 
   @SuppressWarnings({ "unchecked", "rawtypes" })
   private static @Nullable Object parse(String suffix, Class<?> boxed) {
-    if (boxed == String.class) {
-      return suffix;
-    }
-    if (boxed == Character.class) {
-      return suffix.length() == 1 ? suffix.charAt(0) : null;
-    }
-    if (boxed == Boolean.class) {
-      return "true".equals(suffix) || "false".equals(suffix) ? Boolean.valueOf(suffix) : null;
-    }
-    if (boxed == Byte.class) {
-      return Byte.valueOf(suffix);
-    }
-    if (boxed == Short.class) {
-      return Short.valueOf(suffix);
-    }
-    if (boxed == Integer.class) {
-      return Integer.valueOf(suffix);
-    }
-    if (boxed == Long.class) {
-      return Long.valueOf(suffix);
-    }
-    if (boxed == Float.class) {
-      return Float.valueOf(suffix);
-    }
-    if (boxed == Double.class) {
-      return Double.valueOf(suffix);
-    }
-    if (boxed == BigInteger.class) {
-      return new BigInteger(suffix);
-    }
-    if (boxed == BigDecimal.class) {
-      return new BigDecimal(suffix);
-    }
-    if (boxed == UUID.class) {
-      return UUID.fromString(suffix);
-    }
-    if (boxed == LocalDate.class) {
-      return LocalDate.parse(suffix);
-    }
-    if (boxed == LocalTime.class) {
-      return LocalTime.parse(suffix);
-    }
-    if (boxed == LocalDateTime.class) {
-      return LocalDateTime.parse(suffix);
-    }
-    if (boxed == Instant.class) {
-      return Instant.parse(suffix);
-    }
-    if (boxed == Duration.class) {
-      return Duration.parse(suffix);
+    ScalarCodec codec = SCALAR_CODECS.get(boxed);
+    if (codec != null) {
+      return codec.parser().apply(suffix);
     }
     if (boxed.isEnum()) {
       return Enum.valueOf((Class<? extends Enum>) boxed, suffix);

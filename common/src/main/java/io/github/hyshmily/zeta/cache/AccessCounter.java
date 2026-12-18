@@ -425,14 +425,14 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     if (drained.isEmpty()) {
       return TideSnapshot.empty(1L);
     }
-    localOnlyReads = new ConcurrentHashMap<>();
     int capacity = Math.max(1, drained.size());
+    localOnlyReads = new ConcurrentHashMap<>(Math.min(maxAccumulatedKeys, Math.max(16, capacity)));
     String[] keys = new String[capacity];
     long[] counts = new long[capacity];
     long sum = 0L;
     int size = 0;
     for (Map.Entry<String, LongAdder> entry : drained.entrySet()) {
-      long count = entry.getValue().sumThenReset();
+      long count = entry.getValue().sum();
       if (count > 0L) {
         if (size == keys.length) {
           int grown = keys.length + Math.max(16, keys.length >>> 1);

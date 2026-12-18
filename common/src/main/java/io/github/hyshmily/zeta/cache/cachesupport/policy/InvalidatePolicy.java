@@ -100,8 +100,12 @@ public record InvalidatePolicy(Scope scope, boolean immediate) {
   private static final InvalidatePolicy IMMEDIATE = new InvalidatePolicy(Scope.BOTH, true);
   /** Singleton carrying local-only semantics. */
   private static final InvalidatePolicy LOCAL_ONLY = new InvalidatePolicy(Scope.LOCAL, false);
+  /** Singleton carrying immediate local-only semantics. */
+  private static final InvalidatePolicy LOCAL_IMMEDIATE = new InvalidatePolicy(Scope.LOCAL, true);
   /** Singleton carrying peer-only semantics. */
   private static final InvalidatePolicy REMOTE_ONLY = new InvalidatePolicy(Scope.REMOTE, false);
+  /** Singleton carrying immediate peer-only semantics. */
+  private static final InvalidatePolicy REMOTE_IMMEDIATE = new InvalidatePolicy(Scope.REMOTE, true);
 
   /**
    * Returns the shared all-defaults options: removed locally and synchronized
@@ -197,13 +201,10 @@ public record InvalidatePolicy(Scope scope, boolean immediate) {
 
   private static InvalidatePolicy of(Scope scope, boolean immediate) {
     Objects.requireNonNull(scope, "scope must not be null");
-    if (immediate) {
-      return scope == Scope.BOTH ? IMMEDIATE : new InvalidatePolicy(scope, true);
-    }
     return switch (scope) {
-      case BOTH -> DEFAULTS;
-      case LOCAL -> LOCAL_ONLY;
-      case REMOTE -> REMOTE_ONLY;
+      case BOTH -> immediate ? IMMEDIATE : DEFAULTS;
+      case LOCAL -> immediate ? LOCAL_IMMEDIATE : LOCAL_ONLY;
+      case REMOTE -> immediate ? REMOTE_IMMEDIATE : REMOTE_ONLY;
     };
   }
 }

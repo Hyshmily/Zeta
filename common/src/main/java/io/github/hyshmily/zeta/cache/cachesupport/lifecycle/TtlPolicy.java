@@ -285,7 +285,15 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    */
   @Override
   public long hardExpireAt(long hardTtlMs) {
-    return hardTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : expireAtFromNow(hardTtlMs);
+    return hardExpireAt(hardTtlMs, TimeSource.monotonicMillis());
+  }
+
+  /**
+   * Converts a resolved hard TTL duration into an absolute monotonic-millisecond deadline relative
+   * to an already-sampled {@code now}.
+   */
+  public long hardExpireAt(long hardTtlMs, long now) {
+    return hardTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : expireAtFrom(hardTtlMs, now);
   }
 
   /**
@@ -298,19 +306,24 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    */
   @Override
   public long softExpireAt(long softTtlMs) {
-    return softTtlMs <= 0L || softTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : expireAtFromNow(softTtlMs);
+    return softExpireAt(softTtlMs, TimeSource.monotonicMillis());
+  }
+
+  /**
+   * Converts a resolved soft TTL duration into an absolute monotonic-millisecond deadline relative
+   * to an already-sampled {@code now}.
+   */
+  public long softExpireAt(long softTtlMs, long now) {
+    return softTtlMs <= 0L || softTtlMs == Long.MAX_VALUE ? Long.MAX_VALUE : expireAtFrom(softTtlMs, now);
   }
 
   /**
    * Computes a saturating deadline {@code now + max(1, ttlMs + jitterOffset(ttlMs))} so
    * arithmetic never wraps past {@link Long#MAX_VALUE}.
-   *
-   * @param ttlMs the resolved TTL duration in milliseconds
-   * @return the saturated monotonic-millisecond deadline
    */
-  private long expireAtFromNow(long ttlMs) {
+  private long expireAtFrom(long ttlMs, long now) {
     long delta = Math.max(1L, ttlMs + jitterOffset(ttlMs));
-    return EntryDraft.ExpiryArithmetic.saturatingFromNow(delta);
+    return now > Long.MAX_VALUE - delta ? Long.MAX_VALUE : now + delta;
   }
 
   /**

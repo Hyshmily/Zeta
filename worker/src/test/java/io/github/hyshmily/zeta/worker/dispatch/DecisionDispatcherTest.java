@@ -247,7 +247,6 @@ class DecisionDispatcherTest {
     dispatcher = dispatcher(1_000, 1_000, 8, 32, 30_000, (key, version) -> aborted.add(key + "@" + version));
     dispatcher.shutdown();
     HE promoted = mock(HE.class);
-    when(promoted.decision()).thenReturn(ZetaDecision.hot("p", 1L));
     when(promoted.key()).thenReturn("p");
     when(promoted.version()).thenReturn(1L);
 
@@ -286,7 +285,6 @@ class DecisionDispatcherTest {
     );
     dispatcher.start();
     HE promoted = mock(HE.class);
-    when(promoted.decision()).thenReturn(ZetaDecision.hot("refused", 3L));
     when(promoted.key()).thenReturn("refused");
     when(promoted.version()).thenReturn(3L);
     try {

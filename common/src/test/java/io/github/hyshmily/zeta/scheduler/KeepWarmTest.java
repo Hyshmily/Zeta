@@ -28,6 +28,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
@@ -96,7 +97,7 @@ class KeepWarmTest {
       HeatTrigger.OFF,
       HeatTrigger.CLUSTER,
       null,
-      policies.resolveDeclaredTtl(0L, 30_000L)
+      new TtlDeclaration(0L, 30_000L)
     );
     policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null);
 
@@ -139,7 +140,7 @@ class KeepWarmTest {
       HeatTrigger.OFF,
       HeatTrigger.CLUSTER,
       null,
-      policies.resolveDeclaredTtl(0L, 30_000L)
+      new TtlDeclaration(0L, 30_000L)
     );
     policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null);
     TtlPolicy ttlPolicy = new TtlPolicy(configured);
@@ -254,13 +255,7 @@ class KeepWarmTest {
     ZetaProperties localProps = new ZetaProperties();
     localProps.getWarm().getKeepWarm().setTrigger(HeatTrigger.LOCAL);
     KeyPolicyRegistry policies = new KeyPolicyRegistry(localProps);
-    policies.registerProgrammaticPattern(
-      PATTERN,
-      HeatTrigger.OFF,
-      HeatTrigger.LOCAL,
-      null,
-      policies.resolveDeclaredTtl(0L, 0L)
-    );
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, HeatTrigger.LOCAL, null, null);
     policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null);
     when(detector.contains(KEY)).thenReturn(true);
     scheduler = mock(ScheduledExecutorService.class);

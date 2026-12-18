@@ -373,29 +373,28 @@ public class SyncContext {
    * re-checked after the loader work, so a value read during a long REFRESH can neither overwrite a
    * newer resident nor cold-create an entry the key's policy forbids.
    *
-   * @param task           the running refresh task
-   * @param value          the non-null value loaded from the source
-   * @param coveredVersion effective stamp of a covered INVALIDATE, or {@code 0}
-   * @param slot           the key's coalescing slot
+   * @param task  the running refresh task
+   * @param value the non-null value loaded from the source
+   * @param slot  the key's coalescing slot
    * @return the highest covered stamp this settle satisfied: the write version when the value
    *         landed or lost to a newer resident, the covered stamp after a hard removal the settle
    *         performed for the batch, and {@code 0} when a replacement task owns the outcome and the
    *         obligation must travel with the slot
    */
-  private long finishValue(RefreshTask task, Object value, long coveredVersion, RefreshSlot slot) {
+  private long finishValue(RefreshTask task, Object value, RefreshSlot slot) {
     String key = task.key();
     long version = task.version();
     SyncEvent event = task.event();
     EntryView resolvedView = view(key);
     SkipReason staleAfterResolution = staleReason(key, resolvedView, version, true);
     if (staleAfterResolution != null) {
-      return settleStaleValue(event, key, version, staleAfterResolution, coveredVersion, slot);
+      return settleStaleValue(event, key, version, staleAfterResolution, slot);
     }
     if (!EntryView.isLive(resolvedView) && !canColdRefresh(task.resolvedPolicy(), key)) {
       // The resident expired or was evicted while the loader ran. The gate that admitted this task
       // at enqueue time must hold again at the moment of the write, or a warm-disabled family
       // receives the cold entry a peer REFRESH must never create.
-      return degradeOrYieldIfSuperseded(task, DegradeReason.NOT_PREWARMABLE, coveredVersion, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.NOT_PREWARMABLE, slot);
     }
 
     long[] rejectedCovered = { 0L };
@@ -405,7 +404,7 @@ public class SyncContext {
       () -> task.policy().settle(context(event, resolvedView), value),
       () -> {
         if (!isSuperseded(slot, version)) {
-          long covered = effectiveCovered(coveredVersion, slot);
+          long covered = slot.activeCovered;
           applyCoveredInvalidateFallback(key, covered);
           rejectedCovered[0] = covered;
         }
@@ -415,10 +414,10 @@ public class SyncContext {
       return rejectedCovered[0];
     }
     if (action instanceof ValueAction.Skip) {
-      return rejectOrYieldIfSuperseded(event, key, version, SkipReason.POLICY_REJECTED, coveredVersion, slot);
+      return rejectOrYieldIfSuperseded(event, key, version, SkipReason.POLICY_REJECTED, slot);
     }
     if (action instanceof ValueAction.Invalidate) {
-      return degradeOrYieldIfSuperseded(task, DegradeReason.POLICY_INVALIDATED, coveredVersion, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.POLICY_INVALIDATED, slot);
     }
 
     // ValueAction is sealed to Skip, Invalidate and Apply, so this is the apply case.
@@ -426,7 +425,7 @@ public class SyncContext {
     // Skip redundant loader admission on an unchanged REFRESH value (already admitted by the
     // refresh task before it resolved the value).
     if (resolved != value && !admitsValue(task.loader(), key, resolved)) {
-      return degradeOrYieldIfSuperseded(task, DegradeReason.DECLINED, coveredVersion, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.DECLINED, slot);
     }
 
     WriteResult write = writePeerValue(key, version, resolved, task.resolvedPolicy());
@@ -435,12 +434,12 @@ public class SyncContext {
       if (degradation != null) {
         // The resident expired mid-load and the key's policy forbids a cold entry: settle identically
         // to cold-path degradation instead of writing it.
-        return degradeOrYieldIfSuperseded(task, degradation, coveredVersion, slot);
+        return degradeOrYieldIfSuperseded(task, degradation, slot);
       }
       // A write that did not apply carries exactly one refusal: the degradation was handled above,
       // so what is left is the skip a guard produced.
       SkipReason refusal = Objects.requireNonNull(write.refusal(), "a refused write names its skip reason");
-      return settleStaleValue(event, key, version, refusal, coveredVersion, slot);
+      return settleStaleValue(event, key, version, refusal, slot);
     }
     fireAfterRefresh(event, write.current());
     return version;
@@ -456,20 +455,13 @@ public class SyncContext {
    *
    * @return the highest covered stamp this settle satisfied
    */
-  private long settleStaleValue(
-    SyncEvent event,
-    String key,
-    long version,
-    SkipReason reason,
-    long coveredVersion,
-    RefreshSlot slot
-  ) {
-    long covered = effectiveCovered(coveredVersion, slot);
+  private long settleStaleValue(SyncEvent event, String key, long version, SkipReason reason, RefreshSlot slot) {
+    long covered = slot.activeCovered;
     if (reason != SkipReason.INVALIDATION_TOMBSTONE && covered <= version) {
       fireOnSkipped(event, reason);
       return version;
     }
-    return rejectOrYieldIfSuperseded(event, key, version, reason, covered, slot);
+    return rejectOrYieldIfSuperseded(event, key, version, reason, slot);
   }
 
   /**
@@ -483,7 +475,6 @@ public class SyncContext {
     String key,
     long version,
     SkipReason reason,
-    long coveredVersion,
     RefreshSlot slot
   ) {
     if (isSuperseded(slot, version)) {
@@ -491,7 +482,7 @@ public class SyncContext {
       fireOnSkipped(event, reason);
       return 0L;
     }
-    long covered = effectiveCovered(coveredVersion, slot);
+    long covered = slot.activeCovered;
     rejectValue(event, key, reason, covered);
     return covered;
   }
@@ -502,24 +493,17 @@ public class SyncContext {
    * resident its replacement is about to renew, turning that replacement into a refused cold load
    * (design decisions: sync messages).
    *
-   * @param task           the running task
-   * @param reason         why it degraded
-   * @param coveredVersion the covered stamp this settle had accumulated
-   * @param slot           the key's refresh slot
+   * @param task   the running task
+   * @param reason why it degraded
+   * @param slot   the key's refresh slot
    * @return the stamp the eviction satisfied, or {@code 0} when a replacement inherits the duty
    */
-  private long degradeOrYieldIfSuperseded(
-    RefreshTask task,
-    DegradeReason reason,
-    long coveredVersion,
-    RefreshSlot slot
-  ) {
+  private long degradeOrYieldIfSuperseded(RefreshTask task, DegradeReason reason, RefreshSlot slot) {
     if (isSuperseded(slot, task.version())) {
       fireOnSkipped(task.event(), SkipReason.COVERED_BY_NEWER_EVENT);
       return 0L;
     }
-    long covered = effectiveCovered(coveredVersion, slot);
-    return degradeToInvalidate(task.event(), task.key(), task.version(), reason, covered == 0L);
+    return degradeToInvalidate(task.event(), task.key(), task.version(), reason, slot.activeCovered == 0L);
   }
 
   /**
@@ -574,7 +558,7 @@ public class SyncContext {
       refreshExecutor.execute(() -> drainAsyncRefresh(task, slot));
     } catch (RuntimeException | Error failure) {
       boolean rejected = failure instanceof RejectedExecutionException;
-      degradeSlot(task.key(), slot, task, 0L, rejected ? DegradeReason.SATURATED : DegradeReason.FAILED);
+      degradeSlot(task.key(), slot, task, rejected ? DegradeReason.SATURATED : DegradeReason.FAILED);
       if (!rejected) {
         throw failure;
       }
@@ -590,22 +574,16 @@ public class SyncContext {
    * and only the replacement evicts: one bin lock, one tombstone, and no window in which the
    * resident the replacement is about to renew has been removed by the task it superseded.
    *
-   * @param key           the refreshed key
-   * @param slot          the slot to release
-   * @param active        the task that did not settle, or {@code null}
-   * @param activeCovered the highest covered stamp the active task already owed
-   * @param reason        the reported degradation reason
+   * @param key    the refreshed key
+   * @param slot   the slot to release
+   * @param active the task that did not settle, or {@code null}
+   * @param reason the reported degradation reason
    */
-  private void degradeSlot(
-    String key,
-    RefreshSlot slot,
-    @Nullable RefreshTask active,
-    long activeCovered,
-    DegradeReason reason
-  ) {
+  private void degradeSlot(String key, RefreshSlot slot, @Nullable RefreshTask active, DegradeReason reason) {
     long satisfied = 0L;
     ReleasedSlot released = releaseSlotOnRejection(key, slot);
-    boolean allowSoft = activeCovered == 0L && released.coveredVersion() == 0L;
+    long covered = released.coveredVersion();
+    boolean allowSoft = covered == 0L;
     if (released.pending() != null) {
       if (active != null) {
         onRefreshSuperseded(active);
@@ -616,7 +594,6 @@ public class SyncContext {
     }
     // A removal folded into the slot may sit above everything the eviction satisfied and has no task
     // left to carry it, so it is applied here or lost with the slot.
-    long covered = Math.max(activeCovered, released.coveredVersion());
     if (covered > satisfied) {
       applyCoveredInvalidateFallback(key, covered);
     }
@@ -641,24 +618,19 @@ public class SyncContext {
   private void drainAsyncRefresh(RefreshTask first, RefreshSlot slot) {
     RefreshTask current = first;
     boolean completedNormally = false;
-    long activeCovered = first.coveredVersion();
     try {
       while (current != null && !Thread.currentThread().isInterrupted()) {
         RefreshTask task = current;
         long satisfiedUpTo;
         try {
-          satisfiedUpTo = executeRefreshTask(task, slot, activeCovered);
+          satisfiedUpTo = executeRefreshTask(task, slot);
         } catch (RuntimeException e) {
           if (isSuperseded(slot, task.version())) {
             onRefreshSuperseded(task);
             satisfiedUpTo = 0L;
           } else {
             log.warn("Async refresh failed: key={}", task.key(), e);
-            satisfiedUpTo = degradeToInvalidate(
-              task,
-              DegradeReason.FAILED,
-              effectiveCovered(activeCovered, slot) == 0L
-            );
+            satisfiedUpTo = degradeToInvalidate(task, DegradeReason.FAILED, slot.activeCovered == 0L);
           }
         }
         // The task above is settled either way: clearing the cursor before the poll keeps the
@@ -666,10 +638,9 @@ public class SyncContext {
         current = null;
         NextRefresh next = pollNextRefresh(first.key(), slot, satisfiedUpTo);
         current = next.task();
-        activeCovered = next.activeCovered();
-        if (current == null && activeCovered > 0L) {
+        if (current == null && next.activeCovered() > 0L) {
           // No task is left to carry the removal the slot still owed; land it now.
-          applyCoveredInvalidateFallback(first.key(), activeCovered);
+          applyCoveredInvalidateFallback(first.key(), next.activeCovered());
         }
       }
       if (current == null) {
@@ -677,12 +648,12 @@ public class SyncContext {
         return;
       }
       // The worker was interrupted with a task still in hand: settle it without another load.
-      degradeSlot(first.key(), slot, current, activeCovered, DegradeReason.FAILED);
+      degradeSlot(first.key(), slot, current, DegradeReason.FAILED);
       current = null;
       completedNormally = true;
     } finally {
       if (!completedNormally) {
-        degradeSlot(first.key(), slot, current, activeCovered, DegradeReason.FAILED);
+        degradeSlot(first.key(), slot, current, DegradeReason.FAILED);
       }
     }
   }
@@ -696,7 +667,7 @@ public class SyncContext {
    * @return the highest covered stamp this settle satisfied; {@code 0} when a replacement is parked
    *         and inherits the obligation
    */
-  private long executeRefreshTask(RefreshTask task, RefreshSlot slot, long activeCovered) {
+  private long executeRefreshTask(RefreshTask task, RefreshSlot slot) {
     if (isSuperseded(slot, task.version())) {
       onRefreshSuperseded(task);
       return 0L;
@@ -705,13 +676,13 @@ public class SyncContext {
     EntryView preLoad = view(task.key());
     SkipReason stale = staleReason(task.key(), preLoad, task.version(), true);
     if (stale != null) {
-      return settleStaleValue(task.event(), task.key(), task.version(), stale, activeCovered, slot);
+      return settleStaleValue(task.event(), task.key(), task.version(), stale, slot);
     }
 
     if (!EntryView.isLive(preLoad) && !canColdRefresh(task.resolvedPolicy(), task.key())) {
       // The entry may have expired or been evicted while this task waited in the refresh queue, so
       // the cold-load policy is re-checked here instead of only at apply time.
-      return degradeOrYieldIfSuperseded(task, DegradeReason.NOT_PREWARMABLE, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.NOT_PREWARMABLE, slot);
     }
 
     Object loaded;
@@ -734,7 +705,7 @@ public class SyncContext {
       } else {
         log.warn("refresh: load failed for key={}", task.key(), e);
       }
-      return degradeOrYieldIfSuperseded(task, reason, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, reason, slot);
     }
 
     if (isSuperseded(slot, task.version())) {
@@ -742,12 +713,12 @@ public class SyncContext {
       return 0L;
     }
     if (loaded == null) {
-      return degradeOrYieldIfSuperseded(task, DegradeReason.EMPTY, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.EMPTY, slot);
     }
     if (!admitsValue(task.loader(), task.key(), loaded)) {
-      return degradeOrYieldIfSuperseded(task, DegradeReason.DECLINED, activeCovered, slot);
+      return degradeOrYieldIfSuperseded(task, DegradeReason.DECLINED, slot);
     }
-    return finishValue(task, loaded, activeCovered, slot);
+    return finishValue(task, loaded, slot);
   }
 
   /**
@@ -922,7 +893,7 @@ public class SyncContext {
       .asMap()
       .compute(key, (k, existing) -> {
         outcome[0] = EVICT_HARD;
-        CacheEntry resident = liveResident(existing);
+        CacheEntry resident = liveResident(existing, now);
         if (resident != null && VersionGuard.shouldSkipRemoval(resident, version)) {
           outcome[0] = EVICT_STALE;
           return existing;
@@ -1178,6 +1149,7 @@ public class SyncContext {
   private int sweepEntries(@Nullable String prefix, long fullStamp, String[] prefixes, long[] stamps) {
     int removed = 0;
     int[] outcome = new int[1];
+    long now = TimeSource.monotonicMillis();
     for (Map.Entry<String, CacheEntry> entry : cache.asMap().entrySet()) {
       String key = entry.getKey();
       if (prefix != null && !key.startsWith(prefix)) {
@@ -1189,7 +1161,7 @@ public class SyncContext {
       }
 
       // Lock-free pre-filter: skip bin locks for live residents already newer than the clear.
-      CacheEntry resident = liveResident(entry.getValue());
+      CacheEntry resident = liveResident(entry.getValue(), now);
       if (resident != null && VersionGuard.shouldSkipRemoval(resident, stamp)) {
         continue;
       }
@@ -1200,7 +1172,7 @@ public class SyncContext {
         .computeIfPresent(key, (k, existing) -> {
           // Reset on every attempt: a contended bin can re-run this function against a different image.
           outcome[0] = SWEEP_KEPT;
-          boolean live = liveResident(existing) != null;
+          boolean live = liveResident(existing, now) != null;
           if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
             return existing;
           }
@@ -1770,16 +1742,6 @@ public class SyncContext {
   }
 
   /**
-   * Highest covered stamp a settle has to honour: the task's own batch coverage merged with
-   * everything {@link #scheduleAsyncRefresh} folded into the slot while the task ran. The slot's
-   * read is lock-free; a merge that lands after this snapshot is still picked up by the drain loop
-   * through {@code remaining}.
-   */
-  private static long effectiveCovered(long coveredVersion, RefreshSlot slot) {
-    return Math.max(coveredVersion, slot.activeCovered);
-  }
-
-  /**
    * Settles a REFRESH that lost to a newer task. The covered removal is not applied here: it is
    * merged into the slot and honoured by whichever task settles last, so a replacement that writes
    * a newer value is not preceded by an eviction of the resident it was about to renew. The skip is
@@ -1855,6 +1817,10 @@ public class SyncContext {
    */
   private @Nullable CacheEntry liveResident(@Nullable CacheEntry entry) {
     return ttlPolicy.isLive(entry) ? entry : null;
+  }
+
+  private @Nullable CacheEntry liveResident(@Nullable CacheEntry entry, long now) {
+    return entry != null && !ttlPolicy.isLogicallyExpired(entry, now) ? entry : null;
   }
 
   /**

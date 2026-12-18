@@ -90,7 +90,7 @@ public class CoolingScheduler implements SmartLifecycle {
       try {
         wheel.advance(TimeSource.monotonicMillis());
         HE entry;
-        while (running && (entry = wheel.pollAndDetached()) != null) {
+        while (running && (entry = wheel.pollDetached()) != null) {
           evaluate(wheel, entry);
         }
         if (!running) {

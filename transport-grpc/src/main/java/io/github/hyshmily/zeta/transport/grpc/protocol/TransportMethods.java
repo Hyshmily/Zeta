@@ -22,13 +22,13 @@ import io.grpc.Drainable;
 import io.grpc.KnownLength;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 
 /**
  * The two RPCs of the transport, hand-declared so the module needs no protobuf compiler: a
@@ -254,19 +254,48 @@ public final class TransportMethods {
     }
   }
 
-  /** A byte-array stream that lets gRPC write the message without an extra copy. */
-  private static final class BytesInputStream extends ByteArrayInputStream implements KnownLength, Drainable {
+  /** A byte-array stream that lets gRPC write the message without synchronization or an extra copy. */
+  private static final class BytesInputStream extends InputStream implements KnownLength, Drainable {
+
+    private final byte[] buf;
+    private int pos;
 
     BytesInputStream(byte[] buffer) {
-      super(buffer);
+      this.buf = buffer;
+    }
+
+    @Override
+    public int read() {
+      return pos < buf.length ? (buf[pos++] & 0xFF) : -1;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) {
+      Objects.checkFromIndexSize(off, len, b.length);
+      if (len == 0) {
+        return 0;
+      }
+      int remaining = buf.length - pos;
+      if (remaining <= 0) {
+        return -1;
+      }
+      int copy = Math.min(len, remaining);
+      System.arraycopy(buf, pos, b, off, copy);
+      pos += copy;
+      return copy;
+    }
+
+    @Override
+    public int available() {
+      return buf.length - pos;
     }
 
     @Override
     public int drainTo(OutputStream target) throws IOException {
-      int remaining = count - pos;
+      int remaining = buf.length - pos;
       if (remaining > 0) {
         target.write(buf, pos, remaining);
-        pos = count;
+        pos = buf.length;
       }
       return remaining;
     }

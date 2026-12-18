@@ -77,17 +77,17 @@ class OptionRecordsTest {
     @Test
     @DisplayName("a permanent entry is allowed with or without sync: peers drop it, not expire it")
     void permanentEntryIsAllowedRegardlessOfSync() {
-      assertThatCode(() -> PutPolicy.create(Long.MAX_VALUE, 0L, false)).doesNotThrowAnyException();
-      assertThatCode(() -> PutPolicy.create(Long.MAX_VALUE, 0L, true)).doesNotThrowAnyException();
+      assertThatCode(() -> new PutPolicy(Long.MAX_VALUE, 0L, false)).doesNotThrowAnyException();
+      assertThatCode(() -> new PutPolicy(Long.MAX_VALUE, 0L, true)).doesNotThrowAnyException();
     }
 
     @Test
     @DisplayName("-1 disables soft; every negative hard TTL and every soft TTL below -1 is rejected")
     void negativeHardAndInvalidSoftDeclarationsAreRejected() {
-      assertThatCode(() -> PutPolicy.create(0L, -1L, false)).doesNotThrowAnyException();
-      assertThatThrownBy(() -> PutPolicy.create(-1L, 0L, false)).isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(() -> PutPolicy.create(-2L, 0L, false)).isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(() -> PutPolicy.create(0L, -2L, false)).isInstanceOf(IllegalArgumentException.class);
+      assertThatCode(() -> new PutPolicy(0L, -1L, false)).doesNotThrowAnyException();
+      assertThatThrownBy(() -> new PutPolicy(-1L, 0L, false)).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> new PutPolicy(-2L, 0L, false)).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> new PutPolicy(0L, -2L, false)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

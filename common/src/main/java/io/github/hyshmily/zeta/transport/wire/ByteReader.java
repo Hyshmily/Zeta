@@ -16,6 +16,9 @@
 package io.github.hyshmily.zeta.transport.wire;
 
 import io.github.hyshmily.zeta.util.Internal;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import org.jspecify.annotations.Nullable;
 
@@ -29,6 +32,11 @@ import org.jspecify.annotations.Nullable;
  */
 @Internal
 public final class ByteReader {
+
+  private static final VarHandle BIG_ENDIAN_LONG = MethodHandles.byteArrayViewVarHandle(
+    long[].class,
+    ByteOrder.BIG_ENDIAN
+  );
 
   private final byte[] buffer;
   private int position;
@@ -68,15 +76,7 @@ public final class ByteReader {
    * @return the value
    */
   public long readLong() {
-    long value =
-      ((buffer[position] & 0xFFL) << 56) |
-      ((buffer[position + 1] & 0xFFL) << 48) |
-      ((buffer[position + 2] & 0xFFL) << 40) |
-      ((buffer[position + 3] & 0xFFL) << 32) |
-      ((buffer[position + 4] & 0xFFL) << 24) |
-      ((buffer[position + 5] & 0xFFL) << 16) |
-      ((buffer[position + 6] & 0xFFL) << 8) |
-      (buffer[position + 7] & 0xFFL);
+    long value = (long) BIG_ENDIAN_LONG.get(buffer, position);
     position += Long.BYTES;
     return value;
   }

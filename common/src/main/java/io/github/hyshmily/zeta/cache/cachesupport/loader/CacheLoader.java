@@ -204,8 +204,8 @@ public interface CacheLoader<K, V> {
   }
 
   /**
-   * A loader that loads through {@code load} and admits values through {@code cacheable};
-   * {@link #reload} delegates to {@code load}.
+   * A loader that loads through {@code load} and admits non-{@code null} values through
+   * {@code cacheable}; {@link #reload} delegates to {@code load}.
    *
    * @param load      the foreground loader
    * @param cacheable the value-only admission predicate
@@ -216,10 +216,11 @@ public interface CacheLoader<K, V> {
    */
   static <K, V> CacheLoader<K, V> admitting(
     Function<? super K, ? extends @Nullable V> load,
-    Predicate<? super V> cacheable
+    Predicate<? super V> isCacheable
   ) {
-    Objects.requireNonNull(cacheable, "cacheable");
-    return reloading(load, load, (key, value) -> value != null && cacheable.test(value));
+    Objects.requireNonNull(load, "load");
+    Objects.requireNonNull(isCacheable, "isCacheable");
+    return reloading(load, load, (key, value) -> value != null && isCacheable.test(value));
   }
 
   /**
@@ -238,10 +239,19 @@ public interface CacheLoader<K, V> {
     Function<? super K, ? extends @Nullable V> load,
     Function<? super K, ? extends @Nullable V> reload
   ) {
-    // The admit-all predicate is a constant, not a null the anonymous class has to test: one
-    // factory shape means one place where the three seams are wired, and a caller that supplies no
-    // admission rule holds no nullable field.
-    return reloading(load, reload, (key, value) -> true);
+    Objects.requireNonNull(load, "load");
+    Objects.requireNonNull(reload, "reload");
+    return new CacheLoader<>() {
+      @Override
+      public @Nullable V load(K key) {
+        return load.apply(key);
+      }
+
+      @Override
+      public @Nullable V reload(K key) {
+        return reload.apply(key);
+      }
+    };
   }
 
   /**
@@ -305,9 +315,12 @@ public interface CacheLoader<K, V> {
    * @return a loader combining the supplier and admission predicate
    * @throws NullPointerException when either argument is {@code null}
    */
-  static <K, V> CacheLoader<K, V> supplying(Supplier<? extends @Nullable V> supplier, Predicate<? super V> cacheable) {
+  static <K, V> CacheLoader<K, V> supplying(
+    Supplier<? extends @Nullable V> supplier,
+    Predicate<? super V> isCacheable
+  ) {
     Objects.requireNonNull(supplier, "supplier");
-    Objects.requireNonNull(cacheable, "cacheable");
+    Objects.requireNonNull(isCacheable, "isCacheable");
     return new CacheLoader<>() {
       @Override
       public @Nullable V load(K key) {
@@ -316,7 +329,7 @@ public interface CacheLoader<K, V> {
 
       @Override
       public boolean isCacheable(K key, V value) {
-        return value != null && cacheable.test(value);
+        return value != null && isCacheable.test(value);
       }
     };
   }

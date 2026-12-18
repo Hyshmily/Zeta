@@ -51,10 +51,8 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
  *       if (ctx.hasLiveEntry()) {
  *         ctx.armKeepWarm();
  *       } else if (!ctx.fromSnapshot() && ctx.inPrefix("products:")) {
- *         ctx.prewarm(
- *             () -> products.findById(ctx.key().substring("products:".length())),
- *             Duration.ofMinutes(5),
- *             Duration.ofMinutes(1));
+ *         String productId = ctx.key().substring("products:".length());
+ *         ctx.prewarm(() -> products.findById(productId));
  *       }
  *     }
  *

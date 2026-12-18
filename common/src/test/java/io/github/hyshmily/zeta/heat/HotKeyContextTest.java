@@ -31,7 +31,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -384,7 +384,7 @@ class HotKeyContextTest {
 
   @Test
   void prewarmWithCallerLoader_shouldStoreUnderTheKeyPatternTtl() {
-    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlContract(45_000L, 5_000L));
+    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlDeclaration(45_000L, 5_000L));
     WarmScheduler scheduler = mock(WarmScheduler.class);
     when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
       WarmOutcome.STORED.stage()

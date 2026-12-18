@@ -347,7 +347,7 @@ class ZetaTest {
 
   @Test
   void put_withTtl_shouldDelegateWithTtl() {
-    zeta.put("key1", "value", PutPolicy.create(2000L, 200L, false));
+    zeta.put("key1", "value", new PutPolicy(2000L, 200L, false));
     verify(hotKeyCache).putLocal("key1", "value", 2000L, 200L);
   }
 
@@ -358,10 +358,10 @@ class ZetaTest {
 
   @Test
   void put_shouldRejectANegativeHardTtl() {
-    assertThatThrownBy(() -> zeta.put("k", "v", PutPolicy.create(-2L, 0L, false))).isInstanceOf(
+    assertThatThrownBy(() -> zeta.put("k", "v", new PutPolicy(-2L, 0L, false))).isInstanceOf(
       IllegalArgumentException.class
     );
-    assertThatThrownBy(() -> zeta.put("k", "v", PutPolicy.create(-1L, 0L, false))).isInstanceOf(
+    assertThatThrownBy(() -> zeta.put("k", "v", new PutPolicy(-1L, 0L, false))).isInstanceOf(
       IllegalArgumentException.class
     );
   }

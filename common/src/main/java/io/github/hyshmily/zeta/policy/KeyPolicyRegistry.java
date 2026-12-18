@@ -19,7 +19,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.KeyPolicyView.Source;
 import io.github.hyshmily.zeta.util.CollectionSizing;
@@ -92,6 +92,7 @@ public final class KeyPolicyRegistry {
   private final ConcurrentMap<KeyPattern, ProgrammaticWarm> programmatic = new ConcurrentHashMap<>();
 
   private volatile @Nullable CacheLoader<String, Object> fallbackLoader;
+  private volatile @Nullable TtlContract cachedLiveDefault;
   /**
    * The frozen policies, the default policy and the scheduler aggregates, published as one immutable
    * object so a reader cannot observe two generations at once.
@@ -132,7 +133,7 @@ public final class KeyPolicyRegistry {
    * @param prewarm  the trigger for loading a missing entry, or {@code null} to inherit
    * @param keepWarm the trigger for renewing a resident entry, or {@code null} to inherit
    * @param loader   the pattern-scoped loader receiving the business key, or {@code null}
-   * @param ttl      the pattern's static TTL contract, or {@code null} to inherit
+   * @param ttl      the pattern's static TTL declaration, or {@code null} to inherit
    * @throws IllegalStateException when the registry is already frozen, the pattern already declares
    *                               a background loader, or it already declares a different TTL
    */
@@ -141,7 +142,7 @@ public final class KeyPolicyRegistry {
     @Nullable HeatTrigger prewarm,
     @Nullable HeatTrigger keepWarm,
     @Nullable CacheLoader<String, ?> loader,
-    @Nullable TtlContract ttl
+    @Nullable TtlDeclaration ttl
   ) {
     String display = CacheKeysPolicy.formatForLog(pattern.raw());
     synchronized (writeLock) {
@@ -185,22 +186,6 @@ public final class KeyPolicyRegistry {
         );
       }
     }
-  }
-
-  /**
-   * Resolves one declared TTL pair against the live global configuration — the single place a
-   * declaration turns into the contract the snapshot publishes.
-   *
-   * @param hardTtlMs the declared hard TTL in the declaration vocabulary ({@code 0} = inherit,
-   *                  {@link Long#MAX_VALUE} = permanent)
-   * @param softTtlMs the declared soft TTL ({@code 0} = inherit, {@code -1} = disabled)
-   * @return the resolved, static contract
-   */
-  public TtlContract resolveDeclaredTtl(long hardTtlMs, long softTtlMs) {
-    return new TtlContract(
-      TtlPolicy.resolveHardTtl(hardTtlMs, properties.getHardTtlMs()),
-      TtlPolicy.resolveSoftTtl(softTtlMs, properties.getSoftTtlMs())
-    );
   }
 
   /**
@@ -250,7 +235,7 @@ public final class KeyPolicyRegistry {
 
     ResolvedKeyPolicy defaultPolicy = defaultPolicyOf();
     validateActivePolicy(null, defaultPolicy);
-    FrozenEntry defaultEntry = new FrozenEntry(defaultPolicy, false);
+    FrozenEntry defaultEntry = new FrozenEntry(defaultPolicy, false, false);
     boolean activeKeepWarm = isKeepWarmActive(defaultPolicy);
     boolean activeLocalPrewarm = isLocalPrewarmActive(defaultPolicy);
 
@@ -370,7 +355,10 @@ public final class KeyPolicyRegistry {
     for (KeyPattern pattern : patterns) {
       FrozenEntry parent = nearestParent(pattern, computedPrefixes, computed);
       Declared merged = merge(ownDeclaration(pattern), parent);
-      computed.put(pattern, new FrozenEntry(resolved(merged), merged.ttl() != null));
+      TtlDeclaration mergedTtl = merged.ttl();
+      boolean hardDeclared = mergedTtl != null && mergedTtl.hardTtlMs() > 0L;
+      boolean softDeclared = mergedTtl != null && mergedTtl.softTtlMs() != 0L;
+      computed.put(pattern, new FrozenEntry(resolved(merged), hardDeclared, softDeclared));
       if (pattern.prefix()) {
         computedPrefixes.add(pattern);
       }
@@ -407,14 +395,22 @@ public final class KeyPolicyRegistry {
       return own;
     }
     ResolvedKeyPolicy base = parent.policy();
-    TtlContract inheritedTtl = parent.ttlDeclared() ? base.ttl() : null;
+    TtlDeclaration ownTtl = own.ttl();
+    long hard =
+      ownTtl != null && ownTtl.hardTtlMs() > 0L
+        ? ownTtl.hardTtlMs()
+        : (parent.hardDeclared() ? base.ttl().hardTtlMs() : 0L);
+    long soft =
+      ownTtl != null && ownTtl.softTtlMs() != 0L
+        ? ownTtl.softTtlMs()
+        : (parent.softDeclared() ? (base.ttl().softTtlMs() == 0L ? -1L : base.ttl().softTtlMs()) : 0L);
     return new Declared(
       own.prewarm() != null ? own.prewarm() : base.prewarm(),
       own.prewarmSource() != null ? own.prewarmSource() : base.prewarmSource(),
       own.keepWarm() != null ? own.keepWarm() : base.keepWarm(),
       own.keepWarmSource() != null ? own.keepWarmSource() : base.keepWarmSource(),
       own.loader() != null ? own.loader() : base.loader(),
-      own.ttl() != null ? own.ttl() : inheritedTtl
+      TtlDeclaration.ofDeclared(hard, soft)
     );
   }
 
@@ -456,8 +452,10 @@ public final class KeyPolicyRegistry {
     @SuppressWarnings("unchecked")
     CacheLoader<String, Object> loader =
       declared.loader() != null ? (CacheLoader<String, Object>) declared.loader() : fallbackLoader;
+    TtlContract liveDefault = currentDefaultTtl();
+    TtlContract ttl = declared.ttl() != null ? declared.ttl().resolve(liveDefault) : liveDefault;
     return new ResolvedKeyPolicy(
-      declared.ttl() != null ? declared.ttl() : defaultTtlContract(),
+      ttl,
       declared.prewarm() != null ? declared.prewarm() : globalPrewarm(),
       declared.prewarmSource() != null ? declared.prewarmSource() : Source.GLOBAL,
       declared.keepWarm() != null ? declared.keepWarm() : globalKeepWarm(),
@@ -682,19 +680,26 @@ public final class KeyPolicyRegistry {
       : resolveUnfrozen(cacheKey).ttl();
   }
 
-  private boolean matchesLiveDefault(TtlContract frozenDefault) {
-    return (
-      frozenDefault.hardTtlMs() == properties.getHardTtlMs() && frozenDefault.softTtlMs() == properties.getSoftTtlMs()
-    );
+  private TtlContract currentDefaultTtl() {
+    long hard = properties.getHardTtlMs();
+    long soft = properties.getSoftTtlMs();
+    TtlContract cached = cachedLiveDefault;
+    if (cached != null && cached.hardTtlMs() == hard && cached.softTtlMs() == soft) {
+      return cached;
+    }
+    TtlContract updated = new TtlContract(hard, soft);
+    cachedLiveDefault = updated;
+    return updated;
   }
 
   private ResolvedKeyPolicy livePolicy(FrozenEntry entry, TtlContract frozenDefault) {
-    if (entry.ttlDeclared() || matchesLiveDefault(frozenDefault)) {
-      return entry.policy();
-    }
+    TtlContract ttl = liveTtl(entry, frozenDefault);
     ResolvedKeyPolicy base = entry.policy();
+    if (ttl.equals(base.ttl())) {
+      return base;
+    }
     return new ResolvedKeyPolicy(
-      defaultTtlContract(),
+      ttl,
       base.prewarm(),
       base.prewarmSource(),
       base.keepWarm(),
@@ -704,7 +709,21 @@ public final class KeyPolicyRegistry {
   }
 
   private TtlContract liveTtl(FrozenEntry entry, TtlContract frozenDefault) {
-    return entry.ttlDeclared() || matchesLiveDefault(frozenDefault) ? entry.policy().ttl() : defaultTtlContract();
+    if (entry.bothDeclared()) {
+      return entry.policy().ttl();
+    }
+    TtlContract liveDefault = currentDefaultTtl();
+    if (liveDefault.equals(frozenDefault)) {
+      return entry.policy().ttl();
+    }
+    if (!entry.hardDeclared() && !entry.softDeclared()) {
+      return liveDefault;
+    }
+    TtlContract base = entry.policy().ttl();
+    return new TtlContract(
+      entry.hardDeclared() ? base.hardTtlMs() : liveDefault.hardTtlMs(),
+      entry.softDeclared() ? base.softTtlMs() : liveDefault.softTtlMs()
+    );
   }
 
   /**
@@ -737,10 +756,6 @@ public final class KeyPolicyRegistry {
     }
   }
 
-  private TtlContract defaultTtlContract() {
-    return new TtlContract(properties.getHardTtlMs(), properties.getSoftTtlMs());
-  }
-
   private HeatTrigger globalPrewarm() {
     return properties.getWarm().getPrewarm().getTrigger();
   }
@@ -751,7 +766,7 @@ public final class KeyPolicyRegistry {
 
   private ResolvedKeyPolicy defaultPolicyOf() {
     return new ResolvedKeyPolicy(
-      defaultTtlContract(),
+      currentDefaultTtl(),
       globalPrewarm(),
       Source.GLOBAL,
       globalKeepWarm(),
@@ -798,13 +813,13 @@ public final class KeyPolicyRegistry {
    * @param prewarm  the declared prewarm trigger, or {@code null} to inherit
    * @param keepWarm the declared keep-warm trigger, or {@code null} to inherit
    * @param loader   the pattern's background loader, or {@code null} when it declares none
-   * @param ttl      the pattern's resolved static TTL contract, or {@code null} when it inherits
+   * @param ttl      the pattern's static TTL declaration, or {@code null} when it inherits
    */
   private record ProgrammaticWarm(
     @Nullable HeatTrigger prewarm,
     @Nullable HeatTrigger keepWarm,
     @Nullable CacheLoader<String, ?> loader,
-    @Nullable TtlContract ttl
+    @Nullable TtlDeclaration ttl
   ) {}
 
   /** One pattern's merged declaration. */
@@ -814,17 +829,21 @@ public final class KeyPolicyRegistry {
     @Nullable HeatTrigger keepWarm,
     @Nullable Source keepWarmSource,
     @Nullable CacheLoader<String, ?> loader,
-    @Nullable TtlContract ttl
+    @Nullable TtlDeclaration ttl
   ) {
     static final Declared EMPTY = new Declared(null, null, null, null, null, null);
   }
 
   /**
-   * One frozen pattern policy paired with whether its TTL came from a programmatic declaration (on
-   * itself or an ancestor) rather than the startup global default, so live global TTL updates take
-   * effect on undeclared patterns without rebuilding the snapshot.
+   * One frozen pattern policy paired with whether its hard and soft TTL sides came from a
+   * programmatic declaration (on itself or an ancestor) rather than the startup global default, so
+   * live global TTL updates take effect on undeclared sides without rebuilding the snapshot.
    */
-  private record FrozenEntry(ResolvedKeyPolicy policy, boolean ttlDeclared) {}
+  private record FrozenEntry(ResolvedKeyPolicy policy, boolean hardDeclared, boolean softDeclared) {
+    boolean bothDeclared() {
+      return hardDeclared && softDeclared;
+    }
+  }
 
   /**
    * The one immutable state a frozen registry publishes: an exact index, prefixes longest-first for
@@ -845,9 +864,11 @@ public final class KeyPolicyRegistry {
     }
 
     FrozenEntry resolveEntry(String cacheKey) {
-      FrozenEntry exact = exactPolicies.get(cacheKey);
-      if (exact != null) {
-        return exact;
+      if (!exactPolicies.isEmpty()) {
+        FrozenEntry exact = exactPolicies.get(cacheKey);
+        if (exact != null) {
+          return exact;
+        }
       }
       int prefix = longestPrefixIndex(cacheKey);
       return prefix < 0 ? defaultEntry : prefixPolicies[prefix];
@@ -855,7 +876,7 @@ public final class KeyPolicyRegistry {
 
     /** The shard: the exact key, else the longest matching prefix's literal, else the default. */
     String shardOf(String cacheKey) {
-      if (exactPolicies.containsKey(cacheKey)) {
+      if (!exactPolicies.isEmpty() && exactPolicies.containsKey(cacheKey)) {
         return cacheKey;
       }
       int prefix = longestPrefixIndex(cacheKey);

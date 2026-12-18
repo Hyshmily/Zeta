@@ -44,7 +44,6 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -290,7 +289,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
           .addService(service())
           .build()
           .start();
-      } catch (IOException | RuntimeException e) {
+      } catch (Throwable e) {
         // A bind that failed left no server to release, but the two pools exist and the endpoint
         // must not look accepting or half-built to the next start().
         calls.shutdownNow();
@@ -298,6 +297,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
         callExecutor = null;
         drainExecutor = null;
         accepting = false;
+        this.started = false;
         throw e;
       }
 
@@ -445,15 +445,9 @@ public final class GrpcWorkerServer implements AutoCloseable {
       live = List.copyOf(uplinks);
       uplinks.clear();
     }
+    Status status = Status.UNAVAILABLE.withDescription("worker is shutting down");
     for (UplinkCall handle : live) {
-      if (!handle.finished.compareAndSet(false, true)) {
-        continue;
-      }
-      try {
-        handle.call.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
-      } catch (RuntimeException e) {
-        // Already completed, or cancelled by its peer.
-      }
+      handle.fail(status);
     }
   }
 
@@ -512,11 +506,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       return IgnoredUplink.INSTANCE;
     }
 
-    try {
-      call.request(UPLINK_PREFETCH);
-    } catch (IllegalStateException e) {
-      // The close sweep ended this call between the registration and the grant.
-    }
+    handle.request(UPLINK_PREFETCH);
     return new StreamObserver<>() {
       private int accepted;
       private int consumed;
@@ -547,14 +537,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
           // handler runs. The outstanding count still never exceeds UPLINK_PREFETCH.
           if (++consumed >= UPLINK_REFILL) {
             consumed = 0;
-            requestNext(call);
+            handle.request(UPLINK_REFILL);
           }
         }
       }
 
       @Override
       public void onError(Throwable t) {
-        handle.finished.set(true);
+        handle.markFinished();
         deregister(handle);
         logStreamClosed("Uplink", t);
       }
@@ -562,17 +552,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       @Override
       public void onCompleted() {
         deregister(handle);
-        // A peer half-close triggers this callback while the same call may already be ending in the
-        // close sweep. Only one terminal signal may reach the peer.
-        if (handle.finished.compareAndSet(false, true)) {
-          try {
-            call.onNext(new TransportMethods.Ack(accepted));
-            call.onCompleted();
-          } catch (RuntimeException e) {
-            // The peer cancelled between the CAS and the terminal write; the call is already dead.
-            log.debug("Uplink closed before its terminal ack could be sent", e);
-          }
-        }
+        handle.complete(accepted);
       }
     };
   }
@@ -585,19 +565,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
   private void deregister(UplinkCall handle) {
     synchronized (uplinkLock) {
       uplinks.remove(handle);
-    }
-  }
-
-  /**
-   * Asks for more inbound frames, tolerating a call the client has already cancelled.
-   *
-   * @param call the inbound call whose window is advanced
-   */
-  private static void requestNext(ServerCallStreamObserver<?> call) {
-    try {
-      call.request(UPLINK_REFILL);
-    } catch (IllegalStateException e) {
-      // The peer cancelled between delivery and the next pull; nothing remains to read.
     }
   }
 
@@ -653,24 +620,60 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   /**
-   * One registered uplink and the single gate on its terminal signal.
+   * One registered uplink synchronizing all {@link ServerCallStreamObserver} operations.
    *
-   * <p>The stream's own {@code onCompleted}/{@code onError} runs on the call's callback thread while
-   * {@link #closeUplinks()} may run on the shutdown thread, and a
-   * {@code ServerCallStreamObserver} is not thread-safe. {@link #finished} is the one
-   * compare-and-set both sides must win to write a terminal event, so exactly one of them reaches
-   * the peer. It is taken outside {@link #uplinkLock} because the winner may then call into gRPC,
-   * which can re-enter this class's callbacks; a lock around that call would deadlock.
+   * <p>A {@code ServerCallStreamObserver} is not thread-safe: {@link #closeUplinks()} may invoke
+   * {@code onError} on the shutdown thread concurrently with {@code request}, {@code onNext}, or
+   * {@code onCompleted} on the gRPC callback thread. Serializing every observer call on this handle
+   * outside {@link #uplinkLock} ensures at most one terminal signal and prevents concurrent access.
    */
   private static final class UplinkCall {
 
     private final ServerCallStreamObserver<TransportMethods.Ack> call;
-
-    /** {@code true} once a terminal event has been written to {@link #call}, by either side. */
-    private final AtomicBoolean finished = new AtomicBoolean();
+    private boolean finished;
 
     private UplinkCall(ServerCallStreamObserver<TransportMethods.Ack> call) {
       this.call = call;
+    }
+
+    synchronized void request(int count) {
+      if (finished) {
+        return;
+      }
+      try {
+        call.request(count);
+      } catch (IllegalStateException ignored) {
+        // The peer cancelled or closed the call.
+      }
+    }
+
+    synchronized void markFinished() {
+      finished = true;
+    }
+
+    synchronized void complete(int accepted) {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      try {
+        call.onNext(new TransportMethods.Ack(accepted));
+        call.onCompleted();
+      } catch (RuntimeException e) {
+        log.debug("Uplink closed before its terminal ack could be sent", e);
+      }
+    }
+
+    synchronized void fail(Status status) {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      try {
+        call.onError(status.asRuntimeException());
+      } catch (RuntimeException ignored) {
+        // Already completed, or cancelled by its peer.
+      }
     }
   }
 

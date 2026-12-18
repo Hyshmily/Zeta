@@ -175,10 +175,11 @@ public final class EntryDraft {
   public EntryDraft ttl(long hardTtlMs, long softTtlMs) {
     CacheEntry.requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
     CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
+    long normalizedSoft = softTtlMs == Long.MAX_VALUE ? 0L : softTtlMs;
     this.hardTtlMs = hardTtlMs;
-    this.softTtlMs = softTtlMs;
+    this.softTtlMs = normalizedSoft;
     this.hardExpireAtMs = arithmetic.hardExpireAt(hardTtlMs);
-    this.softExpireAtMs = arithmetic.softExpireAt(softTtlMs);
+    this.softExpireAtMs = arithmetic.softExpireAt(normalizedSoft);
     return this;
   }
 

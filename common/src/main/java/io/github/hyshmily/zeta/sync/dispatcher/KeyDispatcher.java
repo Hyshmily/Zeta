@@ -245,7 +245,7 @@ public class KeyDispatcher<T> implements AutoCloseable {
       return false;
     }
 
-    SubmitOutcome<KeyWorker> outcome = new SubmitOutcome<>();
+    SubmitOutcome outcome = new SubmitOutcome();
     queues.compute(key, (k, existing) -> {
       if (closed) {
         return existing;
@@ -369,7 +369,6 @@ public class KeyDispatcher<T> implements AutoCloseable {
    */
   @SuppressWarnings("java:S1181")
   private void run(KeyWorker worker) {
-    worker.jitterFuture = null;
     List<T> tasks = worker.grantTasks;
     long units = worker.grantUnits;
     if (closed || tasks == null) {
@@ -379,15 +378,18 @@ public class KeyDispatcher<T> implements AutoCloseable {
     }
 
     boolean firstCycle = worker.first;
-    if (firstCycle && worker.hasQueued) {
-      if (!coalesceFirstBatch(worker)) {
-        return;
+    if (firstCycle) {
+      worker.jitterFuture = null;
+      if (worker.hasQueued) {
+        if (!coalesceFirstBatch(worker)) {
+          return;
+        }
+        tasks = worker.grantTasks;
+        units = worker.grantUnits;
       }
-      tasks = worker.grantTasks;
-      units = worker.grantUnits;
+      worker.first = false;
     }
     worker.grantTasks = null;
-    worker.first = false;
     if (closed || tasks == null || (firstCycle && !worker.claimFirst())) {
       queues.remove(worker.key, worker);
       return;
@@ -591,14 +593,13 @@ public class KeyDispatcher<T> implements AutoCloseable {
      * @return {@code true} if enqueued, {@code false} if the per-key queue is full
      */
     private boolean enqueue(T task, int weight) {
+      if (pendingCount() >= maxQueuePerKey) {
+        return false;
+      }
       ArrayDeque<PendingTask<T>> deque = queue;
       if (deque == null) {
         deque = new ArrayDeque<>(INITIAL_QUEUE_SIZE);
         queue = deque;
-      }
-
-      if (pendingCount() >= maxQueuePerKey) {
-        return false;
       }
       deque.addLast(new PendingTask<>(task, weight));
       hasQueued = true;
@@ -616,7 +617,6 @@ public class KeyDispatcher<T> implements AutoCloseable {
      */
     private void mergeFirst(int maxTasks) {
       first = false;
-      jitterFuture = null;
       List<T> current = grantTasks;
       ArrayDeque<PendingTask<T>> deque = queue;
       if (current == null || deque == null || deque.isEmpty()) {
@@ -645,7 +645,6 @@ public class KeyDispatcher<T> implements AutoCloseable {
      * @return {@code true} if a non-empty batch was granted
      */
     private boolean drainNext(int maxTasks) {
-      jitterFuture = null;
       ArrayDeque<PendingTask<T>> deque = queue;
       if (deque == null || deque.isEmpty()) {
         hasQueued = false;
@@ -710,11 +709,11 @@ public class KeyDispatcher<T> implements AutoCloseable {
   private record PendingTask<T>(T task, int weight) {}
 
   /** Mutable outcome carrier populated inside {@link #queues}'s {@code compute} lambda. */
-  private static final class SubmitOutcome<W> {
+  private final class SubmitOutcome {
 
     boolean accepted;
 
     @Nullable
-    W created;
+    KeyWorker created;
   }
 }

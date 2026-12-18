@@ -97,181 +97,252 @@ public interface HotKeyContextFactory {
         ttlPolicy
       );
   }
-}
-
-/**
- * The default guarded context handed to {@link HotKeyHandler}. Constructed only by
- * {@link HotKeyContextFactory#of} with the framework's collaborators.
- */
-@Internal
-record DefaultContext(
-  WorkerDecision decision,
-  boolean newlyHot,
-  @Nullable HeatLease lease,
-  @Nullable HeatLease endedLease,
-  HeatLease.@Nullable EndReason endReason,
-  boolean fromSnapshot,
-  HotKeyCache cache,
-  HeatView heatView,
-  KeyPolicyRegistry policies,
-  @Nullable WarmScheduler warmScheduler,
-  TtlPolicy ttlPolicy
-) implements HotKeyContext {
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Read from the frozen decision, so it still answers after the entry is gone.
-   */
-  @Override
-  public String key() {
-    return decision.key();
-  }
 
   /**
-   * {@inheritDoc}
-   *
-   * <p>One clock sample drives the snapshot and both expiry judgments, and the read is quiet: a
-   * handler's probe never counts as an access or reaches the frequency sketch.
+   * The default guarded context handed to {@link HotKeyHandler}. Constructed only by
+   * {@link HotKeyContextFactory#of} with the framework's collaborators.
    */
-  @Override
-  public @Nullable EntryView entry() {
-    return ttlPolicy.snapshot(cache.table(), key());
-  }
+  final class DefaultContext implements HotKeyContext {
 
-  /**
-   * {@inheritDoc}
-   *
-   * <p>The same quiet table probe, judged against the hard deadline only; a soft-expired but
-   * servable entry still answers {@code true}.
-   */
-  @Override
-  public boolean hasLiveEntry() {
-    return cache.hasLiveEntry(key());
-  }
+    private final WorkerDecision decision;
+    private final boolean newlyHot;
+    private final @Nullable HeatLease lease;
+    private final @Nullable HeatLease endedLease;
+    private final HeatLease.@Nullable EndReason endReason;
+    private final boolean fromSnapshot;
+    private final HotKeyCache cache;
+    private final HeatView heatView;
+    private final KeyPolicyRegistry policies;
+    private final @Nullable WarmScheduler warmScheduler;
+    private final TtlPolicy ttlPolicy;
 
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Delegates to the engine, the one owner of "is a renewal armed": a context that repeated the
-   * scheduler lookup would answer a second copy of the same rule.
-   */
-  @Override
-  public boolean isKeepWarmArmed() {
-    return cache.isKeepWarmArmed(key());
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Delegates to {@link HeatView}, which reads the local sketch and never the lease table.
-   */
-  @Override
-  public boolean isLocalHot() {
-    return heatView.isLocalHot(key());
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Delegates to {@link HeatView}: without a Worker plane there is no lease table, and the
-   * answer is {@code false} without a lookup.
-   */
-  @Override
-  public boolean isClusterHot() {
-    return heatView.isClusterHot(key());
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>One resolution of the key's policy, projected into the loader-free public record with both
-   * trigger source layers and the live global warm switch.
-   */
-  @Override
-  public KeyPolicyView policy() {
-    return policies.view(key());
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>The gates live in {@link WarmGate}, shared with {@code Zeta.Warm}: the decision dispatcher
-   * consults the key's prewarm trigger, whereas a direct facade call does not.
-   */
-  @Override
-  public CompletionStage<WarmOutcome> prewarm() {
-    return WarmGate.prewarm(key(), policies, cache, heatView);
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>The key's prewarm trigger is not consulted; the remaining gates live in {@link WarmGate}.
-   */
-  @Override
-  public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader) {
-    Objects.requireNonNull(loader, "loader");
-    return WarmGate.prewarm(key(), loader, policies, cache);
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Delegates to {@link WarmGate#renew(String, KeyPolicyRegistry, HotKeyCache)}.
-   */
-  @Override
-  public CompletionStage<WarmOutcome> renew() {
-    return WarmGate.renew(key(), policies, cache);
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>Delegates to {@link WarmGate#renew(String, CacheLoader, KeyPolicyRegistry, HotKeyCache)}.
-   */
-  @Override
-  public CompletionStage<WarmOutcome> renew(CacheLoader<String, ?> loader) {
-    Objects.requireNonNull(loader, "loader");
-    return WarmGate.renew(key(), loader, policies, cache);
-  }
-
-  /**
-   * {@inheritDoc}
-   *
-   * <p>A deployment without a scheduler answers {@code false} instead of throwing. The eligibility
-   * judgment stays inside the scheduler, which is offered the resident entry with
-   * {@link WarmSignal#HEAT}.
-   */
-  @Override
-  public boolean armKeepWarm() {
-    WarmScheduler scheduler = warmScheduler;
-    if (scheduler == null) {
-      return false;
+    private DefaultContext(
+      WorkerDecision decision,
+      boolean newlyHot,
+      @Nullable HeatLease lease,
+      @Nullable HeatLease endedLease,
+      HeatLease.@Nullable EndReason endReason,
+      boolean fromSnapshot,
+      HotKeyCache cache,
+      HeatView heatView,
+      KeyPolicyRegistry policies,
+      @Nullable WarmScheduler warmScheduler,
+      TtlPolicy ttlPolicy
+    ) {
+      this.decision = decision;
+      this.newlyHot = newlyHot;
+      this.lease = lease;
+      this.endedLease = endedLease;
+      this.endReason = endReason;
+      this.fromSnapshot = fromSnapshot;
+      this.cache = cache;
+      this.heatView = heatView;
+      this.policies = policies;
+      this.warmScheduler = warmScheduler;
+      this.ttlPolicy = ttlPolicy;
     }
-    CacheEntry resident = liveResident(key());
-    return resident != null && scheduler.scheduleIfEligible(key(), resident, WarmSignal.HEAT);
-  }
 
-  /**
-   * {@inheritDoc}
-   *
-   * <p>A no-op without a scheduler. The cold judgment stays inside the scheduler, so this method
-   * cannot disagree with the policy that armed the task.
-   */
-  @Override
-  public void cancelKeepWarmIfCold() {
-    WarmScheduler scheduler = warmScheduler;
-    if (scheduler != null) {
-      scheduler.cancelIfCold(key());
+    @Override
+    public WorkerDecision decision() {
+      return decision;
     }
-  }
 
-  /**
-   * The resident entry when still servable, read quietly so an internal probe never counts as an
-   * access; {@code null} when absent or past its hard deadline.
-   */
-  private @Nullable CacheEntry liveResident(String key) {
-    CacheEntry resident = cache.table().policy().getIfPresentQuietly(key);
-    return ttlPolicy.isLive(resident) ? resident : null;
+    @Override
+    public boolean newlyHot() {
+      return newlyHot;
+    }
+
+    @Override
+    public @Nullable HeatLease lease() {
+      return lease;
+    }
+
+    @Override
+    public @Nullable HeatLease endedLease() {
+      return endedLease;
+    }
+
+    @Override
+    public HeatLease.@Nullable EndReason endReason() {
+      return endReason;
+    }
+
+    @Override
+    public boolean fromSnapshot() {
+      return fromSnapshot;
+    }
+
+    @Override
+    public String toString() {
+      return (
+        "HotKeyContext[key=" +
+        decision.key() +
+        ", newlyHot=" +
+        newlyHot +
+        ", fromSnapshot=" +
+        fromSnapshot +
+        ", endReason=" +
+        endReason +
+        "]"
+      );
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Read from the frozen decision, so it still answers after the entry is gone.
+     */
+    @Override
+    public String key() {
+      return decision.key();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>One clock sample drives the snapshot and both expiry judgments, and the read is quiet: a
+     * handler's probe never counts as an access or reaches the frequency sketch.
+     */
+    @Override
+    public @Nullable EntryView entry() {
+      return ttlPolicy.snapshot(cache.table(), key());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The same quiet table probe, judged against the hard deadline only; a soft-expired but
+     * servable entry still answers {@code true}.
+     */
+    @Override
+    public boolean hasLiveEntry() {
+      return cache.hasLiveEntry(key());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Delegates to the engine, the one owner of "is a renewal armed": a context that repeated the
+     * scheduler lookup would answer a second copy of the same rule.
+     */
+    @Override
+    public boolean isKeepWarmArmed() {
+      return cache.isKeepWarmArmed(key());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Delegates to {@link HeatView}, which reads the local sketch and never the lease table.
+     */
+    @Override
+    public boolean isLocalHot() {
+      return heatView.isLocalHot(key());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Delegates to {@link HeatView}: without a Worker plane there is no lease table, and the
+     * answer is {@code false} without a lookup.
+     */
+    @Override
+    public boolean isClusterHot() {
+      return heatView.isClusterHot(key());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>One resolution of the key's policy, projected into the loader-free public record with both
+     * trigger source layers and the live global warm switch.
+     */
+    @Override
+    public KeyPolicyView policy() {
+      return policies.view(key());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The gates live in {@link WarmGate}, shared with {@code Zeta.Warm}: the decision dispatcher
+     * consults the key's prewarm trigger, whereas a direct facade call does not.
+     */
+    @Override
+    public CompletionStage<WarmOutcome> prewarm() {
+      return WarmGate.prewarm(key(), policies, cache, heatView);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The key's prewarm trigger is not consulted; the remaining gates live in {@link WarmGate}.
+     */
+    @Override
+    public CompletionStage<WarmOutcome> prewarm(CacheLoader<String, ?> loader) {
+      Objects.requireNonNull(loader, "loader");
+      return WarmGate.prewarm(key(), loader, policies, cache);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Delegates to {@link WarmGate#renew(String, KeyPolicyRegistry, HotKeyCache)}.
+     */
+    @Override
+    public CompletionStage<WarmOutcome> renew() {
+      return WarmGate.renew(key(), policies, cache);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Delegates to {@link WarmGate#renew(String, CacheLoader, KeyPolicyRegistry, HotKeyCache)}.
+     */
+    @Override
+    public CompletionStage<WarmOutcome> renew(CacheLoader<String, ?> loader) {
+      Objects.requireNonNull(loader, "loader");
+      return WarmGate.renew(key(), loader, policies, cache);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A deployment without a scheduler answers {@code false} instead of throwing. The eligibility
+     * judgment stays inside the scheduler, which is offered the resident entry with
+     * {@link WarmSignal#HEAT}.
+     */
+    @Override
+    public boolean armKeepWarm() {
+      WarmScheduler scheduler = warmScheduler;
+      if (scheduler == null) {
+        return false;
+      }
+      CacheEntry resident = liveResident(key());
+      return resident != null && scheduler.scheduleIfEligible(key(), resident, WarmSignal.HEAT);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A no-op without a scheduler. The cold judgment stays inside the scheduler, so this method
+     * cannot disagree with the policy that armed the task.
+     */
+    @Override
+    public void cancelKeepWarmIfCold() {
+      WarmScheduler scheduler = warmScheduler;
+      if (scheduler != null) {
+        scheduler.cancelIfCold(key());
+      }
+    }
+
+    /**
+     * The resident entry when still servable, read quietly so an internal probe never counts as an
+     * access; {@code null} when absent or past its hard deadline.
+     */
+    private @Nullable CacheEntry liveResident(String key) {
+      CacheEntry resident = cache.table().policy().getIfPresentQuietly(key);
+      return ttlPolicy.isLive(resident) ? resident : null;
+    }
   }
 }

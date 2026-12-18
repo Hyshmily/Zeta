@@ -261,15 +261,13 @@ public class WorkerBroadcaster {
      * never be the one it evicts.
      *
      * @param key    the decision's cache key
+     * @param prev   the record returned by the preceding {@link #get} call, or {@code null}
      * @param record the new record
-     * @param nowMs  the monotonic sample of this write
      */
-    private void put(String key, AcceptedDecision record, long nowMs) {
-      // A key lives in exactly one tier, so the cool probe runs only when the hot tier missed.
-      if (hot.remove(key) == null) {
-        cool.remove(key);
+    private void put(String key, @Nullable AcceptedDecision prev, AcceptedDecision record) {
+      if (prev != null) {
+        (prev.hotRetained() ? hot : cool).remove(key);
       }
-      expireCool(nowMs);
       while (size() >= maxEntries) {
         if (!dropOldest(cool) && !dropOldest(hot)) {
           break;
@@ -507,7 +505,7 @@ public class WorkerBroadcaster {
       return Delivery.UNDELIVERED;
     }
 
-    accepted.put(key, AcceptedDecision.confirmed(version, kind == DecisionKind.HOT, sentAtMs), sentAtMs);
+    accepted.put(key, prev, AcceptedDecision.confirmed(version, kind == DecisionKind.HOT, sentAtMs));
     metrics.countSentDecision(kind);
     return Delivery.SENT;
   }
@@ -524,7 +522,7 @@ public class WorkerBroadcaster {
    */
   private void keepWatermarkOnly(String key, @Nullable AcceptedDecision prev, long nowMs) {
     if (prev != null) {
-      accepted.put(key, prev.unconfirmed(nowMs), nowMs);
+      accepted.put(key, prev, prev.unconfirmed(nowMs));
     }
   }
 
@@ -571,7 +569,7 @@ public class WorkerBroadcaster {
         // key hot. Drop the long retention so a one-off key cannot pin its record forever;
         // the wire state and watermark stay untouched because the cluster may still be hot.
         if (prev != null && prev.hotRetained() && kind == DecisionKind.COOL) {
-          accepted.put(key, prev.retentionLimited(nowMs), nowMs);
+          accepted.put(key, prev, prev.retentionLimited(nowMs));
         }
         metrics.countExpiredDecision(kind);
         if (log.isDebugEnabled()) {
@@ -582,7 +580,7 @@ public class WorkerBroadcaster {
       case ELIDED -> {
         AcceptedDecision live = Objects.requireNonNull(prev, "ELIDED is only classified against a live record");
         boolean retainHot = kind == DecisionKind.HOT && version > live.version();
-        accepted.put(key, live.advance(version, retainHot, nowMs), nowMs);
+        accepted.put(key, live, live.advance(version, retainHot, nowMs));
         metrics.countElidedDecision(kind);
       }
       case SUPERSEDED -> metrics.countSupersededDecision(kind);

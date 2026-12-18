@@ -58,6 +58,9 @@ public record TtlContract(long hardTtlMs, long softTtlMs) {
   public TtlContract {
     CacheEntry.requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
     CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
+    if (softTtlMs == Long.MAX_VALUE) {
+      softTtlMs = 0L;
+    }
   }
 
   /**

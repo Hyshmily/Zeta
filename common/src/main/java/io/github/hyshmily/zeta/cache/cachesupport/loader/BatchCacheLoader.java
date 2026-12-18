@@ -141,8 +141,9 @@ public interface BatchCacheLoader<K, V> {
   }
 
   /**
-   * A batch loader that loads through {@code loadBatch} and admits values through
-   * {@code isCacheable}; {@link #reloadBatch} stays the default (delegating to {@code loadBatch}).
+   * A batch loader that loads through {@code loadBatch} and admits non-{@code null} values
+   * through {@code isCacheable}; {@link #reloadBatch} stays the default (delegating to
+   * {@code loadBatch}).
    *
    * @param loadBatch   the foreground batch loader
    * @param isCacheable the value-only admission predicate
@@ -155,6 +156,7 @@ public interface BatchCacheLoader<K, V> {
     Function<? super Set<K>, ? extends @Nullable Map<K, V>> loadBatch,
     Predicate<? super V> isCacheable
   ) {
+    Objects.requireNonNull(loadBatch, "loadBatch");
     Objects.requireNonNull(isCacheable, "isCacheable");
     return admitting(loadBatch, (key, value) -> value != null && isCacheable.test(value));
   }
@@ -174,7 +176,19 @@ public interface BatchCacheLoader<K, V> {
     Function<? super Set<K>, ? extends @Nullable Map<K, V>> loadBatch,
     Function<? super Set<K>, ? extends @Nullable Map<K, V>> reloadBatch
   ) {
-    return reloading(loadBatch, reloadBatch, (key, value) -> true);
+    Objects.requireNonNull(loadBatch, "loadBatch");
+    Objects.requireNonNull(reloadBatch, "reloadBatch");
+    return new BatchCacheLoader<>() {
+      @Override
+      public @Nullable Map<K, V> loadBatch(Set<K> keys) {
+        return loadBatch.apply(keys);
+      }
+
+      @Override
+      public @Nullable Map<K, V> reloadBatch(Set<K> keys) {
+        return reloadBatch.apply(keys);
+      }
+    };
   }
 
   /**

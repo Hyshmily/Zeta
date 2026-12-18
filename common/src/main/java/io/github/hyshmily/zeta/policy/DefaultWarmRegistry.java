@@ -16,7 +16,7 @@
 package io.github.hyshmily.zeta.policy;
 
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.util.Internal;
@@ -225,10 +225,13 @@ public final class DefaultWarmRegistry implements WarmRegistry {
       if (loader == null && prewarm == null && keepWarm == null && hardTtlMs == 0L) {
         throw new IllegalStateException("pattern '" + displayPattern() + "' declares no loader, no trigger and no TTL");
       }
-      // The registry resolves the declaration against the live configuration, so the snapshot
-      // publishes a concrete lifetime rather than the declaration vocabulary.
-      TtlContract ttl = hardTtlMs == 0L ? null : policies.resolveDeclaredTtl(hardTtlMs, softTtlMs);
-      policies.registerProgrammaticPattern(pattern, prewarm, keepWarm, loader, ttl);
+      policies.registerProgrammaticPattern(
+        pattern,
+        prewarm,
+        keepWarm,
+        loader,
+        TtlDeclaration.ofDeclared(hardTtlMs, softTtlMs)
+      );
     }
   }
 }

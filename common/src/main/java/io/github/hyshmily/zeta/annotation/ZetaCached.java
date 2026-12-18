@@ -309,10 +309,9 @@ public @interface ZetaCached {
    * {@link StalePolicy#REVALIDATE} blocks the caller and reloads instead; {@link StalePolicy#RETURN}
    * serves the stale value and never refreshes.
    *
-   * <p>{@code REVALIDATE} requires a soft window: a method whose {@code softTtl} is a constant
-   * {@code "-1"} or {@code "off"} has none, so the combination fails startup rather than silently
-   * degrading to {@code RETURN}. A {@code softTtl} that only resolves at call time cannot be judged
-   * here; the engine then keeps the declaration and applies the disabled-window rule at runtime.
+   * <p>{@code REVALIDATE} requires a soft window: a method whose {@code softTtl} is {@code "-1"}
+   * or {@code "off"} has none, so the combination fails startup rather than silently degrading to
+   * {@code RETURN}.
    *
    * @return the stale-entry policy for this read
    */

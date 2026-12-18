@@ -55,6 +55,7 @@ public class CacheSyncPublisher {
 
   /** Normalized application name stamped for tenant isolation, or {@code null} if omitted. */
   private final @Nullable String appName;
+  private final long batchPayloadBudget;
 
   /** Per-key deduplication window tracking the highest claimed {@link BroadcastClaim}. */
   private final Cache<String, BroadcastClaim> recentBroadcasts;
@@ -80,6 +81,12 @@ public class CacheSyncPublisher {
     // A blank name declares no tenant, which disables this side's stamping (and makes a receiver
     // that does declare one treat these frames as foreign).
     this.appName = (appName != null && !appName.isBlank()) ? appName : null;
+    // Upper bound on writeSyncHead + varint count: tag(1) + app(5+bytes) + instance(5+bytes) + node(10) + type(1) + id(8) + count(5).
+    long headerBytes =
+      35L +
+      (this.appName == null ? 0L : ByteWriter.utf8Length(this.appName)) +
+      ByteWriter.utf8Length(identity.instanceId());
+    this.batchPayloadBudget = Math.max(0L, SyncEntry.MAX_BATCH_BYTES - headerBytes);
     this.recentBroadcasts = Caffeine.newBuilder()
       .expireAfterWrite(properties.getDedupWindowSeconds(), TimeUnit.SECONDS)
       .maximumSize(properties.getDedupMaxSize())
@@ -125,14 +132,13 @@ public class CacheSyncPublisher {
     }
     long chunkBytes = 0L;
     boolean published = true;
-    long budget = Math.max(0L, SyncEntry.MAX_BATCH_BYTES - syncBatchHeaderBytes());
     List<SyncEntry> chunk = new ArrayList<>(Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES));
     for (SyncEntry entry : entries) {
       if (entry == null || invalidCacheKey(entry.key()) || entry.version() <= 0L) {
         continue;
       }
       long cost = ByteWriter.utf8Length(entry.key()) + 13L;
-      if (!chunk.isEmpty() && (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES || chunkBytes + cost > budget)) {
+      if (!chunk.isEmpty() && (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES || chunkBytes + cost > batchPayloadBudget)) {
         published &= publishBatchChunk(chunk);
         // Safe to reuse: publishBatchChunk encodes and sends synchronously without retaining chunk.
         chunk.clear();
@@ -145,11 +151,6 @@ public class CacheSyncPublisher {
       published &= publishBatchChunk(chunk);
     }
     return published;
-  }
-
-  private long syncBatchHeaderBytes() {
-    // Upper bound on writeSyncHead + varint count: tag(1) + app(5+bytes) + instance(5+bytes) + node(10) + type(1) + id(8) + count(5).
-    return 35L + (appName == null ? 0L : ByteWriter.utf8Length(appName)) + ByteWriter.utf8Length(identity.instanceId());
   }
 
   /**

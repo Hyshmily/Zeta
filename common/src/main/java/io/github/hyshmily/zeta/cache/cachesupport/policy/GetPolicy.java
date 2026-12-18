@@ -76,8 +76,28 @@ import java.util.Objects;
  *                         transaction, security context and MDC).
  */
 public record GetPolicy(StalePolicy stalePolicy, boolean report, boolean callerRunsLoader) {
+  private static final GetPolicy[] CACHE = buildCache();
+
   /** Singleton carrying all-default semantics. */
-  private static final GetPolicy DEFAULTS = new GetPolicy(StalePolicy.SOFT_REFRESH, true, false);
+  private static final GetPolicy DEFAULTS = of(StalePolicy.SOFT_REFRESH, true, false);
+
+  private static GetPolicy[] buildCache() {
+    StalePolicy[] policies = StalePolicy.values();
+    GetPolicy[] table = new GetPolicy[policies.length << 2];
+    for (StalePolicy p : policies) {
+      int base = p.ordinal() << 2;
+      table[base] = new GetPolicy(p, false, false);
+      table[base | 1] = new GetPolicy(p, false, true);
+      table[base | 2] = new GetPolicy(p, true, false);
+      table[base | 3] = new GetPolicy(p, true, true);
+    }
+    return table;
+  }
+
+  private static GetPolicy of(StalePolicy stalePolicy, boolean report, boolean callerRunsLoader) {
+    Objects.requireNonNull(stalePolicy, "stalePolicy must not be null; use StalePolicy.SOFT_REFRESH");
+    return CACHE[(stalePolicy.ordinal() << 2) | (report ? 2 : 0) | (callerRunsLoader ? 1 : 0)];
+  }
 
   /**
    * Compact constructor: {@code stalePolicy} must be non-{@code null} (design decisions: api
@@ -162,7 +182,7 @@ public record GetPolicy(StalePolicy stalePolicy, boolean report, boolean callerR
    * @throws NullPointerException when {@code stalePolicy} is {@code null}
    */
   public GetPolicy withStalePolicy(StalePolicy stalePolicy) {
-    return new GetPolicy(stalePolicy, report, callerRunsLoader);
+    return of(stalePolicy, report, callerRunsLoader);
   }
 
   /**
@@ -172,7 +192,7 @@ public record GetPolicy(StalePolicy stalePolicy, boolean report, boolean callerR
    * @return a new policy carrying every other knob unchanged
    */
   public GetPolicy withReport(boolean report) {
-    return new GetPolicy(stalePolicy, report, callerRunsLoader);
+    return of(stalePolicy, report, callerRunsLoader);
   }
 
   /**
@@ -183,6 +203,6 @@ public record GetPolicy(StalePolicy stalePolicy, boolean report, boolean callerR
    * @return a new policy carrying every other knob unchanged
    */
   public GetPolicy withCallerRunsLoader(boolean callerRunsLoader) {
-    return new GetPolicy(stalePolicy, report, callerRunsLoader);
+    return of(stalePolicy, report, callerRunsLoader);
   }
 }

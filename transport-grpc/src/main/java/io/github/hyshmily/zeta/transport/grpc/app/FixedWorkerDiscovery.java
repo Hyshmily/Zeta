@@ -44,8 +44,8 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
     List<WorkerEndpoint> parsed = new ArrayList<>(workers.size());
     Set<String> nodeIds = new HashSet<>(CollectionSizing.capacity(workers.size()));
     for (TransportProperties.Worker worker : workers) {
-      String nodeId = worker.getNodeId();
-      if (nodeId == null || nodeId.isBlank()) {
+      String nodeId = worker.getNodeId() == null ? null : worker.getNodeId().trim();
+      if (nodeId == null || nodeId.isEmpty()) {
         throw new IllegalArgumentException("Worker node id must not be blank");
       }
       if (!nodeIds.add(nodeId)) {
@@ -78,14 +78,15 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
    * @throws IllegalArgumentException when the address is empty or not {@code host:port}
    */
   private static WorkerEndpoint parse(String nodeId, String address) {
-    if (address == null || address.isBlank()) {
+    String trimmed = address == null ? "" : address.trim();
+    if (trimmed.isEmpty()) {
       throw new IllegalArgumentException("Worker address must not be blank");
     }
-    int colon = address.lastIndexOf(':');
-    if (colon <= 0 || colon == address.length() - 1) {
+    int colon = trimmed.lastIndexOf(':');
+    if (colon <= 0 || colon == trimmed.length() - 1) {
       throw new IllegalArgumentException("Worker address must be host:port, got: " + address);
     }
-    String host = address.substring(0, colon);
+    String host = trimmed.substring(0, colon);
     if (host.startsWith("[") && host.endsWith("]")) {
       host = host.substring(1, host.length() - 1);
     } else if (host.startsWith("[") || host.indexOf(':') >= 0) {
@@ -96,7 +97,7 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
     }
     int port;
     try {
-      port = Integer.parseInt(address.substring(colon + 1));
+      port = Integer.parseInt(trimmed.substring(colon + 1));
     } catch (NumberFormatException e) {
       throw new IllegalArgumentException("Worker port is not a number, got: " + address, e);
     }

@@ -434,15 +434,17 @@ public final class WireCodec {
     long version,
     @Nullable String key
   ) {
+    String resolvedKey =
+      type == SyncType.INVALIDATE_ALL ? null : Objects.requireNonNull(key, "key must not be null for " + type);
     ByteWriter writer = new ByteWriter(
       syncHeadSize(appName, originInstance, originNodeId) +
         Long.BYTES +
-        (type == SyncType.INVALIDATE_ALL ? 0 : ByteWriter.encodedStringSize(Objects.requireNonNull(key)))
+        (resolvedKey == null ? 0 : ByteWriter.encodedStringSize(resolvedKey))
     );
     writeSyncHead(writer, appName, originInstance, originNodeId, syncWireCode(type), id);
     writer.writeLong(version);
-    if (type != SyncType.INVALIDATE_ALL) {
-      writer.writeString(Objects.requireNonNull(key, "key must not be null for " + type));
+    if (resolvedKey != null) {
+      writer.writeString(resolvedKey);
     }
     return new WireFrame(writer.takeBytes());
   }

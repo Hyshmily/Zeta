@@ -780,11 +780,14 @@ settlement, the keep-warm renewal — uses the stored value directly. This is wh
 soft window durable: inside the entry `0` is a decision, not a gap, and a consumer that substituted
 a default would be changing the caller's contract. Owner: `CacheEntry`, `EntryDraft`, `TtlPolicy`.
 
-**`Long.MAX_VALUE` means permanent (hard) or never stale (soft).** Pure logical expiry is expressed
-as a permanent hard TTL, which is a supported Caffeine `Expiry` value; a permanent soft window
-keeps an entry servable forever while the hard deadline still bounds its life. Both are ordinary
+**`Long.MAX_VALUE` means permanent for a hard TTL, and disabled for a soft window.** Pure logical
+expiry is expressed as a permanent hard TTL, which is a supported Caffeine `Expiry` value. The soft
+window has no separate "never stale" state: `TtlPolicy.softExpireAt` already treated
+`Long.MAX_VALUE` as an unarmed window, so `TtlContract`, `EntryDraft` and `CacheEntry.create`
+normalize a declared soft `Long.MAX_VALUE` to `0` at their boundaries instead of letting
+`hasSoftTtl()` and `evict` read a positive duration as an armed window. Both are ordinary
 declarations now — an explicit value, not a side effect of writing `0`. Owner: `TtlPolicy`,
-`EntryDraft.ExpiryArithmetic`.
+`EntryDraft.ExpiryArithmetic`, `TtlContract`, `CacheEntry`.
 
 **The saturation decision belongs to the clock sample, not the sum.** `EntryDraft.SYSTEM` clamps to
 `Long.MAX_VALUE` only when the sample is already within the TTL of it
@@ -792,9 +795,9 @@ declarations now — an explicit value, not a side effect of writing `0`. Owner:
 or a negative-offset base hands out negative instants — and deciding on `now + ttlMs < 0` read an
 ordinary future deadline as a wrap: at `now = -10_000` a 1 s TTL was clamped to `Long.MAX_VALUE`, so
 the entry became permanent instead of expiring one second later, and no later declaration could undo
-that for the life of the process. `TtlPolicy.expireAtFromNow` always decided this way; the draft's
+that for the life of the process. `TtlPolicy.expireAtFrom` always decided this way; the draft's
 plain arithmetic now shares the rule instead of re-deriving it. Owner: `EntryDraft.SYSTEM`,
-`TtlPolicy.expireAtFromNow`.
+`TtlPolicy.expireAtFrom`.
 
 **A TTL must be representable before it reaches L1.** The packed entry stores a hard/soft duration
 as a unit bit plus a 31-bit magnitude, so the largest finite duration is `2^31 - 1` seconds
@@ -813,7 +816,7 @@ through one rule before entering L1 or a transaction. Owner:
 `TtlDeclaration`, `PutPolicy`, `TtlContract`, `WorkerIdentity`, `CachePlan.Ttl`, `EntryDraft`,
 `CacheEntry`.
 
-**An expiry deadline saturates; it never wraps.** `TtlPolicy.expireAtFromNow` computes
+**An expiry deadline saturates; it never wraps.** `TtlPolicy.expireAtFrom` computes
 `now + max(1, ttl + jitter)` and clamps to `Long.MAX_VALUE` when the jittered duration or the final
 sum would overflow. `hardExpireAt` / `softExpireAt` are public arithmetic: the packed entry rejects
 an unencodable finite duration at the entry boundary, but a direct caller (or `EntryDraft.SYSTEM`)
@@ -821,17 +824,16 @@ can still pass a `long` near the maximum. A plain addition of such a TTL and its
 wrapped negative, and every expiry predicate (`isLogicallyExpired`, `isSoftExpired`) reads a
 negative deadline as already expired: the entry was born expired, so the very next read missed and
 re-invoked the reader even though the write had succeeded. Saturation keeps the deadline in the
-future, the only safe direction for a nominal TTL. Owner: `TtlPolicy.expireAtFromNow`.
+future, the only safe direction for a nominal TTL. Owner: `TtlPolicy.expireAtFrom`.
 
 **A declaration is resolved before the entry draft, never inside it.** `HotKeyCache.commitRead`
-resolves the read's fill lifetime (`readFillTtl`: the plan's static `TtlDeclaration`, else the key's
-pattern `TtlContract`, else the live global defaults) before `loadCacheEntry` builds the entry, and
-`PutPolicy.create(0, -1, false)` resolves both overrides through `TtlPolicy` before
-`applyWrite`. The draft now
+resolves the read's fill lifetime (the plan's static `TtlDeclaration`, else the key's pattern
+`TtlContract`, else the live global defaults) before `loadCacheEntry` builds the entry, and `new
+PutPolicy(0, -1, false)` resolves both overrides through `TtlPolicy` before `applyWrite`. The draft now
 rejects an unresolved `0` hard duration instead of reinterpreting it: the previous
 "`0` = permanent" mapping meant a load that never set a hard TTL would never expire, and a caller
 that passed a raw declaration by mistake got the opposite of the default. Owner:
-`HotKeyCache.readFillTtl`, `HotKeyCache.commitRead`, `applyWrite`, `loadCacheEntry`, `EntryDraft`.
+`HotKeyCache.commitRead`, `applyWrite`, `loadCacheEntry`, `EntryDraft`.
 
 **The caller's declaration is the only lifetime.** A load, a write and a refresh all mint the
 entry's deadlines from the declaration they were given; a HOT or COOL decision changes only a lease
@@ -1161,7 +1163,7 @@ business threads whose next JDBC/RPC/lock call threw.
 **A read resolves its fill lifetime once, never per hit.** `GetPolicy` carries no TTL; a plain NORMAL
 hit never resolves a lifetime, and a fill (a miss, a batch fill, or a soft-expired entry whose refresh
 needs a new lifetime) resolves the plan's static `TtlDeclaration`, then the key's pattern
-`TtlContract`, then the live global defaults in `HotKeyCache.readFillTtl` before building the entry.
+`TtlContract`, then the live global defaults in `HotKeyCache.commitRead` before building the entry.
 There is no lazy per-call TTL supplier to evaluate on any path.
 
 **One read context survives a reconciliation that reloads.** A reconciliation can find the entry
@@ -1483,12 +1485,12 @@ heat branch at all and a plain hit pays one L1 lookup. Owner: `HeatDirectory`, `
 
 **A dead Worker must stop costing a full table scan, and a mid-sweep restart or concurrent grant
 must not hide its own leases.** `trackedEpochs` maps each Worker to a `TrackedWorker` holding its
-lowest granted epoch (`minEpoch`) and a monotonic grant counter (`grants`), and `cleanUp`
-short-circuits with zero allocation when every tracked epoch is still current. Before sweeping
-`clusterLeases`, `cleanUp` captures a `TrackedSnapshot(worker, grants)` per Worker; the re-anchor
-comes from the sweep itself, recording the minimum epoch of surviving leases per Worker, dropping a
-Worker only if its grant counter has not advanced since the snapshot, and lowering `minEpoch` if a
-concurrent grant landed during the walk. Failure it prevents: nothing in production calls
+lowest granted epoch (`minEpoch`) and the lowest epoch granted during the current sweep
+(`minEpochDuringSweep`); `cleanUp` short-circuits with zero allocation when every tracked epoch is
+still current. Before sweeping `clusterLeases`, `cleanUp` resets `minEpochDuringSweep` for every
+tracked Worker; the re-anchor comes from the sweep itself, recording the minimum epoch of surviving
+leases per Worker, and from any concurrent grant folded into `minEpochDuringSweep`. A Worker is
+dropped only when both are empty, and `minEpoch` becomes the lower of the two. Failure it prevents: nothing in production calls
 `HealthView.removeRecord`, so a dead or scaled-down Worker's epoch never returned `UNKNOWN`, and
 after the first death the short-circuit could never hold again — every 5 s walked the whole lease
 table for the life of the process while dead HOT leases crowded out healthy ones. Re-anchoring from
@@ -1496,8 +1498,8 @@ a fresh health probe also lost a restart that landed between two probes, and the
 `ConcurrentHashMap<String, Long>` `merge(workerId, newEpoch, Math::min)` + `remove(workerId,
 seenEpoch)` suffered an ABA race: a newer-epoch grant arriving mid-sweep left `minEpoch` unchanged,
 so `remove(workerId, seenEpoch)` dropped the Worker from tracking while its live newer-epoch lease
-stayed in `clusterLeases` permanently. Recording the pre-sweep grant count makes sweep re-anchoring
-linearizable and ABA-free. Owner: `HeatDirectory.cleanUp`, `HeatDirectory.trackEpoch`.
+stayed in `clusterLeases` permanently. Recording the sweep-window minimum epoch makes sweep
+re-anchoring linearizable and ABA-free. Owner: `HeatDirectory.cleanUp`, `HeatDirectory.trackEpoch`.
 
 **A COOL from a dead incarnation is judged dead before it is judged stale.** `revoke` probes the
 sender's incarnation first and only then consults `VersionGuard`. Failure it prevents: a Worker
@@ -3088,9 +3090,10 @@ past `now` while `wheel.clockMs` has not reached it yet: the node is still in a 
 the wheel is already catching up. The sweep then took every entry's stripe lock and the wheel lock
 to unlink and re-insert it into the _same_ bucket, contending with the very thread making progress
 and stretching the pause. The predicate now asks the only question the registry can answer without
-the wheel clock: does this entry have an owner at all (`wheelState == UNSCHEDULED`)? The scan also
-signals every wheel once, so a missed wake from the lagging batch is recovered without moving any
-still-owned node. Owner: `HotKeyRegistry.needsRepair`, `CoolingWheels.signalAll`.
+the wheel clock: does this entry have an owner at all (`wheelState == UNSCHEDULED`)? The wheel's
+`wakeAtMs` protocol does not lose a wake and `reschedule` wakes the owning wheel when a re-linked
+node is due, so the sweep need not broadcast to every wheel, yet moves no still-owned node. Owner:
+`HotKeyRegistry.needsRepair`, `TimerWheel.reschedule`.
 
 **A cool-down deadline saturates instead of wrapping.** `HotKeyRule` and its published
 `RuleBinding` compute every deadline with a saturating add, so a very large `cool-after` or
@@ -3924,7 +3927,7 @@ with it. Owner: `HE`, `TimerWheel`.
 
 **The wheel state is written under the wheel lock, except the registry's hand-off.** `schedule`,
 `reschedule` and `deschedule` move the node and set its state under the wheel lock; `advance`
-marks a due node `DETACHED` while it moves it to the pending list. `pollAndDetached` only unlinks the
+marks a due node `DETACHED` while it moves it to the pending list. `pollDetached` only unlinks the
 node from the owner's private batch and leaves it `DETACHED`; `HotKeyRegistry.evaluate` clears it
 to `UNSCHEDULED` under the key's stripe lock before it evaluates or re-arms the entry. The field is
 `volatile` so that one-way transition is published to a concurrent `reschedule`/`deschedule` that
@@ -3938,14 +3941,14 @@ defers to the owner and does not count it as repaired; the evaluation then clear
 common cool-down path returns without acquiring the wheel lock; the in-lock check remains
 authoritative. Owner: `HE`, `TimerWheel`, `HotKeyRegistry.evaluate`.
 
-**The failure this closes (repair stealing the hand-off).** `pollAndDetached` used to clear the node to
+**The failure this closes (repair stealing the hand-off).** `pollDetached` used to clear the node to
 `UNSCHEDULED` before the registry took the stripe lock. A repair that acquired the stripe in that
 window saw an unscheduled node, re-linked it into `pending`, and marked it `DETACHED` again; the
 owner's evaluation then set the fresh deadline, called `reschedule`, and the `DETACHED` check
 skipped the link. The node sat in `pending` with a future deadline, producing a spurious wake and a
 second evaluation instead of one scheduled check. Keeping the hand-off `DETACHED` until the stripe
 lock makes the two writers serial: repair either sees the detached node and defers, or runs before
-the poll. Owner: `TimerWheel.pollAndDetached`, `HotKeyRegistry.evaluate`, `HotKeyRegistry.repair`.
+the poll. Owner: `TimerWheel.pollDetached`, `HotKeyRegistry.evaluate`, `HotKeyRegistry.repair`.
 
 **A stripe lock may take its wheel's lock; the wheel never takes a stripe lock.** Scheduling,
 re-arming and descheduling happen inside the stripe section (stripe → wheel). `advance` detaches due
@@ -8455,13 +8458,13 @@ of the rule (`invalidCacheKey`, `distinctValidKeys`); the engine assumes valid, 
 every path, single-key and collection alike.
 
 `GetPolicy` carries no TTL and no lazy supplier, so the facade forwards the caller's policy
-untouched and the engine resolves a fill's lifetime once at commit (`readFillTtl`: the plan's static
+untouched and the engine resolves a fill's lifetime once at commit (`commitRead`: the plan's static
 `TtlDeclaration`, inheriting any `0` side from the key's pattern `TtlContract`, then the pattern
 contract, then the live global defaults). A batch of pure hits resolves no lifetime and an empty
 collection needs no TTL validation before the engine is consulted. The previous shape validated lazy
 (SpEL-backed) TTL suppliers at first use inside the deleted `ReadContext` and resolved them per
 call; reading a TTL from a read call was the behavior removed when reads stopped declaring lifetimes.
-Owner: `DefaultZeta.getAll*`, `HotKeyCache`, `HotKeyCache.readFillTtl`.
+Owner: `DefaultZeta.getAll*`, `HotKeyCache`, `HotKeyCache.commitRead`.
 
 **No explicit-duration prewarm overload: warm storage follows the key's pattern contract.**
 `Zeta.Warm.prewarm(...)` / `prewarmAll(...)` and every `HotKeyContext.prewarm(...)` form take no

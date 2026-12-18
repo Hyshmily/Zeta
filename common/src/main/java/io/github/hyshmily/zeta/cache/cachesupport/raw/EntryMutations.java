@@ -70,6 +70,29 @@ public final class EntryMutations {
   }
 
   /**
+   * Applies one copy-on-write mutation and returns the newly written entry when the bin changed, or
+   * {@code null} when the entry was left untouched or removed — avoiding the {@link Applied} wrapper
+   * on paths that only need to know what was written.
+   */
+  public static @Nullable CacheEntry applyChanged(
+    Cache<String, CacheEntry> cache,
+    String key,
+    UnaryOperator<CacheEntry> mutation
+  ) {
+    CacheEntry[] written = new CacheEntry[1];
+    cache
+      .asMap()
+      .compute(key, (k, existing) -> {
+        CacheEntry next = mutation.apply(existing);
+        if (next != existing) {
+          written[0] = next;
+        }
+        return next;
+      });
+    return written[0];
+  }
+
+  /**
    * The pre- and post-images of one mutation, captured inside the bin lock.
    *
    * <p>The post-image is the only reliable "did this call apply?" marker: a refused mutation

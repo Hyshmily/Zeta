@@ -63,7 +63,7 @@ public final class CoolingWheels {
    */
   public static int alignPowerOfTwo(int count) {
     int clamped = Math.max(1, Math.min(MAX_WHEELS, count));
-    return (clamped & (clamped - 1)) == 0 ? clamped : Integer.highestOneBit(clamped - 1) << 1;
+    return 1 << (Integer.SIZE - Integer.numberOfLeadingZeros(clamped - 1));
   }
 
   /**

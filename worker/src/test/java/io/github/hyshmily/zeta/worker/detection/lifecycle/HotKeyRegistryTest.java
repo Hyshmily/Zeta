@@ -71,7 +71,7 @@ class HotKeyRegistryTest {
 
   private static ZetaDecision promote(HotKeyRegistry registry, String key, HotKeyRule rule) {
     HE entry = registry.promote(key, binding(rule));
-    return entry == null ? null : entry.decision();
+    return entry == null ? null : ZetaDecision.hot(entry.key(), entry.version());
   }
 
   private static HotKeyRule lowQps(long hotCount, long coolCount, long lowQpsForMs) {
@@ -455,7 +455,7 @@ class HotKeyRegistryTest {
 
       TimeSource.setTimeOffsetForTest(0, -base + 1_200L);
       wheel.advance(1_200L);
-      assertThat(wheel.pollAndDetached()).as("the wheel hands the due node over as detached").isSameAs(entry);
+      assertThat(wheel.pollDetached()).as("the wheel hands the due node over as detached").isSameAs(entry);
       assertThat(registry.repair()).as("a detached check belongs to its owner").isZero();
       assertThat(entry.wheelState).as("repair must not take over the hand-off").isEqualTo(TimerWheel.DETACHED);
 
@@ -503,7 +503,7 @@ class HotKeyRegistryTest {
 
       TimeSource.setTimeOffsetForTest(0, -base + now);
       wheel.advance(now);
-      assertThat(wheel.pollAndDetached()).isSameAs(entry);
+      assertThat(wheel.pollDetached()).isSameAs(entry);
       assertThatThrownBy(() -> registry.evaluate(entry)).isInstanceOf(IllegalStateException.class);
       assertThat(entry.wheelState)
         .as("the failed evaluation left the node unscheduled")
@@ -514,9 +514,9 @@ class HotKeyRegistryTest {
       assertThat(entry.wheelState)
         .as("the repair linked the overdue node into the due list")
         .isEqualTo(TimerWheel.DETACHED);
-      assertThat(wheel.pollAndDetached()).isNull();
+      assertThat(wheel.pollDetached()).isNull();
       wheel.advance(now);
-      assertThat(wheel.pollAndDetached()).as("the wheel owner can evaluate the repaired node").isSameAs(entry);
+      assertThat(wheel.pollDetached()).as("the wheel owner can evaluate the repaired node").isSameAs(entry);
       assertThat(registry.isHot("k1")).isTrue();
       assertConserved(registry);
     } finally {

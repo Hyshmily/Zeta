@@ -72,7 +72,7 @@ class CachePlanTest {
   @DisplayName("a type reference in a key resolves to its value at call time")
   void typeReferenceKeyResolves() {
     Method method = method("noArgs");
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("T(java.lang.Math).max(1, 2)", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("T(java.lang.Math).max(1, 2)", method), bindings(method), "cache key");
 
     assertThat(key.needsContext()).isFalse();
     assertThat(key.resolve(new Object[0], null)).isEqualTo("2");
@@ -82,7 +82,7 @@ class CachePlanTest {
   @DisplayName("a constant key folds at resolution and every call returns the same text")
   void constantKeyFoldsWithoutAContext() {
     Method method = method("noArgs");
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("'users:' + (1 + 1)", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("'users:' + (1 + 1)", method), bindings(method), "cache key");
 
     assertThat(key.needsContext()).isFalse();
     assertThat(key.resultDependent()).isFalse();
@@ -203,7 +203,7 @@ class CachePlanTest {
   @DisplayName("a literal key folds even when the method has parameters")
   void literalKeyFoldsWithParameters() {
     Method method = method("twoArgs", String.class, String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("'global'", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("'global'", method), bindings(method), "cache key");
 
     assertThat(key.resolve(new Object[] { "a", "b" }, null)).isEqualTo("global");
   }
@@ -213,7 +213,7 @@ class CachePlanTest {
   void nullConstantKeyFails() {
     Method method = method("noArgs");
 
-    assertThatThrownBy(() -> CachePlan.Key.of(method, compiled("null", method), bindings(method)))
+    assertThatThrownBy(() -> CachePlan.Key.of(method, compiled("null", method), bindings(method), "cache key"))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("resolved to null");
   }
@@ -223,7 +223,7 @@ class CachePlanTest {
   void absentKeyExpressionFails() {
     Method method = method("oneArg", String.class);
 
-    assertThatThrownBy(() -> CachePlan.Key.of(method, CompiledExpression.ABSENT, bindings(method)))
+    assertThatThrownBy(() -> CachePlan.Key.of(method, CompiledExpression.ABSENT, bindings(method), "cache key"))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("no key expression");
   }
@@ -232,7 +232,7 @@ class CachePlanTest {
   @DisplayName("a null argument yields a null key and only the resolving caller decides it is fatal")
   void nullArgumentYieldsANullKey() {
     Method method = method("oneArg", String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key");
 
     assertThat(key.resolveOrNull(new Object[] { null }, null)).isNull();
     assertThatThrownBy(() -> key.resolve(new Object[] { null }, null))
@@ -244,7 +244,7 @@ class CachePlanTest {
   @DisplayName("a container key result is refused instead of stringified into an identity hash")
   void containerKeyIsRefused() {
     Method method = method("oneArg", String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key");
 
     assertThatThrownBy(() -> key.resolve(new Object[] { List.of("a") }, null))
       .isInstanceOf(IllegalStateException.class)
@@ -261,7 +261,7 @@ class CachePlanTest {
   @DisplayName("a blank key result is refused instead of addressing one shared entry")
   void blankKeyIsRefused() {
     Method method = method("oneArg", String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key");
 
     assertThatThrownBy(() -> key.resolve(new Object[] { "   " }, null))
       .isInstanceOf(IllegalStateException.class)
@@ -272,7 +272,7 @@ class CachePlanTest {
   @DisplayName("a Long and an Integer that print the same address one flat key")
   void numbersShareOneTextKey() {
     Method method = method("oneArg", String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method));
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key");
 
     assertThat(key.resolve(new Object[] { 42L }, null)).isEqualTo("42");
     assertThat(key.resolve(new Object[] { 42 }, null)).isEqualTo("42");
@@ -300,7 +300,7 @@ class CachePlanTest {
     CachePlan.Write write = CachePlan.Write.of(
       method,
       bindings(method),
-      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method)),
+      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method), "cache key"),
       CompiledExpression.ABSENT,
       CompiledExpression.ABSENT,
       dynamicHard,
@@ -349,17 +349,17 @@ class CachePlanTest {
     Method method = method("oneArg", String.class);
 
     Operation immediate = Operation.prefix(
-      CachePlan.Key.of(method, compiled("'users:'", method), bindings(method)),
+      CachePlan.Key.of(method, compiled("'users:'", method), bindings(method), "cache key"),
       new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true),
       CompiledExpression.ABSENT
     );
     Operation preResolve = Operation.single(
-      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method)),
+      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method), "cache key"),
       new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
       CompiledExpression.ABSENT
     );
     Operation afterBody = Operation.single(
-      CachePlan.Key.of(method, compiled("'users:' + #result.id", method), bindings(method)),
+      CachePlan.Key.of(method, compiled("'users:' + #result.id", method), bindings(method), "cache key"),
       new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
       CompiledExpression.ABSENT
     );
@@ -394,7 +394,7 @@ class CachePlanTest {
   }
 
   private static CompiledExpression compiled(String raw, Method method) {
-    return CompiledExpression.of(raw, PARSER, SUPPORT.emptyContext(), "cache key", method, bindings(method), true);
+    return CompiledExpression.of(raw, PARSER, SUPPORT.emptyContext(), "cache key", method, bindings(method), true, true);
   }
 
   private static ParameterBindings bindings(Method method) {

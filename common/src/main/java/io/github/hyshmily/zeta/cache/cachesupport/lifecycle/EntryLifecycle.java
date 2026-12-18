@@ -26,7 +26,6 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.function.ToLongFunction;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -161,12 +160,12 @@ public class EntryLifecycle {
    */
   public boolean staleAgainstInvalidation(String key, long version) {
     if (version <= 0L) {
-      return invalidatedAt.getIfPresent(key) != null;
+      return invalidatedAt.policy().getIfPresentQuietly(key) != null;
     }
     if (watermarks.coversForWrite(key, version)) {
       return true;
     }
-    Long tombstone = invalidatedAt.getIfPresent(key);
+    Long tombstone = invalidatedAt.policy().getIfPresentQuietly(key);
     return tombstone != null && version <= tombstone;
   }
 
@@ -185,7 +184,7 @@ public class EntryLifecycle {
     if (version <= 0L) {
       return;
     }
-    Long prev = invalidatedAt.getIfPresent(key);
+    Long prev = invalidatedAt.policy().getIfPresentQuietly(key);
     if (prev != null && prev >= version) {
       return;
     }
@@ -302,7 +301,7 @@ public class EntryLifecycle {
       if (existing != null && existing.stamp() >= clearStamp) {
         return false;
       }
-      if (isCoveredByWider(previous, prefix, clearStamp, PrefixMark::stamp)) {
+      if (isCoveredByWider(previous, prefix, clearStamp)) {
         return false;
       }
       Map<String, PrefixMark> updated = new HashMap<>(previous);
@@ -376,24 +375,26 @@ public class EntryLifecycle {
    * @return the entry to store
    */
   public CacheEntry writeValue(Object value, long version, long hardTtlMs, long softTtlMs) {
-    return newEntry().value(value).version(version).ttl(hardTtlMs, softTtlMs).build();
+    long now = TimeSource.monotonicMillis();
+    long normalizedSoft = softTtlMs == Long.MAX_VALUE ? 0L : softTtlMs;
+    return CacheEntry.create(
+      value,
+      version,
+      hardTtlMs,
+      ttlPolicy.hardExpireAt(hardTtlMs, now),
+      normalizedSoft,
+      ttlPolicy.softExpireAt(normalizedSoft, now)
+    );
   }
 
   /**
    * Whether a wider prefix already present in {@code marks} covers {@code prefix} at {@code stamp}.
    * The exact prefix is the caller's own concern: an advancing stamp for the same prefix is not covered.
    */
-  private static <V> boolean isCoveredByWider(
-    Map<String, V> marks,
-    String prefix,
-    long stamp,
-    ToLongFunction<V> stampOf
-  ) {
-    for (Map.Entry<String, V> entry : marks.entrySet()) {
+  private static boolean isCoveredByWider(Map<String, PrefixMark> marks, String prefix, long stamp) {
+    for (Map.Entry<String, PrefixMark> entry : marks.entrySet()) {
       String wider = entry.getKey();
-      if (
-        wider.length() < prefix.length() && stampOf.applyAsLong(entry.getValue()) >= stamp && prefix.startsWith(wider)
-      ) {
+      if (wider.length() < prefix.length() && entry.getValue().stamp() >= stamp && prefix.startsWith(wider)) {
         return true;
       }
     }

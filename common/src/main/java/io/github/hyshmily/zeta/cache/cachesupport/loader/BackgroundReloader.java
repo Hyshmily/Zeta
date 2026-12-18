@@ -150,10 +150,14 @@ public final class BackgroundReloader {
     // failure would charge the outage of a pool going down to the backend, exactly as the blocking
     // entry point already avoids.
     return execution.whenComplete((value, failure) -> {
-      if (failure instanceof CancellationException) {
+      Throwable cause = failure;
+      while (cause instanceof CompletionException && cause.getCause() != null) {
+        cause = cause.getCause();
+      }
+      if (cause instanceof CancellationException) {
         admission.abandoned();
       } else {
-        admission.settle(failure);
+        admission.settle(cause);
       }
     });
   }

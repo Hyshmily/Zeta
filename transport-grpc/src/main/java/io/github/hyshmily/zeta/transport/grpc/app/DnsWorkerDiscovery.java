@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import javax.naming.Context;
+import javax.naming.NameNotFoundException;
 import javax.naming.NamingException;
 import javax.naming.directory.Attribute;
 import javax.naming.directory.Attributes;
@@ -102,8 +103,8 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     if (portName == null || portName.isBlank()) {
       throw new IllegalArgumentException("portName must not be blank");
     }
-    this.service = stripTrailingDot(service);
-    this.portName = portName;
+    this.service = stripTrailingDot(service.trim());
+    this.portName = portName.trim();
     this.lookup = lookup;
   }
 
@@ -206,6 +207,8 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
         }
       }
       return records;
+    } catch (NameNotFoundException e) {
+      return List.of();
     } catch (NamingException e) {
       throw new IllegalStateException("SRV lookup failed for " + name, e);
     } finally {

@@ -15,7 +15,6 @@
  */
 package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
-import io.github.hyshmily.zeta.model.ZetaDecision;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import org.jspecify.annotations.Nullable;
@@ -35,7 +34,7 @@ import org.jspecify.annotations.Nullable;
  * are additionally {@code volatile} so the endpoint can read them lock-free. The wheel links are
  * guarded by the owning wheel's lock. {@link #wheelState} is written under that lock except for one
  * hand-off: the registry clears {@code DETACHED} to {@code UNSCHEDULED} under the key's stripe lock
- * after {@link TimerWheel#pollAndDetached()} has removed the node from every list. A stale read of the
+ * after {@link TimerWheel#pollDetached()} has removed the node from every list. A stale read of the
  * volatile fields costs a misleading diagnostic, never a wrong decision.
  */
 public final class HE {
@@ -139,18 +138,6 @@ public final class HE {
   /** @return the promotion's decision version */
   public long version() {
     return version;
-  }
-
-  /**
-   * The HOT decision this promotion announces.
-   *
-   * <p>Built from the entry's own key and version, so a caller that holds the promotion does not
-   * re-read either through the registry's map.
-   *
-   * @return the HOT decision for this entry
-   */
-  public ZetaDecision decision() {
-    return ZetaDecision.hot(key, version);
   }
 
   /**

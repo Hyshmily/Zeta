@@ -17,6 +17,8 @@ package io.github.hyshmily.zeta.cache.cachesupport;
 
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.util.Internal;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -217,10 +219,11 @@ public final class TransactionSupport {
      * instance is no longer part of the current thread's list and deferral applies to the new
      * transaction again.
      *
-     * <p>No initial value: {@code null} is "not in an after-commit callback", so a business thread
-     * that never runs one creates no {@code ThreadLocalMap} entry.
+     * <p>Guarded by {@link #activeCallbacks} so the common path (no callback running anywhere)
+     * checks one volatile int without touching a map or creating a {@code ThreadLocalMap} entry.
      */
-    private final ThreadLocal<Object> runningCallback = new ThreadLocal<>();
+    private final AtomicInteger activeCallbacks = new AtomicInteger();
+    private final ConcurrentHashMap<Thread, Object> runningCallbacks = new ConcurrentHashMap<>();
 
     @Override
     public boolean isDeferred(boolean immediate) {
@@ -292,7 +295,10 @@ public final class TransactionSupport {
      * @return {@code true} when the transaction in scope is provably the one whose callback runs
      */
     private boolean isInOwnCallbackWork() {
-      Object callback = runningCallback.get();
+      if (activeCallbacks.get() == 0) {
+        return false;
+      }
+      Object callback = runningCallbacks.get(Thread.currentThread());
       return (
         callback != null &&
         TransactionSynchronizationManager.isSynchronizationActive() &&
@@ -344,16 +350,18 @@ public final class TransactionSupport {
      * @param task     the deferred task
      */
     private void runInCallback(TransactionSynchronization callback, Runnable task) {
-      Object previous = runningCallback.get();
-      runningCallback.set(callback);
+      Thread current = Thread.currentThread();
+      activeCallbacks.incrementAndGet();
+      Object previous = runningCallbacks.put(current, callback);
       try {
         task.run();
       } finally {
         if (previous == null) {
-          runningCallback.remove();
+          runningCallbacks.remove(current);
         } else {
-          runningCallback.set(previous);
+          runningCallbacks.put(current, previous);
         }
+        activeCallbacks.decrementAndGet();
       }
     }
   }

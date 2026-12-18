@@ -398,7 +398,7 @@ public final class SessionRegistry {
      */
     void resume() {
       synchronized (this) {
-        if (closed || draining || !hasPendingLocked()) {
+        if (!registered || closed || draining || !hasPendingLocked()) {
           return;
         }
         draining = true;

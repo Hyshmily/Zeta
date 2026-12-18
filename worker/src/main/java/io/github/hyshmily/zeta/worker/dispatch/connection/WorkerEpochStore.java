@@ -27,7 +27,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -54,12 +53,6 @@ import org.jspecify.annotations.Nullable;
 @Slf4j
 public final class WorkerEpochStore {
 
-  /** Characters a worker id may keep in a file name; everything else becomes {@code _}. */
-  private static final Pattern UNSAFE_FILE_CHARS = Pattern.compile("[^A-Za-z0-9._-]");
-
-  /** The whitelist itself, used to tell a separator-only id from an id that is all underscores. */
-  private static final Pattern SAFE_FILE_CHARS = Pattern.compile("[A-Za-z0-9._-]");
-
   /** The epoch is one binary long. */
   private static final int EPOCH_BYTES = Long.BYTES;
 
@@ -84,12 +77,23 @@ public final class WorkerEpochStore {
     // INSTANCE_ID is deployment-supplied and may contain ':', '/' or other characters that are
     // invalid or path-significant on some filesystems. The whitelist keeps the name a name.
     String trimmed = workerId == null ? "" : workerId.trim();
-    String safeId = UNSAFE_FILE_CHARS.matcher(trimmed).replaceAll("_");
-    if (!SAFE_FILE_CHARS.matcher(trimmed).find()) {
-      // An id made only of separators (for example "///") sanitizes to a name that carries no
-      // identity; the fixed name keeps the file findable instead of silently colliding.
-      safeId = "unknown";
+    int length = trimmed.length();
+    StringBuilder safe = new StringBuilder(length);
+    boolean hasSafe = false;
+    for (int i = 0; i < length; i++) {
+      char c = trimmed.charAt(i);
+      if (
+        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+      ) {
+        safe.append(c);
+        hasSafe = true;
+      } else {
+        safe.append('_');
+      }
     }
+    // An id made only of separators (for example "///") sanitizes to a name that carries no
+    // identity; the fixed name keeps the file findable instead of silently colliding.
+    String safeId = hasSafe ? safe.toString() : "unknown";
     return Path.of(System.getProperty("java.io.tmpdir"), "zeta-epoch-" + safeId);
   }
 
@@ -118,14 +122,7 @@ public final class WorkerEpochStore {
         return fallbackEpoch(floor, path, "directory creation", e);
       }
       Path lockFile = path.resolveSibling(path.getFileName() + LOCK_SUFFIX);
-      try (
-        FileChannel lockChannel = FileChannel.open(
-          lockFile,
-          StandardOpenOption.CREATE,
-          StandardOpenOption.READ,
-          StandardOpenOption.WRITE
-        )
-      ) {
+      try (FileChannel lockChannel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
         FileLock fileLock = tryLock(lockChannel, lockFile);
         try {
           // Re-sample after the inter-process lock: waiting for another incarnation must not mint an

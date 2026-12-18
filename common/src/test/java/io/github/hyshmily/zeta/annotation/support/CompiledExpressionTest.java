@@ -120,16 +120,16 @@ class CompiledExpressionTest {
   @DisplayName("a null, empty or whitespace-only attribute is absent, not a parse failure")
   void emptyIsAbsent() {
     assertThat(
-      CompiledExpression.of(null, parser, SUPPORT.emptyContext(), "key", method, bindings(method), true).absent()
+      CompiledExpression.of(null, parser, SUPPORT.emptyContext(), "key", method, bindings(method), true, true).absent()
     ).isTrue();
     assertThat(
-      CompiledExpression.of("", parser, SUPPORT.emptyContext(), "key", method, bindings(method), true).absent()
+      CompiledExpression.of("", parser, SUPPORT.emptyContext(), "key", method, bindings(method), true, true).absent()
     ).isTrue();
     assertThat(
-      CompiledExpression.of("   ", parser, SUPPORT.emptyContext(), "unless", method, bindings(method), true).absent()
+      CompiledExpression.of("   ", parser, SUPPORT.emptyContext(), "unless", method, bindings(method), true, true).absent()
     ).isTrue();
     assertThat(
-      CompiledExpression.of("\t\n", parser, SUPPORT.emptyContext(), "unless", method, bindings(method), true).absent()
+      CompiledExpression.of("\t\n", parser, SUPPORT.emptyContext(), "unless", method, bindings(method), true, true).absent()
     ).isTrue();
   }
 
@@ -143,7 +143,7 @@ class CompiledExpressionTest {
       "key",
       method,
       bindings(method),
-      true
+      true, true
     );
 
     assertThat(compiled.absent()).isFalse();
@@ -154,7 +154,7 @@ class CompiledExpressionTest {
   @DisplayName("a malformed attribute fails resolution with the role and method")
   void malformedFailsResolution() {
     assertThatThrownBy(() ->
-      CompiledExpression.of("#{", parser, SUPPORT.emptyContext(), "cache key", method, bindings(method), true)
+      CompiledExpression.of("#{", parser, SUPPORT.emptyContext(), "cache key", method, bindings(method), true, true)
     )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("cache key")
@@ -172,7 +172,7 @@ class CompiledExpressionTest {
       "key",
       method,
       bindings(method),
-      true
+      true, true
     );
 
     assertThat(compiled.absent()).isFalse();
@@ -205,14 +205,14 @@ class CompiledExpressionTest {
   @DisplayName("an out-of-range positional reference fails resolution with its role and method")
   void outOfRangePositionalReferenceFailsResolution() {
     assertThatThrownBy(() ->
-      CompiledExpression.of("#p1", parser, SUPPORT.emptyContext(), "hardTtl", method, bindings(method), true)
+      CompiledExpression.of("#p1", parser, SUPPORT.emptyContext(), "hardTtl", method, bindings(method), true, true)
     )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("hardTtl")
       .hasMessageContaining("addresses parameter 1")
       .hasMessageContaining("declares 1");
     assertThatThrownBy(() ->
-      CompiledExpression.of("#a1", parser, SUPPORT.emptyContext(), "unless", method, bindings(method), true)
+      CompiledExpression.of("#a1", parser, SUPPORT.emptyContext(), "unless", method, bindings(method), true, true)
     )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("unless")
@@ -251,7 +251,7 @@ class CompiledExpressionTest {
         "key",
         method,
         ParameterBindings.of(method.getDeclaringClass(), method, null),
-        true
+        true, true
       )
     )
       .isInstanceOf(IllegalStateException.class)
@@ -266,7 +266,7 @@ class CompiledExpressionTest {
         "key",
         method,
         ParameterBindings.of(method.getDeclaringClass(), method, null),
-        true
+        true, true
       ).absent()
     ).isFalse();
     assertThat(
@@ -277,7 +277,7 @@ class CompiledExpressionTest {
         "key",
         method,
         ParameterBindings.of(method.getDeclaringClass(), method, null),
-        true
+        true, true
       ).absent()
     ).isFalse();
     assertThat(
@@ -288,7 +288,7 @@ class CompiledExpressionTest {
         "unless",
         method,
         ParameterBindings.of(method.getDeclaringClass(), method, null),
-        true
+        true, true
       ).absent()
     ).isFalse();
   }
@@ -327,7 +327,7 @@ class CompiledExpressionTest {
         "key",
         withResult,
         bindings(withResult),
-        false
+        false, true
       ).absent()
     ).isFalse();
     assertThat(
@@ -338,7 +338,7 @@ class CompiledExpressionTest {
         "key",
         withResult,
         bindings(withResult),
-        true
+        true, true
       ).absent()
     ).isFalse();
   }
@@ -356,7 +356,7 @@ class CompiledExpressionTest {
         "key",
         methodWithP01,
         bindings(methodWithP01),
-        true
+        true, true
       ).absent()
     ).isFalse();
   }
@@ -465,14 +465,14 @@ class CompiledExpressionTest {
   }
 
   private CompiledExpression on(String raw, Method target) {
-    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "condition", target, bindings(target), false);
+    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "condition", target, bindings(target), false, true);
   }
 
   private CompiledExpression compiled(String raw) {
-    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "key", method, bindings(method), true);
+    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "key", method, bindings(method), true, true);
   }
 
   private CompiledExpression preBody(String raw) {
-    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "cache key", method, bindings(method), false);
+    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "cache key", method, bindings(method), false, true);
   }
 }

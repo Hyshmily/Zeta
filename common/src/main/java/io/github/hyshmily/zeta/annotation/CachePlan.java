@@ -128,8 +128,9 @@ sealed interface CachePlan {
         );
       }
       boolean mayArray = bindings.mayContainArray();
-      boolean snapshotBeforeGet = mayArray && !softDisabled;
-      boolean snapshotOnMiss = mayArray && softDisabled && unless.referencesInvocationContext();
+      boolean canBackgroundRefresh = !softDisabled && stalePolicy == StalePolicy.SOFT_REFRESH;
+      boolean snapshotBeforeGet = mayArray && canBackgroundRefresh;
+      boolean snapshotOnMiss = mayArray && !canBackgroundRefresh && unless.referencesInvocationContext();
       return new Read(
         specific,
         bindings,
@@ -211,8 +212,8 @@ sealed interface CachePlan {
         bindings.mayContainArray() &&
         (unless.referencesInvocationContext() ||
           (key.resultDependent() && key.readsArguments()) ||
-          hardTtl.needsContext() ||
-          softTtl.needsContext() ||
+          hardTtl.referencesInvocationContext() ||
+          softTtl.referencesInvocationContext() ||
           removals.postReadsArguments());
       return new Write(
         specific,
@@ -658,10 +659,6 @@ sealed interface CachePlan {
     return text;
   }
 
-  private static IllegalStateException nullKeyException(CompiledExpression expression, Method method) {
-    return nullKeyException(expression, method, "cache key");
-  }
-
   private static IllegalStateException nullKeyException(CompiledExpression expression, Method method, String role) {
     return new IllegalStateException(role + " '" + expression.raw() + "' resolved to null for " + method);
   }
@@ -721,13 +718,22 @@ sealed interface CachePlan {
     private final int slot;
     private final String role;
     private final Method method;
+    private final @Nullable String prefix;
     private final @Nullable String constant;
     private final CompiledExpression expression;
 
-    private Key(Method method, String role, @Nullable String constant, int slot, CompiledExpression expression) {
+    private Key(
+      Method method,
+      String role,
+      @Nullable String constant,
+      @Nullable String prefix,
+      int slot,
+      CompiledExpression expression
+    ) {
       this.slot = slot;
       this.role = role;
       this.method = method;
+      this.prefix = prefix;
       this.constant = constant;
       this.expression = expression;
     }
@@ -773,6 +779,9 @@ sealed interface CachePlan {
       if (constant != null) {
         return constant;
       }
+      if (prefix != null) {
+        return stringifyKey(prefix + args[slot], method, role);
+      }
       Object value = slot >= 0 ? args[slot] : expression.getValue(context);
       return stringifyKey(value, method, role);
     }
@@ -791,21 +800,9 @@ sealed interface CachePlan {
     }
 
     /**
-     * Resolves one declaration's key shape, folding a context-free expression to its constant and a
-     * bare argument reference to its slot.
-     *
-     * @param method   the method the declaration belongs to
-     * @param compiled the compiled key expression
-     * @param bindings the method's parameter bindings, consulted for the direct-slot form
-     * @return the resolved key shape
-     */
-    static Key of(Method method, CompiledExpression compiled, ParameterBindings bindings) {
-      return of(method, compiled, bindings, "cache key");
-    }
-
-    /**
      * Resolves one declaration's key or prefix shape, folding a context-free expression to its
-     * constant and a bare argument reference to its slot.
+     * constant, a bare argument reference to its slot, or {@code 'prefix:' + #arg} to a prefixed
+     * slot.
      *
      * <p>A missing expression is a declaration error rather than an empty string: the annotation
      * layer already makes the attribute mandatory, so reaching here without one means a composed
@@ -826,7 +823,15 @@ sealed interface CachePlan {
       if (compiled.isPureConstant()) {
         return constant(method, role, compiled);
       }
-      return new Key(method, role, null, compiled.directArgumentSlot(method, bindings), compiled);
+      int directSlot = compiled.directArgumentSlot(method, bindings);
+      if (directSlot >= 0) {
+        return new Key(method, role, null, null, directSlot, compiled);
+      }
+      CompiledExpression.PrefixedSlot prefixed = compiled.prefixedArgumentSlot(method, bindings);
+      if (prefixed != null) {
+        return new Key(method, role, null, prefixed.prefix(), prefixed.slot(), compiled);
+      }
+      return new Key(method, role, null, null, -1, compiled);
     }
 
     /** Folds a context-free expression to the one key it produces. */
@@ -844,7 +849,7 @@ sealed interface CachePlan {
       if (folded == null) {
         throw nullKeyException(compiled, method, role);
       }
-      return new Key(method, role, folded, -1, CompiledExpression.ABSENT);
+      return new Key(method, role, folded, null, -1, CompiledExpression.ABSENT);
     }
   }
 
@@ -912,6 +917,11 @@ sealed interface CachePlan {
       return expression != null && expression.needsContext();
     }
 
+    /** Whether evaluating this TTL reads invocation arguments or {@code #root} (excluding {@code #result}). */
+    boolean referencesInvocationContext() {
+      return expression != null && expression.referencesInvocationContext();
+    }
+
     /** Whether evaluating this TTL reads {@code #root}. */
     boolean referencesRoot() {
       return expression != null && expression.referencesRoot();
@@ -963,7 +973,8 @@ sealed interface CachePlan {
         role,
         method,
         bindings,
-        resultAllowed
+        resultAllowed,
+        false
       );
       if (!compiled.isPureConstant()) {
         return dynamic(role, method, disableAllowed, compiled);

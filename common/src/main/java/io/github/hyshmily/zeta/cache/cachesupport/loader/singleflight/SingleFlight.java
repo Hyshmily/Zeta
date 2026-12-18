@@ -245,37 +245,8 @@ public class SingleFlight {
     try {
       settlementExecutor.execute(() -> failForClose(flight));
     } catch (RejectedExecutionException e) {
-      failForCloseDetached(flight);
+      failForClose(flight, new RejectedExecutionException("SingleFlight closed"), false);
     }
-  }
-
-  /**
-   * The table-free form of {@link #failForClose}: fails the flight, its batch and the coordinator
-   * token without removing a single key from {@link #inFlightLoads}.
-   *
-   * @param flight the flight detached under a shutdown
-   */
-  private void failForCloseDetached(InFlight flight) {
-    BatchExecution batch = flight.batch;
-    if (batch == null) {
-      releasePending(flight);
-      abandonFlight(flight, new RejectedExecutionException("SingleFlight closed"));
-      flight.cancelTask();
-      return;
-    }
-    RejectedExecutionException rejected = new RejectedExecutionException("SingleFlight closed");
-    releasePending(batch.token);
-    boolean won = tryAbandonBreaker(batch.token);
-    if (flight != batch.token) {
-      flight.completeExceptionally(rejected);
-    }
-    if (won) {
-      for (InFlight elected : batch.elected.values()) {
-        elected.completeExceptionally(rejected);
-      }
-      batch.token.complete(null);
-    }
-    batch.cancelTask();
   }
 
   /**
@@ -357,6 +328,13 @@ public class SingleFlight {
     boolean callerRuns,
     Consumer<? super T> leaderCommit
   ) {
+    if (closed.get()) {
+      return settle(cacheKey, CLOSED);
+    }
+    InFlight reusable = inFlightLoads.getIfPresent(cacheKey);
+    if (reusable != null) {
+      return settle(cacheKey, reusable);
+    }
     if (!callerRuns) {
       return settle(cacheKey, electAndSubmit(cacheKey, reader, leaderCommit));
     }
@@ -658,7 +636,7 @@ public class SingleFlight {
     }
     RejectedExecutionException closedError = new RejectedExecutionException("SingleFlight closed");
     for (InFlight flight : stranded) {
-      failForClose(flight, closedError);
+      failForClose(flight, closedError, true);
     }
   }
 
@@ -673,6 +651,13 @@ public class SingleFlight {
    * @return the flight or suppression sentinel to join
    */
   private <T> InFlight electAndSubmit(String key, Supplier<T> reader, Consumer<? super T> leaderCommit) {
+    if (closed.get()) {
+      return CLOSED;
+    }
+    InFlight reusable = inFlightLoads.getIfPresent(key);
+    if (reusable != null) {
+      return reusable;
+    }
     Election election = elect(key);
     InFlight flight = election.flight();
     return election.leader() && !flight.isDone() ? submit(key, flight, reader, leaderCommit) : flight;
@@ -996,60 +981,47 @@ public class SingleFlight {
    * @param flight the flight being retired on close
    */
   private void failForClose(InFlight flight) {
-    failForClose(flight, new RejectedExecutionException("SingleFlight closed"));
+    failForClose(flight, new RejectedExecutionException("SingleFlight closed"), true);
   }
 
-  private void failForClose(InFlight flight, RejectedExecutionException cause) {
+  private void failForClose(InFlight flight, RejectedExecutionException cause, boolean removeFromTable) {
     BatchExecution batch = flight.batch;
     if (batch != null) {
-      // A completed batch flight has already settled its token; skipping it keeps the close sweep
-      // from re-running the batch failure once per key.
       if (!flight.isDone()) {
-        failBatchForClose(batch, flight, cause);
+        releasePending(batch.token);
+        if (tryAbandonBreaker(batch.token)) {
+          if (flight != batch.token) {
+            flight.completeExceptionally(cause);
+          }
+          if (removeFromTable) {
+            retireAndFailEntries(batch, cause);
+          } else {
+            for (InFlight elected : batch.elected.values()) {
+              elected.completeExceptionally(cause);
+            }
+          }
+          batch.token.complete(null);
+        }
+        batch.cancelTask();
       }
       return;
     }
-    // Fail the waiters first: cancelling the task completes the flight with a cancellation, which
-    // would classify a coordinated shutdown as a failed load instead of a suppression. A late
-    // submission that attached its task after close settled the flight still reaches here, so the
-    // task is cancelled and any backlog slot claimed in the meantime is released.
     releasePending(flight);
     abandonFlight(flight, cause);
     flight.cancelTask();
   }
 
   /**
-   * Retires one batch flight on close: fails the trigger flight unconditionally, and sweeps the
-   * whole batch only once. The sweep being gated does not cost liveness — {@link #close()} passes
-   * every flight of the snapshot here one at a time, and a key inserted after that snapshot is
-   * covered by {@link #abandonBatch} from the electing thread.
-   *
-   * @param batch         the batch the trigger flight belongs to
-   * @param triggerFlight the flight close() observed; the coordinator token skips this step
-   * @param rejected      the shared shutdown exception propagated to waiting callers
-   */
-  private void failBatchForClose(BatchExecution batch, InFlight triggerFlight, RejectedExecutionException rejected) {
-    releasePending(batch.token);
-    boolean won = tryAbandonBreaker(batch.token);
-    if (triggerFlight != batch.token) {
-      triggerFlight.completeExceptionally(rejected);
-    }
-    if (won) {
-      retireAndFailEntries(batch, rejected);
-      batch.token.complete(null);
-    }
-    batch.cancelTask();
-  }
-
-  /**
-   * Releases the breaker probe (at most once) and completes {@code flight} exceptionally.
+   * Releases the breaker probe (at most once) and completes {@code flight} exceptionally only when
+   * this caller won the single settlement right.
    *
    * @param flight the flight being abandoned
    * @param cause  the failure to propagate to joined waiters
    */
   private static void abandonFlight(InFlight flight, Throwable cause) {
-    tryAbandonBreaker(flight);
-    flight.completeExceptionally(cause);
+    if (tryAbandonBreaker(flight)) {
+      flight.completeExceptionally(cause);
+    }
   }
 
   /** Claims the single settlement right on {@code flight} and releases its breaker probe slot. */

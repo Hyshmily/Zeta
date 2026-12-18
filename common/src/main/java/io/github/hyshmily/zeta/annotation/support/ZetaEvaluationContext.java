@@ -301,7 +301,9 @@ public final class ZetaEvaluationContext implements EvaluationContext {
      * as they are in any other Spring expression: a cache attribute is a compile-time constant
      * written by the same developer who writes the method body, so restricting the expression
      * language protects nothing. The external-input boundary is the annotation attribute itself —
-     * {@code ${...}} resolves only to an integer TTL literal and never reaches SpEL.
+     * {@code ${...}} placeholders resolve to plain text (TTL literals, keywords such as
+     * {@code permanent}/{@code off}, duration strings, or {@code warmPattern} text) and never
+     * reach SpEL.
      *
      * @param beanFactory the bean factory backing {@code @beanName} references, or {@code null}
      * @param classLoader the class loader used by {@code T(...)} references

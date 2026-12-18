@@ -827,7 +827,7 @@ public final class PlanResolver {
       }
     }
     for (Method view : views) {
-      if (view.isBridge() || view.equals(specific)) {
+      if (view.isBridge() || view.equals(specific) || view.equals(annotated)) {
         continue;
       }
       String[] candidate = parameterNameDiscoverer.getParameterNames(view);
@@ -1059,19 +1059,30 @@ public final class PlanResolver {
     Class<?> firstOwner = first.getDeclaringClass();
     Class<?> secondOwner = second.getDeclaringClass();
     if (targetClass != null && firstOwner.isAssignableFrom(targetClass) && secondOwner.isAssignableFrom(targetClass)) {
-      // Bridge normalization: a generic sub-interface declares the specialized method and carries the
-      // erased one only as a synthetic bridge, so resolving one view can land on the bridge while the
-      // other lands on the declaration. Comparing the bridged forms treats them as the one method
-      // they are, instead of reporting two loaders for one body.
-      return bridged(first, targetClass).equals(bridged(second, targetClass));
+      if (bridged(first, targetClass).equals(bridged(second, targetClass))) {
+        return true;
+      }
     }
     if (firstOwner.isAssignableFrom(secondOwner)) {
-      return BridgeMethodResolver.getMostSpecificMethod(first, secondOwner).equals(second);
+      return sameSpecializedMethod(first, second, secondOwner);
     }
     if (secondOwner.isAssignableFrom(firstOwner)) {
-      return BridgeMethodResolver.getMostSpecificMethod(second, firstOwner).equals(first);
+      return sameSpecializedMethod(second, first, firstOwner);
     }
     return false;
+  }
+
+  private static boolean sameSpecializedMethod(Method base, Method sub, Class<?> subOwner) {
+    if (BridgeMethodResolver.getMostSpecificMethod(base, subOwner).equals(sub)) {
+      return true;
+    }
+    return (
+      subOwner.isInterface() &&
+      base.getName().equals(sub.getName()) &&
+      base.getParameterCount() == sub.getParameterCount() &&
+      hasTypeVariableParameter(base) &&
+      Arrays.equals(resolveParameterTypes(base, subOwner, base.getParameterTypes()), sub.getParameterTypes())
+    );
   }
 
   /**
@@ -1217,7 +1228,24 @@ public final class PlanResolver {
    * @param varArgs         whether the method is varargs
    * @param mayNeedAdapt    whether packing can change the argument array
    */
-  record InvocableMethod(Method method, Class<?>[] parameterTypes, boolean varArgs, boolean mayNeedAdapt) {
+  static final class InvocableMethod {
+
+    private final Method method;
+    private final Class<?>[] parameterTypes;
+    private final boolean varArgs;
+    private final boolean mayNeedAdapt;
+
+    private InvocableMethod(Method method, Class<?>[] parameterTypes, boolean varArgs, boolean mayNeedAdapt) {
+      this.method = method;
+      this.parameterTypes = parameterTypes;
+      this.varArgs = varArgs;
+      this.mayNeedAdapt = mayNeedAdapt;
+    }
+
+    Method method() {
+      return method;
+    }
+
     /**
      * Resolves the signature facts of one target method.
      *
@@ -1534,8 +1562,8 @@ public final class PlanResolver {
         specific,
         bindings,
         key(read.key(), false),
-        compiled(read.condition(), "condition", false),
-        compiled(read.unless(), "unless", true),
+        compiled(read.condition(), "condition", false, true),
+        compiled(read.unless(), "unless", true, true),
         TtlDeclaration.ofDeclared(hardTtlMs, softTtlMs),
         read.stalePolicy(),
         read.report(),
@@ -1726,8 +1754,8 @@ public final class PlanResolver {
         specific,
         bindings,
         key(write.key(), true),
-        compiled(write.condition(), "condition", false),
-        compiled(write.unless(), "unless", true),
+        compiled(write.condition(), "condition", false, true),
+        compiled(write.unless(), "unless", true, true),
         ttls.hard(),
         ttls.soft(),
         sync,
@@ -1760,7 +1788,7 @@ public final class PlanResolver {
       boolean beforeInvocation = invalidate.beforeInvocation();
       boolean resultAllowed = !beforeInvocation && returnsValue(beanClass, specific);
       InvalidatePolicy policy = new InvalidatePolicy(invalidate.scope(), beforeInvocation);
-      CompiledExpression condition = compiled(invalidate.condition(), "condition", resultAllowed);
+      CompiledExpression condition = compiled(invalidate.condition(), "condition", resultAllowed, true);
       return switch (shape) {
         case PREFIX -> CachePlan.Invalidate.Operation.prefix(
           key(invalidate.prefix(), "cache prefix", resultAllowed),
@@ -1786,7 +1814,7 @@ public final class PlanResolver {
       ZetaInvalidate invalidate,
       CompiledExpression condition
     ) {
-      CompiledExpression expression = compiled(invalidate.keys(), "cache keys", resultAllowed);
+      CompiledExpression expression = compiled(invalidate.keys(), "cache keys", resultAllowed, false);
       int slot = expression.directArgumentSlot(specific, bindings);
       return CachePlan.Invalidate.Operation.keys(expression, slot, policy, condition);
     }
@@ -1796,10 +1824,10 @@ public final class PlanResolver {
     }
 
     private CachePlan.Key key(String raw, String role, boolean resultAllowed) {
-      return CachePlan.Key.of(specific, compiled(raw, role, resultAllowed), bindings, role);
+      return CachePlan.Key.of(specific, compiled(raw, role, resultAllowed, false), bindings, role);
     }
 
-    private CompiledExpression compiled(String raw, String role, boolean resultAllowed) {
+    private CompiledExpression compiled(String raw, String role, boolean resultAllowed, boolean guard) {
       return CompiledExpression.of(
         raw,
         parser,
@@ -1807,7 +1835,8 @@ public final class PlanResolver {
         role,
         specific,
         bindings,
-        resultAllowed
+        resultAllowed,
+        guard
       );
     }
 

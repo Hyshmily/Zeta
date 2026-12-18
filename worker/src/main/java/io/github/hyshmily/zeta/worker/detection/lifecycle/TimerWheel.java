@@ -254,7 +254,7 @@ final class TimerWheel {
    * @return the next due entry, or {@code null}
    */
   @Nullable
-  HE pollAndDetached() {
+  HE pollDetached() {
     HE head = Objects.requireNonNull(draining.wheelNext, "a list sentinel is always linked");
     if (head == draining) {
       return null;
@@ -265,7 +265,7 @@ final class TimerWheel {
 
   /**
    * Advances the wheel to {@code nowMs}, detaches every entry whose deadline has passed, and appends
-   * the whole due list to the owner's batch for {@link #pollAndDetached}.
+   * the whole due list to the owner's batch for {@link #pollDetached}.
    *
    * <p>The append happens even when the clock did not move: a schedule of an already-due entry links
    * it into {@link #pending}, and the owner must be able to drain it without waiting for the next
@@ -307,7 +307,7 @@ final class TimerWheel {
   /**
    * Moves the due list to the tail of the owner's batch and resets its sentinel. A batch left
    * undrained by a failed evaluation therefore stays ahead of the entries this advance detached, and
-   * the next {@link #pollAndDetached()} reaches both in one traversal. The {@code pending} list is
+   * the next {@link #pollDetached()} reaches both in one traversal. The {@code pending} list is
    * locked; the owner's batch is only ever touched by the advancing thread.
    */
   private void splicePending() {
@@ -406,7 +406,7 @@ final class TimerWheel {
    *
    * @throws InterruptedException when the scheduler shuts down
    */
-  @SuppressWarnings("all")
+  @SuppressWarnings("ResultOfMethodCallIgnored")
   void awaitNext() throws InterruptedException {
     long sleepMs;
     lock.lock();

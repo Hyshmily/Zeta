@@ -183,19 +183,6 @@ public final class ParameterBindings {
   }
 
   /**
-   * Adapts an invocation argument array to the packed shape required by {@link Method#invoke}:
-   * exactly {@code parameterCount} elements, with erased array parameters converted to their
-   * declared component types and any varargs tail packed into a component-typed array.
-   *
-   * @param method the target method
-   * @param args   the invocation arguments as reported by the proxy
-   * @return {@code args} unchanged when already packed, otherwise a packed copy
-   */
-  public static Object[] pack(Method method, Object[] args) {
-    return pack(method.getParameterTypes(), method.isVarArgs(), args);
-  }
-
-  /**
    * Adapts an invocation argument array to the packed shape required by {@link Method#invoke} using
    * a signature already resolved by the caller, so a repeated refresh pays neither the
    * {@code getParameterTypes()} clone nor the varargs check.

@@ -237,12 +237,11 @@ public class SlidingWindowDetector {
    */
   private static final class Gate {
 
-    /** Bits per block; 8 Mbit = 1 MiB, enough for millions of one-hit keys at a low false-positive rate. */
-    private static final int BLOCK_BITS = 1 << 23;
+    /** Minimum bits per block (64 Kbit = 8 KiB) for small key caps. */
+    private static final int MIN_BLOCK_BITS = 1 << 16;
 
-    private static final int BLOCK_WORDS = BLOCK_BITS >>> 6;
-
-    private static final int WORD_MASK = BLOCK_WORDS - 1;
+    /** Maximum bits per block (8 Mbit = 1 MiB) for large or unlimited key caps. */
+    private static final int MAX_BLOCK_BITS = 1 << 23;
 
     /** Element access for {@link #blocks}; one handle instead of one array wrapper per block. */
     private static final VarHandle WORDS = MethodHandles.arrayElementVarHandle(long[].class);
@@ -253,7 +252,9 @@ public class SlidingWindowDetector {
     /** The window index each block was last cleared for; the volatile write publishes the clear. */
     private final AtomicLongArray clearedFor = new AtomicLongArray(new long[] { UNCLEARED, UNCLEARED });
 
-    private final long[][] blocks = { new long[BLOCK_WORDS], new long[BLOCK_WORDS] };
+    private final long[][] blocks;
+
+    private final int wordMask;
 
     private final Object[] rotationLocks = { new Object(), new Object() };
 
@@ -261,10 +262,22 @@ public class SlidingWindowDetector {
     private final int windowShift;
 
     /**
-     * @param windowSlices the rotation unit in slices: a power of two, at least one
+     * @param windowSlices   the rotation unit in slices: a power of two, at least one
+     * @param maxTrackedKeys soft admission cap ({@code <= 0} = unlimited), used to scale block size
      */
-    private Gate(int windowSlices) {
+    private Gate(int windowSlices, long maxTrackedKeys) {
+      int blockWords = blockBitsFor(maxTrackedKeys) >>> 6;
+      this.blocks = new long[][] { new long[blockWords], new long[blockWords] };
+      this.wordMask = blockWords - 1;
       this.windowShift = Integer.numberOfTrailingZeros(windowSlices);
+    }
+
+    private static int blockBitsFor(long maxTrackedKeys) {
+      if (maxTrackedKeys <= 0L || maxTrackedKeys >= (MAX_BLOCK_BITS >>> 3)) {
+        return MAX_BLOCK_BITS;
+      }
+      int target = Math.max(MIN_BLOCK_BITS, (int) (maxTrackedKeys << 3));
+      return 1 << (Integer.SIZE - Integer.numberOfLeadingZeros(target - 1));
     }
 
     /**
@@ -289,7 +302,7 @@ public class SlidingWindowDetector {
     boolean seen(String key, long nowSlice) {
       long hash = Hashes.mix64(key);
       long window = nowSlice >> windowShift;
-      int word = (int) hash & WORD_MASK;
+      int word = (int) hash & wordMask;
       long mask = (1L << (hash >>> 17)) | (1L << (hash >>> 23)) | (1L << (hash >>> 29));
       int prevSlot = (int) ((window - 1L) & 1L);
       if (clearedFor.get(prevSlot) == window - 1L && ((long) WORDS.getOpaque(blocks[prevSlot], word) & mask) == mask) {
@@ -367,7 +380,7 @@ public class SlidingWindowDetector {
     this.timeMillisPerSlice = geometry.sliceMs();
     this.sliceShift = Long.bitCount(timeMillisPerSlice) == 1 ? Long.numberOfTrailingZeros(timeMillisPerSlice) : -1;
     this.lengthMask = (geometry.alignedSlices() << 1) - 1;
-    this.singleHitGate = absorbSingleHits ? new Gate(this.windowSize) : null;
+    this.singleHitGate = absorbSingleHits ? new Gate(this.windowSize, maxTrackedKeys) : null;
     this.reclaimer = new SamplingReclaimer<>("detector", windows, EVICTION_SAMPLE, maxTrackedKeys);
   }
 
@@ -541,7 +554,7 @@ public class SlidingWindowDetector {
     if (latest == KeyWindow.EVICTED) {
       return 0L;
     }
-    return slots != null ? sumRange(slots, latest, windowSize + 1) : sumWindow(window, latest, latest, windowSize + 1);
+    return slots != null ? sumRange(slots, latest, windowSize + 1) : sumWindow(window, latest, windowSize + 1);
   }
 
   /**
@@ -655,23 +668,21 @@ public class SlidingWindowDetector {
    * The sum of one window from whichever representation the window holds: the ring when it has one,
    * the single slot while that slot still lies inside the range, otherwise zero.
    *
-   * <p>The single-slot branch compares 32-bit tags instead of resolving the slot against an anchor:
-   * the read slice may be far from the slot's own — a write that fell out of the window still asks
-   * for the sum — and the tag subtraction is exact for every slice inside the window without a
-   * 64-bit rebase that could land in the wrong era.
+   * <p>The single-slot branch checks whether the 32-bit unsigned distance from {@code tag(slot)} to
+   * {@code endSlice} is strictly less than {@code slotCount}, matching the exact closed slice
+   * interval {@code [endSlice - slotCount + 1, endSlice]} that {@link #sumRange} walks.
    *
    * @param window    the key's window
-   * @param readSlice the absolute slice the caller judges the single slot against
-   * @param endSlice  the newest absolute slice of the range, used when the window has a ring
+   * @param endSlice  the newest absolute slice of the range
    * @param slotCount the number of slices in the range, at most {@code 2 * windowSize}
    * @return the range's sum
    */
-  private long sumWindow(KeyWindow window, long readSlice, long endSlice, int slotCount) {
+  private long sumWindow(KeyWindow window, long endSlice, int slotCount) {
     long[] slots = window.slices;
     if (slots == null) {
       long slot = window.singleSlot;
       if (slot != KeyWindow.INFLATED) {
-        return tag(slot) - (int) readSlice >= -windowSize ? count(slot) : 0L;
+        return Integer.compareUnsigned((int) endSlice - tag(slot), slotCount) < 0 ? count(slot) : 0L;
       }
       slots = inflate(window);
     }
@@ -988,7 +999,7 @@ public class SlidingWindowDetector {
     // current slice: the covered range is [nowSlice - windowSize, lastSlice], and its guard slot
     // drops out one slice at a time as the silence grows.
     long silenceSlices = Math.max(0L, elapsedSlices);
-    return sumWindow(window, nowSlice, lastSlice, (int) (windowSize + 1 - silenceSlices));
+    return sumWindow(window, lastSlice, (int) (windowSize + 1 - silenceSlices));
   }
 
   /**

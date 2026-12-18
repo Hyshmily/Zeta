@@ -76,10 +76,11 @@ public final class HeatDirectory {
    * Per-Worker epoch tracking for {@link #cleanUp}: one entry per Worker that ever became hot here
    * (a handful), never per lease. {@link #cleanUp} probes {@link TrackedWorker#minEpoch} instead of
    * walking the lease table, so the maintenance tick stays O(#Workers) while every Worker is
-   * healthy; {@link TrackedWorker#grants} prevents a concurrent grant from being lost when a sweep
-   * re-anchors or drops a Worker.
+   * healthy; {@link TrackedWorker#minEpochDuringSweep} captures concurrent grants during a sweep
+   * so re-anchoring never drops a freshly granted Worker and still converges under continuous traffic.
    */
   private final ConcurrentHashMap<String, TrackedWorker> trackedEpochs = new ConcurrentHashMap<>();
+  private final Object cleanUpLock = new Object();
   private volatile BiConsumer<HeatLease, HeatLease.EndReason> passiveEndSink = NOOP_SINK;
 
   /**
@@ -283,7 +284,7 @@ public final class HeatDirectory {
             // one epoch is not a restart, so the incarnation may come back, and a network-delayed
             // HOT the Worker sent before the gap must not resurrect a key this COOL ended. The
             // tombstone is safe across eras — a new epoch and a different Worker both outrank it,
-            // and a cross-node COOL over it is refused by the ghost-COOL guard because the
+            // and a cross-node COOL over it is allowed by the ghost-COOL guard because the
             // tombstone's own owner is no longer alive.
             return new HeatLease(k, incoming, TimeSource.monotonicMillis());
           }
@@ -475,56 +476,51 @@ public final class HeatDirectory {
     if (allCurrent) {
       return;
     }
-    Map<String, TrackedSnapshot> beforeSweep = new HashMap<>(CollectionSizing.capacity(trackedEpochs.size()));
-    for (Map.Entry<String, TrackedWorker> tracked : trackedEpochs.entrySet()) {
-      TrackedWorker worker = tracked.getValue();
-      beforeSweep.put(tracked.getKey(), new TrackedSnapshot(worker, worker.grants));
-    }
-    Map<String, Long> survivingMinEpochs = new HashMap<>(CollectionSizing.capacity(beforeSweep.size()));
-    for (Map.Entry<String, HeatLease> entry : clusterLeases.asMap().entrySet()) {
-      HeatLease lease = entry.getValue();
-      DecisionStamp stamp = lease.stamp();
-      String nodeId = stamp.nodeId();
-      if (!lease.hot() || nodeId == null || nodeId.isBlank()) {
-        continue;
+    synchronized (cleanUpLock) {
+      List<String> trackedWorkers = new ArrayList<>(trackedEpochs.size());
+      for (String workerId : trackedEpochs.keySet()) {
+        trackedEpochs.computeIfPresent(workerId, (id, worker) -> {
+          worker.minEpochDuringSweep = Long.MAX_VALUE;
+          return worker;
+        });
+        trackedWorkers.add(workerId);
       }
-      if (!isCurrentIncarnation(nodeId, stamp.epoch(), now)) {
-        if (clusterLeases.asMap().remove(entry.getKey(), lease)) {
-          notifyPassiveEnd(lease);
+      Map<String, Long> survivingMinEpochs = new HashMap<>(CollectionSizing.capacity(trackedWorkers.size()));
+      for (Map.Entry<String, HeatLease> entry : clusterLeases.asMap().entrySet()) {
+        HeatLease lease = entry.getValue();
+        DecisionStamp stamp = lease.stamp();
+        String nodeId = stamp.nodeId();
+        if (!lease.hot() || nodeId == null || nodeId.isBlank()) {
+          continue;
         }
-      } else {
-        survivingMinEpochs.merge(nodeId, stamp.epoch(), Math::min);
+        if (!isCurrentIncarnation(nodeId, stamp.epoch(), now)) {
+          if (clusterLeases.asMap().remove(entry.getKey(), lease)) {
+            notifyPassiveEnd(lease);
+          }
+        } else {
+          survivingMinEpochs.merge(nodeId, stamp.epoch(), Math::min);
+        }
       }
-    }
-    // Re-anchor every tracked Worker from what this sweep actually saw, never from a fresh health
-    // probe. A Worker with no surviving lease is dropped, so a dead or scaled-down Worker costs no
-    // steady-state probe and cannot keep failing the all-current short-circuit when its health
-    // record stays present without returning UNKNOWN (for example, a static topology entry). A
-    // Worker that received a grant after beforeSweep (grants changed or record replaced) is left
-    // untouched so a new lease inserted in a bin this walk already passed is never dropped.
-    for (Map.Entry<String, TrackedSnapshot> entry : beforeSweep.entrySet()) {
-      String workerId = entry.getKey();
-      TrackedSnapshot snap = entry.getValue();
-      Long surviving = survivingMinEpochs.get(workerId);
-      trackedEpochs.computeIfPresent(workerId, (id, current) -> {
-        if (current != snap.worker() || current.grants != snap.grants()) {
+      for (String workerId : trackedWorkers) {
+        Long surviving = survivingMinEpochs.get(workerId);
+        trackedEpochs.computeIfPresent(workerId, (id, current) -> {
+          long duringSweep = current.minEpochDuringSweep;
+          current.minEpochDuringSweep = Long.MAX_VALUE;
+          long anchor = surviving != null ? Math.min(surviving, duringSweep) : duringSweep;
+          if (anchor == Long.MAX_VALUE) {
+            return null;
+          }
+          current.minEpoch = anchor;
           return current;
-        }
-        if (surviving == null) {
-          return null;
-        }
-        if (surviving > current.minEpoch) {
-          current.minEpoch = surviving;
-        }
-        return current;
-      });
+        });
+      }
     }
   }
 
   /**
    * Records the incarnation that owns a granted lease, keeping the lowest epoch seen for that Worker
-   * so a restart is visible even before the newer epoch's own grants arrive, and bumping the grant
-   * counter so a concurrent {@link #cleanUp} sweep cannot drop a freshly granted Worker.
+   * so a restart is visible even before the newer epoch's own grants arrive, and folding into
+   * {@link TrackedWorker#minEpochDuringSweep} so an active sweep never drops a concurrent grant.
    */
   private void trackEpoch(DecisionStamp stamp) {
     String nodeId = stamp.nodeId();
@@ -539,7 +535,9 @@ public final class HeatDirectory {
       if (epoch < existing.minEpoch) {
         existing.minEpoch = epoch;
       }
-      existing.grants++;
+      if (epoch < existing.minEpochDuringSweep) {
+        existing.minEpochDuringSweep = epoch;
+      }
       return existing;
     });
   }
@@ -660,16 +658,12 @@ public final class HeatDirectory {
   private static final class TrackedWorker {
 
     volatile long minEpoch;
-    volatile long grants;
+    long minEpochDuringSweep = Long.MAX_VALUE;
 
     TrackedWorker(long epoch) {
       this.minEpoch = epoch;
-      this.grants = 1L;
     }
   }
-
-  /** Pre-sweep snapshot of one tracked Worker's identity and grant count. */
-  private record TrackedSnapshot(TrackedWorker worker, long grants) {}
 
   /**
    * One HOT or COOL apply outcome.

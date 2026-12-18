@@ -238,11 +238,6 @@ public class DecisionDispatcher implements SmartLifecycle {
       return false;
     }
 
-    /** @return whether the queue offer was refused, so this item never became visible */
-    boolean refused() {
-      return state == UNQUEUED;
-    }
-
     /** Claims this item's terminal outcome for the funnel's in-memory settlement. */
     @Override
     public boolean getAsBoolean() {
@@ -273,19 +268,9 @@ public class DecisionDispatcher implements SmartLifecycle {
       state = SUPERSEDED_BY_PENDING;
     }
 
-    /** @return whether this HOT was dropped before the offer because a newer decision was pending */
-    boolean dropped() {
-      return state == SUPERSEDED_BY_PENDING;
-    }
-
     /** Marks a same-version duplicate elided before the offer. */
     void elide() {
       state = DROPPED_ELIDED;
-    }
-
-    /** @return whether this submission was elided against a same-version pending decision */
-    boolean elided() {
-      return state == DROPPED_ELIDED;
     }
 
     /** @return whether a newer decision for this key was published while this item was queued */
@@ -543,16 +528,15 @@ public class DecisionDispatcher implements SmartLifecycle {
     ArrayBlockingQueue<Pending> queue = (kind == DecisionKind.COOL ? coolLane : hotLane).queue;
     Pending current = new Pending(key, version, expiresAt(TimeSource.monotonicMillis()), kind == DecisionKind.HOT);
     queued.compute(key, (cacheKey, previous) -> offer(current, previous, queue));
-    if (current.elided()) {
-      metrics.countElidedDecision(kind);
-      return;
-    }
-    if (current.dropped()) {
-      metrics.countSupersededDecision(kind);
-      return;
-    }
-    if (current.refused()) {
-      refuse(key, kind, version);
+    int state = current.state;
+    if ((state & QUEUED) == 0) {
+      if (state == DROPPED_ELIDED) {
+        metrics.countElidedDecision(kind);
+      } else if (state == SUPERSEDED_BY_PENDING) {
+        metrics.countSupersededDecision(kind);
+      } else {
+        refuse(key, kind, version);
+      }
       return;
     }
     // Shutdown may have flipped running while this thread waited for the bin lock. Claiming the item

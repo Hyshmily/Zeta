@@ -16,7 +16,9 @@
 package io.github.hyshmily.zeta.transport.wire;
 
 import io.github.hyshmily.zeta.util.Internal;
-import java.nio.charset.StandardCharsets;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import org.jspecify.annotations.Nullable;
 
@@ -30,6 +32,11 @@ import org.jspecify.annotations.Nullable;
  */
 @Internal
 public final class ByteWriter {
+
+  private static final VarHandle BIG_ENDIAN_LONG = MethodHandles.byteArrayViewVarHandle(
+    long[].class,
+    ByteOrder.BIG_ENDIAN
+  );
 
   private byte[] buffer;
   private int position;
@@ -60,14 +67,8 @@ public final class ByteWriter {
    */
   public void writeLong(long value) {
     ensure(Long.BYTES);
-    buffer[position++] = (byte) (value >>> 56);
-    buffer[position++] = (byte) (value >>> 48);
-    buffer[position++] = (byte) (value >>> 40);
-    buffer[position++] = (byte) (value >>> 32);
-    buffer[position++] = (byte) (value >>> 24);
-    buffer[position++] = (byte) (value >>> 16);
-    buffer[position++] = (byte) (value >>> 8);
-    buffer[position++] = (byte) value;
+    BIG_ENDIAN_LONG.set(buffer, position, value);
+    position += Long.BYTES;
   }
 
   /**
@@ -163,19 +164,52 @@ public final class ByteWriter {
    */
   private void writeStringBytes(String value, int lengthBias) {
     int length = value.length();
-    if (isAscii(value, length)) {
-      writeVarInt(length + lengthBias);
-      ensure(length);
+    if (length + lengthBias < 0x80) {
+      ensure(1 + length);
+      int lenPos = position++;
       for (int i = 0; i < length; i++) {
-        buffer[position++] = (byte) value.charAt(i);
+        char c = value.charAt(i);
+        if (c >= 0x80) {
+          position = lenPos;
+          writeUtf8(value, lengthBias);
+          return;
+        }
+        buffer[position++] = (byte) c;
       }
+      buffer[lenPos] = (byte) (length + lengthBias);
       return;
     }
-    byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
-    writeVarInt(utf8.length + lengthBias);
-    ensure(utf8.length);
-    System.arraycopy(utf8, 0, buffer, position, utf8.length);
-    position += utf8.length;
+    writeUtf8(value, lengthBias);
+  }
+
+  private void writeUtf8(String value, int lengthBias) {
+    int utf8Bytes = utf8Length(value);
+    writeVarInt(utf8Bytes + lengthBias);
+    ensure(utf8Bytes);
+    int length = value.length();
+    for (int i = 0; i < length; i++) {
+      char c = value.charAt(i);
+      if (c < 0x80) {
+        buffer[position++] = (byte) c;
+      } else if (c < 0x800) {
+        buffer[position++] = (byte) (0xC0 | (c >>> 6));
+        buffer[position++] = (byte) (0x80 | (c & 0x3F));
+      } else if (Character.isSurrogate(c)) {
+        if (Character.isHighSurrogate(c) && i + 1 < length && Character.isLowSurrogate(value.charAt(i + 1))) {
+          int cp = Character.toCodePoint(c, value.charAt(++i));
+          buffer[position++] = (byte) (0xF0 | (cp >>> 18));
+          buffer[position++] = (byte) (0x80 | ((cp >>> 12) & 0x3F));
+          buffer[position++] = (byte) (0x80 | ((cp >>> 6) & 0x3F));
+          buffer[position++] = (byte) (0x80 | (cp & 0x3F));
+        } else {
+          buffer[position++] = (byte) '?';
+        }
+      } else {
+        buffer[position++] = (byte) (0xE0 | (c >>> 12));
+        buffer[position++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
+        buffer[position++] = (byte) (0x80 | (c & 0x3F));
+      }
+    }
   }
 
   private void ensure(int extra) {
@@ -271,14 +305,5 @@ public final class ByteWriter {
     }
     int bytes = utf8Length(value);
     return varIntSize(bytes + 1) + bytes;
-  }
-
-  private static boolean isAscii(String value, int length) {
-    for (int i = 0; i < length; i++) {
-      if (value.charAt(i) >= 0x80) {
-        return false;
-      }
-    }
-    return true;
   }
 }

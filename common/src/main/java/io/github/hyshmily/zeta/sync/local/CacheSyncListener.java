@@ -242,6 +242,9 @@ public class CacheSyncListener {
    * @param event the refused sync event
    */
   private void onDispatchRejected(SyncEvent event) {
+    if (closed) {
+      return;
+    }
     syncDispatchRejections.increment();
     try {
       // Never fire user hooks on the dispatcher consumer thread so the next delivery is never stalled.
@@ -282,10 +285,10 @@ public class CacheSyncListener {
         return;
       }
       replacement = pickUnoccupiedNodeId(peerNodeId);
-      identity.reassignNodeId(replacement);
       if (stampClock != null) {
         stampClock.reassignNodeId(replacement);
       }
+      identity.reassignNodeId(replacement);
     }
     // Logged outside the lock: a blocking appender must not hold up another frame's heal.
     log.warn(

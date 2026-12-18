@@ -150,14 +150,21 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
   ) {
     Iterator<String> it = keys.iterator();
     String firstShard = shardOf.apply(it.next());
-    boolean singleShard = true;
+    int firstCount = 1;
+    String diffKey = null;
+    String diffShard = null;
     while (it.hasNext()) {
-      if (!firstShard.equals(shardOf.apply(it.next()))) {
-        singleShard = false;
+      String key = it.next();
+      String shard = shardOf.apply(key);
+      if (firstShard.equals(shard)) {
+        firstCount++;
+      } else {
+        diffKey = key;
+        diffShard = shard;
         break;
       }
     }
-    if (singleShard) {
+    if (diffShard == null) {
       consumer.accept(firstShard, keys);
       return;
     }
@@ -165,7 +172,17 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
       beforeMultiShard.run();
     }
     Map<String, List<String>> keysPerShard = new LinkedHashMap<>();
-    for (String key : keys) {
+    List<String> firstList = new ArrayList<>(firstCount);
+    Iterator<String> prefixIt = keys.iterator();
+    for (int i = 0; i < firstCount; i++) {
+      firstList.add(prefixIt.next());
+    }
+    keysPerShard.put(firstShard, firstList);
+    List<String> diffList = new ArrayList<>();
+    diffList.add(diffKey);
+    keysPerShard.put(diffShard, diffList);
+    while (it.hasNext()) {
+      String key = it.next();
       keysPerShard.computeIfAbsent(shardOf.apply(key), ignored -> new ArrayList<>()).add(key);
     }
     keysPerShard.forEach(consumer);
@@ -179,6 +196,9 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    * @return {@code true} when the responsible breaker exists and is open
    */
   public boolean isOpen(String cacheKey) {
+    if (!config.isEnabled()) {
+      return false;
+    }
     CircuitBreaker breaker = find(cacheKey);
     return breaker != null && breaker.isOpen();
   }
@@ -192,6 +212,9 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    * @return {@code true} when the responsible breaker exists and is in a degraded state
    */
   public boolean isDegraded(String cacheKey) {
+    if (!config.isEnabled()) {
+      return false;
+    }
     CircuitBreaker breaker = find(cacheKey);
     return breaker != null && breaker.isDegraded();
   }
@@ -206,6 +229,9 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
    * @return {@code true} when at least one shard is open or recovering
    */
   public boolean isAnyDegraded() {
+    if (!config.isEnabled()) {
+      return false;
+    }
     for (CircuitBreaker breaker : breakers.asMap().values()) {
       if (breaker.isDegraded()) {
         return true;

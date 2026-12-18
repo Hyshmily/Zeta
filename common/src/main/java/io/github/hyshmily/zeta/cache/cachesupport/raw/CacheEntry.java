@@ -123,6 +123,24 @@ public class CacheEntry {
   }
 
   /**
+   * Validates resolved durations and creates a {@link CacheEntry} directly without an intermediate
+   * {@link EntryDraft}.
+   */
+  public static CacheEntry create(
+    @Nullable Object value,
+    long dataVersion,
+    long hardTtlMs,
+    long hardExpireAtMs,
+    long softTtlMs,
+    long softExpireAtMs
+  ) {
+    requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
+    requireEncodableTtl(softTtlMs, "softTtlMs");
+    long normalizedSoft = softTtlMs == Long.MAX_VALUE ? 0L : softTtlMs;
+    return new CacheEntry(value, dataVersion, hardTtlMs, hardExpireAtMs, normalizedSoft, softExpireAtMs);
+  }
+
+  /**
    * Packs a TTL duration into one {@code int}: bit 31 selects seconds, bits [0, 31) carry the
    * magnitude.
    *

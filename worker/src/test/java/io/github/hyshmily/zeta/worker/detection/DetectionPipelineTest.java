@@ -110,7 +110,6 @@ class DetectionPipelineTest {
     RuleBinding binding = mock(RuleBinding.class);
     when(rules.resolveIfEligible("k", 9L)).thenReturn(binding);
     HE entry = mock(HE.class);
-    when(entry.decision()).thenReturn(decision);
     when(entry.version()).thenReturn(decision.decisionVersion());
     when(registry.promote("k", binding)).thenReturn(entry);
     return entry;

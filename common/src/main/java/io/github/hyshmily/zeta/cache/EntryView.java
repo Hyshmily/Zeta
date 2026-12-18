@@ -230,7 +230,15 @@ public final class EntryView {
   }
 
   private static long remainingMs(long expireAtMs) {
-    return expireAtMs == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, expireAtMs - TimeSource.monotonicMillis());
+    if (expireAtMs == Long.MAX_VALUE) {
+      return Long.MAX_VALUE;
+    }
+    long now = TimeSource.monotonicMillis();
+    long remaining = expireAtMs - now;
+    if (((expireAtMs ^ now) & (expireAtMs ^ remaining)) < 0L) {
+      return expireAtMs > now ? Long.MAX_VALUE : 0L;
+    }
+    return Math.max(0L, remaining);
   }
 
   @Override

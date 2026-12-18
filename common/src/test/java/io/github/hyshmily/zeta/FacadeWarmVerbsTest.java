@@ -31,6 +31,7 @@ import static org.mockito.Mockito.when;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
@@ -74,7 +75,13 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("prewarm stores under the pattern's declared lifetime")
   void prewarmUsesThePatternLifetime() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", new TtlContract(30_000L, 0L));
+    policies.registerProgrammaticPattern(
+      PATTERN,
+      HeatTrigger.LOCAL,
+      null,
+      key -> "v",
+      new TtlDeclaration(30_000L, -1L)
+    );
     when(cache.warmAsync(anyString(), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
 
     assertThat(zeta.warm().prewarm(KEY).toCompletableFuture().join()).isEqualTo(WarmOutcome.STORED);
@@ -123,7 +130,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("prewarm with caller loader resolves the key's pattern lifetime through WarmGate")
   void prewarmWithCallerLoaderUsesPatternLifetime() {
-    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlContract(45_000L, 5_000L));
+    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlDeclaration(45_000L, 5_000L));
     when(cache.warmAsync(anyString(), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
 
     assertThat(
@@ -209,7 +216,7 @@ class FacadeWarmVerbsTest {
     );
 
     properties.getWarm().setEnabled(true);
-    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlContract(20_000L, 5_000L));
+    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlDeclaration(20_000L, 5_000L));
     when(cache.warmBatchAsync(eq(List.of(KEY)), same(loader), any())).thenAnswer(inv -> {
       Function<String, TtlContract> resolver = inv.getArgument(2);
       assertThat(resolver.apply(KEY)).isEqualTo(new TtlContract(20_000L, 5_000L));
@@ -323,7 +330,13 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("the warming view resolves a key by its pattern and falls back to the global default")
   void warmingViewResolvesAKeyByItsPattern() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", new TtlContract(30_000L, 0L));
+    policies.registerProgrammaticPattern(
+      PATTERN,
+      HeatTrigger.LOCAL,
+      null,
+      key -> "v",
+      new TtlDeclaration(30_000L, -1L)
+    );
 
     Zeta.Warm view = zeta.warm();
 

@@ -161,7 +161,7 @@ public final class GrpcAppLinks implements AutoCloseable {
     }
     try {
       refresh();
-    } catch (RuntimeException e) {
+    } catch (Throwable e) {
       close();
       throw e;
     }
@@ -302,6 +302,9 @@ public final class GrpcAppLinks implements AutoCloseable {
     } catch (RuntimeException e) {
       log.warn("Worker discovery refresh failed; retrying", e);
     }
+    if (closed.get()) {
+      return;
+    }
     long nextDelay = byNodeId.isEmpty()
       ? (delayMs >= refreshMillis / 2L ? refreshMillis : delayMs * 2L)
       : refreshMillis;
@@ -365,7 +368,9 @@ public final class GrpcAppLinks implements AutoCloseable {
     try {
       scheduler.schedule(() -> forceCloseRetired(retired), RETIRE_GRACE_SECONDS, TimeUnit.SECONDS);
     } catch (RejectedExecutionException e) {
-      forceCloseRetired(retired);
+      if (!closed.get()) {
+        forceCloseRetired(retired);
+      }
     }
   }
 

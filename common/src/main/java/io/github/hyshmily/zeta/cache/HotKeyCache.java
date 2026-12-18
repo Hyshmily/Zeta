@@ -1155,7 +1155,7 @@ public class HotKeyCache {
         HitDecision decision = serveHit(key, live, now, options.stalePolicy(), options.report());
         if (decision != HitDecision.MISS) {
           if (shouldArmSoftRefresh(key, decision)) {
-            refreshSoftExpire(key, live, toLoader(reader, loader), now);
+            refreshSoftExpire(key, toLoader(reader, loader));
           }
           return requireValue(live);
         }
@@ -1189,18 +1189,12 @@ public class HotKeyCache {
   }
 
   /**
-   * Re-verifies entry residency and soft expiry before submitting a background soft refresh to
-   * {@link #backgroundRefresher}.
+   * Submits a background soft refresh for a stale entry just observed on the single-key read path.
    *
    * @param key    the business key
-   * @param entry  the stale entry observed on the read path
    * @param source the loader supplying the refreshed value and admission verdict
-   * @param now    the per-call clock sample
    */
-  private void refreshSoftExpire(String key, CacheEntry entry, CacheLoader<String, Object> source, long now) {
-    if (confirmSoftRefreshEntry(key, entry, now) == null) {
-      return;
-    }
+  private void refreshSoftExpire(String key, CacheLoader<String, Object> source) {
     backgroundRefresher.triggerBackgroundRefresh(key, VersionedValue.stampedReload(key, source, stampClock), value ->
       admitsValue(source, key, value)
     );
@@ -1693,7 +1687,9 @@ public class HotKeyCache {
   private @Nullable CacheEntry applyWrite(String key, Object value, long stamp, long hardTtl, long softTtl) {
     return finishApplied(
       key,
-      EntryMutations.apply(caffeineCache, key, entry -> entryForWrite(key, entry, value, stamp, hardTtl, softTtl)),
+      EntryMutations.applyChanged(caffeineCache, key, entry ->
+        entryForWrite(key, entry, value, stamp, hardTtl, softTtl)
+      ),
       WarmSignal.WRITE,
       true
     );
@@ -1722,7 +1718,7 @@ public class HotKeyCache {
   ) {
     return finishApplied(
       key,
-      EntryMutations.apply(caffeineCache, key, entry -> {
+      EntryMutations.applyChanged(caffeineCache, key, entry -> {
         long now = TimeSource.monotonicMillis();
         CacheEntry live = entry != null && !ttlPolicy.isLogicallyExpired(entry, now) ? entry : null;
         long hardTtl = live != null ? live.getHardTtlMs() : fallbackHard;
@@ -1765,11 +1761,10 @@ public class HotKeyCache {
    */
   private @Nullable CacheEntry finishApplied(
     String key,
-    EntryMutations.Applied applied,
+    @Nullable CacheEntry stored,
     @Nullable WarmSignal signal,
     boolean invalidateFlight
   ) {
-    CacheEntry stored = applied.changed() ? applied.current() : null;
     if (stored == null || entryLifecycle.discardIfCleared(key, stored)) {
       return null;
     }
@@ -1800,28 +1795,33 @@ public class HotKeyCache {
     if (!cacheable) {
       return;
     }
-    TtlContract fill = readFillTtl(key, declaredTtl);
-    loadCacheEntry(key, fill.hardTtlMs(), fill.softTtlMs(), loaded, WarmSignal.READ);
-  }
-
-  /**
-   * Resolves the lifetime a read-through fill creates its entry under: the declaring plan's static
-   * declaration first (inheriting any {@code 0} side from the key's pattern contract or live global
-   * defaults), else the pattern contract, else the live global defaults.
-   */
-  private TtlContract readFillTtl(String key, @Nullable TtlDeclaration declared) {
-    if (declared != null && declared.isComplete()) {
-      return new TtlContract(declared.hardTtlMs(), Math.max(0L, declared.softTtlMs()));
+    long hardTtl;
+    long softTtl;
+    if (declaredTtl != null && declaredTtl.isComplete()) {
+      hardTtl = declaredTtl.hardTtlMs();
+      softTtl = Math.max(0L, declaredTtl.softTtlMs());
+    } else {
+      Function<String, TtlContract> resolver = patternTtlResolver;
+      long baseHard;
+      long baseSoft;
+      if (resolver != null) {
+        TtlContract base = resolver.apply(key);
+        baseHard = base.hardTtlMs();
+        baseSoft = base.softTtlMs();
+      } else {
+        baseHard = ttlPolicy.effectiveHardTtlMs();
+        baseSoft = ttlPolicy.effectiveSoftTtlMs();
+      }
+      if (declaredTtl == null) {
+        hardTtl = baseHard;
+        softTtl = baseSoft;
+      } else {
+        hardTtl = declaredTtl.hardTtlMs() > 0L ? declaredTtl.hardTtlMs() : baseHard;
+        softTtl =
+          declaredTtl.softTtlMs() == -1L ? 0L : (declaredTtl.softTtlMs() > 0L ? declaredTtl.softTtlMs() : baseSoft);
+      }
     }
-    TtlContract base = patternTtl(key);
-    return declared == null ? base : declared.resolve(base);
-  }
-
-  private TtlContract patternTtl(String key) {
-    Function<String, TtlContract> resolver = patternTtlResolver;
-    return resolver != null
-      ? resolver.apply(key)
-      : new TtlContract(ttlPolicy.effectiveHardTtlMs(), ttlPolicy.effectiveSoftTtlMs());
+    loadCacheEntry(key, hardTtl, softTtl, loaded, WarmSignal.READ);
   }
 
   /**
@@ -1853,7 +1853,7 @@ public class HotKeyCache {
     return (
       finishApplied(
         key,
-        EntryMutations.apply(caffeineCache, key, entry ->
+        EntryMutations.applyChanged(caffeineCache, key, entry ->
           entryForWrite(key, entry, loaded.value(), loaded.dataVersion(), hardTtl, softTtl)
         ),
         signal,
@@ -2133,7 +2133,7 @@ public class HotKeyCache {
   }
 
   /**
-   * Splits {@code keys} into chunks bounded by both {@code chunkSize} and
+   * Splits {@code keys} into chunks bounded by {@value #STAMP_BLOCK_SIZE} and
    * {@link StampClock#MAX_ATOMIC_RANGE}, reserving one contiguous stamp range per chunk.
    *
    * @param keys the keys to process in order
@@ -2259,15 +2259,6 @@ public class HotKeyCache {
           stamped,
           this::commitLeader
         );
-        if (shardFlights.isEmpty()) {
-          // Every key must have an outcome in flights for assembleOutcomes; empty shardFlights
-          // means no flight entered the table, so record sourceEmpty() and release the permit now.
-          for (String key : shardKeys) {
-            flights.put(key, CompletableFuture.completedFuture(LoaderOutcome.<VersionedValue>sourceEmpty()));
-          }
-          backgroundRefresher.releasePermit();
-          return;
-        }
         CompletableFuture<?>[] raw = shardFlights.values().toArray(CompletableFuture[]::new);
         CompletableFuture<Void> gate = CompletableFuture.allOf(raw).whenComplete((ignored, error) ->
           backgroundRefresher.releasePermit()
