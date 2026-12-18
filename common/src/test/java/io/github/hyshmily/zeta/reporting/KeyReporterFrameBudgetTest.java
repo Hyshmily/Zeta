@@ -13,11 +13,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.github.hyshmily.zeta.reporting.impl;
+package io.github.hyshmily.zeta.reporting;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.reporting.ReportMessage;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -54,7 +53,7 @@ class KeyReporterFrameBudgetTest {
     List<Integer> frames = new ArrayList<>();
     int offset = 0;
     while (offset < keys.length) {
-      int size = KeyReporterImpl.frameSize(keys, offset, keys.length - offset, APP.length());
+      int size = DefaultKeyReporter.frameSize(keys, offset, keys.length - offset, APP.length());
       assertThat(size).as("a frame must always make progress").isPositive();
       frames.add(size);
       offset += size;
@@ -75,7 +74,7 @@ class KeyReporterFrameBudgetTest {
   void aFullFrameStaysWithinTheEncodedLimit() {
     String[] keys = new String[4000];
     Arrays.fill(keys, "k".repeat(100));
-    int size = KeyReporterImpl.frameSize(keys, 0, keys.length, APP.length());
+    int size = DefaultKeyReporter.frameSize(keys, 0, keys.length, APP.length());
 
     long[] counts = new long[keys.length];
     Arrays.fill(counts, 1L);
@@ -89,7 +88,7 @@ class KeyReporterFrameBudgetTest {
   void aSingleOversizedKeyIsNotDroppedSilently() {
     String[] keys = { "x".repeat(4 * ReportMessage.MAX_FRAME_BYTES) };
 
-    assertThat(KeyReporterImpl.frameSize(keys, 0, 1, APP.length())).isEqualTo(1);
+    assertThat(DefaultKeyReporter.frameSize(keys, 0, 1, APP.length())).isEqualTo(1);
   }
 
   @Test
@@ -98,7 +97,7 @@ class KeyReporterFrameBudgetTest {
     String[] keys = new String[ReportMessage.MAX_ENTRIES + 10];
     Arrays.fill(keys, "k");
 
-    int size = KeyReporterImpl.frameSize(keys, 0, keys.length, APP.length());
+    int size = DefaultKeyReporter.frameSize(keys, 0, keys.length, APP.length());
 
     assertThat(size).isEqualTo(entriesPerFullFrame(3 + 14)).isLessThanOrEqualTo(ReportMessage.MAX_ENTRIES);
   }

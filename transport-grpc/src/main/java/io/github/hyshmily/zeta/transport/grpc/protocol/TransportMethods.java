@@ -94,8 +94,8 @@ public final class TransportMethods {
   public static final MethodDescriptor<WireFrame, Ack> UPLINK = MethodDescriptor.<WireFrame, Ack>newBuilder()
     .setType(MethodDescriptor.MethodType.CLIENT_STREAMING)
     .setFullMethodName(MethodDescriptor.generateFullMethodName(SERVICE, "Uplink"))
-    .setRequestMarshaller(new WireFrameMarshaller())
-    .setResponseMarshaller(new AckMarshaller())
+    .setRequestMarshaller(WireFrameMarshaller.INSTANCE)
+    .setResponseMarshaller(AckMarshaller.INSTANCE)
     .build();
 
   /** Decisions, heartbeats, sync relays and hot snapshots travel Worker to App on this stream. */
@@ -103,7 +103,7 @@ public final class TransportMethods {
     .setType(MethodDescriptor.MethodType.SERVER_STREAMING)
     .setFullMethodName(MethodDescriptor.generateFullMethodName(SERVICE, "Downlink"))
     .setRequestMarshaller(EmptyMarshaller.INSTANCE)
-    .setResponseMarshaller(new WireFrameMarshaller())
+    .setResponseMarshaller(WireFrameMarshaller.INSTANCE)
     .build();
 
   private TransportMethods() {}
@@ -138,7 +138,8 @@ public final class TransportMethods {
   public record Ack(int accepted) {}
 
   /** Pass-through marshaller: one frame is one opaque byte array. */
-  private static final class WireFrameMarshaller implements MethodDescriptor.Marshaller<WireFrame> {
+  private enum WireFrameMarshaller implements MethodDescriptor.Marshaller<WireFrame> {
+    INSTANCE;
 
     @Override
     public InputStream stream(WireFrame value) {
@@ -176,7 +177,8 @@ public final class TransportMethods {
   }
 
   /** Binary marshaller for the uplink acknowledgement. */
-  private static final class AckMarshaller implements MethodDescriptor.Marshaller<Ack> {
+  private enum AckMarshaller implements MethodDescriptor.Marshaller<Ack> {
+    INSTANCE;
 
     @Override
     public InputStream stream(Ack value) {
@@ -218,6 +220,10 @@ public final class TransportMethods {
           throw new IllegalArgumentException("Transport message length " + length + " exceeds " + maxBytes);
         }
 
+        if (length == 0) {
+          return EMPTY_BYTES;
+        }
+
         byte[] out = new byte[length];
         int offset = 0;
         while (offset < length) {
@@ -230,7 +236,7 @@ public final class TransportMethods {
         return out;
       }
 
-      ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 8 * 1024));
+      ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, READ_CHUNK_BYTES));
       byte[] chunk = new byte[Math.max(1, Math.min(READ_CHUNK_BYTES, maxBytes))];
 
       int total = 0;

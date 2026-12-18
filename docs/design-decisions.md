@@ -4788,7 +4788,7 @@ are skipped so the consumer thread never waits on user code). Rejections are cou
 
 ## Reporting
 
-**Startup is a state, not a boolean.** `KeyReporterImpl` uses `NEW → STARTING → RUNNING` with
+**Startup is a state, not a boolean.** `DefaultKeyReporter` uses `NEW → STARTING → RUNNING` with
 `FAILED` retryable and `STOPPED` terminal. A dispatcher that fails to start is shut down (the
 consumer pool), the state becomes `FAILED` instead of leaving
 `started=true`, and a later `start()` may retry. A stop racing `STARTING` wins: the freshly built
@@ -4807,7 +4807,7 @@ no-alive-Worker cycle: it is dropped (and counted in the dead-Worker ledger) ins
 key through a predicate that can never match. Routing then uses the
 captured epoch map as its liveness predicate: a concurrent ring rebuild may expose a new owner
 without a captured epoch, and the key walks past it to a captured node instead of being dropped as
-unroutable. Owner: `KeyReporterImpl`.
+unroutable. Owner: `DefaultKeyReporter`.
 
 **One admitted Worker routes without the ring; many prebuild their shards.** A flush used to ask
 the ring for every key (`FNV-1a`, a binary search over 150 virtual nodes, a wrap-around walk), then
@@ -4820,7 +4820,7 @@ to compare the result against a singleton map produced the same batch one probe 
 bucket that received no keys is skipped before it becomes a batch. The per-shard initial capacity is
 the plain expected key count: the shard is a flat array pair, and sizing it with the `HashMap`
 constructor formula (`entries / 0.75`) allocated a third again as much memory as the entries could
-ever use. Owner: `KeyReporterImpl.Shards`, `KeyReporterImpl.enqueueShards`.
+ever use. Owner: `DefaultKeyReporter.Shards`, `DefaultKeyReporter.enqueueShards`.
 
 **Every timed-out, interrupted or shutdown-withdrawn batch is visible in both ledgers.** The queue
 path counts a timed-out or shutdown-withdrawn batch in `DispatcherStats.dropped`; the path that
@@ -4833,8 +4833,8 @@ ledger before returning. The key-level counters
 in log lines. A publisher call that throws is added to `DispatcherStats.publishFailed` and exposed
 as `reportPublishFailedCount` / `zeta.reporter.publish.failed.total`: before that, a transport outage
 only produced a WARN per batch while the queue still had room, so the stall was invisible to every
-counter until the queue overflowed. Owner: `KeyReporterImpl.routeAndEnqueue`,
-`KeyReporterImpl.consumeLoop`, `KeyReporter.DispatcherStats`, `KeyReporter.RoutingStats`.
+counter until the queue overflowed. Owner: `DefaultKeyReporter.routeAndEnqueue`,
+`DefaultKeyReporter.consumeLoop`, `KeyReporter.DispatcherStats`, `KeyReporter.RoutingStats`.
 
 **The feed loop scores the unrounded projection.** Rounding the projected batch before the
 target ratio loses the whole signal for a small target: 4.6 keys against a target of 5 becomes 5,
@@ -4856,8 +4856,8 @@ block for N × 100 ms and delay the local sketch merge behind it, letting the co
 drop new keys. The detector merge now runs before the reporter leg for the same reason — a remote
 stall must not become a local-detection stall. A zero timeout is a **mode**, not a spent budget:
 it issues a non-blocking `offer` for every shard and never enters the deadline check, so an empty
-queue accepts immediately instead of dropping the whole flush. Owner: `KeyReporterImpl.Dispatcher`,
-`KeyReporterImpl.routeAndEnqueue`, `AccessCounter.onTide`.
+queue accepts immediately instead of dropping the whole flush. Owner: `DefaultKeyReporter.Dispatcher`,
+`DefaultKeyReporter.routeAndEnqueue`, `AccessCounter.onTide`.
 
 **Reports go up as `report` frames; decisions go down as `decision` frames.** `ReportSink` is the only
 egress for App reports, and each Worker receives the batches this instance routed to it on that
@@ -4874,7 +4874,7 @@ instead of waiting, and a custom sink is outside the reporter's contract. The pr
 deadline slot armed before and disarmed after each batch, sampled the clock and shared a 100 ms
 timer thread with a lock — overhead on the hot path that could only interrupt a call that never
 waited. A throwing sink is still counted in `publishFailed`; the consumer survives. Owner:
-`KeyReporterImpl.Dispatcher.processBatch`.
+`DefaultKeyReporter.Dispatcher.processBatch`.
 
 **A consumer survives a throwing health probe.** The incarnation check runs on the consumer thread
 before every publish. The consumer pool is fixed and tasks arrive through `submit`, whose exception
@@ -4888,7 +4888,7 @@ negative budget fails bean creation instead of `start()`.
 tide, so the next tide carries new counts, not the dropped ones — a sustained drop biases every
 key's measured rate down by the drop ratio. That is accepted because the queue absorbs the
 transient case, and a permanent stall would lose the reports anyway. Nothing retries a dropped
-batch, and no publisher confirm is requested. Owner: `KeyReporterImpl`.
+batch, and no publisher confirm is requested. Owner: `DefaultKeyReporter`.
 
 **Flush cadence is tuned by a feed loop in rate space.** The reporter's base interval is a
 `damon_feed_loop_next_input` port, but its plant input and its observable are different units: the
@@ -6333,7 +6333,7 @@ reconciles the ring from its health view in its lock-free pre-check, immediately
 ownership probe). The common fast
 path (the start node is alive) allocates nothing; a walk that starts on a dead node allocates one
 `long[]` bitmap indexed by physical node, so each distinct node is probed at most once regardless
-of cluster size. Owner: `ConsistentHashRing`, `ClusterHealth`, `KeyReporterImpl`.
+of cluster size. Owner: `ConsistentHashRing`, `ClusterHealth`, `DefaultKeyReporter`.
 
 **Inspection reconciles before listing when a health view is wired.** `/actuator/hotkeyring` calls
 `rebuildIfPossible` on every read when the endpoint has a health view. The reporter tide is the
@@ -9400,7 +9400,7 @@ backlog in count (`queue-capacity`) and in age (5 s staleness). Removed with its
 properties and eight meters. _Ruled out, too:_ the separate sampled CPU monitor
 (`SystemLoadMonitor`) that once fed the derate — a 500 ms poller, an EMA, a `zeta.cpu.load` gauge and
 two tuning knobs for a signal that was never on the admission path's critical resource. Owner:
-`KeyReporterImpl`, `ZetaProperties`.
+`DefaultKeyReporter`, `ZetaProperties`.
 
 **A second `RabbitAdmin` to pre-declare exchanges.** Boot's admin was `@ConditionalOnMissingBean`
 on the `AmqpAdmin` return type, so a second admin silently switched it off and left every
@@ -9756,7 +9756,7 @@ Owner: `CachePlan.Invalidate.Operation.applyAfterBody`, `ZetaCacheInterceptor.in
 **A flat-array delivery snapshot (`String[]` + `long[]`).** _Ruled out._ Building the tide snapshot
 as two primitive arrays and widening `WaveCounter.BatchConsumer` from `Map<String, Long>` to that
 pair would remove the per-tide `HashMap` — one `HashMap$Node` per key plus a boxed `Long` outside the
-cache window. The consumer chain, however, ends at `KeyReporterImpl.publishBatch(Map, long)`:
+cache window. The consumer chain, however, ends at `DefaultKeyReporter.publishBatch(Map, long)`:
 admission reads `counts.isEmpty()`, `shardCounts` re-shards into a `Map<String, Map<String, Long>>`
 per Worker, and the dispatcher's report message needs exactly those per-key pairs. A flat snapshot
 would be expanded into those maps one call later, so the allocation would move from the deliverer's
@@ -9972,12 +9972,12 @@ cap existed. Owner: `SyncContext.recordWatermarks`, `isClearAlreadyCovered`.
 caps a report frame; a report admits at most `remaining/2` entries, a sync batch at most
 `remaining/9`; a decision, heartbeat and single sync operation reject trailing bytes; a heartbeat
 with a negative epoch is dropped; and a nullable string with a negative encoded length is rejected
-instead of subtracting into a negative length. `KeyReporterImpl` splits a large shard at the same
+instead of subtracting into a negative length. `DefaultKeyReporter` splits a large shard at the same
 cap, handing a fitting shard's arrays over without a copy. The failure this closes: a frame could
 declare two billion entries, and the decoder allocated two arrays of that size before reading a
 single byte of payload — one 20-byte frame was an OOM. A trailing-byte frame was silently truncated
 into a plausible message instead of rejected. Owner: `WireCodec`, `ByteReader`, `ReportMessage`,
-`KeyReporterImpl.enqueueShards`.
+`DefaultKeyReporter.enqueueShards`.
 
 **Reporting is opt-in.** `zeta.report.enabled` defaults to `false`: the report plane, its hash ring
 and the reporter's queue are created only when a deployment asks for them. The failure this closes:
@@ -10120,13 +10120,13 @@ shard at that budget as well as at `MAX_ENTRIES`. The entry cap bounds nothing a
 100 000 keys of ~100 bytes are ~10 MB, which `GrpcTransport.send` refuses outright. The failure
 this closes: one long-keyed shard became a frame over the peer's inbound limit, the transport
 dropped the whole frame silently, and every key in it lost its window — with only one WARN per
-process to say so. Owner: `ReportMessage`, `KeyReporterImpl.frameSize`. The budget check itself had to be **before**
+process to say so. Owner: `ReportMessage`, `DefaultKeyReporter.frameSize`. The budget check itself had to be **before**
 adding an entry's bytes and had to include the frame header (tag, app name, fixed 24-byte head and
 size varint): the old loop appended the oversized key first and only then broke, so 500 normal keys
 were packed behind one oversized key and the whole frame was rejected — 500 innocent keys lost their
 window because of one. A single entry's worst case is `3 * chars + 14` (5-byte length prefix plus a
-9-byte positive varlong), not `+13`. Owner: `KeyReporterImpl.frameSize`,
-`KeyReporterImpl.encodedEntryBytes`.
+9-byte positive varlong), not `+13`. Owner: `DefaultKeyReporter.frameSize`,
+`DefaultKeyReporter.encodedEntryBytes`.
 
 **Decode validation precedes allocation and accounting.** `decodeHotSnapshot` used to allocate and
 decode up to 100 000 entries before checking `workerId`, `epoch`, `fenceVersion` and `chunkIndex`,

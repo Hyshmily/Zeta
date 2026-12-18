@@ -779,7 +779,7 @@ public class HeavyKeeper implements TopK {
       if (members.size() >= k && maxCount <= minMemberCount) {
         return AddResult.cold();
       }
-      result = admitOrEvict(key, maxCount, hash64);
+      result = admitOrEvict(key, maxCount, hash64, needResult);
       newlyAdmitted = result.isHotKey();
     } finally {
       admissionLock.unlock();
@@ -787,7 +787,7 @@ public class HeavyKeeper implements TopK {
     if (newlyAdmitted) {
       notifyAdmitted(key);
     }
-    return needResult || !newlyAdmitted ? result : ADMITTED_SILENT;
+    return result;
   }
 
   /**
@@ -799,17 +799,18 @@ public class HeavyKeeper implements TopK {
    * read: a failed exchange means the set moved and the newcomer is judged again instead of
    * displacing a member that just became hotter than it.
    *
-   * @param key      the incoming key
-   * @param maxCount the incoming key's sketch estimate
-   * @param hash64   the incoming key's 64-bit hash
-   * @return the resulting {@link AddResult}
+   * @param key        the incoming key
+   * @param maxCount   the incoming key's sketch estimate
+   * @param hash64     the incoming key's 64-bit hash
+   * @param needResult {@code false} for a batch ingest that discards the result
+   * @return the resulting {@link AddResult}, or {@link #ADMITTED_SILENT} when {@code !needResult}
    */
-  private AddResult admitOrEvict(String key, long maxCount, long hash64) {
+  private AddResult admitOrEvict(String key, long maxCount, long hash64, boolean needResult) {
     if (members.size() < k) {
       members.put(key, new Node(key, maxCount, hash64));
       // Only enforce the fast-reject floor once the insert fills the set.
       minMemberCount = members.size() >= k ? scannedMinCount() : 0L;
-      return new AddResult(null, true, key);
+      return needResult ? new AddResult(null, true, key) : ADMITTED_SILENT;
     }
 
     for (int attempt = 0; attempt < ADMIT_ATTEMPTS; attempt++) {
@@ -822,12 +823,12 @@ public class HeavyKeeper implements TopK {
       if (victim == null) {
         // Only reachable if the set emptied between the size test and the scan.
         members.put(key, new Node(key, maxCount, hash64));
-        return new AddResult(null, true, key);
+        return needResult ? new AddResult(null, true, key) : ADMITTED_SILENT;
       }
       String expelledKey = tryEvictMinAndPut(key, maxCount, hash64, victim, pair.minCount());
       if (expelledKey != null) {
         minMemberCount = Math.min(maxCount, pair.secondCount());
-        return new AddResult(expelledKey, true, key);
+        return needResult ? new AddResult(expelledKey, true, key) : ADMITTED_SILENT;
       }
     }
     minMemberCount = scannedMinCount();

@@ -247,8 +247,8 @@ public final class SessionRegistry {
   private void onClosed(Session session) {
     registryLock.lock();
     try {
-      if (sessions.get(session.instanceId()) == session) {
-        sessions.remove(session.instanceId());
+      // Session inherits Object.equals (reference identity), so remove(k, v) is identity-checked.
+      if (sessions.remove(session.instanceId(), session)) {
         publishLocked();
       }
     } finally {
@@ -419,8 +419,7 @@ public final class SessionRegistry {
      * @param budget frames this pass may write before yielding
      */
     void drain(int budget) {
-      int remaining = budget;
-      for (;;) {
+      for (int i = 0; i < budget; i++) {
         WireFrame next;
         boolean close = false;
         synchronized (this) {
@@ -428,37 +427,24 @@ public final class SessionRegistry {
             draining = false;
             close = claimFinishLocked();
             next = null;
-          } else if (!observer.isReady()) {
+          } else if (!observer.isReady() || (next = pollLocked()) == null) {
             draining = false;
-            next = null;
-          } else {
-            next = pollLocked();
-            if (next == null) {
-              draining = false;
-              return;
-            }
+            return;
           }
         }
-
         if (close) {
           finishClose();
           return;
         }
-
         if (next == null) {
           return;
         }
-        remaining--;
         if (!write(next)) {
           closeAndReleaseToken();
           return;
         }
-
-        if (remaining <= 0) {
-          releaseAfterWrite();
-          return;
-        }
       }
+      releaseAfterWrite();
     }
 
     /**
@@ -539,7 +525,6 @@ public final class SessionRegistry {
     }
 
     private boolean enqueueLocked(WireFrame frame) {
-      int size = frame.size();
       if (frame.tag() != WireFrame.TAG_SYNC) {
         if (controlPending.size() >= capacity) {
           return false;
@@ -547,6 +532,7 @@ public final class SessionRegistry {
         controlPending.addLast(frame);
         return true;
       }
+      int size = frame.size();
       if (syncPending.size() >= capacity || size > byteCapacity - syncPendingBytes) {
         return false;
       }
@@ -606,7 +592,9 @@ public final class SessionRegistry {
       } catch (RuntimeException e) {
         // Already cancelled or completed; nothing to tell.
       } finally {
-        onClosed.accept(this);
+        if (registered) {
+          onClosed.accept(this);
+        }
       }
     }
 

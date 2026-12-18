@@ -52,6 +52,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
@@ -770,7 +771,7 @@ public class HotKeyCache {
       if (failed.cause() == null) {
         return WarmOutcome.EMPTY;
       }
-      return failed.cause() instanceof java.util.concurrent.TimeoutException ? WarmOutcome.TIMEOUT : WarmOutcome.FAILED;
+      return failed.cause() instanceof TimeoutException ? WarmOutcome.TIMEOUT : WarmOutcome.FAILED;
     }
     return switch ((BackgroundRefresher.RenewOutcome.Skipped) outcome) {
       case LIMITER, EXECUTOR_REJECTED -> WarmOutcome.SATURATED;
@@ -1795,33 +1796,21 @@ public class HotKeyCache {
     if (!cacheable) {
       return;
     }
-    long hardTtl;
-    long softTtl;
     if (declaredTtl != null && declaredTtl.isComplete()) {
-      hardTtl = declaredTtl.hardTtlMs();
-      softTtl = Math.max(0L, declaredTtl.softTtlMs());
-    } else {
-      Function<String, TtlContract> resolver = patternTtlResolver;
-      long baseHard;
-      long baseSoft;
-      if (resolver != null) {
-        TtlContract base = resolver.apply(key);
-        baseHard = base.hardTtlMs();
-        baseSoft = base.softTtlMs();
-      } else {
-        baseHard = ttlPolicy.effectiveHardTtlMs();
-        baseSoft = ttlPolicy.effectiveSoftTtlMs();
-      }
-      if (declaredTtl == null) {
-        hardTtl = baseHard;
-        softTtl = baseSoft;
-      } else {
-        hardTtl = declaredTtl.hardTtlMs() > 0L ? declaredTtl.hardTtlMs() : baseHard;
-        softTtl =
-          declaredTtl.softTtlMs() == -1L ? 0L : (declaredTtl.softTtlMs() > 0L ? declaredTtl.softTtlMs() : baseSoft);
-      }
+      loadCacheEntry(key, declaredTtl.hardTtlMs(), Math.max(0L, declaredTtl.softTtlMs()), loaded, WarmSignal.READ);
+      return;
     }
-    loadCacheEntry(key, hardTtl, softTtl, loaded, WarmSignal.READ);
+    Function<String, TtlContract> resolver = patternTtlResolver;
+    TtlContract base = resolver != null ? resolver.apply(key) : null;
+    long baseHard = base != null ? base.hardTtlMs() : ttlPolicy.effectiveHardTtlMs();
+    long baseSoft = base != null ? base.softTtlMs() : ttlPolicy.effectiveSoftTtlMs();
+    if (declaredTtl == null) {
+      loadCacheEntry(key, baseHard, baseSoft, loaded, WarmSignal.READ);
+      return;
+    }
+    long hard = declaredTtl.hardTtlMs() > 0L ? declaredTtl.hardTtlMs() : baseHard;
+    long soft = declaredTtl.isSoftDisabled() ? 0L : (declaredTtl.softTtlMs() > 0L ? declaredTtl.softTtlMs() : baseSoft);
+    loadCacheEntry(key, hard, soft, loaded, WarmSignal.READ);
   }
 
   /**

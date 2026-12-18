@@ -30,9 +30,9 @@ import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
+import io.github.hyshmily.zeta.reporting.DefaultKeyReporter;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
-import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
@@ -217,7 +217,7 @@ public class HotHitBenchmark {
     );
     BroadcastBuffer broadcast = new BroadcastBuffer(scheduler, null, 500, null);
     ConsistentHashRing ring = new ConsistentHashRing(150);
-    KeyReporter reporter = new KeyReporterImpl(new DropPublisher(), "bench", 1000, 100, 1, ring, healthView);
+    KeyReporter reporter = new DefaultKeyReporter(new DropPublisher(), "bench", 1000, 100, 1, ring, healthView);
     reporter.start();
     this.reporter = reporter;
     // design decisions: access counting: one shared access counter feeds detection AND reporting; the

@@ -299,7 +299,7 @@ public final class ParameterBindings {
     return copy;
   }
 
-  private static boolean isArraySupertype(Class<?> type) {
+  static boolean isArraySupertype(Class<?> type) {
     return type == Object.class || type == Cloneable.class || type == Serializable.class;
   }
 

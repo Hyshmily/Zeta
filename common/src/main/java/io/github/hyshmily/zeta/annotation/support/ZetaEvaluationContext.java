@@ -423,13 +423,10 @@ public final class ZetaEvaluationContext implements EvaluationContext {
    */
   public static final class Root {
 
-    private final @Nullable Object target;
-
-    private final Class<?> targetClass;
-
     private final Method method;
-
     private final Object[] args;
+    private final Class<?> targetClass;
+    private final @Nullable Object target;
 
     /**
      * Creates a root metadata object for one method invocation.

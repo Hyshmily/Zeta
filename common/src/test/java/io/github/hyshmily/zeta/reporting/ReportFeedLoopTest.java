@@ -13,11 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.github.hyshmily.zeta.reporting.impl;
+package io.github.hyshmily.zeta.reporting;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop.Mode;
+import io.github.hyshmily.zeta.reporting.ReportFeedLoop.Mode;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
@@ -208,7 +208,7 @@ class ReportFeedLoopTest {
   @Test
   void shadowMode_isComputeOnly_semantics() {
     // The mode flag is opaque to the tuner itself (application is the caller's
-    // duty — KeyReporterImpl applies only in ON); pin the enum contract so a
+    // duty — DefaultKeyReporter applies only in ON); pin the enum contract so a
     // rename cannot silently flip the default behavior.
     assertThat(Mode.valueOf("SHADOW")).isNotEqualTo(Mode.ON);
   }

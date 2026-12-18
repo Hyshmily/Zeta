@@ -20,7 +20,8 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
-import java.util.List;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
@@ -422,12 +423,12 @@ public class HotKeyRegistry {
   }
 
   /**
-   * A weakly consistent copy of the live HOT set, for the connect-time snapshot.
+   * A zero-copy, weakly consistent view of the live HOT set, for the connect-time snapshot.
    *
-   * @return the entries that held a seat when the walk passed their bin
+   * @return the entries that hold a seat as the walk passes their bin
    */
-  public List<HE> hotEntries() {
-    return List.copyOf(hotKeys.values());
+  public Collection<HE> hotEntries() {
+    return Collections.unmodifiableCollection(hotKeys.values());
   }
 
   /** @return the seat capacity */

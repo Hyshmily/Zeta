@@ -13,12 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.github.hyshmily.zeta.reporting.impl;
+package io.github.hyshmily.zeta.reporting;
 
 import io.github.hyshmily.zeta.counter.TideSnapshot;
-import io.github.hyshmily.zeta.reporting.CadenceTunable;
-import io.github.hyshmily.zeta.reporting.KeyReporter;
-import io.github.hyshmily.zeta.reporting.ReportMessage;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.transport.ReportSink;
@@ -54,7 +51,7 @@ import org.jspecify.annotations.Nullable;
  */
 @Slf4j
 @Internal
-public class KeyReporterImpl implements KeyReporter, CadenceTunable {
+public class DefaultKeyReporter implements KeyReporter, CadenceTunable {
 
   private final String appName;
   private final int consumerCount;
@@ -95,7 +92,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * @param ring                consistent-hash ring for Worker target routing (non-null)
    * @param healthView          cluster health view supplying liveness and Worker epochs (non-null)
    */
-  public KeyReporterImpl(
+  public DefaultKeyReporter(
     ReportSink reportSink,
     String appName,
     int queueCapacity,
@@ -119,7 +116,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
    * @param healthView          cluster health view supplying liveness and Worker epochs (non-null)
    * @param intervalFeedLoop    optional flush-cadence tuner, or {@code null} for fixed cadence
    */
-  public KeyReporterImpl(
+  public DefaultKeyReporter(
     ReportSink reportSink,
     String appName,
     int queueCapacity,
@@ -158,11 +155,11 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
     for (;;) {
       State current = state.get();
       if (current == State.RUNNING || current == State.STARTING) {
-        log.debug("KeyReporterImpl already started, skip");
+        log.debug("DefaultKeyReporter already started, skip");
         return;
       }
       if (current == State.STOPPED) {
-        log.debug("KeyReporterImpl is stopped; start() ignored");
+        log.debug("DefaultKeyReporter is stopped; start() ignored");
         return;
       }
       if (state.compareAndSet(current, State.STARTING)) {
@@ -183,7 +180,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
       }
       ReportFeedLoop feedLoop = intervalFeedLoop;
       log.info(
-        "KeyReporterImpl started: appName={}, cadence={}, queueCapacity={}, consumers={}",
+        "DefaultKeyReporter started: appName={}, cadence={}, queueCapacity={}, consumers={}",
         appName,
         feedLoop == null ? "fixed" : "feed-loop/" + feedLoop.mode() + " seed=" + feedLoop.intervalMs() + "ms",
         queueCapacity,
@@ -197,7 +194,7 @@ public class KeyReporterImpl implements KeyReporter, CadenceTunable {
       // Preserve STOPPED if stop() raced ahead of this failure.
       state.compareAndSet(State.STARTING, State.FAILED);
       log.error(
-        "Failed to start KeyReporterImpl; per-key counts will not be flushed to Worker. " +
+        "Failed to start DefaultKeyReporter; per-key counts will not be flushed to Worker. " +
           "Application continues but Worker hot-key detection will be blind to this instance. " +
           "start() may be retried.",
         t

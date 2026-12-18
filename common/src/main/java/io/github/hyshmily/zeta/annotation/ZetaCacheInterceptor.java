@@ -142,7 +142,11 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
         // was declared further up the chain. Scanning the generated proxy class there would miss the
         // implementation's own annotation and hand the refresh the proxy instead of the body.
         if (Proxy.isProxyClass(proxyClass)) {
-          Class<?> specificView = ProxySupport.mostSpecificInterface(proxyClass.getInterfaces(), declaring);
+          Class<?>[] views = resolver.proxyBusinessViews(proxyClass);
+          Class<?> specificView =
+            views.length == 1 && declaring.isAssignableFrom(views[0])
+              ? views[0]
+              : ProxySupport.mostSpecificInterface(views, declaring);
           Class<?> effectiveView = specificView != null ? specificView : declaring;
           if (!effectiveView.isInstance(target)) {
             CachePlan plan = resolver.lookupPlanForMethod(method, proxyClass);
@@ -746,13 +750,11 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
      * @param current   the plan resolved for the intercepted call
      * @return {@code true} if the receiver is this token's target and the plan matches
      */
-    boolean matches(@Nullable Object candidate, CachePlan current) {
-      if (candidate == null || !sameTarget(candidate)) {
-        return false;
-      }
+    boolean matches(Object candidate, CachePlan current) {
       return (
-        plan == current ||
-        PlanResolver.sameMethod(plan.specific(), current.specific(), AopProxyUtils.ultimateTargetClass(candidate))
+        sameTarget(candidate) &&
+        (plan == current ||
+          PlanResolver.sameMethod(plan.specific(), current.specific(), AopProxyUtils.ultimateTargetClass(candidate)))
       );
     }
 

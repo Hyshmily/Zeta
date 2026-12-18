@@ -146,18 +146,10 @@ public final class HotSnapshotPublisher {
     long fenceVersion = registry.lastDecisionVersion();
     long snapshotId = snapshotIds.incrementAndGet();
 
-    List<HE> entries = registry.hotEntries();
-    if (entries.isEmpty()) {
-      if (!send(target, frame(snapshotId, fenceVersion, 0, true, List.of()))) {
-        log.warn("Aborted HOT snapshot {} at final chunk {}: session outbound queue refused the frame", snapshotId, 0);
-      }
-      return;
-    }
-
-    List<HotSnapshot.Entry> chunk = new ArrayList<>(Math.min(entries.size(), 512));
+    List<HotSnapshot.Entry> chunk = null;
     long chunkBytes = 0L;
     int chunkIndex = 0;
-    for (HE entry : entries) {
+    for (HE entry : registry.hotEntries()) {
       String key = entry.key();
       long version = broadcaster.publishedHotVersion(key, entry.version(), nowMs);
       if (version == 0L) {
@@ -174,7 +166,9 @@ public final class HotSnapshotPublisher {
         );
         continue;
       }
-      if (!chunk.isEmpty() && chunkBytes + cost > chunkBudget) {
+      if (chunk == null) {
+        chunk = new ArrayList<>(64);
+      } else if (!chunk.isEmpty() && chunkBytes + cost > chunkBudget) {
         if (!send(target, frame(snapshotId, fenceVersion, chunkIndex, false, chunk))) {
           log.warn(
             "Aborted HOT snapshot {} at chunk {}: session outbound queue refused the frame",
@@ -190,7 +184,8 @@ public final class HotSnapshotPublisher {
       chunk.add(new HotSnapshot.Entry(key, version));
       chunkBytes += cost;
     }
-    if (!send(target, frame(snapshotId, fenceVersion, chunkIndex, true, chunk))) {
+    List<HotSnapshot.Entry> finalChunk = chunk == null ? List.of() : chunk;
+    if (!send(target, frame(snapshotId, fenceVersion, chunkIndex, true, finalChunk))) {
       log.warn(
         "Aborted HOT snapshot {} at final chunk {}: session outbound queue refused the frame",
         snapshotId,

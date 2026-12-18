@@ -131,7 +131,7 @@ public final class WorkerEpochStore {
           long prev = readEpoch(path);
           // Saturate instead of wrapping: a corrupt Long.MAX_VALUE must not step the epoch back to the
           // wall-clock floor.
-          long next = prev >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(prev + 1L, floor);
+          long next = prev == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(prev + 1L, floor);
           // A failed write falls back from this floor. It must include the value just read, or a
           // restart whose clock stepped backwards could mint an epoch at or below its predecessor.
           floor = next;
@@ -148,7 +148,7 @@ public final class WorkerEpochStore {
 
   /**
    * Reads the previous epoch. Anything other than exactly one long is treated as absent, which
-   * repairs a truncated or legacy file on the next write.
+   * repairs a truncated or corrupt file on the next write.
    *
    * @param path the epoch file
    * @return the stored epoch, or {@code 0} when the file does not hold exactly one long

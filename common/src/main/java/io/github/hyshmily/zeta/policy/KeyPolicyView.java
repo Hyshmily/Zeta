@@ -89,10 +89,8 @@ public record KeyPolicyView(
    * @param policy      the resolved key policy
    * @param warmEnabled whether the global warm switch is on
    * @return the loader-less projection
-   * @throws NullPointerException when {@code policy} is {@code null}
    */
   static KeyPolicyView of(ResolvedKeyPolicy policy, boolean warmEnabled) {
-    Objects.requireNonNull(policy, "policy");
     return new KeyPolicyView(
       policy.ttl(),
       policy.prewarm(),

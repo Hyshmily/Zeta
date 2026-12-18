@@ -882,8 +882,10 @@ public class DecisionDispatcher implements SmartLifecycle {
         // Whenever this lane cannot send the head, settle the terminal in-memory outcomes first. A COOL
         // that yields to a newer HOT must still shed an obsolete or expired head; otherwise it blocks
         // every decision behind it even though it would never take the wire.
-        boolean yieldToHot =
-          lane == coolLane && tokens >= 1.0d && hasNewerHotPending(head) && !head.yielded && (head.yielded = true);
+        boolean yieldToHot = lane == coolLane && tokens >= 1.0d && !head.yielded && hasNewerHotPending(head);
+        if (yieldToHot) {
+          head.yielded = true;
+        }
         if (tokens < 1.0d || yieldToHot) {
           if (!discardHeadIfTerminal(lane, head)) {
             break;
@@ -1083,12 +1085,8 @@ public class DecisionDispatcher implements SmartLifecycle {
 
   private void abort(Pending pending) {
     if (pending.hot) {
-      abort(pending.key, pending.version);
+      rollback.abort(pending.key, pending.version);
     }
-  }
-
-  private void abort(String key, long version) {
-    rollback.abort(key, version);
   }
 
   /**
@@ -1103,7 +1101,7 @@ public class DecisionDispatcher implements SmartLifecycle {
   private void refuse(String key, DecisionKind kind, long version) {
     drop(kind);
     if (kind == DecisionKind.HOT) {
-      abort(key, version);
+      rollback.abort(key, version);
     }
   }
 

@@ -21,8 +21,6 @@ import static org.mockito.Mockito.mock;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.counter.TideSnapshot;
-import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
-import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
@@ -38,7 +36,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * design decisions: reporting integration: the feed-loop interval tuner wired into
- * {@link KeyReporterImpl#publishBatch}. Pins the four behaviors that matter on the
+ * {@link DefaultKeyReporter#publishBatch}. Pins the four behaviors that matter on the
  * real flush path — shadow computes without applying, apply moves the
  * WaveCounter tide base on sparse batches, out-of-band direct reports are never
  * sampled, an empty window is sampled at zero rate, and a no-alive-Worker cycle
@@ -53,7 +51,7 @@ class KeyReporterFeedLoopTest {
   private KeyReporterTest.TestReportPublisher testPublisher;
   private ConsistentHashRing ring;
   private HealthView healthView;
-  private KeyReporterImpl reporter;
+  private DefaultKeyReporter reporter;
   private AccessCounter reporterCounter;
 
   @BeforeEach
@@ -76,12 +74,12 @@ class KeyReporterFeedLoopTest {
     reporterCounter.afterPropertiesSet();
   }
 
-  private KeyReporterImpl newReporter() {
+  private DefaultKeyReporter newReporter() {
     return newReporter(null);
   }
 
-  private KeyReporterImpl newReporter(@Nullable ReportFeedLoop feedLoop) {
-    return new KeyReporterImpl(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, healthView, feedLoop);
+  private DefaultKeyReporter newReporter(@Nullable ReportFeedLoop feedLoop) {
+    return new DefaultKeyReporter(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, healthView, feedLoop);
   }
 
   /** Rebuilds the reporter and its tide around one feed-loop tuner. */
@@ -233,7 +231,7 @@ class KeyReporterFeedLoopTest {
     registerWorker(healthView, "worker-1");
     // A dedicated reporter with no tide loop: publishDirect must not sample even
     // though the shared counter's idle tides do.
-    KeyReporterImpl directOnly = newReporter();
+    DefaultKeyReporter directOnly = newReporter();
     directOnly = newReporter(new ReportFeedLoop(ReportFeedLoop.Mode.ON, 512, 50, 1000, 50));
     directOnly.start();
     try {

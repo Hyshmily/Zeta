@@ -166,12 +166,12 @@ curl -s "$APP/actuator/hotkey" | jq '{
 
 **`local`：上报管线**
 
-| 字段                       | 说明                                                                                                                                                                                                                                            | 关联配置                            |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| `reportQueueDepth`         | 上报分发队列中待发送的批次数；持续攀升说明发送速率落后于产生速率。                                                                                                                                                                              | [§6](CONFIG.zh.md#6-上报节拍与队列) |
-| `reportQueueFullCount`     | 累计未能入队的批次数（含入队超时、队列满、停机撤回或健康检查失败）。                                                                                                                                                                            | [§6](CONFIG.zh.md#6-上报节拍与队列) |
-| `reportPublishFailedCount` | 累计 `ReportSink.publish(...)` 返回 `false` 的批次数（未连接或链路缺失、流控/背压窗口关闭、帧超限，或传输层捕获到的运行时失败），而非 `KeyReporterImpl` 抛出的异常。若队列仍有余量而该值上升，瓶颈通常在传输链路/背压或帧大小限制而非本地队列。 | [§6](CONFIG.zh.md#6-上报节拍与队列) |
-| `reportPendingKeys`        | 暂存在共享访问计数器中、等待下一拍冲刷的 Key 数量。                                                                                                                                                                                             | [§6](CONFIG.zh.md#6-上报节拍与队列) |
+| 字段                       | 说明                                                                                                                                                                                                                                               | 关联配置                            |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| `reportQueueDepth`         | 上报分发队列中待发送的批次数；持续攀升说明发送速率落后于产生速率。                                                                                                                                                                                 | [§6](CONFIG.zh.md#6-上报节拍与队列) |
+| `reportQueueFullCount`     | 累计未能入队的批次数（含入队超时、队列满、停机撤回或健康检查失败）。                                                                                                                                                                               | [§6](CONFIG.zh.md#6-上报节拍与队列) |
+| `reportPublishFailedCount` | 累计 `ReportSink.publish(...)` 返回 `false` 的批次数（未连接或链路缺失、流控/背压窗口关闭、帧超限，或传输层捕获到的运行时失败），而非 `DefaultKeyReporter` 抛出的异常。若队列仍有余量而该值上升，瓶颈通常在传输链路/背压或帧大小限制而非本地队列。 | [§6](CONFIG.zh.md#6-上报节拍与队列) |
+| `reportPendingKeys`        | 暂存在共享访问计数器中、等待下一拍冲刷的 Key 数量。                                                                                                                                                                                                | [§6](CONFIG.zh.md#6-上报节拍与队列) |
 
 **`local`：刷新与时钟偏移**
 
@@ -401,17 +401,17 @@ curl -s "$APP/actuator/prometheus" | grep -E '^(zeta_|cache_)'
 
 ### 5.4 上报与自适应调谐
 
-| 指标名                                    | 类型            | 含义                                                                                                                                                           |
-| ----------------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.reporter.queue.depth`               | Gauge           | 上报分发队列当前待发批次数（未启动时为 `-1`）                                                                                                                  |
-| `zeta.reporter.queue.dropped.total`       | FunctionCounter | 因队满、停机撤回或健康检查失败丢弃的累计批次数                                                                                                                 |
-| `zeta.reporter.publish.failed.total`      | FunctionCounter | 累计 `ReportSink.publish(...)` 返回 `false` 的批次数（未连接或链路缺失、流控/背压窗口关闭、帧超限或传输层捕获的运行时失败），而非 `KeyReporterImpl` 抛出的异常 |
-| `zeta.reporter.queue.expired.dead.total`  | FunctionCounter | 因目标 Worker 宕机而过期的批次数                                                                                                                               |
-| `zeta.reporter.queue.expired.stale.total` | FunctionCounter | 在队列中滞留超过 5 秒而过期的批次数                                                                                                                            |
-| `zeta.reporter.pending.keys`              | Gauge           | 共享访问计数器中缓冲的待上报 Key 数                                                                                                                            |
-| `zeta.reporter.feedloop.interval`         | Gauge           | 自适应调谐基准间隔（ms）；`shadow` 模式下输出建议值（仅 `tuning != off` 时注册）                                                                               |
-| `zeta.reporter.feedloop.score`            | Gauge           | 调谐得分（基点 bp，`10000` 表示正中目标批大小；仅 `tuning != off` 时注册，首次冲刷采样前为 `-1`）                                                              |
-| `zeta.reporter.feedloop.batch`            | Gauge           | 按当前评估间隔投影的单批 Key 数量（仅 `tuning != off` 时注册，首次冲刷采样前为 `-1`）                                                                          |
+| 指标名                                    | 类型            | 含义                                                                                                                                                              |
+| ----------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.reporter.queue.depth`               | Gauge           | 上报分发队列当前待发批次数（未启动时为 `-1`）                                                                                                                     |
+| `zeta.reporter.queue.dropped.total`       | FunctionCounter | 因队满、停机撤回或健康检查失败丢弃的累计批次数                                                                                                                    |
+| `zeta.reporter.publish.failed.total`      | FunctionCounter | 累计 `ReportSink.publish(...)` 返回 `false` 的批次数（未连接或链路缺失、流控/背压窗口关闭、帧超限或传输层捕获的运行时失败），而非 `DefaultKeyReporter` 抛出的异常 |
+| `zeta.reporter.queue.expired.dead.total`  | FunctionCounter | 因目标 Worker 宕机而过期的批次数                                                                                                                                  |
+| `zeta.reporter.queue.expired.stale.total` | FunctionCounter | 在队列中滞留超过 5 秒而过期的批次数                                                                                                                               |
+| `zeta.reporter.pending.keys`              | Gauge           | 共享访问计数器中缓冲的待上报 Key 数                                                                                                                               |
+| `zeta.reporter.feedloop.interval`         | Gauge           | 自适应调谐基准间隔（ms）；`shadow` 模式下输出建议值（仅 `tuning != off` 时注册）                                                                                  |
+| `zeta.reporter.feedloop.score`            | Gauge           | 调谐得分（基点 bp，`10000` 表示正中目标批大小；仅 `tuning != off` 时注册，首次冲刷采样前为 `-1`）                                                                 |
+| `zeta.reporter.feedloop.batch`            | Gauge           | 按当前评估间隔投影的单批 Key 数量（仅 `tuning != off` 时注册，首次冲刷采样前为 `-1`）                                                                             |
 
 ### 5.5 刷新、时钟偏移、多节点同步与决策监听
 

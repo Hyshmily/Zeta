@@ -225,8 +225,6 @@ public class ZetaEndpoint {
     if (accessCounter != null) {
       // Pending keys come from the shared access counter (design decisions: access counting).
       local.put("reportPendingKeys", accessCounter.pendingKeyCount());
-    } else if (hotKeyReporter != null) {
-      local.put("reportPendingKeys", hotKeyReporter.pendingKeyCount());
     }
 
     if (backgroundRefresher != null) {

@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.reporting;
 
 import io.github.hyshmily.zeta.counter.TideSnapshot;
-import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop;
 import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.Map;
@@ -98,16 +97,6 @@ public interface KeyReporter {
    */
   @Nullable
   ReportFeedLoop feedLoop();
-
-  /**
-   * Number of unique keys with pending access counts. The reservoir lives in the shared
-   * access counter, so a reporter that owns none answers {@code 0}.
-   *
-   * @return the pending key count, or {@code 0} when not tracked here
-   */
-  default long pendingKeyCount() {
-    return 0L;
-  }
 
   /**
    * A point-in-time read of the dispatcher's counters.

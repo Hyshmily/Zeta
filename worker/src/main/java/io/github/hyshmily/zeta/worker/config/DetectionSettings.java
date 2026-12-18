@@ -273,10 +273,10 @@ public record DetectionSettings(
     private RuleSet resolveRuleSet(List<WorkerProperties.Rule> configuredRules) {
       HotKeyRule defaultRule = resolveDefaultRule();
       List<HotKeyRule> rules = resolveConfiguredRules(configuredRules);
-      if (defaultRule == null) {
-        return detection.isEnabled() ? null : RuleSet.of(rules, DISABLED_DEFAULT_RULE);
+      if (!errors.isEmpty()) {
+        return null;
       }
-      return RuleSet.of(rules, defaultRule);
+      return RuleSet.of(rules, defaultRule != null ? defaultRule : DISABLED_DEFAULT_RULE);
     }
 
     @Nullable
@@ -419,14 +419,15 @@ public record DetectionSettings(
         return null;
       }
 
-      if (window().toEffectiveQps(hotCount) < 10) {
+      long effectiveHotQps = window().toEffectiveQps(hotCount);
+      if (effectiveHotQps < 10) {
         log.warn(
           "rule '{}' promotes at {} accesses per {}ms window (~{} qps): at that rate a single burst is " +
             "indistinguishable from Poisson noise and the rule will flap near its threshold",
           id,
           hotCount,
           window().windowMs(),
-          hotQps
+          effectiveHotQps
         );
       }
       // Compile here, not in HotKeyRule's constructor: a bad expression is a configuration error that

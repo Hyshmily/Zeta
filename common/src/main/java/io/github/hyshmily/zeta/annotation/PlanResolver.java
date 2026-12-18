@@ -119,6 +119,9 @@ public final class PlanResolver {
    */
   private final Map<Class<?>, PlanTable> classPlans = new ConcurrentHashMap<>();
 
+  /** Cached maximal business interfaces per JDK proxy class, avoiding per-call {@code getInterfaces()} clones. */
+  private final Map<Class<?>, Class<?>[]> proxyViews = new ConcurrentHashMap<>();
+
   private final ParameterNameDiscoverer parameterNameDiscoverer = new DefaultParameterNameDiscoverer();
 
   /**
@@ -200,6 +203,11 @@ public final class PlanResolver {
   @Nullable
   PlanTable cachedTable(Class<?> receiverClass) {
     return classPlans.get(receiverClass);
+  }
+
+  /** Returns the cached maximal business interfaces of a JDK proxy class. */
+  Class<?>[] proxyBusinessViews(Class<?> proxyClass) {
+    return proxyViews.computeIfAbsent(proxyClass, ProxySupport::maximalBusinessInterfaces);
   }
 
   /**
@@ -381,44 +389,15 @@ public final class PlanResolver {
    * exposes sibling business views is scanned as itself.
    */
   private PlanTable scanProxy(Class<?> proxyClass) {
-    List<Class<?>> candidates = new ArrayList<>();
-    for (Class<?> candidate : proxyClass.getInterfaces()) {
-      if (!ProxySupport.isInfrastructure(candidate)) {
-        candidates.add(candidate);
-      }
-    }
-    if (candidates.isEmpty()) {
+    Class<?>[] roots = proxyBusinessViews(proxyClass);
+    if (roots.length == 0) {
       return register(proxyClass, proxyClass, Map.of());
     }
-    List<Class<?>> roots = maximalInterfaces(candidates);
-    if (roots.size() == 1) {
-      Class<?> single = roots.get(0);
+    if (roots.length == 1) {
+      Class<?> single = roots[0];
       return register(proxyClass, single, lookupOrScanPlanTable(single).plans());
     }
-    return scanUnderLock(proxyClass, new LinkedHashSet<>(roots));
-  }
-
-  /**
-   * Filters interfaces to those no other one extends.
-   *
-   * <p>A JDK proxy's business views: a super-interface is reachable from the sub-interface, so it
-   * is not an independent peer for the proxy's scan root.
-   */
-  private static List<Class<?>> maximalInterfaces(List<Class<?>> candidates) {
-    List<Class<?>> maximal = new ArrayList<>(candidates.size());
-    for (Class<?> candidate : candidates) {
-      boolean dominated = false;
-      for (Class<?> other : candidates) {
-        if (other != candidate && candidate.isAssignableFrom(other)) {
-          dominated = true;
-          break;
-        }
-      }
-      if (!dominated) {
-        maximal.add(candidate);
-      }
-    }
-    return maximal;
+    return scanUnderLock(proxyClass, new LinkedHashSet<>(List.of(roots)));
   }
 
   /**
@@ -664,6 +643,9 @@ public final class PlanResolver {
     }
     if (declarations.isEmpty()) {
       return null;
+    }
+    if (declarations.size() == 1) {
+      return declarations.get(0);
     }
 
     // One verb family per logical method. A read cannot be combined with a write or a removal, and
@@ -1547,17 +1529,8 @@ public final class PlanResolver {
             " declares a hardTtl/softTtl expression that depends on invocation state; a read-entry lifetime must be static (a literal, duration, placeholder, or context-free expression) — write the entry through @ZetaPut for a per-invocation TTL"
         );
       }
-      long hardTtlMs;
-      long softTtlMs;
-      try {
-        hardTtlMs = ttls.hard().evaluate(null);
-        softTtlMs = ttls.soft().evaluate(null);
-      } catch (RuntimeException failure) {
-        throw new IllegalStateException(
-          "@ZetaCached on " + specific + " has a hardTtl/softTtl expression that cannot be evaluated at startup",
-          failure
-        );
-      }
+      long hardTtlMs = ttls.hard().evaluateStatic();
+      long softTtlMs = ttls.soft().evaluateStatic();
       CachePlan.Read plan = CachePlan.Read.of(
         specific,
         bindings,
@@ -1645,6 +1618,17 @@ public final class PlanResolver {
               ") that a key cannot reproduce; bind the loader with a ZetaWarmConfigurer instead"
           );
         }
+        if (plan.key().isConstant()) {
+          throw new IllegalStateException(
+            "@ZetaCached(warmPattern = \"" +
+              warmPattern +
+              "\") on " +
+              specific +
+              " must build its key as \"" +
+              pattern.literal() +
+              "\" followed by only the argument; a constant key could not rebuild the argument. Bind the loader with a ZetaWarmConfigurer instead"
+          );
+        }
         for (Object probe : probes) {
           requireInvertibleKey(plan, pattern, argumentType, new Object[] { probe }, warmPattern);
         }
@@ -1675,17 +1659,6 @@ public final class PlanResolver {
       Object[] probeArgs,
       String warmPattern
     ) {
-      if (pattern.prefix() && plan.key().isConstant()) {
-        throw new IllegalStateException(
-          "@ZetaCached(warmPattern = \"" +
-            warmPattern +
-            "\") on " +
-            specific +
-            " must build its key as \"" +
-            pattern.literal() +
-            "\" followed by only the argument; a constant key could not rebuild the argument. Bind the loader with a ZetaWarmConfigurer instead"
-        );
-      }
       String probeKey;
       try {
         ZetaEvaluationContext context = plan.key().needsContext()

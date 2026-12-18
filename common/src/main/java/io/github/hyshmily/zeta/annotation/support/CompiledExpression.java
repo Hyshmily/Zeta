@@ -17,10 +17,8 @@ package io.github.hyshmily.zeta.annotation.support;
 
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
-import java.util.Collection;
 import java.util.Map;
 import java.util.Objects;
-import lombok.Getter;
 import org.jspecify.annotations.Nullable;
 import org.springframework.core.convert.TypeDescriptor;
 import org.springframework.expression.EvaluationContext;
@@ -56,46 +54,20 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
 @Internal
 public final class CompiledExpression {
 
+  private static final int PURE_CONSTANT = 1;
+  private static final int REFERENCES_ROOT = 1 << 1;
+  private static final int REFERENCES_BEAN = 1 << 2;
+  private static final int REFERENCES_RESULT = 1 << 3;
+  private static final int REFERENCES_INVOCATION_CONTEXT = 1 << 4;
+
   private static final TypeDescriptor BOOLEAN_TYPE = TypeDescriptor.valueOf(Boolean.class);
 
   /** The shared absent expression marker. */
-  public static final CompiledExpression ABSENT = new CompiledExpression(
-    null,
-    false,
-    false,
-    false,
-    false,
-    null,
-    null,
-    false,
-    null,
-    null
-  );
+  public static final CompiledExpression ABSENT = new CompiledExpression(0, null, null, null, null);
 
+  private final byte flags;
   private final @Nullable String raw;
-
-  /**
-   * Whether the AST is free of every node that can only be evaluated at runtime.
-   *
-   * -- GETTER --
-   * Returns whether this expression is present and evaluates from literals and operators alone.
-   *
-   * <p>A pure constant reads no variable, bean, type, constructor, function, property, method or
-   * collection element of the invocation, so resolution can evaluate it once and store the result.
-   *
-   * @return {@code true} if the expression can be evaluated at resolution time
-   */
-  @Getter
-  private final boolean pureConstant;
-
-  /** Whether the AST reaches {@code #root}/{@code #this} explicitly or through an implicit member access. */
-  private final boolean referencesRoot;
-
-  private final boolean referencesBean;
-  private final boolean referencesResult;
   private final @Nullable Expression expression;
-  private final @Nullable String singleVariable;
-  private final boolean referencesInvocationContext;
 
   /** The read-only context of the owning resolver, used when a phase passes none. */
   private final @Nullable EvaluationContext emptyContext;
@@ -108,25 +80,15 @@ public final class CompiledExpression {
 
   /** Creates a compiled expression instance with precomputed static analysis facts. */
   private CompiledExpression(
+    int flags,
     @Nullable String raw,
-    boolean pureConstant,
-    boolean referencesRoot,
-    boolean referencesBean,
-    boolean referencesResult,
     @Nullable Expression expression,
-    @Nullable String singleVariable,
-    boolean referencesInvocationContext,
     @Nullable EvaluationContext emptyContext,
     @Nullable DirectPredicate directPredicate
   ) {
+    this.flags = (byte) flags;
     this.raw = raw;
-    this.pureConstant = pureConstant;
-    this.referencesRoot = referencesRoot;
-    this.referencesBean = referencesBean;
-    this.referencesResult = referencesResult;
     this.expression = expression;
-    this.singleVariable = singleVariable;
-    this.referencesInvocationContext = referencesInvocationContext;
     this.emptyContext = emptyContext;
     this.directPredicate = directPredicate;
   }
@@ -165,29 +127,22 @@ public final class CompiledExpression {
       AstInspector inspector = new AstInspector(text, role, method, resultAllowed, bindings);
       inspector.inspect(root, false, false);
       inspector.validate();
-      String singleVariable = root instanceof VariableReference ref ? variableName(ref) : null;
-      boolean pure =
-        !inspector.referencesResult && !inspector.referencesInvocationContext && !inspector.referencesRuntimeCall;
+      int flags = inspector.flags();
       DirectPredicate predicate =
-        !guard || inspector.referencesResult || inspector.referencesRoot
+        !guard || (flags & (REFERENCES_RESULT | REFERENCES_ROOT)) != 0
           ? null
           : extractPredicate(root, method, true, bindings);
-      return new CompiledExpression(
-        text,
-        pure,
-        inspector.referencesRoot,
-        inspector.referencesBean,
-        inspector.referencesResult,
-        expression,
-        singleVariable,
-        inspector.referencesInvocationContext,
-        emptyContext,
-        predicate
-      );
+      return new CompiledExpression(flags, text, expression, emptyContext, predicate);
     }
 
     // Non-SpelExpression fallback: conservatively assume invocation context is required.
-    return new CompiledExpression(text, false, true, false, false, expression, null, true, emptyContext, null);
+    return new CompiledExpression(
+      REFERENCES_ROOT | REFERENCES_INVOCATION_CONTEXT,
+      text,
+      expression,
+      emptyContext,
+      null
+    );
   }
 
   /**
@@ -209,13 +164,25 @@ public final class CompiledExpression {
   }
 
   /**
+   * Returns whether this expression is present and evaluates from literals and operators alone.
+   *
+   * <p>A pure constant reads no variable, bean, type, constructor, function, property, method or
+   * collection element of the invocation, so resolution can evaluate it once and store the result.
+   *
+   * @return {@code true} if the expression can be evaluated at resolution time
+   */
+  public boolean isPureConstant() {
+    return (flags & PURE_CONSTANT) != 0;
+  }
+
+  /**
    * Returns whether evaluating this expression requires a per-invocation {@link EvaluationContext}.
    *
    * @return {@code true} if the expression is present and depends on {@code #result} or invocation
    *         state
    */
   public boolean needsContext() {
-    return expression != null && (referencesResult || referencesInvocationContext);
+    return (flags & (REFERENCES_RESULT | REFERENCES_INVOCATION_CONTEXT)) != 0;
   }
 
   /**
@@ -238,7 +205,7 @@ public final class CompiledExpression {
    * @return {@code true} if a {@link BeanReference} appears in the AST
    */
   public boolean referencesBean() {
-    return referencesBean;
+    return (flags & REFERENCES_BEAN) != 0;
   }
 
   /**
@@ -247,7 +214,7 @@ public final class CompiledExpression {
    * @return {@code true} if {@code #result} appears in the AST
    */
   public boolean referencesResult() {
-    return referencesResult;
+    return (flags & REFERENCES_RESULT) != 0;
   }
 
   /**
@@ -258,7 +225,7 @@ public final class CompiledExpression {
    * @return {@code true} if non-result invocation context is referenced
    */
   public boolean referencesInvocationContext() {
-    return referencesInvocationContext;
+    return (flags & REFERENCES_INVOCATION_CONTEXT) != 0;
   }
 
   /**
@@ -270,7 +237,7 @@ public final class CompiledExpression {
    * @return {@code true} if the expression reads the invocation root
    */
   public boolean referencesRoot() {
-    return referencesRoot;
+    return (flags & REFERENCES_ROOT) != 0;
   }
 
   /**
@@ -284,10 +251,10 @@ public final class CompiledExpression {
   public int directArgumentSlot(Method method, ParameterBindings bindings) {
     // A reserved name resolves to the bound root or result, never to a parameter of the same name,
     // so it must never take the direct-slot path: that path reads the argument before the body runs.
-    if (referencesResult() || referencesRoot() || singleVariable == null) {
+    if (referencesResult() || referencesRoot() || !(expression instanceof SpelExpression spel)) {
       return -1;
     }
-    return nonVarargsSlot(method, bindings, singleVariable);
+    return spel.getAST() instanceof VariableReference ref ? nonVarargsSlot(method, bindings, variableName(ref)) : -1;
   }
 
   /** A string-literal prefix concatenated with one non-varargs scalar parameter slot. */
@@ -317,9 +284,9 @@ public final class CompiledExpression {
     Class<?> type = method.getParameterTypes()[slot];
     if (
       type.isArray() ||
-      Collection.class.isAssignableFrom(type) ||
+      Iterable.class.isAssignableFrom(type) ||
       Map.class.isAssignableFrom(type) ||
-      type == Object.class
+      ParameterBindings.isArraySupertype(type)
     ) {
       return null;
     }
@@ -606,6 +573,26 @@ public final class CompiledExpression {
       if (unresolvedVariable != null) {
         throw unknownVariable(unresolvedVariable);
       }
+    }
+
+    private int flags() {
+      int mask = 0;
+      if (!referencesResult && !referencesInvocationContext && !referencesRuntimeCall) {
+        mask |= PURE_CONSTANT;
+      }
+      if (referencesRoot) {
+        mask |= REFERENCES_ROOT;
+      }
+      if (referencesBean) {
+        mask |= REFERENCES_BEAN;
+      }
+      if (referencesResult) {
+        mask |= REFERENCES_RESULT;
+      }
+      if (referencesInvocationContext) {
+        mask |= REFERENCES_INVOCATION_CONTEXT;
+      }
+      return mask;
     }
 
     /**

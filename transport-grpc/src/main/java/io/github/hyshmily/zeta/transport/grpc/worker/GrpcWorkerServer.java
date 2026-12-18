@@ -109,6 +109,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
    */
   private static final int UPLINK_REFILL = 2;
 
+  private static final Status SHUTTING_DOWN = Status.UNAVAILABLE.withDescription("worker is shutting down");
+
   /** One handler per plane tag, indexed by the tag itself; registered before {@link #start()}. */
   @SuppressWarnings("unchecked")
   private final Consumer<WireFrame>[] handlers = new Consumer[WireFrame.TAG_COUNT];
@@ -141,10 +143,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
   /** Set by {@link #close()} before tearing down the server so {@link #start()} refuses a closed endpoint. */
   @GuardedBy("lifecycleLock")
   private boolean closed;
-
-  /** Set when the first {@link #start()} begins: handlers and session hooks must be registered before it. */
-  @GuardedBy("lifecycleLock")
-  private boolean started;
 
   /** Set by {@link #stopAccepting()} so a later {@link #start()} cannot re-open the admission gate. */
   @GuardedBy("lifecycleLock")
@@ -182,8 +180,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * @param tuning  the resolved stream tuning
    * @param appName the tenant this Worker serves; never blank
    */
-  // server / callExecutor are created by start(); this constructor only captures the configuration.
-  @SuppressWarnings("NullAway.Init")
   public GrpcWorkerServer(int port, TransportTuning tuning, String appName) {
     this.port = port;
     this.tuning = tuning;
@@ -202,7 +198,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
     Objects.requireNonNull(tag, "tag must not be null");
     Objects.requireNonNull(handler, "handler must not be null");
     synchronized (lifecycleLock) {
-      if (started || closed) {
+      if (server != null || closed) {
         throw new IllegalStateException("register plane handlers before start()");
       }
       if (handlers[tag.code()] != null) {
@@ -233,7 +229,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
     @Nullable Consumer<FrameSender> hook
   ) {
     synchronized (lifecycleLock) {
-      if (started || closed) {
+      if (server != null || closed) {
         throw new IllegalStateException("register session hooks before start()");
       }
       this.greeting = greeting;
@@ -256,7 +252,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
       if (server != null) {
         return;
       }
-      started = true;
       // gRPC's default application executor is one shared unbounded cached pool for every channel
       // and server in the JVM. Under a report burst that pool grows a thread per concurrent
       // callback; a Worker with hundreds of App sessions would pay the context switches, not the
@@ -271,14 +266,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
         new ZetaThreadFactory("zeta-grpc-drain")
       );
 
-      Server started;
+      Server bound;
       // Published before the server can dispatch a callback: close() releases exactly what these
       // fields name, so a callback must never observe a started server with no executor.
       callExecutor = calls;
       drainExecutor = drains;
       accepting = !acceptStopped;
       try {
-        started = NettyServerBuilder.forPort(port)
+        bound = NettyServerBuilder.forPort(port)
           .executor(calls)
           .maxInboundMessageSize(tuning.maxInboundMessageBytes())
           .flowControlWindow(tuning.flowControlWindowBytes())
@@ -297,12 +292,11 @@ public final class GrpcWorkerServer implements AutoCloseable {
         callExecutor = null;
         drainExecutor = null;
         accepting = false;
-        this.started = false;
         throw e;
       }
 
-      server = started;
-      boundPort = started.getPort();
+      server = bound;
+      boundPort = bound.getPort();
       log.info("Worker stream endpoint listening on {}", boundPort);
     }
   }
@@ -445,9 +439,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
       live = List.copyOf(uplinks);
       uplinks.clear();
     }
-    Status status = Status.UNAVAILABLE.withDescription("worker is shutting down");
     for (UplinkCall handle : live) {
-      handle.fail(status);
+      handle.fail(SHUTTING_DOWN);
     }
   }
 
@@ -502,7 +495,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
     if (!admitted) {
       // Refused before any inbound frame is granted: no prefetch, no registration, and a peer that
       // learns the Worker is going away instead of streaming into a half that is never read.
-      call.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
+      call.onError(SHUTTING_DOWN.asRuntimeException());
       return IgnoredUplink.INSTANCE;
     }
 
@@ -579,12 +572,12 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   private void downlink(TransportMethods.Empty ignored, StreamObserver<WireFrame> responseObserver) {
-    ExecutorService drainExecutor = this.drainExecutor;
-    if (drainExecutor == null || !accepting) {
+    ExecutorService drains = this.drainExecutor;
+    if (drains == null || !accepting) {
       // The server was closed (or is closing) while this stream was being established: there is no
       // executor left to drain a backlog, and a session nobody can drain would hold a stream open
       // forever.
-      responseObserver.onError(Status.UNAVAILABLE.withDescription("worker is shutting down").asRuntimeException());
+      responseObserver.onError(SHUTTING_DOWN.asRuntimeException());
       return;
     }
 
@@ -597,7 +590,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       greetingSource == null ? null : greetingSource.get(),
       tuning.outboundCapacity(),
       tuning.outboundQueueBytes(),
-      drainExecutor
+      drains
     );
 
     if (session.isClosed()) {

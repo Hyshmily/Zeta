@@ -69,6 +69,9 @@ public final class GrpcTransport implements AutoCloseable {
   /** Reconnect delay ceiling; a Worker that stays down is retried at this cadence. */
   private static final long MAX_BACKOFF_MS = 10_000L;
 
+  /** Exponent cap for {@link #INITIAL_BACKOFF_MS}; 250 ms << 8 already exceeds {@link #MAX_BACKOFF_MS}. */
+  private static final int MAX_BACKOFF_SHIFT = 8;
+
   /** How long {@link #close()} waits for the channel to release its threads. */
   static final long SHUTDOWN_GRACE_SECONDS = 3L;
 
@@ -230,66 +233,10 @@ public final class GrpcTransport implements AutoCloseable {
       newUplinkCall = channel.newCall(TransportMethods.UPLINK, CallOptions.DEFAULT);
       ClientCallStreamObserver<WireFrame> stream = (ClientCallStreamObserver<
         WireFrame
-      >) ClientCalls.asyncClientStreamingCall(
-        newUplinkCall,
-        new StreamObserver<>() {
-          @Override
-          public void onNext(TransportMethods.Ack ack) {
-            log.debug("Uplink acknowledged {} frames", ack.accepted());
-          }
-
-          @Override
-          public void onError(Throwable t) {
-            logStreamClosed("Uplink", t);
-            onStreamClosed(current);
-          }
-
-          @Override
-          public void onCompleted() {
-            onStreamClosed(current);
-          }
-        }
-      );
+      >) ClientCalls.asyncClientStreamingCall(newUplinkCall, uplinkObserver(current));
 
       newDownlinkCall = channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT);
-      ClientCalls.asyncServerStreamingCall(
-        newDownlinkCall,
-        TransportMethods.Empty.INSTANCE,
-        new StreamObserver<>() {
-          @Override
-          public void onNext(WireFrame frame) {
-            // A frame from a superseded attempt must not reach the listener after a reopen: it
-            // belongs to a stream the transport already replaced.
-            if (closed || current != generation) {
-              return;
-            }
-            // Only a delivered frame proves the Worker is reachable; a connect attempt that has not
-            // failed yet must not reset the backoff that the previous failures earned. Every frame
-            // takes this path while the counter is zero for the whole steady state, so the read
-            // decides whether a store is needed at all: an unconditional one would invalidate the
-            // line for every reader on each frame.
-            if (attempt.get() != 0) {
-              attempt.set(0);
-            }
-            try {
-              listener.accept(frame);
-            } catch (RuntimeException e) {
-              log.warn("Downlink listener failed for frame tag {}", frame.tag(), e);
-            }
-          }
-
-          @Override
-          public void onError(Throwable t) {
-            logStreamClosed("Downlink", t);
-            onStreamClosed(current);
-          }
-
-          @Override
-          public void onCompleted() {
-            onStreamClosed(current);
-          }
-        }
-      );
+      ClientCalls.asyncServerStreamingCall(newDownlinkCall, TransportMethods.Empty.INSTANCE, downlinkObserver(current));
 
       synchronized (uplinkLock) {
         if (!closed && current == generation) {
@@ -428,8 +375,8 @@ public final class GrpcTransport implements AutoCloseable {
   void beginClose() {
     ScheduledFuture<?> pendingReconnect;
     ClientCallStreamObserver<WireFrame> stream;
-    ClientCall<WireFrame, TransportMethods.Ack> uplinkCall;
-    ClientCall<TransportMethods.Empty, WireFrame> downlink;
+    ClientCall<WireFrame, TransportMethods.Ack> uplinkToCancel;
+    ClientCall<TransportMethods.Empty, WireFrame> downlinkToCancel;
     synchronized (uplinkLock) {
       if (closed) {
         return;
@@ -440,9 +387,9 @@ public final class GrpcTransport implements AutoCloseable {
       reconnectFuture = null;
       stream = uplink;
       uplink = null;
-      uplinkCall = this.uplinkCall;
-      downlink = downlinkCall;
-      this.uplinkCall = null;
+      uplinkToCancel = uplinkCall;
+      downlinkToCancel = downlinkCall;
+      uplinkCall = null;
       downlinkCall = null;
     }
     if (pendingReconnect != null) {
@@ -452,7 +399,7 @@ public final class GrpcTransport implements AutoCloseable {
       reconnector.shutdownNow();
     }
 
-    cancelQuietly(downlink);
+    cancelQuietly(downlinkToCancel);
     if (stream != null && isChannelReady()) {
       try {
         stream.onCompleted();
@@ -460,7 +407,7 @@ public final class GrpcTransport implements AutoCloseable {
         log.debug("Uplink already closed", e);
       }
     } else {
-      cancelQuietly(uplinkCall);
+      cancelQuietly(uplinkToCancel);
     }
     if (channel instanceof ManagedChannel managed) {
       managed.shutdown();
@@ -526,7 +473,7 @@ public final class GrpcTransport implements AutoCloseable {
       return;
     }
     AtomicBoolean executed = new AtomicBoolean();
-    long delay = backoff(attempt.getAndIncrement());
+    long delay = backoff(attempt.getAndUpdate(a -> Math.min(a + 1, MAX_BACKOFF_SHIFT)));
     try {
       ScheduledFuture<?> future = reconnector.schedule(
         () -> {
@@ -583,8 +530,65 @@ public final class GrpcTransport implements AutoCloseable {
     }
   }
 
+  private StreamObserver<TransportMethods.Ack> uplinkObserver(int current) {
+    return new StreamObserver<>() {
+      @Override
+      public void onNext(TransportMethods.Ack ack) {
+        log.debug("Uplink acknowledged {} frames", ack.accepted());
+      }
+
+      @Override
+      public void onError(Throwable t) {
+        logStreamClosed("Uplink", t);
+        onStreamClosed(current);
+      }
+
+      @Override
+      public void onCompleted() {
+        onStreamClosed(current);
+      }
+    };
+  }
+
+  private StreamObserver<WireFrame> downlinkObserver(int current) {
+    return new StreamObserver<>() {
+      @Override
+      public void onNext(WireFrame frame) {
+        // A frame from a superseded attempt must not reach the listener after a reopen: it
+        // belongs to a stream the transport already replaced.
+        if (closed || current != generation) {
+          return;
+        }
+        // Only a delivered frame proves the Worker is reachable; a connect attempt that has not
+        // failed yet must not reset the backoff that the previous failures earned. Every frame
+        // takes this path while the counter is zero for the whole steady state, so the read
+        // decides whether a store is needed at all: an unconditional one would invalidate the
+        // line for every reader on each frame.
+        if (attempt.get() != 0) {
+          attempt.set(0);
+        }
+        try {
+          listener.accept(frame);
+        } catch (RuntimeException e) {
+          log.warn("Downlink listener failed for frame tag {}", frame.tag(), e);
+        }
+      }
+
+      @Override
+      public void onError(Throwable t) {
+        logStreamClosed("Downlink", t);
+        onStreamClosed(current);
+      }
+
+      @Override
+      public void onCompleted() {
+        onStreamClosed(current);
+      }
+    };
+  }
+
   private static long backoff(int attempt) {
-    long base = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS << Math.min(attempt, 8));
+    long base = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS << attempt);
     return Math.min(MAX_BACKOFF_MS, base + ThreadLocalRandom.current().nextLong(base / 2 + 1));
   }
 

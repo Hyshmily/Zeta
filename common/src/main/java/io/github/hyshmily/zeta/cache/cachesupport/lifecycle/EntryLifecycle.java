@@ -376,14 +376,13 @@ public class EntryLifecycle {
    */
   public CacheEntry writeValue(Object value, long version, long hardTtlMs, long softTtlMs) {
     long now = TimeSource.monotonicMillis();
-    long normalizedSoft = softTtlMs == Long.MAX_VALUE ? 0L : softTtlMs;
     return CacheEntry.create(
       value,
       version,
       hardTtlMs,
       ttlPolicy.hardExpireAt(hardTtlMs, now),
-      normalizedSoft,
-      ttlPolicy.softExpireAt(normalizedSoft, now)
+      softTtlMs,
+      ttlPolicy.softExpireAt(softTtlMs, now)
     );
   }
 

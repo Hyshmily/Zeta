@@ -292,7 +292,13 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           if (!limiter.tryAcquire()) {
             outcomes.put(key, LIMITER_SKIPPED);
             while (it.hasNext()) {
-              outcomes.put(it.next(), LIMITER_SKIPPED);
+              String remaining = it.next();
+              RefreshTicket existing = refreshes.get(remaining);
+              if (existing != null) {
+                outcomes.put(remaining, existing.upgradeToHard());
+              } else {
+                outcomes.put(remaining, liveSnapshot(remaining) == null ? ABSENT_SKIPPED : LIMITER_SKIPPED);
+              }
             }
             return;
           }

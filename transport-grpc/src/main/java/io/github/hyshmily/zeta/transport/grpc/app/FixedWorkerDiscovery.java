@@ -89,7 +89,7 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
     String host = trimmed.substring(0, colon);
     if (host.startsWith("[") && host.endsWith("]")) {
       host = host.substring(1, host.length() - 1);
-    } else if (host.startsWith("[") || host.indexOf(':') >= 0) {
+    } else if (host.startsWith("[") || host.endsWith("]") || host.indexOf(':') >= 0) {
       throw new IllegalArgumentException("Worker IPv6 address must be bracketed as [host]:port, got: " + address);
     }
     if (host.isEmpty()) {

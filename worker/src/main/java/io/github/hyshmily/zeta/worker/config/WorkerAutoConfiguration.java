@@ -377,37 +377,15 @@ public class WorkerAutoConfiguration {
     );
   }
 
-  /**
-   * The repair task: reclaim idle windows, then re-link overdue cool-downs.
-   *
-   * @param pipeline the detection pipeline
-   * @return the task
-   */
-  @Bean
-  @ConditionalOnMissingBean
-  public SweepTask sweepTask(DetectionPipeline pipeline) {
-    return new SweepTask(pipeline);
-  }
-
-  /** Scheduled housekeeping; the schedule lives in {@link #workerScheduling}. */
-  public static final class SweepTask {
-
-    private final DetectionPipeline pipeline;
-
-    SweepTask(DetectionPipeline pipeline) {
-      this.pipeline = pipeline;
-    }
-
-    /** Runs one sweep and logs the number of overdue checks it re-linked. */
-    public void sweep() {
-      try {
-        int repaired = pipeline.sweep();
-        if (repaired > 0) {
-          log.debug("Detection sweep re-linked {} overdue cool-down check(s)", repaired);
-        }
-      } catch (Exception e) {
-        log.error("Scheduled detection sweep failed", e);
+  /** Runs one housekeeping sweep and logs the number of overdue checks it re-linked. */
+  private static void runSweep(DetectionPipeline pipeline) {
+    try {
+      int repaired = pipeline.sweep();
+      if (repaired > 0) {
+        log.debug("Detection sweep re-linked {} overdue cool-down check(s)", repaired);
       }
+    } catch (Exception e) {
+      log.error("Scheduled detection sweep failed", e);
     }
   }
 
@@ -459,17 +437,17 @@ public class WorkerAutoConfiguration {
    * <p>Two tasks: the repair sweep on the data plane (long, in-memory walks) and the heartbeat
    * on the control plane.
    *
-   * @param sweepTask         the window-reclamation and timer-repair sweep
-   * @param heartbeatProducer the structured heartbeat sender
-   * @param settings          the resolved detection settings (sweep cadence)
-   * @param controlScheduler  the control-plane scheduler
+   * @param pipeline           the detection pipeline owning window reclamation and timer repair
+   * @param heartbeatProducer  the structured heartbeat sender
+   * @param settings           the resolved detection settings (sweep cadence)
+   * @param controlScheduler   the control-plane scheduler
    * @param dataPlaneScheduler the scheduler for the repair sweep
    * @return the lifecycle that owns every schedule
    */
   @Bean
   @ConditionalOnMissingBean
   public WorkerScheduling workerScheduling(
-    SweepTask sweepTask,
+    DetectionPipeline pipeline,
     WorkerHeartbeatProducer heartbeatProducer,
     DetectionSettings settings,
     @Qualifier("workerControlScheduler") ScheduledExecutorService controlScheduler,
@@ -480,7 +458,7 @@ public class WorkerAutoConfiguration {
     return new WorkerScheduling(
       List.of(
         // first sweep one full interval after startup, never during it
-        new WorkerScheduling.Task(dataPlaneScheduler, sweepTask::sweep, sweepInterval, sweepInterval, false),
+        new WorkerScheduling.Task(dataPlaneScheduler, () -> runSweep(pipeline), sweepInterval, sweepInterval, false),
         // First heartbeat immediately: the periodic grid is anchored at startup and a session already
         // connected hears this incarnation at once. A session that connects later learns it from the
         // heartbeat onSessionOpened sends, not from this tick. Fixed rate keeps a slow send from
@@ -504,8 +482,8 @@ public class WorkerAutoConfiguration {
      *
      * @param scheduler      the pool the task runs on
      * @param body           the work
-     * @param initialDelayMs delay before the first run; {@code periodMs <= 0} makes it one-shot
-     * @param periodMs       period between runs, {@code <= 0} for a one-shot task
+     * @param initialDelayMs delay before the first run
+     * @param periodMs       positive period between runs
      * @param fixedRate      {@code true} schedules from the previous start (no drift from the run
      *                       time); {@code false} waits the period after the previous completion
      */
@@ -555,19 +533,12 @@ public class WorkerAutoConfiguration {
       }
     }
 
-    /** Schedules one task with its cadence; {@code periodMs <= 0} means one-shot. */
+    /** Schedules one periodic task with its cadence. */
     private static ScheduledFuture<?> schedule(Task task) {
       ScheduledExecutorService scheduler = task.scheduler();
-      return task.periodMs() <= 0
-        ? scheduler.schedule(task.body(), task.initialDelayMs(), TimeUnit.MILLISECONDS)
-        : task.fixedRate()
-          ? scheduler.scheduleAtFixedRate(task.body(), task.initialDelayMs(), task.periodMs(), TimeUnit.MILLISECONDS)
-          : scheduler.scheduleWithFixedDelay(
-              task.body(),
-              task.initialDelayMs(),
-              task.periodMs(),
-              TimeUnit.MILLISECONDS
-            );
+      return task.fixedRate()
+        ? scheduler.scheduleAtFixedRate(task.body(), task.initialDelayMs(), task.periodMs(), TimeUnit.MILLISECONDS)
+        : scheduler.scheduleWithFixedDelay(task.body(), task.initialDelayMs(), task.periodMs(), TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -824,11 +795,13 @@ public class WorkerAutoConfiguration {
     ) {
       return new SmartLifecycle() {
         private volatile boolean running;
+
         /** The endpoint accepts handler registration only once, before its first start. */
+        @GuardedBy("this")
         private boolean registered;
 
         @Override
-        public void start() {
+        public synchronized void start() {
           if (running) {
             return;
           }
@@ -870,7 +843,7 @@ public class WorkerAutoConfiguration {
         }
 
         @Override
-        public void stop() {
+        public synchronized void stop() {
           running = false;
           // Close the port only: the live downlinks must stay writable until the dispatcher's final
           // drain has run. The server bean's destroy method completes them.

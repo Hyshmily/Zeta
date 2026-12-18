@@ -202,7 +202,7 @@ public final class HeatDirectory {
         if (existing != null) {
           // A same-incarnation resident shares the incoming liveness verdict above, keeping the
           // resident's stamp intact across heartbeat-boundary transitions (matching revoke()).
-          boolean sameOwner = sameIncarnation(existing.stamp(), incoming);
+          boolean sameOwner = existing.stamp().sameIncarnationAs(incoming);
           boolean aliveHot = existing.hot() && (sameOwner || isIncarnationAlive(existing.stamp()));
           DecisionStamp resident = existing.cool() || aliveHot ? existing.stamp() : null;
           if (VersionGuard.shouldSkipForWorker(resident, incoming)) {
@@ -260,7 +260,7 @@ public final class HeatDirectory {
       .asMap()
       .compute(key, (k, existing) -> {
         boolean incomingAlive = isIncarnationAlive(incoming);
-        boolean sameOwner = existing != null && sameIncarnation(existing.stamp(), incoming);
+        boolean sameOwner = existing != null && existing.stamp().sameIncarnationAs(incoming);
         // A resident of the same incarnation shares the probe above: asking twice could split the
         // verdict (alive for the COOL, dead for the lease) and pick INCARNATION_DEAD for a pair
         // that is in fact one live incarnation cooling its own grant.
@@ -465,18 +465,14 @@ public final class HeatDirectory {
     if (trackedEpochs.isEmpty()) {
       return;
     }
-    long now = TimeSource.monotonicMillis();
-    boolean allCurrent = true;
-    for (Map.Entry<String, TrackedWorker> tracked : trackedEpochs.entrySet()) {
-      if (!isCurrentIncarnation(tracked.getKey(), tracked.getValue().minEpoch, now)) {
-        allCurrent = false;
-        break;
-      }
-    }
-    if (allCurrent) {
+    if (allTrackedIncarnationsCurrent(TimeSource.monotonicMillis())) {
       return;
     }
     synchronized (cleanUpLock) {
+      long now = TimeSource.monotonicMillis();
+      if (allTrackedIncarnationsCurrent(now)) {
+        return;
+      }
       List<String> trackedWorkers = new ArrayList<>(trackedEpochs.size());
       for (String workerId : trackedEpochs.keySet()) {
         trackedEpochs.computeIfPresent(workerId, (id, worker) -> {
@@ -546,6 +542,15 @@ public final class HeatDirectory {
    * Whether the named incarnation is still the Worker's current one as of {@code now}. Without a
    * health view nothing can refute an incarnation, so every lease is current.
    */
+  private boolean allTrackedIncarnationsCurrent(long now) {
+    for (Map.Entry<String, TrackedWorker> tracked : trackedEpochs.entrySet()) {
+      if (!isCurrentIncarnation(tracked.getKey(), tracked.getValue().minEpoch, now)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private boolean isCurrentIncarnation(String workerId, long epoch, long now) {
     HealthView view = healthView;
     return view == null || view.isCurrentIncarnation(workerId, epoch, now);
@@ -594,11 +599,6 @@ public final class HeatDirectory {
     }
     DecisionStamp stamp = lease.stamp();
     return stamp.epoch() == epoch && stamp.version() <= fenceVersion && workerId.equals(stamp.nodeId());
-  }
-
-  /** Whether two stamps name the same Worker incarnation. */
-  private static boolean sameIncarnation(DecisionStamp first, DecisionStamp second) {
-    return first.sameIncarnationAs(second);
   }
 
   /**

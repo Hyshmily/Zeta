@@ -29,9 +29,9 @@ import io.github.hyshmily.zeta.heat.HotKeyContextFactory;
 import io.github.hyshmily.zeta.heat.HotKeyHandler;
 import io.github.hyshmily.zeta.heat.HotKeyListener;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.reporting.DefaultKeyReporter;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
-import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
-import io.github.hyshmily.zeta.reporting.impl.ReportFeedLoop;
+import io.github.hyshmily.zeta.reporting.ReportFeedLoop;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
@@ -159,7 +159,7 @@ public class ZetaClusterAutoConfiguration {
               properties.getReportIntervalMaxMs(),
               properties.getReportIntervalMs()
             );
-      return new KeyReporterImpl(
+      return new DefaultKeyReporter(
         reportSink,
         appProperties.getAppName(),
         properties.getQueueCapacity(),

@@ -130,6 +130,37 @@ final class ProxySupport {
   }
 
   /**
+   * Returns the maximal non-infrastructure interfaces exposed by a proxy class — those no other
+   * exposed business interface extends.
+   */
+  static Class<?>[] maximalBusinessInterfaces(Class<?> proxyClass) {
+    Class<?>[] all = proxyClass.getInterfaces();
+    List<Class<?>> candidates = new ArrayList<>(all.length);
+    for (Class<?> candidate : all) {
+      if (!isInfrastructure(candidate)) {
+        candidates.add(candidate);
+      }
+    }
+    if (candidates.size() <= 1) {
+      return candidates.toArray(new Class<?>[0]);
+    }
+    List<Class<?>> maximal = new ArrayList<>(candidates.size());
+    for (Class<?> candidate : candidates) {
+      boolean dominated = false;
+      for (Class<?> other : candidates) {
+        if (other != candidate && candidate.isAssignableFrom(other)) {
+          dominated = true;
+          break;
+        }
+      }
+      if (!dominated) {
+        maximal.add(candidate);
+      }
+    }
+    return maximal.toArray(new Class<?>[0]);
+  }
+
+  /**
    * Whether {@code ifc} is a Spring AOP infrastructure interface excluded from business view
    * resolution.
    *

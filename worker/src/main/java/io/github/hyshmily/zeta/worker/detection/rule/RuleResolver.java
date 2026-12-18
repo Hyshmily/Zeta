@@ -130,17 +130,17 @@ public class RuleResolver {
   /**
    * One immutable publication unit: the rule set, its match cache, its indexes and the bindings,
    * built once at construction. The maps and the scan array are immutable; the cache is thread-safe.
-   * It is also the match cache's loader, so a resolution allocates no per-call function.
    *
    * <p>The match cache exists only when a rule needs a pattern scan. A default-only rule set and one
    * whose remaining rules are all {@code EXACT} resolve every key by an equality test, so a cache
    * would only pay a hash lookup and retain up to {@code 4 * maxActiveHotKeys} key strings to answer
    * a constant.
    */
-  public static final class Snapshot implements Function<String, RuleBinding> {
+  public static final class Snapshot {
 
     private final @Nullable Cache<String, RuleBinding> matchCache;
     private final @Nullable Map<String, RuleBinding> exactRules;
+    private final Function<String, RuleBinding> scanLoader = this::scan;
     private final Map<String, RuleBinding> bindingsById;
     private final RuleBinding defaultBinding;
     private final RuleBinding[] scanBindings;
@@ -214,7 +214,7 @@ public class RuleResolver {
           return null;
         }
       }
-      RuleBinding binding = matchCache == null ? defaultBinding : matchCache.get(key, this);
+      RuleBinding binding = matchCache == null ? defaultBinding : matchCache.get(key, scanLoader);
       return eligible(binding, windowSum);
     }
 
@@ -253,7 +253,7 @@ public class RuleResolver {
      */
     public HotKeyRule resolveRule(String key) {
       RuleBinding exact = exactRules == null ? null : exactRules.get(key);
-      return (exact != null ? exact : apply(key)).rule();
+      return (exact != null ? exact : scan(key)).rule();
     }
 
     /**
@@ -269,8 +269,7 @@ public class RuleResolver {
      * @param key the cache key
      * @return the governing binding; never {@code null}
      */
-    @Override
-    public RuleBinding apply(String key) {
+    private RuleBinding scan(String key) {
       for (RuleBinding binding : scanBindings) {
         if (binding.rule().matches(key)) {
           return binding;

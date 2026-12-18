@@ -23,7 +23,6 @@ import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.AccessCounter;
-import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
@@ -43,7 +42,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Multi-target routing tests for {@link KeyReporterImpl}: one flush fans out to one batch per
+ * Multi-target routing tests for {@link DefaultKeyReporter}: one flush fans out to one batch per
  * alive Worker target, and every enqueued batch is published.
  */
 class KeyReporterRoutingTest {
@@ -54,7 +53,7 @@ class KeyReporterRoutingTest {
   private TestReportPublisher testPublisher;
   private ConsistentHashRing ring;
   private HealthView healthView;
-  private KeyReporterImpl reporter;
+  private DefaultKeyReporter reporter;
   private AccessCounter reporterCounter;
 
   static class TestReportPublisher implements ReportSink {
@@ -78,7 +77,7 @@ class KeyReporterRoutingTest {
     testPublisher = new TestReportPublisher();
     ring = new ConsistentHashRing(150);
     healthView = new ClusterHealth(30000);
-    reporter = new KeyReporterImpl(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, healthView);
+    reporter = new DefaultKeyReporter(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, healthView);
     reporterCounter = new AccessCounter(
       mock(io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector.class),
       reporter,
@@ -115,7 +114,15 @@ class KeyReporterRoutingTest {
 
   @Test
   void zeroOfferTimeout_publishesInsteadOfDropping() throws Exception {
-    KeyReporterImpl zeroTimeout = new KeyReporterImpl(testPublisher, "testApp", QUEUE_CAPACITY, 0, 1, ring, healthView);
+    DefaultKeyReporter zeroTimeout = new DefaultKeyReporter(
+      testPublisher,
+      "testApp",
+      QUEUE_CAPACITY,
+      0,
+      1,
+      ring,
+      healthView
+    );
     zeroTimeout.start();
     try {
       registerWorker(healthView, "worker-1");
@@ -136,7 +143,7 @@ class KeyReporterRoutingTest {
     ConsistentHashRing failingRing = mock(ConsistentHashRing.class);
     when(failingRing.rebuildIfPossible(any())).thenReturn(Set.of("worker-1"));
     when(failingRing.locateNode(anyString())).thenThrow(new AssertionError("single target must not hash"));
-    KeyReporterImpl single = new KeyReporterImpl(
+    DefaultKeyReporter single = new DefaultKeyReporter(
       testPublisher,
       "testApp",
       QUEUE_CAPACITY,

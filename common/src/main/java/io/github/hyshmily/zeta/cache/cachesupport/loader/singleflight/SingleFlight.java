@@ -328,15 +328,15 @@ public class SingleFlight {
     boolean callerRuns,
     Consumer<? super T> leaderCommit
   ) {
+    if (!callerRuns) {
+      return settle(cacheKey, electAndSubmit(cacheKey, reader, leaderCommit));
+    }
     if (closed.get()) {
       return settle(cacheKey, CLOSED);
     }
     InFlight reusable = inFlightLoads.getIfPresent(cacheKey);
     if (reusable != null) {
       return settle(cacheKey, reusable);
-    }
-    if (!callerRuns) {
-      return settle(cacheKey, electAndSubmit(cacheKey, reader, leaderCommit));
     }
     Election election = elect(cacheKey);
     InFlight flight = election.flight();
@@ -664,21 +664,13 @@ public class SingleFlight {
   }
 
   /**
-   * Elects a new leader flight for {@code key} under circuit breaker admission, or joins an
-   * existing in-flight entry via a lock-free fast path.
+   * Elects a new leader flight for {@code key} under circuit breaker admission, assuming the caller
+   * already ran the lock-free {@code closed} and {@code getIfPresent} fast path.
    *
    * @param key the business key
    * @return the {@link Election} indicating the flight (or sentinel) and whether this caller won
    */
   private Election elect(String key) {
-    if (closed.get()) {
-      return new Election(CLOSED, false);
-    }
-    InFlight reusable = inFlightLoads.getIfPresent(key);
-    if (reusable != null) {
-      return new Election(reusable, false);
-    }
-
     CircuitBreaker breaker = breakerRegistry.breakerFor(key);
     InFlight[] created = new InFlight[1];
     InFlight flight;

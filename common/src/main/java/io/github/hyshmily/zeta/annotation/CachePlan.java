@@ -654,9 +654,13 @@ sealed interface CachePlan {
     }
     String text = value instanceof String string ? string : String.valueOf(value);
     if (text.isBlank()) {
-      throw new IllegalStateException(role + " resolved to a blank string for " + method);
+      throw blankKeyException(role, method);
     }
     return text;
+  }
+
+  private static IllegalStateException blankKeyException(String role, Method method) {
+    return new IllegalStateException(role + " resolved to a blank string for " + method);
   }
 
   private static IllegalStateException nullKeyException(CompiledExpression expression, Method method, String role) {
@@ -771,8 +775,8 @@ sealed interface CachePlan {
     /**
      * The key, or {@code null} when the expression resolved to {@code null}.
      *
-     * <p>A {@code null} argument yields {@code null} in every shape: the caller decides whether that
-     * is fatal (a read) or a no-op (an after-body removal).
+     * <p>A {@code null} expression result yields {@code null}: the caller decides whether that is
+     * fatal (a read) or a no-op (an after-body removal).
      */
     @Nullable
     String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
@@ -780,7 +784,11 @@ sealed interface CachePlan {
         return constant;
       }
       if (prefix != null) {
-        return stringifyKey(prefix + args[slot], method, role);
+        String text = prefix + args[slot];
+        if (text.isBlank()) {
+          throw blankKeyException(role, method);
+        }
+        return text;
       }
       Object value = slot >= 0 ? args[slot] : expression.getValue(context);
       return stringifyKey(value, method, role);
@@ -949,6 +957,16 @@ sealed interface CachePlan {
       }
       Object value = expr.getValue(context);
       return value == null ? 0L : resolveValue(value, role, method, disableAllowed);
+    }
+
+    /**
+     * Evaluates a static (invocation-independent) TTL once at startup under the same rules as
+     * {@link #fold}: {@code null} is rejected rather than turned into {@code 0}, and evaluation
+     * failures carry the role and method.
+     */
+    long evaluateStatic() {
+      CompiledExpression expr = expression;
+      return expr == null ? millis : fold(role, method, Objects.requireNonNull(expr.raw()), disableAllowed, expr);
     }
 
     static Ttl of(

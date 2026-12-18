@@ -259,7 +259,6 @@ public final class TimeSource {
    * Main daemon ticker loop updating {@link #currentMillis} every {@link #TICK_MS} ms, recovering
    * in place from unexpected interrupts after a backoff.
    */
-  @SuppressWarnings("all")
   private static void runTicker() {
     long lastTickNanos = System.nanoTime();
     while (clockThread == Thread.currentThread()) {
@@ -415,7 +414,6 @@ public final class TimeSource {
   }
 
   /** Atomically encodes the stopped state if the calling thread still owns {@link #clockThread}. */
-  @SuppressWarnings("all")
   private static synchronized boolean markStopped() {
     if (clockThread != Thread.currentThread()) {
       return false;
@@ -437,7 +435,6 @@ public final class TimeSource {
    * stamps).
    */
   @GuardedBy("TimeSource.class")
-  @SuppressWarnings("all")
   private static void publishRunning() {
     long nowNanos = System.nanoTime();
     long prevNanos = lastFallbackNanos.getAndSet(nowNanos);
@@ -454,7 +451,6 @@ public final class TimeSource {
    * read hand out a timestamp below one already returned.
    */
   @GuardedBy("TimeSource.class")
-  @SuppressWarnings("all")
   private static void publishStopped() {
     // Re-anchor before the first fallback read: the stopped interval is not elapsed wall time the
     // slewed floor should be granted.
@@ -475,7 +471,6 @@ public final class TimeSource {
    *
    * @param floor the raw monotonic floor to publish
    */
-  @SuppressWarnings("all")
   private static void publishFloorAtLeast(long floor) {
     for (;;) {
       long cached = currentMillis;

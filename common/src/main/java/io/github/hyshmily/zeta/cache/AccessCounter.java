@@ -482,7 +482,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
       return;
     }
     ingestSafely(batch.keys(), batch.counts(), size);
-    if (size > ACCUMULATOR_SHRINK_THRESHOLD) {
+    if (batch.keys().length > ACCUMULATOR_SHRINK_THRESHOLD) {
       detectorAccumulator = new DetectorAccumulator(ACCUMULATOR_INITIAL_CAPACITY);
     } else {
       batch.clear();

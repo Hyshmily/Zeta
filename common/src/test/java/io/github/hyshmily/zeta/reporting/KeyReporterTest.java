@@ -26,7 +26,6 @@ import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.AccessCounter;
-import io.github.hyshmily.zeta.reporting.impl.KeyReporterImpl;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
@@ -56,7 +55,7 @@ class KeyReporterTest {
   private TestReportPublisher testPublisher;
   private ConsistentHashRing ring;
   private HealthView healthView;
-  private KeyReporterImpl reporter;
+  private DefaultKeyReporter reporter;
   private AccessCounter reporterCounter;
 
   static class TestReportPublisher implements ReportSink {
@@ -80,7 +79,7 @@ class KeyReporterTest {
     testPublisher = new TestReportPublisher();
     ring = new ConsistentHashRing(150);
     healthView = new ClusterHealth(30000);
-    reporter = new KeyReporterImpl(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, healthView);
+    reporter = new DefaultKeyReporter(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, healthView);
     reporterCounter = new AccessCounter(
       mock(io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector.class),
       reporter,
@@ -168,7 +167,7 @@ class KeyReporterTest {
       .isCurrentIncarnation(anyString(), anyLong());
     registerWorker(flaky, "worker-1");
 
-    reporter = new KeyReporterImpl(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, flaky);
+    reporter = new DefaultKeyReporter(testPublisher, "testApp", QUEUE_CAPACITY, 100, 1, ring, flaky);
     reporter.start();
 
     reporter.publishDirect(Map.of("k", 1L));
@@ -337,7 +336,7 @@ class KeyReporterTest {
     // lives on the shared access counter) — start/stop now only manage the
     // routing executor and the publish consumers, and must stay resilient
     // (idempotent start, quiet stop).
-    KeyReporter failingReporter = new KeyReporterImpl(
+    KeyReporter failingReporter = new DefaultKeyReporter(
       testPublisher,
       "testApp",
       QUEUE_CAPACITY,
@@ -384,7 +383,7 @@ class KeyReporterTest {
       return "worker-1";
     });
 
-    KeyReporterImpl failing = new KeyReporterImpl(
+    DefaultKeyReporter failing = new DefaultKeyReporter(
       testPublisher,
       "testApp",
       QUEUE_CAPACITY,
@@ -431,8 +430,8 @@ class KeyReporterTest {
   }
 
   /** Reflection accessor for the private unroutable-drop counter. */
-  private static AtomicLong unroutableDropCounter(KeyReporterImpl reporter) throws Exception {
-    Field f = KeyReporterImpl.class.getDeclaredField("unroutableDropCounter");
+  private static AtomicLong unroutableDropCounter(DefaultKeyReporter reporter) throws Exception {
+    Field f = DefaultKeyReporter.class.getDeclaredField("unroutableDropCounter");
     f.setAccessible(true);
     return (AtomicLong) f.get(reporter);
   }

@@ -59,31 +59,31 @@ import java.util.concurrent.CompletionStage;
  */
 public enum WarmOutcome {
   /** The loaded value was written to L1: the one applied outcome. */
-  STORED(true, Category.APPLIED),
+  STORED(Category.APPLIED),
   /** A live resident already exists, so nothing was loaded. */
-  ALREADY_RESIDENT(false, Category.NOOP),
+  ALREADY_RESIDENT(Category.NOOP),
   /** No servable resident exists for the renewal, so there was nothing to re-arm. */
-  ABSENT_OR_EXPIRED(false, Category.NOOP),
+  ABSENT_OR_EXPIRED(Category.NOOP),
   /** {@code zeta.local.warm.enabled = false}. */
-  DISABLED(false, Category.REFUSED),
+  DISABLED(Category.REFUSED),
   /** The resolved key policy declares no background loader. */
-  NO_LOADER(false, Category.REFUSED),
+  NO_LOADER(Category.REFUSED),
   /** The key's prewarm trigger does not accept the key. */
-  TRIGGER_REJECTED(false, Category.REFUSED),
+  TRIGGER_REJECTED(Category.REFUSED),
   /** The background limiter or the executor had no capacity. */
-  SATURATED(false, Category.UNAVAILABLE),
+  SATURATED(Category.UNAVAILABLE),
   /** The key's circuit breaker denied the load, so the source was never called. */
-  BREAKER_OPEN(false, Category.UNAVAILABLE),
+  BREAKER_OPEN(Category.UNAVAILABLE),
   /** A tombstone, a newer resident or a soft settlement outran this request. */
-  SUPERSEDED(false, Category.SUPERSEDED),
+  SUPERSEDED(Category.SUPERSEDED),
   /** The source returned no value. */
-  EMPTY(false, Category.NOT_STORED),
+  EMPTY(Category.NOT_STORED),
   /** The loader's {@code isCacheable} declined the loaded value. */
-  DECLINED(false, Category.NOT_STORED),
+  DECLINED(Category.NOT_STORED),
   /** The load exceeded its budget. */
-  TIMEOUT(false, Category.NOT_STORED),
+  TIMEOUT(Category.NOT_STORED),
   /** The load threw. */
-  FAILED(false, Category.NOT_STORED);
+  FAILED(Category.NOT_STORED);
 
   /**
    * The exclusive classification of one outcome, one value per documented reason class.
@@ -109,17 +109,13 @@ public enum WarmOutcome {
     UNAVAILABLE,
   }
 
-  /** Whether this outcome wrote L1. */
-  private final boolean applied;
-
   /** The exclusive reason class, for metrics and switches that need one value. */
   private final Category category;
 
   /** One completed stage per constant, so a refused warm path allocates nothing and mutates nothing. */
   private final CompletionStage<WarmOutcome> stage;
 
-  WarmOutcome(boolean applied, Category category) {
-    this.applied = applied;
+  WarmOutcome(Category category) {
     this.category = category;
     this.stage = CompletableFuture.completedStage(this);
   }
@@ -130,7 +126,7 @@ public enum WarmOutcome {
    * @return {@code true} for {@link #STORED} only
    */
   public boolean applied() {
-    return applied;
+    return this == STORED;
   }
 
   /**
