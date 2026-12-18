@@ -76,7 +76,12 @@ public final class ByteWriter {
    * @param value the non-negative value
    */
   public void writeVarInt(int value) {
-    ensure(5);
+    if ((value & ~0x7F) == 0) {
+      ensure(1);
+      buffer[position++] = (byte) value;
+      return;
+    }
+    ensure(varIntSize(value));
     while ((value & ~0x7F) != 0) {
       buffer[position++] = (byte) ((value & 0x7F) | 0x80);
       value >>>= 7;
@@ -90,7 +95,12 @@ public final class ByteWriter {
    * @param value the non-negative value
    */
   public void writeVarLong(long value) {
-    ensure(10);
+    if ((value & ~0x7FL) == 0L) {
+      ensure(1);
+      buffer[position++] = (byte) value;
+      return;
+    }
+    ensure(varLongSize(value));
     while ((value & ~0x7FL) != 0L) {
       buffer[position++] = (byte) (((int) value & 0x7F) | 0x80);
       value >>>= 7;
@@ -233,12 +243,7 @@ public final class ByteWriter {
    * @return 1 through 10 bytes
    */
   public static int varLongSize(long value) {
-    int size = 1;
-    while ((value & ~0x7FL) != 0L) {
-      size++;
-      value >>>= 7;
-    }
-    return size;
+    return value == 0L ? 1 : (70 - Long.numberOfLeadingZeros(value)) / 7;
   }
 
   /**

@@ -279,7 +279,10 @@ the buffer copied the prefix, and `toByteArray()` copied the whole frame again �
 discarded the writer immediately. Each encoder now sums the exact UTF-8 and varint sizes into the
 initial capacity and takes ownership of the buffer through `ByteWriter.takeBytes()`, so an
 exactly-sized frame is encoded without a growth or final full-frame copy; `toByteArray()` remains
-for callers that need a detached copy. Owner: `WireCodec`, `ByteWriter.takeBytes`.
+for callers that need a detached copy. Each varint write reserves only the width its value encodes
+to rather than the five- or ten-byte maximum, so a frame whose trailing count or key is short still
+reaches `takeBytes()` at the exact capacity instead of growing the buffer, copying the prefix and
+then trimming-copying the frame a second time. Owner: `WireCodec`, `ByteWriter`.
 
 **start() is idempotent, and a failed bind leaves nothing behind.** A second `start()` on the same
 endpoint overwrote `server` and leaked the first server with both of its pools; a bind that threw
@@ -370,8 +373,9 @@ seconds with no cluster connection at all. While `byNodeId` is empty the next re
 at one second and doubles up to the configured interval, and the fixed cadence resumes the moment
 one Worker is known: the cold-start blind window shrinks to seconds without asking CoreDNS every
 second from then on. The delay travels as an argument of the loop rather than a counter field, so a
-manual `refresh()` from another thread shares no state with the scheduler. Owner:
-`GrpcAppLinks.refreshLoop`.
+manual `refresh()` from another thread shares no state with the scheduler, and doubling stops once
+half the interval is reached so an extremely large configured interval cannot overflow the delay
+negative and turn the schedule into a zero-delay loop. Owner: `GrpcAppLinks.refreshLoop`.
 
 **The endpoint map is the alignment marker, so it moves with the transport.** `endpoints` records
 which address a node's stream was opened to, and `current.equals(endpoint)` is what tells a refresh
@@ -801,9 +805,13 @@ effect had already run. The annotation planner folds a constant TTL at bean crea
 out-of-range value there; a dynamic expression on `@ZetaPut` that evaluates out of range throws with
 the attribute role and method instead of reaching L1 or degrading to the configured default;
 `TtlDeclaration` validates a read plan's folded static lifetime, `PutPolicy` validates both in its
-compact constructor, `TtlContract.of` validates warming `Duration`s, and `CachePlan.Ttl` validates
-annotation literals and dynamic results before entering L1 or a transaction. Owner:
-`TtlDeclaration`, `PutPolicy`, `TtlContract.of`, `CachePlan.Ttl`, `EntryDraft`, `CacheEntry`.
+compact constructor, `TtlContract` validates its resolved hard/soft pair in its compact constructor
+so a direct construction cannot carry an unresolved or unencodable lifetime into an entry draft,
+`WorkerIdentity` trims its node id and rejects a negative epoch at construction instead of on the
+heartbeat or snapshot thread, and `CachePlan.Ttl` validates annotation literals and dynamic results
+through one rule before entering L1 or a transaction. Owner:
+`TtlDeclaration`, `PutPolicy`, `TtlContract`, `WorkerIdentity`, `CachePlan.Ttl`, `EntryDraft`,
+`CacheEntry`.
 
 **An expiry deadline saturates; it never wraps.** `TtlPolicy.expireAtFromNow` computes
 `now + max(1, ttl + jitter)` and clamps to `Long.MAX_VALUE` when the jittered duration or the final
@@ -5337,12 +5345,14 @@ stamps instead of the applied ones, so a batch carrying `INVALIDATE_ALL(v12)` an
 `INVALIDATE_PREFIX(v10)` reported v10 to hooks that guard subsequent fills at v12. Owner:
 `SyncContext.applyClearRun`.
 
-**A fallback clear that cannot be submitted releases the drain flag.** `dispatchClearFallback`
+**A fallback clear that cannot be submitted releases the drain flag.** `SyncContext.submitFallbackSweep`
 catches `RejectedExecutionException` (runs inline) and every other `RuntimeException`/`Error`
-(resets `fallbackSweepRunning` and rethrows). Failure it prevents: any other submission failure left
-the flag set forever, so every later refused clear only merged into `pendingFallbackPrefixes` — a
-map that then grew without bound while no sweep was ever scheduled, and the table never observed the
-recorded watermarks' effect. Owner: `SyncContext.dispatchClearFallback`.
+(resets `fallbackSweepRunning` and rethrows), and both the initial request and the drain's abnormal
+exit resubmission go through it. Failure it prevents: any other submission failure left the flag set
+forever, so every later refused clear only merged into `pendingFallbackPrefixes` — a map that then
+grew without bound while no sweep was ever scheduled, and the table never observed the recorded
+watermarks' effect. Owner: `SyncContext.dispatchClearFallback`, `SyncContext.drainFallbackSweep`,
+`SyncContext.submitFallbackSweep`.
 
 **Five types, one meaning each.**
 
@@ -10122,16 +10132,17 @@ Worker detection off, one malformed 30-byte frame could inflate the size metric 
 `Integer.MAX_VALUE` and let an absent payload drive allocation. Both checks now run before the first
 entry is read. Owner: `WireCodec.decodeHotSnapshot`, `WireCodec.decodeReport`.
 
-**A heartbeat from another tenant is not evidence about this one.** The App compares a heartbeat's
-stamped application name with its own and records only a match; an unstamped heartbeat is dropped
-for the same reason `AppIsolationFilter` calls an unlabelled frame foreign — it cannot be proven to
-belong to this tenant, and accepting it let a peer that omits the header put itself in the health
-view. The failure this closes: a Worker dedicated to another tenant broadcasts on the same streams,
-and this App's health view — and therefore its ring — counted a Worker that serves none of its keys,
-so a cluster of one usable Worker looked healthy while keys routed to the other. The two gates
-disagreed before: the frame gate rejected an unlabelled sender while the heartbeat arm accepted it,
-so one unlabelled Worker entered the ring and had every decision and sync frame it sent discarded.
-Owner: `GrpcAppTransportConfiguration.DownlinkDispatcher`.
+**A heartbeat from another tenant is not evidence about this one.** The downlink dispatcher runs a
+heartbeat through the same `AppIsolationFilter` the sync and decision listeners use and records only
+a frame belonging to this tenant; an unstamped heartbeat is foreign for the same reason an
+unlabelled frame is, because it cannot be proven to belong to this tenant, and accepting it let a
+peer that omits the header put itself in the health view. The failure this closes: a Worker
+dedicated to another tenant broadcasts on the same streams, and this App's health view — and
+therefore its ring — counted a Worker that serves none of its keys, so a cluster of one usable
+Worker looked healthy while keys routed to the other. The two gates disagreed before: the frame
+gate rejected an unlabelled sender while the heartbeat arm accepted it, so one unlabelled Worker
+entered the ring and had every decision and sync frame it sent discarded. Owner:
+`GrpcAppTransportConfiguration.DownlinkDispatcher`, `AppIsolationFilter`.
 
 **A proxy's view outranks the receiver's table.** `ZetaCacheInterceptor` resolves the proxy's plan
 first when the invoked method is declared on an interface, and skips the receiver's table entirely
@@ -10257,5 +10268,25 @@ chunk that never completed.
 assembly table is swept when a new assembly is created — the only way it can grow past its cap — and
 again on the maintenance tick that already reclaims a dead Worker's leases, so an abandoned sequence
 is still dropped by age. Mid-sequence chunks no longer re-walk the table they cannot have grown.
-Owner: `WorkerListener.onSnapshot`, `recordEpoch`, `reconcileAbsent`, `SnapshotAssembly.hadPriorState`,
-`maintain`.
+A first chunk whose epoch differs from the one this node recorded also returns before allocating a
+`SnapshotAssembly`: the entry list is still granted chunk by chunk, but a cold start or Worker
+restart no longer fills a throwaway `HashSet` with the whole hot set at the moment heap use peaks.
+Owner: `WorkerListener.onSnapshot`, `recordEpoch`, `reconcileAbsent`, `SnapshotAssembly`, `maintain`.
+
+**A closed sync listener drops frames before decoding.** `CacheSyncListener.destroy()` sets `closed`
+before closing the dispatcher and `onFrame` returns on it, matching `WorkerListener`. The failure
+this closes: frames in flight during shutdown still decoded, mutated the stamp clock, triggered a
+node-id collision heal, incremented `syncDispatchRejections` on a dispatcher that can only refuse,
+and ran `fallbackEvict` — a refused clear could even start an O(N) sweep on the shutdown thread.
+
+**A shutdown close allocates one rejection per sweep and fails each batch once.** `SingleFlight.close`
+builds one `RejectedExecutionException` for the whole stranded set and skips batch flights that are
+already complete, while `elect`'s failure path abandons through `tryAbandonBreaker` instead of
+calling `breaker.onAbandoned` directly. The failure this closes: a batch with K keys constructed K
+stack-traced exceptions and repeated the batch sweep per key, and an election that threw after a
+concurrent path had already settled the candidate released a `HALF_OPEN` probe slot a second time.
+
+**The detector reuses its candidate window when an evicted mapping loses the replace race.** A
+fresh window that was never published is passed to both `putIfAbsent` and `replace`, and a HOT
+snapshot chunk buffer is cleared and reused after `HotSnapshot` copies its entries, so neither path
+allocates per retry or per chunk.

@@ -722,8 +722,8 @@ public class SlidingWindowDetector {
       return 0L;
     }
 
+    KeyWindow fresh = new KeyWindow(nowSlice, initialDelta);
     for (;;) {
-      KeyWindow fresh = new KeyWindow(nowSlice, initialDelta);
       KeyWindow existing = windows.putIfAbsent(key, fresh);
       if (existing == null) {
         // The fresh window was installed with `initialDelta` in its single slot; linearizable at
@@ -736,8 +736,7 @@ public class SlidingWindowDetector {
         return addToExisting(delta, nowSlice, lastSlice, needSum, existing);
       }
 
-      KeyWindow replacement = new KeyWindow(nowSlice, initialDelta);
-      if (windows.replace(key, existing, replacement)) {
+      if (windows.replace(key, existing, fresh)) {
         // The evictor tombstoned this mapping and is about to remove it; installing the fresh window
         // keeps the key live.
         return needSum ? initialDelta : 0L;

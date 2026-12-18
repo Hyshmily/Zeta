@@ -252,29 +252,29 @@ public class WorkerListener {
     long previousEpoch = recordEpoch(chunk.workerId(), chunk.epoch());
     SnapshotKey sequence = new SnapshotKey(chunk.workerId(), chunk.snapshotId());
     applySnapshotEntries(chunk);
-    if (chunk.chunkIndex() == 0 && chunk.lastChunk()) {
-      snapshots.remove(sequence);
-      if (previousEpoch == chunk.epoch()) {
-        reconcileAbsent(chunk.workerId(), chunk.epoch(), chunk.fenceVersion(), keysOf(chunk));
+    if (chunk.chunkIndex() == 0) {
+      if (previousEpoch != chunk.epoch()) {
+        snapshots.remove(sequence);
+        return;
       }
-      return;
+      if (chunk.lastChunk()) {
+        snapshots.remove(sequence);
+        reconcileAbsent(chunk.workerId(), chunk.epoch(), chunk.fenceVersion(), keysOf(chunk));
+        return;
+      }
     }
 
     boolean inserted = false;
     SnapshotAssembly assembly;
     if (chunk.chunkIndex() == 0) {
-      assembly = snapshots.compute(sequence, (id, previous) ->
-        new SnapshotAssembly(chunk, previousEpoch == chunk.epoch())
-      );
+      assembly = snapshots.compute(sequence, (id, previous) -> new SnapshotAssembly(chunk));
       inserted = true;
     } else {
       assembly = snapshots.get(sequence);
     }
     if (assembly != null && assembly.append(chunk)) {
       snapshots.remove(sequence, assembly);
-      if (assembly.hadPriorState()) {
-        reconcileAbsent(chunk.workerId(), chunk.epoch(), assembly.fenceVersion(), assembly.takeSeenKeys());
-      }
+      reconcileAbsent(chunk.workerId(), chunk.epoch(), assembly.fenceVersion(), assembly.takeSeenKeys());
     } else if (assembly != null && assembly.broken()) {
       snapshots.remove(sequence, assembly);
     } else if (inserted) {
@@ -808,14 +808,6 @@ public class WorkerListener {
     private final long epoch;
     private final long fenceVersion;
 
-    /**
-     * Whether this node had already served the incarnation when the sequence started. The difference
-     * check is meaningless otherwise, and it is decided once — at chunk {@code 0}, before the epoch
-     * record is advanced — because a later chunk cannot tell whether the state it might reconcile
-     * predates the sequence.
-     */
-    private final boolean hadPriorState;
-
     @GuardedBy("this")
     private final Set<String> seenKeys = new HashSet<>();
 
@@ -831,10 +823,9 @@ public class WorkerListener {
 
     private volatile long lastActivityMonoMs;
 
-    SnapshotAssembly(HotSnapshot first, boolean hadPriorState) {
+    SnapshotAssembly(HotSnapshot first) {
       this.epoch = first.epoch();
       this.fenceVersion = first.fenceVersion();
-      this.hadPriorState = hadPriorState;
       this.lastActivityMonoMs = TimeSource.monotonicMillis();
     }
 
@@ -865,10 +856,6 @@ public class WorkerListener {
 
     long fenceVersion() {
       return fenceVersion;
-    }
-
-    boolean hadPriorState() {
-      return hadPriorState;
     }
 
     /**

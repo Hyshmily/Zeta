@@ -70,6 +70,15 @@ class TtlContractTest {
   }
 
   @Test
+  @DisplayName("the compact constructor rejects unresolved or unencodable lifetimes")
+  void compactConstructorRejectsUnresolvedLifetimes() {
+    assertThatThrownBy(() -> new TtlContract(0L, 0L)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> new TtlContract(1_000L, -1L)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> new TtlContract(3_000_000_000_000L, 0L)).isInstanceOf(IllegalArgumentException.class);
+    assertThat(new TtlContract(Long.MAX_VALUE, 0L)).isEqualTo(TtlContract.permanent());
+  }
+
+  @Test
   @DisplayName("null or sub-millisecond/unrepresentable durations are rejected eagerly")
   void invalidDurationsAreRejected() {
     assertThatThrownBy(() -> TtlContract.of(null)).isInstanceOf(NullPointerException.class);

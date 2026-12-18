@@ -117,14 +117,6 @@ class CompiledExpressionTest {
   }
 
   @Test
-  @DisplayName("a numeric result is read without a type-descriptor conversion")
-  void numberResultIsReadDirectly() {
-    assertThat(compiled("1000").getNumber(null).longValue()).isEqualTo(1_000L);
-    assertThat(compiled("'2000'").getNumber(null).longValue()).isEqualTo(2_000L);
-    assertThat(CompiledExpression.ABSENT.getNumber(null)).isNull();
-  }
-
-  @Test
   @DisplayName("a null, empty or whitespace-only attribute is absent, not a parse failure")
   void emptyIsAbsent() {
     assertThat(

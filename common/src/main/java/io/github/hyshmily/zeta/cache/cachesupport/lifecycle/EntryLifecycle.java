@@ -288,6 +288,9 @@ public class EntryLifecycle {
    * @return {@code true} when this call recorded an advancing watermark
    */
   public boolean recordPrefixClear(String prefix, long clearStamp) {
+    if (clearStamp <= 0L || clearStamp <= watermarks.sweptTableStamp()) {
+      return false;
+    }
     synchronized (watermarkLock) {
       ClearWatermarks snapshot = watermarks;
       long sweptTableStamp = snapshot.sweptTableStamp();

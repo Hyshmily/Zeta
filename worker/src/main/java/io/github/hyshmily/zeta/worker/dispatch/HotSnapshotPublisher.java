@@ -176,7 +176,7 @@ public final class HotSnapshotPublisher {
           return;
         }
         chunkIndex++;
-        chunk = new ArrayList<>();
+        chunk.clear();
         chunkBytes = 0L;
       }
       chunk.add(new HotSnapshot.Entry(key, version));

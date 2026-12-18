@@ -184,6 +184,22 @@ class HotKeyCacheRaceGuardTest {
   }
 
   @Test
+  @DisplayName("a throwing isCacheable declines the store and still serves the loaded value")
+  void aThrowingIsCacheableDeclinesTheStoreWithoutFailingTheRead() {
+    CacheLoader<String, String> loader = CacheLoader.admitting(
+      key -> "v",
+      (key, value) -> {
+        throw new IllegalStateException("broken predicate");
+      }
+    );
+
+    assertThat(cache.get(KEY, loader, GetPolicy.defaults())).isEqualTo("v");
+    assertThat(table.getIfPresent(KEY)).as("a broken predicate must not store the value").isNull();
+    assertThat(cache.get(KEY, loader, GetPolicy.defaults())).isEqualTo("v");
+    assertThat(table.getIfPresent(KEY)).isNull();
+  }
+
+  @Test
   @DisplayName("an invalidation voids a renewal ticket that had already reserved the entry")
   void invalidationVoidsAnInFlightRenewal() throws Exception {
     AtomicReference<Runnable> queued = new AtomicReference<>();

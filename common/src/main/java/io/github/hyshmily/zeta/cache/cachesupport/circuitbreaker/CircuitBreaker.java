@@ -26,7 +26,6 @@ import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
-import org.springframework.util.Assert;
 import org.springframework.util.ClassUtils;
 
 /**
@@ -690,16 +689,20 @@ public class CircuitBreaker {
   private static void validateConfig(ZetaProperties.CircuitBreaker config) {
     int buckets = config.getWindowBuckets();
     long windowTimeMs = config.getWindowTimeMs();
-    Assert.isTrue(buckets > 0, "window-buckets (" + buckets + ") must be > 0");
-    Assert.isTrue(buckets <= HALF_WINDOW_RANGE, "window-buckets (" + buckets + ") must be <= " + HALF_WINDOW_RANGE);
-    Assert.isTrue(
-      windowTimeMs >= buckets,
-      "window-time-ms (" + windowTimeMs + ") must be >= window-buckets (" + buckets + ")"
-    );
-    Assert.isTrue(
-      windowTimeMs <= Long.MAX_VALUE / HALF_WINDOW_RANGE,
-      "window-time-ms (" + windowTimeMs + ") is too large for the 24-bit window"
-    );
+    if (buckets <= 0) {
+      throw new IllegalArgumentException("window-buckets (" + buckets + ") must be > 0");
+    }
+    if (buckets > HALF_WINDOW_RANGE) {
+      throw new IllegalArgumentException("window-buckets (" + buckets + ") must be <= " + HALF_WINDOW_RANGE);
+    }
+    if (windowTimeMs < buckets) {
+      throw new IllegalArgumentException(
+        "window-time-ms (" + windowTimeMs + ") must be >= window-buckets (" + buckets + ")"
+      );
+    }
+    if (windowTimeMs > Long.MAX_VALUE / HALF_WINDOW_RANGE) {
+      throw new IllegalArgumentException("window-time-ms (" + windowTimeMs + ") is too large for the 24-bit window");
+    }
   }
 
   /**

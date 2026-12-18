@@ -74,8 +74,9 @@ import org.jspecify.annotations.Nullable;
  * prewarm store is deliberately not offered: it arms no renewal.
  *
  * <p><b>Boundary validation.</b> Callers ({@link Zeta} facade and annotation interceptor) validate
- * keys before entering this class, so all methods assume non-null, non-blank keys. Read fills
- * resolve their lifetime here (plan declaration, then pattern contract, then global default).
+ * keys before entering this class, so all methods assume non-null, non-blank keys; write callers
+ * also reject a null value or null map entry before this class sees it. Read fills resolve their
+ * lifetime here (plan declaration, then pattern contract, then global default).
  */
 @Slf4j
 @Internal
@@ -593,6 +594,8 @@ public class HotKeyCache {
     // served to it — folding that refusal into a null reader result would hand every waiter null
     // and charge an isCacheable failure to the data source on the breaker.
     Supplier<VersionedValue> reader = VersionedValue.stampedReload(key, loader, stampClock);
+    // Written by the leader commit before the flight completes and read by thenApply after
+    // completion; the CompletionStage completion order supplies the happens-before edge.
     WarmOutcome[] leaderOutcome = new WarmOutcome[1];
     CompletableFuture<LoaderOutcome<VersionedValue>> flight;
     try {
@@ -1199,7 +1202,7 @@ public class HotKeyCache {
       return;
     }
     backgroundRefresher.triggerBackgroundRefresh(key, VersionedValue.stampedReload(key, source, stampClock), value ->
-      source.isCacheable(key, value)
+      admitsValue(source, key, value)
     );
   }
 
@@ -1254,7 +1257,7 @@ public class HotKeyCache {
     LoaderOutcome<VersionedValue> outcome = uncommittedVisible
       ? singleFlight.loadIsolated(key, stampedReader, value -> {})
       : singleFlight.load(key, stampedReader, options.callerRunsLoader(), value ->
-          commitRead(key, source.isCacheable(key, value.value()), declaredTtl, value)
+          commitRead(key, admitsValue(source, key, value.value()), declaredTtl, value)
         );
     return resolveLoaded(key, outcome, options.report());
   }
@@ -1315,7 +1318,7 @@ public class HotKeyCache {
         return Map.of();
       }
       Map<String, VersionedValue> versioned = new HashMap<>(
-        CollectionSizing.capacity(Math.min(keys.size(), Math.max(0, raw.size())))
+        CollectionSizing.capacity(Math.min(keys.size(), raw.size()))
       );
       for (String key : keys) {
         T value = raw.get(key);
@@ -1327,10 +1330,12 @@ public class HotKeyCache {
     };
   }
 
-  /** Adapts a typed batch loader's {@code isCacheable} for the erased {@code VersionedValue} payload. */
-  @SuppressWarnings("unchecked")
-  private static <T> BiPredicate<String, Object> batchAdmission(BatchCacheLoader<String, T> loader) {
-    return (key, value) -> loader.isCacheable(key, (T) value);
+  /**
+   * Adapts a typed batch loader's {@code isCacheable} for the erased {@code VersionedValue} payload,
+   * routing every admission through {@link #admitsBatchValue} so a throwing predicate is a refusal.
+   */
+  private <T> BiPredicate<String, Object> batchAdmission(BatchCacheLoader<String, T> loader) {
+    return (key, value) -> admitsBatchValue(loader, key, value);
   }
 
   /**
@@ -1378,7 +1383,8 @@ public class HotKeyCache {
 
   /**
    * Resolves a SingleFlight {@link LoaderOutcome} into a return value, degraded stale fallback, or
-   * propagated exception.
+   * propagated exception. A {@code LOADED} outcome records the access for the key before returning
+   * its value.
    *
    * @param key     the business key whose load completed
    * @param outcome the load outcome, or {@code null}
@@ -1531,7 +1537,7 @@ public class HotKeyCache {
     while (iterator.hasNext()) {
       // Same chunk as every other wire-bound batch: one stamp block never exceeds what a single
       // frame may carry, so the sender does not have to split the list again downstream.
-      int blockSize = Math.min(Math.max(1, remaining), STAMP_BLOCK_SIZE);
+      int blockSize = Math.min(remaining, STAMP_BLOCK_SIZE);
       long base = stampClock.nextStamps(blockSize);
       // One control frame per block replaces a value broadcast per key.
       List<SyncEntry> invalidations = sync ? new ArrayList<>(blockSize) : null;
@@ -1960,6 +1966,10 @@ public class HotKeyCache {
    *
    * <p>The order also covers the entry that is soft-expired but still resident: it is live for this
    * guard, so a same-stamp invalidation hard-removes it instead of settling as already covered.
+   *
+   * <p>Both helpers called under the L1 bin lock acquire only their own leaf table's bin lock and
+   * run no user code; nothing that holds either leaf table waits on an L1 bin lock, so the nesting
+   * cannot invert.
    *
    * @param key   the business key
    * @param stamp the invalidation stamp

@@ -302,7 +302,10 @@ public final class GrpcAppLinks implements AutoCloseable {
     } catch (RuntimeException e) {
       log.warn("Worker discovery refresh failed; retrying", e);
     }
-    scheduleRefresh(byNodeId.isEmpty() ? Math.min(refreshMillis, delayMs * 2) : refreshMillis);
+    long nextDelay = byNodeId.isEmpty()
+      ? (delayMs >= refreshMillis / 2L ? refreshMillis : delayMs * 2L)
+      : refreshMillis;
+    scheduleRefresh(nextDelay);
   }
 
   private void scheduleRefresh(long delayMs) {

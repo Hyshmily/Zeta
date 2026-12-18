@@ -77,6 +77,7 @@ public class CacheSyncListener {
 
   private final LongAdder nodeIdCollisions = new LongAdder();
   private final LongAdder syncDispatchRejections = new LongAdder();
+  private volatile boolean closed;
 
   /**
    * One bit per 10-bit node id observed on the wire, so a heal picks an id no peer is using. The
@@ -128,6 +129,7 @@ public class CacheSyncListener {
    */
   @PreDestroy
   public void destroy() {
+    closed = true;
     dispatcher.close();
   }
 
@@ -143,6 +145,9 @@ public class CacheSyncListener {
    * @param frame the received frame, never {@code null}
    */
   public void onFrame(WireFrame frame) {
+    if (closed) {
+      return;
+    }
     WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, syncTenant, identity.instanceId());
     if (decoded == null) {
       return;

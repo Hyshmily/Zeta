@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.lifecycle;
 
+import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import java.time.Duration;
 import org.jspecify.annotations.Nullable;
 
@@ -50,6 +51,15 @@ import org.jspecify.annotations.Nullable;
  * @param softTtlMs the resolved soft TTL in milliseconds ({@code 0} means disabled)
  */
 public record TtlContract(long hardTtlMs, long softTtlMs) {
+  /**
+   * Validates the resolved contract: the hard lifetime is positive or permanent, and the soft
+   * window is encodable ({@code 0} disables it).
+   */
+  public TtlContract {
+    CacheEntry.requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
+    CacheEntry.requireEncodableTtl(softTtlMs, "softTtlMs");
+  }
+
   /**
    * Resolves a {@link Duration} pair into a contract: the hard lifetime is required and at least
    * one millisecond; the soft window is optional and {@code null} disables it.

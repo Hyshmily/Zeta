@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker.dispatch.connection;
 
 import io.github.hyshmily.zeta.util.Internal;
+import java.util.Objects;
 
 /**
  * This Worker process incarnation's identity: its stable node id and the epoch minted once at
@@ -31,9 +32,19 @@ import io.github.hyshmily.zeta.util.Internal;
  */
 @Internal
 public record WorkerIdentity(String nodeId, long epoch) {
+  /**
+   * Normalizes the node id and rejects an impossible incarnation header.
+   *
+   * @throws NullPointerException     when {@code nodeId} is {@code null}
+   * @throws IllegalArgumentException when {@code nodeId} is blank or {@code epoch} is negative
+   */
   public WorkerIdentity {
-    if (nodeId == null || nodeId.isBlank()) {
+    nodeId = Objects.requireNonNull(nodeId, "nodeId must not be null").trim();
+    if (nodeId.isBlank()) {
       throw new IllegalArgumentException("a worker identity needs a non-blank node id");
+    }
+    if (epoch < 0L) {
+      throw new IllegalArgumentException("epoch must not be negative: " + epoch);
     }
   }
 }

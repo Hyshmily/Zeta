@@ -23,6 +23,7 @@ import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
+import io.github.hyshmily.zeta.transport.AppIsolationFilter;
 import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.transport.TransportProperties;
@@ -269,7 +270,7 @@ public class GrpcAppTransportConfiguration {
     private final ObjectProvider<ConsistentHashRing> rings;
     private final ObjectProvider<WorkerListener> listeners;
     private final ObjectProvider<HealthView> healthViews;
-    private final @Nullable String appName;
+    private final AppIsolationFilter isolation;
 
     private volatile @Nullable CacheSyncListener syncListener;
     private volatile @Nullable WorkerListener workerListener;
@@ -284,13 +285,13 @@ public class GrpcAppTransportConfiguration {
       ObjectProvider<CacheSyncListener> syncListeners,
       ObjectProvider<HealthView> healthViews,
       ObjectProvider<ConsistentHashRing> rings,
-      String appName
+      @Nullable String appName
     ) {
       this.listeners = listeners;
       this.syncListeners = syncListeners;
       this.healthViews = healthViews;
       this.rings = rings;
-      this.appName = appName.isBlank() ? null : appName;
+      this.isolation = new AppIsolationFilter(appName);
     }
 
     /**
@@ -353,7 +354,7 @@ public class GrpcAppTransportConfiguration {
             return;
           }
           WorkerHeartbeatMessage heartbeat = WireCodec.decodeHeartbeat(frame);
-          if (heartbeat == null || !servesThisApp(heartbeat.appName())) {
+          if (heartbeat == null || isolation.dropIfForeign(heartbeat.appName(), log, "worker heartbeat")) {
             return;
           }
           view.onHeartbeat(heartbeat);
@@ -368,24 +369,6 @@ public class GrpcAppTransportConfiguration {
       if (currentRing != null) {
         currentRing.rebuildIfPossible(view);
       }
-    }
-
-    /**
-     * Whether a heartbeat belongs to this application's tenant.
-     *
-     * <p>The Worker stamps its own {@code zeta.app-name}; a Worker dedicated to another tenant
-     * broadcasts on the same streams, and recording it here would make this App's ring count a
-     * Worker that serves none of its keys. A sender that declares no tenant is foreign for the same
-     * reason {@link io.github.hyshmily.zeta.transport.AppIsolationFilter} treats one as foreign: an
-     * unlabelled frame cannot be proven to belong to this tenant, and accepting it would let a peer
-     * that omits the header bypass isolation. An App that declares no tenant of its own keeps
-     * isolation off and records every heartbeat.
-     *
-     * @param sender the heartbeat's application name, or {@code null}
-     * @return {@code true} when the heartbeat may be recorded in this App's health view
-     */
-    private boolean servesThisApp(@Nullable String sender) {
-      return appName == null || appName.equals(sender);
     }
   }
 }

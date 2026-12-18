@@ -15,8 +15,6 @@
  */
 package io.github.hyshmily.zeta.worker.detection.window;
 
-import org.springframework.util.Assert;
-
 /**
  * The aligned geometry of the one shared window, computed once at startup.
  *
@@ -51,11 +49,12 @@ public record WindowGeometry(int alignedSlices, long sliceMs, long windowMs, lon
    *                                  cannot hold one slice per aligned slot
    */
   public static WindowGeometry of(long configuredMs, int requestedSlices) {
-    Assert.isTrue(requestedSlices > 0, "slices must be positive, got " + requestedSlices);
-    Assert.isTrue(
-      requestedSlices <= MAX_ALIGNED_SLICES,
-      "slices must be <= " + MAX_ALIGNED_SLICES + ", got " + requestedSlices
-    );
+    if (requestedSlices <= 0) {
+      throw new IllegalArgumentException("slices must be positive, got " + requestedSlices);
+    }
+    if (requestedSlices > MAX_ALIGNED_SLICES) {
+      throw new IllegalArgumentException("slices must be <= " + MAX_ALIGNED_SLICES + ", got " + requestedSlices);
+    }
 
     int aligned =
       (requestedSlices & (requestedSlices - 1)) == 0
@@ -63,10 +62,11 @@ public record WindowGeometry(int alignedSlices, long sliceMs, long windowMs, lon
         : Integer.highestOneBit(requestedSlices - 1) << 1;
     // Rounding up can push configuredMs / aligned to 0 (15ms over 10 slices becomes 16, so 0),
     // which would divide by zero on every add and window read.
-    Assert.isTrue(
-      configuredMs >= aligned,
-      "windowDurationMs (" + configuredMs + ") must be >= aligned slices (" + aligned + ") to avoid division by zero"
-    );
+    if (configuredMs < aligned) {
+      throw new IllegalArgumentException(
+        "windowDurationMs (" + configuredMs + ") must be >= aligned slices (" + aligned + ") to avoid division by zero"
+      );
+    }
     long sliceMs = configuredMs / aligned;
     return new WindowGeometry(aligned, sliceMs, aligned * sliceMs, configuredMs);
   }

@@ -1041,7 +1041,7 @@ sealed interface CachePlan {
         return null;
       }
       try {
-        return validateIntegerMillis(Long.parseLong(numeric), role, method, literal, disableAllowed);
+        return validateMillis(Long.parseLong(numeric), role, method, literal, disableAllowed, true);
       } catch (NumberFormatException overflow) {
         throw new IllegalStateException(
           role + " literal '" + literal + "' on " + method + " exceeds the long range",
@@ -1181,40 +1181,6 @@ sealed interface CachePlan {
       return true;
     }
 
-    /** Validates an integer TTL literal. */
-    private static long validateIntegerMillis(
-      long millis,
-      String role,
-      Method method,
-      String literal,
-      boolean disableAllowed
-    ) {
-      if (millis < DISABLE) {
-        throw new IllegalStateException(
-          role +
-            " '" +
-            literal +
-            "' on " +
-            method +
-            (disableAllowed
-              ? " is negative; only -1 and >= 0 are accepted (use a long literal such as 2592000000L)"
-              : " is negative; only >= 0 is accepted (use a long literal such as 2592000000L)")
-        );
-      }
-      if (millis == DISABLE) {
-        if (!disableAllowed) {
-          throw cannotDisable(role, method, literal);
-        }
-        return DISABLE;
-      }
-      try {
-        CacheEntry.requireEncodableTtl(millis, role);
-      } catch (IllegalArgumentException e) {
-        throw new IllegalStateException(role + " '" + literal + "' on " + method + " is out of range: " + millis, e);
-      }
-      return millis;
-    }
-
     /**
      * An integral result must be exactly representable as a {@code long}: a {@code BigInteger} or
      * {@code BigDecimal} outside the range fails instead of wrapping, because a wrapped negative
@@ -1241,24 +1207,55 @@ sealed interface CachePlan {
       } else {
         evaluated = value.longValue();
       }
-      if (evaluated == DISABLE) {
+      return validateMillis(evaluated, role, method, value, disableAllowed, false);
+    }
+
+    /**
+     * Validates a millisecond value shared by integer literals and evaluated SpEL numbers: the
+     * disable sentinel is honored where allowed, negative values are refused, and the positive value
+     * must fit the packed entry range.
+     */
+    private static long validateMillis(
+      long millis,
+      String role,
+      Method method,
+      Object display,
+      boolean disableAllowed,
+      boolean literal
+    ) {
+      if (millis == DISABLE) {
         if (!disableAllowed) {
-          throw cannotDisable(role, method, value);
+          throw cannotDisable(role, method, display);
         }
         return DISABLE;
       }
-      if (evaluated < 0L) {
-        throw invalidValue(role, method, value, disableAllowed ? "must be >= -1" : "must be >= 0");
-      }
-      try {
-        CacheEntry.requireEncodableTtl(evaluated, role);
-      } catch (IllegalArgumentException e) {
+      if (millis < 0L) {
+        if (!literal) {
+          throw invalidValue(role, method, display, disableAllowed ? "must be >= -1" : "must be >= 0");
+        }
         throw new IllegalStateException(
-          role + " evaluated to " + value + " for " + method + "; the value is out of range",
-          e
+          role +
+            " '" +
+            display +
+            "' on " +
+            method +
+            (disableAllowed
+              ? " is negative; only -1 and >= 0 are accepted (use a long literal such as 2592000000L)"
+              : " is negative; only >= 0 is accepted (use a long literal such as 2592000000L)")
         );
       }
-      return evaluated;
+      try {
+        CacheEntry.requireEncodableTtl(millis, role);
+      } catch (IllegalArgumentException e) {
+        if (!literal) {
+          throw new IllegalStateException(
+            role + " evaluated to " + display + " for " + method + "; the value is out of range",
+            e
+          );
+        }
+        throw new IllegalStateException(role + " '" + display + "' on " + method + " is out of range: " + millis, e);
+      }
+      return millis;
     }
 
     /**

@@ -653,8 +653,12 @@ public class SingleFlight {
     stranded.addAll(detachedActive);
     inFlightLoads.invalidateAll();
     detachedActive.clear();
+    if (stranded.isEmpty()) {
+      return;
+    }
+    RejectedExecutionException closedError = new RejectedExecutionException("SingleFlight closed");
     for (InFlight flight : stranded) {
-      failForClose(flight);
+      failForClose(flight, closedError);
     }
   }
 
@@ -708,7 +712,7 @@ public class SingleFlight {
     } catch (RuntimeException | Error e) {
       InFlight candidate = created[0];
       if (candidate != null) {
-        breaker.onAbandoned(candidate.stamp());
+        tryAbandonBreaker(candidate);
       }
       throw e;
     }
@@ -992,14 +996,25 @@ public class SingleFlight {
    * @param flight the flight being retired on close
    */
   private void failForClose(InFlight flight) {
-    if (flight.batch != null) {
-      failBatchForClose(flight.batch, flight);
+    failForClose(flight, new RejectedExecutionException("SingleFlight closed"));
+  }
+
+  private void failForClose(InFlight flight, RejectedExecutionException cause) {
+    BatchExecution batch = flight.batch;
+    if (batch != null) {
+      // A completed batch flight has already settled its token; skipping it keeps the close sweep
+      // from re-running the batch failure once per key.
+      if (!flight.isDone()) {
+        failBatchForClose(batch, flight, cause);
+      }
       return;
     }
     // Fail the waiters first: cancelling the task completes the flight with a cancellation, which
-    // would classify a coordinated shutdown as a failed load instead of a suppression.
+    // would classify a coordinated shutdown as a failed load instead of a suppression. A late
+    // submission that attached its task after close settled the flight still reaches here, so the
+    // task is cancelled and any backlog slot claimed in the meantime is released.
     releasePending(flight);
-    abandonFlight(flight, new RejectedExecutionException("SingleFlight closed"));
+    abandonFlight(flight, cause);
     flight.cancelTask();
   }
 
@@ -1011,9 +1026,9 @@ public class SingleFlight {
    *
    * @param batch         the batch the trigger flight belongs to
    * @param triggerFlight the flight close() observed; the coordinator token skips this step
+   * @param rejected      the shared shutdown exception propagated to waiting callers
    */
-  private void failBatchForClose(BatchExecution batch, InFlight triggerFlight) {
-    RejectedExecutionException rejected = new RejectedExecutionException("SingleFlight closed");
+  private void failBatchForClose(BatchExecution batch, InFlight triggerFlight, RejectedExecutionException rejected) {
     releasePending(batch.token);
     boolean won = tryAbandonBreaker(batch.token);
     if (triggerFlight != batch.token) {

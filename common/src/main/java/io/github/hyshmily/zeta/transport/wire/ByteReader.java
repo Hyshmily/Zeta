@@ -63,21 +63,6 @@ public final class ByteReader {
   }
 
   /**
-   * Reads one four-byte big-endian int.
-   *
-   * @return the value
-   */
-  public int readInt() {
-    int value =
-      ((buffer[position] & 0xFF) << 24) |
-      ((buffer[position + 1] & 0xFF) << 16) |
-      ((buffer[position + 2] & 0xFF) << 8) |
-      (buffer[position + 3] & 0xFF);
-    position += Integer.BYTES;
-    return value;
-  }
-
-  /**
    * Reads one eight-byte big-endian long.
    *
    * @return the value

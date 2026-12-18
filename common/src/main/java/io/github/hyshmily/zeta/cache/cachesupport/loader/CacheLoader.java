@@ -168,7 +168,8 @@ public interface CacheLoader<K, V> {
    * key's ordered sync dispatcher. Implementations must be thread-safe, cheap,
    * non-blocking, side-effect free and independent of caller thread state —
    * this is a predicate, not a second data-source call. An exception thrown
-   * here is treated like a loader failure and propagates on the read path.
+   * here is treated as a refusal: it never escapes the engine, and the value
+   * is not stored in L1.
    *
    * <p>Defaults to {@code true} (admit every value), so a loader implemented
    * as a lambda or method reference need not override it.

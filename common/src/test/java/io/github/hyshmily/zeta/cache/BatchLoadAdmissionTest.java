@@ -148,6 +148,37 @@ class BatchLoadAdmissionTest {
     }
   }
 
+  @Test
+  @DisplayName("a throwing isCacheable declines only its key and does not fail the batch")
+  void throwingIsCacheableDeclinesOnlyItsKey() {
+    try (StampTestSupport support = new StampTestSupport(null)) {
+      BatchCacheLoader<String, String> loader = new BatchCacheLoader<>() {
+        @Override
+        public Map<String, String> loadBatch(Set<String> keys) {
+          Map<String, String> out = new LinkedHashMap<>();
+          for (String key : keys) {
+            out.put(key, "v-" + key);
+          }
+          return out;
+        }
+
+        @Override
+        public boolean isCacheable(String key, String value) {
+          if (key.equals("a")) {
+            throw new IllegalStateException("broken predicate");
+          }
+          return true;
+        }
+      };
+
+      Map<String, String> result = support.cache.getAll(List.of("a", "b"), loader, GetPolicy.defaults());
+
+      assertThat(result).containsExactlyInAnyOrderEntriesOf(Map.of("a", "v-a", "b", "v-b"));
+      assertThat(support.cache.<String>peek("a")).isNull();
+      assertThat(support.cache.<String>peek("b")).isEqualTo("v-b");
+    }
+  }
+
   /** A batch loader that records each loadBatch / reloadBatch call and admits per test. */
   private static final class RecordingBatchLoader implements BatchCacheLoader<String, String> {
 

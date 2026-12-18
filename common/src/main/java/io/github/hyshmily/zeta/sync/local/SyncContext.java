@@ -848,12 +848,11 @@ public class SyncContext {
 
     if (applied.changed()) {
       CacheEntry current = applied.current();
-      if (current != null && entryLifecycle.staleAgainstInvalidation(key, current.getDataVersion())) {
+      if (current != null && entryLifecycle.discardIfCleared(key, current)) {
         // A clear or prefix clear published its watermark between this write's guard and its insert.
         // The sweep walks the table weakly and may already have passed this bin, so the entry has to
         // be withdrawn here — otherwise a peer value a clear already covered would be served as a
         // hit until its hard deadline. Conditional on the instance, so a newer write survives.
-        cache.asMap().remove(key, current);
         return WriteResult.refused(SkipReason.INVALIDATION_TOMBSTONE);
       }
       // Kill the key's in-flight load: it started before this write and could otherwise commit an
@@ -1638,16 +1637,22 @@ public class SyncContext {
       }
       fallbackSweepRunning = true;
     }
+    submitFallbackSweep();
+  }
+
+  /**
+   * Submits the fallback drain, running it inline when the sweep executor refuses so the clear
+   * still lands before delivery is acknowledged. Any other submission failure releases the drain
+   * flag before propagating: a flag left set would block every later refused clear from scheduling
+   * a drain.
+   */
+  private void submitFallbackSweep() {
     Runnable task = this::drainFallbackSweep;
     try {
       sweepExecutor.execute(task);
     } catch (RejectedExecutionException ignored) {
-      // A rejected sweep runs inline so the clear still lands before the delivery is acknowledged.
       task.run();
     } catch (RuntimeException | Error failure) {
-      // Any other submission failure leaves no task to clear the flag. Without this reset the drain
-      // stays "running" forever: every later refused clear only merges into the pending sets, and
-      // the prefix map grows for a sweep that will never be submitted.
       synchronized (fallbackSweepLock) {
         fallbackSweepRunning = false;
       }
@@ -1705,17 +1710,7 @@ public class SyncContext {
           // An Error escaped the sweep after concurrent refusals merged into the pending set; the
           // loop never saw them, so a replacement drain must be submitted instead of clearing the
           // flag and leaving those watermarks unswept forever.
-          Runnable task = this::drainFallbackSweep;
-          try {
-            sweepExecutor.execute(task);
-          } catch (RejectedExecutionException ignored) {
-            task.run();
-          } catch (RuntimeException | Error failure) {
-            synchronized (fallbackSweepLock) {
-              fallbackSweepRunning = false;
-            }
-            throw failure;
-          }
+          submitFallbackSweep();
         }
       }
     }

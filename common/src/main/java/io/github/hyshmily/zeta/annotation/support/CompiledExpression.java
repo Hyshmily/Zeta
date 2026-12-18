@@ -55,7 +55,6 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
 public final class CompiledExpression {
 
   private static final TypeDescriptor BOOLEAN_TYPE = TypeDescriptor.valueOf(Boolean.class);
-  private static final TypeDescriptor NUMBER_TYPE = TypeDescriptor.valueOf(Number.class);
 
   /** The shared absent expression marker. */
   public static final CompiledExpression ABSENT = new CompiledExpression(
@@ -295,26 +294,6 @@ public final class CompiledExpression {
   public @Nullable Object getValue(@Nullable EvaluationContext context) {
     Expression expr = this.expression;
     return expr == null ? null : expr.getValue(resolveContext(context));
-  }
-
-  /**
-   * Evaluates this expression and reads the result as a number, converting only when the value is
-   * not already one.
-   *
-   * @param context the phase context, or {@code null} when the expression reads no invocation state
-   * @return the evaluated number, or {@code null} if absent or the expression evaluates to {@code null}
-   */
-  public @Nullable Number getNumber(@Nullable EvaluationContext context) {
-    Expression expr = this.expression;
-    if (expr == null) {
-      return null;
-    }
-    EvaluationContext ctx = resolveContext(context);
-    Object value = expr.getValue(ctx);
-    if (value == null || value instanceof Number) {
-      return (Number) value;
-    }
-    return (Number) ctx.getTypeConverter().convertValue(value, TypeDescriptor.forObject(value), NUMBER_TYPE);
   }
 
   /**
