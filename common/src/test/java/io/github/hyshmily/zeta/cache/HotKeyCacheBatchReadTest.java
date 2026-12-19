@@ -37,7 +37,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlig
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
@@ -241,15 +240,7 @@ class HotKeyCacheBatchReadTest {
 
       String key = "users:42";
       long oldDeadline = TimeSource.monotonicMillis() + 30L;
-      l1.put(
-        key,
-        EntryDraft.blank(ttlPolicy)
-          .value("v1")
-          .version(1L)
-          .ttl(60_000L, 1L)
-          .expiryAt(oldDeadline, TimeSource.monotonicMillis() - 1L)
-          .build()
-      );
+      l1.put(key, CacheEntry.create("v1", 1L, 60_000L, oldDeadline, 1L, TimeSource.monotonicMillis() - 1L));
 
       var renewal = refresher.renewHard(key, () -> new VersionedValue("from-old-bg", 50L), v -> true);
       Runnable bgTask = queued.poll();

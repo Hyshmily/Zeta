@@ -30,13 +30,14 @@ and the decision.
 
 **A report batch is judged by its header, before its keys are decoded.** The ingest gates —
 tenant, detection switch, incarnation fence, optional staleness — read only fixed-width fields, so the
-decoder applies them through one `ReportGate` immediately after the frame's count: a refused batch is
-dropped without allocating the key and count arrays or UTF-8 decoding a single key. The previous shape
-decoded the whole batch first and asked afterwards, which cost two arrays and up to
-`ReportMessage.MAX_ENTRIES` strings for a fact the header already carried. The one batch that made
-that visible was the bulk replay after a restart: every App's dispatcher still held reports addressed
-to the previous incarnation, and the Worker decoded all of them only to compare an epoch it had
-already read. Owner: `WireCodec.decodeReport`, `WireCodec.ReportGate`,
+decoder applies them through one `ReportGate` immediately after the frame's count (cached on
+`ReportConsumer` as a `final` `headerGate` field rather than capturing `this::acceptHeader` per
+frame): a refused batch is dropped without allocating the key and count arrays or UTF-8 decoding a
+single key. The previous shape decoded the whole batch first and asked afterwards, which cost two
+arrays and up to `ReportMessage.MAX_ENTRIES` strings for a fact the header already carried. The one
+batch that made that visible was the bulk replay after a restart: every App's dispatcher still held
+reports addressed to the previous incarnation, and the Worker decoded all of them only to compare an
+epoch it had already read. Owner: `WireCodec.decodeReport`, `WireCodec.ReportGate`,
 `ReportConsumer.acceptHeader`.
 
 **The Worker's lifecycle phases follow the report path.** Spring starts `SmartLifecycle` beans
@@ -714,8 +715,9 @@ the top bucket and is re-evaluated on its rare rotations, which covers hour-scal
 values without another level. Each level's `occupied` word is conservative in the useful direction:
 a bit is set only when a deadline lands in that slot and cleared by the cascade that scans it, and a
 node that leaves early only leaves a stale bit behind. `advance` therefore skips a level whose word
-is zero — the cascade could only clear bits that are already clear — instead of walking up to
-`buckets.length` empty sentinels on every idle wake-up. Owner: `TimerWheel`.
+is zero — the cascade could only clear bits that are already clear — and `cascade` skips any slot
+whose bit is `0` before dereferencing `buckets[slot]` / `wheelNext` or clearing the bit, avoiding
+walks over empty sentinels on idle wake-ups and sparse cascades. Owner: `TimerWheel`.
 
 **The wheel adds no per-seat object and no deadline field.** The node is the `HE`: two
 references and one `int` link state, with `nextCheckAt` reused as the timer's variable time and the

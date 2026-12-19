@@ -1541,6 +1541,7 @@ public class HotKeyCache {
       // frame may carry, so the sender does not have to split the list again downstream.
       int blockSize = Math.min(remaining, STAMP_BLOCK_SIZE);
       long base = stampClock.nextStamps(blockSize);
+      long now = TimeSource.monotonicMillis();
       // One control frame per block replaces a value broadcast per key.
       List<SyncEntry> invalidations = sync ? new ArrayList<>(blockSize) : null;
       int applied = 0;
@@ -1549,7 +1550,7 @@ public class HotKeyCache {
         Map.Entry<String, ?> entry = iterator.next();
         long stamp = base + applied;
         if (
-          applyWrite(entry.getKey(), entry.getValue(), stamp, effectiveHard, effectiveSoft) != null &&
+          applyWrite(entry.getKey(), entry.getValue(), stamp, effectiveHard, effectiveSoft, now) != null &&
           invalidations != null
         ) {
           invalidations.add(new SyncEntry(entry.getKey(), stamp));
@@ -1693,10 +1694,14 @@ public class HotKeyCache {
    * @return the applied entry, or {@code null} when the version guard refused the write
    */
   private @Nullable CacheEntry applyWrite(String key, Object value, long stamp, long hardTtl, long softTtl) {
+    return applyWrite(key, value, stamp, hardTtl, softTtl, TimeSource.monotonicMillis());
+  }
+
+  private @Nullable CacheEntry applyWrite(String key, Object value, long stamp, long hardTtl, long softTtl, long now) {
     return finishApplied(
       key,
       EntryMutations.applyChanged(caffeineCache, key, entry ->
-        entryForWrite(key, entry, value, stamp, hardTtl, softTtl)
+        entryForWrite(key, entry, value, stamp, hardTtl, softTtl, now)
       ),
       WarmSignal.WRITE,
       true
@@ -1976,9 +1981,12 @@ public class HotKeyCache {
    * @param key   the business key
    * @param stamp the invalidation stamp
    */
-  @SuppressWarnings("NullAway") // ConcurrentMap.compute passes nullable existing and returns null to remove
   private void dropLocal(String key, long stamp) {
-    long now = TimeSource.monotonicMillis();
+    dropLocal(key, stamp, TimeSource.monotonicMillis());
+  }
+
+  @SuppressWarnings("NullAway") // ConcurrentMap.compute passes nullable existing and returns null to remove
+  private void dropLocal(String key, long stamp, long now) {
     boolean[] applied = { false };
     caffeineCache
       .asMap()
@@ -2015,12 +2023,13 @@ public class HotKeyCache {
     boolean remoteOnly = policy.scope() == InvalidatePolicy.Scope.REMOTE;
     boolean broadcast = policy.sync();
     forEachStampBlock(keys, (blockKeys, base) -> {
+      long now = remoteOnly ? 0L : TimeSource.monotonicMillis();
       List<SyncEntry> entries = broadcast ? new ArrayList<>(blockKeys.size()) : null;
       for (int i = 0; i < blockKeys.size(); i++) {
         String key = blockKeys.get(i);
         long stamp = base + i;
         if (!remoteOnly) {
-          dropLocal(key, stamp);
+          dropLocal(key, stamp, now);
         }
         if (entries != null) {
           entries.add(new SyncEntry(key, stamp));
@@ -2224,7 +2233,7 @@ public class HotKeyCache {
       this.immediate = immediate;
       this.ttlResolver = ttlResolver;
       this.stamped = stampedBatch(loader::reloadBatch);
-      this.flights = new LinkedHashMap<>(capacity);
+      this.flights = new HashMap<>(capacity);
       this.leaderOutcomes = new ConcurrentHashMap<>(capacity);
     }
 

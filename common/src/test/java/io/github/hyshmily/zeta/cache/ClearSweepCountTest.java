@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.cache;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.sync.local.SyncEvent;
 import io.github.hyshmily.zeta.sync.local.SyncHook;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -61,11 +60,6 @@ class ClearSweepCountTest {
 
   /** A NORMAL entry whose hard deadline has already passed on the monotonic axis. */
   private static CacheEntry expiredEntry(String value, long dataVersion) {
-    return EntryDraft.blank(null)
-      .value(value)
-      .version(dataVersion)
-      .ttl(1_000L, 0L)
-      .expiryAt(TimeSource.monotonicMillis() - 1L, Long.MAX_VALUE)
-      .build();
+    return CacheEntry.create(value, dataVersion, 1_000L, TimeSource.monotonicMillis() - 1L, 0L, Long.MAX_VALUE);
   }
 }

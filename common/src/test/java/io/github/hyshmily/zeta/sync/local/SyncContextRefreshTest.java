@@ -35,7 +35,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
@@ -473,21 +472,23 @@ class SyncContextRefreshTest {
   }
 
   private void resident(Object value) {
-    table.put(KEY, EntryDraft.blank(new TtlPolicy(properties)).value(value).version(1L).ttl(60_000L, 0L).build());
+    TtlPolicy ttlPolicy = new TtlPolicy(properties);
+    table.put(KEY, CacheEntry.create(value, 1L, 60_000L, ttlPolicy.hardExpireAt(60_000L), 0L, Long.MAX_VALUE));
   }
 
   /** A resident the local detector calls hot, so a load failure degrades by soft-expiring it. */
   private void hotResident(Object value) {
     when(detector.contains(KEY)).thenReturn(true);
-    table.put(KEY, EntryDraft.blank(new TtlPolicy(properties)).value(value).version(1L).ttl(60_000L, 60_000L).build());
+    TtlPolicy ttlPolicy = new TtlPolicy(properties);
+    table.put(
+      KEY,
+      CacheEntry.create(value, 1L, 60_000L, ttlPolicy.hardExpireAt(60_000L), 60_000L, ttlPolicy.softExpireAt(60_000L))
+    );
   }
 
   /** Closes the soft window without touching the value: the entry stays live but serves as stale. */
   private void softExpireResident() {
-    CacheEntry clipped = lifecycle
-      .editEntry(table.getIfPresent(KEY))
-      .softExpiryAt(TimeSource.monotonicMillis() - 1L)
-      .build();
+    CacheEntry clipped = table.getIfPresent(KEY).withSoftExpireAt(TimeSource.monotonicMillis() - 1L);
     table.put(KEY, clipped);
   }
 

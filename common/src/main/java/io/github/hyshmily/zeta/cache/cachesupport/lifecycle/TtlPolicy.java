@@ -19,7 +19,6 @@ import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.EntryView;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.time.Duration;
@@ -41,7 +40,7 @@ import org.jspecify.annotations.Nullable;
  * NTP step can neither expire a live entry nor extend an expired one.
  */
 @Internal
-public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
+public final class TtlPolicy {
 
   /** Upper cap on the random jitter bound so {@code bound + 1} never overflows {@code long}. */
   private static final long MAX_JITTER_MS = Long.MAX_VALUE / 2;
@@ -90,6 +89,17 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    */
   public boolean isLive(@Nullable CacheEntry entry) {
     return entry != null && !isLogicallyExpired(entry);
+  }
+
+  /**
+   * Whether the entry is servable at {@code now}: present and not past its hard deadline.
+   *
+   * @param entry the resident entry, or {@code null} for an absent key
+   * @param now   the per-call monotonic-millisecond timestamp
+   * @return whether the entry is servable at {@code now}
+   */
+  public boolean isLive(@Nullable CacheEntry entry, long now) {
+    return entry != null && !isLogicallyExpired(entry, now);
   }
 
   /**
@@ -283,7 +293,6 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    *                  for permanent entries)
    * @return the absolute monotonic-millisecond hard deadline
    */
-  @Override
   public long hardExpireAt(long hardTtlMs) {
     return hardExpireAt(hardTtlMs, TimeSource.monotonicMillis());
   }
@@ -304,7 +313,6 @@ public final class TtlPolicy implements EntryDraft.ExpiryArithmetic {
    * @return the absolute monotonic-millisecond soft deadline, or {@link Long#MAX_VALUE} when the
    *         window is disabled or never closes
    */
-  @Override
   public long softExpireAt(long softTtlMs) {
     return softExpireAt(softTtlMs, TimeSource.monotonicMillis());
   }

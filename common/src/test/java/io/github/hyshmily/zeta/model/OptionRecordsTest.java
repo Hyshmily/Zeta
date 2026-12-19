@@ -20,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.cache.cachesupport.policy.*;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
+import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -166,16 +166,16 @@ class OptionRecordsTest {
   }
 
   @Nested
-  @DisplayName("EntryDraft")
-  class Draft {
+  @DisplayName("CacheEntry")
+  class Entry {
 
     @Test
     @DisplayName("an unresolved or negative duration is rejected before it reaches L1")
     void negativeOrUnresolvedDurationIsRejected() {
-      assertThatThrownBy(() -> EntryDraft.blank(null).value("v").version(1L).ttl(-1L, 0L))
+      assertThatThrownBy(() -> CacheEntry.create("v", 1L, -1L, Long.MAX_VALUE, 0L, Long.MAX_VALUE))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("must be resolved");
-      assertThatThrownBy(() -> EntryDraft.blank(null).value("v").version(1L).ttl(0L, -1L)).isInstanceOf(
+      assertThatThrownBy(() -> CacheEntry.create("v", 1L, 0L, Long.MAX_VALUE, -1L, Long.MAX_VALUE)).isInstanceOf(
         IllegalArgumentException.class
       );
     }
@@ -183,11 +183,8 @@ class OptionRecordsTest {
     @Test
     @DisplayName("a soft TTL beyond the hard one is inert, not rejected")
     void softBeyondHardIsAccepted() {
-      // Caffeine expires on the earlier of the two, so the soft window simply
-      // never opens. Rejecting it would forbid the single-field updates
-      // (hardTtl/softTtl) that extend one side of a live entry.
       assertThatCode(() ->
-        EntryDraft.blank(null).value("v").version(1L).ttl(5_000L, 30_000L)
+        CacheEntry.create("v", 1L, 5_000L, Long.MAX_VALUE, 30_000L, Long.MAX_VALUE)
       ).doesNotThrowAnyException();
     }
   }

@@ -492,7 +492,7 @@ public class SingleFlight {
     if (distinctShardKeys.isEmpty()) {
       return results;
     }
-    Map<String, InFlight> flights = new LinkedHashMap<>(CollectionSizing.capacity(distinctShardKeys.size()));
+    Map<String, InFlight> flights = new HashMap<>(CollectionSizing.capacity(distinctShardKeys.size()));
     dispatchShard(shard, distinctShardKeys, flights, batchReader, false, leaderCommit);
     for (String key : distinctShardKeys) {
       results.put(key, settleAsync(key, Objects.requireNonNull(flights.get(key), key)));
@@ -1034,7 +1034,7 @@ public class SingleFlight {
     boolean callerRuns,
     BiConsumer<String, ? super T> leaderCommit
   ) {
-    Map<String, InFlight> flights = new LinkedHashMap<>(CollectionSizing.capacity(distinct.size()));
+    Map<String, InFlight> flights = new HashMap<>(CollectionSizing.capacity(distinct.size()));
     CircuitBreakerRegistry.forEachShard(
       distinct,
       breakerRegistry::shardOf,

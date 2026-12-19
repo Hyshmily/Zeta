@@ -602,7 +602,6 @@ public class HeavyKeeper implements TopK {
     }
 
     int winBase = base + SLOT_WINDOWS_OFFSET;
-    long sumBefore = table[base + SLOT_SUM_OFFSET];
     long totalSubtracted = 0L;
     long carry = 0L;
 
@@ -618,7 +617,7 @@ public class HeavyKeeper implements TopK {
         table[off] = (int) newVal;
       }
     }
-    SLOT.setRelease(table, base + SLOT_SUM_OFFSET, (int) Math.max(0L, sumBefore - totalSubtracted));
+    SLOT.setRelease(table, base + SLOT_SUM_OFFSET, (int) Math.max(0L, cur - totalSubtracted));
     return maxCount;
   }
 
@@ -918,6 +917,7 @@ public class HeavyKeeper implements TopK {
     try {
       // The sweep may drop members below k; the fast-reject floor is only meaningful on a full set.
       minMemberCount = 0L;
+      long minObserved = Long.MAX_VALUE;
       for (Node node : members.values()) {
         synchronizeMemberCount(node);
         // Tombstone first, then unlink: a lock-free raise that lands in this window observes
@@ -925,6 +925,9 @@ public class HeavyKeeper implements TopK {
         for (;;) {
           int count = node.count;
           if (count >= expelBelowCount) {
+            if (count < minObserved) {
+              minObserved = count;
+            }
             break;
           }
           if ((int) MEMBER_COUNT.compareAndExchange(node, count, DETACHED) == count) {
@@ -934,8 +937,8 @@ public class HeavyKeeper implements TopK {
           }
         }
       }
-      if (members.size() >= k) {
-        minMemberCount = scannedMinCount();
+      if (members.size() >= k && minObserved != Long.MAX_VALUE) {
+        minMemberCount = minObserved;
       }
     } finally {
       admissionLock.unlock();
@@ -1002,8 +1005,14 @@ public class HeavyKeeper implements TopK {
    * @return the scanned minimum count, or {@code 0} for an empty set
    */
   private long scannedMinCount() {
-    MinPair pair = findTwoSmallest();
-    return pair.min() == null ? 0L : pair.minCount();
+    long minVal = Long.MAX_VALUE;
+    for (Node node : members.values()) {
+      long count = node.count;
+      if (count < minVal) {
+        minVal = count;
+      }
+    }
+    return minVal == Long.MAX_VALUE ? 0L : minVal;
   }
 
   /**

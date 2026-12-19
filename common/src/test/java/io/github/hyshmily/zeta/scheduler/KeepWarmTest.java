@@ -31,7 +31,6 @@ import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.heat.HeatDirectory;
@@ -122,7 +121,18 @@ class KeepWarmTest {
       new TtlPolicy(props),
       props
     );
-    entry = EntryDraft.blank(new TtlPolicy(props)).value("v").version(1L).ttl(60_000L, 30_000L).build();
+    entry = entry(new TtlPolicy(props), "v", 1L, 60_000L, 30_000L);
+  }
+
+  private static CacheEntry entry(TtlPolicy ttlPolicy, Object value, long version, long hardTtlMs, long softTtlMs) {
+    return CacheEntry.create(
+      value,
+      version,
+      hardTtlMs,
+      ttlPolicy.hardExpireAt(hardTtlMs),
+      softTtlMs,
+      ttlPolicy.softExpireAt(softTtlMs)
+    );
   }
 
   private void grantClusterLease() {
@@ -163,7 +173,7 @@ class KeepWarmTest {
     );
     // A one-second soft window against a two-second floor: the soft deadline cannot hold a
     // renewal, so the long hard TTL is the deadline that must be defended.
-    CacheEntry shortWindow = EntryDraft.blank(ttlPolicy).value("v").version(1L).ttl(60_000L, 1_000L).build();
+    CacheEntry shortWindow = entry(ttlPolicy, "v", 1L, 60_000L, 1_000L);
     grantClusterLease();
     cache.put(KEY, shortWindow);
 
@@ -280,7 +290,7 @@ class KeepWarmTest {
   void shortWindow_shouldKeepTheLeadBelowAQuarterOfTheWindow() {
     grantClusterLease();
     props.getWarm().getKeepWarm().setLeadMaxMs(100L);
-    CacheEntry shortEntry = EntryDraft.blank(new TtlPolicy(props)).value("v").version(1L).ttl(1_000L, 0L).build();
+    CacheEntry shortEntry = entry(new TtlPolicy(props), "v", 1L, 1_000L, 0L);
     cache.put(KEY, shortEntry);
 
     keepWarm.scheduleIfEligible(KEY, shortEntry, WarmSignal.HEAT);
@@ -298,7 +308,7 @@ class KeepWarmTest {
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
 
-    CacheEntry version2 = EntryDraft.blank(new TtlPolicy(props)).value("v2").version(2L).ttl(60_000L, 30_000L).build();
+    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 30_000L);
     cache.put(KEY, version2);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.WRITE);
     scheduled.get().run();
@@ -319,7 +329,7 @@ class KeepWarmTest {
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
 
     // A write re-arms the cycle and a real read lands on it while the tide is still walking.
-    CacheEntry version2 = EntryDraft.blank(new TtlPolicy(props)).value("v2").version(2L).ttl(60_000L, 30_000L).build();
+    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 30_000L);
     cache.put(KEY, version2);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.WRITE);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.READ);
@@ -336,7 +346,7 @@ class KeepWarmTest {
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
 
-    CacheEntry version2 = EntryDraft.blank(new TtlPolicy(props)).value("v2").version(2L).ttl(60_000L, 30_000L).build();
+    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 30_000L);
     cache.put(KEY, version2);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
     scheduled.get().run();
@@ -433,11 +443,7 @@ class KeepWarmTest {
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
     Runnable oldFire = scheduled.get();
 
-    CacheEntry permanent = EntryDraft.blank(new TtlPolicy(props))
-      .value("p")
-      .version(2L)
-      .ttl(Long.MAX_VALUE, 0L)
-      .build();
+    CacheEntry permanent = entry(new TtlPolicy(props), "p", 2L, Long.MAX_VALUE, 0L);
     cache.put(KEY, permanent);
     keepWarm.scheduleIfEligible(KEY, permanent, WarmSignal.WRITE);
 
@@ -499,13 +505,13 @@ class KeepWarmTest {
   @Test
   void aWriteAfterTheReadWindow_shouldNotCarryTheReadForward() throws Exception {
     grantClusterLease();
-    CacheEntry shortSoft = EntryDraft.blank(new TtlPolicy(props)).value("v").version(1L).ttl(60_000L, 300L).build();
+    CacheEntry shortSoft = entry(new TtlPolicy(props), "v", 1L, 60_000L, 300L);
     cache.put(KEY, shortSoft);
     keepWarm.scheduleIfEligible(KEY, shortSoft, WarmSignal.HEAT);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
     Thread.sleep(400L);
 
-    CacheEntry version2 = EntryDraft.blank(new TtlPolicy(props)).value("v2").version(2L).ttl(60_000L, 300L).build();
+    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 300L);
     cache.put(KEY, version2);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.WRITE);
     scheduled.get().run();
@@ -534,7 +540,7 @@ class KeepWarmTest {
 
     // Once a newer live version is resident, the next read tide immediately replaces the
     // exhausted placeholder without waiting for periodic cleanUp().
-    CacheEntry version2 = EntryDraft.blank(new TtlPolicy(props)).value("v2").version(2L).ttl(60_000L, 30_000L).build();
+    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 30_000L);
     cache.put(KEY, version2);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 3L);
 

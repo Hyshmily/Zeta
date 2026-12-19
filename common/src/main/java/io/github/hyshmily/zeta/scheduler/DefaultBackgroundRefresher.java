@@ -21,11 +21,11 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.TimeSource;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Collection;
@@ -946,11 +946,15 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
             }
           }
           CacheEntry base = entry != null ? entry : snapshot;
-          EntryDraft draft = entryLifecycle
-            .editEntry(base)
-            .value(loaded.value())
-            .version(Math.max(base.getDataVersion(), loaded.dataVersion()));
-          CacheEntry updated = (hard ? draft.rearmExpiry() : draft.rearmSoftExpiry()).build();
+          long now = TimeSource.monotonicMillis();
+          long nextHard = hard ? ttlPolicy.hardExpireAt(base.getHardTtlMs(), now) : base.getHardExpireAtMs();
+          long nextSoft = ttlPolicy.softExpireAt(base.getSoftTtlMs(), now);
+          CacheEntry updated = base.withRefreshed(
+            loaded.value(),
+            Math.max(base.getDataVersion(), loaded.dataVersion()),
+            nextHard,
+            nextSoft
+          );
           if (hard) {
             outcome[0] = new RenewOutcome.Applied(updated);
           }
@@ -987,11 +991,12 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
             return entry;
           }
           closed[0] = true;
-          EntryDraft draft = entryLifecycle.editEntry(entry);
-          if (entry.getHardExpireAtMs() == Long.MAX_VALUE && entry.getSoftTtlMs() > 0L) {
-            return draft.rearmSoftExpiry().build();
-          }
-          return draft.softExpiryAt(entry.getHardExpireAtMs()).build();
+          long softTtlMs = entry.getSoftTtlMs();
+          long hardExpireAtMs = entry.getHardExpireAtMs();
+          long nextSoft = hardExpireAtMs == Long.MAX_VALUE && softTtlMs > 0L
+            ? ttlPolicy.softExpireAt(softTtlMs)
+            : hardExpireAtMs;
+          return entry.withSoftExpireAt(nextSoft);
         });
       if (closed[0]) {
         log.debug("Background soft refresh settled without a value; closed the retry window for key={}", key);

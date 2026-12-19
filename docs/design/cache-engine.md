@@ -98,9 +98,14 @@ already traversed, every write path — foreground/prewarm fill (`HotKeyCache.fi
 write-through apply, peer value apply (`SyncContext.writePeerValue`), and background refresh
 settlement (`DefaultBackgroundRefresher.settleLoaded`) — calls `EntryLifecycle.discardIfCleared`
 after the bin unlocks to withdraw that exact instance via conditional identity `remove(key, stored)`.
-The conditional removal can never delete a newer write that landed meanwhile, and the read path
-never pays a watermark check on hits. Owner: `HotKeyCache.sweep`, `EntryLifecycle.discardIfCleared`,
-`HotKeyCache.finishApplied`, `DefaultBackgroundRefresher.settleLoaded`, `SyncContext.writePeerValue`.
+`discardIfCleared` checks only the lock-free table/prefix clear watermark snapshot (`watermarks`),
+never the per-key tombstone table: every `recordInvalidation` runs inside that key's L1 bin lock and
+is already serialized with the write's in-lock guard, so re-probing `invalidatedAt` after unlock
+paid a second Caffeine lookup on every write and could misclassify a subsequent per-key invalidation
+as a clear. The conditional removal can never delete a newer write that landed meanwhile, and the
+read path never pays a watermark check on hits. Owner: `HotKeyCache.sweep`,
+`EntryLifecycle.discardIfCleared`, `HotKeyCache.finishApplied`,
+`DefaultBackgroundRefresher.settleLoaded`, `SyncContext.writePeerValue`.
 
 **The write floor and the swept stamp are two watermarks, and the prefix fold only lifts the
 floor.** A saturated prefix table (`MAX_PREFIX_WATERMARKS`) folds every prefix into one stamp at the
@@ -143,16 +148,16 @@ Boundary: `HotKeyCache.table()`, `HotKeyCache.clearPrefix`, `KeyPattern.parse`,
 
 ## Entry model
 
-**Entries are immutable, built directly on value writes and copy-on-write through `EntryDraft`.**
-`CacheEntry` has no builder and no setters: direct value writes go through
-`EntryLifecycle.writeValue` (which constructs via `CacheEntry.create` without allocating a draft),
-and copy-on-write edits (refresh settlement, soft-close) go through `EntryDraft` via
-`newEntry()`/`editEntry()`/`of()`. The entry carries exactly what the data plane owns: the value,
-its `dataVersion`, the caller's resolved hard/soft durations and the two absolute deadlines.
-`EntryLifecycle` supplies the TTL arithmetic on both paths, so no caller can build an entry whose
-timestamps disagree with its durations. Collaborators that need the arithmetic take it from the
-lifecycle once at construction (`TtlPolicy` is stateless), instead of reaching through
-`entryLifecycle.ttlPolicy()` on every call.
+**Entries are immutable, built directly on value writes and derived copy-on-write without re-encoding.**
+`CacheEntry` has no setters: direct value writes go through `EntryLifecycle.writeValue` (which
+constructs via `CacheEntry.create`), and production copy-on-write edits (refresh settlement,
+soft-close, retry-window close) go directly through `CacheEntry.withRefreshed` and
+`CacheEntry.withSoftExpireAt`, copying the already-packed `int` TTL fields verbatim without
+allocating an intermediate draft or decoding/re-encoding durations. The entry carries exactly what
+the data plane owns: the value, its `dataVersion`, the caller's resolved hard/soft durations and the
+two absolute deadlines. `EntryLifecycle` supplies the TTL arithmetic on value writes, and
+collaborators that need the arithmetic take `TtlPolicy` from the lifecycle once at construction
+(`TtlPolicy` is stateless), instead of reaching through `entryLifecycle.ttlPolicy()` on every call.
 
 **No heat state on the entry.** A heat lease is a `HeatLease` in `HeatDirectory`, keyed by the
 cache key; it never enters the L1 value. Storing a decision next to a value would make every
@@ -165,23 +170,21 @@ fields, and no code path has to reconcile a state machine with a value.
 **Packing is load-bearing.** Each TTL duration is one `int`: bit 31 selects seconds, bits [0, 31)
 carry the magnitude. Values up to 2^31−1 ms (≈ 24.8 days) round-trip exactly; longer ones are
 stored in whole seconds rounded **up**, so the decoded duration never falls below the request and
-`encode(decode(x)) == encode(x)` — a no-op `EntryDraft.of(entry).build()` must not change the packed
+`encode(decode(x)) == encode(x)` — re-encoding decoded durations must not change the packed
 fields. `Long.MAX_VALUE` (permanent) is a dedicated sentinel that
 no real seconds encoding can collide with, and it is the _only_ permanent representation: every
-hard duration reaching a draft is resolved, so a `0` there is a caller bug the setter rejects
-rather than a second spelling of "forever". A blank draft starts at `Long.MAX_VALUE` for both hard
-fields, which keeps "a draft that never declared a TTL" total without inventing an unset state. The
+hard duration reaching `CacheEntry.create` is resolved, so a `0` there is a caller bug the factory rejects
+rather than a second spelling of "forever". Copy helpers (`withSoftExpireAt`, `withRefreshed`) carry the
+packed `int` fields directly without decoding or re-encoding. The
 absolute timestamps stay full `long`s and are the enforcement point — durations are nominal values
 used when a fresh value re-arms the entry.
 
-**One atomic mutation primitive.** `EntryMutations.apply` owns the "judge the resident, rebuild or
-remove it, report what the bin lock saw" shape for every in-place rewrite: the peer `REFRESH`
-apply, the refresh settlement, the versioned invalidate, the write-through apply and the load fill.
-The mutation returns the input instance for "no change", a new instance for a rewrite, or `null` for
-a removal; the call always returns the pre/post images it observed inside the compute — the pair is
-identical for a no-op — so no caller carries a mutable `boolean[]`/`CacheEntry[]` out of the compute
-and no caller has to infer "unchanged" from a null return. The mutation runs on an absent key too,
-which is what lets an invalidate record its tombstone in the same compute as the removal.
+**One atomic mutation primitive.** `EntryMutations.applyChanged` owns the "judge the resident,
+rebuild or leave it, report the newly written entry" shape for every in-place value write: the peer
+`REFRESH` apply, the write-through apply and the load fill. The mutation returns the input instance
+for "no change", a new instance for a rewrite, or `null` for a removal; `applyChanged` returns the
+newly written `CacheEntry` when the post-image differs by identity from the pre-image, or `null`
+when unchanged or removed — avoiding an intermediate wrapper record on every L1 write.
 
 **The post-image is the only "did it apply?" answer.** Identity, not the data version, separates a
 write that landed from one the guard refused: a refusal returns the resident instance it was handed,
@@ -209,7 +212,7 @@ Owner: `CacheEntry`, `EntryLifecycle.discardIfCleared`, `SyncContext.writePeerVa
 conflate "absent" with "not yet loaded", force every reader to distinguish two empties, and
 interact badly with admission and versioning.
 
-Owner: `CacheEntry`, `EntryDraft`, `EntryMutations`, `EntryLifecycle`.
+Owner: `CacheEntry`, `EntryMutations`, `EntryLifecycle`.
 
 ## TTL model
 
@@ -260,67 +263,65 @@ Owner: `ZetaProperties`, `TtlPolicy`.
 
 **The entry stores resolved durations only.** `CacheEntry` never holds an unresolved TTL: hard is
 positive (`Long.MAX_VALUE` = permanent), soft is `0` (disabled) or positive (`Long.MAX_VALUE` =
-never stale). `EntryDraft` rejects a non-positive hard duration and `CacheEntry` re-checks it in the
-constructor, so "0 = permanent" no longer exists inside L1 and "0 = unset" does not exist at all.
+never stale). `CacheEntry.create` rejects a non-positive hard duration and `CacheEntry`'s constructors
+are `private`, so "0 = permanent" no longer exists inside L1 and "0 = unset" does not exist at all.
 Every downstream consumer — `DefaultBackgroundRefresher`, the refresh
 settlement, the keep-warm renewal — uses the stored value directly. This is what makes a disabled
 soft window durable: inside the entry `0` is a decision, not a gap, and a consumer that substituted
-a default would be changing the caller's contract. Owner: `CacheEntry`, `EntryDraft`, `TtlPolicy`.
+a default would be changing the caller's contract. Owner: `CacheEntry`, `TtlPolicy`.
 
 **`Long.MAX_VALUE` means permanent for a hard TTL, and disabled for a soft window.** Pure logical
 expiry is expressed as a permanent hard TTL, which is a supported Caffeine `Expiry` value. The soft
 window has no separate "never stale" state: `TtlPolicy.softExpireAt` already treated
-`Long.MAX_VALUE` as an unarmed window, so `TtlContract`, `EntryDraft` and `CacheEntry.create`
+`Long.MAX_VALUE` as an unarmed window, so `TtlContract` and `CacheEntry.create`
 normalize a declared soft `Long.MAX_VALUE` to `0` at their boundaries instead of letting
 `hasSoftTtl()` and `evict` read a positive duration as an armed window. Both are ordinary
 declarations now — an explicit value, not a side effect of writing `0`. Owner: `TtlPolicy`,
-`EntryDraft.ExpiryArithmetic`, `TtlContract`, `CacheEntry`.
+`TtlContract`, `CacheEntry`.
 
-**The saturation decision belongs to the clock sample, not the sum.** `EntryDraft.SYSTEM` clamps to
+**The saturation decision belongs to the clock sample, not the sum.** `TtlPolicy.expireAtFrom` clamps to
 `Long.MAX_VALUE` only when the sample is already within the TTL of it
 (`now > Long.MAX_VALUE - ttlMs`). The monotonic axis is not guaranteed non-negative — a test clock
 or a negative-offset base hands out negative instants — and deciding on `now + ttlMs < 0` read an
 ordinary future deadline as a wrap: at `now = -10_000` a 1 s TTL was clamped to `Long.MAX_VALUE`, so
 the entry became permanent instead of expiring one second later, and no later declaration could undo
-that for the life of the process. `TtlPolicy.expireAtFrom` always decided this way; the draft's
-plain arithmetic now shares the rule instead of re-deriving it. Owner: `EntryDraft.SYSTEM`,
-`TtlPolicy.expireAtFrom`.
+that for the life of the process. Every entry creation and refresh derives its deadlines through this
+single rule instead of re-deriving it. Owner: `TtlPolicy.expireAtFrom`.
 
 **A TTL must be representable before it reaches L1.** The packed entry stores a hard/soft duration
 as a unit bit plus a 31-bit magnitude, so the largest finite duration is `2^31 - 1` seconds
 (about 68 years). A value above that but below `Long.MAX_VALUE` is rejected at the option, annotation
-and draft boundaries through `CacheEntry.requireResolvedHardTtl` / `requireEncodableTtl`; otherwise the
+and entry boundaries through `CacheEntry.requireResolvedHardTtl` / `requireEncodableTtl`; otherwise the
 failure surfaced inside an L1 `compute` or a transaction's after-commit hook, after the business side
 effect had already run. The annotation planner folds a constant TTL at bean creation and rejects the
 out-of-range value there; a dynamic expression on `@ZetaPut` that evaluates out of range throws with
 the attribute role and method instead of reaching L1 or degrading to the configured default;
 `TtlDeclaration` validates a read plan's folded static lifetime, `PutPolicy` validates both in its
 compact constructor, `TtlContract` validates its resolved hard/soft pair in its compact constructor
-so a direct construction cannot carry an unresolved or unencodable lifetime into an entry draft,
+so a direct construction cannot carry an unresolved or unencodable lifetime into a `CacheEntry`,
 `WorkerIdentity` trims its node id and rejects a negative epoch at construction instead of on the
 heartbeat or snapshot thread, and `CachePlan.Ttl` validates annotation literals and dynamic results
 through one rule before entering L1 or a transaction. Owner:
-`TtlDeclaration`, `PutPolicy`, `TtlContract`, `WorkerIdentity`, `CachePlan.Ttl`, `EntryDraft`,
-`CacheEntry`.
+`TtlDeclaration`, `PutPolicy`, `TtlContract`, `WorkerIdentity`, `CachePlan.Ttl`, `CacheEntry`.
 
 **An expiry deadline saturates; it never wraps.** `TtlPolicy.expireAtFrom` computes
 `now + max(1, ttl + jitter)` and clamps to `Long.MAX_VALUE` when the jittered duration or the final
 sum would overflow. `hardExpireAt` / `softExpireAt` are public arithmetic: the packed entry rejects
-an unencodable finite duration at the entry boundary, but a direct caller (or `EntryDraft.SYSTEM`)
+an unencodable finite duration at the entry boundary, but a direct caller
 can still pass a `long` near the maximum. A plain addition of such a TTL and its positive jitter
 wrapped negative, and every expiry predicate (`isLogicallyExpired`, `isSoftExpired`) reads a
 negative deadline as already expired: the entry was born expired, so the very next read missed and
 re-invoked the reader even though the write had succeeded. Saturation keeps the deadline in the
 future, the only safe direction for a nominal TTL. Owner: `TtlPolicy.expireAtFrom`.
 
-**A declaration is resolved before the entry draft, never inside it.** `HotKeyCache.commitRead`
+**A declaration is resolved before entry construction, never inside it.** `HotKeyCache.commitRead`
 resolves the read's fill lifetime (the plan's static `TtlDeclaration`, else the key's pattern
 `TtlContract`, else the live global defaults) before `loadCacheEntry` builds the entry, and `new
-PutPolicy(0, -1, false)` resolves both overrides through `TtlPolicy` before `applyWrite`. The draft now
+PutPolicy(0, -1, false)` resolves both overrides through `TtlPolicy` before `applyWrite`. `CacheEntry.create`
 rejects an unresolved `0` hard duration instead of reinterpreting it: the previous
 "`0` = permanent" mapping meant a load that never set a hard TTL would never expire, and a caller
 that passed a raw declaration by mistake got the opposite of the default. Owner:
-`HotKeyCache.commitRead`, `applyWrite`, `loadCacheEntry`, `EntryDraft`.
+`HotKeyCache.commitRead`, `applyWrite`, `loadCacheEntry`, `CacheEntry`.
 
 **The caller's declaration is the only lifetime.** A load, a write and a refresh all mint the
 entry's deadlines from the declaration they were given; a HOT or COOL decision changes only a lease
@@ -384,13 +385,14 @@ entry built with a 5 s soft TTL at `now = -10_000` never went stale, and the syn
 without a numeric judgment. The two spellings of "no window" — a disabled declaration and a
 permanent one — collapse onto that one deadline, which is exactly what the freshness judgment wants:
 neither ever expires. The disabled/permanent distinction survives where it is actually read —
-`CacheEntry.softTtlMs` (`0` = disabled) feeds `DefaultBackgroundRefresher` (`EntryDraft.rearmSoftExpiry`)
-and the keep-warm renewal inside the L1 bin lock, which read the entry's stored duration directly
-rather than sampling it ahead of an async load (removing the risk of applying an older entry's soft
-TTL to a newer resident and eliminating `Map<String, Long>` boxing on batch soft refreshes).
+`CacheEntry.softTtlMs` (`0` = disabled) feeds `DefaultBackgroundRefresher` (`CacheEntry.withRefreshed`
++ `TtlPolicy.softExpireAt`) and the keep-warm renewal inside the L1 bin lock, which read the entry's
+stored duration directly rather than sampling it ahead of an async load (removing the risk of
+applying an older entry's soft TTL to a newer resident and eliminating `Map<String, Long>` boxing on
+batch soft refreshes).
 
 Owner: `TtlPolicy` (pure arithmetic), `ZetaProperties` (live configuration), `CachePlan.Ttl`,
-`EntryDraft`, `KeepWarm`.
+`CacheEntry`, `KeepWarm`.
 
 ## Expiry and refresh
 

@@ -155,7 +155,7 @@ relative remaining lifetimes (`remainingHardMs()`, `remainingSoftMs()`) computed
 `hasSoftTtl()`, `isPermanent()`, `softExpired()`, `hardExpired()`): exposing raw monotonic deadlines
 invited callers to subtract them from wall-clock `System.currentTimeMillis()`, producing bogus
 negative or multi-decade durations whenever the monotonic axis differed from the Unix epoch. Owner:
-`TtlPolicy`, `EntryDraft.SYSTEM`, `ZetaAutoConfiguration.remainingHardTtlNanos`, `EntryView`,
+`TtlPolicy`, `ZetaAutoConfiguration.remainingHardTtlNanos`, `EntryView`,
 `EntryLifecycle.evictIfExpired`.
 
 **The cached wall clock is monotonic and bounded.** `TimeSource` refreshes the wall clock on a 5 ms

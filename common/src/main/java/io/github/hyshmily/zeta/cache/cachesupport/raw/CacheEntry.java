@@ -95,9 +95,9 @@ public class CacheEntry {
   /**
    * Creates a new entry, packing both already-validated durations into compact fields.
    *
-   * <p>Package-private on purpose: {@link #create} and {@link EntryDraft} validate every hard and
-   * soft duration ({@link #requireResolvedHardTtl}, {@link #requireEncodableTtl}) before invoking
-   * this constructor.
+   * <p>Private on purpose: {@link #create} validates every hard and soft duration
+   * ({@link #requireResolvedHardTtl}, {@link #requireEncodableTtl}) before invoking this
+   * constructor.
    *
    * @param value           the cached value
    * @param dataVersion     the data stamp ({@code > 0} real, {@code 0} unknown)
@@ -106,7 +106,7 @@ public class CacheEntry {
    * @param softTtlMs       the validated, resolved soft TTL ({@code 0} = disabled)
    * @param softExpireAtMs  the absolute monotonic soft deadline
    */
-  CacheEntry(
+  private CacheEntry(
     @Nullable Object value,
     long dataVersion,
     long hardTtlMs,
@@ -114,17 +114,27 @@ public class CacheEntry {
     long softTtlMs,
     long softExpireAtMs
   ) {
+    this(value, dataVersion, encodeTtl(hardTtlMs), hardExpireAtMs, encodeTtl(softTtlMs), softExpireAtMs);
+  }
+
+  private CacheEntry(
+    @Nullable Object value,
+    long dataVersion,
+    int packedHardTtlMs,
+    long hardExpireAtMs,
+    int packedSoftTtlMs,
+    long softExpireAtMs
+  ) {
     this.value = value;
     this.dataVersion = dataVersion;
-    this.hardTtlMs = encodeTtl(hardTtlMs);
+    this.hardTtlMs = packedHardTtlMs;
     this.hardExpireAtMs = hardExpireAtMs;
-    this.softTtlMs = encodeTtl(softTtlMs);
+    this.softTtlMs = packedSoftTtlMs;
     this.softExpireAtMs = softExpireAtMs;
   }
 
   /**
-   * Validates resolved durations and creates a {@link CacheEntry} directly without an intermediate
-   * {@link EntryDraft}.
+   * Validates resolved durations and creates a {@link CacheEntry}.
    */
   public static CacheEntry create(
     @Nullable Object value,
@@ -138,6 +148,36 @@ public class CacheEntry {
     requireEncodableTtl(softTtlMs, "softTtlMs");
     long normalizedSoft = softTtlMs == Long.MAX_VALUE ? 0L : softTtlMs;
     return new CacheEntry(value, dataVersion, hardTtlMs, hardExpireAtMs, normalizedSoft, softExpireAtMs);
+  }
+
+  /**
+   * Returns a copy carrying a new soft deadline while preserving the value, version, hard deadline,
+   * and packed TTL durations without decoding or re-encoding.
+   *
+   * @param nextSoftExpireAtMs the replacement absolute monotonic soft deadline
+   * @return a new immutable entry with the updated soft deadline
+   */
+  public CacheEntry withSoftExpireAt(long nextSoftExpireAtMs) {
+    return new CacheEntry(value, dataVersion, hardTtlMs, hardExpireAtMs, softTtlMs, nextSoftExpireAtMs);
+  }
+
+  /**
+   * Returns a copy carrying a refreshed value, version, and deadlines while preserving the packed
+   * hard and soft TTL durations without decoding or re-encoding.
+   *
+   * @param nextValue          the refreshed value
+   * @param nextDataVersion    the refreshed data stamp
+   * @param nextHardExpireAtMs the absolute monotonic hard deadline
+   * @param nextSoftExpireAtMs the absolute monotonic soft deadline
+   * @return a new immutable entry with the refreshed state
+   */
+  public CacheEntry withRefreshed(
+    @Nullable Object nextValue,
+    long nextDataVersion,
+    long nextHardExpireAtMs,
+    long nextSoftExpireAtMs
+  ) {
+    return new CacheEntry(nextValue, nextDataVersion, hardTtlMs, nextHardExpireAtMs, softTtlMs, nextSoftExpireAtMs);
   }
 
   /**

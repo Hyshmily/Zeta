@@ -20,7 +20,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
@@ -100,7 +99,7 @@ class TimeJumpTest {
     TimeSource.setTimeOffsetForTest(60_000, 0);
     long mono = TimeSource.monotonicMillis();
 
-    CacheEntry entry = EntryDraft.blank(ttlPolicy).value("v").version(1L).ttl(30_000L, 0L).build();
+    CacheEntry entry = CacheEntry.create("v", 1L, 30_000L, ttlPolicy.hardExpireAt(30_000L), 0L, Long.MAX_VALUE);
 
     assertThat(entry.getHardExpireAtMs()).isBetween(mono, mono + 30_000L);
     assertThat(entry.getHardExpireAtMs()).isLessThan(TimeSource.currentTimeMillis());
@@ -114,7 +113,7 @@ class TimeJumpTest {
   @Test
   void wallJumpAfterTheBuild_shouldNotExpireAStoredEntry() {
     TtlPolicy ttlPolicy = new TtlPolicy(new ZetaProperties());
-    CacheEntry entry = EntryDraft.blank(ttlPolicy).value("v").version(1L).ttl(30_000L, 0L).build();
+    CacheEntry entry = CacheEntry.create("v", 1L, 30_000L, ttlPolicy.hardExpireAt(30_000L), 0L, Long.MAX_VALUE);
 
     TimeSource.setTimeOffsetForTest(60_000, 0);
 

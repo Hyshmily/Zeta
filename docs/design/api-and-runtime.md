@@ -271,7 +271,7 @@ lets callers gate. Silent no-ops hid wiring errors.
 
 **TTL packing round-trips through one unit switch.** The unit-bit / 31-bit-magnitude `int` is
 the stored form and `@EqualsAndHashCode` compares it, so `decode` followed by `encode` has to
-return the same `int` or a no-op `EntryDraft.of(entry).build()` would produce an entry whose
+return the same `int` or reconstructing an entry from its decoded durations would produce an entry whose
 getters all match but which is unequal to the original. The seconds transition therefore rounds
 **up**: a duration just above the millisecond cap decodes slightly longer instead of falling back
 into milliseconds, which keeps the decoded duration from ever shrinking below the request and
@@ -1019,8 +1019,7 @@ lifetime and meaningless after a restart. Owner: `KeyRedactor`, `ZetaEndpoint`, 
 (`DefaultKeyReporter`), `WarmScheduler` (`KeepWarm`), `WarmRegistry` (`DefaultWarmRegistry`), and
 `StampClock` (`MonotonicStampClock`) each pair an interface with one implementation in the same
 feature package: the interface is the seam Spring's `ObjectProvider` / `@ConditionalOnMissingBean`
-resolution and tests program against, while the implementation carries the state (`EntryDraft.ExpiryArithmetic`
-also stays an interface to keep `EntryDraft` off `ZetaProperties`). By contrast, `ConsistentHashRing`,
+resolution and tests program against, while the implementation carries the state. By contrast, `ConsistentHashRing`,
 `CircuitBreaker`, `EntryLifecycle`, and `SingleFlight` are non-final concrete classes with overridable
 methods (retaining `@ConditionalOnMissingBean` replaceability and test subclassing): keeping
 single-implementation interfaces duplicated every signature and Javadoc, and their `default` methods

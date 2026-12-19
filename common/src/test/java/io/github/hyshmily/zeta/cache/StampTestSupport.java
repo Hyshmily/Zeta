@@ -30,7 +30,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
 import io.github.hyshmily.zeta.sharding.HealthView;
@@ -245,12 +244,7 @@ final class StampTestSupport implements AutoCloseable {
    * @return the entry
    */
   static CacheEntry entry(String value, long dataVersion) {
-    return EntryDraft.blank(null)
-      .value(value)
-      .version(dataVersion)
-      .ttl(300_000, 30_000)
-      .expiryAt(Long.MAX_VALUE, Long.MAX_VALUE)
-      .build();
+    return CacheEntry.create(value, dataVersion, 300_000L, Long.MAX_VALUE, 30_000L, Long.MAX_VALUE);
   }
 
   @Override

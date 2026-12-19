@@ -95,6 +95,9 @@ public class ReportConsumer {
     this.appName = appName;
   }
 
+  /** Cached gate callback so hot-path {@link #onFrame} avoids per-frame lambda allocation. */
+  private final WireCodec.ReportGate headerGate = this::acceptHeader;
+
   /**
    * Main entry point for one inbound report frame.
    *
@@ -105,7 +108,7 @@ public class ReportConsumer {
    * @param frame the received frame, never {@code null}
    */
   public void onFrame(WireFrame frame) {
-    ReportMessage message = WireCodec.decodeReport(frame, this::acceptHeader);
+    ReportMessage message = WireCodec.decodeReport(frame, headerGate);
     if (message != null) {
       consume(message);
     }

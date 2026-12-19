@@ -27,7 +27,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
@@ -316,11 +315,7 @@ class ZetaAutoConfigurationTest {
       .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
       .run(ctx -> {
         Cache<String, CacheEntry> cache = ctx.getBean(Cache.class);
-        CacheEntry entry = EntryDraft.blank(null)
-          .value("logical-expiry-value")
-          .version(1)
-          .hardExpiryAt(Long.MAX_VALUE)
-          .build();
+        CacheEntry entry = CacheEntry.create("logical-expiry-value", 1L, Long.MAX_VALUE, Long.MAX_VALUE, 0L, Long.MAX_VALUE);
         cache.put("logical", entry);
         cache.cleanUp();
         assertThat(cache.getIfPresent("logical")).isNotNull();
@@ -346,7 +341,7 @@ class ZetaAutoConfigurationTest {
 
   /** Minimal NORMAL entry with pure logical expiry (never time-evicted). */
   private static CacheEntry plainEntry(String value) {
-    return EntryDraft.blank(null).value(value).version(0).hardExpiryAt(Long.MAX_VALUE).build();
+    return CacheEntry.create(value, 0L, Long.MAX_VALUE, Long.MAX_VALUE, 0L, Long.MAX_VALUE);
   }
 
   @Test

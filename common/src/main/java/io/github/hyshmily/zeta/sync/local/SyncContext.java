@@ -127,7 +127,7 @@ public class SyncContext {
    * optional peer-sync collaborators.
    *
    * @param cache           the L1 Caffeine table
-   * @param entryLifecycle  entry draft factory and invalidation watermark owner
+   * @param entryLifecycle  entry lifecycle and invalidation watermark owner
    * @param hooks           optional terminal sync hooks ({@code null} means none)
    * @param singleFlight    optional deduplication layer to invalidate on writes/clears
    * @param sweepExecutor   executor running refused-clear sweeps (runs inline on rejection)
@@ -774,14 +774,14 @@ public class SyncContext {
    * @param resolvedPolicy the key's resolved policy
    * @return the write's post-image or its refusal reason
    */
-  @SuppressWarnings("NullAway") // EntryMutations.apply passes nullable existing; result[0] captures the write outcome
+  @SuppressWarnings("NullAway") // EntryMutations.applyChanged passes nullable existing; result[0] captures the write outcome
   private WriteResult writePeerValue(String key, long version, Object value, ResolvedKeyPolicy resolvedPolicy) {
     // Heat is sampled before the bin lock, exactly as evict() does: a cluster-heat probe prunes a
     // dead Worker's lease through clusterLeases and submits to notifyExecutor, so asking inside the
     // mapping function nests a second table's bin lock and a task submission under this one.
     boolean coldAllowed = canColdRefresh(resolvedPolicy, key);
     WriteResult[] result = new WriteResult[1];
-    EntryMutations.Applied applied = EntryMutations.apply(cache, key, existing -> {
+    CacheEntry current = EntryMutations.applyChanged(cache, key, existing -> {
       if (entryLifecycle.staleAgainstInvalidation(key, version)) {
         result[0] = new WriteResult.Refused(SkipReason.INVALIDATION_TOMBSTONE);
         return existing;
@@ -813,9 +813,8 @@ public class SyncContext {
       return written;
     });
 
-    if (applied.changed()) {
-      CacheEntry current = applied.current();
-      if (current != null && entryLifecycle.discardIfCleared(key, current)) {
+    if (current != null) {
+      if (entryLifecycle.discardIfCleared(key, current)) {
         // A clear or prefix clear published its watermark between this write's guard and its insert.
         // The sweep walks the table weakly and may already have passed this bin, so the entry has to
         // be withdrawn here — otherwise a peer value a clear already covered would be served as a
@@ -833,7 +832,7 @@ public class SyncContext {
         refresher.markSuperseded(key);
       }
       // Re-arm renewal in case the new entry's lifetime is shorter than an earlier warm task.
-      if (warmScheduler != null && current != null) {
+      if (warmScheduler != null) {
         try {
           warmScheduler.scheduleIfEligible(key, current, WarmSignal.WRITE);
         } catch (RuntimeException e) {
@@ -915,7 +914,7 @@ public class SyncContext {
             return existing;
           }
           // Set soft deadline 1ms in the past so reads in the same millisecond trigger soft refresh.
-          return entryLifecycle.editEntry(existing).softExpiryAt(now - 1L).build();
+          return existing.withSoftExpireAt(now - 1L);
         }
         return null;
       });

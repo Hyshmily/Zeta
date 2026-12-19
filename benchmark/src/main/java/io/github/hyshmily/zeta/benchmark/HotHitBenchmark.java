@@ -27,7 +27,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
 import io.github.hyshmily.zeta.reporting.DefaultKeyReporter;
@@ -251,7 +250,7 @@ public class HotHitBenchmark {
   }
 
   private static CacheEntry entry(String value, long farFuture) {
-    return EntryDraft.blank(null).value(value).version(1).ttl(300_000, 30_000).expiryAt(farFuture, farFuture).build();
+    return CacheEntry.create(value, 1L, 300_000L, farFuture, 30_000L, farFuture);
   }
 
   @TearDown(Level.Trial)

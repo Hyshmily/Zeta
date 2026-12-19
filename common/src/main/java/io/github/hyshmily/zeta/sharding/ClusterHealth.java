@@ -459,6 +459,20 @@ public class ClusterHealth implements HealthView {
     return record != null && record.epoch == epoch && aliveAt(record, now);
   }
 
+  /**
+   * Fused "alive AND return epoch" probe (see {@link HealthView#aliveEpochOf}):
+   * one map lookup answers both liveness and epoch without a race between two reads.
+   *
+   * @param workerId the Worker node ID
+   * @param now      the monotonic instant to judge against
+   * @return the alive Worker's current epoch, or {@link #UNKNOWN_EPOCH}
+   */
+  @Override
+  public long aliveEpochOf(String workerId, long now) {
+    WorkerHealthRecord record = records.get(workerId);
+    return record != null && aliveAt(record, now) ? record.epoch : UNKNOWN_EPOCH;
+  }
+
   /** The one liveness judgment, bound to this view's static and adaptive windows. */
   private boolean aliveAt(WorkerHealthRecord record, long now) {
     return record.isAlive(now, heartbeatTimeoutMs, adaptiveFloorMs);

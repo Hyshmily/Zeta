@@ -29,7 +29,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
@@ -80,7 +79,22 @@ class DefaultBackgroundRefresherTest {
       lifecycle,
       1
     );
-    cache.put(KEY, EntryDraft.blank(ttlPolicy).value("old").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(KEY, entry("old", 1L));
+  }
+
+  private CacheEntry entry(Object value, long version) {
+    return CacheEntry.create(
+      value,
+      version,
+      60_000L,
+      ttlPolicy.hardExpireAt(60_000L),
+      30_000L,
+      ttlPolicy.softExpireAt(30_000L)
+    );
+  }
+
+  private CacheEntry entryWithHardDeadline(Object value, long version, long hardDeadline) {
+    return CacheEntry.create(value, version, 60_000L, hardDeadline, 30_000L, ttlPolicy.softExpireAt(30_000L));
   }
 
   /** A reloader whose loads the test runs by hand: one queue entry per submitted load. */
@@ -136,10 +150,7 @@ class DefaultBackgroundRefresherTest {
   @Test
   void renewHard_shouldApplyWhenTheResidentExpiresDuringTheLoad() throws Exception {
     long deadline = TimeSource.monotonicMillis() + 20L;
-    cache.put(
-      KEY,
-      EntryDraft.blank(ttlPolicy).value("old").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(deadline).build()
-    );
+    cache.put(KEY, entryWithHardDeadline("old", 1L, deadline));
 
     var renewal = refresher.renewHard(KEY, () -> new VersionedValue("fresh", 1L), ACCEPT_ALL);
     Runnable task = submitted.poll();
@@ -157,10 +168,7 @@ class DefaultBackgroundRefresherTest {
   @Test
   void softRefresh_shouldNotWritePastTheHardDeadline() throws Exception {
     long deadline = TimeSource.monotonicMillis() + 20L;
-    cache.put(
-      KEY,
-      EntryDraft.blank(ttlPolicy).value("old").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(deadline).build()
-    );
+    cache.put(KEY, entryWithHardDeadline("old", 1L, deadline));
 
     refresher.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 1L), ACCEPT_ALL);
     Runnable task = submitted.poll();
@@ -257,7 +265,7 @@ class DefaultBackgroundRefresherTest {
     Runnable task = submitted.poll();
     assertThat(task).isNotNull();
 
-    cache.put(KEY, EntryDraft.blank(ttlPolicy).value("newer").version(9L).ttl(60_000L, 30_000L).build());
+    cache.put(KEY, entry("newer", 9L));
     CacheEntry replacement = cache.getIfPresent(KEY);
     task.run();
 
@@ -319,10 +327,7 @@ class DefaultBackgroundRefresherTest {
       1
     );
     long deadline = TimeSource.monotonicMillis() + 20L;
-    expiring.put(
-      KEY,
-      EntryDraft.blank(ttlPolicy).value("old").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(deadline).build()
-    );
+    expiring.put(KEY, entryWithHardDeadline("old", 1L, deadline));
 
     var renewal = gated.renewHard(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL);
     Runnable task = submitted.poll();
@@ -361,8 +366,8 @@ class DefaultBackgroundRefresherTest {
   void triggerBackgroundRefreshBatch_batchesAllKeysInOneShardBehindOnePermit() {
     String k1 = "users:1";
     String k2 = "users:2";
-    cache.put(k1, EntryDraft.blank(ttlPolicy).value("old1").version(1L).ttl(60_000L, 30_000L).build());
-    cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(k1, entry("old1", 1L));
+    cache.put(k2, entry("old2", 1L));
     AtomicInteger calls = new AtomicInteger();
 
     Set<String> keysToRefresh = new LinkedHashSet<>(List.of(k1, k2));
@@ -406,9 +411,9 @@ class DefaultBackgroundRefresherTest {
       2
     );
 
-    cache.put("users:1", EntryDraft.blank(ttlPolicy).value("u1").version(1L).ttl(60_000L, 30_000L).build());
-    cache.put("users:2", EntryDraft.blank(ttlPolicy).value("u2").version(1L).ttl(60_000L, 30_000L).build());
-    cache.put("orders:1", EntryDraft.blank(ttlPolicy).value("o1").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put("users:1", entry("u1", 1L));
+    cache.put("users:2", entry("u2", 1L));
+    cache.put("orders:1", entry("o1", 1L));
 
     Set<String> keysToRefresh = new LinkedHashSet<>(List.of("users:1", "users:2", "orders:1"));
     shardedRefresher.triggerBackgroundRefreshBatch(
@@ -442,11 +447,8 @@ class DefaultBackgroundRefresherTest {
     String k1 = "users:1";
     String k2 = "users:2";
     long oldHardDeadline = TimeSource.monotonicMillis() + 1_000L;
-    cache.put(
-      k1,
-      EntryDraft.blank(ttlPolicy).value("old1").version(1L).ttl(60_000L, 30_000L).hardExpiryAt(oldHardDeadline).build()
-    );
-    cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(k1, entryWithHardDeadline("old1", 1L, oldHardDeadline));
+    cache.put(k2, entry("old2", 1L));
 
     Set<String> keysToRefresh = new LinkedHashSet<>(List.of(k1, k2));
     refresher.triggerBackgroundRefreshBatch(
@@ -457,7 +459,7 @@ class DefaultBackgroundRefresherTest {
 
     var renewal = refresher.renewHard(k1, () -> new VersionedValue("unused", 9L), ACCEPT_ALL);
     refresher.markSuperseded(k2);
-    cache.put(k2, EntryDraft.blank(ttlPolicy).value("newer2").version(5L).ttl(60_000L, 30_000L).build());
+    cache.put(k2, entry("newer2", 5L));
 
     runSubmitted();
 
@@ -473,7 +475,7 @@ class DefaultBackgroundRefresherTest {
     BackgroundReloader guarded = new BackgroundReloader(submitted::add, Runnable::run, 30_000L, denyAllBreakers());
     DefaultBackgroundRefresher gated = new DefaultBackgroundRefresher(cache, guarded, lifecycle, 1);
     String k2 = "users:other";
-    cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(k2, entry("old2", 1L));
 
     Set<String> keysToRefresh = new LinkedHashSet<>(List.of(KEY, k2));
     gated.triggerBackgroundRefreshBatch(keysToRefresh, keys -> Map.of(), (k, v) -> true);
@@ -496,7 +498,7 @@ class DefaultBackgroundRefresherTest {
     );
     DefaultBackgroundRefresher saturated = new DefaultBackgroundRefresher(cache, rejecting, lifecycle, 1);
     String k2 = "users:other";
-    cache.put(k2, EntryDraft.blank(ttlPolicy).value("old2").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(k2, entry("old2", 1L));
 
     Set<String> keysToRefresh = new LinkedHashSet<>(List.of(KEY, k2));
     saturated.triggerBackgroundRefreshBatch(keysToRefresh, keys -> Map.of(), (k, v) -> true);
@@ -511,9 +513,9 @@ class DefaultBackgroundRefresherTest {
     String appliedKey = "users:applied";
     String emptyKey = "users:empty";
     String declinedKey = "users:declined";
-    cache.put(appliedKey, EntryDraft.blank(ttlPolicy).value("old-a").version(1L).ttl(60_000L, 30_000L).build());
-    cache.put(emptyKey, EntryDraft.blank(ttlPolicy).value("old-e").version(1L).ttl(60_000L, 30_000L).build());
-    cache.put(declinedKey, EntryDraft.blank(ttlPolicy).value("old-d").version(1L).ttl(60_000L, 30_000L).build());
+    cache.put(appliedKey, entry("old-a", 1L));
+    cache.put(emptyKey, entry("old-e", 1L));
+    cache.put(declinedKey, entry("old-d", 1L));
 
     Set<String> keysToRefresh = new LinkedHashSet<>(List.of(appliedKey, emptyKey, declinedKey));
     refresher.triggerBackgroundRefreshBatch(

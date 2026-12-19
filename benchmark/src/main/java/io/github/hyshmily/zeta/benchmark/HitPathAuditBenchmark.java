@@ -27,7 +27,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
@@ -237,15 +236,11 @@ public class HitPathAuditBenchmark {
   }
 
   private CacheEntry entry(long now, int index) {
-    EntryDraft draft = EntryDraft.blank(null)
-      .value("v-" + index)
-      .version(1)
-      .ttl(HARD_TTL_MS, mode == HitMode.SOFT_EXPIRED ? SOFT_TTL_MS : 0L);
     if (mode == HitMode.SOFT_EXPIRED) {
       // Already stale: the soft window is the state under test.
-      return draft.expiryAt(now + HARD_TTL_MS, now - 60_000L).build();
+      return CacheEntry.create("v-" + index, 1L, HARD_TTL_MS, now + HARD_TTL_MS, SOFT_TTL_MS, now - 60_000L);
     }
-    return draft.expiryAt(now + HARD_TTL_MS, Long.MAX_VALUE).build();
+    return CacheEntry.create("v-" + index, 1L, HARD_TTL_MS, now + HARD_TTL_MS, 0L, Long.MAX_VALUE);
   }
 
   /**

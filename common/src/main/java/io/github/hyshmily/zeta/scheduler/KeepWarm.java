@@ -399,7 +399,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       }
       // A logically expired resident may be the subject of a renewal already in flight, so only
       // a newer live version re-arms or retires the task (or replaces an exhausted placeholder).
-      if (raw.getDataVersion() > task.dataVersion && !ttlPolicy.isLogicallyExpired(raw)) {
+      if (raw.getDataVersion() > task.dataVersion && !ttlPolicy.isLogicallyExpired(raw, nowMonoMs)) {
         if (
           armed && raw.getHardExpireAtMs() == task.hardExpireAtMs && raw.getSoftExpireAtMs() >= task.targetDeadlineMs
         ) {
@@ -421,7 +421,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     if (!canKeepWarm(key)) {
       return approxSize;
     }
-    CacheEntry resident = liveResident(key);
+    CacheEntry resident = liveResident(key, nowMonoMs);
     if (resident != null && scheduleWithPolicy(key, resident, WarmSignal.READ, nowMonoMs, Long.MIN_VALUE)) {
       approxSize++;
     }
@@ -766,8 +766,12 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    * expired.
    */
   private @Nullable CacheEntry liveResident(String key) {
+    return liveResident(key, TimeSource.monotonicMillis());
+  }
+
+  private @Nullable CacheEntry liveResident(String key, long nowMono) {
     CacheEntry resident = cache.policy().getIfPresentQuietly(key);
-    return ttlPolicy.isLive(resident) ? resident : null;
+    return ttlPolicy.isLive(resident, nowMono) ? resident : null;
   }
 
   /**

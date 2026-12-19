@@ -820,10 +820,12 @@ no expression can introduce state for a later phase. The slot table is built onc
 shared by every expression and every call. Owner: `ZetaEvaluationContext`, `ParameterBindings`,
 `CompiledExpression`, `PlanResolver`, `CachePlan.Key`.
 
-**A Lombok `@Builder` beside `EntryDraft`.** Two construction APIs for the same entry let a
-caller supply raw timestamps that disagreed with the durations, bypassing the TTL arithmetic and
-the draft's expiry computation. `EntryDraft` is the only path now; `CacheEntry`'s constructor is
-package-private, and test fixtures build through the draft.
+**A Lombok `@Builder` or mutable draft wrapper beside `CacheEntry.create`.** Two construction APIs for
+the same entry let a caller supply raw timestamps that disagreed with the durations, bypassing TTL
+validation and deadline arithmetic; a separate mutable `EntryDraft` builder also allocated an
+intermediate object on every write and re-encoded packed TTL fields on soft-expiry re-arms.
+`CacheEntry.create`, `withSoftExpireAt`, and `withRefreshed` are the only entry-construction paths
+now; `CacheEntry`'s constructors are `private`, and `TtlPolicy` owns all deadline arithmetic.
 
 **A vendored 550-line math utility (`FastMath`).** It bundled PELT decay tables, Murmur3
 x86_32/x64_128 ports, FastRange and power-of-two alignment. Once hash bit-identity stopped being

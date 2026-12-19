@@ -19,7 +19,6 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.Collection;
@@ -34,9 +33,9 @@ import org.jspecify.annotations.Nullable;
  * invalidation guards (per-key tombstones, bounded prefix clear watermarks, and table-wide clear
  * watermarks), and the entry factory.
  *
- * <p>Direct value writes flow through {@link #writeValue}, and copy-on-write edits flow through
- * {@link EntryDraft}. All stateless TTL arithmetic lives in {@link TtlPolicy}, exposed via
- * {@link #ttlPolicy()}.
+ * <p>Direct value writes flow through {@link #writeValue}, and copy-on-write edits flow directly
+ * through {@link CacheEntry#withSoftExpireAt} and {@link CacheEntry#withRefreshed}. All stateless
+ * TTL arithmetic lives in {@link TtlPolicy}, exposed via {@link #ttlPolicy()}.
  *
  * <p>A subclass may replace this bean ({@code @ConditionalOnMissingBean}); the class is not final
  * and the public methods are overridable for that reason.
@@ -84,31 +83,28 @@ public class EntryLifecycle {
   }
 
   /**
-   * Removes an entry this call just stored when a clear or invalidation recorded its watermark
-   * between the write's guard and its insert.
+   * Removes an entry this call just stored when a table-wide or prefix clear published its
+   * watermark between the write's in-lock guard and its insert.
    *
-   * <p><b>Why the guard alone is not enough.</b> A write path reads the watermark inside the bin
-   * lock, but {@link #recordClear}/{@link #recordPrefixClear} publish the watermark <em>before</em>
-   * the sweep walks the table, and that walk is a weakly consistent {@code entrySet} traversal: a
-   * write that passed its guard one instant earlier can land in a bin the sweep has already passed,
-   * so the sweep never visits it. No read path re-checks the watermark (that check belongs to the
-   * write path, where it costs one comparison instead of one per read), so without this the entry
-   * would be served as a hit for its whole hard lifetime — a cleared value resurrected by a race.
-   *
-   * <p>Every write path that can race a clear (the foreground/prewarm read commit, a write, and a
-   * background refresh settlement) calls this after its write. The removal is conditional on the
-   * exact instance the caller stored, so it can never delete a newer write that landed meanwhile.
+   * <p><b>Clear watermarks only.</b> Per-key tombstones ({@link #recordInvalidation}) are written
+   * inside the same key's L1 bin lock and are therefore already serialized with the write's in-lock
+   * {@link #staleAgainstInvalidation} check. Only lock-free clears ({@link #recordClear} /
+   * {@link #recordPrefixClear}) can publish concurrently with a write and miss its bin during the
+   * weakly consistent sweep, so checking {@link #watermarks} directly avoids a second per-key
+   * tombstone lookup on every write. The removal is conditional on the exact instance stored, so it
+   * can never delete a newer write that landed meanwhile.
    *
    * @param key    the written key
    * @param stored the entry the caller stored
-   * @return {@code true} when the entry was discarded because a watermark already covered it
+   * @return {@code true} when the entry was discarded because a clear watermark covered it
    */
   public boolean discardIfCleared(String key, CacheEntry stored) {
-    if (!staleAgainstInvalidation(key, stored.getDataVersion())) {
+    long version = stored.getDataVersion();
+    if (version <= 0L || !watermarks.coversForWrite(key, version)) {
       return false;
     }
     caffeineCache.asMap().remove(key, stored);
-    log.debug("Discarded a write already covered by a clear/invalidation watermark: key={}", key);
+    log.debug("Discarded a write already covered by a clear watermark: key={}", key);
     return true;
   }
 
@@ -341,26 +337,6 @@ public class EntryLifecycle {
     }
   }
 
-  /**
-   * Creates a blank {@link EntryDraft} wired to this lifecycle's jitter-aware arithmetic — the
-   * single creation path.
-   *
-   * @return a blank draft with TTL arithmetic attached
-   */
-  public EntryDraft newEntry() {
-    return EntryDraft.blank(ttlPolicy);
-  }
-
-  /**
-   * Creates an {@link EntryDraft} seeded from an existing entry — the single copy-on-write
-   * modification path. Untouched fields carry over.
-   *
-   * @param source the entry to modify (not changed itself)
-   * @return a seeded draft with TTL arithmetic attached
-   */
-  public EntryDraft editEntry(CacheEntry source) {
-    return EntryDraft.of(source, ttlPolicy);
-  }
 
   /**
    * Builds a value entry under the caller's resolved TTLs.

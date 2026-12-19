@@ -144,4 +144,23 @@ public interface HealthView {
   default boolean isCurrentIncarnation(String workerId, long epoch, long now) {
     return isCurrentIncarnation(workerId, epoch);
   }
+
+  /**
+   * Returns the Worker's current epoch if it is alive as of {@code now}, or
+   * {@link #UNKNOWN_EPOCH} otherwise.
+   *
+   * <p>Fused form of {@code epochOf(id)} + {@code isCurrentIncarnation(id, epoch, now)} so callers
+   * that collect routable Worker epochs pay one map lookup per node without a TOCTOU window between
+   * the two reads.
+   *
+   * @param workerId the Worker node ID
+   * @param now      the monotonic instant to judge against
+   * @return the alive Worker's current epoch, or {@link #UNKNOWN_EPOCH}
+   */
+  default long aliveEpochOf(String workerId, long now) {
+    long epoch = epochOf(workerId);
+    return epoch != UNKNOWN_EPOCH && isCurrentIncarnation(workerId, epoch, now)
+        ? epoch
+        : UNKNOWN_EPOCH;
+  }
 }

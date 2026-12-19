@@ -329,8 +329,8 @@ public class DefaultKeyReporter implements KeyReporter {
     // every node, so a handful of Workers cost a handful of clock reads per flush for one answer.
     long now = TimeSource.monotonicMillis();
     for (String node : aliveNodes) {
-      long epoch = healthView.epochOf(node);
-      if (epoch != HealthView.UNKNOWN_EPOCH && healthView.isCurrentIncarnation(node, epoch, now)) {
+      long epoch = healthView.aliveEpochOf(node, now);
+      if (epoch != HealthView.UNKNOWN_EPOCH) {
         epochs.put(node, epoch);
       }
     }

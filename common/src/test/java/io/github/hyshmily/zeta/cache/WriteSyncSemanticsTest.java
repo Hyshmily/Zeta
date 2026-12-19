@@ -19,7 +19,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -142,12 +141,7 @@ class WriteSyncSemanticsTest {
         assertThat(loaderEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
         // A lower-versioned resident with a short declared TTL lands while the loader is away.
-        CacheEntry shortLived = EntryDraft.blank(null)
-          .value("short")
-          .version(0L)
-          .ttl(1_000L, 500L)
-          .expiryAt(Long.MAX_VALUE, Long.MAX_VALUE)
-          .build();
+        CacheEntry shortLived = CacheEntry.create("short", 0L, 1_000L, Long.MAX_VALUE, 500L, Long.MAX_VALUE);
         support.l1.put("k", shortLived);
         residentInstalled.countDown();
         refresh.get(5, TimeUnit.SECONDS);

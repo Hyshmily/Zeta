@@ -343,8 +343,12 @@ final class TimerWheel {
     int end = start + steps;
     for (int i = start; i < end; i++) {
       int slot = i & mask;
+      long bit = 1L << slot;
+      if ((occupied[level] & bit) == 0L) {
+        continue;
+      }
+      occupied[level] &= ~bit;
       HE head = buckets[slot];
-      occupied[level] &= ~(1L << slot);
       HE node = Objects.requireNonNull(head.wheelNext, "a list sentinel is always linked");
       if (node == head) {
         continue;

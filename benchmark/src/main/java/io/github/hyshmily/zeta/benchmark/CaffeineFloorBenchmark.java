@@ -20,7 +20,6 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -147,12 +146,7 @@ public class CaffeineFloorBenchmark {
   }
 
   private static CacheEntry entry(long now, int index) {
-    return EntryDraft.blank(null)
-      .value("v-" + index)
-      .version(1)
-      .ttl(HARD_TTL_MS, 0L)
-      .expiryAt(now + HARD_TTL_MS, 0L)
-      .build();
+    return CacheEntry.create("v-" + index, 1L, HARD_TTL_MS, now + HARD_TTL_MS, 0L, 0L);
   }
 
   @Benchmark

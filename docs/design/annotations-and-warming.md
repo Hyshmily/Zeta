@@ -964,7 +964,7 @@ plan already assumed the weaker guarantee — `CachePlan.Read.of` skips the pre-
 when the window is disabled, because no retained loader can outlive the call — so a refresh armed
 through that policy also ran with an argument array the plan had chosen not to snapshot. A
 programmatic `GetPolicy` carries no TTL, and any background soft refresh re-arms from the resident's
-own stored soft duration inside the bin lock (`EntryDraft.rearmSoftExpiry`). Owner:
+own stored soft duration inside the bin lock (`CacheEntry.withRefreshed` + `TtlPolicy.softExpireAt`). Owner:
 `CachePlan.readPolicy`, `HotKeyCache.readThrough`, `DefaultBackgroundRefresher`.
 
 Unchecked body failures propagate directly and checked exceptions cross the loader boundary wrapped

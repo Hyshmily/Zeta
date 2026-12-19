@@ -755,15 +755,17 @@ leg is visible and recoverable, not a silent drop on every publish.
 alive node's epoch into the same `Admission`; per-key batches use that captured epoch, never a
 post-routing `epochOf`. A Worker restart therefore drops the whole batch at the receiver's
 incarnation check instead of re-basing pre-restart counts onto the new epoch. The epoch read is
-fused with the liveness+epoch probe (`isCurrentIncarnation`): a Worker that restarted into its
-cold-start window between the alive-set snapshot and the epoch read is omitted, so pre-restart
-counts are not stamped with an incarnation that is not ready to serve. When every alive Worker is
-still in that cold-start window the map is empty, and the flush is censored exactly like a
-no-alive-Worker cycle: it is dropped (and counted in the dead-Worker ledger) instead of routing each
-key through a predicate that can never match. Routing then uses the
-captured epoch map as its liveness predicate: a concurrent ring rebuild may expose a new owner
-without a captured epoch, and the key walks past it to a captured node instead of being dropped as
-unroutable. Owner: `DefaultKeyReporter`.
+fused with the liveness check in `HealthView.aliveEpochOf(workerId, now)` (overridden in
+`ClusterHealth` with a single `records.get(workerId)` lookup, halving per-flush map probes and
+closing the TOCTOU window between `epochOf` and `isCurrentIncarnation`): a Worker that restarted
+into its cold-start window or went stale between the alive-set snapshot and the epoch read returns
+`UNKNOWN_EPOCH` and is omitted, so pre-restart counts are not stamped with an incarnation that is
+not ready to serve. When every alive Worker is still in that cold-start window the map is empty,
+and the flush is censored exactly like a no-alive-Worker cycle: it is dropped (and counted in the
+dead-Worker ledger) instead of routing each key through a predicate that can never match. Routing
+then uses the captured epoch map as its liveness predicate: a concurrent ring rebuild may expose a
+new owner without a captured epoch, and the key walks past it to a captured node instead of being
+dropped as unroutable. Owner: `DefaultKeyReporter`, `HealthView`, `ClusterHealth`.
 
 **One admitted Worker routes without the ring; many prebuild their shards.** A flush used to ask
 the ring for every key (`FNV-1a`, a binary search over 500 virtual nodes, a wrap-around walk), then

@@ -35,7 +35,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
@@ -268,7 +267,7 @@ class HotKeyContextTest {
   @Test
   void hasLiveEntry_shouldRejectAnEntryPastItsHardDeadline() {
     TtlPolicy ttlPolicy = new TtlPolicy(properties);
-    table.put(KEY, EntryDraft.blank(ttlPolicy).value("v").version(1L).ttl(60_000L, 0L).build());
+    table.put(KEY, CacheEntry.create("v", 1L, 60_000L, ttlPolicy.hardExpireAt(60_000L), 0L, Long.MAX_VALUE));
     HotKeyContext context = context(mock(WarmScheduler.class));
 
     assertThat(context.hasLiveEntry()).isTrue();
@@ -276,12 +275,7 @@ class HotKeyContextTest {
     // A hard-expired entry is still returned as a snapshot but is no longer servable.
     table.put(
       KEY,
-      EntryDraft.blank(ttlPolicy)
-        .value("v")
-        .version(2L)
-        .ttl(60_000L, 0L)
-        .hardExpiryAt(TimeSource.monotonicMillis() - 1_000L)
-        .build()
+      CacheEntry.create("v", 2L, 60_000L, TimeSource.monotonicMillis() - 1_000L, 0L, Long.MAX_VALUE)
     );
 
     assertThat(context.entry()).isNotNull();
@@ -403,7 +397,8 @@ class HotKeyContextTest {
   }
 
   private CacheEntry resident(long version, long hardTtlMs) {
-    return EntryDraft.blank(new TtlPolicy(properties)).value("v").version(version).ttl(hardTtlMs, 0L).build();
+    TtlPolicy ttlPolicy = new TtlPolicy(properties);
+    return CacheEntry.create("v", version, hardTtlMs, ttlPolicy.hardExpireAt(hardTtlMs), 0L, Long.MAX_VALUE);
   }
 
   private HotKeyContext context(WarmScheduler scheduler) {

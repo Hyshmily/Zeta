@@ -25,7 +25,6 @@ import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryDraft;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
@@ -137,7 +136,7 @@ class ZetaMicrometerAutoConfigurationTest {
   @Test
   void caffeineMeterBinder_registersMetrics() {
     Cache<String, CacheEntry> cache = Caffeine.newBuilder().recordStats().build();
-    cache.put("a", EntryDraft.blank(null).value(1).version(0).hardExpiryAt(Long.MAX_VALUE).build());
+    cache.put("a", CacheEntry.create(1, 0L, Long.MAX_VALUE, Long.MAX_VALUE, 0L, Long.MAX_VALUE));
     cache.getIfPresent("a");
     cache.getIfPresent("missing");
 
