@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.annotation;
 
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.support.*;
-import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
@@ -25,7 +24,6 @@ import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.exception.ZetaModeException;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import java.lang.reflect.Array;
 import java.lang.reflect.Method;
@@ -36,7 +34,6 @@ import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.expression.EvaluationContext;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
@@ -194,10 +191,13 @@ sealed interface CachePlan {
       Ttl hardTtl,
       Ttl softTtl,
       boolean sync,
-      @Nullable PutPolicy prebuiltPolicy,
       List<Invalidate.Operation> invalidations,
       boolean optional
     ) {
+      PutPolicy prebuiltPolicy =
+        hardTtl.isConstant() && softTtl.isConstant()
+          ? new PutPolicy(hardTtl.evaluate(null), softTtl.evaluate(null), sync)
+          : null;
       Invalidate.Summary removals = Invalidate.Summary.of(invalidations);
       boolean preContext =
         condition.needsGuardContext() || (!key.resultDependent() && key.needsContext()) || removals.needsPreContext();
@@ -329,7 +329,6 @@ sealed interface CachePlan {
      * One declared removal. Its kind is exclusive, so an operation always names exactly one removal
      * shape: one prefix's whole family, one exact key, or a key batch ({@code keys}).
      */
-    @Slf4j
     static final class Operation {
 
       /** The removal shape this operation declares. */
@@ -498,42 +497,6 @@ sealed interface CachePlan {
           case SINGLE -> zeta.invalidate((String) resolved, policy);
           case KEYS -> zeta.invalidateAll(castKeys(resolved), policy);
         }
-      }
-
-      /**
-       * Apply one resolved removal after the body. A {@code null} target is no work. A caller or
-       * configuration rejection propagates like {@code @ZetaPut}'s; a transient engine failure is
-       * logged and the committed business result stands.
-       */
-      void applyAfterBody(Zeta zeta, @Nullable Object resolved) {
-        try {
-          apply(zeta, resolved);
-        } catch (ZetaModeException | IllegalArgumentException e) {
-          throw e;
-        } catch (RuntimeException e) {
-          log.warn(
-            "[Zeta] cache invalidation failed for {}; the business result is returned",
-            formatResolved(resolved),
-            e
-          );
-        }
-      }
-
-      private static String formatResolved(@Nullable Object resolved) {
-        if (resolved instanceof String text) {
-          return "'" + CacheKeysPolicy.formatForLog(text) + "'";
-        }
-        if (resolved instanceof List<?> list) {
-          StringBuilder formatted = new StringBuilder("[");
-          for (int i = 0; i < list.size(); i++) {
-            if (i > 0) {
-              formatted.append(", ");
-            }
-            formatted.append(CacheKeysPolicy.formatForLog(String.valueOf(list.get(i))));
-          }
-          return formatted.append(']').toString();
-        }
-        return String.valueOf(resolved);
       }
 
       @SuppressWarnings("unchecked")
@@ -1070,7 +1033,7 @@ sealed interface CachePlan {
         return null;
       }
       try {
-        return validateMillis(Long.parseLong(numeric), role, method, literal, disableAllowed, true);
+        return validateMillis(Long.parseLong(numeric), role, method, literal, disableAllowed);
       } catch (NumberFormatException overflow) {
         throw new IllegalStateException(
           role + " literal '" + literal + "' on " + method + " exceeds the long range",
@@ -1088,18 +1051,6 @@ sealed interface CachePlan {
       if ("-".equals(matcher.group(1))) {
         throw new IllegalArgumentException(role + " duration '" + text + "' must be positive (>= 1ms)");
       }
-      long amount;
-      try {
-        amount = Long.parseLong(matcher.group(2));
-      } catch (NumberFormatException overflow) {
-        throw new IllegalArgumentException(
-          role + " duration '" + text + "' exceeds the long range of milliseconds",
-          overflow
-        );
-      }
-      if (amount == 0L) {
-        throw new IllegalArgumentException(role + " duration '" + text + "' must be positive (>= 1ms)");
-      }
       long unitMs = switch (matcher.group(3).toLowerCase(Locale.ROOT)) {
         case "ms" -> 1L;
         case "s" -> 1_000L;
@@ -1109,8 +1060,12 @@ sealed interface CachePlan {
       };
       long millis;
       try {
+        long amount = Long.parseLong(matcher.group(2));
+        if (amount == 0L) {
+          throw new IllegalArgumentException(role + " duration '" + text + "' must be positive (>= 1ms)");
+        }
         millis = Math.multiplyExact(amount, unitMs);
-      } catch (ArithmeticException overflow) {
+      } catch (NumberFormatException | ArithmeticException overflow) {
         throw new IllegalArgumentException(
           role + " duration '" + text + "' exceeds the long range of milliseconds",
           overflow
@@ -1221,22 +1176,18 @@ sealed interface CachePlan {
         throw invalidValue(role, method, value, "must be an integral number of milliseconds");
       }
       long evaluated;
-      if (value instanceof BigInteger integer) {
-        try {
+      try {
+        if (value instanceof BigInteger integer) {
           evaluated = integer.longValueExact();
-        } catch (ArithmeticException overflow) {
-          throw invalidValue(role, method, value, "exceeds the long range");
-        }
-      } else if (value instanceof BigDecimal decimal) {
-        try {
+        } else if (value instanceof BigDecimal decimal) {
           evaluated = decimal.longValueExact();
-        } catch (ArithmeticException invalid) {
-          throw invalidValue(role, method, value, "must be an integral number of milliseconds within the long range");
+        } else {
+          evaluated = value.longValue();
         }
-      } else {
-        evaluated = value.longValue();
+      } catch (ArithmeticException invalid) {
+        throw invalidValue(role, method, value, "must be an integral number of milliseconds within the long range");
       }
-      return validateMillis(evaluated, role, method, value, disableAllowed, false);
+      return validateMillis(evaluated, role, method, value, disableAllowed);
     }
 
     /**
@@ -1249,8 +1200,7 @@ sealed interface CachePlan {
       String role,
       Method method,
       Object display,
-      boolean disableAllowed,
-      boolean literal
+      boolean disableAllowed
     ) {
       if (millis == DISABLE) {
         if (!disableAllowed) {
@@ -1259,30 +1209,17 @@ sealed interface CachePlan {
         return DISABLE;
       }
       if (millis < 0L) {
-        if (!literal) {
-          throw invalidValue(role, method, display, disableAllowed ? "must be >= -1" : "must be >= 0");
-        }
-        throw new IllegalStateException(
-          role +
-            " '" +
-            display +
-            "' on " +
-            method +
-            (disableAllowed
-              ? " is negative; only -1 and >= 0 are accepted (use a long literal such as 2592000000L)"
-              : " is negative; only >= 0 is accepted (use a long literal such as 2592000000L)")
+        throw invalidValue(
+          role,
+          method,
+          display,
+          disableAllowed ? "is negative; must be -1 or >= 0" : "is negative; must be >= 0"
         );
       }
       try {
         CacheEntry.requireEncodableTtl(millis, role);
       } catch (IllegalArgumentException e) {
-        if (!literal) {
-          throw new IllegalStateException(
-            role + " evaluated to " + display + " for " + method + "; the value is out of range",
-            e
-          );
-        }
-        throw new IllegalStateException(role + " '" + display + "' on " + method + " is out of range: " + millis, e);
+        throw new IllegalStateException(role + " '" + display + "' on " + method + " is out of range", e);
       }
       return millis;
     }

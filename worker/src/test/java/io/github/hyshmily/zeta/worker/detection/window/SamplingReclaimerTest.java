@@ -33,14 +33,14 @@ import org.junit.jupiter.api.Test;
 class SamplingReclaimerTest {
 
   private static SamplingReclaimer<Long> twoEntryReclaimer(ConcurrentHashMap<String, Long> map) {
-    return new SamplingReclaimer<>("test", map, 2, 2);
+    return new SamplingReclaimer<>(map, 2, 2);
   }
 
   @Test
   void belowCapAdmitsWithoutSampling() {
     ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
     map.put("resident", 1L);
-    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 2);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 2);
     AtomicInteger calls = new AtomicInteger();
 
     assertThat(
@@ -58,7 +58,7 @@ class SamplingReclaimerTest {
     map.put("idle-a", 0L);
     map.put("idle-b", 0L);
     map.put("live", 1L);
-    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 3);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 3);
 
     assertThat(
       reclaimer.tryAdmit(
@@ -78,7 +78,7 @@ class SamplingReclaimerTest {
       TimeSource.setTimeOffsetForTest(0, -base);
       ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
       map.put("live", 1L);
-      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 1);
+      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 1);
       AtomicInteger calls = new AtomicInteger();
       SamplingReclaimer.IdleEvictor<Long> predicate = (entry, slice) -> {
         calls.incrementAndGet();
@@ -124,7 +124,7 @@ class SamplingReclaimerTest {
   void aSaturationDeadlineAtZeroStillSuppressesAdmissions() throws Exception {
     ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
     map.put("live", 1L);
-    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 2, 1);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 2, 1);
     Field until = SamplingReclaimer.class.getDeclaredField("saturatedUntilMs");
     until.setAccessible(true);
     until.setLong(reclaimer, 0L);
@@ -159,7 +159,7 @@ class SamplingReclaimerTest {
       for (int i = 0; i < 10; i++) {
         map.put("k" + i, 1L);
       }
-      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 10);
+      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 10);
       AtomicInteger samples = new AtomicInteger();
       SamplingReclaimer.IdleEvictor<Long> predicate = (entry, slice) -> {
         samples.incrementAndGet();
@@ -186,7 +186,7 @@ class SamplingReclaimerTest {
   void aContendedPassRejectsInsteadOfAdmitting() throws Exception {
     ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
     map.put("resident", 1L);
-    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 1);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 1);
 
     CountDownLatch insidePass = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
@@ -225,7 +225,7 @@ class SamplingReclaimerTest {
     for (int i = 0; i < 17; i++) {
       map.put("k" + i, 1L);
     }
-    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 2, 10);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 2, 10);
     boolean[] added = { false };
 
     assertThat(
@@ -254,7 +254,7 @@ class SamplingReclaimerTest {
     ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
     map.put("a", 1L);
     map.put("b", 1L);
-    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 2);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 2);
     AtomicInteger calls = new AtomicInteger();
     List<String> walked = new ArrayList<>();
 
@@ -296,7 +296,7 @@ class SamplingReclaimerTest {
     map.put("b", 1L);
     map.put("c", 1L);
     map.put("d", 1L);
-    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 2);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 2);
     List<String> walked = new ArrayList<>();
     AtomicBoolean first = new AtomicBoolean(true);
     assertThat(
@@ -366,7 +366,7 @@ class SamplingReclaimerTest {
       for (int i = 0; i < 8; i++) {
         map.put("k" + i, 1L);
       }
-      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 6, 8);
+      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 6, 8);
 
       // The first pass walks six of the eight entries and leaves the hand at the seventh.
       assertThat(reclaimer.tryAdmit("first", 0L, (entry, slice) -> false)).isFalse();
@@ -418,7 +418,7 @@ class SamplingReclaimerTest {
       }
     };
     map.put("only", 1L);
-    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>("test", map, 32, 2);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 2);
     AtomicInteger calls = new AtomicInteger();
 
     assertThat(

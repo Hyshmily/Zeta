@@ -34,11 +34,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiConsumer;
-import java.util.function.BiFunction;
-import java.util.function.Consumer;
-import java.util.function.Function;
-import java.util.function.Supplier;
+import java.util.function.*;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -355,13 +351,12 @@ public class SingleFlight {
    *
    * <p>Circuit breaker admission and settlement still apply.
    *
-   * @param cacheKey     the business key to load
-   * @param reader       the value supplier
-   * @param leaderCommit callback committing a non-null loaded value
-   * @param <T>          the value type
+   * @param cacheKey the business key to load
+   * @param reader   the value supplier
+   * @param <T>      the value type
    * @return the classified {@link LoaderOutcome}
    */
-  public <T> LoaderOutcome<T> loadIsolated(String cacheKey, Supplier<T> reader, Consumer<? super T> leaderCommit) {
+  public <T> LoaderOutcome<T> loadIsolated(String cacheKey, Supplier<T> reader) {
     if (closed.get()) {
       log.debug("SingleFlight closed, skip isolated load for key={}", cacheKey);
       return LoaderOutcome.suppressed(LoadStatus.SUPPRESSED_EXECUTOR);
@@ -374,22 +369,13 @@ public class SingleFlight {
     }
 
     runningLoads.incrementAndGet();
-    boolean settled = false;
     try {
       T value = reader.get();
-      // The breaker is settled once per admission: a leaderCommit failure is a local commit
-      // failure, not a second data-source outcome for the same stamp.
-      settled = true;
       breaker.onSuccess(stamp);
-      if (value != null) {
-        leaderCommit.accept(value);
-      }
       return LoaderOutcome.ofNullable(value);
     } catch (Throwable t) {
       Throwable cause = causeOf(t);
-      if (!settled) {
-        breaker.onFailure(cause, stamp);
-      }
+      breaker.onFailure(cause, stamp);
       if (t instanceof Error err) {
         throw err;
       }
@@ -535,7 +521,7 @@ public class SingleFlight {
   }
 
   /**
-   * Batch form of {@link #loadIsolated(String, Supplier, Consumer)}: one source call per shard on
+   * Batch form of {@link #loadIsolated(String, Supplier)}: one source call per shard on
    * the calling thread, no deduplication and no sharing, for a read inside a read-write
    * transaction whose uncommitted rows must not be handed to another thread.
    *
@@ -723,17 +709,14 @@ public class SingleFlight {
    */
   @SuppressWarnings("unchecked")
   private <T> InFlight submit(String key, InFlight flight, Supplier<T> reader, Consumer<? super T> commit) {
-    CompletableFuture<Object> submitted = null;
     try {
-      submitted = submitReader(flight, () -> flight.isDone() ? null : executeLeaderTask(flight, reader));
+      CompletableFuture<Object> submitted = submitReader(flight, () ->
+        flight.isDone() ? null : executeLeaderTask(flight, reader)
+      );
       flight.attachTask(submitted);
       submitted.whenComplete((result, error) -> finishFlight(key, flight, (T) result, error, commit));
     } catch (RuntimeException | Error e) {
       abortLeaderElection(key, flight, e);
-      if (submitted != null) {
-        // The submission itself succeeded, so the reader may still be queued: retire its task too.
-        submitted.cancel(true);
-      }
       if (e instanceof RejectedExecutionException) {
         return REJECTED;
       }
@@ -904,28 +887,40 @@ public class SingleFlight {
       return null;
     }
     boolean retired = inFlightLoads.asMap().remove(key, flight);
-    Throwable failure = unwrapTransport(error);
+    boolean warnable = settleFailureOnBreaker(flight, unwrapTransport(error));
+    flight.completeExceptionally(error);
+    if (retired && warnable) {
+      log.warn("singleflight join failed: key={}", key, error);
+    }
+    return error;
+  }
+
+  /**
+   * Settles a flight or batch failure against its circuit breaker and timeout counter.
+   *
+   * <p>A cancellation is the coordinator's own shutdown cancelling a queued task, never a source
+   * outcome: {@link #unwrapTransport} stops at {@link ReaderFailure}, so a reader that threw
+   * {@link CancellationException} itself stays a reader failure.
+   *
+   * @param token   the flight or batch coordinator token
+   * @param failure the unwrapped execution failure
+   * @return {@code true} when the failure is unexpected (neither timeout nor cancellation)
+   */
+  private boolean settleFailureOnBreaker(InFlight token, Throwable failure) {
     boolean timedOut = failure instanceof TimeoutException;
-    // A cancellation is the coordinator's own shutdown cancelling a queued task, never a source
-    // outcome: unwrapTransport stops at the ReaderFailure tag, so a reader that threw
-    // CancellationException itself stays a reader failure.
     boolean cancelled = failure instanceof CancellationException;
-    CircuitBreaker breaker = flight.breaker();
+    CircuitBreaker breaker = token.breaker();
     if (breaker != null) {
       if (cancelled) {
-        breaker.onAbandoned(flight.stamp());
+        breaker.onAbandoned(token.stamp());
       } else {
-        breaker.onFailure(causeOf(failure), flight.stamp());
+        breaker.onFailure(causeOf(failure), token.stamp());
       }
     }
     if (timedOut) {
       timeoutCounter.incrementAndGet();
     }
-    flight.completeExceptionally(error);
-    if (retired && !timedOut && !cancelled) {
-      log.warn("singleflight join failed: key={}", key, error);
-    }
-    return error;
+    return !timedOut && !cancelled;
   }
 
   /**
@@ -964,6 +959,7 @@ public class SingleFlight {
     inFlightLoads.asMap().remove(key, flight);
     releasePending(flight);
     abandonFlight(flight, cause);
+    flight.cancelTask();
   }
 
   /**
@@ -994,7 +990,7 @@ public class SingleFlight {
           }
           batch.token.complete(null);
         }
-        batch.cancelTask();
+        batch.token.cancelTask();
       }
       return;
     }
@@ -1215,7 +1211,7 @@ public class SingleFlight {
       );
       // Recorded before the settlement hook, so abandonBatch can cancel a source call already
       // queued for the executor.
-      batch.task = submitted;
+      batch.token.attachTask(submitted);
       submitted.whenComplete((result, error) -> finishBatch(batch, (Map<String, T>) result, error, leaderCommit));
     } catch (RuntimeException | Error e) {
       abandonBatch(batch, e);
@@ -1291,7 +1287,7 @@ public class SingleFlight {
     Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader
   ) {
     runningLoads.incrementAndGet();
-    batch.runningThreadId = Thread.currentThread().getId();
+    batch.token.runningThreadId = Thread.currentThread().getId();
     try {
       Set<String> requested = Collections.unmodifiableSet(batch.elected.keySet());
       return snapshotBatchResult(requested, batchReader.apply(requested));
@@ -1301,7 +1297,7 @@ public class SingleFlight {
       }
       throw new ReaderFailure(t);
     } finally {
-      batch.runningThreadId = 0L;
+      batch.token.runningThreadId = 0L;
       runningLoads.decrementAndGet();
     }
   }
@@ -1336,36 +1332,25 @@ public class SingleFlight {
       return null;
     }
 
-    CircuitBreaker breaker = batch.token.breaker();
     if (error != null) {
       Throwable failure = unwrapTransport(error);
-      boolean timedOut = failure instanceof TimeoutException;
-      boolean cancelled = failure instanceof CancellationException;
-      if (breaker != null) {
-        if (cancelled) {
-          breaker.onAbandoned(batch.token.stamp());
-        } else {
-          breaker.onFailure(causeOf(failure), batch.token.stamp());
-        }
-      }
-      if (timedOut) {
-        timeoutCounter.incrementAndGet();
-      }
+      boolean warnable = settleFailureOnBreaker(batch.token, failure);
       boolean retired = retireAndFailEntries(batch, error);
       batch.token.complete(null);
-      if (retired && !timedOut && !cancelled) {
+      if (retired && warnable) {
         log.warn("singleflight batch join failed: size={}", batch.elected.size(), error);
       }
       return failure instanceof Error fatal ? fatal : null;
     }
 
+    CircuitBreaker breaker = batch.token.breaker();
     if (breaker != null) {
       // Settle before the commit so a local admission or TTL failure never masquerades as a
       // downstream data-source failure for the same stamp.
       breaker.onSuccess(batch.token.stamp());
     }
     Error fatal = null;
-    batch.runningThreadId = Thread.currentThread().getId();
+    batch.token.runningThreadId = Thread.currentThread().getId();
     try {
       for (Map.Entry<String, InFlight> entry : batch.elected.entrySet()) {
         String key = entry.getKey();
@@ -1404,7 +1389,7 @@ public class SingleFlight {
         fatal = err;
       }
     } finally {
-      batch.runningThreadId = 0L;
+      batch.token.runningThreadId = 0L;
       batch.token.complete(null);
     }
     return fatal;
@@ -1426,7 +1411,7 @@ public class SingleFlight {
     releasePending(batch.token);
     tryAbandonBreaker(batch.token);
     retireAndFailEntries(batch, cause);
-    batch.cancelTask();
+    batch.token.cancelTask();
     batch.token.complete(null);
   }
 
@@ -1871,7 +1856,7 @@ public class SingleFlight {
      */
     private boolean isRunningOnCurrentThread() {
       long tid = Thread.currentThread().getId();
-      return runningThreadId == tid || (batch != null && batch.runningThreadId == tid);
+      return runningThreadId == tid || (batch != null && batch.token.runningThreadId == tid);
     }
 
     /**
@@ -1946,28 +1931,14 @@ public class SingleFlight {
     /** Elected flights by business key; order is irrelevant because each key settles alone. */
     final Map<String, InFlight> elected;
 
-    /** The batch's one breaker stamp, one settlement bit and one backlog unit. */
+    /** The batch's one breaker stamp, settlement bit, backlog unit, task handle, and thread guard. */
     final InFlight token;
-
-    /** The submitted task, retained so {@code close()} can cancel a queued source call. */
-    volatile @Nullable CompletableFuture<Object> task;
-
-    /** Source-call and commit window for the batch's re-entrancy guard, or {@code 0}. */
-    volatile long runningThreadId;
 
     BatchExecution(CircuitBreaker breaker, long stamp, int expectedSize) {
       this.elected = new ConcurrentHashMap<>(CollectionSizing.capacity(expectedSize));
       // The token holds this batch before the constructor returns; nothing dereferences it until
       // the batch is published, so the self-reference never escapes under construction.
       this.token = InFlight.forBatchToken(breaker, stamp, this);
-    }
-
-    /** Cancels the submitted task if it has not completed yet. */
-    void cancelTask() {
-      CompletableFuture<Object> submitted = task;
-      if (submitted != null) {
-        submitted.cancel(true);
-      }
     }
   }
 

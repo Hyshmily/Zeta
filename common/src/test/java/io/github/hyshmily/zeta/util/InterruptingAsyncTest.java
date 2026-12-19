@@ -27,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -106,6 +107,45 @@ class InterruptingAsyncTest {
     } finally {
       load.shutdownNow();
       settle.shutdownNow();
+    }
+  }
+
+  @Test
+  void completeExceptionally_shouldOffloadTimeoutAtMostOnce() {
+    CountDownLatch started = new CountDownLatch(1);
+    AtomicBoolean offloaded = new AtomicBoolean();
+    AtomicInteger submissions = new AtomicInteger();
+    ExecutorService load = Executors.newSingleThreadExecutor();
+    try {
+      CompletableFuture<String> future = InterruptingAsync.supplyAsync(
+        () -> {
+          started.countDown();
+          try {
+            Thread.sleep(20_000L);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          return "late";
+        },
+        load,
+        10L,
+        TimeUnit.SECONDS,
+        task -> {
+          submissions.incrementAndGet();
+          offloaded.set(true);
+        }
+      );
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+
+      assertThat(future.completeExceptionally(new TimeoutException("first"))).isTrue();
+      assertThat(future.completeExceptionally(new TimeoutException("second"))).isFalse();
+      assertThat(offloaded).isTrue();
+      assertThat(submissions.get()).isEqualTo(1);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    } finally {
+      load.shutdownNow();
     }
   }
 }

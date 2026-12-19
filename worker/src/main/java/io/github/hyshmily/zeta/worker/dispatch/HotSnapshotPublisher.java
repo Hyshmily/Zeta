@@ -168,7 +168,7 @@ public final class HotSnapshotPublisher {
       }
       if (chunk == null) {
         chunk = new ArrayList<>(64);
-      } else if (!chunk.isEmpty() && chunkBytes + cost > chunkBudget) {
+      } else if (chunkBytes + cost > chunkBudget) {
         if (!send(target, frame(snapshotId, fenceVersion, chunkIndex, false, chunk))) {
           log.warn(
             "Aborted HOT snapshot {} at chunk {}: session outbound queue refused the frame",

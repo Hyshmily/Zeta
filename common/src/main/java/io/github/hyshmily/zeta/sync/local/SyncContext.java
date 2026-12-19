@@ -429,19 +429,15 @@ public class SyncContext {
     }
 
     WriteResult write = writePeerValue(key, version, resolved, task.resolvedPolicy());
-    if (!write.applied()) {
-      DegradeReason degradation = write.degradation();
-      if (degradation != null) {
-        // The resident expired mid-load and the key's policy forbids a cold entry: settle identically
-        // to cold-path degradation instead of writing it.
-        return degradeOrYieldIfSuperseded(task, degradation, slot);
-      }
-      // A write that did not apply carries exactly one refusal: the degradation was handled above,
-      // so what is left is the skip a guard produced.
-      SkipReason refusal = Objects.requireNonNull(write.refusal(), "a refused write names its skip reason");
-      return settleStaleValue(event, key, version, refusal, slot);
+    if (write instanceof WriteResult.Degraded degraded) {
+      // The resident expired mid-load and the key's policy forbids a cold entry: settle identically
+      // to cold-path degradation instead of writing it.
+      return degradeOrYieldIfSuperseded(task, degraded.reason(), slot);
     }
-    fireAfterRefresh(event, write.current());
+    if (write instanceof WriteResult.Refused refused) {
+      return settleStaleValue(event, key, version, refused.reason(), slot);
+    }
+    fireAfterRefresh(event, ((WriteResult.Applied) write).entry());
     return version;
   }
 
@@ -581,14 +577,14 @@ public class SyncContext {
    */
   private void degradeSlot(String key, RefreshSlot slot, @Nullable RefreshTask active, DegradeReason reason) {
     long satisfied = 0L;
-    ReleasedSlot released = releaseSlotOnRejection(key, slot);
+    SlotDrain released = releaseSlotOnRejection(key, slot);
     long covered = released.coveredVersion();
     boolean allowSoft = covered == 0L;
-    if (released.pending() != null) {
+    if (released.task() != null) {
       if (active != null) {
         onRefreshSuperseded(active);
       }
-      satisfied = degradeToInvalidate(released.pending(), reason, allowSoft);
+      satisfied = degradeToInvalidate(released.task(), reason, allowSoft);
     } else if (active != null) {
       satisfied = degradeToInvalidate(active, reason, allowSoft);
     }
@@ -636,11 +632,11 @@ public class SyncContext {
         // The task above is settled either way: clearing the cursor before the poll keeps the
         // finally block from degrading it a second time if the poll itself throws.
         current = null;
-        NextRefresh next = pollNextRefresh(first.key(), slot, satisfiedUpTo);
+        SlotDrain next = pollNextRefresh(first.key(), slot, satisfiedUpTo);
         current = next.task();
-        if (current == null && next.activeCovered() > 0L) {
+        if (current == null && next.coveredVersion() > 0L) {
           // No task is left to carry the removal the slot still owed; land it now.
-          applyCoveredInvalidateFallback(first.key(), next.activeCovered());
+          applyCoveredInvalidateFallback(first.key(), next.coveredVersion());
         }
       }
       if (current == null) {
@@ -787,14 +783,14 @@ public class SyncContext {
     WriteResult[] result = new WriteResult[1];
     EntryMutations.Applied applied = EntryMutations.apply(cache, key, existing -> {
       if (entryLifecycle.staleAgainstInvalidation(key, version)) {
-        result[0] = WriteResult.refused(SkipReason.INVALIDATION_TOMBSTONE);
+        result[0] = new WriteResult.Refused(SkipReason.INVALIDATION_TOMBSTONE);
         return existing;
       }
       CacheEntry resident = liveResident(existing);
       // A value event is idempotent at an equal stamp: the resident already carries that version,
       // so a redelivered REFRESH must not re-fetch the source or restart the entry's TTLs.
       if (resident != null && VersionGuard.shouldSkipValueWrite(resident, version)) {
-        result[0] = WriteResult.refused(SkipReason.VERSION_STALE);
+        result[0] = new WriteResult.Refused(SkipReason.VERSION_STALE);
         return existing;
       }
       long hardTtl;
@@ -806,14 +802,14 @@ public class SyncContext {
         // Peer broadcasts carry no TTL; an absent entry is created under the key's static contract
         // only when the cold gate admits the key.
         if (!coldAllowed) {
-          result[0] = WriteResult.degraded(DegradeReason.NOT_PREWARMABLE);
+          result[0] = new WriteResult.Degraded(DegradeReason.NOT_PREWARMABLE);
           return existing;
         }
         hardTtl = resolvedPolicy.ttl().hardTtlMs();
         softTtl = resolvedPolicy.ttl().softTtlMs();
       }
       CacheEntry written = entryLifecycle.writeValue(value, version, hardTtl, softTtl);
-      result[0] = new WriteResult(written, null, null);
+      result[0] = new WriteResult.Applied(written);
       return written;
     });
 
@@ -824,7 +820,7 @@ public class SyncContext {
         // The sweep walks the table weakly and may already have passed this bin, so the entry has to
         // be withdrawn here — otherwise a peer value a clear already covered would be served as a
         // hit until its hard deadline. Conditional on the instance, so a newer write survives.
-        return WriteResult.refused(SkipReason.INVALIDATION_TOMBSTONE);
+        return new WriteResult.Refused(SkipReason.INVALIDATION_TOMBSTONE);
       }
       // Kill the key's in-flight load: it started before this write and could otherwise commit an
       // older value afterwards.
@@ -846,7 +842,7 @@ public class SyncContext {
       }
     }
     WriteResult written = result[0];
-    return written != null ? written : WriteResult.refused(SkipReason.VERSION_STALE);
+    return written != null ? written : new WriteResult.Refused(SkipReason.VERSION_STALE);
   }
 
   /** {@code evict} outcome: the resident outranked the stamp; nothing was removed. */
@@ -1041,16 +1037,18 @@ public class SyncContext {
     // about to remove as still resident.
     killClearedFlights(effectiveFull, advancedPrefixes);
     int removed = sweep(effectiveFull, advancedPrefixes);
-    List<SyncEvent> appliedEvents = new ArrayList<>(accepted.size());
-    for (SyncEvent event : accepted) {
-      long appliedStamp = appliedClearStamp(event, effectiveFull, advancedPrefixes);
-      if (appliedStamp < event.version()) {
-        fireOnSkipped(event, SkipReason.INVALIDATION_TOMBSTONE);
-      } else {
-        appliedEvents.add(event.withVersion(appliedStamp));
+    if (!hooks.isEmpty()) {
+      List<SyncEvent> appliedEvents = new ArrayList<>(accepted.size());
+      for (SyncEvent event : accepted) {
+        long appliedStamp = appliedClearStamp(event, effectiveFull, advancedPrefixes);
+        if (appliedStamp < event.version()) {
+          fireOnSkipped(event, SkipReason.INVALIDATION_TOMBSTONE);
+        } else {
+          appliedEvents.add(event.withVersion(appliedStamp));
+        }
       }
+      fireAfterClear(appliedEvents, removed);
     }
-    fireAfterClear(appliedEvents, removed);
   }
 
   /**
@@ -1431,7 +1429,7 @@ public class SyncContext {
     if (fullStamp > 0L) {
       accepted.values().removeIf(stamp -> stamp <= fullStamp);
     }
-    if (!accepted.isEmpty()) {
+    if (accepted.size() > 1) {
       List<String> redundant = null;
       for (Map.Entry<String, Long> inner : accepted.entrySet()) {
         for (Map.Entry<String, Long> outer : accepted.entrySet()) {
@@ -1455,7 +1453,7 @@ public class SyncContext {
         }
       }
     }
-    return accepted.isEmpty() ? Map.of() : Map.copyOf(accepted);
+    return accepted.isEmpty() ? Map.of() : accepted;
   }
 
   /**
@@ -1751,8 +1749,7 @@ public class SyncContext {
     fireOnSkipped(task.event(), SkipReason.COVERED_BY_NEWER_EVENT);
   }
 
-  private static final NextRefresh NO_NEXT = new NextRefresh(null, 0L);
-  private static final ReleasedSlot NO_RELEASED = new ReleasedSlot(null, 0L);
+  private static final SlotDrain EMPTY_DRAIN = new SlotDrain(null, 0L);
 
   /**
    * Promotes the queued replacement to active under the map's compute, returning it together with
@@ -1764,17 +1761,17 @@ public class SyncContext {
    * @param satisfiedUpTo the highest covered stamp the settled task satisfied
    */
   @SuppressWarnings("NullAway") // computeIfPresent returns null to retire the empty slot
-  private NextRefresh pollNextRefresh(String key, RefreshSlot slot, long satisfiedUpTo) {
-    NextRefresh[] result = { NO_NEXT };
+  private SlotDrain pollNextRefresh(String key, RefreshSlot slot, long satisfiedUpTo) {
+    SlotDrain[] result = { EMPTY_DRAIN };
     inFlightRefreshes.computeIfPresent(key, (k, existing) -> {
       if (existing != slot) {
-        result[0] = NO_NEXT;
+        result[0] = EMPTY_DRAIN;
         return existing;
       }
       long remaining = existing.activeCovered > satisfiedUpTo ? existing.activeCovered : 0L;
       RefreshTask next = existing.next;
       if (next == null) {
-        result[0] = remaining == 0L ? NO_NEXT : new NextRefresh(null, remaining);
+        result[0] = remaining == 0L ? EMPTY_DRAIN : new SlotDrain(null, remaining);
         return null;
       }
       long nextActiveCovered = Math.max(existing.nextCovered, remaining);
@@ -1782,7 +1779,7 @@ public class SyncContext {
       existing.activeCovered = nextActiveCovered;
       existing.next = null;
       existing.nextCovered = 0L;
-      result[0] = new NextRefresh(next, nextActiveCovered);
+      result[0] = new SlotDrain(next, nextActiveCovered);
       return existing;
     });
     return result[0];
@@ -1794,15 +1791,15 @@ public class SyncContext {
    * the removal. The identity check prevents removing a slot that a newer submission has already
    * installed under the same key.
    */
-  private ReleasedSlot releaseSlotOnRejection(String key, RefreshSlot slot) {
-    ReleasedSlot[] result = { NO_RELEASED };
+  private SlotDrain releaseSlotOnRejection(String key, RefreshSlot slot) {
+    SlotDrain[] result = { EMPTY_DRAIN };
     inFlightRefreshes.computeIfPresent(key, (k, existing) -> {
       if (existing != slot) {
-        result[0] = NO_RELEASED;
+        result[0] = EMPTY_DRAIN;
         return existing;
       }
       long covered = Math.max(existing.activeCovered, existing.nextCovered);
-      result[0] = existing.next == null && covered == 0L ? NO_RELEASED : new ReleasedSlot(existing.next, covered);
+      result[0] = existing.next == null && covered == 0L ? EMPTY_DRAIN : new SlotDrain(existing.next, covered);
       existing.next = null;
       existing.nextCovered = 0L;
       return null;
@@ -1902,8 +1899,8 @@ public class SyncContext {
    * Reports a successfully applied peer value after the L1 write settles. The entry is snapshotted at
    * call time so hooks observe the value that was written, not a later concurrent mutation.
    */
-  private void fireAfterRefresh(SyncEvent event, @Nullable CacheEntry entry) {
-    if (hooks.isEmpty() || entry == null) {
+  private void fireAfterRefresh(SyncEvent event, CacheEntry entry) {
+    if (hooks.isEmpty()) {
       return;
     }
     EntryView view = Objects.requireNonNull(
@@ -2029,41 +2026,17 @@ public class SyncContext {
     }
   }
 
-  /** The promoted replacement and the covered stamp it inherits. */
-  private record NextRefresh(@Nullable RefreshTask task, long activeCovered) {}
-
-  /** A released slot's parked replacement and the highest covered stamp the slot still owed. */
-  private record ReleasedSlot(@Nullable RefreshTask pending, long coveredVersion) {}
+  /** A slot transition's next/pending task (if any) and the covered stamp it carries. */
+  private record SlotDrain(@Nullable RefreshTask task, long coveredVersion) {}
 
   /**
-   * One peer value write's post-image, or the guard that refused it.
-   *
-   * <p>A refusal names one of two families: a <b>skip</b> (a version guard or a tombstone already
-   * covered the event, so nothing was to be done) or a <b>degradation</b> (the key's policy forbids
-   * cold-populating an absent key, so the value path collapses into a local eviction). The two settle
-   * through different hook methods, so the result carries them apart instead of one enum that would
-   * make every reader test which half it got.
-   *
-   * @param current    the written entry, or {@code null} when the guard refused
-   * @param refusal    the skip reason, or {@code null}
-   * @param degradation the degradation reason, or {@code null}
+   * One peer value write's outcome: an applied entry, a guard refusal (skip), or a cold-gate
+   * degradation.
    */
-  private record WriteResult(
-    @Nullable CacheEntry current,
-    @Nullable SkipReason refusal,
-    @Nullable DegradeReason degradation
-  ) {
-    private boolean applied() {
-      return current != null;
-    }
-
-    private static WriteResult refused(SkipReason reason) {
-      return new WriteResult(null, reason, null);
-    }
-
-    private static WriteResult degraded(DegradeReason reason) {
-      return new WriteResult(null, null, reason);
-    }
+  private sealed interface WriteResult permits WriteResult.Applied, WriteResult.Refused, WriteResult.Degraded {
+    record Applied(CacheEntry entry) implements WriteResult {}
+    record Refused(SkipReason reason) implements WriteResult {}
+    record Degraded(DegradeReason reason) implements WriteResult {}
   }
 
   /** Distinct clear peer stamps with their effective local stamps, resolved in ascending order. */

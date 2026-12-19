@@ -145,11 +145,7 @@ public class HotHitBenchmark {
     }
 
     @Override
-    public <T> LoaderOutcome<T> loadIsolated(
-      String cacheKey,
-      Supplier<T> reader,
-      java.util.function.Consumer<? super T> leaderCommit
-    ) {
+    public <T> LoaderOutcome<T> loadIsolated(String cacheKey, Supplier<T> reader) {
       throw new AssertionError("SingleFlight.loadIsolated invoked on an L1 hit");
     }
 

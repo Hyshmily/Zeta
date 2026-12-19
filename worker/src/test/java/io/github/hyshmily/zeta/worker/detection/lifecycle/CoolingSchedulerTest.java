@@ -100,13 +100,13 @@ class CoolingSchedulerTest {
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
     scheduler.start();
     assertThat(registry.promote("k1", binding)).isNotNull();
-    assertThat(scheduler.scheduled()).isEqualTo(1);
+    assertThat(wheels.scheduledCount()).isEqualTo(1);
 
     verify(dispatcher, timeout(2_000)).submit(
       argThat((ZetaDecision cool) -> cool != null && cool.kind() == DecisionKind.COOL)
     );
     assertThat(registry.isHot("k1")).isFalse();
-    assertThat(scheduler.scheduled()).isZero();
+    assertThat(wheels.scheduledCount()).isZero();
   }
 
   /**

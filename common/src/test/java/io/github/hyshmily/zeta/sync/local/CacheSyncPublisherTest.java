@@ -23,19 +23,110 @@ import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+/**
+ * Tests for {@link CacheSyncPublisher} covering outbound encoding, deduplication, batch chunking,
+ * origin/tenant stamping, and transport refusal counting.
+ */
 class CacheSyncPublisherTest {
 
   private RecordingSyncSink sink;
+  private CacheSyncProperties properties;
   private CacheSyncPublisher publisher;
+  private final NodeIdentity identity = NodeIdentity.resolve("test", 1);
 
   @BeforeEach
   void setUp() {
     sink = new RecordingSyncSink();
-    CacheSyncProperties properties = new CacheSyncProperties();
-    publisher = new CacheSyncPublisher(sink, properties, null, NodeIdentity.resolve("test", 1));
+    properties = new CacheSyncProperties();
+    publisher = new CacheSyncPublisher(sink, properties, null, identity);
+  }
+
+  @Test
+  void broadcastRefresh_shouldSendMessage() {
+    publisher.broadcastRefresh("key1", 1L);
+    assertThat(sink.sent()).hasSize(1);
+  }
+
+  @Test
+  void broadcastInvalidate_shouldSendMessage() {
+    publisher.broadcastInvalidate("key1", 1L);
+    assertThat(sink.sent()).hasSize(1);
+  }
+
+  @Test
+  void broadcastRefresh_shouldStampTheOriginNodeAndInstance() {
+    publisher.broadcastRefresh("key1", 1L);
+
+    WireCodec.DecodedSync decoded = RecordingSyncSink.decode(sink.only());
+
+    assertThat(decoded.originNodeId()).isEqualTo(identity.nodeId());
+    assertThat(decoded.originInstance()).isEqualTo(identity.instanceId());
+  }
+
+  @Test
+  void broadcastInvalidate_shouldDeduplicate() {
+    publisher.broadcastInvalidate("key1", 5L);
+    publisher.broadcastInvalidate("key1", 3L);
+    publisher.broadcastInvalidate("key1", 5L);
+    assertThat(sink.sent()).hasSize(1);
+  }
+
+  /** A suppressed duplicate is not a failure: the caller must not count it against the buffer. */
+  @Test
+  void aDeduplicatedSendReturnsTrue() {
+    assertThat(publisher.broadcastRefresh("key1", 1L)).isTrue();
+    assertThat(publisher.broadcastRefresh("key1", 1L)).as("dedup-suppressed send").isTrue();
+    assertThat(publisher.sendFailures()).isZero();
+  }
+
+  /** A transport that refuses the frame is reported to the caller and counted by the publisher. */
+  @Test
+  void aRefusedSendReturnsFalseAndCounts() {
+    CacheSyncPublisher refusing = new CacheSyncPublisher(frame -> 0, properties, null, identity);
+
+    assertThat(refusing.broadcastRefresh("key1", 1L)).isFalse();
+    assertThat(refusing.broadcastInvalidate("key2", 1L)).isFalse();
+    assertThat(refusing.sendFailures()).isEqualTo(2);
+  }
+
+  @Test
+  void broadcastInvalidate_newerVersion_shouldOverrideOld() {
+    publisher.broadcastInvalidate("key1", 3L);
+    publisher.broadcastInvalidate("key1", 5L);
+    assertThat(sink.sent()).hasSize(2);
+  }
+
+  @Test
+  void staleRefreshAfterInvalidate_shouldBeSuppressedByTheSameClaim() {
+    publisher.broadcastInvalidate("key1", 10L);
+    publisher.broadcastRefresh("key1", 9L);
+
+    assertThat(sink.sent()).hasSize(1);
+  }
+
+  @Test
+  void newerRefreshAfterInvalidate_shouldStillSend() {
+    publisher.broadcastInvalidate("key1", 10L);
+    publisher.broadcastRefresh("key1", 11L);
+
+    assertThat(sink.sent()).hasSize(2);
+  }
+
+  /** At an equal version, INVALIDATE replaces a REFRESH claim while REFRESH does not replace INVALIDATE. */
+  @Test
+  void equalVersionInvalidateOutranksRefreshInDedupWindow() {
+    publisher.broadcastRefresh("key-1", 10L);
+    publisher.broadcastInvalidate("key-1", 10L);
+    publisher.broadcastRefresh("key-1", 10L);
+
+    assertThat(sink.sent()).hasSize(2);
+    WireCodec.SingleSync second = (WireCodec.SingleSync) RecordingSyncSink.decode(sink.sent().get(1));
+    assertThat(second).isNotNull();
+    assertThat(second.event().type()).isEqualTo(SyncType.INVALIDATE);
   }
 
   @Test
@@ -60,40 +151,56 @@ class CacheSyncPublisherTest {
   }
 
   @Test
-  void invalidEntriesAreDroppedAtTheWireBoundary() {
-    publisher.broadcastInvalidateBatch(
-      List.of(new SyncEntry("", 1L), new SyncEntry("blank-version", 0L), new SyncEntry("kept", 2L))
+  void broadcastRefresh_withAppName_shouldStampTheSender() {
+    RecordingSyncSink stampedSink = new RecordingSyncSink();
+    CacheSyncPublisher stamped = new CacheSyncPublisher(stampedSink, properties, "appA", identity);
+
+    stamped.broadcastRefresh("key1", 1L);
+
+    assertThat(senderAppOf(stampedSink.only())).isEqualTo("appA");
+  }
+
+  @Test
+  void broadcastInvalidate_withAppName_shouldStampTheSender() {
+    RecordingSyncSink stampedSink = new RecordingSyncSink();
+    CacheSyncPublisher stamped = new CacheSyncPublisher(stampedSink, properties, "appA", identity);
+
+    stamped.broadcastInvalidate("key1", 1L);
+
+    assertThat(senderAppOf(stampedSink.only())).isEqualTo("appA");
+  }
+
+  @Test
+  void withoutAppName_shouldOmitTheSender() {
+    publisher.broadcastRefresh("key1", 1L);
+
+    assertThat(senderAppOf(sink.only())).isNull();
+  }
+
+  /** The clear-all frame names the whole table and carries no key. */
+  @Test
+  void broadcastInvalidateAll_carriesTheClearStampWithoutAKey() {
+    publisher.broadcastInvalidateAll(13L);
+
+    SyncEvent message = ((WireCodec.SingleSync) RecordingSyncSink.decode(sink.only())).event();
+
+    assertThat(message).isNotNull();
+    assertThat(message.type()).isEqualTo(SyncType.INVALIDATE_ALL);
+    assertThat(message.version()).isEqualTo(13L);
+    assertThat(message.key()).isNull();
+  }
+
+  /** Reads the sender's tenant the way a receiver's gate does. */
+  private static String senderAppOf(WireFrame frame) {
+    AtomicReference<String> sender = new AtomicReference<>();
+    WireCodec.decodeSync(
+      frame,
+      app -> {
+        sender.set(app);
+        return true;
+      },
+      ""
     );
-
-    assertThat(sink.sent()).hasSize(1);
-    WireCodec.BatchSync batch = (WireCodec.BatchSync) RecordingSyncSink.decode(sink.only());
-    assertThat(batch).isNotNull();
-    assertThat(batch.entries()).extracting(SyncEvent::key).containsExactly("kept");
-  }
-
-  /** A non-positive single-key stamp must not occupy the dedup slot either. */
-  @Test
-  void aNonPositiveRefreshOrInvalidateIsNeitherSentNorClaimed() {
-    publisher.broadcastRefresh("key-1", 0L);
-    publisher.broadcastInvalidate("key-1", -1L);
-
-    assertThat(sink.sent()).isEmpty();
-
-    publisher.broadcastRefresh("key-1", 1L);
-
-    assertThat(sink.sent()).hasSize(1);
-  }
-
-  /** At an equal version, INVALIDATE replaces a REFRESH claim while REFRESH does not replace INVALIDATE. */
-  @Test
-  void equalVersionInvalidateOutranksRefreshInDedupWindow() {
-    publisher.broadcastRefresh("key-1", 10L);
-    publisher.broadcastInvalidate("key-1", 10L);
-    publisher.broadcastRefresh("key-1", 10L);
-
-    assertThat(sink.sent()).hasSize(2);
-    WireCodec.SingleSync second = (WireCodec.SingleSync) RecordingSyncSink.decode(sink.sent().get(1));
-    assertThat(second).isNotNull();
-    assertThat(second.event().type()).isEqualTo(SyncType.INVALIDATE);
+    return sender.get();
   }
 }

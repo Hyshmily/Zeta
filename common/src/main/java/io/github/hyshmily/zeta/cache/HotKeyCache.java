@@ -436,8 +436,15 @@ public class HotKeyCache {
    * @return the fresh value, or {@code null} when the caller must take the full read path
    */
   public <T> @Nullable T getIfFresh(String cacheKey, boolean report) {
-    CacheEntry hit = serveFreshHit(cacheKey, TimeSource.monotonicMillis(), report);
-    return hit != null ? requireValue(hit) : null;
+    CacheEntry entry = caffeineCache.getIfPresent(cacheKey);
+    if (entry == null) {
+      return null;
+    }
+    long now = TimeSource.monotonicMillis();
+    CacheEntry live = servableEntry(cacheKey, entry, now);
+    return live != null && serveHit(cacheKey, live, now, StalePolicy.REVALIDATE, report) != HitDecision.MISS
+      ? requireValue(live)
+      : null;
   }
 
   /**
@@ -704,7 +711,7 @@ public class HotKeyCache {
     Map<String, CompletableFuture<BackgroundRefresher.RenewOutcome>> renewals = backgroundRefresher.renewHardBatch(
       new LinkedHashSet<>(keys),
       stampedBatch(loader::reloadBatch),
-      (key, value) -> admitsBatchValue(loader, key, value)
+      batchAdmission(loader)
     );
     CompletableFuture<?>[] pending = renewals.values().toArray(CompletableFuture[]::new);
     return CompletableFuture.allOf(pending).thenApply(ignored -> {
@@ -1250,7 +1257,7 @@ public class HotKeyCache {
     boolean uncommittedVisible = options.callerRunsLoader() && TransactionSupport.isReadWriteTransactionActive();
     Supplier<VersionedValue> stampedReader = () -> stampedLoad(key, source);
     LoaderOutcome<VersionedValue> outcome = uncommittedVisible
-      ? singleFlight.loadIsolated(key, stampedReader, value -> {})
+      ? singleFlight.loadIsolated(key, stampedReader)
       : singleFlight.load(key, stampedReader, options.callerRunsLoader(), value ->
           commitRead(key, admitsValue(source, key, value.value()), declaredTtl, value)
         );
@@ -1797,19 +1804,25 @@ public class HotKeyCache {
       return;
     }
     if (declaredTtl != null && declaredTtl.isComplete()) {
-      loadCacheEntry(key, declaredTtl.hardTtlMs(), Math.max(0L, declaredTtl.softTtlMs()), loaded, WarmSignal.READ);
+      loadCacheEntry(
+        key,
+        declaredTtl.hardTtlMs(),
+        TtlPolicy.resolveSoftTtl(declaredTtl.softTtlMs(), 0L),
+        loaded,
+        WarmSignal.READ
+      );
       return;
     }
     Function<String, TtlContract> resolver = patternTtlResolver;
     TtlContract base = resolver != null ? resolver.apply(key) : null;
-    long baseHard = base != null ? base.hardTtlMs() : ttlPolicy.effectiveHardTtlMs();
-    long baseSoft = base != null ? base.softTtlMs() : ttlPolicy.effectiveSoftTtlMs();
+    long baseHard = defaultHardTtlMs(base);
+    long baseSoft = defaultSoftTtlMs(base);
     if (declaredTtl == null) {
       loadCacheEntry(key, baseHard, baseSoft, loaded, WarmSignal.READ);
       return;
     }
     long hard = declaredTtl.hardTtlMs() > 0L ? declaredTtl.hardTtlMs() : baseHard;
-    long soft = declaredTtl.isSoftDisabled() ? 0L : (declaredTtl.softTtlMs() > 0L ? declaredTtl.softTtlMs() : baseSoft);
+    long soft = TtlPolicy.resolveSoftTtl(declaredTtl.softTtlMs(), baseSoft);
     loadCacheEntry(key, hard, soft, loaded, WarmSignal.READ);
   }
 
@@ -1918,7 +1931,7 @@ public class HotKeyCache {
     if (writeRefused(key, entry, stamp, now)) {
       return entry;
     }
-    return entryLifecycle.writeValue(value, stamp, hardTtl, softTtl);
+    return entryLifecycle.writeValue(value, stamp, hardTtl, softTtl, now);
   }
 
   /**
@@ -2096,18 +2109,19 @@ public class HotKeyCache {
       if (candidate.getValue().getDataVersion() > versionCeiling) {
         continue;
       }
-      if (prefix != null && !candidate.getKey().startsWith(prefix)) {
+      String key = candidate.getKey();
+      if (prefix != null && !key.startsWith(prefix)) {
         continue;
       }
 
       CacheEntry remaining = caffeineCache
         .asMap()
-        .computeIfPresent(candidate.getKey(), (key, entry) -> entry.getDataVersion() > versionCeiling ? entry : null);
+        .computeIfPresent(key, (k, entry) -> entry.getDataVersion() > versionCeiling ? entry : null);
       if (remaining == null) {
         // A refresh ticket that reserved this entry before the clear and starts after it would load
         // at a newer stamp and resurrect the key; mark it superseded, exactly as a write does.
-        backgroundRefresher.markSuperseded(candidate.getKey());
-        cancelWarm(candidate.getKey(), versionCeiling);
+        backgroundRefresher.markSuperseded(key);
+        cancelWarm(key, versionCeiling);
       }
     }
   }

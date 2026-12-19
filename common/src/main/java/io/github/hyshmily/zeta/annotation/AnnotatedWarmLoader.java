@@ -192,10 +192,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
   private void bind(WarmSpec spec, AdvisedBeans advised) {
     Object bean = findBean(spec, advised);
     ProxySupport.Chain chain = ProxySupport.chain(bean, spec.plan().specific());
-    Object target = Objects.requireNonNull(
-      chain.target(),
-      () -> "Unable to unwrap target bean for " + spec.plan().specific()
-    );
+    Object target = chain.target();
 
     Class<?> targetClass = ProxySupport.targetClass(target, spec.plan().specific().getDeclaringClass());
     warnUnhonouredAdvice(spec, target, targetClass, chain);

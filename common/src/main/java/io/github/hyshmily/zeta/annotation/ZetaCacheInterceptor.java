@@ -124,13 +124,13 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   @Override
   public @Nullable Object invoke(@NonNull MethodInvocation invocation) throws Throwable {
     Method method = invocation.getMethod();
-    if (method.getDeclaringClass() == Object.class) {
+    Class<?> declaring = method.getDeclaringClass();
+    if (declaring == Object.class) {
       return invocation.proceed();
     }
 
     Object target = invocation.getThis();
     if (target != null) {
-      Class<?> declaring = method.getDeclaringClass();
       if (declaring.isInterface() && invocation instanceof ProxyMethodInvocation pm) {
         Object proxy = pm.getProxy();
         Class<?> proxyClass = proxy.getClass();
@@ -142,16 +142,11 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
         // was declared further up the chain. Scanning the generated proxy class there would miss the
         // implementation's own annotation and hand the refresh the proxy instead of the body.
         if (Proxy.isProxyClass(proxyClass)) {
-          Class<?>[] views = resolver.proxyBusinessViews(proxyClass);
-          Class<?> specificView =
-            views.length == 1 && declaring.isAssignableFrom(views[0])
-              ? views[0]
-              : ProxySupport.mostSpecificInterface(views, declaring);
-          Class<?> effectiveView = specificView != null ? specificView : declaring;
+          Class<?> effectiveView = effectiveProxyView(proxyClass, declaring);
           if (!effectiveView.isInstance(target)) {
             CachePlan plan = resolver.lookupPlanForMethod(method, proxyClass);
             if (plan != null) {
-              return dispatch(invocation, plan, proxy, effectiveView, arguments(invocation));
+              return dispatch(invocation, plan, proxy, effectiveView);
             }
           }
         }
@@ -164,39 +159,49 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
         // The published table already knows whether its receiver class is a body or a proxy, so a
         // steady-state hit answers from one boolean instead of classifying the receiver again.
         if (table != null) {
-          if (table.plain()) {
-            // A known-empty table is a negative cache for class-declared methods only: it is not proof
-            // that an interface view has no plan, so a miss falls through to the proxy tier instead of
-            // proceeding.
-            CachePlan plan = table.plans().get(method);
-            if (plan != null) {
-              return dispatch(invocation, plan, target, table.userClass(), arguments(invocation));
-            }
-            if (!declaring.isInterface()) {
-              return invocation.proceed();
-            }
-          } else if (
-            table.userClass().isInterface() && target instanceof Advised && Proxy.isProxyClass(target.getClass())
-          ) {
-            // Two layers: this invocation's receiver is the inner interface proxy, whose own target is
-            // the plain body. Dispatch on the inner proxy so a refresh keeps the query chain it applies.
-            CachePlan proxyPlan = table.plans().get(method);
-            if (proxyPlan != null) {
-              Object inner = AopProxyUtils.getSingletonTarget(target);
-              if (inner != null && ProxySupport.isPlain(inner.getClass()) && !table.userClass().isInstance(inner)) {
-                return dispatch(invocation, proxyPlan, target, table.userClass(), arguments(invocation));
-              }
-            }
+          CachePlan plan = fastPathPlan(table, method, target);
+          if (plan != null) {
+            return dispatch(invocation, plan, target, table.userClass());
+          }
+          // A known-empty table is a negative cache for class-declared methods only: it is not proof
+          // that an interface view has no plan, so a miss falls through to the proxy tier instead of
+          // proceeding.
+          if (table.plain() && !declaring.isInterface()) {
+            return invocation.proceed();
           }
         }
       }
     }
     ResolvedInvocation resolved = resolveProxyPlan(invocation, method, target);
     CachePlan plan = resolved.plan();
-    if (plan == null) {
-      return invocation.proceed();
+    return plan == null ? invocation.proceed() : dispatch(invocation, plan, resolved.target(), resolved.targetClass());
+  }
+
+  private Class<?> effectiveProxyView(Class<?> proxyClass, Class<?> declaring) {
+    Class<?>[] views = resolver.proxyBusinessViews(proxyClass);
+    Class<?> specificView =
+      views.length == 1 && declaring.isAssignableFrom(views[0])
+        ? views[0]
+        : ProxySupport.mostSpecificInterface(views, declaring);
+    return specificView != null ? specificView : declaring;
+  }
+
+  private static @Nullable CachePlan fastPathPlan(PlanResolver.PlanTable table, Method method, Object target) {
+    if (table.plain()) {
+      return table.plans().get(method);
     }
-    return dispatch(invocation, plan, resolved.target(), resolved.targetClass(), arguments(invocation));
+    if (table.userClass().isInterface() && target instanceof Advised && Proxy.isProxyClass(target.getClass())) {
+      // Two layers: this invocation's receiver is the inner interface proxy, whose own target is
+      // the plain body. Dispatch on the inner proxy so a refresh keeps the query chain it applies.
+      CachePlan proxyPlan = table.plans().get(method);
+      if (proxyPlan != null) {
+        Object inner = AopProxyUtils.getSingletonTarget(target);
+        if (inner != null && ProxySupport.isPlain(inner.getClass()) && !table.userClass().isInstance(inner)) {
+          return proxyPlan;
+        }
+      }
+    }
+    return null;
   }
 
   /**
@@ -269,9 +274,9 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     MethodInvocation invocation,
     CachePlan plan,
     @Nullable Object target,
-    Class<?> targetClass,
-    Object[] args
+    Class<?> targetClass
   ) throws Throwable {
+    Object[] args = arguments(invocation);
     if (plan instanceof CachePlan.Read read) {
       if (consumeBypass(plan, invocation)) {
         // One-shot: a recursive call to the same cached method from the body is a real business
@@ -313,7 +318,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     Object[] args
   ) throws Throwable {
     ZetaEvaluationContext pre = plan.condition().needsGuardContext()
-      ? preContext(plan, target, targetClass, args)
+      ? resolver.createContext(plan, target, targetClass, args)
       : null;
     if (!plan.condition().evalAdmission(args, pre)) {
       return invocation.proceed();
@@ -375,7 +380,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     Object[] args
   ) throws Throwable {
     ZetaEvaluationContext pre = plan.condition().needsGuardContext()
-      ? preContext(plan, target, targetClass, args)
+      ? resolver.createContext(plan, target, targetClass, args)
       : null;
     if (!plan.condition().evalAdmission(args, pre)) {
       return invocation.proceed();
@@ -555,12 +560,12 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
           }
           case PRE_RESOLVE_POST_APPLY -> {
             if (resolved != null) {
-              operation.applyAfterBody(zeta, resolved[i]);
+              applyInvalidationAfterBody(operation, resolved[i]);
             }
           }
           case AFTER_BODY -> {
             if (operation.condition().evalAdmission(args, context)) {
-              operation.applyAfterBody(zeta, operation.resolve(specific, args, context, true));
+              applyInvalidationAfterBody(operation, operation.resolve(specific, args, context, true));
             }
           }
         }
@@ -571,6 +576,38 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     if (failure != null) {
       throw failure;
     }
+  }
+
+  /**
+   * Applies one resolved removal after the body. A {@code null} target is no work. A caller or
+   * configuration rejection propagates like {@code @ZetaPut}'s; a transient engine failure is
+   * logged and the committed business result stands.
+   */
+  private void applyInvalidationAfterBody(CachePlan.Invalidate.Operation operation, @Nullable Object resolved) {
+    try {
+      operation.apply(zeta, resolved);
+    } catch (ZetaModeException | IllegalArgumentException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      log.warn("[Zeta] cache invalidation failed for {}; the business result is returned", formatResolved(resolved), e);
+    }
+  }
+
+  private static String formatResolved(@Nullable Object resolved) {
+    if (resolved instanceof String text) {
+      return "'" + CacheKeysPolicy.formatForLog(text) + "'";
+    }
+    if (resolved instanceof List<?> list) {
+      StringBuilder formatted = new StringBuilder("[");
+      for (int i = 0; i < list.size(); i++) {
+        if (i > 0) {
+          formatted.append(", ");
+        }
+        formatted.append(CacheKeysPolicy.formatForLog(String.valueOf(list.get(i))));
+      }
+      return formatted.append(']').toString();
+    }
+    return String.valueOf(resolved);
   }
 
   private static RuntimeException recordFailure(@Nullable RuntimeException current, RuntimeException next) {
@@ -740,7 +777,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     RefreshBypass(Object proxy, CachePlan plan) {
       this.proxy = proxy;
       this.plan = plan;
-      this.singletonTarget = deepestSingletonTarget(proxy);
+      this.singletonTarget = ProxySupport.deepestSingletonTarget(proxy);
     }
 
     /**
@@ -774,31 +811,12 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       if (candidate == proxy) {
         return true;
       }
-      Object candidateTarget = deepestSingletonTarget(candidate);
+      Object candidateTarget = ProxySupport.deepestSingletonTarget(candidate);
       if (singletonTarget != null && candidateTarget != null) {
         return singletonTarget == candidateTarget;
       }
       return AopProxyUtils.ultimateTargetClass(candidate) == AopProxyUtils.ultimateTargetClass(proxy);
     }
-  }
-
-  /**
-   * Resolves the deepest target reachable through singleton target sources.
-   *
-   * @param candidate the object to unwrap
-   * @return the innermost singleton target (possibly {@code candidate} itself), or {@code null} when
-   *         a layer exposes a dynamic target source
-   */
-  private static @Nullable Object deepestSingletonTarget(Object candidate) {
-    Object current = candidate;
-    while (current instanceof Advised advised) {
-      Object target = AopProxyUtils.getSingletonTarget(advised);
-      if (target == null || target == current) {
-        return null;
-      }
-      current = target;
-    }
-    return current;
   }
 
   /**

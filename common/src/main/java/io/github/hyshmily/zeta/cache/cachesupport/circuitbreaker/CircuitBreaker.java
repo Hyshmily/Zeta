@@ -761,7 +761,7 @@ public class CircuitBreaker {
       return true;
     }
     if (includeClasses != null) {
-      return !causeChainMatchesAny(throwable, includeClasses);
+      return includeClasses.length == 0 || !causeChainMatchesAny(throwable, includeClasses);
     }
     return false;
   }

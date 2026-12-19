@@ -38,7 +38,6 @@ import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.WarmLoaderBinder;
 import io.github.hyshmily.zeta.policy.ZetaWarmConfigurer;
-import io.github.hyshmily.zeta.reporting.CadenceTunable;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
@@ -239,8 +238,8 @@ public class ZetaAutoConfiguration {
     );
     // The design decisions: reporting feed-loop tuner stays with the reporter but its computed
     // interval applies to the counter's tide (design decisions: access counting) — wire the seam.
-    if (reporter instanceof CadenceTunable tunable) {
-      tunable.setCadenceAdjuster(counter::adjustDeliverIntervalMs);
+    if (reporter != null) {
+      reporter.setCadenceAdjuster(counter::adjustDeliverIntervalMs);
     }
     return counter;
   }
@@ -461,7 +460,6 @@ public class ZetaAutoConfiguration {
    */
   @Bean
   @ConditionalOnMissingBean
-  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public BackgroundReloader backgroundReloader(
     @Qualifier("interruptibleLoadExecutor") Executor loadExecutor,
     @Qualifier("reloadSettlementExecutor") Executor settlementExecutor,

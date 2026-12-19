@@ -66,9 +66,6 @@ public final class SamplingReclaimer<V> {
 
   private final ConcurrentHashMap<String, V> map;
 
-  /** Human-readable component name used in the rejection log line. */
-  private final String componentName;
-
   /**
    * Armed by every refusal at the cap and by a pass that reclaimed entries yet still leaves the table
    * at the cap: either way the periodic sweep should run once with the accelerated threshold.
@@ -144,20 +141,13 @@ public final class SamplingReclaimer<V> {
   /**
    * Creates a reclaimer over the given map.
    *
-   * @param componentName  human-readable component name used in the rejection DEBUG log
    * @param map            the map to sample
    * @param sampleSize     the maximum number of entries visited per pass
    * @param maxTrackedKeys the admission cap; {@code <= 0} disables it
    */
-  public SamplingReclaimer(
-    String componentName,
-    ConcurrentHashMap<String, V> map,
-    int sampleSize,
-    long maxTrackedKeys
-  ) {
+  public SamplingReclaimer(ConcurrentHashMap<String, V> map, int sampleSize, long maxTrackedKeys) {
     this.map = map;
     this.sampleSize = sampleSize;
-    this.componentName = componentName;
     this.maxTrackedKeys = maxTrackedKeys;
   }
 
@@ -334,8 +324,7 @@ public final class SamplingReclaimer<V> {
     rejectedNewKeys.increment();
     if (log.isDebugEnabled()) {
       log.debug(
-        "New key rejected in {}: tracked-keys cap reached (maxTrackedKeys={}, cumulativeRejected={}, key={})",
-        componentName,
+        "New key rejected: tracked-keys cap reached (maxTrackedKeys={}, cumulativeRejected={}, key={})",
         maxTrackedKeys,
         rejectedNewKeys.sum(),
         key

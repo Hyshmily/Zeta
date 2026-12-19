@@ -95,9 +95,9 @@ public class CacheEntry {
   /**
    * Creates a new entry, packing both already-validated durations into compact fields.
    *
-   * <p>Package-private on purpose: {@link EntryDraft} is the sole caller and validates every hard
-   * and soft duration ({@link #requireResolvedHardTtl}, {@link #requireEncodableTtl}) before
-   * invoking this constructor.
+   * <p>Package-private on purpose: {@link #create} and {@link EntryDraft} validate every hard and
+   * soft duration ({@link #requireResolvedHardTtl}, {@link #requireEncodableTtl}) before invoking
+   * this constructor.
    *
    * @param value           the cached value
    * @param dataVersion     the data stamp ({@code > 0} real, {@code 0} unknown)

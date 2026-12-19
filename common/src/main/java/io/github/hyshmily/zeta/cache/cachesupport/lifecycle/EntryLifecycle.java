@@ -34,8 +34,9 @@ import org.jspecify.annotations.Nullable;
  * invalidation guards (per-key tombstones, bounded prefix clear watermarks, and table-wide clear
  * watermarks), and the entry factory.
  *
- * <p>Every creation and modification flows through the single {@link EntryDraft} API obtained here.
- * All stateless TTL arithmetic lives in {@link TtlPolicy}, exposed via {@link #ttlPolicy()}.
+ * <p>Direct value writes flow through {@link #writeValue}, and copy-on-write edits flow through
+ * {@link EntryDraft}. All stateless TTL arithmetic lives in {@link TtlPolicy}, exposed via
+ * {@link #ttlPolicy()}.
  *
  * <p>A subclass may replace this bean ({@code @ConditionalOnMissingBean}); the class is not final
  * and the public methods are overridable for that reason.
@@ -375,7 +376,21 @@ public class EntryLifecycle {
    * @return the entry to store
    */
   public CacheEntry writeValue(Object value, long version, long hardTtlMs, long softTtlMs) {
-    long now = TimeSource.monotonicMillis();
+    return writeValue(value, version, hardTtlMs, softTtlMs, TimeSource.monotonicMillis());
+  }
+
+  /**
+   * Builds a value entry under the caller's resolved TTLs against a caller-supplied clock sample,
+   * avoiding a redundant monotonic clock read when the caller already sampled {@code now}.
+   *
+   * @param value     the value to store
+   * @param version   the data stamp
+   * @param hardTtlMs the resolved hard TTL
+   * @param softTtlMs the resolved soft TTL
+   * @param now       the current monotonic-millisecond timestamp
+   * @return the entry to store
+   */
+  public CacheEntry writeValue(Object value, long version, long hardTtlMs, long softTtlMs, long now) {
     return CacheEntry.create(
       value,
       version,

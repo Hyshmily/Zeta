@@ -127,9 +127,8 @@ final class TimerWheel {
   @GuardedBy("lock")
   private long wakeAtMs = Long.MAX_VALUE;
 
-  /** Entries currently linked in buckets (detached ones are not counted). */
-  @GuardedBy("lock")
-  private int scheduledCount;
+  /** Entries currently linked in buckets (detached ones are not counted). Written under {@link #lock}, read lock-free. */
+  private volatile int scheduledCount;
 
   /** Wheel clock, monotonic milliseconds; moved by {@link #advance}. */
   @GuardedBy("lock")
@@ -177,7 +176,7 @@ final class TimerWheel {
       }
       if (entry.wheelState == SCHEDULED) {
         unlink(entry);
-        scheduledCount--;
+        scheduledCount = scheduledCount - 1;
       }
       linkScheduled(entry);
       return true;
@@ -209,7 +208,7 @@ final class TimerWheel {
       }
       unlink(entry);
       entry.wheelState = UNSCHEDULED;
-      scheduledCount--;
+      scheduledCount = scheduledCount - 1;
     } finally {
       lock.unlock();
     }
@@ -225,7 +224,7 @@ final class TimerWheel {
     }
     linkBucket(bucketIndex(entry.nextCheckAt), entry);
     entry.wheelState = SCHEDULED;
-    scheduledCount++;
+    scheduledCount = scheduledCount + 1;
     if (entry.nextCheckAt < wakeAtMs) {
       wakeIfAsleep();
     }
@@ -356,6 +355,7 @@ final class TimerWheel {
       // the captured next pointer is safe because no path unlinks an unprocessed node here.
       head.wheelNext = head;
       head.wheelPrev = head;
+      int detached = 0;
       while (node != head) {
         HE next = Objects.requireNonNull(node.wheelNext, "a linked node has a successor");
         if (node.nextCheckAt > clockMs) {
@@ -363,9 +363,12 @@ final class TimerWheel {
         } else {
           link(pending, node);
           node.wheelState = DETACHED;
-          scheduledCount--;
+          detached++;
         }
         node = next;
+      }
+      if (detached > 0) {
+        scheduledCount = scheduledCount - detached;
       }
     }
   }
@@ -507,12 +510,7 @@ final class TimerWheel {
 
   /** @return checks currently linked in the wheel's buckets */
   int scheduledCount() {
-    lock.lock();
-    try {
-      return scheduledCount;
-    } finally {
-      lock.unlock();
-    }
+    return scheduledCount;
   }
 
   /** Wakes the owner; used by shutdown. */

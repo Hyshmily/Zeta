@@ -15,8 +15,6 @@
  */
 package io.github.hyshmily.zeta.sync.local;
 
-import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.invalidCacheKey;
-
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
@@ -119,24 +117,20 @@ public class CacheSyncPublisher {
 
   /**
    * Broadcasts multi-key invalidations without deduplication, splitting chunks at both
-   * {@link SyncEntry#MAX_BATCH_ENTRIES} and {@link SyncEntry#MAX_BATCH_BYTES}.
+   * {@link SyncEntry#MAX_BATCH_ENTRIES} and {@link SyncEntry#MAX_BATCH_BYTES}. Callers validate
+   * entries at the public boundary.
    *
-   * @param entries key/version pairs to invalidate; {@code null}/empty is a no-op and invalid
-   *                entries are skipped
-   * @return {@code true} if every accepted entry published or was skipped, {@code false} if any
-   *         send failed
+   * @param entries validated key/version pairs to invalidate; empty is a no-op
+   * @return {@code true} if every chunk published, {@code false} if any send failed
    */
-  public boolean broadcastInvalidateBatch(@Nullable List<SyncEntry> entries) {
-    if (entries == null || entries.isEmpty()) {
+  public boolean broadcastInvalidateBatch(List<SyncEntry> entries) {
+    if (entries.isEmpty()) {
       return true;
     }
     long chunkBytes = 0L;
     boolean published = true;
     List<SyncEntry> chunk = new ArrayList<>(Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES));
     for (SyncEntry entry : entries) {
-      if (entry == null || invalidCacheKey(entry.key()) || entry.version() <= 0L) {
-        continue;
-      }
       long cost = ByteWriter.utf8Length(entry.key()) + 13L;
       if (!chunk.isEmpty() && (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES || chunkBytes + cost > batchPayloadBudget)) {
         published &= publishBatchChunk(chunk);
@@ -147,24 +141,20 @@ public class CacheSyncPublisher {
       chunk.add(entry);
       chunkBytes += cost;
     }
-    if (!chunk.isEmpty()) {
-      published &= publishBatchChunk(chunk);
-    }
+    published &= publishBatchChunk(chunk);
     return published;
   }
 
   /**
    * Broadcasts a prefix-scoped clear removing peer entries under {@code prefix} at or below
-   * {@code clearStamp} and recording a scoped watermark. Not deduplicated.
+   * {@code clearStamp} and recording a scoped watermark. Not deduplicated. Callers validate
+   * {@code prefix} and {@code clearStamp} at the public boundary.
    *
-   * @param prefix     the non-blank business key prefix
+   * @param prefix     the validated business key prefix
    * @param clearStamp the positive data stamp allocated for the clear
-   * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
+   * @return {@code true} if published, {@code false} on transport failure
    */
   public boolean broadcastInvalidatePrefix(String prefix, long clearStamp) {
-    if (invalidCacheKey(prefix) || clearStamp <= 0L) {
-      return true;
-    }
     return publishSync(SyncType.INVALIDATE_PREFIX, prefix, clearStamp);
   }
 
@@ -173,12 +163,9 @@ public class CacheSyncPublisher {
    * deduplicated.
    *
    * @param clearStamp the positive data stamp allocated for the clear
-   * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
+   * @return {@code true} if published, {@code false} on transport failure
    */
   public boolean broadcastInvalidateAll(long clearStamp) {
-    if (clearStamp <= 0L) {
-      return true;
-    }
     return publishSync(SyncType.INVALIDATE_ALL, null, clearStamp);
   }
 
@@ -212,19 +199,15 @@ public class CacheSyncPublisher {
   /**
    * Claims the per-key deduplication slot before publishing and releases the claim whenever the send
    * did not succeed — a refusal <em>or</em> a throwing sink — so a retry inside the window is not
-   * suppressed. An invalid key or non-positive version is a successful no-op: the caller's write
-   * already committed, and a malformed broadcast is worse than a dropped one. The claim is taken
-   * before the key is encoded, so a suppressed send allocates nothing.
+   * suppressed. Callers validate {@code cacheKey} and {@code version} at the public boundary. The
+   * claim is taken before the key is encoded, so a suppressed send allocates nothing.
    *
-   * @param cacheKey the affected business key
+   * @param cacheKey the validated business key
    * @param type     the sync operation type
    * @param version  the positive data stamp
    * @return {@code true} if published or suppressed by an equal/newer claim, {@code false} on failure
    */
   private boolean publishDeduped(String cacheKey, SyncType type, long version) {
-    if (invalidCacheKey(cacheKey) || version <= 0L) {
-      return true;
-    }
     BroadcastClaim claim = claim(cacheKey, version, type);
     if (claim == null) {
       return true;

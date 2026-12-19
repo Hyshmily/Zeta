@@ -116,11 +116,8 @@ public class DetectionPipeline {
     // own is traffic the Worker has already observed; losing it because a cold-key flood filled the
     // table would blind the one key the table exists to find.
     long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice), count);
-    // The floor and the exact index are read from one published snapshot: a special
-    // key with a low EXACT threshold
-    // cannot pull every warm key into the match cache, and a concurrent rule
-    // publish cannot mix the old floor with the
-    // new exact index.
+    // Effective EXACT rules are indexed before the floor so a low EXACT threshold cannot pull every
+    // warm key into the match cache.
     RuleBinding binding = rules.resolveIfEligible(key, sum);
     if (binding == null) {
       return;

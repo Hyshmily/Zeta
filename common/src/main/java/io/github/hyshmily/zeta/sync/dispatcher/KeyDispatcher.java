@@ -671,11 +671,9 @@ public class KeyDispatcher<T> implements AutoCloseable {
     private long drainInto(ArrayDeque<PendingTask<T>> deque, int limit, List<T> tasks, long initialUnits) {
       long units = initialUnits;
       for (int i = 0; i < limit; i++) {
-        PendingTask<T> pending = deque.poll();
-        if (pending != null) {
-          tasks.add(pending.task());
-          units += pending.weight();
-        }
+        PendingTask<T> pending = deque.removeFirst();
+        tasks.add(pending.task());
+        units += pending.weight();
       }
       return units;
     }

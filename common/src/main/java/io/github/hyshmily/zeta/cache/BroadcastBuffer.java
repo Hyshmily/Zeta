@@ -197,6 +197,9 @@ public class BroadcastBuffer implements DisposableBean {
    * @param entries non-null key/version pairs to invalidate
    */
   public void invalidateBatch(List<SyncEntry> entries) {
+    if (entries.isEmpty()) {
+      return;
+    }
     CacheSyncPublisher pub = publisherFor("INVALIDATE_BATCH");
     if (pub == null) {
       return;
@@ -314,35 +317,34 @@ public class BroadcastBuffer implements DisposableBean {
    * @param send the publisher invocation returning {@code true} on success
    */
   private void sendInvalidate(String op, BooleanSupplier send) {
-    Runnable publish = () -> {
-      boolean delivered;
-      try {
-        delivered = send.getAsBoolean();
-      } catch (RuntimeException e) {
-        delivered = false;
-        log.warn("Failed to send {} sync message: {}", op, e.toString());
-      }
-      if (!delivered) {
-        long total = invalidatesDropped.incrementAndGet();
-        log.debug(
-          "Undelivered {} sync message (cumulativeDrops={}; peers converge via the next write or hard TTL)",
-          op,
-          total
-        );
-      }
-    };
-
     Executor executor = sendExecutor;
     if (executor == null) {
-      publish.run();
+      publishInvalidate(op, send);
       return;
     }
-
     try {
-      executor.execute(publish);
+      executor.execute(() -> publishInvalidate(op, send));
     } catch (RuntimeException e) {
       log.debug("Send executor rejected {}, publishing on the caller thread: {}", op, e.toString());
-      publish.run();
+      publishInvalidate(op, send);
+    }
+  }
+
+  private void publishInvalidate(String op, BooleanSupplier send) {
+    boolean delivered;
+    try {
+      delivered = send.getAsBoolean();
+    } catch (RuntimeException e) {
+      delivered = false;
+      log.warn("Failed to send {} sync message: {}", op, e.toString());
+    }
+    if (!delivered) {
+      long total = invalidatesDropped.incrementAndGet();
+      log.debug(
+        "Undelivered {} sync message (cumulativeDrops={}; peers converge via the next write or hard TTL)",
+        op,
+        total
+      );
     }
   }
 
@@ -370,9 +372,6 @@ public class BroadcastBuffer implements DisposableBean {
    * @param entries the invalidation entries
    */
   private void cancelBatch(List<SyncEntry> entries) {
-    if (entries.isEmpty()) {
-      return;
-    }
     swapLock.readLock().lock();
     try {
       if (pending.isEmpty()) {

@@ -21,7 +21,7 @@ import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.endpoint.KeyRedactor;
 import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
+import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
@@ -41,11 +41,11 @@ class HotKeyEndpointTest {
   private static HotKeyEndpoint newEndpoint(
     RuleResolver rules,
     HotKeyRegistry registry,
-    CoolingScheduler cooling,
+    CoolingWheels wheels,
     SlidingWindowDetector detector,
     KeyRedactor keyRedactor
   ) {
-    return new HotKeyEndpoint(rules, WindowGeometry.of(1_000, 16), registry, cooling, detector, keyRedactor);
+    return new HotKeyEndpoint(rules, WindowGeometry.of(1_000, 16), registry, wheels, detector, keyRedactor);
   }
 
   @Test
@@ -66,7 +66,7 @@ class HotKeyEndpointTest {
     HotKeyEndpoint endpoint = newEndpoint(
       mock(RuleResolver.class),
       registry,
-      mock(CoolingScheduler.class),
+      mock(CoolingWheels.class),
       detector,
       KeyRedactor.of(true)
     );
@@ -98,7 +98,7 @@ class HotKeyEndpointTest {
     Map<String, Object> view = newEndpoint(
       mock(RuleResolver.class),
       registry,
-      mock(CoolingScheduler.class),
+      mock(CoolingWheels.class),
       mock(SlidingWindowDetector.class),
       KeyRedactor.of(false)
     ).info("k");
@@ -126,7 +126,7 @@ class HotKeyEndpointTest {
     HotKeyEndpoint endpoint = newEndpoint(
       mock(RuleResolver.class),
       registry,
-      mock(CoolingScheduler.class),
+      mock(CoolingWheels.class),
       mock(SlidingWindowDetector.class),
       KeyRedactor.of(true)
     );
@@ -156,7 +156,7 @@ class HotKeyEndpointTest {
       HotKeyEndpoint endpoint = newEndpoint(
         mock(RuleResolver.class),
         registry,
-        mock(CoolingScheduler.class),
+        mock(CoolingWheels.class),
         mock(SlidingWindowDetector.class),
         KeyRedactor.of(true)
       );
@@ -176,14 +176,14 @@ class HotKeyEndpointTest {
     HotKeyRegistry registry = mock(HotKeyRegistry.class);
     when(registry.size()).thenReturn(1234);
     when(registry.rejected()).thenReturn(12L);
-    CoolingScheduler cooling = mock(CoolingScheduler.class);
-    when(cooling.scheduled()).thenReturn(900);
+    CoolingWheels wheels = mock(CoolingWheels.class);
+    when(wheels.scheduledCount()).thenReturn(900);
     SlidingWindowDetector detector = mock(SlidingWindowDetector.class);
     when(detector.activeWindows()).thenReturn(4321);
     when(detector.rejectedNewKeys()).thenReturn(7L);
     when(detector.capacityEvictions()).thenReturn(3L);
 
-    HotKeyEndpoint endpoint = newEndpoint(rules, registry, cooling, detector, KeyRedactor.of(true));
+    HotKeyEndpoint endpoint = newEndpoint(rules, registry, wheels, detector, KeyRedactor.of(true));
 
     Map<String, Object> summary = endpoint.info(null);
 

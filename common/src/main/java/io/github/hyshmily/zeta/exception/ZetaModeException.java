@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.exception;
 
 import io.github.hyshmily.zeta.Zeta;
 import java.io.Serial;
-import lombok.Getter;
 
 /**
  * Thrown when a {@link Zeta} API is called in a deployment mode that does not support it.
@@ -33,7 +32,6 @@ import lombok.Getter;
  *
  * @see Zeta#isCacheAvailable()
  */
-@Getter
 public class ZetaModeException extends IllegalStateException {
 
   @Serial
@@ -62,5 +60,20 @@ public class ZetaModeException extends IllegalStateException {
     this.operation = operation;
     this.currentMode = currentMode;
     this.requiredMode = requiredMode;
+  }
+
+  /** Returns the API operation that was called (e.g. {@code "get"}). */
+  public String operation() {
+    return operation;
+  }
+
+  /** Returns the human-readable label of the current deployment mode. */
+  public String currentMode() {
+    return currentMode;
+  }
+
+  /** Returns the human-readable label of the mode required to perform the operation. */
+  public String requiredMode() {
+    return requiredMode;
   }
 }

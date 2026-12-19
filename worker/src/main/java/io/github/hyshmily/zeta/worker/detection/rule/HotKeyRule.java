@@ -163,7 +163,7 @@ public record HotKeyRule(
    * {@code expire:<checkIntervalMs>} or
    * {@code low_qps:<coolCount>:<lowQpsForMs>:<checkIntervalMs>}.
    */
-  public String describeCool() {
+  private String describeCool() {
     return isExpire()
       ? "expire:" + checkIntervalMs
       : "low_qps:" + coolCount + ":" + lowQpsForMs + ":" + checkIntervalMs;

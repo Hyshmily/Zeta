@@ -283,28 +283,21 @@ class SingleFlightTest {
   }
 
   /**
-   * An isolated load settles its circuit breaker admission exactly once: the reader's outcome. A
-   * commit callback that throws afterwards is a local commit failure, not a second data-source
-   * result — settling it as a failure would count one success and one failure for the same call,
-   * and in {@code HALF_OPEN} would spend a second probe credit and reopen a recovered shard.
+   * An isolated load settles its circuit breaker admission once on reader failure.
    */
   @Test
-  void loadIsolated_whenCommitThrows_shouldSettleTheBreakerOnce() {
+  void loadIsolated_whenReaderThrows_shouldSettleTheBreakerOnce() {
     CircuitBreaker breaker = mock(CircuitBreaker.class);
     when(breaker.tryAcquireStamp()).thenReturn(CircuitBreaker.INITIAL_GENERATION);
     TestSingleFlight flight = new TestSingleFlight(1000, 10, 5, executor, registryOf(breaker));
 
-    LoaderOutcome<String> outcome = flight.loadIsolated(
-      "k",
-      () -> "v",
-      value -> {
-        throw new IllegalStateException("commit failed");
-      }
-    );
+    LoaderOutcome<String> outcome = flight.loadIsolated("k", () -> {
+      throw new IllegalStateException("reader failed");
+    });
 
     assertThat(outcome.status()).isEqualTo(LoadStatus.FAILED);
-    verify(breaker, times(1)).onSuccess(CircuitBreaker.INITIAL_GENERATION);
-    verify(breaker, times(0)).onFailure(any(Throwable.class), anyLong());
+    verify(breaker, times(0)).onSuccess(anyLong());
+    verify(breaker, times(1)).onFailure(any(Throwable.class), eq(CircuitBreaker.INITIAL_GENERATION));
   }
 
   /**

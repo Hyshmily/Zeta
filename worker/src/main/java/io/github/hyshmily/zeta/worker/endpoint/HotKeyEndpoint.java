@@ -18,7 +18,7 @@ package io.github.hyshmily.zeta.worker.endpoint;
 import io.github.hyshmily.zeta.endpoint.KeyRedactor;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
+import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
@@ -63,16 +63,16 @@ public class HotKeyEndpoint {
   private final HotKeyRegistry registry;
   /** Renders the queried key under the configured exposure policy. */
   private final KeyRedactor keyRedactor;
-  private final CoolingScheduler cooling;
+  private final CoolingWheels wheels;
   private final SlidingWindowDetector detector;
 
   /**
    * Creates the endpoint.
    *
-   * @param rules       the published rule set and its counters
+   * @param rules       the rule set and its counters
    * @param window      the effective window geometry
    * @param registry    the HOT set
-   * @param cooling     the cool-down scheduler
+   * @param wheels      the cool-down timer wheels
    * @param detector    the window table
    * @param keyRedactor the renderer applied to the queried key; must not be {@code null}
    */
@@ -80,14 +80,14 @@ public class HotKeyEndpoint {
     RuleResolver rules,
     WindowGeometry window,
     HotKeyRegistry registry,
-    CoolingScheduler cooling,
+    CoolingWheels wheels,
     SlidingWindowDetector detector,
     KeyRedactor keyRedactor
   ) {
     this.rules = rules;
     this.window = window;
     this.registry = registry;
-    this.cooling = cooling;
+    this.wheels = wheels;
     this.detector = detector;
     this.keyRedactor = keyRedactor;
   }
@@ -108,19 +108,18 @@ public class HotKeyEndpoint {
   }
 
   /**
-   * Builds the detection-wide document from one published rule snapshot plus the registry and
-   * scheduling counters.
+   * Builds the detection-wide document from the rule set plus the registry and scheduling
+   * counters.
    *
    * @return the summary view
    */
   private Map<String, Object> summary() {
     Map<String, Object> info = new LinkedHashMap<>();
-    RuleResolver.Snapshot snapshot = rules.snapshot();
 
     Map<String, Object> detection = new LinkedHashMap<>();
     detection.put("window", window.windowMs() + "ms/" + window.alignedSlices());
-    detection.put("minHotCount", snapshot.minHotCount());
-    detection.put("rulesHash", snapshot.hash());
+    detection.put("minHotCount", rules.minHotCount());
+    detection.put("rulesHash", rules.hash());
     info.put("detection", detection);
 
     Map<String, Object> table = new LinkedHashMap<>();
@@ -135,11 +134,12 @@ public class HotKeyEndpoint {
     info.put("hot", hot);
 
     Map<String, Object> cool = new LinkedHashMap<>();
-    cool.put("scheduled", cooling.scheduled());
+    cool.put("scheduled", wheels.scheduledCount());
     info.put("cooling", cool);
 
-    List<Map<String, Object>> ruleViews = new ArrayList<>(snapshot.bindings().size());
-    for (RuleBinding binding : snapshot.bindings()) {
+    List<RuleBinding> bindings = rules.bindings();
+    List<Map<String, Object>> ruleViews = new ArrayList<>(bindings.size());
+    for (RuleBinding binding : bindings) {
       ruleViews.add(toRuleView(binding));
     }
     info.put("rules", ruleViews);
@@ -173,10 +173,8 @@ public class HotKeyEndpoint {
    */
   private Map<String, Object> keyState(String key) {
     HE entry = registry.entry(key);
-    // The snapshot resolves a non-hot key exactly the way the report path does: the exact index
-    // first, then the precedence scan. A full linear scan here would disagree with the hot path
-    // under a large EXACT rule set and would not share the published snapshot with the summary.
-    HotKeyRule rule = entry != null ? entry.rule() : rules.snapshot().resolveRule(key);
+    // Resolves a non-hot key with the same exact index and precedence scan used on the report path.
+    HotKeyRule rule = entry != null ? entry.rule() : rules.resolveRule(key);
 
     Map<String, Object> view = new LinkedHashMap<>();
     view.put("key", keyRedactor.redact(key));

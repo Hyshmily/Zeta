@@ -48,41 +48,13 @@ import io.github.hyshmily.zeta.Zeta;
  *                       L1 without invoking the reader)
  * @param missCount      total number of request-level cache misses (reached
  *                       the loader, including blocking REVALIDATE reloads)
- * @param hitRate        hit rate in {@code [0.0, 1.0]} — derived by the compact
- *                       constructor as {@code hitCount / (hitCount + missCount)};
- *                       {@code 0.0} if no requests have been made yet, so a
- *                       caller-supplied rate can never disagree with the counts
  * @param evictionCount  total number of entries evicted by Caffeine
  *                       (due to size, weight, or TTL expiry); 0 if not
  *                       recorded
  * @param estimatedSize  best-effort estimate of current number of entries
  *                       in the cache; always available
  */
-public record ZetaCacheStats(long hitCount, long missCount, double hitRate, long evictionCount, long estimatedSize) {
-  /**
-   * Normalizes {@code hitRate} from the counters: it is a derived value, so a
-   * caller cannot publish a rate that disagrees with its own counts (or forget
-   * the divide-by-zero guard). The canonical constructor stays available for
-   * callers that already have all five values; the supplied rate is recomputed.
-   */
-  public ZetaCacheStats {
-    long total = hitCount + missCount;
-    hitRate = total == 0L ? 0.0d : (double) hitCount / total;
-  }
-
-  /**
-   * Builds a stats snapshot from the counters and entry estimate, deriving
-   * {@code hitRate} in one place.
-   *
-   * @param hitCount      request-level cache hits
-   * @param missCount     request-level cache misses
-   * @param evictionCount entries evicted by Caffeine
-   * @param estimatedSize best-effort current entry count
-   */
-  public ZetaCacheStats(long hitCount, long missCount, long evictionCount, long estimatedSize) {
-    this(hitCount, missCount, 0.0d, evictionCount, estimatedSize);
-  }
-
+public record ZetaCacheStats(long hitCount, long missCount, long evictionCount, long estimatedSize) {
   /**
    * Returns the total number of request-level lookups ({@code hitCount + missCount}).
    *
@@ -90,6 +62,17 @@ public record ZetaCacheStats(long hitCount, long missCount, double hitRate, long
    */
   public long requestCount() {
     return hitCount + missCount;
+  }
+
+  /**
+   * Returns the request-level hit rate in {@code [0.0, 1.0]}, or {@code 0.0} if no requests have
+   * been made yet.
+   *
+   * @return hit rate in {@code [0.0, 1.0]}
+   */
+  public double hitRate() {
+    long total = requestCount();
+    return total == 0L ? 0.0d : (double) hitCount / total;
   }
 
   /**

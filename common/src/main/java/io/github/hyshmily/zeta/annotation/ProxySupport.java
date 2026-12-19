@@ -43,20 +43,18 @@ final class ProxySupport {
   /**
    * One proxied receiver resolved to its invocation target, with the advice layers it hides.
    *
-   * @param target the deepest target that still exposes the method, or {@code null} when the
-   *               candidate is {@code null}
+   * @param target the deepest target that still exposes the method
    * @param layers the proxy layers above {@code target}, outermost first
    */
-  record Chain(@Nullable Object target, List<Advised> layers) {}
+  record Chain(Object target, List<Advised> layers) {}
 
   /**
    * Resolves the invocation target of {@code candidate} together with every advice layer the walk
    * passes through.
    */
-  static Chain chain(@Nullable Object candidate, Method method) {
+  static Chain chain(Object candidate, Method method) {
     List<Advised> layers = new ArrayList<>(2);
-    Object target = walk(candidate, method, layers);
-    return new Chain(target, List.copyOf(layers));
+    return new Chain(walk(candidate, method, layers), List.copyOf(layers));
   }
 
   /**
@@ -67,10 +65,29 @@ final class ProxySupport {
    * method's declaring type.
    */
   static @Nullable Object unwrap(@Nullable Object candidate, Method method) {
-    return walk(candidate, method, null);
+    return candidate == null ? null : walk(candidate, method, null);
   }
 
-  private static @Nullable Object walk(@Nullable Object candidate, Method method, @Nullable List<Advised> layers) {
+  /**
+   * Resolves the deepest target reachable through singleton target sources.
+   *
+   * @param candidate the object to unwrap
+   * @return the innermost singleton target (possibly {@code candidate} itself), or {@code null} when
+   *         a layer exposes a dynamic target source
+   */
+  static @Nullable Object deepestSingletonTarget(Object candidate) {
+    Object current = candidate;
+    while (current instanceof Advised advised) {
+      Object target = AopProxyUtils.getSingletonTarget(advised);
+      if (target == null || target == current) {
+        return null;
+      }
+      current = target;
+    }
+    return current;
+  }
+
+  private static Object walk(Object candidate, Method method, @Nullable List<Advised> layers) {
     Object current = candidate;
     while (current instanceof Advised advised) {
       if (layers != null) {

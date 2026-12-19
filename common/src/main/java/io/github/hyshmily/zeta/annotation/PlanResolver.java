@@ -19,11 +19,9 @@ import io.github.hyshmily.zeta.annotation.support.*;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.policy.KeyPattern;
 import io.github.hyshmily.zeta.util.Internal;
-import io.github.hyshmily.zeta.util.Merge;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
@@ -129,7 +127,7 @@ public final class PlanResolver {
    * hit asks the same question on every call, and the answer — including the packed signature — is a
    * pure function of that pair.
    */
-  private final Map<MethodTargetKey, Optional<InvocableMethod>> invocableMethods = new ConcurrentHashMap<>();
+  private final Map<MethodTargetKey, InvocableMethod> invocableMethods = new ConcurrentHashMap<>();
 
   /**
    * Creates a resolver over the bean factory that backs {@code ${...}} placeholders.
@@ -277,12 +275,18 @@ public final class PlanResolver {
    * or {@code null} if {@code targetType} exposes no compatible method to invoke.
    */
   private @Nullable InvocableMethod resolveInvocable(Method specific, Class<?> targetType) {
-    return invocableMethods
-      .computeIfAbsent(new MethodTargetKey(specific, targetType), key -> {
-        Method found = findInvocableMethod(key.method(), key.targetType());
-        return found == null ? Optional.empty() : Optional.of(InvocableMethod.of(found));
-      })
-      .orElse(null);
+    MethodTargetKey key = new MethodTargetKey(specific, targetType);
+    InvocableMethod cached = invocableMethods.get(key);
+    if (cached != null) {
+      return cached;
+    }
+    Method found = findInvocableMethod(specific, targetType);
+    if (found == null) {
+      return null;
+    }
+    InvocableMethod created = InvocableMethod.of(found);
+    InvocableMethod existing = invocableMethods.putIfAbsent(key, created);
+    return existing != null ? existing : created;
   }
 
   /**
@@ -412,8 +416,7 @@ public final class PlanResolver {
       // and method grouping for them entirely.
       return Map.of();
     }
-    ViewGroups groups = groupViewsBySignature(classes, roots);
-    return buildPlansForGroups(roots, groups);
+    return buildPlansForGroups(roots, groupViewsBySignature(classes, roots));
   }
 
   /**
@@ -472,21 +475,18 @@ public final class PlanResolver {
    * {@code find(Long)} and {@code find(Object)} are two views of one logical method only after the
    * parent view is resolved against the child's type arguments.
    */
-  private static ViewGroups groupViewsBySignature(Set<Class<?>> classes, Set<Class<?>> roots) {
-    Map<MethodSignature, Method> specificBySignature = new LinkedHashMap<>();
-    Map<MethodSignature, Set<Method>> viewsBySignature = new LinkedHashMap<>();
+  private static Collection<ViewGroup> groupViewsBySignature(Set<Class<?>> classes, Set<Class<?>> roots) {
+    Map<MethodSignature, ViewGroup> groups = new LinkedHashMap<>();
     for (Class<?> candidateClass : classes) {
       for (Method candidate : ReflectionUtils.getDeclaredMethods(candidateClass)) {
         if (ignored(candidate)) {
           continue;
         }
         Method specific = getSpecificMethod(candidate, roots, classes);
-        MethodSignature signature = new MethodSignature(specific);
-        specificBySignature.merge(signature, specific, PlanResolver::moreSpecificOwner);
-        viewsBySignature.computeIfAbsent(signature, key -> new LinkedHashSet<>()).add(candidate);
+        groups.computeIfAbsent(new MethodSignature(specific), key -> new ViewGroup(specific)).add(specific, candidate);
       }
     }
-    return new ViewGroups(specificBySignature, viewsBySignature);
+    return groups.values();
   }
 
   /**
@@ -495,15 +495,12 @@ public final class PlanResolver {
    * <p>The verb is resolved before any expression is compiled: most scanned methods carry no cache
    * annotation, and a hierarchy scan per unannotated method would otherwise dominate startup.
    */
-  private Map<Method, CachePlan> buildPlansForGroups(Set<Class<?>> roots, ViewGroups groups) {
+  private Map<Method, CachePlan> buildPlansForGroups(Set<Class<?>> roots, Collection<ViewGroup> groups) {
     Map<Method, CachePlan> resolved = new HashMap<>();
     List<WarmSpec> collectedWarm = new ArrayList<>();
-    for (Map.Entry<MethodSignature, Set<Method>> entry : groups.viewsBySignature().entrySet()) {
-      Method specific = Objects.requireNonNull(
-        groups.specificBySignature().get(entry.getKey()),
-        "every signature group has a specific view"
-      );
-      Set<Method> views = entry.getValue();
+    for (ViewGroup group : groups) {
+      Method specific = group.specific;
+      Set<Method> views = group.views;
       Verb verb = resolveVerb(specific, views);
       if (verb == null) {
         continue;
@@ -785,12 +782,12 @@ public final class PlanResolver {
     A candidate,
     Method method
   ) {
-    A merged = Merge.mergeOrThrow(
-      current,
-      candidate,
-      () -> "conflicting " + role + " declarations on " + method + ": " + current + " vs " + candidate
+    if (current == null || current.equals(candidate)) {
+      return candidate;
+    }
+    throw new IllegalStateException(
+      "conflicting " + role + " declarations on " + method + ": " + current + " vs " + candidate
     );
-    return Objects.requireNonNull(merged, "mergeAnnotation always receives a candidate declaration");
   }
 
   /**
@@ -1262,16 +1259,21 @@ public final class PlanResolver {
     }
   }
 
-  /**
-   * Grouped method views produced by one class scan and the canonical owner of each signature.
-   *
-   * @param specificBySignature map from erased signature to most-specific owner method
-   * @param viewsBySignature    map from erased signature to all discovered method views
-   */
-  private record ViewGroups(
-    Map<MethodSignature, Method> specificBySignature,
-    Map<MethodSignature, Set<Method>> viewsBySignature
-  ) {}
+  /** One erased signature group: its most-specific owner method and all discovered views. */
+  private static final class ViewGroup {
+
+    private Method specific;
+    private final Set<Method> views = new LinkedHashSet<>();
+
+    private ViewGroup(Method specific) {
+      this.specific = specific;
+    }
+
+    private void add(Method resolved, Method view) {
+      specific = moreSpecificOwner(specific, resolved);
+      views.add(view);
+    }
+  }
 
   /**
    * One validated self-warming read: the pattern it loads for, the argument type a key reproduces,
@@ -1381,101 +1383,6 @@ public final class PlanResolver {
   }
 
   /**
-   * Pair of resolved hard and soft TTLs for a single read or write verb.
-   *
-   * @param hard the hard TTL specification
-   * @param soft the soft TTL specification
-   */
-  private record TtlPair(CachePlan.Ttl hard, CachePlan.Ttl soft) {
-    /**
-     * Returns whether both TTLs are folded constants, so a policy can hold their values instead of
-     * re-evaluating them.
-     *
-     * @return {@code true} if neither TTL is a dynamic expression
-     */
-    boolean bothConstant() {
-      return hard.isConstant() && soft.isConstant();
-    }
-
-    /**
-     * Returns whether both TTLs are static with respect to the invocation: a literal, keyword,
-     * placeholder, constant expression, or a context-free expression that can be evaluated once at
-     * startup. A read declaration must be static; an invocation-dependent expression belongs to
-     * {@code @ZetaPut}.
-     *
-     * @return {@code true} if neither TTL reads invocation state or a Spring bean
-     */
-    boolean bothStatic() {
-      return !hard.dependsOnInvocation() && !soft.dependsOnInvocation();
-    }
-
-    /**
-     * Builds the precomputed {@link PutPolicy} for constant write TTLs. A dynamic expression is
-     * never folded here: its value must be read per write, so {@code CachePlan.Write.policy}
-     * evaluates it against the post-body context instead.
-     *
-     * @param sync whether the write synchronizes across peers
-     * @return the prebuilt write policy
-     */
-    PutPolicy writePolicy(boolean sync) {
-      return new PutPolicy(hard.evaluate(null), soft.evaluate(null), sync);
-    }
-  }
-
-  /**
-   * Structural target shape of one {@link ZetaInvalidate} declaration.
-   */
-  private enum TargetShape {
-    KEY,
-    KEYS,
-    PREFIX;
-
-    /**
-     * Validates the mutual-exclusion rules among {@code key}, {@code keys} and {@code prefix},
-     * and classifies the target shape.
-     *
-     * <p>A declaration must name exactly one target. "Remove nothing" is never what an author
-     * meant, and letting it pass would leave a permanently stale entry behind a declaration that
-     * looks correct; naming multiple targets combines independent operations under one condition,
-     * which the plan cannot order or report.
-     *
-     * @param invalidate the invalidation annotation
-     * @param method     the annotated method for error diagnostics
-     * @return the classified {@link TargetShape}
-     * @throws IllegalStateException when zero or more than one target is non-blank
-     */
-    static TargetShape classify(ZetaInvalidate invalidate, Method method) {
-      boolean hasKey = !invalidate.key().isBlank();
-      boolean hasKeys = !invalidate.keys().isBlank();
-      boolean hasPrefix = !invalidate.prefix().isBlank();
-      int count = (hasKey ? 1 : 0) + (hasKeys ? 1 : 0) + (hasPrefix ? 1 : 0);
-      if (count == 0) {
-        throw new IllegalStateException(
-          ZETA_INVALIDATE + " on " + method + " declares none of key, keys, or prefix; declare exactly one target"
-        );
-      }
-      if (count > 1) {
-        throw new IllegalStateException(
-          ZETA_INVALIDATE +
-            " on " +
-            method +
-            " declares multiple targets (key = \"" +
-            invalidate.key() +
-            "\", keys = \"" +
-            invalidate.keys() +
-            "\", prefix = \"" +
-            invalidate.prefix() +
-            "\"); key, keys, and prefix are mutually exclusive"
-        );
-      }
-      if (hasPrefix) {
-        return PREFIX;
-      }
-      return hasKeys ? KEYS : KEY;
-    }
-  }
-
-  /**
    * Per-method resolution context holding the scanned bean class, most-specific method, and
    * parameter slot table.
    */
@@ -1521,16 +1428,17 @@ public final class PlanResolver {
           );
         }
       }
-      TtlPair ttls = ttls(read.hardTtl(), read.softTtl(), false);
-      if (!ttls.bothStatic()) {
+      CachePlan.Ttl hard = ttl("hardTtl", read.hardTtl(), false, false);
+      CachePlan.Ttl soft = ttl("softTtl", read.softTtl(), false, true);
+      if (hard.dependsOnInvocation() || soft.dependsOnInvocation()) {
         throw new IllegalStateException(
           "@ZetaCached on " +
             specific +
             " declares a hardTtl/softTtl expression that depends on invocation state; a read-entry lifetime must be static (a literal, duration, placeholder, or context-free expression) — write the entry through @ZetaPut for a per-invocation TTL"
         );
       }
-      long hardTtlMs = ttls.hard().evaluateStatic();
-      long softTtlMs = ttls.soft().evaluateStatic();
+      long hardTtlMs = hard.evaluateStatic();
+      long softTtlMs = soft.evaluateStatic();
       CachePlan.Read plan = CachePlan.Read.of(
         specific,
         bindings,
@@ -1570,61 +1478,42 @@ public final class PlanResolver {
       try {
         pattern = KeyPattern.parse(warmPattern);
       } catch (IllegalArgumentException invalid) {
-        throw new IllegalStateException(
-          "@ZetaCached(warmPattern = \"" + warmPattern + "\") on " + specific + " is not a valid pattern",
-          invalid
-        );
+        throw warmError(warmPattern, " is not a valid pattern", invalid);
       }
       if (!plan.condition().absent()) {
-        throw new IllegalStateException(
-          "@ZetaCached(warmPattern = \"" + warmPattern + "\") on " + specific + " cannot combine with condition"
-        );
+        throw warmError(warmPattern, " cannot combine with condition");
       }
       if (plan.unless().referencesInvocationContext()) {
-        throw new IllegalStateException(
-          "@ZetaCached(warmPattern = \"" + warmPattern + "\") on " + specific + " only allows #result in unless"
-        );
+        throw warmError(warmPattern, " only allows #result in unless");
       }
       if (plan.key().referencesRoot() || plan.key().referencesBean()) {
-        throw new IllegalStateException(
-          "@ZetaCached(warmPattern = \"" +
-            warmPattern +
-            "\") on " +
-            specific +
-            " cannot reference #root or Spring beans in key; bind the loader with a ZetaWarmConfigurer instead"
+        throw warmError(
+          warmPattern,
+          " cannot reference #root or Spring beans in key; bind the loader with a ZetaWarmConfigurer instead"
         );
       }
       Class<?> argumentType = null;
       if (pattern.prefix()) {
         if (specific.getParameterCount() != 1 || specific.isVarArgs()) {
-          throw new IllegalStateException(
-            "@ZetaCached(warmPattern = \"" +
-              warmPattern +
-              "\") on " +
-              specific +
-              " requires exactly one non-varargs parameter; bind the loader with a ZetaWarmConfigurer instead"
+          throw warmError(
+            warmPattern,
+            " requires exactly one non-varargs parameter; bind the loader with a ZetaWarmConfigurer instead"
           );
         }
         argumentType = resolveParameterType(specific, 0, beanClass, specific.getParameterTypes()[0]);
         Object[] probes = AnnotatedWarmLoader.probeValues(argumentType);
         if (probes == null) {
-          throw new IllegalStateException(
-            "@ZetaCached(warmPattern = \"" +
-              warmPattern +
-              "\") on " +
-              specific +
-              " declares a parameter type (" +
+          throw warmError(
+            warmPattern,
+            " declares a parameter type (" +
               argumentType.getName() +
               ") that a key cannot reproduce; bind the loader with a ZetaWarmConfigurer instead"
           );
         }
         if (plan.key().isConstant()) {
-          throw new IllegalStateException(
-            "@ZetaCached(warmPattern = \"" +
-              warmPattern +
-              "\") on " +
-              specific +
-              " must build its key as \"" +
+          throw warmError(
+            warmPattern,
+            " must build its key as \"" +
               pattern.literal() +
               "\" followed by only the argument; a constant key could not rebuild the argument. Bind the loader with a ZetaWarmConfigurer instead"
           );
@@ -1634,13 +1523,7 @@ public final class PlanResolver {
         }
       } else {
         if (specific.getParameterCount() != 0) {
-          throw new IllegalStateException(
-            "@ZetaCached(warmPattern = \"" +
-              warmPattern +
-              "\") on " +
-              specific +
-              " declares an exact key, so the method must take no argument"
-          );
+          throw warmError(warmPattern, " declares an exact key, so the method must take no argument");
         }
         requireInvertibleKey(plan, pattern, null, ParameterBindings.EMPTY_ARGS, warmPattern);
       }
@@ -1662,24 +1545,13 @@ public final class PlanResolver {
       String probeKey;
       try {
         ZetaEvaluationContext context = plan.key().needsContext()
-          ? ZetaEvaluationContext.create(
-              null,
-              beanClass,
-              specific,
-              probeArgs,
-              plan.bindings(),
-              expressionSupport,
-              false
-            )
+          ? createContext(plan, null, beanClass, probeArgs)
           : null;
         probeKey = plan.key().resolve(probeArgs, context);
       } catch (RuntimeException notInvertible) {
-        throw new IllegalStateException(
-          "@ZetaCached(warmPattern = \"" +
-            warmPattern +
-            "\") on " +
-            specific +
-            " has a key that cannot be evaluated without a caller; bind the loader with a ZetaWarmConfigurer instead",
+        throw warmError(
+          warmPattern,
+          " has a key that cannot be evaluated without a caller; bind the loader with a ZetaWarmConfigurer instead",
           notInvertible
         );
       }
@@ -1695,12 +1567,9 @@ public final class PlanResolver {
             )
           ))
       ) {
-        throw new IllegalStateException(
-          "@ZetaCached(warmPattern = \"" +
-            warmPattern +
-            "\") on " +
-            specific +
-            " must build its key as " +
+        throw warmError(
+          warmPattern,
+          " must build its key as " +
             (pattern.prefix()
               ? "\"" + pattern.literal() + "\" followed by only the argument"
               : "exactly \"" + pattern.literal() + "\"") +
@@ -1711,6 +1580,17 @@ public final class PlanResolver {
       }
     }
 
+    private IllegalStateException warmError(String warmPattern, String detail) {
+      return new IllegalStateException("@ZetaCached(warmPattern = \"" + warmPattern + "\") on " + specific + detail);
+    }
+
+    private IllegalStateException warmError(String warmPattern, String detail, Throwable cause) {
+      return new IllegalStateException(
+        "@ZetaCached(warmPattern = \"" + warmPattern + "\") on " + specific + detail,
+        cause
+      );
+    }
+
     /**
      * Resolves a {@link ZetaPut} annotation into a {@link CachePlan.Write}.
      *
@@ -1719,20 +1599,15 @@ public final class PlanResolver {
      */
     private CachePlan.Write writePlan(ZetaPut write, List<ZetaInvalidate> invalidates) {
       boolean optional = requireValueReturn(ZETA_PUT);
-
-      TtlPair ttls = ttls(write.hardTtl(), write.softTtl(), true);
-      boolean sync = write.sync();
-
       return CachePlan.Write.of(
         specific,
         bindings,
         key(write.key(), true),
         compiled(write.condition(), "condition", false, true),
         compiled(write.unless(), "unless", true, true),
-        ttls.hard(),
-        ttls.soft(),
-        sync,
-        ttls.bothConstant() ? ttls.writePolicy(sync) : null,
+        ttl("hardTtl", write.hardTtl(), true, false),
+        ttl("softTtl", write.softTtl(), true, true),
+        write.sync(),
         invalidateOperations(invalidates),
         optional
       );
@@ -1757,39 +1632,54 @@ public final class PlanResolver {
     }
 
     private CachePlan.Invalidate.Operation invalidateOperation(ZetaInvalidate invalidate) {
-      TargetShape shape = TargetShape.classify(invalidate, specific);
+      boolean hasKey = !invalidate.key().isBlank();
+      boolean hasKeys = !invalidate.keys().isBlank();
+      boolean hasPrefix = !invalidate.prefix().isBlank();
+      int targets = (hasKey ? 1 : 0) + (hasKeys ? 1 : 0) + (hasPrefix ? 1 : 0);
+      if (targets == 0) {
+        throw new IllegalStateException(
+          ZETA_INVALIDATE + " on " + specific + " declares none of key, keys, or prefix; declare exactly one target"
+        );
+      }
+      if (targets > 1) {
+        throw new IllegalStateException(
+          ZETA_INVALIDATE +
+            " on " +
+            specific +
+            " declares multiple targets (key = \"" +
+            invalidate.key() +
+            "\", keys = \"" +
+            invalidate.keys() +
+            "\", prefix = \"" +
+            invalidate.prefix() +
+            "\"); key, keys, and prefix are mutually exclusive"
+        );
+      }
       boolean beforeInvocation = invalidate.beforeInvocation();
       boolean resultAllowed = !beforeInvocation && returnsValue(beanClass, specific);
       InvalidatePolicy policy = new InvalidatePolicy(invalidate.scope(), beforeInvocation);
       CompiledExpression condition = compiled(invalidate.condition(), "condition", resultAllowed, true);
-      return switch (shape) {
-        case PREFIX -> CachePlan.Invalidate.Operation.prefix(
+      if (hasPrefix) {
+        return CachePlan.Invalidate.Operation.prefix(
           key(invalidate.prefix(), "cache prefix", resultAllowed),
           policy,
           condition
         );
-        case KEYS -> keysOperation(resultAllowed, policy, invalidate, condition);
-        case KEY -> CachePlan.Invalidate.Operation.single(
-          key(invalidate.key(), "cache key", resultAllowed),
+      }
+      if (hasKeys) {
+        CompiledExpression expression = compiled(invalidate.keys(), "cache keys", resultAllowed, false);
+        return CachePlan.Invalidate.Operation.keys(
+          expression,
+          expression.directArgumentSlot(specific, bindings),
           policy,
           condition
         );
-      };
-    }
-
-    /**
-     * Builds a {@code keys} invalidation operation that expands an array or iterable into
-     * individual keys.
-     */
-    private CachePlan.Invalidate.Operation keysOperation(
-      boolean resultAllowed,
-      InvalidatePolicy policy,
-      ZetaInvalidate invalidate,
-      CompiledExpression condition
-    ) {
-      CompiledExpression expression = compiled(invalidate.keys(), "cache keys", resultAllowed, false);
-      int slot = expression.directArgumentSlot(specific, bindings);
-      return CachePlan.Invalidate.Operation.keys(expression, slot, policy, condition);
+      }
+      return CachePlan.Invalidate.Operation.single(
+        key(invalidate.key(), "cache key", resultAllowed),
+        policy,
+        condition
+      );
     }
 
     private CachePlan.Key key(String raw, boolean resultAllowed) {
@@ -1811,13 +1701,6 @@ public final class PlanResolver {
         resultAllowed,
         guard
       );
-    }
-
-    /**
-     * Resolves and classifies both hard and soft TTL attributes declared on the method.
-     */
-    private TtlPair ttls(String rawHard, String rawSoft, boolean resultAllowed) {
-      return new TtlPair(ttl("hardTtl", rawHard, resultAllowed, false), ttl("softTtl", rawSoft, resultAllowed, true));
     }
 
     private CachePlan.Ttl ttl(String role, String raw, boolean resultAllowed, boolean disableAllowed) {

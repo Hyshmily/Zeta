@@ -31,7 +31,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -51,7 +51,7 @@ import org.jspecify.annotations.Nullable;
  */
 @Slf4j
 @Internal
-public class DefaultKeyReporter implements KeyReporter, CadenceTunable {
+public class DefaultKeyReporter implements KeyReporter {
 
   private final String appName;
   private final int consumerCount;
@@ -65,7 +65,7 @@ public class DefaultKeyReporter implements KeyReporter, CadenceTunable {
   private final @Nullable ReportFeedLoop intervalFeedLoop;
 
   /** Callback through which the cadence tuner updates the upstream tide interval. */
-  private volatile @Nullable Consumer<Long> cadenceAdjuster;
+  private volatile @Nullable LongConsumer cadenceAdjuster;
 
   /** Keys dropped because no routable target with a captured epoch remained. */
   private final AtomicLong unroutableDropCounter = new AtomicLong();
@@ -142,7 +142,7 @@ public class DefaultKeyReporter implements KeyReporter, CadenceTunable {
    * @param adjuster callback accepting the computed interval in milliseconds, or {@code null}
    */
   @Override
-  public void setCadenceAdjuster(@Nullable Consumer<Long> adjuster) {
+  public void setCadenceAdjuster(@Nullable LongConsumer adjuster) {
     this.cadenceAdjuster = adjuster;
   }
 
@@ -368,7 +368,7 @@ public class DefaultKeyReporter implements KeyReporter, CadenceTunable {
     }
     try {
       ReportFeedLoop.State feedState = feedLoop.onFlushCompleted(batchSize, windowMs);
-      Consumer<Long> adjuster = cadenceAdjuster;
+      LongConsumer adjuster = cadenceAdjuster;
       if (feedLoop.mode() == ReportFeedLoop.Mode.ON && adjuster != null) {
         adjuster.accept(feedState.intervalMs());
       }

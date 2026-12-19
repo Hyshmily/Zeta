@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.sync.worker;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.heat.*;
-import io.github.hyshmily.zeta.model.DecisionKind;
 import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.sync.DecisionPlaneSupport;
@@ -192,12 +191,10 @@ public class WorkerListener {
     if (stamp.hasNodeId()) {
       recordEpoch(Objects.requireNonNull(stamp.nodeId()), stamp.epoch());
     }
-    DecisionKind kind = decision.kind();
     DispatchTask task = new LiveDecision(decision, false);
-    boolean accepted =
-      kind == DecisionKind.COOL
-        ? dispatcher.submitControl(decision.key(), task)
-        : dispatcher.submit(decision.key(), task, 1, kind == DecisionKind.HOT);
+    boolean accepted = decision.isCool()
+      ? dispatcher.submitControl(decision.key(), task)
+      : dispatcher.submit(decision.key(), task, 1, true);
     if (!accepted) {
       onDispatchRejected(decision);
     }
@@ -263,25 +260,22 @@ public class WorkerListener {
         reconcileAbsent(chunk.workerId(), chunk.epoch(), chunk.fenceVersion(), keysOf(chunk));
         return;
       }
+      snapshots.put(sequence, new SnapshotAssembly(chunk));
+      // Only a new assembly can push the table over its cap, so the sweep runs here; maintain()
+      // covers abandoned sequences.
+      pruneSnapshotAssemblies();
+      return;
     }
 
-    boolean inserted = false;
-    SnapshotAssembly assembly;
-    if (chunk.chunkIndex() == 0) {
-      assembly = snapshots.compute(sequence, (id, previous) -> new SnapshotAssembly(chunk));
-      inserted = true;
-    } else {
-      assembly = snapshots.get(sequence);
+    SnapshotAssembly assembly = snapshots.get(sequence);
+    if (assembly == null) {
+      return;
     }
-    if (assembly != null && assembly.append(chunk)) {
+    if (assembly.append(chunk)) {
       snapshots.remove(sequence, assembly);
       reconcileAbsent(chunk.workerId(), chunk.epoch(), assembly.fenceVersion(), assembly.takeSeenKeys());
-    } else if (assembly != null && assembly.broken()) {
+    } else if (assembly.broken()) {
       snapshots.remove(sequence, assembly);
-    } else if (inserted) {
-      // Only a new assembly can push the table over its cap, so the sweep runs there; mid-sequence
-      // chunks would repeat the whole traversal for nothing, and maintain() covers abandonment.
-      pruneSnapshotAssemblies();
     }
   }
 
@@ -476,7 +470,7 @@ public class WorkerListener {
     WorkerDecision cool = new WorkerDecision(
       0L,
       lease.key(),
-      new DecisionStamp(lease.stamp().version(), revoke.workerId(), revoke.epoch(), DecisionKind.COOL)
+      DecisionStamp.cool(lease.stamp().version(), revoke.workerId(), revoke.epoch())
     );
     // A snapshot reconciliation is exactly the "this did not happen just now" case: the lease was
     // granted while this instance was disconnected, so a handler must not treat the revoke as a
@@ -518,14 +512,11 @@ public class WorkerListener {
    */
   private static boolean isSameIncarnationBatch(List<LiveDecision> batch) {
     DecisionStamp first = batch.get(0).decision().stamp();
-    String nodeId = first.nodeId();
-    if (nodeId == null || nodeId.isBlank()) {
+    if (!first.hasNodeId()) {
       return false;
     }
-    long epoch = first.epoch();
     for (int i = 1; i < batch.size(); i++) {
-      DecisionStamp stamp = batch.get(i).decision().stamp();
-      if (!nodeId.equals(stamp.nodeId()) || stamp.epoch() != epoch) {
+      if (!first.sameIncarnationAs(batch.get(i).decision().stamp())) {
         return false;
       }
     }
@@ -601,7 +592,7 @@ public class WorkerListener {
       WorkerDecision decision = new WorkerDecision(
         0L,
         entry.key(),
-        new DecisionStamp(entry.version(), chunk.workerId(), chunk.epoch(), DecisionKind.HOT)
+        DecisionStamp.hot(entry.version(), chunk.workerId(), chunk.epoch())
       );
       if (!dispatcher.submitControl(entry.key(), new LiveDecision(decision, true), true)) {
         log.debug(
@@ -677,7 +668,7 @@ public class WorkerListener {
       return;
     }
     List<HeatLease> absentLeases = heatDirectory.absentLeases(workerId, epoch, fenceVersion, present);
-    Set<String> candidates = new LinkedHashSet<>(CollectionSizing.capacity(absentLeases.size()));
+    Set<String> candidates = new HashSet<>(CollectionSizing.capacity(absentLeases.size()));
     for (HeatLease lease : absentLeases) {
       candidates.add(lease.key());
     }
@@ -799,8 +790,8 @@ public class WorkerListener {
    * One snapshot sequence being reassembled from its chunks.
    *
    * <p>Chunks of one sequence arrive in order on one downlink stream, so an unexpected index means a
-   * chunk was lost. The keys of a lost chunk are absent from {@link #seenKeys()}, and revoking them
-   * on that basis would end live leases — the sequence is marked broken and never reconciles.
+   * chunk was lost. The keys of a lost chunk are absent from {@link #takeSeenKeys()}, and revoking
+   * them on that basis would end live leases — the sequence is marked broken and never reconciles.
    */
   private static final class SnapshotAssembly {
 
@@ -808,10 +799,10 @@ public class WorkerListener {
     private final long fenceVersion;
 
     @GuardedBy("this")
-    private final Set<String> seenKeys = new HashSet<>();
+    private final Set<String> seenKeys;
 
     @GuardedBy("this")
-    private int nextChunk;
+    private int nextChunk = 1;
 
     @GuardedBy("this")
     private boolean broken;
@@ -822,9 +813,14 @@ public class WorkerListener {
 
     private volatile long lastActivityMonoMs;
 
+    /** Seeds the assembly with non-terminal chunk {@code 0}. */
     SnapshotAssembly(HotSnapshot first) {
       this.epoch = first.epoch();
       this.fenceVersion = first.fenceVersion();
+      this.seenKeys = new HashSet<>(CollectionSizing.capacity(first.entries().size()));
+      for (HotSnapshot.Entry entry : first.entries()) {
+        seenKeys.add(entry.key());
+      }
       this.lastActivityMonoMs = TimeSource.monotonicMillis();
     }
 

@@ -327,7 +327,7 @@ public class CacheSyncListener {
    * @return an unoccupied id, or the next id when every id has been observed
    */
   private long pickUnoccupiedNodeId(long current) {
-    int total = (int) (NodeIdentity.MAX_NODE_ID + 1L);
+    int total = 1 << NodeIdentity.NODE_BITS;
     int start = ThreadLocalRandom.current().nextInt(total);
     for (int i = 0; i < total; i++) {
       int candidate = (start + i) & (total - 1);

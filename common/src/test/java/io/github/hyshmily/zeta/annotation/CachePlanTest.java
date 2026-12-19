@@ -72,7 +72,12 @@ class CachePlanTest {
   @DisplayName("a type reference in a key resolves to its value at call time")
   void typeReferenceKeyResolves() {
     Method method = method("noArgs");
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("T(java.lang.Math).max(1, 2)", method), bindings(method), "cache key");
+    CachePlan.Key key = CachePlan.Key.of(
+      method,
+      compiled("T(java.lang.Math).max(1, 2)", method),
+      bindings(method),
+      "cache key"
+    );
 
     assertThat(key.needsContext()).isFalse();
     assertThat(key.resolve(new Object[0], null)).isEqualTo("2");
@@ -306,7 +311,6 @@ class CachePlanTest {
       dynamicHard,
       dynamicSoft,
       true,
-      null,
       List.of(),
       false
     );
@@ -394,7 +398,16 @@ class CachePlanTest {
   }
 
   private static CompiledExpression compiled(String raw, Method method) {
-    return CompiledExpression.of(raw, PARSER, SUPPORT.emptyContext(), "cache key", method, bindings(method), true, true);
+    return CompiledExpression.of(
+      raw,
+      PARSER,
+      SUPPORT.emptyContext(),
+      "cache key",
+      method,
+      bindings(method),
+      true,
+      true
+    );
   }
 
   private static ParameterBindings bindings(Method method) {

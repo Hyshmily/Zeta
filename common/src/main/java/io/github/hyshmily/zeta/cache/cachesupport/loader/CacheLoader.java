@@ -205,10 +205,10 @@ public interface CacheLoader<K, V> {
 
   /**
    * A loader that loads through {@code load} and admits non-{@code null} values through
-   * {@code cacheable}; {@link #reload} delegates to {@code load}.
+   * {@code isCacheable}; {@link #reload} delegates to {@code load}.
    *
-   * @param load      the foreground loader
-   * @param cacheable the value-only admission predicate
+   * @param load        the foreground loader
+   * @param isCacheable the value-only admission predicate
    * @param <K>       the key type
    * @param <V>       the value type
    * @return a loader combining both seams
@@ -306,10 +306,10 @@ public interface CacheLoader<K, V> {
   /**
    * Adapts a key-free {@link Supplier} with a value-only admission predicate: {@code load} and
    * {@code reload} both invoke {@code supplier.get()}, and {@code isCacheable} tests non-null
-   * values against {@code cacheable}.
+   * values against {@code isCacheable}.
    *
-   * @param supplier  the value source, invoked with no argument; may return {@code null}
-   * @param cacheable the value-only admission predicate
+   * @param supplier    the value source, invoked with no argument; may return {@code null}
+   * @param isCacheable the value-only admission predicate
    * @param <K>       the key type (ignored by the returned loader)
    * @param <V>       the value type
    * @return a loader combining the supplier and admission predicate

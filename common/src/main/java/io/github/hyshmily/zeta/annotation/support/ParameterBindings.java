@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.annotation.support;
 
+import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import java.io.Serializable;
 import java.lang.reflect.Array;
@@ -90,7 +91,7 @@ public final class ParameterBindings {
       return EMPTY;
     }
 
-    Map<String, Integer> slots = new HashMap<>(count * 3);
+    Map<String, Integer> slots = new HashMap<>(CollectionSizing.capacity(count * 3));
     if (parameterNames != null) {
       int limit = Math.min(count, parameterNames.length);
       for (int i = 0; i < limit; i++) {

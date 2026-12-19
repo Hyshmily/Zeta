@@ -31,10 +31,4 @@ class ZetaCacheStatsTest {
   void hitRate_shouldBeZeroWithoutRequests() {
     assertThat(new ZetaCacheStats(0L, 0L, 0L, 0L).hitRate()).isZero();
   }
-
-  @Test
-  void canonicalConstructor_shouldIgnoreAnInconsistentSuppliedRate() {
-    ZetaCacheStats stats = new ZetaCacheStats(3L, 1L, 0.1d, 7L, 42L);
-    assertThat(stats.hitRate()).isEqualTo(0.75d);
-  }
 }

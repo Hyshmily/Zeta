@@ -316,12 +316,8 @@ public record DetectionSettings(
           continue;
         }
         WorkerProperties.Match match = rule.getMatch();
-        if (match == null) {
-          errors.add("detection.rules[" + i + "].match.type is required");
-          continue;
-        }
-        MatchType type = match.getType();
-        if (type == null) {
+        MatchType type = match == null ? null : match.getType();
+        if (match == null || type == null) {
           errors.add("detection.rules[" + i + "].match.type is required");
           continue;
         }

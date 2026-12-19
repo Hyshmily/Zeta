@@ -219,7 +219,9 @@ public final class InterruptingAsync {
     @Override
     public boolean completeExceptionally(Throwable cause) {
       if (cause instanceof TimeoutException && !isDone()) {
-        interruptRunning();
+        if (!interruptRunning()) {
+          return false;
+        }
         Executor offload = completionExecutor;
         if (offload != null) {
           try {
@@ -246,14 +248,23 @@ public final class InterruptingAsync {
       return super.cancel(mayInterruptIfRunning);
     }
 
-    /** Marks the task aborted and interrupts the executing thread once if still inside {@link #run()}. */
-    private void interruptRunning() {
+    /**
+     * Marks the task aborted and interrupts the executing thread once if still inside {@link #run()}.
+     *
+     * @return {@code true} if this call transitioned the task to {@link #ABORTED}, {@code false} if
+     *         already aborted
+     */
+    private boolean interruptRunning() {
       synchronized (lock) {
         Object phase = state;
+        if (phase == ABORTED) {
+          return false;
+        }
         state = ABORTED;
         if (phase instanceof Thread running) {
           running.interrupt();
         }
+        return true;
       }
     }
   }

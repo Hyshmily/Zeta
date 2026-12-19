@@ -1,0 +1,960 @@
+# Transport, Topology, Health & Reporting
+
+[← Design Decisions Index](../design-decisions.md)
+
+Direct gRPC HTTP/2 streams, wire codec, consistent-hash topology, Worker heartbeats/cluster health, and App-to-Worker reporting (`transport-grpc`, `common/transport`, `common/reporting`).
+
+## Contents
+
+- [Transport](#transport)
+- [Topology](#topology)
+- [Heartbeat and health](#heartbeat-and-health)
+- [Reporting](#reporting)
+
+## Transport
+
+**Direct streams, no broker.** Every App instance dials every Worker; reports and cache-sync frames
+travel up one stream, decisions and membership frames travel down the other. A broker was removed
+because nothing used its durable or redelivery semantics — reports carry per-window deltas fenced by
+the target incarnation, decisions are broadcast once with a per-key version, and both planes already
+converged through TTL. What the broker actually provided was a rendezvous, and a connection to the
+peer that owns the key provides the same thing with nothing to deploy. Owner: `GrpcTransport`,
+`GrpcWorkerServer`.
+
+**Two HTTP/2 streams per connection, not one.** The uplink carries reports and cache-sync frames;
+the downlink carries decisions, heartbeats and snapshots. The split is not about head-of-line
+blocking — one HTTP/2 stream gives each direction its own window too — it is about the two
+directions having different flow-control policies in kind. The uplink _pulls_ a bounded number of
+messages and refuses at the window: its bound is a memory bound, because gRPC deframes each granted
+message before the handler runs. The downlink _queues_ under a per-session frame and byte budget and
+drops on overflow: its bound is a loss policy, because a peer that stops reading must not stall the
+fan-out. One call would force one policy on both, and would give a session's lifetime and the
+stateless ingest a single close event. Owner: `TransportMethods`, `SessionRegistry`,
+`GrpcWorkerServer`.
+
+**An App connects to every Worker (N×M).** A decision is emitted by the Worker that owns the key,
+and an App instance keeps its own L1, so any instance may need any Worker's decision. Relaying
+between Workers would be a hand-built broker: membership, forwarding and loop prevention. The cost is
+one TCP connection per pair, which gRPC multiplexing makes cheap. Owner: `GrpcAppLinks`.
+
+**Discovery enumerates endpoints; it never load-balances them.** The App's Worker endpoints come
+from a `WorkerDiscovery` — the declared `workers[]` list, or the SRV records of a Kubernetes
+headless Service refreshed on a cadence — and every resolved endpoint still gets its own channel,
+because a report must land on the Worker that owns the key and a decision comes back from that same
+Worker. A `dns:///` channel with round-robin would treat StatefulSet pods as interchangeable and
+split one key's counts across windows, and a single load-balanced downlink would receive only one
+Worker's decisions. The SRV target's first label is the node id, so discovery needs no API server
+access and no registry — but it requires `zeta.worker.node-id` to equal the pod name, which is why
+the Worker ships as a StatefulSet. An empty or failed resolution keeps every live stream: a DNS blip
+must not close half the topology. Owner: `WorkerDiscovery`, `DnsWorkerDiscovery`, `GrpcAppLinks`.
+
+**Cache-sync is sent to a small rotating Worker window, not every Worker.** In a full mesh every App
+instance holds a session on every Worker, so one Worker's relay already reaches every peer. Crossing
+all W Workers delivered the same frame W times to every App and multiplied parsing and dispatch work
+by W; the default is one target with failover on a refused stream. A partial topology — a peer
+connected only to a Worker this instance cannot reach — is the reason `sync-targets` can be raised.
+Delivery stays best-effort: a peer that missed the frame converges through its hard TTL, and a
+duplicate is harmless under the per-key version guard. Owner: `GrpcSyncSink`, `CacheSyncListener`.
+
+**The sync sink rotates over a published array, not the live map view.** `GrpcAppLinks` republishes a
+`GrpcTransport[]` after every refresh that changed the connection map, and one send walks that array
+once from a rotating offset. The previous shape held `byNodeId().values()` and walked it twice — a
+`size()`-based first pass over the tail, then a wrap-around pass over the head. That view is weakly
+consistent: a refresh that added or removed a Worker between the two passes, or a resize that
+reordered the bins, shifted the ordering, so one Worker could be offered the frame twice while a
+healthy one was skipped for good. With `sync-targets` above one the duplicate then satisfied the
+window — two accepts from one distinct Worker — and the peer behind the skipped connection never saw
+the frame. The array also removes a per-send iterator and a linear skip of `start` elements. Owner:
+`GrpcAppLinks`, `GrpcSyncSink`.
+
+**Every downlink tag has exactly one dispatcher arm.** The downlink switch is the complete routing
+table: `TAG_DECISION` and `TAG_HOT_SNAPSHOT` to the `WorkerListener` (a live decision and the connection-time snapshot of the same lease table), `TAG_SYNC` to the `CacheSyncListener`, `TAG_HEARTBEAT` to the health view and ring. A tag without an arm is not ignored traffic — it is a
+silently dropped plane. The `sync` arm is what makes cross-instance REFRESH/INVALIDATE reach the
+receiver; without it every sync frame fell into the default debug line while the sender's `send`
+still reported success, so the instances diverged until their hard TTL. Owner:
+`GrpcAppTransportConfiguration.DownlinkDispatcher`.
+
+**The downlink planes are resolved and the links opened from a lifecycle callback.** `ZetaAutoConfiguration.warmRegistryFinalizer`
+freezes the key-policy registry and attaches the renewal scheduler in
+`afterSingletonsInstantiated`, and those callbacks run in bean-definition order. This configuration is
+ordered _before_ the cluster planes so the sinks it publishes gate them with `@ConditionalOnBean`,
+which put the link start ahead of the freeze: the first HOT or REFRESH frame of a freshly started App
+reached a registry that was not frozen and a keep-warm scheduler that was not attached yet, and both
+silently skipped their work — a warm-up that never happened, with nothing in the log. Starting the
+links from `SmartLifecycle` puts the same two steps (resolve the dispatcher, open the streams) after
+every initializing-singleton callback by construction, and still before the first frame: nothing is
+subscribed until `start()`. Stopping only refuses new downlink callbacks and leaves the outbound channels open, because the Web server is still draining and those requests still broadcast sync frames; the links themselves close from the bean's `destroyMethod`, after the reporter, the broadcast buffer and the send executor have stopped — dependents are destroyed before the bean they depend on.
+Owner: `GrpcAppTransportConfiguration.grpcLinksBootstrap`,
+`ZetaAutoConfiguration.warmRegistryFinalizer`.
+
+**A session replaces the report fence.** A reconnect rebuilds both directions, and the outbound
+report buffer dies with the connection, so a pre-restart window cannot be replayed into the new
+incarnation. That is also why `ReportMessage.targetEpoch` is still checked on the receiving side: a batch that crosses an incarnation fence is refused by `ReportConsumer.acceptHeader` instead of confirming HOT from a previous incarnation's traffic. The fence is structural for a live connection and a field check for anything the dispatcher still holds. Owner: `GrpcTransport`,
+`GrpcAppLinks`.
+
+**A frame is one pre-encoded array whose first byte is its plane tag.** The plane that owns a
+message encodes it in one pass — `[tag][appName][fields…]`, fixed-width big-endian numbers, varint
+lengths, UTF-8 strings — and the transport moves the array without reading anything but the tag. No
+protobuf, no compiler, no JSON and no header vocabulary; three Jackson `ObjectMapper`s and the
+escaping of `\u0000` cache keys are gone with the JSON bodies. One array is also what makes a
+broadcast cheap: the Worker encodes a decision once and `SessionRegistry` offers that same instance
+to every session of the tenant, with no per-session copy, re-encode or head-plus-payload merge. The
+downlink handshake is the one message the transport reads instead of forwarding: `Hello` carries the
+tenant and the instance id — together the session key — and nothing else, because a handshake field
+neither side reads is a second contract nobody checks. The uplink names the same two values in its
+call metadata rather than in a message, because it has no session to name and its gate has to run
+before the first frame is granted (see _The uplink is gated before its first frame is deframed_). The
+gRPC service name carries a `v6` segment, so a mixed-version peer fails with `UNIMPLEMENTED` instead
+of feeding its frames to a decoder that reads a different layout, or to an endpoint that expects the
+uplink handshake. Owner: `WireFrame`, `WireCodec`, `TransportMethods`, `SessionRegistry`.
+
+**A slow session drops, never blocks, and control outranks sync.** Each session owns two outbound
+queues: control (decisions and heartbeats) bounded by frame count, and sync bounded by frame count
+and payload bytes. The drain always empties control first, so a burst of large cache-sync frames can
+neither exhaust the byte budget a decision needs nor put a zero-byte heartbeat behind a megabyte of
+sync traffic. The byte bound still stops one frame from multiplying by every session of a tenant; the
+frame bound catches a long run of tiny decisions. A peer that stops reading must not stall the funnel
+that serves every other peer. Owner: `SessionRegistry`, `TransportTuning`.
+
+**A stream that is not ready gets no drain task, and its readiness writes on the drain pool.** The
+offer queues the frame and returns; the `onReady` callback is the only wake-up. Scheduling a drain
+anyway bought nothing — the task would test `isReady`, fail, and exit — while putting one task per
+broadcast frame onto the executor this session shares with every healthy peer's uplink callback.
+That is how a single App that stopped reading degraded the whole Worker: its backlog turned the
+shared pool into a queue of no-op tasks, and the report path of every other App queued behind them.
+The callback that reports readiness claims the single-writer token and hands the backlog to the
+drain pool instead of writing it: many stalled peers recover at once, and draining there would run
+every one of their backlogs on the pool that dispatches inbound frames. Owner:
+`SessionRegistry.Session.resume`.
+
+**An idle session is written by its offerer; a session with a backlog is never written by the
+broadcaster.** `broadcast` runs on `DecisionDispatcher`'s single drain thread, so a write performed
+there — or a session monitor held across a write — prices every peer's delivery at the slowest
+peer's write speed. `Session.offer` therefore hands the write to whoever holds the single-writer
+token (`draining`) and never writes a _backlog_: an idle, ready session is written on the offering
+thread with no queue entry at all (two short critical sections, one `isReady`), while anything
+offered to a session that already has frames queued is appended and drained by the pool, in batches
+bounded by a frame budget, re-queued when the budget runs out. The pool budget is 64 and the inline
+one is exactly the frame the caller was handed, because the offering thread is not always the
+broadcaster: the Worker's control-plane thread offers a heartbeat through the same path, and a
+larger inline budget let that heartbeat write the sync frames queued behind it — up to seven frames
+of cache invalidation on the thread that must keep the membership cadence. The failure this closes
+is head-of-line blocking on the decision funnel: a peer that stalled for a second accumulated a
+backlog, and a drain that held its monitor for the whole backlog made `broadcast` wait behind that
+monitor, so one recovering App delayed decisions for every instance of the tenant. Because writes
+happen outside the monitor, `close()` cannot call `onCompleted` itself while a write is in flight;
+it marks the session closed and the writer finishes the stream when it observes that flag, which
+keeps `onNext` and `onCompleted` from overlapping on one call. That delegation is a promise the
+writer honours on **every** exit that releases the token — the refill, the budget exhaustion, and
+the inline write — and a drain pool that refuses the next batch cannot be told apart from a
+delivered one: reporting the offer as queued counted a HOT as `Delivery.SENT` in the broadcaster's
+ledger and kept its seat, so the frame was lost _and_ the live HOT it belonged to was suppressed for
+the lease. A refused task now closes the session and fails the offer. Owner:
+`SessionRegistry.Session`.
+
+**A displaced session's close is identity-checked.** The index is one flat `instance -> session`
+map: the endpoint refuses a handshake for any tenant but its own, so a second level would group
+sessions no broadcast can distinguish. A reconnecting instance replaces its predecessor in one map
+operation, and deregistration removes only the exact session object it belongs to. Keying the index
+by instance and removing by instance value made a late close from the old stream delete the new one:
+the stream stayed alive at HTTP/2 and the Worker never broadcast to it again, so the App kept a
+healthy connection that received no decision. Closing a displaced session also runs outside
+`registryLock`: its gRPC cancel callback re-enters the registry, and a callback under the index lock
+is a lock-order inversion against the open that holds it while publishing. Owner: `SessionRegistry`.
+
+**The fan-out walks a published array.** `broadcast` is the Worker's hottest path, and it iterates
+`Session[]`, republished under `registryLock` only when a session opens or closes: no view object,
+no iterator, no empty bin and no allocation per frame, and `size()` reads the same array length
+instead of a second counter that could drift from the index. A `ConcurrentHashMap` view cost an
+iterator per frame and could not be swept safely at shutdown — a bin whose head was still a
+`compute` reservation was skipped, which is why `open` had to complete such a session itself. The
+array removes both: the index is only ever read as a snapshot, and the close path swaps in a shorter
+one. Owner: `SessionRegistry`.
+
+**The fan-out takes no tenant argument.** Both directions refuse a foreign tenant at the handshake —
+the uplink in its metadata, the downlink in `Hello` — and the endpoint serves exactly one, so a
+per-frame tenant comparison could only ever answer "yes"; it compared the tenant on every broadcast
+and returned zero for a mismatch that no session could have caused. `broadcast(frame)` and
+`broadcast(frame, excludeInstanceId)` fan out directly, and the tenant check lives at the two
+handshakes, which is the one place that can actually fail. Owner: `GrpcWorkerServer.broadcast`.
+
+**A shutdown refuses sessions under the index lock, then completes them — and ends the uplinks
+too.** `GrpcWorkerServer.close()` stops accepting new streams before it completes the live
+downlinks, and `SessionRegistry.closeAll()` sets the refusal flag and empties the index under
+`registryLock`, so a downlink accepted in between finds the flag set and completes itself. The order
+that completed the sessions first and only then stopped the server left a session registered in
+between that nobody completed: `awaitTermination` ran its full five seconds on every shutdown and
+then killed the server. Registration also counts inside the session's own monitor, which
+`Session.close()` takes, so a cancel that lands before the publish is counted as neither opened nor
+closed, and cannot leave a closed session in the index with no live stream behind it. Completing the
+downlinks is not enough on its own: a peer closes its uplink when it observes the downlink ending,
+and an App behind a partition or frozen mid-callback never observes anything, so the endpoint closes
+every live uplink it tracks as well. Without that, one half-open App held the whole server to its
+termination deadline on every shutdown — a deploy that waits five seconds to exit for a peer that is
+already gone. Owner: `GrpcWorkerServer`, `SessionRegistry`.
+
+**Ending an uplink is one lock and one terminal write.** Admission to `uplink()` shares
+`uplinkLock` with the close sweep, so a stream that arrives as the sweep begins is either registered
+into the swept set or refused before it is granted a single frame — never registered afterwards,
+where nothing would close it and `awaitTermination` would run its full five seconds. The sweep sets
+`uplinksClosed`, copies and clears the set under the lock, then ends each call outside it, so the
+lock never spans a call into gRPC. Every terminal write passes the call's own `finished`
+compare-and-set: the peer half-closing its stream runs `onCompleted` on a callback thread while the
+shutdown thread may be ending the same call, and a `ServerCallStreamObserver` is not thread-safe — an
+`Ack` followed by `onCompleted` beside an `onError(UNAVAILABLE)` is a protocol violation, not a
+duplicate. Owner: `GrpcWorkerServer.uplink`, `GrpcWorkerServer.closeUplinks`,
+`GrpcWorkerServer.UplinkCall`.
+
+**Wire encoders size once and hand over the buffer.** `WireCodec` estimated report frames from a
+per-entry 16-byte guess and char counts, so realistic keys overflowed the initial buffer — growing
+the buffer copied the prefix, and `toByteArray()` copied the whole frame again — while the encoder
+discarded the writer immediately. Each encoder now sums the exact UTF-8 and varint sizes into the
+initial capacity and takes ownership of the buffer through `ByteWriter.takeBytes()`, so an
+exactly-sized frame is encoded without a growth or final full-frame copy; `toByteArray()` remains
+for callers that need a detached copy. Each varint write reserves only the width its value encodes
+to rather than the five- or ten-byte maximum, so a frame whose trailing count or key is short still
+reaches `takeBytes()` at the exact capacity instead of growing the buffer, copying the prefix and
+then trimming-copying the frame a second time. Owner: `WireCodec`, `ByteWriter`.
+
+**start() is idempotent, and a failed bind leaves nothing behind.** A second `start()` on the same
+endpoint overwrote `server` and leaked the first server with both of its pools; a bind that threw
+left `accepting` true and the executor fields pointing at pools it had already shut down, so the
+next callback ran against a half-built endpoint. A started endpoint now returns, and a failed bind
+resets the flag and both fields before the exception leaves. Owner: `GrpcWorkerServer.start`.
+
+**Handlers are registered before start(), and stopAccepting() survives a later start().** The
+handler slots are a plain array published to call threads by the server start; a registration that
+landed after start could stay invisible or silently replace a live handler, and a duplicate tag hid
+the wiring error until a frame was dropped. `on`/`onSessionOpened` now freeze under the lifecycle
+lock once start begins and reject a duplicate plane tag. `stopAccepting()` called before `start()`
+used to be undone by `start()` setting `accepting = true`; the stopped flag is now retained so a
+later start cannot open the admission gate again. A half-close terminal write is guarded like the
+close sweep, so a peer cancellation between the CAS and the Ack cannot escape as an INTERNAL on the
+callback thread, and a short Ack is rejected as a malformed 4-byte payload instead of an
+`ArrayIndexOutOfBoundsException` with dead trailing-byte code behind it. Owner:
+`GrpcWorkerServer.on`, `GrpcWorkerServer.onSessionOpened`, `GrpcWorkerServer.stopAccepting`,
+`TransportMethods.AckMarshaller`.
+
+**The reconnect backoff is capped after jitter, not before.** `backoff(attempt)` chose its base
+≤ 10 s and then added up to 50% jitter, so the actual delay reached 15 s while the constant and
+class doc named 10 s as the ceiling; the cap now applies to the final delay. The DNS failure flag
+resets before the empty-record return, so a successful lookup with no records (a cold start or a
+scale-to-zero Service) ends the outage and the next real failure can log its one WARN again.
+Owner: `GrpcTransport.backoff`, `DnsWorkerDiscovery.resolve`.
+
+**A refused handshake is a WARN, not a silent reconnect loop.** The Worker answers a tenant mismatch
+with `PERMISSION_DENIED`, a wire-version mismatch with `UNIMPLEMENTED`, and a frame over its inbound
+limit with `RESOURCE_EXHAUSTED`; none is transient. The App logged every stream error at DEBUG, so a
+production log showed nothing while the transport rebuilt the stream every ten seconds and no
+decision ever arrived — an App that looked connected and served stale values, or two ends whose
+`max-inbound-message-bytes` disagreed and reset the pair in silence. All three codes now log at WARN
+with the status description on both planes, which names the tenant, the service or the limit the
+peer refused. Owner: `GrpcTransport`.
+
+**The uplink is gated before its first frame is deframed.** The uplink names nothing — it is the
+ingest direction — so its tenant travels in the call metadata (`x-zeta-app-name-bin`, a UTF-8 `-bin`
+header so any legal app name survives the wire) and a `ServerInterceptor` checks it in `startCall`,
+before the handler disables automatic flow control and grants the prefetch. The ordering is the
+point: one grant deframes up to four frames of `max-inbound-message-bytes` each, so an App pointed
+at the wrong Worker used to make it allocate its whole prefetch window — 32 MiB at the shipped
+limits — and then drop every frame in the relay's tenant check, while the App saw a live stream and
+never received a status code. A blank identity is refused with `INVALID_ARGUMENT` for the same
+reason: nothing downstream could address or exclude it. Owner: `GrpcWorkerServer.TenantGate`,
+`TransportMethods`.
+
+**A session's greeting is queued before the session is reachable.** The heartbeat that teaches a new
+session its Worker incarnation is enqueued in the session's control queue _before_ the session is
+published to the fan-out index, and its drain starts afterwards. Publishing first left a window in
+which a live HOT decision overtook the heartbeat, and the App — which had not recorded that epoch
+yet — dropped it as a dead incarnation; worse, when live decisions filled the control queue in that
+window the heartbeat itself was dropped, and every snapshot chunk behind it was refused as dead too,
+so a reconnecting instance ran with an empty lease table for the rest of the lease. Queuing first
+makes the greeting the first frame the peer can possibly receive, and the queue cannot be full at
+that instant because no broadcast can see the session yet. Owner: `SessionRegistry.open`,
+`GrpcWorkerServer.downlink`.
+
+**A failed connect releases the transport before it throws.** `GrpcTransport.connect` builds the
+channel and then opens its streams; a `RuntimeException` from that first `open()` only shut the
+channel down and propagated, leaving the reconnect scheduler the constructor had created for a
+self-owned link running with no owner — one thread leaked per failed connect on the single-endpoint
+API. The catch now calls `beginClose()` first, which stops that scheduler, cancels a half-started
+stream pair and shuts the channel down before the forced `shutdownNow()`. Owner: `GrpcTransport`.
+
+**Discovery resolves before the refresh lock is taken.** JNDI's DNS client blocks in
+`DatagramSocket.receive()` for the initial timeout plus its retries — seconds at the shipped 2 s
+initial timeout with two retries, and the JDK doubles that timeout on each retry — and the refresh
+lock is exactly what `close()` takes to detach the live transports. A shutdown that landed during a
+resolver outage therefore waited out the resolver before it could close a single stream, which is a
+destroy phase that holds the whole context open behind one UDP socket. Resolving first and
+re-checking `closed` inside the lock costs one volatile read; the scheduled refresh is
+single-threaded, so only one diff is applied at a time either way. Owner: `GrpcAppLinks`,
+`DnsWorkerDiscovery`.
+
+**A retired transport is registered under the lock that detaches it.** `refresh()` removes a
+transport from `byNodeId` and adds it to `retiring` inside one `refreshLock` section, and only then
+closes it outside the lock. Registering after the unlock left a window in which the transport was in
+neither collection, so a `close()` that landed there closed the executor and returned while the
+retired channel was still running callbacks — one leaked channel per scale-in, with no thread left
+to force it down. The set is a plain `HashSet` guarded by that lock, and `close()` reclaims both
+`retiring` and `byNodeId` idempotently through one `AtomicBoolean`, restoring an interrupt only
+after every channel and the executor are down: `awaitClose` reports the interrupt instead of
+re-asserting it, so one interrupted wait cannot skip the remaining channels. Owner: `GrpcAppLinks`,
+`GrpcTransport.awaitClose`.
+
+**An empty topology is retried on its own cadence.** Discovery waited a full `refresh-interval`
+between attempts, so an App that started before its first Worker pod existed spent the first thirty
+seconds with no cluster connection at all. While `byNodeId` is empty the next refresh is scheduled
+at one second and doubles up to the configured interval, and the fixed cadence resumes the moment
+one Worker is known: the cold-start blind window shrinks to seconds without asking CoreDNS every
+second from then on. The delay travels as an argument of the loop rather than a counter field, so a
+manual `refresh()` from another thread shares no state with the scheduler, and doubling stops once
+half the interval is reached so an extremely large configured interval cannot overflow the delay
+negative and turn the schedule into a zero-delay loop. Owner: `GrpcAppLinks.refreshLoop`.
+
+**The endpoint map is the alignment marker, so it moves with the transport.** `endpoints` records
+which address a node's stream was opened to, and `current.equals(endpoint)` is what tells a refresh
+there is nothing to do. A replacement detached the old transport from `byNodeId` but left its address
+in `endpoints`; when the new `connect` threw, the next refresh compared the discovery against that
+stale entry, found them equal and skipped the node — no stream existed, and none was ever rebuilt, so
+that Worker's share of the keys silently stopped receiving decisions. Removing the address in the
+same branch as the transport keeps the two maps keyed the same. Owner: `GrpcAppLinks`.
+
+**An oversize uplink frame is refused by the sender, not by the peer.** Reports, sync and every other
+plane share one long-lived uplink, and a batch over the peer's `max-inbound-message-bytes` makes the
+Worker reset that stream with `RESOURCE_EXHAUSTED`. The App answers a failed half by cancelling its
+sibling, so one oversized report also killed the downlink — decisions, heartbeats and sync — and a
+high-cardinality burst that keeps producing one rebuilds and loses the pair on every attempt, which
+is a connection that never stays up while its keys never report. The client-side limit is not an
+alternative: `withMaxOutboundMessageSize` throws from `onNext`, which is the same stream failure. The
+transport now compares the frame against the limit before the write, refuses it under the existing
+drop contract, and warns once with the size and the property that raises the limit. Owner:
+`GrpcTransport`, `GrpcReportSink`.
+
+**A frame is encoded only after the window is open.** `GrpcTransport.isReady()` reads the channel
+state and the uplink's flow-control window with no lock, and both the report sink and `send()`
+consult it. Under backpressure a batch of up to 128 KiB of keys, counts and UTF-8 strings used to be
+encoded in full and only then dropped, and the producer took the write lock to be refused; a report
+producer now pays one volatile read and one channel-state read instead, and the encode happens only
+for a frame that can go out. Owner: `GrpcTransport`, `GrpcReportSink`.
+
+**A close that cannot be graceful is cancelled, not waited out.** Half-closing the uplink is what
+flushes the final sync frames, and it is worth a round trip only when the channel is established.
+Closing a transport whose channel never connected used to half-close anyway and then wait out the
+whole grace period for a stream that had nowhere to go; the calls are cancelled outright unless the
+channel is `READY`, so shutting down a Worker that is already down costs what the cancel costs.
+Owner: `GrpcTransport.beginClose`.
+
+**Backoff advances on a failure and resets on a delivered frame.** `open()` returns as soon as the
+two calls are started; the connection verdict arrives later on a Netty callback. Resetting the
+attempt counter at the end of `open()` therefore made every asynchronous failure look like the first
+one: an unreachable Worker was retried at the 250 ms floor forever by every App instead of backing
+off to the 10 s ceiling. The counter now advances per scheduled retry and resets only when the
+downlink actually delivers a frame. Each attempt also owns a generation: a delayed `onError` or
+`onCompleted` from a superseded attempt is ignored, and a failure of either half cancels the sibling
+stream, so a half-open pair cannot leak and its late callback cannot displace the healthy pair that
+replaced it. Owner: `GrpcTransport`.
+
+**A connect attempt has a ceiling shorter than the reconnect cadence.** Netty's default connect
+timeout is thirty seconds — three times this transport's backoff ceiling and three times the
+heartbeat window. A Worker pod rescheduled onto a new IP leaves the old address black-holing SYNs,
+the channel sits in `CONNECTING` instead of failing, and the resolver is never asked for the new
+pod, so the App is away from the cluster thirty times longer than its own reconnect policy assumes.
+The attempt is capped at five seconds, which puts a dead address into `TRANSIENT_FAILURE` — where
+the retry calls `resetConnectBackoff()` and re-resolves — within one backoff period. Owner:
+`GrpcTransport`.
+
+**The tenant gate runs before a count can size an allocation.** Every frame carries the sender's
+application name, nullable so an unlabelled sender stays decodable, and the decoder applies the
+receiver's isolation filter immediately after reading it. A foreign report or sync batch is therefore
+dropped before `new String[size]` and `new long[size]` exist: a misconfigured App that points at this
+Worker cannot make it allocate a batch it is about to discard. Owner: `WireCodec`,
+`AppIsolationFilter`.
+
+**Decoding is unchecked past the declared fields, with two exceptions.** A truncated frame runs past
+the array end and the JVM's own bound fails the decode; the transport's single guard drops that
+frame, so no per-field `position + width > limit` branch is repeated on the hot path. The exceptions
+are structural rather than defensive: a string's declared length is checked because that length also
+advances the cursor, so a bogus value would misalign every field behind it instead of failing; and a
+count-driven frame (report, batch) must end exactly at its last entry, so a sender and receiver that
+disagree about a count reject the frame instead of importing a prefix of it. Owner: `ByteReader`,
+`WireCodec`.
+
+**Inbound is pulled in a bounded batch, not one frame at a time.** The Worker disables automatic
+inbound flow control and requests four messages up front, then two more after each pair consumed.
+With auto flow control the gRPC executor drains the HTTP/2 window at network speed and queues the
+work; a per-frame `request(1)` avoided that backlog but paid a deframer hand-off for every tiny sync
+frame. Refilling at half the window is what keeps the deframer fed: waiting for the fourth message
+before asking for more left it idle while the handler ran, so every window paid one
+`request → deframe → dispatch` bubble. Four is still the memory bound — the outstanding count never
+exceeds the prefetch, because a refill only replaces what was consumed — so the worst case is four
+frames times `max-inbound-message-bytes` (32 MiB at the 8 MiB default) per session, independent of
+the HTTP/2 window. Owner: `GrpcWorkerServer`, `TransportTuning`.
+
+**A slow peer's backlog drains on its own pool.** The endpoint used one `zeta-grpc-worker` pool for
+four different workloads: report detection, the sync fan-out, the drain of a session that is behind,
+and the handshake callbacks. A session drain blocks on the peer's flow control, so a single App that
+stopped reading could hold one of those threads for as long as the peer stayed stalled — and every
+session's reports needed the pool the drain was parked on. The backlog now drains on
+`zeta-grpc-drain`, sized to the number of sessions that can be behind at once, while the callback
+pool keeps dispatching frames. `TAG_SYNC` stays on the callback thread on purpose: the uplink's
+prefetch is what bounds inbound memory, and handing the relay to an unbounded pool would break that
+backpressure for a frame that only needs a fan-out. Owner: `GrpcWorkerServer`,
+`SessionRegistry.Session.drain`.
+
+**Keep-alive is one interval with a derived permit.** gRPC's server limiter accepts a ping only when
+it arrives at least `permitKeepAliveTime` after the previous one and answers the third violation with
+`GOAWAY too_many_pings`; a permit equal to the client's interval can therefore reject a ping that
+merely arrives early, because the client measures from its last read while the server measures from
+its own receipt. The permit is derived as three quarters of `keep-alive-time`, so the documented
+30 s ping is always acceptable while a peer pinging far faster than this deployment declares is
+still refused. Both ends read the same interval, and the ping is what tears down a half-open
+connection after a partition instead of letting decisions disappear into it. Owner:
+`TransportTuning`, `GrpcWorkerServer`, `GrpcTransport`.
+
+**Every count-driven wire array is bounded before it is allocated.** `ReportMessage.MAX_ENTRIES`
+caps a report frame; a report admits at most `remaining/2` entries, a sync batch at most
+`remaining/9`; a decision, heartbeat and single sync operation reject trailing bytes; a heartbeat
+with a negative epoch is dropped; and a nullable string with a negative encoded length is rejected
+instead of subtracting into a negative length. `DefaultKeyReporter` splits a large shard at the same
+cap, handing a fitting shard's arrays over without a copy. The failure this closes: a frame could
+declare two billion entries, and the decoder allocated two arrays of that size before reading a
+single byte of payload — one 20-byte frame was an OOM. A trailing-byte frame was silently truncated
+into a plausible message instead of rejected. Owner: `WireCodec`, `ByteReader`, `ReportMessage`,
+`DefaultKeyReporter.enqueueShards`.
+
+**A sender that declares no tenant is foreign.** The gate drops every frame whose application name
+is not the local one, including a blank or absent name, and reports it as `<unlabelled>`. The
+failure this closes: an unlabelled peer bypassed isolation entirely — the one hole a tenant gate
+exists to close — so a rolling deployment that omitted the header fed another tenant's keys into
+this Worker's detection. `zeta.app-name` is mandatory for a cluster; an instance that declares
+none still disables its own gate. Owner: `AppIsolationFilter`.
+
+**The Worker's stream endpoint starts last and stops in two phases.** `grpcServerLifecycle` is a
+`SmartLifecycle` at `Integer.MAX_VALUE - 5`, above `CoolingScheduler` (-10) and
+`DecisionDispatcher` (-20): every producer and consumer is running before the port binds and any
+frame can be dispatched. On shutdown, `grpcServerLifecycle.stop()` runs first and calls only
+`server.stopAccepting()`, stopping new uplinks while keeping live downlinks open so
+`CoolingScheduler` and `DecisionDispatcher` can finish draining queued COOL/HOT decisions; the
+`GrpcWorkerServer` bean `destroyMethod` (`close()`) then closes the live sessions and server last.
+The server assigns its call executor before publishing the started server, guards `start`/`close`
+with one lock and an idempotent flag, and restores an interrupt only after both waits. The failure
+this closes: binding before the funnel existed could drop early frames, tearing down downlinks
+before the funnel drained would drop in-flight COOLs, and a `close()` reached twice could shut the
+executor down under a live server. Owner: `WorkerAutoConfiguration`, `GrpcWorkerServer`.
+
+**A session completes its stream outside its own monitor.** `Session.finishClose` runs
+`observer.onCompleted()` and the deregistration hook after the session lock is released, and
+`pendingBytes` is a `long`. The failure this closes: `onCompleted` can synchronously reach a cancel
+handler that re-enters the registry's bin lock while a broadcast holding that bin lock waits for the
+session monitor — an AB-BA deadlock that froze one tenant's fan-out. A byte budget summed in an
+`int` could overflow into a negative capacity at extreme settings and make every sync frame look
+too large. Owner: `SessionRegistry.Session`.
+
+**Decode validation precedes allocation and accounting.** `decodeHotSnapshot` used to allocate and
+decode up to 100 000 entries before checking `workerId`, `epoch`, `fenceVersion` and `chunkIndex`,
+and `decodeReport` passed `size` to `ReportGate.accept` before checking its byte budget — with
+Worker detection off, one malformed 30-byte frame could inflate the size metric toward
+`Integer.MAX_VALUE` and let an absent payload drive allocation. Both checks now run before the first
+entry is read. Owner: `WireCodec.decodeHotSnapshot`, `WireCodec.decodeReport`.
+
+## Topology
+
+**Consistent hashing with a 64-bit-mixed key hash and a 64-bit node seed.** Keys are hashed by
+64-bit FNV-1a over the full string avalanched by `Hashes.mix64` and folded to 32 bits via
+`Long.hashCode(Hashes.mix64(key))` (allocation-free, closing `String.hashCode` collision attacks
+such as `"Aa"`/`"BB"` or patterned IDs pinning to one Worker), with 500 virtual nodes per Worker
+(non-positive counts are rejected in the constructor so an empty ring cannot silently route nothing)
+and one Worker per key. The ring is rebuilt from heartbeats; a
+dead Worker's keys re-hash to the survivors with no rebalancing protocol. The build mixes the node
+identity and vnode index directly — no per-vnode String, TreeMap entry or boxed Integer — packs
+`(hash, nodeIdx)` into one `long[]`, sorts once, and keeps the first entry of each equal-hash run
+while splitting into the published `int[]`. The physical-node seed is a 64-bit FNV-1a hash of the
+full ID avalanched by `fmix64`, advanced with a golden-ratio stride; the previous shape used one
+32-bit `String.hashCode` value XORed with `mix32(i)`, so two IDs that collided in the 32-bit
+polynomial hash shared every virtual position and one node was erased by the collision dedup, while
+an ID whose hash equaled `mix32(i)` produced the fixed `mix32(0)` position for every such node. The
+lower node index still wins a residual 32-bit position collision, so the winner is deterministic
+across instances and a node's virtual positions never move when another node joins or leaves: the
+sort is the dedup, with no open-addressing set and no re-salting. The residual is a fixed ≈0.2%
+ordering skew at that position, no correctness impact. The ring position stays 32-bit: it is on the
+routing hot path, where MD5/SHA-256 would cost an order of magnitude more. _Ruled out:_ re-salting a colliding vnode into the next free slot (it made a surviving
+node's positions depend on which other nodes happened to be present, breaking the
+minimal-disruption contract) and dropping the loser after bounded retries (it silently lost
+virtual nodes). _Ruled out:_ Maglev (O(1) lookup, but a rebuild reshuffles more than a ring's
+minimal-disruption guarantee, no equivalent of the `isAlive` probe walk, and the lookup is a
+small part of the reporter's flush path) and Rendezvous/HRW (revisit only if routing CPU or
+distribution ever measurably hurts — zero-state and strictly minimal-disruption if that day
+comes).
+
+**Routing reuses the health-view liveness judgment.** `rebuildIfPossible` reconciles the ring
+against the health view's alive Workers and returns the unchanged published set on a lock-free,
+allocation-free fast path when membership did not move: `matchesAliveWorkers` compares the records
+against the snapshot's own set in one walk, instead of materialising a `HashSet` per call only to
+throw it away after one `equals`. Only a real change takes the rebuild monitor, and the alive set is
+re-read there — never reused from the fast-path probe — so a caller that waited cannot publish or
+return a set sampled before another writer's newer snapshot. `locateNode(key,
+healthView)` samples the monotonic clock once per call and probes each physical node by ID against
+that instant instead of sampling per hop. The reporter starts on the snapshot-only
+`locateNode(key)`: it routes on the ring's current published snapshot and never re-probes liveness
+for the common case. A node dying after the reconcile still receives the batch, and the consumer
+discards it through the incarnation check. If a concurrent rebuild between the admission's
+alive-set capture and routing moves the key to a node whose epoch was not captured, the reporter
+re-runs the admitted-target walk to keep the counts on a captured node; only a key with no
+captured node left is dropped as unroutable. The predicate and health-view overloads remain for
+callers that route against a state they did not just reconcile (the ghost-COOL guard, which
+reconciles the ring from its health view in its lock-free pre-check, immediately before the
+ownership probe). The common fast
+path (the start node is alive) allocates nothing; a walk that starts on a dead node allocates one
+`long[]` bitmap indexed by physical node, so each distinct node is probed at most once regardless
+of cluster size. Owner: `ConsistentHashRing`, `ClusterHealth`, `DefaultKeyReporter`.
+
+**Inspection reconciles before listing when a health view is wired.** `/actuator/hotkeyring` calls
+`rebuildIfPossible` on every read when the endpoint has a health view. The reporter tide is the
+routing rebuild, but an operator asking for topology must not see a Worker that died since the last
+flush; the endpoint is the observability path and owns the refresh that makes its answer current.
+Without a wired view it reports the current published snapshot without rebuilding: an empty
+liveness set would empty a ring the endpoint does not own. Owner: `RingEndpoint`.
+
+**One freshness judgment.** The ring, the health gate and Decision Validity all use
+`!stale && heartbeat < effectiveTimeout` — the configured static window (default 10 s), or the
+per-Worker adaptive estimate once warmed up. Using different judgments would create windows where
+reports route to a new owner while L1 still trusts the old one.
+
+**Graceful degradation triggers only on a failed health gate.** Cluster leases, cluster-gated
+prewarm, and cluster-only `KeepWarm` pause while local TopK-driven `KeepWarm` continues, and the
+reporter keeps accepting counts while its bounded queue applies backpressure. Recovery is automatic
+on the next valid heartbeat and lease. Owner: `ConsistentHashRing`, `HealthView`.
+
+## Heartbeat and health
+
+**Epoch is node-local and file-persisted.** A per-Worker restart counter persisted to
+`zeta.worker.epoch-file` (default `${java.io.tmpdir}/zeta-epoch-<workerId>`), so a restarted
+Worker always has a higher epoch than its previous incarnation. The read-modify-write runs under an
+OS file lock as well as the in-JVM monitor: during a rolling update two Pods briefly share the same
+`hostPath`, and without the lock both read the same previous value and mint the same epoch — after
+which each incarnation's decisions look like the other's and are silently skipped. A lock the
+platform cannot provide, or one this JVM already holds through another channel
+(`OverlappingFileLockException`, e.g. a DevTools reload or a second context), degrades to the
+in-JVM monitor with a WARN: the monitor already serializes this class's own calls. The lock lives
+on a stable sidecar `.lock` file, not on the epoch file: the epoch file is replaced by rename, so a
+lock on its old inode would not serialize a process that opens the new one. Never compare epochs
+across Workers. The file is machine-owned state: exactly one binary `long` (8 bytes), no text, no
+comments, no parser. A file whose size is not exactly 8 bytes reads as absent and is replaced on
+the next start, so a text-format leftover still yields a strictly increasing epoch from
+`max(previous + 1, wall-clock floor)`. The floor is re-sampled after the OS lock, so time spent
+waiting for another incarnation cannot mint an epoch below the clock, and a corrupt
+`Long.MAX_VALUE` saturates instead of wrapping back to the floor. The write-failure fallback floors
+at the value it just tried to write (`max(previous + 1, wall clock)`), so a clock that stepped
+backwards cannot mint an epoch at or below its predecessor when the replacement file cannot be
+written. Owner: `WorkerEpochStore`.
+
+**The failure this closes (torn eight-byte overwrite).** The old write happened at offset zero of
+the existing file and truncated to eight bytes. A crash in the middle could leave the file at
+exactly eight bytes containing a mix of the old and new values, so the size check could not see the
+damage and the next start read a corrupted epoch. The replacement is now a same-directory temporary
+file, forced to disk and renamed over the target, so a crash leaves either the complete old value
+or the complete new one. Owner: `WorkerEpochStore.writeEpoch`.
+
+**The epoch file is not replaceable by a clock.** `System.nanoTime()` resets with the JVM, and
+`TimeSource.monotonicMillis()` is `BOOT_WALL_MS + uptime`, so at the instant the epoch is minted it
+equals the wall clock — and that instant is the only sample: `WorkerIdentity.epoch` is an immutable
+`long` minted once at startup by `WorkerEpochStore.initEpoch`, so a monotonic axis would protect
+elapsed-time arithmetic the epoch never performs.
+Monotone across restarts is not a clock property at all; it is the persisted value. Without the
+file the floor is bare `currentTimeMillis() * 1000` — the default `${java.io.tmpdir}` path is wiped
+with the container, so this is the default posture unless a volume is mounted — and a value already
+broadcast stays high after a clock rollback, a VM snapshot restore or a host that earlier ran ahead,
+so restarting stops being a remedy: every start re-derives the same low value. The App drops the
+lower heartbeat, reports carry the stale epoch and are fenced by `ReportConsumer`, decisions fail
+`isCurrentIncarnation`, and the record ages out of the liveness window — the restarted Worker is
+effectively dead to the cluster. With the file, `max(previous + 1, floor)` makes restart the remedy
+again. _Ruled out:_ a monotonic clock
+(resets per boot, and is anchored to the wall clock at the one instant that matters); comparing
+against "the last epoch" without persisting it (that value lives in the App's `HealthView` and in
+queued report headers, neither readable at boot, and under a shared file it may exceed anything this
+node ever minted); allocating epochs from Redis or etcd (one stateful dependency).
+
+**The heartbeat carries state, not a bare ping.** Each heartbeat message carries the sender's
+`epoch`, so one periodic message serves restart detection and liveness on the same cadence. A
+payload-free ping would need a second topic and a second schedule for a fact the App reads with the
+arrival itself. The loaded rule set's fingerprint stays on the local detection endpoint: no component
+compares hashes across heartbeats, and the endpoint already answers the operator's question next to
+the rules it describes. The producer is a pure message builder; `WorkerScheduling` owns its cadence
+together with every other periodic task, so no producer starts work during bean construction. The
+heartbeat task starts immediately and runs at a fixed rate, and the repair sweep keeps a fixed delay
+because its run time is work the next cadence should not absorb. Owner: `WorkerHeartbeatProducer`,
+`WorkerHeartbeatMessage`, `WorkerAutoConfiguration.WorkerScheduling`.
+
+**A heartbeat is liveness evidence on its own, so there is no readiness flag.** The Worker binds its
+port before any frame can arrive, and the port is the last lifecycle step: a bound endpoint already
+means the drain, the wheels and the ingest handler exist. The removed flag was a start-up grace
+(`ready-grace-ms`) that reported the Worker unavailable for the first seconds of its life, and it
+could not do the job it described. The App's routing predicate dropped a Worker whose heartbeat said
+"not ready", so no report reached it and its HOT set stayed empty — the very condition the flag
+tested to decide when it had warmed up. The window therefore always ran its full length and then
+opened, which is plain added recovery latency after every restart. The first heartbeat a session
+receives now arrives the moment its downlink opens, so a newly scaled or reconnecting App learns the
+Worker's incarnation without waiting for the next ping. Owner: `ClusterHealth`,
+`WorkerHeartbeatProducer`, `GrpcWorkerServer.onSessionOpened`.
+
+**A heartbeat is tenant-scoped at the sender and checked at the receiver.** Under the removed shared
+broker the topic exchange and the `heartbeat.*` binding were global, so every App received every
+Worker's heartbeat and put a foreign Worker into its ring. The stream scopes it structurally: the
+Worker's shared frame channel (`WorkerAutoConfiguration.GrpcWorkerTransportConfiguration.frameSender`)
+broadcasts a heartbeat frame only to the sessions registered under one `app-name`, and a session is
+registered by the `Hello` handshake. The frame still carries the sender's `zeta.app-name` alongside
+the epoch, so a record names its tenant; the heartbeat arm
+(`GrpcAppTransportConfiguration.DownlinkDispatcher`) records it for the health view and the ring. The
+Worker's tenant is validated non-blank at startup (`zeta.app-name`), so every heartbeat it sends
+names one; the frame field stays nullable because the decoder must still accept a peer that declares
+none. Owner: `WorkerHeartbeatProducer`,
+`GrpcAppTransportConfiguration`.
+
+**Health is one third of observed Workers.** Healthy when at least `ceil(observedWorkers/3)`
+are alive, floored at 1. `observedWorkers` is every Worker id ever seen in a heartbeat record:
+records are added on the first heartbeat and replaced on a newer epoch. `HealthView.removeRecord`
+exists for an external caller that has confirmed a Worker dead, but no production path calls it, so
+the denominator never shrinks on its own and a transient blip cannot collapse the threshold.
+`zeta.local.heartbeat.min-alive-workers` overrides it with an absolute count. A single surviving
+Worker is deliberately healthy: report traffic is compressed and batched, so one Worker can serve
+the cluster, and degrading on every partial failure would be worse. The override is folded into
+the one `ClusterHealth` factory behind the shared bean, and every consumer injects that bean
+rather than building a private view: a locally built view would miss heartbeat updates and
+silently disagree with the rest of the process. Owner:
+`ZetaFacadeAutoConfiguration.clusterHealthView`.
+
+**A non-positive heartbeat window is a configuration error, not an always-dead cluster.**
+`ClusterHealth` rejects `heartbeatTimeoutMs <= 0` and a negative health-cache TTL at construction:
+a zero window makes `now - lastHeartbeat < timeout` false for every record, so every Worker is
+declared dead the instant it arrives and the cluster silently degrades forever. The endpoint has no
+synthetic zero-timeout view: without a wired health view it reports the current ring snapshot and
+does not rebuild it, so an empty liveness set can never empty a live ring. Owner: `ClusterHealth`,
+`RingEndpoint`.
+
+**The heartbeat fast path allocates, logs and invalidates nothing.** A same-epoch heartbeat
+mutates the existing record in place, so no record or cache entry is created, and the
+cluster-health cache is invalidated only when the Worker's liveness verdict actually flips.
+
+**An outage-length gap never feeds the adaptive window.** Only an inter-arrival interval shorter
+than the static `heartbeatTimeoutMs` updates the Jacobson/Karels estimate. A longer gap means the
+Worker was already considered dead by the static window; using it as a latency sample would pin the
+adaptive timeout at the ceiling and keep a healthy recovery marked dead (RFC 6298 isolates exactly
+these samples). The static ceiling is passed to the record for the filter, not the tightened
+effective timeout, so ordinary jitter can never exclude a legitimate sample. Owner:
+`ClusterHealth.WorkerHealthRecord.onHeartbeatSample`.
+The cached verdict is one packed `long`: bit 0 is the verdict, bits 1..42 the computation instant as
+an offset from the view's own construction sample, bits 43..63 the invalidation generation.
+Invalidation advances the generation and clears the low bits, so a publish racing it cannot match the
+word it read; the rare invalidation path allocates nothing. The offset, not the sample, is what the
+field holds: a 42-bit absolute instant only fits a wall-clock-anchored axis (2109 for milliseconds
+since the epoch) and a negative sample shifted into the field wraps to a large positive number, so
+`now - computed` became hugely negative, the "younger than the TTL" test succeeded on every call, and
+a stale `healthy` verdict pinned itself until the process restarted. An offset is small on any
+anchor, the age is a subtraction of two non-negative numbers, and a sample that fell behind the anchor
+simply misses the cache; the window becomes ~139 years from construction instead of an absolute era.
+A join or re-join is logged after the record lock is released, while the joined/re-joined decision is
+taken under it, which keeps the report exactly-once under racing heartbeats. Owner: `ClusterHealth`.
+
+**The heartbeat clock sample is taken under the record lock.** Two heartbeats can arrive out of
+scheduler order; sampling `monotonicMillis` before acquiring `recordLock` let the older sample
+win the lock second and move `lastAnyHeartbeatTime` backwards, and a same-epoch record could be
+overwritten with an older `ready`/arrival pair. The sample is therefore the first statement inside
+the monitor, so the record mutation and the global watermark share one ordered instant. Owner:
+`ClusterHealth.onHeartbeat`.
+
+**One field carries the evidence instant, and only that.** A per-Worker record holds the last
+alive-evidence monotonic instant in one volatile `long`; one volatile read in `isAlive` settles
+liveness, and the same instant feeds the adaptive estimator. The field is the timestamp itself rather
+than a packed word, because the word's spare bit only ever held the readiness flag this design
+removed: packing it forced an arithmetic shift on every read and made a negative monotonic instant a
+special case to reason about. Owner: `ClusterHealth.WorkerHealthRecord`.
+
+**Liveness windows adapt per Worker (Jacobson/Karels).** The effective timeout for a Worker is
+the SRTT + RTTVAR estimate over its heartbeat inter-arrival — the Linux `tcp_rtt_estimator`
+RTO shape — clamped into `[adaptive-floor-ms, timeout-ms]`. RTTVAR is stored **4× scaled**
+(`rttVar4xMs`, like the kernel's `mdev_us`), so the estimate adds it once and the `|err|` term
+enters with RFC 6298's β = 1/4; storing it unscaled while also multiplying by 4 in the estimate
+made the window `SRTT + 16·E|err|`, so a few milliseconds of jitter pushed it to the static
+ceiling and the adaptation bought nothing. The static `timeout-ms` demotes from a flat threshold
+to the warm-up window (first 8 samples) and the ceiling; the RTTVAR floor is 4 × 200 ms and the
+shrink branch decays with 1/8 gain (the Eifel refinement) so one fast beat does not deflate the
+window. Only heartbeat arrivals feed the estimator. Net effect: dead-Worker detection tightens
+from the full static window to a few heartbeat intervals while jittery Workers get proportionally
+wider windows instead of flapping. The estimator lives in the record itself; its published word is
+negative during warm-up (a countdown from `-8` to `-1`) and non-negative once the derived timeout
+is trusted, so one volatile read answers both "is it warmed up" and "what is it". Every consumer
+of liveness (ring routing, health gate, incarnation checks) shares the same per-record
+judgment. Owner: `ClusterHealth.WorkerHealthRecord`.
+
+**The Worker's configuration is an auto-configuration, not a scanned `@Configuration`.** It lives
+under the Worker application's scan base package, so a plain `@Configuration` was picked up by
+component scanning before `@EnableAutoConfiguration`'s deferred imports registered the common
+module. Its `@ConditionalOnMissingBean` factories were therefore decided against an incomplete bean
+set — the fallback report converter could win over the common converter, and any future overlapping
+bean would fail with a definition-override error. The class is now an unqualified `@AutoConfiguration`
+(the ordering it once declared against `ZetaAmqpAutoConfiguration` went with that class) and is listed
+in the Worker's `AutoConfiguration.imports`; Spring Boot's
+auto-configuration exclude filter keeps component scanning from registering it. Owner:
+`WorkerAutoConfiguration`, `WorkerApplication`.
+
+**The Worker's identity is explicit, not ambient.** `zeta.worker.node-id` is resolved before
+`INSTANCE_ID` and the auto-generated fallback — a Worker deliberately reads no `zeta.local.*`
+identity — and it names both the Worker's session identity on the stream and the default epoch
+file. Relying on `INSTANCE_ID` alone left the Worker with a random id whenever the deployment did
+not inject it: every restart changed the epoch-file name (so the persisted epoch was lost and Apps
+treated the process as a fresh incarnation). The random fallback still exists for a local run, but
+it logs a WARN naming the two stable sources (`zeta.worker.node-id` and `INSTANCE_ID`). Owner:
+`WorkerProperties.nodeId`, `WorkerAutoConfiguration.workerIdentity`.
+
+**The planes are separated by tag, encoder and thread pool.** Heartbeats travel as heartbeat frames,
+decisions as decision frames, on the same downlink session; each is encoded by its own sender
+(`WorkerHeartbeatProducer` and `WorkerBroadcaster`) and handed to the session through one shared
+`FrameSender`, bounded by frame count, so a frame that finds the bound reached is dropped for that
+session and counted rather than blocking the funnel. Cache-sync frames travel in the session's
+separate sync queue, which also carries the payload-byte bound. Both planes are fire-and-forget — a
+lost beat heals on the next one, a lost decision on the next promotion, reconnect snapshot, lease
+eviction, or Worker restart. A heartbeat must never be blocked by decision traffic or a stalled
+peer: the session drains its control queue ahead of sync, heartbeat emission runs on a dedicated
+single-thread `workerControlScheduler`, and a separate single-thread `workerSweepScheduler` runs the
+periodic sweeps whose walks over the window table and the HOT registry can occupy a thread for tens
+of milliseconds.
+
+**The Worker's senders own the frame they publish.** `WorkerAutoConfiguration` defines the shared
+`FrameSender` (`GrpcWorkerServer::broadcast`) over the stream server, and the broadcaster and the
+heartbeat producer receive it by type; each stamps its own header (node id, epoch, tenant) and
+encodes the frame, so no wrapper class sits between a decision and its bytes. The app-plane nested
+configurations (`ReportPlane`, `SyncPlane`, `DecisionPlane` in `ZetaClusterAutoConfiguration`) are
+disabled whenever `zeta.worker.enabled=true`, so a Worker never builds an unfed `KeyReporter` or a
+context that requires the app-side L1 table. The worker-mode guard is part of every app-plane nested
+configuration, not only the report one: a shared config that leaves sync or the worker listener
+enabled must not fail a Worker's startup with a missing `Cache`/`EntryLifecycle` bean. Owner:
+`WorkerAutoConfiguration`, `ZetaClusterAutoConfiguration`.
+
+**A heartbeat from another tenant is not evidence about this one.** The downlink dispatcher runs a
+heartbeat through the same `AppIsolationFilter` the sync and decision listeners use and records only
+a frame belonging to this tenant; an unstamped heartbeat is foreign for the same reason an
+unlabelled frame is, because it cannot be proven to belong to this tenant, and accepting it let a
+peer that omits the header put itself in the health view. The failure this closes: a Worker
+dedicated to another tenant broadcasts on the same streams, and this App's health view — and
+therefore its ring — counted a Worker that serves none of its keys, so a cluster of one usable
+Worker looked healthy while keys routed to the other. The two gates disagreed before: the frame
+gate rejected an unlabelled sender while the heartbeat arm accepted it, so one unlabelled Worker
+entered the ring and had every decision and sync frame it sent discarded. Owner:
+`GrpcAppTransportConfiguration.DownlinkDispatcher`, `AppIsolationFilter`.
+
+## Reporting
+
+**Startup is a state, not a boolean.** `DefaultKeyReporter` uses `NEW → STARTING → RUNNING` with
+`FAILED` retryable and `STOPPED` terminal. A dispatcher that fails to start is shut down (the
+consumer pool), the state becomes `FAILED` instead of leaving
+`started=true`, and a later `start()` may retry. A stop racing `STARTING` wins: the freshly built
+dispatcher is closed rather than published. This keeps an optional reporter honest — a failed
+leg is visible and recoverable, not a silent drop on every publish.
+
+**The routing epoch is captured with the ring.** One flush reconciles the ring and reads every
+alive node's epoch into the same `Admission`; per-key batches use that captured epoch, never a
+post-routing `epochOf`. A Worker restart therefore drops the whole batch at the receiver's
+incarnation check instead of re-basing pre-restart counts onto the new epoch. The epoch read is
+fused with the liveness+epoch probe (`isCurrentIncarnation`): a Worker that restarted into its
+cold-start window between the alive-set snapshot and the epoch read is omitted, so pre-restart
+counts are not stamped with an incarnation that is not ready to serve. When every alive Worker is
+still in that cold-start window the map is empty, and the flush is censored exactly like a
+no-alive-Worker cycle: it is dropped (and counted in the dead-Worker ledger) instead of routing each
+key through a predicate that can never match. Routing then uses the
+captured epoch map as its liveness predicate: a concurrent ring rebuild may expose a new owner
+without a captured epoch, and the key walks past it to a captured node instead of being dropped as
+unroutable. Owner: `DefaultKeyReporter`.
+
+**One admitted Worker routes without the ring; many prebuild their shards.** A flush used to ask
+the ring for every key (`FNV-1a`, a binary search over 500 virtual nodes, a wrap-around walk), then
+test the answer against the epoch map and look the shard up — three hash-table touches per key, and
+a fourth walk when the fast answer was not admitted. The shard table is now built once per flush
+from the captured epochs, and a key's bucket _is_ the admission answer: one map read of the ring's
+node, with the walk repeated only when that node is not admitted. A flush with exactly one admitted
+Worker skips the ring and the read altogether — every key has the same target, so hashing it only
+to compare the result against a singleton map produced the same batch one probe later. A prebuilt
+bucket that received no keys is skipped before it becomes a batch. The per-shard initial capacity is
+the plain expected key count: the shard is a flat array pair, and sizing it with the `HashMap`
+constructor formula (`entries / 0.75`) allocated a third again as much memory as the entries could
+ever use. Owner: `DefaultKeyReporter.Shards`, `DefaultKeyReporter.enqueueShards`.
+
+**Every timed-out, interrupted or shutdown-withdrawn batch is visible in both ledgers.** The queue
+path counts a timed-out or shutdown-withdrawn batch in `DispatcherStats.dropped`; the path that
+exhausts the shared offer budget while routing the remaining targets must do the same, or the public
+dropped count silently under-reports exactly the stalls the dispatcher exists to expose.
+`recordDropped` is the one increment for a batch the routing layer never offered. An interrupt
+during the offer is a shutdown signal, but the batch is still lost, so `enqueue` advances the same
+ledger before returning. The key-level counters
+(unroutable, no alive Worker, queue-refused) are exposed as `RoutingStats` instead of living only
+in log lines. A publisher call that throws is added to `DispatcherStats.publishFailed` and exposed
+as `reportPublishFailedCount` / `zeta.reporter.publish.failed.total`: before that, a transport outage
+only produced a WARN per batch while the queue still had room, so the stall was invisible to every
+counter until the queue overflowed. Owner: `DefaultKeyReporter.enqueueShards`,
+`DefaultKeyReporter.consumeLoop`, `KeyReporter.DispatcherStats`, `KeyReporter.RoutingStats`.
+
+**The feed loop scores the unrounded projection.** Rounding the projected batch before the
+target ratio loses the whole signal for a small target: 4.6 keys against a target of 5 becomes 5,
+scores exactly `10000 bp`, and the loop stops moving. `scoreBp` therefore consumes the raw
+`rate × interval` double, while the published `batchSize` remains a rounded display value (zero
+for a completely idle window, not a floored one). The floor was also why a target of one could
+never back off: every idle window looked on-target. Owner: `ReportFeedLoop.onFlushCompleted`.
+
+**The bounded queue is the only producer backpressure.** Reports are aggregated by `AccessCounter`
+and published in batches through a bounded dispatch queue; a consumer hands each batch to a
+non-blocking sink, so a peer that stops reading becomes a refused batch counted in `publishFailed`
+rather than a blocked consumer; the queue bound remains the producer's only backpressure. The
+queue's default (1024 batches) covers one 5 s staleness window at ~200 batches/s, and a batch
+older than 5 s is discarded on dequeue: the backlog is bounded in count and in age together, and a
+transient stall is absorbed rather than shed. A full queue blocks the offering thread for at most
+`queue-offer-timeout-ms` **for the whole flush**, not once per routed Worker, and then drops every
+remaining shard. The previous shape paid the timeout per target: on an N-worker ring one tide could
+block for N × 100 ms and delay the local sketch merge behind it, letting the cold table fill and
+drop new keys. The detector merge now runs before the reporter leg for the same reason — a remote
+stall must not become a local-detection stall. A zero timeout is a **mode**, not a spent budget:
+it issues a non-blocking `offer` for every shard and never enters the deadline check, so an empty
+queue accepts immediately instead of dropping the whole flush. Owner: `DefaultKeyReporter.Dispatcher`,
+`DefaultKeyReporter.enqueueShards`, `AccessCounter.onTide`.
+
+**Reports go up as `report` frames; decisions go down as `decision` frames.** `ReportSink` is the only
+egress for App reports, and each Worker receives the batches this instance routed to it on that
+Worker's uplink session. A decision and a heartbeat leave a Worker as encoded frames on the same
+shared channel, and no App-side bean of that type exists, so no injection can take the report egress
+for a decision channel; when both were broker destinations selected by type, a type-only lookup could
+select the decision exchange and leave the report queue with consumers but no ingress. Owner:
+`GrpcReportSink`, `WorkerBroadcaster`, `WorkerHeartbeatProducer`,
+`ZetaClusterAutoConfiguration.ReportPlane`.
+
+**There is no publish watchdog because a publish cannot block.** Every `ReportSink.publish` is a
+non-blocking hand-off: the stream transport refuses a frame when its flow-control window is closed
+instead of waiting, and a custom sink is outside the reporter's contract. The previous per-consumer
+deadline slot armed before and disarmed after each batch, sampled the clock and shared a 100 ms
+timer thread with a lock — overhead on the hot path that could only interrupt a call that never
+waited. A throwing sink is still counted in `publishFailed`; the consumer survives. Owner:
+`DefaultKeyReporter.Dispatcher.processBatch`.
+
+**A consumer survives a throwing health probe.** The incarnation check runs on the consumer thread
+before every publish. The consumer pool is fixed and tasks arrive through `submit`, whose exception
+lands in an unobserved `Future`; a `RuntimeException` from the health view therefore killed the
+thread permanently and silently shrank the report plane. The probe is now inside a guard that
+counts the batch as dropped, logs once per failed batch, and continues the loop. Queue capacity,
+consumer count and the offer budget are validated in the constructor so a zero-sized pool or a
+negative budget fails bean creation instead of `start()`.
+
+**Dropping is the designed outcome.** A dropped batch is lost: `WaveCounter` swaps its table per
+tide, so the next tide carries new counts, not the dropped ones — a sustained drop biases every
+key's measured rate down by the drop ratio. That is accepted because the queue absorbs the
+transient case, and a permanent stall would lose the reports anyway. Nothing retries a dropped
+batch, and no publisher confirm is requested. Owner: `DefaultKeyReporter`.
+
+**Flush cadence is tuned by a feed loop in rate space.** The reporter's base interval is a
+`damon_feed_loop_next_input` port, but its plant input and its observable are different units: the
+input is the flush interval, the observable the arrival rate `batch / measured window`. The loop
+projects that rate onto its own input and scores the projection against
+`report-interval-target-batch` in basis points (`10000` = on target). Scoring the raw batch instead
+makes `shadow` wind up — a shadow loop never applies its input, so every window is measured at the
+configured interval while the loop believes the cadence is its own, and the integral diverges. In
+`on` the measured window _is_ the input, so the projection collapses back to the observed batch:
+one law, both modes. The rate is a first-order low-pass in wall-clock time (`τ = 250 ms`,
+`α = 1 − e^(−Δt/τ)`), weighted by the time since the last accepted sample, so a short window earns
+proportionally less weight and a long gap ages the old estimate out instead of averaging across
+scales. An empty tide _is_ sampled, at rate zero: the flush happened and nothing arrived. Only
+cycles censored by the delivery path (no alive Worker) are withheld.
+
+**The step is the plant's exact inverse.** `next = last × goal / score`: a 1.9× batch asks for
+1/1.9 of the input and a 20× batch for 1/20, with no proportional-to-floor cliff. A `±500 bp`
+deadband holds the input through Poisson jitter; outside it the input moves at least 1 ms, so
+integer-millisecond truncation cannot stall the loop; one step is rate limited to `[0.5x, 2x]`; and
+the result is clamped into `[report-interval-min-ms, report-interval-max-ms]`. The floor is a
+parameter because the kernel's `10000` is a microsecond value — taken literally it would be a
+10-second floor for millisecond intervals. Censored cycles (no alive Worker) never
+feed the loop: traffic existed but never reached routing. An empty snapshot is not censored — zero
+is the measurement. _Ruled out:_ treating empty snapshots as censored. With SHADOW's fixed window
+every accepted sample is at least `1/W0`, so the smoothed rate can never fall below one key per
+window; SHADOW then pins at `targetBatch × W0` and ON never backs off from the high-traffic
+cadence. The upstream `WaveCounter` delivers the empty window (and only `destroy` suppresses a
+final empty batch).
+
+**The feed loop owns the cadence in apply mode.** The first `adjustDeliverIntervalMs` call disables
+the pacer's backlog-pressure compression for good: a controller that scores a rate onto its own
+input needs the window it measures to be the input it applied, and two controllers cannot own one
+actuator. The empty-tide ladder stays (an idle cycle still stretches to 2× the tuned base).
+`shadow` keeps the pacer, so the default deployment behaviour is unchanged, and ownership never
+reverts — the tuner is configured once at startup through `KeyReporter.setCadenceAdjuster(LongConsumer)`
+(primitive-specialized directly on `KeyReporter`, with no separate `CadenceTunable` interface or boxed
+`Long`). _Ruled out:_ letting `TidePacer` and the tuner both move the base — the measured window would
+stop being the applied input, which is exactly the open-loop error the rate-space design removes;
+scoring raw batch sizes in `shadow` (winds up); keeping the kernel's proportional-to-floor step
+(sawtooth). Owner: `ReportFeedLoop`, `KeyReporter.setCadenceAdjuster`.
+
+**Cadence quantizes the detection window.** `addCountAtSlice` places a whole reported batch in the slice
+of its arrival and `ReportMessage` has no span, so the Worker cannot spread a batch across the
+interval it accumulated over. A 1 s window at an 800 ms cadence holds one or two batches — the
+second can carry up to 800 ms of extra traffic, ~1.6× a steady one-second count — while the 50 ms
+default holds ~20 and tracks closely. The window sum is a count-per-window estimate, not a
+count-per-second measurement: when a threshold must mean counts per second, keep
+`report-interval-max-ms` well below `zeta.worker.detection.window.duration`. Owner:
+`SlidingWindowDetector`, `ReportFeedLoop`.
+
+**The 100–800 ms operating point.** The example keeps every non-empty cycle inside the default 1 s
+Worker window while the loop trades cadence for batch size:
+
+```yaml
+zeta:
+  local:
+    report-interval-ms: 200 # seed; keep it inside [min, max]
+    report-interval-min-ms: 100
+    report-interval-max-ms: 800 # idle worst case: 2 × 800 = 1600 ms, under 2× the 1 s window
+    report-interval-target-batch: 512
+    report-interval-tuning: on
+```
+
+`report-interval-ms` is the fixed base in `off`, the base the loop observes but does not move in
+`shadow`, and the starting point in `on`. `min-ms` bounds the message overhead of dense traffic,
+`max-ms` the first-report lag (doubled after an idle cycle), and `target-batch` is the projected
+batch the loop converges to. The 800 ms ceiling still admits two batches in a 1 s window — the
+overcount described above — so a threshold that must mean counts per second should keep `max-ms`
+well below the window rather than merely at it.
+
+**Reports are fenced by the target Worker's incarnation.** `ReportMessage.targetEpoch` captures
+the target's epoch when the batch is routed, and `ReportConsumer` drops any report whose epoch
+differs from its own (including `HealthView.UNKNOWN_EPOCH`). The App's bounded dispatcher outlives a
+restart, so replaying pre-restart windows into a fresh
+detector would confirm HOT from old traffic. The batch is stamped at routing time, not publish
+time — otherwise a batch already in the dispatcher would be re-based onto the new incarnation.
+The epoch is node-local and monotone at boot (`max(previous + 1, wall clock)`), so a restarted
+Worker always has a strictly newer value. _Ruled out:_ purging the report queue at startup (it missed
+batches already held by the App dispatcher and raced the listener container — both gone with the
+broker); wall-clock staleness
+as the primary defence (cross-host skew, which is why the existing filter defaults off); relying on
+the queue TTL alone (bounds the window but does not prevent a replay).
+
+**Logs are plain SLF4J, split by category.** A per-operation failure — a failed send, a loader
+exception, a batch that failed to apply — logs at WARN/ERROR on every occurrence, with the
+throwable attached. A designed degradation or a load rejection — an executor refusing a batch, a
+per-key queue full, a ring probe exhausting its cycle, an epoch-fenced drop, a malformed wire
+body — logs at DEBUG, because the cumulative counter (or meter) is the operational signal and a
+per-message line under a systemic condition is a log flood rather than diagnosis. No call site
+throttles.
+
+Owner: `KeyReporter`, `ReportFeedLoop`, `GrpcReportSink`,
+`ReportConsumer`.
+
+**Reporting is opt-in.** `zeta.report.enabled` defaults to `false`: the report plane, its hash ring
+and the reporter's queue are created only when a deployment asks for them. The failure this closes:
+a starter that opened outbound streams and sent batches on every default import surprised a
+deployment that wanted the local layer only — and with no Worker to receive the reports, every tide
+was routed and dropped. Owner: `ZetaClusterAutoConfiguration.ReportPlane`.
+
+**A report frame is bounded by bytes, not only by entries.** `ReportMessage.MAX_FRAME_BYTES` caps
+the encoded frame (128 KiB, inside the default 256 KiB HTTP/2 window), and `enqueueShards` cuts a
+shard at that budget as well as at `MAX_ENTRIES`. The entry cap bounds nothing about the payload:
+100 000 keys of ~100 bytes are ~10 MB, which `GrpcTransport.send` refuses outright. The failure
+this closes: one long-keyed shard became a frame over the peer's inbound limit, the transport
+dropped the whole frame silently, and every key in it lost its window — with only one WARN per
+process to say so. Owner: `ReportMessage`, `DefaultKeyReporter.frameSize`. The budget check itself had to be **before**
+adding an entry's bytes and had to include the frame header (tag, app name, fixed 24-byte head and
+size varint): the old loop appended the oversized key first and only then broke, so 500 normal keys
+were packed behind one oversized key and the whole frame was rejected — 500 innocent keys lost their
+window because of one. A single entry's worst case is `3 * chars + 14` (5-byte length prefix plus a
+9-byte positive varlong), not `+13`. Owner: `DefaultKeyReporter.frameSize`,
+`DefaultKeyReporter.encodedEntryBytes`.

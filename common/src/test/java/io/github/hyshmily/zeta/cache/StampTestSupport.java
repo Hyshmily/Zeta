@@ -109,12 +109,10 @@ final class StampTestSupport implements AutoCloseable {
       Consumer<Object> commit = inv.getArgument(3);
       return answer(supplier.get(), commit);
     });
-    when(singleFlight.loadIsolated(anyString(), any(), any())).thenAnswer(inv -> {
+    when(singleFlight.loadIsolated(anyString(), any())).thenAnswer(inv -> {
       @SuppressWarnings("unchecked")
       Supplier<Object> supplier = inv.getArgument(1);
-      @SuppressWarnings("unchecked")
-      Consumer<Object> commit = inv.getArgument(2);
-      return answer(supplier.get(), commit);
+      return LoaderOutcome.ofNullable(supplier.get());
     });
     when(singleFlight.loadBatch(any(), any(), anyBoolean(), any())).thenAnswer(inv -> {
       Iterable<String> keys = inv.getArgument(0);

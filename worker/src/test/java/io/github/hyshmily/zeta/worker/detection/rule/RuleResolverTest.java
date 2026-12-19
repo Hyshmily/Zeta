@@ -161,7 +161,7 @@ class RuleResolverTest {
     RuleSet exactAwareRules = RuleSet.of(List.of(exact), defaults);
     RuleResolver exactAware = new RuleResolver(exactAwareRules, 4, metrics);
 
-    assertThat(exactAware.snapshot().minHotCount())
+    assertThat(exactAware.minHotCount())
       .as("the floor only covers the rules the scan resolves")
       .isEqualTo(100L);
     assertThat(exactAwareRules.minPromotableCount())
@@ -188,8 +188,8 @@ class RuleResolverTest {
       .as("both prefixes match, the longer one governs")
       .isSameAs(vip);
     assertThat(resolver.resolveIfEligible("users:basic:1", 5).rule()).isSameAs(users);
-    assertThat(resolver.snapshot().resolveRule("users:vip:1")).isSameAs(vip);
-    assertThat(resolver.snapshot().resolveRule("users:basic:1")).isSameAs(users);
+    assertThat(resolver.resolveRule("users:vip:1")).isSameAs(vip);
+    assertThat(resolver.resolveRule("users:basic:1")).isSameAs(users);
   }
 
   @Test
@@ -226,7 +226,7 @@ class RuleResolverTest {
     RuleResolver resolver = new RuleResolver(RuleSet.of(List.of(prefix, longer), defaults), 4, metrics);
 
     assertThat(resolver.resolveIfEligible("users:vip:1", 5).rule()).isSameAs(prefix);
-    assertThat(resolver.snapshot().resolveRule("users:vip:1")).isSameAs(prefix);
+    assertThat(resolver.resolveRule("users:vip:1")).isSameAs(prefix);
   }
 
   /** Two prefixes that share a head stay disjoint: a prefix is text, so it ends where its separator ends. */

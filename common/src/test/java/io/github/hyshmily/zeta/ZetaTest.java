@@ -677,7 +677,7 @@ class ZetaTest {
 
   @Test
   void zetaCacheStats_computesRequestCountAndRatesIncludingZeroRequests() {
-    ZetaCacheStats empty = new ZetaCacheStats(0L, 0L, 0.9d, 1L, 0L);
+    ZetaCacheStats empty = new ZetaCacheStats(0L, 0L, 1L, 0L);
     assertThat(empty.requestCount()).isZero();
     assertThat(empty.hitRate()).isZero();
     assertThat(empty.missRate()).isZero();

@@ -22,7 +22,6 @@ import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 import org.springframework.core.convert.TypeDescriptor;
 import org.springframework.expression.EvaluationContext;
-import org.springframework.expression.Expression;
 import org.springframework.expression.spel.SpelNode;
 import org.springframework.expression.spel.ast.*;
 import org.springframework.expression.spel.standard.SpelExpression;
@@ -67,7 +66,7 @@ public final class CompiledExpression {
 
   private final byte flags;
   private final @Nullable String raw;
-  private final @Nullable Expression expression;
+  private final @Nullable SpelExpression expression;
 
   /** The read-only context of the owning resolver, used when a phase passes none. */
   private final @Nullable EvaluationContext emptyContext;
@@ -82,7 +81,7 @@ public final class CompiledExpression {
   private CompiledExpression(
     int flags,
     @Nullable String raw,
-    @Nullable Expression expression,
+    @Nullable SpelExpression expression,
     @Nullable EvaluationContext emptyContext,
     @Nullable DirectPredicate directPredicate
   ) {
@@ -121,28 +120,17 @@ public final class CompiledExpression {
       return ABSENT;
     }
 
-    Expression expression = parse(text, role, method, parser);
-    if (expression instanceof SpelExpression spel) {
-      SpelNode root = spel.getAST();
-      AstInspector inspector = new AstInspector(text, role, method, resultAllowed, bindings);
-      inspector.inspect(root, false, false);
-      inspector.validate();
-      int flags = inspector.flags();
-      DirectPredicate predicate =
-        !guard || (flags & (REFERENCES_RESULT | REFERENCES_ROOT)) != 0
-          ? null
-          : extractPredicate(root, method, true, bindings);
-      return new CompiledExpression(flags, text, expression, emptyContext, predicate);
-    }
-
-    // Non-SpelExpression fallback: conservatively assume invocation context is required.
-    return new CompiledExpression(
-      REFERENCES_ROOT | REFERENCES_INVOCATION_CONTEXT,
-      text,
-      expression,
-      emptyContext,
-      null
-    );
+    SpelExpression expression = parse(text, role, method, parser);
+    SpelNode root = expression.getAST();
+    AstInspector inspector = new AstInspector(text, role, method, resultAllowed, bindings);
+    inspector.inspect(root, false, false);
+    inspector.validate();
+    int flags = inspector.flags();
+    DirectPredicate predicate =
+      !guard || (flags & (REFERENCES_RESULT | REFERENCES_ROOT)) != 0
+        ? null
+        : extractPredicate(root, method, true, bindings);
+    return new CompiledExpression(flags, text, expression, emptyContext, predicate);
   }
 
   /**
@@ -251,7 +239,8 @@ public final class CompiledExpression {
   public int directArgumentSlot(Method method, ParameterBindings bindings) {
     // A reserved name resolves to the bound root or result, never to a parameter of the same name,
     // so it must never take the direct-slot path: that path reads the argument before the body runs.
-    if (referencesResult() || referencesRoot() || !(expression instanceof SpelExpression spel)) {
+    SpelExpression spel = this.expression;
+    if (spel == null || referencesResult() || referencesRoot()) {
       return -1;
     }
     return spel.getAST() instanceof VariableReference ref ? nonVarargsSlot(method, bindings, variableName(ref)) : -1;
@@ -265,7 +254,8 @@ public final class CompiledExpression {
    * key evaluation skips SpEL context allocation and AST interpretation.
    */
   public @Nullable PrefixedSlot prefixedArgumentSlot(Method method, ParameterBindings bindings) {
-    if (referencesResult() || referencesRoot() || !(expression instanceof SpelExpression spel)) {
+    SpelExpression spel = this.expression;
+    if (spel == null || referencesResult() || referencesRoot()) {
       return null;
     }
     SpelNode root = spel.getAST();
@@ -300,7 +290,7 @@ public final class CompiledExpression {
    * @return the evaluated value, or {@code null} if absent or the expression evaluates to {@code null}
    */
   public @Nullable Object getValue(@Nullable EvaluationContext context) {
-    Expression expr = this.expression;
+    SpelExpression expr = this.expression;
     return expr == null ? null : expr.getValue(resolveContext(context));
   }
 
@@ -312,7 +302,7 @@ public final class CompiledExpression {
    * @return {@code true} if the guarded operation may proceed
    */
   public boolean evalAdmission(@Nullable EvaluationContext context) {
-    Expression expr = this.expression;
+    SpelExpression expr = this.expression;
     return expr == null || evaluatesTrue(expr, context);
   }
 
@@ -337,7 +327,7 @@ public final class CompiledExpression {
    * @return {@code true} if the guard vetoes the operation
    */
   public boolean evalVeto(@Nullable EvaluationContext context) {
-    Expression expr = this.expression;
+    SpelExpression expr = this.expression;
     return expr != null && evaluatesTrue(expr, context);
   }
 
@@ -357,7 +347,7 @@ public final class CompiledExpression {
   /**
    * Evaluates a non-null expression as a boolean condition.
    */
-  private boolean evaluatesTrue(Expression expression, @Nullable EvaluationContext context) {
+  private boolean evaluatesTrue(SpelExpression expression, @Nullable EvaluationContext context) {
     EvaluationContext ctx = resolveContext(context);
     Object value = expression.getValue(ctx);
     if (value instanceof Boolean bool) {
@@ -380,9 +370,9 @@ public final class CompiledExpression {
   /**
    * Parses raw SpEL text and wraps parser failures in a descriptive {@link IllegalStateException}.
    */
-  private static Expression parse(String text, String role, Method method, SpelExpressionParser parser) {
+  private static SpelExpression parse(String text, String role, Method method, SpelExpressionParser parser) {
     try {
-      return parser.parseExpression(text);
+      return parser.parseRaw(text);
     } catch (RuntimeException e) {
       throw new IllegalStateException(role + " '" + text + "' cannot be parsed for " + method, e);
     }

@@ -116,11 +116,12 @@ public class ZetaSchedulingConfiguration {
       scheduleGuarded("cleanHotKeys", this::cleanHotKeys, HOT_KEY_DECAY_INTERVAL_SECONDS);
       scheduleGuarded("drainExpelled", this::drainExpelled, EXPEL_DRAIN_INTERVAL_SECONDS);
     }
-    if (l1Cache != null || heatDirectory != null || keepWarm != null) {
+    if (l1Cache != null || heatDirectory != null || workerListener != null || keepWarm != null) {
       // One 5 s maintenance tick owns every bounded structure that cannot reclaim itself: L1's
-      // expired entries, the lease table's dead-incarnation leases and expired COOL tombstones, and
-      // the renewal scheduler's exhausted placeholders. Splitting them into separate ticks would
-      // wake the same pooled thread several times per interval for a handful of reads each.
+      // expired entries, the lease table's dead-incarnation leases and expired COOL tombstones,
+      // half-received snapshot assemblies, and the renewal scheduler's exhausted placeholders.
+      // Splitting them into separate ticks would wake the same pooled thread several times per
+      // interval for a handful of reads each.
       scheduleGuarded("cleanUpMaintenance", this::maintain, L1_CLEANUP_INTERVAL_SECONDS);
     }
   }

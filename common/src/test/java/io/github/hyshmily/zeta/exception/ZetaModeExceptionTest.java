@@ -11,8 +11,8 @@ class ZetaModeExceptionTest {
     ZetaModeException ex = new ZetaModeException("get", "Worker-only mode", "App-mode cache");
 
     assertThat(ex.getMessage()).contains("get").contains("Worker-only mode").contains("App-mode cache");
-    assertThat(ex.getOperation()).isEqualTo("get");
-    assertThat(ex.getCurrentMode()).isEqualTo("Worker-only mode");
-    assertThat(ex.getRequiredMode()).isEqualTo("App-mode cache");
+    assertThat(ex.operation()).isEqualTo("get");
+    assertThat(ex.currentMode()).isEqualTo("Worker-only mode");
+    assertThat(ex.requiredMode()).isEqualTo("App-mode cache");
   }
 }

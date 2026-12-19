@@ -156,15 +156,13 @@ class SingleFlightOutcomeTest {
   }
 
   @Test
-  void loadIsolated_runsInlineAndCommitsWithoutPublishingAFlight() {
+  void loadIsolated_runsInlineWithoutPublishingAFlight() {
     TestSingleFlight sf = directFlight();
-    AtomicInteger commits = new AtomicInteger();
 
-    LoaderOutcome<String> outcome = sf.loadIsolated("k", () -> "v", value -> commits.incrementAndGet());
+    LoaderOutcome<String> outcome = sf.loadIsolated("k", () -> "v");
 
     assertThat(outcome.status()).isEqualTo(LoadStatus.LOADED);
     assertThat(outcome.value()).isEqualTo("v");
-    assertThat(commits).hasValue(1);
     assertThat(sf.estimatedInFlightSize()).isZero();
   }
 
@@ -174,13 +172,9 @@ class SingleFlightOutcomeTest {
     when(openBreaker.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_REJECTED);
     TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, Runnable::run, registryOf(openBreaker));
 
-    LoaderOutcome<String> outcome = sf.loadIsolated(
-      "k",
-      () -> {
-        throw new AssertionError("reader must not run under an open breaker");
-      },
-      value -> {}
-    );
+    LoaderOutcome<String> outcome = sf.loadIsolated("k", () -> {
+      throw new AssertionError("reader must not run under an open breaker");
+    });
 
     assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
   }

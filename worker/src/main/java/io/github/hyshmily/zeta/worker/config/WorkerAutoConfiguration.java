@@ -599,7 +599,7 @@ public class WorkerAutoConfiguration {
     // INSTANCE_ID would otherwise enter the health view differently from the decision node.
     String workerId = nodeIdentity.instanceId().trim();
     String epochFile = properties.getEpochFile();
-    Path epochPath = epochFile == null || epochFile.isBlank() ? null : Path.of(epochFile);
+    Path epochPath = epochFile == null || epochFile.isBlank() ? null : Path.of(epochFile.trim());
     return new WorkerIdentity(workerId, WorkerEpochStore.initEpoch(workerId, epochPath));
   }
 
@@ -625,7 +625,7 @@ public class WorkerAutoConfiguration {
      * @param rules         the rule resolver
      * @param window        the effective window geometry
      * @param registry      the HOT set
-     * @param cooling       the cool-down scheduler
+     * @param wheels        the cool-down timer wheels
      * @param detector      the window table
      * @param redactKeys    {@code zeta.monitor.redact-keys}: render the queried key as a token
      * @return a new {@link HotKeyEndpoint}
@@ -636,11 +636,11 @@ public class WorkerAutoConfiguration {
       RuleResolver rules,
       WindowGeometry window,
       HotKeyRegistry registry,
-      CoolingScheduler cooling,
+      CoolingWheels wheels,
       SlidingWindowDetector detector,
       @Value("${zeta.monitor.redact-keys:false}") boolean redactKeys
     ) {
-      return new HotKeyEndpoint(rules, window, registry, cooling, detector, KeyRedactor.of(!redactKeys));
+      return new HotKeyEndpoint(rules, window, registry, wheels, detector, KeyRedactor.of(!redactKeys));
     }
   }
 

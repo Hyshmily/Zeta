@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.Map;
+import java.util.function.LongConsumer;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -97,6 +98,14 @@ public interface KeyReporter {
    */
   @Nullable
   ReportFeedLoop feedLoop();
+
+  /**
+   * Bind the sink the feed-loop tuner applies its computed interval to. Reporters without a
+   * cadence tuner ignore this call.
+   *
+   * @param adjuster the interval sink in milliseconds, or {@code null} to stop tuning
+   */
+  default void setCadenceAdjuster(@Nullable LongConsumer adjuster) {}
 
   /**
    * A point-in-time read of the dispatcher's counters.

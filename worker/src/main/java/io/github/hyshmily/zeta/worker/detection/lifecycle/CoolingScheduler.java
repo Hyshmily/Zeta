@@ -226,9 +226,4 @@ public class CoolingScheduler implements SmartLifecycle {
       }
     }
   }
-
-  /** @return checks currently linked in the cooling wheels */
-  public int scheduled() {
-    return wheels.scheduledCount();
-  }
 }

@@ -381,7 +381,7 @@ public class SlidingWindowDetector {
     this.sliceShift = Long.bitCount(timeMillisPerSlice) == 1 ? Long.numberOfTrailingZeros(timeMillisPerSlice) : -1;
     this.lengthMask = (geometry.alignedSlices() << 1) - 1;
     this.singleHitGate = absorbSingleHits ? new Gate(this.windowSize, maxTrackedKeys) : null;
-    this.reclaimer = new SamplingReclaimer<>("detector", windows, EVICTION_SAMPLE, maxTrackedKeys);
+    this.reclaimer = new SamplingReclaimer<>(windows, EVICTION_SAMPLE, maxTrackedKeys);
   }
 
   /**
