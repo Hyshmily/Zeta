@@ -7,6 +7,9 @@ Public Java facade API, configuration surface, locking, executors, periodic sche
 ## Contents
 
 - [API surface](#api-surface)
+  - [Core verbs, warming and probes](#core-verbs-warming-and-probes)
+  - [Options, SPIs and admission](#options-spis-and-admission)
+  - [Identity, boundaries and public types](#identity-boundaries-and-public-types)
 - [Configuration surface](#configuration-surface)
 - [Locking](#locking)
 - [Executors](#executors)
@@ -16,6 +19,8 @@ Public Java facade API, configuration surface, locking, executors, periodic sche
 - [Class layout](#class-layout)
 
 ## API surface
+
+### Core verbs, warming and probes
 
 **Four data verbs, two quiet probes, one cache-only request read, one raw escape hatch.**
 
@@ -183,6 +188,8 @@ recency queue and the hit counter, so a dashboard polling `peekEntry` would keep
 skew the eviction policy it is inspecting — and `recordStats`-based tests would have counted those
 probes as real hits. Owner: `HotKeyCache.residentEntry`.
 
+### Options, SPIs and admission
+
 **Named factories replace sentinels at the call site.** `Long.MAX_VALUE` for a permanent entry, `-1`
 for a disabled soft window, and a chained pair of copy setters for "both lifetimes" are all
 engine vocabulary that leaked into application code. `permanentHardTtl()`, `withTtl(hard, soft)`,
@@ -229,8 +236,8 @@ One-off configuration is a `GetPolicy` constant.
 eviction introspection, bulk scans and diagnostics. A raw write skips version allocation,
 broadcast, admission and the decision stamp; the caller owns every guarantee it skips. One of
 those guarantees the caller cannot uphold alone: a raw removal cannot forget the SingleFlight
-dedup entry (the engine wires the forget into every mutation site — design decisions: dedup
-lifecycle), so `unsafe().forgetDedup(keys)` hands them the same tool. That is the shape of any
+dedup entry (the engine wires the forget into every mutation site — see [Dedup
+lifecycle](sync-and-versioning.md#dedup-lifecycle)), so `unsafe().forgetDedup(keys)` hands them the same tool. That is the shape of any
 future addition to the view: a contract-preserving companion, never a new capability.
 
 **`stats()` is the one aggregate the raw table cannot provide** (request-level hit/miss).
@@ -240,8 +247,7 @@ Everything else is a raw-table call.
 `List<Item>` — the same `(key, count)` record `TopK#list()`/`listTopN()` produce — instead of a
 parallel facade record. `Item` is already part of the public `TopK` contract and of the actuator
 response, so a duplicate shape hid nothing and cost a per-call mapping plus a second type to keep in
-step. `listTopN` builds a detached list, so the snapshot belongs to the caller. _Ruled out:_ a
-facade-local view record per observation surface; with one shape the copy is pure overhead.
+step. `listTopN` builds a detached list, so the snapshot belongs to the caller.
 
 **Admission governs the L1 store, not the read.** `CacheLoader.isCacheable(K, V)` is consulted
 wherever the engine is about to store a value it obtained on the loader's behalf: the read path
@@ -257,10 +263,7 @@ no-op precisely because the predicate is required to be side-effect free. Every 
 the call through `admitsValue`/`admitsBatchValue`, which is what makes a throwing predicate a refusal
 everywhere: the single-key renewal passed a raw `loader::isCacheable` and let the exception escape
 onto the keep-warm thread, where its own batch form and every sibling path had already converted it
-to a declined value. _Ruled out:_ splitting the SPI into a local loader (with admission) and a cluster loader (without).
-Admission is not a data-source property, so the split would codify the bypass instead of closing it;
-and both planes must read one loader because a second data source would let a peer write land with a
-value the read path would never have produced, breaking version comparison.
+to a declined value.
 
 **Worker-only mode fails fast.** Data-plane methods throw `ZetaModeException` (exposing
 record-style `operation()`, `currentMode()`, and `requiredMode()` accessors); `isCacheAvailable()`
@@ -316,6 +319,8 @@ context; a policy that forgot `context.skip()` left a covered message without it
 callback, and one that called `context.value` twice could double-apply a value. Owner:
 `HotKeyHandler`, `HotKeyListener`, `HotKeyContext`, `SyncPolicy`, `SyncContext`, `EntryView`,
 `SyncEvent`.
+
+### Identity, boundaries and public types
 
 **Deployment identity is an instance value, not a JVM-global override.** `NodeIdentity` is a
 record Bean resolved per application context; the sync origin header, the worker dedup key and the
@@ -392,7 +397,7 @@ action on an absent key could neither observe nor prevent a renewal armed for a 
 
 **A key is compared as written, because nothing rewrites it.** There is no namespace to decode:
 `HotKeyContext` sees the caller's key, a `SyncEvent` names the key or prefix a peer sent, and the
-circuit-breaker shard is the longest matching pattern's literal (see _Load protection_). A policy
+circuit-breaker shard is the longest matching pattern's literal (see [Load protection](cache-engine.md#load-protection)). A policy
 that branches on a family writes `key.startsWith("users:")` — the same text the read stored. The
 shipped shape exposed `logicalNamespaceOf` (`users` for `5:users[J:42]`) precisely because the
 physical key carried a length segment and a body marker, and `HotKeyContext.namespace()`,
@@ -861,9 +866,7 @@ read, `isCancelled()` is a bit test, and `cancel()` needs no monitor: the cancel
 interrupt request publish together. The compensating cancel in `scheduleLink` reads the same code,
 so a `cancel(true)` that raced a freshly queued link is never downgraded. `gapNanos` is positive
 for a phase-anchored rate and negative for a completion-relative delay, which removes the separate
-`rateMode` boolean; `scheduleNext` uses the sign to choose the formula. _Ruled out:_ a separate
-atomic or lock for the cancel pair — three booleans plus a monitor was more state and more
-acquisition for a transition that happens once per chain.
+`rateMode` boolean; `scheduleNext` uses the sign to choose the formula.
 
 **Shutdown terminates every chain, immediately.** A chain waits for its next run as an ordinary
 one-shot delayed task, which the JDK keeps queued at `shutdown()` (it only cancels true periodic
@@ -1022,9 +1025,7 @@ also stays an interface to keep `EntryDraft` off `ZetaProperties`). By contrast,
 methods (retaining `@ConditionalOnMissingBean` replaceability and test subclassing): keeping
 single-implementation interfaces duplicated every signature and Javadoc, and their `default` methods
 were load-bearing traps (`SingleFlight.loadAsync` blocked the caller and batch `load` degenerated into
-a serial loop). A helper with one call site is a private method, not a file. _Ruled out:_ folding the
-manager into the ring (`RingManager` absorbed by `ConsistentHashRing` 2026-10) and the SRE adaptive
-limiter (`SreRateLimiter`, 2026-10).
+a serial loop). A helper with one call site is a private method, not a file.
 
 **The inbound-plane configuration is one abstract field base.** `ConsumerProperties` carries what
 both listener planes share — enablement, the start-jitter bound, the ordered dispatcher's pending
@@ -1038,9 +1039,9 @@ give the App two places to configure one bound. Owner: `ConsumerProperties`,
 documented in the README as caller-replaceable: the interface's default methods are the standard
 actions (run the framework's admit/settle pipeline, prewarm on HOT and do nothing on COOL), and a
 `SyncContext` and the default `HotKeyContext` are the framework-owned write paths; the
-policy/handler is the published seam. The same applies to `SingleFlight`, `CacheLoader`, `TopK`,
-`SyncHook`, `HotKeyListener` and the message records — each has a real second implementation (test
-doubles, benchmark stubs or caller-supplied loaders).
+policy/handler is the published seam. The same applies to `CacheLoader`, `BatchCacheLoader`, `TopK`,
+`SyncHook`, and `HotKeyListener` — each has a real second implementation (test doubles, benchmark
+stubs, or caller-supplied loaders).
 
 **Small helpers live with their only caller.** The TTL-jitter arithmetic lives in `TtlPolicy`; a
 helper with one call site is a method with a name, not a file.
@@ -1059,34 +1060,4 @@ its caller applied. Owner: `ProxySupport`, `PlanResolver.PlanTable.of`,
 frame encoding/decoding and bounds checks, while `AppIsolationFilter` in `transport/` owns the
 shared foreign-app predicate, drop counter, and DEBUG log line used by both `CacheSyncListener` and
 `WorkerListener`. Keeping tenant isolation in one helper prevents the two listeners' foreign-app
-checks from diverging.
-
-**Admission stamps, not thread-local probes.** `circuitbreaker` binds a HALF_OPEN probe
-reservation to the returned stamp; the caller settles exactly one of success/failure/abandoned
-with it. This keeps batch loads (one thread, many keys) and nested cache calls from consuming
-each other's probe quota. Probe credit is asymmetric and applied per episode — a failed recovery
-episode multiplies the next quota by 0.8 (floor 0.25), a recovered one earns 1.1 up to 1.0 — so a
-source whose episodes keep failing converges to single-probe episodes while a healthy one climbs
-back to the full budget.
-
-**Invalidation tombstones are bounded and versioned.** `EntryLifecycle` records the highest
-invalidation version per key for a bounded retention (10k keys / 10 minutes by default,
-`zeta.local.cache.tombstone-*`) plus a table-wide clear watermark. A fill at or below either is
-dropped, closing the window where an absent entry lets a read-miss resurrect a value an
-`INVALIDATE` just removed. The per-key boundary is inclusive, not strictly newer: even though
-`MonotonicStampClock` embeds a 10-bit `nodeId` above the 12-bit sequence, two nodes under a 10-bit
-node-id collision can still mint an equal stamp in the same millisecond, and an `INVALIDATE` at the
-same version outranks a value write (`SyncType.priority()`), so a delayed same-version write after an
-`INVALIDATE` must never re-install the removed value. The defaults outlive any realistic in-flight
-read by orders of magnitude; the knobs exist so a mass-invalidation workload can trade guard window
-for guard memory instead of letting the size cap start evicting recent tombstones.
-
-**The ring is rebuilt, never patched.** `ConsistentHashRing` publishes a fresh `(hashes, nodes)` snapshot
-through one `AtomicReference`; readers binary-search it and walk at most one full cycle looking
-for a live node. A live-set change rebuilds; an unchanged set republishes nothing. The hash is the
-pinned 64-bit FNV-1a mix folded to 32 bits (`Long.hashCode(Hashes.mix64(key))`) — changing it
-reshuffles every key.
-
-Owner: `circuitbreaker`, `EntryLifecycle`, `HealthView`, `ConsistentHashRing`,
-`ReportFeedLoop`, `TtlPolicy`, `AppIsolationFilter`, `WireCodec`.
-
+checks from diverging. Owner: `WireCodec`, `AppIsolationFilter`.

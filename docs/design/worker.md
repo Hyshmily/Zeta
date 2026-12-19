@@ -8,8 +8,13 @@ Worker ingest pipeline, sliding-window hot-key detection, cool-down timer wheel,
 
 - [Worker pipeline](#worker-pipeline)
 - [Worker detection (standalone server)](#worker-detection-standalone-server)
+  - [Rule evaluation and caching](#rule-evaluation-and-caching)
+  - [Sliding window and slot packing](#sliding-window-and-slot-packing)
 - [Worker cooling](#worker-cooling)
 - [Decision delivery](#decision-delivery)
+  - [Lanes, snapshots and diff checks](#lanes-snapshots-and-diff-checks)
+  - [Funnel, version allocation and wire truth](#funnel-version-allocation-and-wire-truth)
+  - [Yielding, backpressure and shutdown](#yielding-backpressure-and-shutdown)
 
 ## Worker pipeline
 
@@ -260,6 +265,8 @@ deadline, so the teardown wait is one second rather than one second per wheel. O
 
 ## Worker detection (standalone server)
 
+### Rule evaluation and caching
+
 **The detector aggregates a sliding window, not a fixed-window counter.** A fixed-window counter
 resets on each boundary, so a burst that straddles two windows is split between them and can stay
 below a threshold in both halves even though it is one continuous hot episode.
@@ -398,7 +405,6 @@ an `Arrays.fill` of the whole 1 MiB block under the slot lock, while a key first
 window lost its bit, was absorbed a second time, and started its window one access short. Owner:
 `SlidingWindowDetector.Gate.block`.
 
-
 **An already-hot report bypasses the tracked-key cap.** The cool-down window is the only evidence that
 a key is still being served, so a key that already holds a registry seat is recorded even while a cold
 flood keeps the window table at `max-tracked-keys`; only a promotion candidate pays the admission
@@ -422,7 +428,6 @@ instance, so an empty YAML block cannot replace a group with `null`. The one nul
 property (`detection.rules`) is checked explicitly by `DetectionSettings.Validator.validate` so a
 null list joins the collected startup violations instead of throwing a bare `NullPointerException`
 that hides the rest. Owner: `WorkerProperties`, `DetectionSettings.Validator.validate`.
-
 
 **The per-rule totals are `LongAdder`s on `RuleBinding`; Micrometer meters are `FunctionCounter`s over them.**
 `RuleResolver.resolveIfEligible` records one match for every report that clears a rule's threshold,
@@ -487,6 +492,8 @@ for mask-and-sentinel decoding on those readers. The hot-path win comes from ret
 thresholds are final-field reads, not resolver lookups — and from scanning only non-`EXACT` rules.
 Owner: `HotKeyRule`, `RuleBinding`, `HotKeyRegistry`.
 
+### Sliding window and slot packing
+
 **A resident window advances through one slot CAS, not the CHM bin lock.** A slice crossing writes
 only the absolute slice number, so re-entering the map would rehash the key and take the bin lock
 once per slice for an entry that is already present. `KeyWindow.lastSlice` is a `volatile long`
@@ -519,7 +526,7 @@ what a cold-key flood is — every one of those first touches paid two objects, 
 monitor for a mapping only it was going to touch. `putIfAbsent` plus `replace` keeps the atomicity
 that matters (exactly one window is installed, and the losers refund their seat) and removes the
 nesting; the only cost is that two admissions racing the same brand-new key may both allocate a
-ring, and the loser's is dropped immediately. Owner: `SlidingWindowDetector.publishOrGetExisting`.
+ring, and the loser's is dropped immediately. Owner: `SlidingWindowDetector.admitAndRecord`.
 
 **A fresh window is published with its first count already in its slot.** `KeyWindow` takes the
 ring slot and the initial count in its constructor and writes the packed word before
@@ -547,7 +554,7 @@ all 12,451 fresh window installs skipped the post-publication CAS and the ring w
 same-slice add reads
 `lastSlice` once for the gate and once for the sum instead of three times, because the
 CAS-advance path returns the slice it just wrote. Owner:
-`SlidingWindowDetector.KeyWindow`, `SlidingWindowDetector.publishOrGetExisting`.
+`SlidingWindowDetector.KeyWindow`, `SlidingWindowDetector.admitAndRecord`.
 
 **A slice number of zero is a real coordinate.** The window is created with
 `lastSlice = now / sliceMs`, so zero — a test clock or a negative `nanoTime` origin — is a previous
@@ -598,12 +605,6 @@ slices, so its window sum ran low and a hot key could stay unpromoted or be cool
 doubled ring already guarantees a live slot is not reused inside the `windowSize + 1` summation
 range. A parallel tag array would need two independent
 updates, so the packed word is the smaller and the atomic shape. Owner: `SlidingWindowDetector`.
-
-_Ruled out:_ zeroing the slots a rotation leaves behind under the entry monitor. It wrote up to
-`windowSize` slots on a slow-path add and still could not distinguish a writer that stalled across
-the clear from a current write; the later write survived and was read as traffic two rotations
-later. The packed absolute-slice tag makes the write self-identifying instead. Owner:
-`SlidingWindowDetector`.
 
 **The window slots use opaque access outside the atomic add.** A slice is an independent
 statistical counter: the summation needs per-slot atomicity and coherence, not a happens-before
@@ -714,12 +715,7 @@ values without another level. Each level's `occupied` word is conservative in th
 a bit is set only when a deadline lands in that slot and cleared by the cascade that scans it, and a
 node that leaves early only leaves a stale bit behind. `advance` therefore skips a level whose word
 is zero — the cascade could only clear bits that are already clear — instead of walking up to
-`buckets.length` empty sentinels on every idle wake-up.
-_Ruled out:_ the relative-duration rule (the coarsest level whose
-span covers the remaining delay). It mixes a duration test with an absolute tick index, so a
-deadline 4095 ms out could land in the 64 ms level's current slot; the wheel then woke one
-level-tick later only to cascade it, and `nextDelay` needed `peekAhead` because a coarser level
-could hold an earlier deadline. Owner: `TimerWheel`.
+`buckets.length` empty sentinels on every idle wake-up. Owner: `TimerWheel`.
 
 **The wheel adds no per-seat object and no deadline field.** The node is the `HE`: two
 references and one `int` link state, with `nextCheckAt` reused as the timer's variable time and the
@@ -870,8 +866,6 @@ by the re-link immediately afterwards. Owner: `TimerWheel`, `CoolingScheduler`.
 
 **The startup projection warns at 200,000 cool-down checks per second per wheel.** A wheel insert and fire is O(1) and allocation-free; the per-check cost is the registry evaluation plus the wheel link. At 200k checks/s one wheel still spends only a few percent of a core, so crossing the projection means the deployment is an order of magnitude beyond the design point, not that the wheel is full. `DetectionSettings.warn` divides `max-active-hot-keys` by the LOW_QPS check interval to project checks/s and compares it with `200_000 × coolingThreads`; the warning names `detection.cooling.threads` as the remedy. Without the warning, a configuration that projects millions of checks/s silently saturates the wheel owners' cores, delays cool-downs, and lets hot keys outlive their window until the App's hard TTL. Owner: `DetectionSettings.warn`.
 
-_Ruled out:_ storing the `TimerWheel` reference on `HE` (growing every seat by eight bytes to save one array mask) or adding a `forced` flag to `evaluate`: `CoolingScheduler` passes its own wheel through the package-private `evaluate(HE, TimerWheel)` overload while external callers and `promote`/`abort`/`repair` resolve the wheel from the spread hash. Owner: `HotKeyRegistry`, `CoolingWheels`, `CoolingScheduler`.
-
 **A due check fires on its millisecond, and the removed machinery is the reason to use the wheel.**
 A scratch benchmark (JDK 26, Epsilon GC, 10k/100k hot keys re-armed every second, 1 ms simulated
 clock; the production `TimerWheel` linked against the worker classes) measured ~50 ns per
@@ -891,6 +885,8 @@ terminated context is permanently stopped and the finished threads are not retai
 the process. Owner: `CoolingScheduler.shutdown`.
 
 ## Decision delivery
+
+### Lanes, snapshots and diff checks
 
 **Each lane is a strict single-consumer queue with one look-ahead slot.** Only the drain thread
 removes items, and it removes each one exactly once: `poll` takes the head into the lane's own slot,
@@ -1019,6 +1015,8 @@ Owner: `HotSnapshot`, `HotSnapshotPublisher`, `DecisionDispatcher.submitSnapshot
 `WorkerListener.SnapshotAssembly`, `WorkerListener.maintain`, `KeyDispatcher.forEachActiveKey`,
 `HeatDirectory.absentLeases`, `HeatDirectory.grant`, `HeatDirectory.revokeAbsent`.
 
+### Funnel, version allocation and wire truth
+
 **One funnel.** `WorkerBroadcaster` is the only writer to the decision plane; the detection
 pipeline and the cool-down scheduler submit through `DecisionDispatcher`, whose single drain thread
 publishes through it. That is why the decision counters live there — emitted and dropped alike: the
@@ -1130,7 +1128,6 @@ then reads `queued.get(head.key)` to confirm the newest pending decision is stil
 `latest.version > head.version`. Owner: `DecisionDispatcher.hasNewerHotPending`,
 `DecisionDispatcher.offer`.
 
-
 **A decision no session accepted is counted, not called sent — and it still spends the budget.** The
 Worker's frame channel returns the number of sessions that accepted the frame.
 `WorkerBroadcaster.emit` turns a zero count into `Delivery.UNDELIVERED`, increments
@@ -1224,15 +1221,6 @@ same-type debounce, and each extra COOL consumes one cool token and one fan-out 
 is added; the accepted record is three `long`s (`sentAtMs`, `updatedAtMs`, `version`) plus one `int`
 flag word (40 bytes with compressed oops) and the cold tombstone entries disappear.
 
-_Ruled out:_ keeping a real `COLD` record and suppressing the next COOL (the pure wire-truth variant).
-It is race-free once only the drain thread writes it, but a real `COLD` record only proves the
-Worker's last sent decision was a COOL; the App can have promoted locally after that, and a HOT that
-never reached `emit` cannot prove otherwise. Suppressing the next COOL would leave that App's lease
-active indefinitely (until a reconnect snapshot, lease-table eviction, or Worker restart) with no
-later decision to correct it. If local promotion is ever removed or made observable on the wire, the
-cold suppression can return; until then, the version watermark and the 100 ms debounce are the only
-safe suppressions. Owner: `WorkerBroadcaster.AcceptedDecision`, `WorkerBroadcaster.decide`.
-
 **A queued HOT never suppresses a COOL.** Suppressing the demotion on the evidence of a HOT that is
 merely queued was a split-brain bug: the HOT can still expire, fail its publish or be discarded at
 shutdown, and then the Worker has released the seat while every App keeps the key's lease active
@@ -1261,6 +1249,8 @@ the leaked seat was permanent. The abort is identity-guarded, so the exception p
 path cannot release the same seat twice. The drain's own terminal-drop rollbacks are unchanged;
 only the synchronous branch belongs to the component that accepts or refuses the offer. Owner:
 `DecisionDispatcher.submit(HE)`, `DetectionPipeline.onReport`.
+
+### Yielding, backpressure and shutdown
 
 **A superseded COOL yields one round to its newer HOT.** The drain normally sends COOL before HOT,
 because a mass-heat wave must not delay the demotions that free seats. A COOL that is already
@@ -1410,16 +1400,6 @@ was just written. `WorkerBroadcasterTest#aCoolFloodCannotEvictASilentHotRecord` 
 the default order of magnitude: 100 silent HOT records all keep their watermark while 50 000 COOL
 records flow through a 1 000-entry ledger. Owner: `WorkerBroadcaster.AcceptedStore`.
 
-_Ruled out:_ `Caffeine` with `maximumSize` plus a state-dependent `Expiry`. It states the same
-retention, but its eviction order belongs to W-TinyLFU: the policy sees lookups and a frequency
-sketch, not the `hotRetained` bit or a remaining lifetime, so under pressure it prefers recently
-touched COOL records over a silent HOT one — exactly the reversal above. It also brought a second
-clock (its own `Ticker` over `System.nanoTime()`, unrelated to `TimeSource`) and, for a map only the
-drain thread ever touches, a `ConcurrentHashMap` with a read/write buffer, a frequency sketch sized to
-the cap and an expiry wheel with its own maintenance lock. Two `LinkedHashMap`s under the same
-single-threaded contract express the policy exactly, and the retention becomes what it is — a tier —
-instead of an interval a policy may override. Owner: `WorkerBroadcaster`.
-
 **The failure this closes (wasted replay after a long hot episode).** An accepted record used to be
 retained for a flat `2 * max-decision-age-ms` whatever its wire state. A key could stay hot for 65 s;
 its record expired; a stale HOT or an old COOL then found an empty record and was re-sent. The App's
@@ -1505,7 +1485,6 @@ whole hot set, in 48 KiB chunks, into a peer that is already going away, and it 
 busy until the join timeout while real decisions waited behind it. Owner:
 `DecisionDispatcher.drainRound`, `DecisionDispatcher.backoff`, `DecisionDispatcher.drainRemaining`.
 
-
 **The wait bound uses saturating arithmetic.** An expiry of `Long.MAX_VALUE` (the unbounded sentinel)
 minus a negative monotonic sample overflows to a negative remainder; clamping that with
 `max(0, diff)` turns an effectively infinite wait into zero, and a token-starved lane then calls
@@ -1570,4 +1549,3 @@ replaces. The App-side `ReportSink` and `SyncSink` stay interfaces: they carry r
 rotation and failover, and they gate the single-node and cluster bean graphs. Owner:
 `WorkerBroadcaster`, `WorkerHeartbeatProducer`,
 `WorkerAutoConfiguration.GrpcWorkerTransportConfiguration`.
-

@@ -9,6 +9,9 @@ Hybrid logical stamps, version comparison, cross-instance sync messages, dedupli
 - [Version stamps](#version-stamps)
 - [Version comparison](#version-comparison)
 - [Sync messages](#sync-messages)
+  - [Wire types, priority and clear semantics](#wire-types-priority-and-clear-semantics)
+  - [Peer refresh, isolation and error handling](#peer-refresh-isolation-and-error-handling)
+  - [Sync policy API and event model](#sync-policy-api-and-event-model)
 - [Dedup lifecycle](#dedup-lifecycle)
 - [Buffering and ordering](#buffering-and-ordering)
 
@@ -27,9 +30,6 @@ compares numerically and decodes with `StampClock.timestampOf`. Message trace ID
 but order nothing, so they are minted from the cached `TimeSource` wall clock instead of the stamp
 clock: a send never pays a CAS against the shared data-version clock and never burns a sequence of the
 4096/ms window, which would compound the cross-node ratchet documented below.
-_Ruled out:_ keeping a second Snowflake generator solely to mint message trace IDs — it duplicated
-the same layout, epoch and node resolution behind a separate bean and a second lock-backed
-allocation path, for a value that orders nothing.
 
 **The nodeId-above-sequence layout is kept despite the cross-node window cost.** With the node id
 above the sequence, a lower-id node that observes a higher-id peer's same-millisecond stamp
@@ -67,11 +67,6 @@ context-scoped identity without any JVM-global static override. The process-wide
 exposure-only — no stamp or trace ID embeds it.
 Owners: `NodeIdentity`, `CacheSyncPublisher`, `CacheSyncListener`.
 
-_Ruled out:_ allocating node ids by registering with the Worker cluster at startup. It couples
-App initialization to the Worker plane and leaves the id ambiguous when an App starts during a
-Worker partition; a configured id (or a unique instance id) is local, visible in the startup log,
-and has no availability dependency.
-
 **A node-id collision is healed by the observer, and the heal is written into both the holder and
 the clock.** `CacheSyncListener` keeps a 1024-bit bitmap of observed peer node ids (read lock-free
 on the steady path, setting a bit only on first sighting). When a decoded frame's `originNodeId`
@@ -85,35 +80,12 @@ the wrong place to read the id from on the stamp path and `StampClock` alone is 
 read it from for session/origin identity, which is why both are written and why the choice lives in
 one place. Owners: `CacheSyncListener`, `NodeIdentity`, `MonotonicStampClock`.
 
-_Ruled out:_ ordering the pair by instance id so exactly one side moves. It assumes both sides
-publish: a read-only instance never sends a frame, so its peer can never observe the collision and
-can never learn that it was the side required to yield, while the reader keeps minting stamps that
-collide with the writer's within the same millisecond — skipped by the equal-version guard for the
-life of the process, with no TTL to rescue it because every new write re-collides. An
-unconditional heal on the observing side always converges in one frame: two instances healing in
-the same instant draw independent free ids, and a residual collision is observable on the next
-frame and heals again.
-
 _Known boundary:_ the 10-bit birthday bound makes a colliding pair the normal state above ~38
 instances (50% chance of one pair at 38), and widening the field is not the fix: the threshold
 scales as √N, so two extra node bits move it to 54 and cost half the 4096/ms sequence window. The
 heal is also not free — it costs one frame of divergence plus a WARN, and it dies with the process,
 so a fleet that restarts often re-heals the same pair on every boot. The answer is a unique id per
 instance (`zeta.local.node-id`), which removes the collision instead of compensating for it.
-
-_Ruled out:_ persisting a healed id to disk (`zeta.local.state-dir`, one
-`node-id-<crc32 of the instance id>` record read by `NodeIdentity.resolve` and written by
-`reassignNodeId`), so a restart resumed the healed id instead of re-deriving the colliding one. It
-traded a bounded, self-closing window for hidden host-local state, and every cost landed on the
-deployment rather than on the collision: the id stopped being a function of the configuration, so
-two replicas started from identical settings could hold different ids and support could no longer
-name the node behind a stamp from the configuration alone; the write ran inside the heal lock on the
-decode thread, so a home directory on NFS put a blocking filesystem call in front of every
-subsequent frame; and a persisted heal silenced the very signal (`nodeIdCollisions`, the startup
-WARN) that a static id conflict is still configured. The window it closed is the one an active peer
-closes by itself within a frame — a peer that is down is not minting conflicting stamps — while
-above the birthday bound, where re-heals actually recur, the prescribed answer is a pinned
-`node-id`. The mechanism never shipped, so no compatibility path survives it.
 
 **The clock merges observed stamps, within a forward-drift bound — and reports acceptance.**
 `observe(stamp)` raises a local floor to the highest accepted stamp and returns whether the stamp
@@ -145,10 +117,7 @@ left), and the node's monotonicity invariant holds end to end. The skew gauge sa
 refused outlier for a bounded retention window (60 s): a single corrupt future stamp must be
 visible to the operator without pinning the gauge at a multi-year lead long after the peer stopped
 sending. The previous all-time maximum made one bad message a permanent alert; accepted stamps
-still feed the gauge through the local floor. _Ruled out:_ merging without a bound — one peer
-with a clock hours ahead raised every node's floor, and every local write stayed numerically
-below it until physical time caught up. _Ruled out:_ persisting the refused version next to an
-unraised floor — that combination is the write-blindness above.
+still feed the gauge through the local floor.
 
 **Batched allocation reserves one contiguous block.** `StampClock.nextStamps(count)` reserves
 `[base, base + count − 1]` with a single CAS and returns the base. No concurrent allocation —
@@ -189,20 +158,6 @@ negative or multi-decade durations whenever the monotonic axis differed from the
 `TtlPolicy`, `EntryDraft.SYSTEM`, `ZetaAutoConfiguration.remainingHardTtlNanos`, `EntryView`,
 `EntryLifecycle.evictIfExpired`.
 
-_Ruled out:_ minting deadlines from the cached wall clock (`TimeSource.currentTimeMillis()`, the
-shape this replaced). It made every TTL a function of the machine's clock adjustments: a forward
-step larger than the elapsed real time plus the 5 s tolerance is slewed at twice real time, so
-while the slew runs a declared 10-minute TTL elapses in as little as 5 minutes of real time — and
-`remainingHardTtlNanos` fed that slewed remaining time to Caffeine, whose own ticker counts
-`nanoTime`, so the scheduled eviction and the entry's declared lifetime disagreed on top of it. The
-failure is invisible to tests and to a healthy JVM, because both axes are anchored to the same
-instant at JVM start and diverge only when the wall clock is adjusted — exactly the production
-condition the axis choice exists for. The one property wall-clock deadlines do have, comparability
-across nodes and restarts, is a property no Zeta entry needs. Two regression tests pin each half:
-`TimeJumpTest#ttlDeadline_shouldBeMintedOnTheMonotonicAxis` (a deadline minted under a wall offset
-still lands on the monotonic window) and `TimeJumpTest#wallJumpAfterTheBuild_shouldNotExpireAStoredEntry`
-(a step after the entry exists cannot expire it).
-
 **The cached wall clock is monotonic and bounded.** `TimeSource` refreshes the wall clock on a 5 ms
 daemon tick. A backward step never moves the cached value (a stamp window stays non-negative), and a
 forward leap larger than the elapsed real time plus a 5 s tolerance is refused and slewed at twice
@@ -226,8 +181,7 @@ instead of resurrecting the running sign. Both `publishRunning()` and the ticker
 published value to at least `1`, so a synthetic negative offset cannot flip the sign, publish the
 stopped encoding, and make the ticker exit on its next iteration. The test offset adjusts a running
 cached value by the delta and leaves a stopped floor raw, which keeps the existing time-jump tests
-exact. _Ruled out:_ a separate `running` flag — it made every read pay a second volatile load and
-let the flag and the cached value describe different instants. `publishRunning()` and
+exact. `publishRunning()` and
 `publishStopped()` publish through a `compareAndExchange` loop that only ever moves the raw floor
 forward: they used to take the class monitor and do a plain read-then-write, so a start/stop or
 backoff recovery could overwrite a larger value a concurrent ticker or fallback had just CAS-ed in,
@@ -268,7 +222,6 @@ a missing header must never be read as "version 0" and applied over real data.
 transition inside `HotKeyRegistry`'s per-key lock, not at send time, so version order is transition
 order and a failed send still burns a version (the sequence has holes). It is never compared with
 `dataVersion`.
-
 
 **The stopped-state clock shares one slew budget.** `TimeSource` measures the fallback advance from
 a single monotonic anchor (`lastFallbackNanos`) and caps it at twice the elapsed time; a successful
@@ -359,6 +312,8 @@ and revokes the lease.
 Owner: `VersionGuard`, `HeatDirectory`.
 
 ## Sync messages
+
+### Wire types, priority and clear semantics
 
 **A clear run sweeps only on the watermark it actually advanced.** `SyncContext.applyClearRun`
 records the table watermark and each prefix watermark and keeps the ones that advanced; events
@@ -476,6 +431,8 @@ stamp applies) because a removal at the same version outranks a value by
 `SyncType.priority()`, and a sweep must remove an entry stamped exactly at the clear. A version-less
 resident (`dataVersion == 0`) still accepts any stamp on both paths. Owner:
 `SyncContext.staleReason`, `writePeerValue`, `VersionGuard.shouldSkipValueWrite`.
+
+### Peer refresh, isolation and error handling
 
 **A peer REFRESH load leaves the ordering threads.** `SyncContext` submits the blocking
 reload to a dedicated refresh executor and keeps INVALIDATE and the clear family on the
@@ -694,6 +651,8 @@ bytes left over after the declared entries — as a `null` decode or an exceptio
 turns into a dropped frame. Recovering entry by entry is not worth a partially understood tombstone
 set: a dropped batch is re-covered by the next write, periodic broadcast or hard TTL. Owner:
 `WireCodec.decodeSync`.
+
+### Sync policy API and event model
 
 **The sync vocabulary is split by plane.** `SyncType` published `INVALIDATE_BATCH` — a frame the
 decoder unpacks before any policy runs, so no policy could ever observe it — along with
@@ -978,7 +937,7 @@ landed during the I/O, so `staleAgainstInvalidation` and `VersionGuard.shouldSki
 pass and the old value returns for a full TTL. One stamp taken after election and immediately
 before the source call is the only shape that is both efficient and safe: the tombstones, the
 prefix watermarks and the entry version all compare per key, and a read fill carries no wire block
-that needs contiguous versions. Owner: `HotKeyCache.stampedBatchReader`.
+that needs contiguous versions. Owner: `HotKeyCache.stampedBatch`.
 
 **Liveness is unconditional; the probe is gated.** Every flight's table removal and exceptional
 completion is covered by at least one unconditional path — close's per-flight trigger,
@@ -1016,14 +975,6 @@ calling `breaker.onAbandoned` directly. The failure this closes: a batch with K 
 stack-traced exceptions and repeated the batch sweep per key, and an election that threw after a
 concurrent path had already settled the candidate released a `HALF_OPEN` probe slot a second time.
 Owner: `SingleFlight.close`, `SingleFlight.elect`.
-
-**Ruled out: admitting a whole batch on its first key's shard.** The breaker prefix exists to
-separate failure domains, and one admission for a mixed batch breaks it in both directions: a
-healthy family queued behind a sick one trips with it, and a sick family's keys queued behind
-a healthy one bypass an open breaker and keep hitting the failing source. It also spends one
-`HALF_OPEN` probe on a batch that belongs to neither domain. Grouping by
-`CircuitBreakerRegistry.shardOf` costs a grouping map only when the batch actually spans shards.
-Owner: `SingleFlight.loadBatch`, `CircuitBreakerRegistry.forEachShard`.
 
 ## Buffering and ordering
 
@@ -1292,7 +1243,7 @@ so a cycle submission allocates neither a closure nor a wrapper. `close()` reset
 counter with the map that held the queued weight; an in-flight `run` therefore skips its `finally`
 subtraction when `closed` is set. The check and the subtraction are not atomic, so a settlement can
 still race the reset; that value is unobservable because no admission reads the counter after close
-(see _Ruled out_). Owner: `KeyDispatcher.KeyWorker`, `run`, `close`.
+(see [Ruled Out](ruled-out.md#sync-versioning-and-ordering)). Owner: `KeyDispatcher.KeyWorker`, `run`, `close`.
 
 **Per-key FIFO with batched consumption.** `KeyDispatcher` runs up to
 `maxTasksPerCycle` same-key tasks per submission and yields a busy key so other keys progress.
@@ -1317,4 +1268,3 @@ flag.
 `compute` only stores the already-loaded value. A loader or transport call inside `compute` would
 hold a per-bin lock across network latency and serialize every key hashing to that bin. This is
 why the read path takes its stamp before the load and commits afterwards.
-

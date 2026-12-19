@@ -14,6 +14,8 @@ Caffeine L1 table mechanics, entry layout, TTL/expiry model, read/write/invalida
 - [Write path](#write-path)
 - [Invalidation](#invalidation)
 - [Load protection](#load-protection)
+  - [Reload guard and SingleFlight integration](#reload-guard-and-singleflight-integration)
+  - [CircuitBreaker state machine and window](#circuitbreaker-state-machine-and-window)
 
 ## Cache table
 
@@ -35,7 +37,7 @@ failed startup because no decoder could turn the text back into `#id`. And the e
 key identities for one business fact: a `cache.get("1")` and an
 `@ZetaCached(namespace = "users") get(1L)` addressed different entries, so an invalidation written
 against one form silently missed the other until its TTL. A flat key has one identity and one
-spelling, which is the property every plane in this document now shares.
+spelling, which is the property every plane in Zeta shares.
 
 **What it costs.** The separator that used to be structural becomes a naming convention:
 `clearPrefix("user")` sweeps `users:1` **and** `user_auth:1`, because `"user"` is a prefix of both,
@@ -44,8 +46,8 @@ boundary must write one (`users:`). Type separation is gone as well: `Long 42` a
 produce the same `"42"` and therefore one entry, where the envelope's type tag used to keep them
 apart. And the annotation layer loses its implicit default key: with no namespace to keep two
 methods apart, an omitted `key` would make `find(Long id)` and `find(String id)` collide and serve
-one method's value to the other as a `ClassCastException`, so `key` is mandatory (see _Annotation
-attributes_). What it does not change is the table: it stays single — one size bound, one sweep, one
+one method's value to the other as a `ClassCastException`, so `key` is mandatory (see [Annotation
+attributes](annotations-and-warming.md#annotation-attributes)). What it does not change is the table: it stays single — one size bound, one sweep, one
 `INVALIDATE_ALL` — so `zeta.local.cache.max-size` bounds the union. `clearAll(options)` is a
 table flush; the engine's scoped clear (`HotKeyCache.clearPrefix`, reachable from
 `Zeta.clearPrefix` and from an `INVALIDATE_PREFIX` received on the sync plane) sweeps one prefix and
@@ -135,11 +137,6 @@ watermark table records nothing and the publisher drops the broadcast, so it is 
 no anti-resurrection guarantee; a blank one is recorded locally but dropped by every peer's wire
 validation, leaving the two planes disagreeing about whether a clear happened.
 Owner: `DefaultZeta.clearPrefix`, `HotKeyCache.clearPrefix`.
-
-Ruled out: a table-wide flush for a prefix clear. It is wrong for the same reason prefixes exist —
-clearing `users:` would evict every `orders:` entry and, worse, advance a watermark that blocks
-their fills. The single-table argument only ever justified one _storage_ structure, not one eviction
-scope.
 
 Boundary: `HotKeyCache.table()`, `HotKeyCache.clearPrefix`, `KeyPattern.parse`,
 `EntryLifecycle.recordPrefixClear`.
@@ -292,7 +289,7 @@ plain arithmetic now shares the rule instead of re-deriving it. Owner: `EntryDra
 **A TTL must be representable before it reaches L1.** The packed entry stores a hard/soft duration
 as a unit bit plus a 31-bit magnitude, so the largest finite duration is `2^31 - 1` seconds
 (about 68 years). A value above that but below `Long.MAX_VALUE` is rejected at the option, annotation
-and draft boundaries through `CacheEntry.requireDeclaredTtl` / `requireEncodableTtl`; otherwise the
+and draft boundaries through `CacheEntry.requireResolvedHardTtl` / `requireEncodableTtl`; otherwise the
 failure surfaced inside an L1 `compute` or a transaction's after-commit hook, after the business side
 effect had already run. The annotation planner folds a constant TTL at bean creation and rejects the
 out-of-range value there; a dynamic expression on `@ZetaPut` that evaluates out of range throws with
@@ -346,10 +343,11 @@ from that contract (`TtlDeclaration.resolve(TtlContract)`) before falling back t
 without that inheritance, declaring `hardTtl = "2m"` alone on a read dropped the pattern's
 configured soft window to the global default. Keep-warm re-arms the resident's own stored durations.
 A pattern that declares no TTL inherits the nearest wider prefix's declared contract at freeze, and
-any pattern whose TTL came from no declaration (`FrozenEntry.ttlDeclared == false`) resolves live
-against `zeta.local.hard-ttl-ms` / `soft-ttl-ms` instead of pinning the startup global default in
-`FrozenSnapshot`, so runtime updates to global TTLs apply to unmatched keys and loader-only patterns
-alike. Owner: `TtlContract`, `TtlDeclaration`, `KeyPolicyRegistry`, `ZetaWarmConfigurer`. The shipped
+any undeclared tier (`!FrozenEntry.hardDeclared` or `!FrozenEntry.softDeclared`) resolves live
+against `zeta.local.hard-ttl-ms` / `soft-ttl-ms` independently instead of pinning the startup global
+default in `FrozenSnapshot`, so runtime updates to global TTLs apply to unmatched keys, loader-only
+patterns, and partially declared patterns alike. Owner: `TtlContract`, `TtlDeclaration`,
+`KeyPolicyRegistry`, `ZetaWarmConfigurer`. The shipped
 shape published the contract from an annotation's `namespace` at plan time
 (`NamespacePolicyRegistry.registerAnnotatedNamespace`) and carried a `dynamicTtl` refusal flag for
 SpEL TTLs; moving ownership to the pattern table removes that second contract and gives every
@@ -800,8 +798,8 @@ therefore holds the newer stamp and this refresh's apply is skipped instead of r
 the value it was asked to renew.
 
 **A refused write neither lands, nor broadcasts, nor retires dedup.** The write apply runs behind
-`writeRefused` — the tombstone barrier plus the expiry-aware resident guard (design decisions:
-version comparison) — and the peer `INVALIDATE` (or `INVALIDATE_BATCH`) fires only when
+`writeRefused` — the tombstone barrier plus the expiry-aware resident guard (see [Version
+comparison](sync-and-versioning.md#version-comparison)) — and the peer `INVALIDATE` (or `INVALIDATE_BATCH`) fires only when
 `EntryMutations.apply` reports a changed post-image. A refused write (a strictly newer resident, a
 tombstone from an INVALIDATE/CLEAR that landed between the stamp allocation and the compute, or a
 resident already carrying the same stamp) would otherwise emit a redundant invalidation for a write
@@ -888,7 +886,7 @@ broadcast path through a second spelling of the same boolean. Owner: `DefaultZet
 bump-first order) and packs `[key, version]` pairs into `INVALIDATE_BATCH` messages of at most
 1000 entries. Receivers decompose into per-key tasks on the ordered dispatcher, so a batch entry
 still orders against that key's peer `REFRESH`. The per-chunk versions are reserved as **one
-contiguous clock block before any drop** (design decisions: version stamps), so a single write
+contiguous clock block before any drop** (see [Version stamps](sync-and-versioning.md#version-stamps)), so a single write
 racing the batch is superseded by it or supersedes it as a whole — the per-key guard never sees a
 half-interleaved order.
 
@@ -909,15 +907,22 @@ per-key `invalidate` inside the sweep would only drop flights created by reads t
 the clear — forcing a duplicate load for every key the sweep touches. Owner: `HotKeyCache.doClear`,
 `SyncContext.applyClearBatch`, `SingleFlight`.
 
-**The watermark guards every write path.** The per-key tombstones and the clear watermark live in
-`EntryLifecycle`, and peer applies, load fills, background refreshes, Worker preloads and the
-write-through apply (`putThrough` / `refresh` → `entryForWrite`) all consult the same
-`staleAgainstInvalidation` check. Without it a slow read that started before the
-invalidation finds L1 absent (nothing to version-guard against) and re-populates the value the
-removal just dropped. The write-through apply is the path exposed by construction — it allocates
+**The watermark guards every write path, with bounded versioned tombstones.** `EntryLifecycle` records
+the highest invalidation version per key for a bounded retention (10k keys / 10 minutes by default,
+`zeta.local.cache.tombstone-*`) plus the table-wide and prefix clear watermarks. Peer applies, load
+fills, background refreshes, Worker preloads and the write-through apply (`putThrough` / `refresh` →
+`entryForWrite`) all consult the same `staleAgainstInvalidation` check, refusing any fill at or
+below the tombstone or watermark. The per-key boundary is inclusive, not strictly newer: even though
+`MonotonicStampClock` embeds a 10-bit `nodeId` above the 12-bit sequence, two nodes under a 10-bit
+node-id collision can still mint an equal stamp in the same millisecond, and an `INVALIDATE` at the
+same version outranks a value write (`SyncType.priority()`), so a delayed same-version write after an
+`INVALIDATE` must never re-install the removed value. Without the barrier, a slow read that started
+before the invalidation finds L1 absent (nothing to version-guard against) and re-populates the value
+the removal just dropped. The write-through apply is the path exposed by construction — it allocates
 its stamp, then (for `refresh`) loads, then computes — so the barrier is what stops an INVALIDATE
-landing inside that window from being undone by the apply; it was the last write path to carry the
-check (2026-10).
+landing inside that window from being undone by the apply (added 2026-10). The defaults outlive any
+realistic in-flight read by orders of magnitude; the knobs exist so a mass-invalidation workload can
+trade guard window for guard memory instead of letting the size cap start evicting recent tombstones.
 
 **The prefix fast-path bound is the live max, not a historical one.** The prefix snapshot's
 maximum stamp gates the `startsWith` walk: a write above it cannot match any live prefix. Pruning
@@ -977,6 +982,8 @@ refresh or renewal could still write the value back. Owner: `HotKeyCache.dropLoc
 `DefaultBackgroundRefresher.markSuperseded`.
 
 ## Load protection
+
+### Reload guard and SingleFlight integration
 
 **Every background reload is one guarded path.** `BackgroundReloader` owns the three guarantees a
 reload needs and cannot get separately: a **budget**, an **interrupt**, and the **circuit breaker**.
@@ -1040,11 +1047,16 @@ guard, because the flight is still in the deduplication table and not yet comple
 commit callback that read the same key would otherwise join this flight and block on it. Owner:
 `SingleFlight.finishFlight`, `commitLeaderValue`.
 
-**A stamp names the episode that admitted it.** `CircuitBreaker` stamps carry the CLOSED/HALF*OPEN
-episode generation, with one flag bit separating a probe from a plain admission. A `CLOSED` stamp used
-to be the constant `0`, so a request admitted before a trip and settled after the breaker healed was
-recorded into the \_new* window: one late failure could re-trip a just-recovered shard. The generation
-check drops it. Owner: `CircuitBreaker.tryAcquireStamp`, `settle`.
+### CircuitBreaker state machine and window
+
+**A stamp names the episode that admitted it, without thread-local probes.** `CircuitBreaker` stamps
+carry the `CLOSED`/`HALF_OPEN` episode generation, with one flag bit separating a probe from a plain
+admission, and the caller settles exactly one of success/failure/abandoned with the returned stamp.
+Binding a `HALF_OPEN` probe reservation to the returned stamp (rather than a thread-local) keeps batch
+loads (one thread, many keys) and nested cache calls from consuming each other's probe quota. A
+`CLOSED` stamp used to be the constant `0`, so a request admitted before a trip and settled after the
+breaker healed was recorded into the _new_ window: one late failure could re-trip a just-recovered
+shard. The generation check drops it. Owner: `CircuitBreaker.tryAcquireStamp`, `settle`.
 
 **The breaker is per key, sliding-window, and deliberately asymmetric.** `CLOSED` trips to
 `OPEN` when the failure rate crosses the threshold; `OPEN` moves to `HALF_OPEN` after the
@@ -1211,12 +1223,9 @@ behind the caller is the previous slice or a bucket idle past half the id range 
 the caller's slice. The residual ambiguity is the wrap itself: a bucket within one ring width
 before 2^24 slices is discarded for at most that many settlements, and a bucket exactly 2^24 slices
 old contributes its stale counts once before the next settlement rotates it. Owner:
-`CircuitBreaker.record`. The
-monitor per bucket was wrong about its own contention: the buckets are time slices, not thread
-shards, so every concurrent settlement of the live slice targets the same monitor and the other nine
-spread nothing; the rate scan additionally took ten locks. The packed word also removes the ten
-`Bucket` objects and their per-object headers. _Ruled out:_ the monitor ring (2026-11, see _Ruled
-out_).
+`CircuitBreaker.record`. The packed word also removes the ten `Bucket` objects and their per-object
+headers (see [Ruled Out](ruled-out.md#cache-engine-ttl-and-load-protection) for the retired
+monitor ring).
 
 **The CLOSED window floor publishes with the state, not as an array reset.** Every CLOSED
 transition bumps a monotone `windowOffset` in the same `Epoch` CAS and records the resulting

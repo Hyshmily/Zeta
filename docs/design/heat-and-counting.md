@@ -218,7 +218,7 @@ soft window alone does not authorize spending. Coupling the two made a soft-TTL 
 renewals on, so a pattern that wants one declares `keepWarm` (or inherits the global trigger).
 `KeepWarm` asks `resolveForKeepWarm`, which runs the complete longest-prefix resolution before it judges the
 trigger — a trigger scan over only the active prefixes would let `"users:vip:*"`'s `OFF` be
-bypassed by its parent (see _Key policy resolution and background warming_). Owner:
+bypassed by its parent (see [Key policy resolution and background warming](annotations-and-warming.md#key-policy-resolution-and-background-warming)). Owner:
 `KeyPolicyRegistry`, `WarmRegistry`, `TtlContract`, `KeepWarm`. The shipped shape declared the two
 triggers on `@ZetaCached` and resolved them by namespace; a flat key has no derivable namespace at
 startup, so the declaration moved to the pattern registry and the annotation kept none.
@@ -413,10 +413,8 @@ reservoir. Owner: `AccessCounter.record(String, boolean)`, `ReadObserver.onReads
 **No reporter ⇒ detector-only counter.** The tide base becomes the detector's cadence and the
 report leg is skipped, so App-only deployments keep buffered counting. The cadence is still not a
 fixed batch: the tide pacer compresses a burst toward 50 ms to drain the reservoir, so
-`mergeIntoSketches` keeps the accumulator as the sketch-cadence bridge. _Ruled out:_
-direct-ingesting a no-reporter tide — it would hand the sketch up to 10× the configured ingest rate
-exactly during the scan the accumulator exists to batch, re-feeding the sketch stripe locks the read
-path was rewritten to avoid. Owner: `AccessCounter`, `AccessCounter.mergeIntoSketches`.
+`mergeIntoSketches` keeps the accumulator as the sketch-cadence bridge. Owner: `AccessCounter`,
+`AccessCounter.mergeIntoSketches`.
 
 **An empty tide is not an ingest.** The reporter's feed loop samples zero-arrival windows, so
 `onTide` receives empty snapshots. `mergeIntoSketches` must return before `flushNow` when the
@@ -721,7 +719,7 @@ asked for it, and the deliverer probes it with `tryLock` — a busy writer skips
 blocking the tide.
 
 **Cold path — direct lock-free increment.** The cheapest possible write, at the cost of a
-documented approximate snapshot window (see _Correctness model_).
+documented approximate snapshot window (see [Correctness model](#correctness-model)).
 
 Promotion from cold to hot is a per-cycle decision: every delivery scans the snapshot and promotes
 the keys that earn the top `hotLimit` slots, selected from that cycle's counts and floored at
@@ -932,7 +930,7 @@ idle cycles stop paying quiescence, decay and wakeups at the base rate — reset
 tide. An external cadence owner (the reporter's feed-loop tuner in apply mode) bypasses the ramp
 entirely: its base is the non-empty delay verbatim, because the loop scores a rate onto the input it
 applied and two controllers cannot own the same actuator. The ladder still applies; ownership never
-returns (design decisions: reporting).
+returns (see [Reporting](transport-and-reporting.md#reporting)).
 
 **`SNAPSHOT_QUIESCENCE = 1 ms`** is the price of the cold approximate window. It is paid when the
 shared table received any write this cycle: the cold-write flag in `Reservoir.state` is set by every
@@ -1049,7 +1047,7 @@ and the `reservoir` reference (172) still share a line, because both are referen
 class's longs are placed before them. A five-class
 `LeadPad → HotRoFields → HotPad → HotRwFields → HotPad → WaveCounter` split, proposed to isolate
 `reservoir` and `hotLocals` the same way, was measured to leave `reservoir` adjacent to `hotLocals`
-and the beacon while adding ~250 bytes per counter — see _Ruled out_. `@Contended` was ruled out
+and the beacon while adding ~250 bytes per counter — see [Ruled Out](ruled-out.md#counting-engine-and-local-sketch). `@Contended` was ruled out
 because it needs `-XX:-RestrictContended` on the user class path. Owner: `WaveCounterHotFields/HotPad`,
 `CeilsPad0/1`.
 

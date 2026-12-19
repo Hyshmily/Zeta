@@ -7,11 +7,17 @@ Spring AOP cache annotations (`@ZetaCached`, `@ZetaPut`, `@ZetaInvalidate`), SpE
 ## Contents
 
 - [Annotations](#annotations)
+  - [Verb model and refresh bypass](#verb-model-and-refresh-bypass)
+  - [Key stringification and SpEL guards](#key-stringification-and-spel-guards)
+  - [Method and plan resolution](#method-and-plan-resolution)
+  - [Argument snapshots, AOP order and evaluation context](#argument-snapshots-aop-order-and-evaluation-context)
 - [Annotation reads](#annotation-reads)
 - [Annotation attributes](#annotation-attributes)
 - [Key policy resolution and background warming](#key-policy-resolution-and-background-warming)
 
 ## Annotations
+
+### Verb model and refresh bypass
 
 **Three verbs, one annotation each; no Spring Cache abstraction.** `@ZetaCached`, `@ZetaPut` and
 `@ZetaInvalidate` are the declarative form of `get`, `put` and `invalidate`. They replaced a
@@ -75,6 +81,8 @@ state entirely: with no refresh running, a hit never touches the map. The marker
 refresh of another method does not drop the outer bypass. Owner: `ZetaCacheInterceptor.BYPASSES`,
 `ZetaCacheInterceptor.invokeBypassingCache`, `ZetaCacheInterceptor.consumeBypass`.
 
+### Key stringification and SpEL guards
+
 **A key is the caller's text: `String` verbatim, any other non-null scalar by `String.valueOf`.**
 `CachePlan.stringifyKey` is the only conversion in the annotation layer. A `String` is the key as
 written (blank fails the call), and every other scalar — `Long`, `Integer`, `UUID`, an enum, a
@@ -127,6 +135,8 @@ applied for a retained refresh loader. A method whose after-body work reads no a
 copy. Owner: `CachePlan.Write`, `CachePlan.Invalidate.of`, `ZetaCacheInterceptor.write`,
 `ZetaCacheInterceptor.invalidate`.
 
+### Method and plan resolution
+
 **The class-level default layer was removed with the namespace.** `@ZetaConfig` supplied a
 `cache` name, the two TTLs, the warming triggers and the key format, and its merge rules were the
 most intricate part of the resolver: sibling interfaces competed attribute by attribute, a method
@@ -134,7 +144,7 @@ attribute masked the disagreement, a class-named `cache` shadowed the interface'
 had to be derived from whichever verb won. All four attributes are gone — a class cannot name a
 prefix, a trigger or a format it does not own — so there is no second declaration layer left to
 arbitrate: a method declares what only a method can answer, and a pattern declares the rest (see
-_Key policy resolution and background warming_). What remains is the rule the mask existed to hide,
+[Key policy resolution and background warming](#key-policy-resolution-and-background-warming)). What remains is the rule the mask existed to hide,
 kept for the verbs: two unrelated maximal declarations that disagree fail startup naming both, never
 whichever the scan reached first. Owner: `PlanResolver.resolveVerb`, `PlanResolver.chooseWinner`.
 
@@ -535,6 +545,8 @@ blank string, and a constant expression that throws, fail startup with the attri
 instead of surfacing on the first request. Owner: `CompiledExpression.AstInspector`, `CachePlan.Key`,
 `CachePlan.Ttl`, `CachePlan.stringifyKey`.
 
+### Argument snapshots, AOP order and evaluation context
+
 **The loader snapshots the argument array it may reuse.** A soft refresh keeps the `ReadLoader`
 after the foreground call returned, so the loader's `target` and `args` are the refresh's only
 input; the reflective method comes from `PlanResolver.invocableMethods`, a per-resolver cache keyed
@@ -840,7 +852,7 @@ class's own static `getName()`, without intercepting non-`Class` property reads.
 `MethodInvocation.proceed()` on the invocation thread: the body keeps its transaction, security
 context and MDC. `SingleFlight` still deduplicates a same-key follower onto the leader's future;
 the executor never owns the advice chain. A transaction-aware caller is isolated further: the
-reader runs on its thread with no published flight (design decisions: read path). The
+reader runs on its thread with no published flight (see [Read path](cache-engine.md#read-path)). The
 `ReadLoader` reflective fallback exists only for a load reported from another thread (a custom
 `SingleFlight`/executor) and for background refresh, where `proceed()` is unavailable by
 contract. Owner: `CachePlan.readPolicy`, `ZetaCacheInterceptor.ReadLoader`,
@@ -1256,7 +1268,7 @@ releases after `get` returns; a caller-runs load completes on the calling thread
 so release cannot clear a chain a first load is still using. A retained refresh loader therefore
 carries no advice chain and no evaluation state. No
 static or `ThreadLocal` state carries policy across calls; a refresh still goes through
-`CacheLoader.reload` (see _Annotations_).
+`CacheLoader.reload` (see [Annotations](#annotations)).
 
 Owner: `ZetaCacheInterceptor`, `ZetaEvaluationContext`, `CompiledExpression`, `CachePlan.stringifyKey`,
 `SingleFlight`.
@@ -1385,7 +1397,7 @@ only then attaches `KeepWarm` to the cache, access counter and detector. Two ind
 could observe the registry before the freeze and a task armed against an unfrozen policy could be
 cancelled by the first resolution after it. One initializer makes the order a property of the code
 instead of a bean-definition detail, and it is the same reason the downlink planes open from a
-lifecycle callback (see _Transport_): nothing may consume a policy before the freeze. Owner:
+lifecycle callback (see [Transport](transport-and-reporting.md#transport)): nothing may consume a policy before the freeze. Owner:
 `ZetaAutoConfiguration.warmRegistryFinalizer`, `WarmRegistry`.
 
 **What the shipped shape did.** A physical key was `<length>:<name>[<body>]`: `CacheKeysPolicy`

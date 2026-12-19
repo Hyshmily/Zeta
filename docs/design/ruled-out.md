@@ -7,14 +7,14 @@ without new evidence.
 
 ## Contents
 
-- [Cache Engine, TTL & Load Protection](#cache-engine-ttl-load-protection)
-- [Counting Engine & Local Sketch](#counting-engine-local-sketch)
-- [Sync, Versioning & Ordering](#sync-versioning-ordering)
-- [Transport, Wire & Cluster Health](#transport-wire-cluster-health)
-- [Worker Detection, Cooling & Decision Delivery](#worker-detection-cooling-decision-delivery)
-- [Annotations, API & Runtime](#annotations-api-runtime)
+- [Cache Engine, TTL and Load Protection](#cache-engine-ttl-and-load-protection)
+- [Counting Engine and Local Sketch](#counting-engine-and-local-sketch)
+- [Sync, Versioning and Ordering](#sync-versioning-and-ordering)
+- [Transport, Wire and Cluster Health](#transport-wire-and-cluster-health)
+- [Worker Detection, Cooling and Decision Delivery](#worker-detection-cooling-and-decision-delivery)
+- [Annotations, API and Runtime](#annotations-api-and-runtime)
 
-## Cache Engine, TTL & Load Protection
+## Cache Engine, TTL and Load Protection
 
 **Lease-on-failure (background-refresh keep-alive).** On every failed refresh the engine extended
 the hard deadline to `now + max(remaining, 120 s)`, capped at a 30-minute entry age, re-opened the
@@ -111,7 +111,7 @@ slices, not thread shards, so every concurrent settlement of the live slice targ
 monitor while the other nine sit read-only until the clock reaches them. The monitor also made the
 rate scan take one lock per bucket. Replaced by one packed `window | failures | successes` word in
 an `AtomicLongArray`: the rotation is one CAS, the scan is one atomic read per bucket, and the ten
-objects disappear (2026-11, design decisions: load protection). Owner: `CircuitBreaker`.
+objects disappear (2026-11, see [Load protection](cache-engine.md#load-protection)). Owner: `CircuitBreaker`.
 
 **Folding the breaker's `Epoch` into one `long`.** All nine fields fit the bit budget only after
 truncating the generation and the timestamp precision, and the premise was that CLOSED traffic pays
@@ -142,10 +142,23 @@ indistinguishable from a fresh episode to any thread that read the packed quota 
 write landed: it admitted a probe into the episode that had just failed, which could reopen again
 and pay the credit penalty a second time, or close the breaker just before the reopening thread
 overwrote it. Both windows are gone once state, generation, quota, credit and timer are one immutable
-`Epoch` swapped by one CAS (2026-10, design decisions: load protection). Owner:
+`Epoch` swapped by one CAS (2026-10, see [Load protection](cache-engine.md#load-protection)). Owner:
 `CircuitBreaker`.
 
-## Counting Engine & Local Sketch
+**A table-wide flush for a prefix clear.** It is wrong for the same reason prefixes exist — clearing
+`users:` would evict every `orders:` entry and, worse, advance a watermark that blocks their fills.
+The single-table argument only ever justified one _storage_ structure, not one eviction scope.
+Owner: `HotKeyCache.clearPrefix`, `EntryLifecycle.recordPrefixClear`.
+
+**Admitting a whole batch on its first key's shard.** The breaker prefix exists to separate failure
+domains, and one admission for a mixed batch breaks it in both directions: a healthy family queued
+behind a sick one trips with it, and a sick family's keys queued behind a healthy one bypass an open
+breaker and keep hitting the failing source. It also spends one `HALF_OPEN` probe on a batch that
+belongs to neither domain. Grouping by `CircuitBreakerRegistry.shardOf` costs a grouping map only
+when the batch actually spans shards. Owner: `SingleFlight.loadBatch`,
+`CircuitBreakerRegistry.forEachShard`.
+
+## Counting Engine and Local Sketch
 
 **`LongAdder` as the cold table's value type.** Striped, lock-free and the obvious default, but
 `LongAdder` has no seeding constructor: publishing a first insert as `new LongAdder(); add(delta)`
@@ -213,7 +226,14 @@ would spare the beacon line one invalidation per rotation — 20/s at the defaul
 cold add must read the reservoir line anyway, so the split bought a larger object and no separation.
 Owner: `WaveCounterHotFields/HotPad`, `WaveCounterHotPad`.
 
-## Sync, Versioning & Ordering
+**Direct-ingesting a no-reporter tide into the local sketch.** The tide pacer compresses a burst
+toward 50 ms to drain the reservoir, so feeding it straight into the sketch would hand the sketch up
+to 10× the configured ingest rate during the exact scan the accumulator exists to batch, re-feeding
+the sketch stripe locks the read path was rewritten to avoid. `mergeIntoSketches` keeps the
+accumulator as the sketch-cadence bridge even when no reporter is wired. Owner: `AccessCounter`,
+`AccessCounter.mergeIntoSketches`.
+
+## Sync, Versioning and Ordering
 
 **Dropping an INVALIDATE at send-pool saturation.** The send executor's refusal was counted in
 `invalidatesDropped` and the message was gone, on the reasoning that a peer converges through its
@@ -283,7 +303,54 @@ only version stamps and invalidation/refresh intent (`REFRESH`, `INVALIDATE`, `I
 `INVALIDATE_PREFIX`), eliminating value serialization, payload caps and gadget surfaces altogether.
 Owner: `CacheSyncPublisher`, `SyncContext`, `WireCodec`.
 
-## Transport, Wire & Cluster Health
+**A second Snowflake generator solely for message trace IDs.** It duplicated the same layout, epoch
+and node resolution behind a separate bean and a second lock-backed allocation path for a value that
+orders nothing. Message trace IDs are minted from the cached `TimeSource` wall clock instead, so a
+send never contends on `StampClock` or burns a sequence slot of the 4096/ms window. Owner:
+`StampClock`, `TimeSource`.
+
+**Allocating node IDs by registering with the Worker cluster at startup.** It couples App
+initialization to the Worker plane and leaves the ID ambiguous when an App starts during a Worker
+partition; a configured ID (or a unique instance ID) is local, visible in the startup log, and has
+no availability dependency. Owner: `NodeIdentity`.
+
+**Ordering a node-ID collision pair by instance ID so only one side yields.** It assumes both sides
+publish: a read-only instance never sends a frame, so its peer can never observe the collision and
+can never learn that it was the side required to yield, while the reader keeps minting stamps that
+collide with the writer's within the same millisecond — skipped by the equal-version guard for the
+life of the process, with no TTL to rescue it because every new write re-collides. An unconditional
+heal on the observing side always converges in one frame. Owner: `NodeIdentity`, `MonotonicStampClock`.
+
+**Persisting a healed node ID to disk (`zeta.local.state-dir`).** Storing a
+`node-id-<crc32 of the instance id>` record so a restart resumed the healed ID traded a bounded,
+self-closing window for hidden host-local state: the ID stopped being a function of configuration
+(two identical replicas could hold different IDs), the write ran inside the heal lock on the decode
+thread (putting a blocking filesystem call on NFS in front of every subsequent frame), and it silenced
+`nodeIdCollisions` and the startup WARN that a static conflict is still configured. Never shipped.
+Owner: `NodeIdentity`.
+
+**Unbounded clock-skew merge, or persisting a refused peer stamp next to an unraised floor.**
+Merging observed peer stamps without a forward-drift bound lets one peer with a clock hours ahead
+raise every node's floor, leaving every local write numerically below it until physical time catches
+up. Conversely, persisting a refused peer version without raising the local floor blinds every later
+local write to that key for the entire lead duration. Refused stamps are therefore re-stamped with a
+fresh local stamp at apply time on the ordered dispatcher. Owner: `MonotonicStampClock`,
+`SyncContext`.
+
+**Minting TTL deadlines from the cached wall clock (`TimeSource.currentTimeMillis()`).** It made
+every TTL a function of the machine's clock adjustments: a forward step larger than elapsed real
+time plus the 5 s tolerance is slewed at twice real time, so a declared 10-minute TTL elapsed in as
+little as 5 minutes of real time — and `remainingHardTtlNanos` fed that slewed duration to Caffeine,
+whose own ticker counts `nanoTime`, so scheduled eviction and declared lifetime disagreed. Deadlines
+now live exclusively on `TimeSource.monotonicMillis()` (pinned by `TimeJumpTest`). Owner:
+`TimeSource`, `EntryLifecycle`.
+
+**A separate `running` flag beside `TimeSource`'s cached wall clock.** It made every read pay a
+second volatile load and let the flag and the cached value describe different instants. Encoding the
+running/stopped state in the sign of `currentMillis` keeps a running read to one volatile load and
+publishes transitions atomically. Owner: `TimeSource`.
+
+## Transport, Wire and Cluster Health
 
 **Merging both directions into one bidirectional stream.** One BIDI call would halve the per-pair
 objects — one HTTP/2 stream, one call object, one serializing executor — and let the tenant ride on
@@ -363,7 +430,44 @@ the counter already at zero: every retry used the 250 ms floor, and every App mu
 the failed node. The counter now advances per scheduled retry and resets only on a delivered
 downlink frame. Owner: `GrpcTransport`.
 
-## Worker Detection, Cooling & Decision Delivery
+**Re-salting or dropping colliding virtual nodes on the hash ring.** Re-salting a colliding vnode
+into the next free slot made a surviving node's positions depend on which other nodes happened to be
+present, breaking the minimal-disruption contract; dropping the loser after bounded retries silently
+lost virtual nodes. Deterministic sort-dedup (lower node index wins) keeps positions invariant
+across membership changes. Owner: `ConsistentHashRing`.
+
+**Maglev or Rendezvous/HRW routing in place of the consistent-hash ring.** Maglev offers O(1) lookup
+but reshuffles more keys on rebuild than a ring's minimal-disruption guarantee and has no equivalent
+of the `isAlive` probe walk, while lookup is a small fraction of the reporter's flush path.
+Rendezvous/HRW is deferred unless routing CPU or distribution ever measurably hurts. Owner:
+`ConsistentHashRing`.
+
+**Replacing the Worker epoch file with a monotonic clock, unpersisted state, or an external store.**
+A monotonic clock resets per boot and is anchored to the wall clock at the one startup instant that
+matters; comparing against "the last epoch" without persisting it cannot read state that only lives
+in Apps' `HealthView` and queued report headers; allocating epochs from Redis or etcd reintroduces
+a stateful dependency. Owner: `WorkerEpochStore`, `WorkerIdentity`.
+
+**Treating empty snapshots as censored in `ReportFeedLoop`.** With `shadow` mode's fixed window,
+every accepted non-empty sample is at least `1/W0`, so the smoothed rate can never fall below one
+key per window: `shadow` pins at `targetBatch × W0` and `on` never backs off from the high-traffic
+cadence. Zero is a real measurement, so `WaveCounter` delivers empty windows (only `destroy`
+suppresses a final empty batch). Owner: `ReportFeedLoop`, `WaveCounter`.
+
+**Dual cadence controllers (`TidePacer` + `ReportFeedLoop` tuner) or proportional-to-floor steps.**
+Letting both `TidePacer` and the feed-loop tuner move the base interval makes the measured window
+diverge from the applied input — the exact open-loop error the rate-space design removes. Scoring
+raw batch sizes in `shadow` winds up, and keeping the kernel's proportional-to-floor step produces a
+sawtooth. Owner: `ReportFeedLoop`, `KeyReporter.setCadenceAdjuster`.
+
+**Purging the report queue at startup, wall-clock staleness, or queue TTL as primary replay
+defence.** Startup queue purging missed batches already held in the App dispatcher and raced the
+listener container (both gone with the broker); wall-clock staleness suffers from cross-host skew
+(kept only as an opt-in filter); queue TTL bounds the window without preventing replay. Incarnation
+fencing (`ReportMessage.targetEpoch`) closes the replay deterministically. Owner: `ReportConsumer`,
+`DefaultKeyReporter`.
+
+## Worker Detection, Cooling and Decision Delivery
 
 **A policy cache for the accepted ledger.** `Caffeine` with `maximumSize` and a state-dependent
 `Expiry` held the per-key wire records. Both facts it expressed were right — the cap for a COOL lost
@@ -371,8 +475,9 @@ at queue saturation, the state-dependent retention — but the _order_ it evicte
 choose: W-TinyLFU ranks by recency and a frequency sketch, and a key that stays hot for hours under
 `COOL_FOR_LOW_QPS` produces no lookups at all, so a wave of short-lived COOL keys evicted precisely
 the record proving the cluster had been told HOT. The ledger is now two insertion-ordered tiers owned
-by the drain thread, with the cap taking the oldest COOL record first (see the cap entry under
-decision delivery). The `Expiry` was also the reason the class held a second clock — Caffeine's own
+by the drain thread, with the cap taking the oldest COOL record first (see [Decision
+delivery](worker.md#decision-delivery)). The `Expiry` was also the reason the class held a second
+clock — Caffeine's own
 `Ticker` over `System.nanoTime()` — for a deadline set that otherwise shares
 `TimeSource.monotonicMillis()`. Owner: `WorkerBroadcaster.AcceptedStore`.
 
@@ -421,7 +526,7 @@ would stretch the horizon to 248 days, but that is a configuration restriction i
 24 MB at the design's maximum cardinality, and the dereference it removes is one field read on a
 path already dominated by the map lookup. `KeyWindow` stays. Owner: `SlidingWindowDetector`.
 
-**A rolling-window QPS counter (`util.window.RollingWindow`).** It fed `@Intercept(QPS)`, which counted accesses in 10 × 100 ms buckets: a burst split across a bucket boundary could stay under the threshold, and the fixed bucket count both capped burst tolerance and spent per-key memory on sub-intervals. It was replaced by a per-key Bucket4j token bucket in `InterceptGate` (capacity = `threshold`, greedy refill) — and then the whole annotation family went away in the 2026-10 redesign (design decisions: annotations): throttling and concurrency isolation are not a hot-key cache's job, and the "cluster threshold" was really per-instance. Both classes and their tests are gone (2026-10).
+**A rolling-window QPS counter (`util.window.RollingWindow`).** It fed `@Intercept(QPS)`, which counted accesses in 10 × 100 ms buckets: a burst split across a bucket boundary could stay under the threshold, and the fixed bucket count both capped burst tolerance and spent per-key memory on sub-intervals. It was replaced by a per-key Bucket4j token bucket in `InterceptGate` (capacity = `threshold`, greedy refill) — and then the whole annotation family went away in the 2026-10 redesign (see [Annotations](annotations-and-warming.md#annotations)): throttling and concurrency isolation are not a hot-key cache's job, and the "cluster threshold" was really per-instance. Both classes and their tests are gone (2026-10).
 
 **Gossiping a runtime rule snapshot, versioned by the startup wall clock.** A snapshot carried on
 the heartbeat and ordered by a wall-clock timestamp lets a restart or a scale-out outrank — and
@@ -467,7 +572,7 @@ and a re-promotion hook to cancel the chain — the existing backstops were chea
 snapshot difference checks, lease-table eviction, and Worker restart incarnation death. A
 mass-cooling wave also turned the chain into load: 20k COOLs within one scan queued 80k delayed
 tasks, each live for up to two minutes even after its key re-heated. Removed; the pipeline is one
-send per decision (design decisions: decision delivery). Owner: `WorkerBroadcaster`.
+send per decision (see [Decision delivery](worker.md#decision-delivery)). Owner: `WorkerBroadcaster`.
 
 **Leaving a dropped HOT's seat held.** The previous fire-and-forget contract stopped at the
 dispatcher: a HOT that expired, failed to publish, or was discarded at shutdown left its registry
@@ -611,7 +716,33 @@ Both now reject a start after `shutdown()` explicitly, so an unsupported restart
 instead of appending threads that the next stop would not join. Owner: `CoolingScheduler.start`,
 `DecisionDispatcher.start`.
 
-## Annotations, API & Runtime
+**Zeroing rotated sliding-window slots under the entry monitor.** It wrote up to `windowSize` slots
+on a slow-path add and still could not distinguish a writer that stalled across the clear from a
+current write; the stalled write survived and was read as traffic two rotations later. Packing the
+absolute slice tag into each slot makes every write self-identifying instead. Owner:
+`SlidingWindowDetector`.
+
+**Relative-duration placement in the hierarchical timer wheel.** Choosing the coarsest level whose
+span covers the remaining delay mixes a duration test with an absolute tick index, so a deadline
+4095 ms out could land in the 64 ms level's current slot; the wheel then woke one level-tick later
+only to cascade it, and `nextDelay` needed `peekAhead` because a coarser level could hold an earlier
+deadline. XOR-prefix placement keeps every level's span strictly disjoint. Owner: `TimerWheel`.
+
+**Storing a `TimerWheel` reference on `HE` or adding a `forced` flag to `evaluate`.** Storing the
+wheel reference grew every HOT seat by 8 bytes just to save one array mask. Instead,
+`CoolingScheduler` passes its own wheel through the package-private `evaluate(HE, TimerWheel)`
+overload while external callers and `promote`/`abort`/`repair` resolve the wheel from the spread
+hash. Owner: `HotKeyRegistry`, `CoolingWheels`, `CoolingScheduler`.
+
+**Keeping a real `COLD` accepted record and suppressing the next COOL (pure wire-truth variant).**
+Even when written only by the drain thread, a `COLD` record only proves the Worker's last sent
+decision was a COOL — an App can have promoted locally after that, and a HOT that never reached
+`emit` cannot prove otherwise. Suppressing the next COOL would leave that App's lease active
+indefinitely until a reconnect snapshot, lease-table eviction, or Worker restart. The version
+watermark and 100 ms debounce remain the only safe suppressions. Owner:
+`WorkerBroadcaster.AcceptedDecision`, `WorkerBroadcaster.decide`.
+
+## Annotations, API and Runtime
 
 **A `cacheNull` annotation flag with a `NullValue` sentinel.** Caching a null as an internal
 marker would have broken the engine-wide "null is never stored" contract for one annotation
@@ -722,7 +853,7 @@ fake compile-time guarantees.
 **An element filter inside `HotKeyCache`'s collection methods.** It put one key rule in two
 layers, each free to drift: the facade rejected a blank single key while the engine silently
 dropped a blank batch element, and nothing said which layer owned the answer. Validation is a
-boundary concern (design decisions: api surface), so `DefaultZeta` now filters every collection
+boundary concern (see [API surface](api-and-runtime.md#api-surface)), so `DefaultZeta` now filters every collection
 argument through `CacheKeysPolicy.distinctValidKeys` and the engine assumes valid keys everywhere.
 Cost:
 one reference-array copy per collection call, paid once at the boundary instead of a per-element
@@ -847,3 +978,24 @@ cost when `softTtl = -1` disables every refresh: a hit cannot retain or run the 
 buys nothing. `CachePlan.Read` now records `snapshotBeforeGet` and `snapshotOnMiss`, and the latter
 copies in `load` just before `proceed()`. Owner: `CachePlan.Read.of`,
 `ZetaCacheInterceptor.ReadLoader.load`.
+
+**A facade-local view record per observation surface.** `TopK.Item` is already part of the public
+`TopK` contract and the actuator response, so duplicating it as a separate facade record hid nothing
+and cost a per-call mapping plus a second type to keep in step. Owner: `DefaultZeta`, `TopK`.
+
+**Splitting `CacheLoader` into a local loader (with admission) and a cluster loader (without).**
+Admission is not a data-source property, so the split would codify the bypass instead of closing it;
+and both planes must read one loader because a second data source would let a peer write land with a
+value the read path would never have produced, breaking version comparison. Owner: `CacheLoader`,
+`HotKeyCache`.
+
+**A separate atomic or lock for `PeriodicChain`'s cancel/interrupt pair.** Three booleans plus a
+monitor was more state and more acquisition for a transition that happens once per chain. Packing
+`ACTIVE`, `TERMINATED`, `CANCELLED_NO_INTERRUPT` and `CANCELLED_INTERRUPT` into one 2-bit volatile
+`int` mutated by a `VarHandle` CAS publishes cancellation and interrupt intent together without a
+monitor. Owner: `PeriodicChain`.
+
+**A separate `RingManager` wrapper and the SRE adaptive limiter (`SreRateLimiter`).** `RingManager`
+was absorbed into `ConsistentHashRing` (2026-10) to avoid a single-implementation manager layer, and
+`SreRateLimiter` was removed (2026-10) in favor of bounded queues and explicit backpressure. Owner:
+`ConsistentHashRing`.

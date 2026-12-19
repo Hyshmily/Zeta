@@ -7,11 +7,16 @@ Direct gRPC HTTP/2 streams, wire codec, consistent-hash topology, Worker heartbe
 ## Contents
 
 - [Transport](#transport)
+  - [Stream topology and sync routing](#stream-topology-and-sync-routing)
+  - [Framing, backpressure and session lifecycle](#framing-backpressure-and-session-lifecycle)
+  - [Discovery, reconnects and wire bounds](#discovery-reconnects-and-wire-bounds)
 - [Topology](#topology)
 - [Heartbeat and health](#heartbeat-and-health)
 - [Reporting](#reporting)
 
 ## Transport
+
+### Stream topology and sync routing
 
 **Direct streams, no broker.** Every App instance dials every Worker; reports and cache-sync frames
 travel up one stream, decisions and membership frames travel down the other. A broker was removed
@@ -92,6 +97,8 @@ report buffer dies with the connection, so a pre-restart window cannot be replay
 incarnation. That is also why `ReportMessage.targetEpoch` is still checked on the receiving side: a batch that crosses an incarnation fence is refused by `ReportConsumer.acceptHeader` instead of confirming HOT from a previous incarnation's traffic. The fence is structural for a live connection and a field check for anything the dispatcher still holds. Owner: `GrpcTransport`,
 `GrpcAppLinks`.
 
+### Framing, backpressure and session lifecycle
+
 **A frame is one pre-encoded array whose first byte is its plane tag.** The plane that owns a
 message encodes it in one pass — `[tag][appName][fields…]`, fixed-width big-endian numbers, varint
 lengths, UTF-8 strings — and the transport moves the array without reading anything but the tag. No
@@ -103,7 +110,7 @@ downlink handshake is the one message the transport reads instead of forwarding:
 tenant and the instance id — together the session key — and nothing else, because a handshake field
 neither side reads is a second contract nobody checks. The uplink names the same two values in its
 call metadata rather than in a message, because it has no session to name and its gate has to run
-before the first frame is granted (see _The uplink is gated before its first frame is deframed_). The
+before the first frame is granted (see [Discovery, reconnects and wire bounds](#discovery-reconnects-and-wire-bounds)). The
 gRPC service name carries a `v6` segment, so a mixed-version peer fails with `UNIMPLEMENTED` instead
 of feeding its frames to a decoder that reads a different layout, or to an endpoint that expects the
 uplink handshake. Owner: `WireFrame`, `WireCodec`, `TransportMethods`, `SessionRegistry`.
@@ -234,6 +241,8 @@ callback thread, and a short Ack is rejected as a malformed 4-byte payload inste
 `ArrayIndexOutOfBoundsException` with dead trailing-byte code behind it. Owner:
 `GrpcWorkerServer.on`, `GrpcWorkerServer.onSessionOpened`, `GrpcWorkerServer.stopAccepting`,
 `TransportMethods.AckMarshaller`.
+
+### Discovery, reconnects and wire bounds
 
 **The reconnect backoff is capped after jitter, not before.** `backoff(attempt)` chose its base
 ≤ 10 s and then added up to 50% jitter, so the actual delay reached 15 s while the constant and
@@ -464,8 +473,10 @@ entry is read. Owner: `WireCodec.decodeHotSnapshot`, `WireCodec.decodeReport`.
 `Long.hashCode(Hashes.mix64(key))` (allocation-free, closing `String.hashCode` collision attacks
 such as `"Aa"`/`"BB"` or patterned IDs pinning to one Worker), with 500 virtual nodes per Worker
 (non-positive counts are rejected in the constructor so an empty ring cannot silently route nothing)
-and one Worker per key. The ring is rebuilt from heartbeats; a
-dead Worker's keys re-hash to the survivors with no rebalancing protocol. The build mixes the node
+and one Worker per key. The ring is rebuilt — never patched — from heartbeats, publishing a fresh
+`(hashes, nodes)` snapshot through one `AtomicReference` (binary-searched by readers, walking at most
+one full cycle for a live node); a dead Worker's keys re-hash to the survivors with no rebalancing
+protocol. The build mixes the node
 identity and vnode index directly — no per-vnode String, TreeMap entry or boxed Integer — packs
 `(hash, nodeIdx)` into one `long[]`, sorts once, and keeps the first entry of each equal-hash run
 while splitting into the published `int[]`. The physical-node seed is a 64-bit FNV-1a hash of the
@@ -477,14 +488,7 @@ lower node index still wins a residual 32-bit position collision, so the winner 
 across instances and a node's virtual positions never move when another node joins or leaves: the
 sort is the dedup, with no open-addressing set and no re-salting. The residual is a fixed ≈0.2%
 ordering skew at that position, no correctness impact. The ring position stays 32-bit: it is on the
-routing hot path, where MD5/SHA-256 would cost an order of magnitude more. _Ruled out:_ re-salting a colliding vnode into the next free slot (it made a surviving
-node's positions depend on which other nodes happened to be present, breaking the
-minimal-disruption contract) and dropping the loser after bounded retries (it silently lost
-virtual nodes). _Ruled out:_ Maglev (O(1) lookup, but a rebuild reshuffles more than a ring's
-minimal-disruption guarantee, no equivalent of the `isAlive` probe walk, and the lookup is a
-small part of the reporter's flush path) and Rendezvous/HRW (revisit only if routing CPU or
-distribution ever measurably hurts — zero-state and strictly minimal-disruption if that day
-comes).
+routing hot path, where MD5/SHA-256 would cost an order of magnitude more.
 
 **Routing reuses the health-view liveness judgment.** `rebuildIfPossible` reconciles the ring
 against the health view's alive Workers and returns the unchanged published set on a lock-free,
@@ -568,11 +572,7 @@ so restarting stops being a remedy: every start re-derives the same low value. T
 lower heartbeat, reports carry the stale epoch and are fenced by `ReportConsumer`, decisions fail
 `isCurrentIncarnation`, and the record ages out of the liveness window — the restarted Worker is
 effectively dead to the cluster. With the file, `max(previous + 1, floor)` makes restart the remedy
-again. _Ruled out:_ a monotonic clock
-(resets per boot, and is anchored to the wall clock at the one instant that matters); comparing
-against "the last epoch" without persisting it (that value lives in the App's `HealthView` and in
-queued report headers, neither readable at boot, and under a shared file it may exceed anything this
-node ever minted); allocating epochs from Redis or etcd (one stateful dependency).
+again.
 
 **The heartbeat carries state, not a bare ping.** Each heartbeat message carries the sender's
 `epoch`, so one periodic message serves restart detection and liveness on the same cadence. A
@@ -868,11 +868,8 @@ the result is clamped into `[report-interval-min-ms, report-interval-max-ms]`. T
 parameter because the kernel's `10000` is a microsecond value — taken literally it would be a
 10-second floor for millisecond intervals. Censored cycles (no alive Worker) never
 feed the loop: traffic existed but never reached routing. An empty snapshot is not censored — zero
-is the measurement. _Ruled out:_ treating empty snapshots as censored. With SHADOW's fixed window
-every accepted sample is at least `1/W0`, so the smoothed rate can never fall below one key per
-window; SHADOW then pins at `targetBatch × W0` and ON never backs off from the high-traffic
-cadence. The upstream `WaveCounter` delivers the empty window (and only `destroy` suppresses a
-final empty batch).
+is the measurement, so the upstream `WaveCounter` delivers empty windows (only `destroy` suppresses
+a final empty batch).
 
 **The feed loop owns the cadence in apply mode.** The first `adjustDeliverIntervalMs` call disables
 the pacer's backlog-pressure compression for good: a controller that scores a rate onto its own
@@ -881,10 +878,7 @@ actuator. The empty-tide ladder stays (an idle cycle still stretches to 2× the 
 `shadow` keeps the pacer, so the default deployment behaviour is unchanged, and ownership never
 reverts — the tuner is configured once at startup through `KeyReporter.setCadenceAdjuster(LongConsumer)`
 (primitive-specialized directly on `KeyReporter`, with no separate `CadenceTunable` interface or boxed
-`Long`). _Ruled out:_ letting `TidePacer` and the tuner both move the base — the measured window would
-stop being the applied input, which is exactly the open-loop error the rate-space design removes;
-scoring raw batch sizes in `shadow` (winds up); keeping the kernel's proportional-to-floor step
-(sawtooth). Owner: `ReportFeedLoop`, `KeyReporter.setCadenceAdjuster`.
+`Long`). Owner: `ReportFeedLoop`, `KeyReporter.setCadenceAdjuster`.
 
 **Cadence quantizes the detection window.** `addCountAtSlice` places a whole reported batch in the slice
 of its arrival and `ReportMessage` has no span, so the Worker cannot spread a batch across the
@@ -922,11 +916,7 @@ restart, so replaying pre-restart windows into a fresh
 detector would confirm HOT from old traffic. The batch is stamped at routing time, not publish
 time — otherwise a batch already in the dispatcher would be re-based onto the new incarnation.
 The epoch is node-local and monotone at boot (`max(previous + 1, wall clock)`), so a restarted
-Worker always has a strictly newer value. _Ruled out:_ purging the report queue at startup (it missed
-batches already held by the App dispatcher and raced the listener container — both gone with the
-broker); wall-clock staleness
-as the primary defence (cross-host skew, which is why the existing filter defaults off); relying on
-the queue TTL alone (bounds the window but does not prevent a replay).
+Worker always has a strictly newer value.
 
 **Logs are plain SLF4J, split by category.** A per-operation failure — a failed send, a loader
 exception, a batch that failed to apply — logs at WARN/ERROR on every occurrence, with the
