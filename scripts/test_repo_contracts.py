@@ -25,7 +25,7 @@ METADATA = "src/main/resources/META-INF/additional-spring-configuration-metadata
 METADATA_MODULES = ("common", "transport-grpc", "worker")
 JUNIT_PROP_MODULES = ("common", "transport-grpc", "worker", "testing/integration-tests")
 SUREFIRE_FAILSAFE = frozenset({"maven-surefire-plugin", "maven-failsafe-plugin"})
-INTERNAL_PROFILES = frozenset({"artifacts", "github-packages", "release", "skip-delombok-without-sources"})
+INTERNAL_PROFILES = frozenset({"artifacts", "common-test-jar", "github-packages", "release", "skip-delombok-without-sources"})
 PROFILE_ARG_RE = re.compile(r"(?<![\w-])-P\s*([A-Za-z0-9_,.-]+)")
 SCRIPT_REF_RE = re.compile(r"scripts/[\w.-]+\.py")
 TAG_CONST_RE = re.compile(r"public\s+static\s+final\s+byte\s+(TAG_\w+)\s*=\s*(\d+)\s*;")

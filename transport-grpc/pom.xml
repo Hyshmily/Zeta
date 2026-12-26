@@ -69,13 +69,6 @@
     </dependency>
     <dependency>
       <groupId>io.github.hyshmily</groupId>
-      <artifactId>zeta</artifactId>
-      <version>${project.version}</version>
-      <type>test-jar</type>
-      <scope>test</scope>
-    </dependency>
-    <dependency>
-      <groupId>io.github.hyshmily</groupId>
       <artifactId>zeta-testkit</artifactId>
       <version>${project.version}</version>
       <scope>test</scope>
@@ -156,6 +149,30 @@
   </build>
 
   <profiles>
+    <!--
+      Attached test-jar from `common` is skipped in `-P artifacts` / `-P release`
+      (`zeta.testjar.skip=true`) so *-tests.jar never leaks into release output. Omit this
+      test-only dependency when `-Dmaven.test.skip=true` so clean runners without a
+      pre-installed test-jar resolve the reactor cleanly.
+    -->
+    <profile>
+      <id>common-test-jar</id>
+      <activation>
+        <property>
+          <name>maven.test.skip</name>
+          <value>!true</value>
+        </property>
+      </activation>
+      <dependencies>
+        <dependency>
+          <groupId>io.github.hyshmily</groupId>
+          <artifactId>zeta</artifactId>
+          <version>${project.version}</version>
+          <type>test-jar</type>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
     <profile>
       <id>mutation</id>
       <build>

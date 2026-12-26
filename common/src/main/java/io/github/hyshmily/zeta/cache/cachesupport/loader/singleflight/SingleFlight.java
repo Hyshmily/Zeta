@@ -711,20 +711,20 @@ public class SingleFlight {
       inFlightLoads.asMap().remove(key, flight);
       failForClose(flight);
     }
-    logHighBacklog();
     return flight;
   }
 
   /**
-   * Submits a reader task to {@link #executor} under {@link InterruptingAsync} and accounts for
-   * its backlog slot in {@link #pendingLoads}.
+   * Submits a reader task to {@link #executor} under {@link InterruptingAsync}, accounts for its
+   * backlog slot in {@link #pendingLoads}, and logs when admission crosses
+   * {@link #highInFlightThreshold}.
    *
    * @param flight the leader flight
    * @param reader the wrapped reader task
    * @return the underlying execution future
    */
   private CompletableFuture<Object> submitReader(InFlight flight, Supplier<Object> reader) {
-    pendingLoads.incrementAndGet();
+    int backlog = pendingLoads.incrementAndGet();
     try {
       CompletableFuture<Object> submitted = InterruptingAsync.supplyAsync(
         reader,
@@ -734,6 +734,9 @@ public class SingleFlight {
         settlementExecutor
       );
       flight.claimPending();
+      if (backlog > highInFlightThreshold) {
+        log.debug("SingleFlight in-flight queue is high: {}/{}", backlog, inFlightMaxSize);
+      }
       return submitted;
     } catch (RuntimeException | Error e) {
       pendingLoads.decrementAndGet();
@@ -1220,7 +1223,6 @@ public class SingleFlight {
     if (closed.get()) {
       abandonBatch(batch, new RejectedExecutionException("SingleFlight closed"));
     }
-    logHighBacklog();
   }
 
   /**
@@ -1614,17 +1616,6 @@ public class SingleFlight {
     return failure instanceof TimeoutException
       ? LoaderOutcome.suppressed(LoadStatus.SUPPRESSED_TIMEOUT)
       : LoaderOutcome.failed(causeOf(failure));
-  }
-
-  /**
-   * Emits a debug warning when the submitted executor backlog exceeds
-   * {@link #highInFlightThreshold}.
-   */
-  private void logHighBacklog() {
-    long backlog = pendingLoads.get();
-    if (backlog > highInFlightThreshold) {
-      log.debug("SingleFlight in-flight queue is high: {}/{}", backlog, inFlightMaxSize);
-    }
   }
 
   /**
