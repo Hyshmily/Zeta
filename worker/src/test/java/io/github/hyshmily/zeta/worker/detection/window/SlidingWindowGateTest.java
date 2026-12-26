@@ -17,7 +17,7 @@ package io.github.hyshmily.zeta.worker.detection.window;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.lang.reflect.Field;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -25,17 +25,39 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLongArray;
 import org.junit.jupiter.api.Test;
 
 /**
- * The single-hit gate: a brand-new key's first one-access report costs one bit, and the window it
- * eventually gets carries both accesses.
+ * The 4-bit counting admission gate: cold keys up to the threshold are absorbed into rotating
+ * two-block 4-bit counter pairs, and the report that pushes the sum past the threshold carries the
+ * prior absorbed count into the window table exactly once.
  */
+@ZetaContractTest
 class SlidingWindowGateTest {
 
   private static SlidingWindowDetector gated() {
-    return new SlidingWindowDetector(WindowGeometry.of(4, 4), 0, true);
+    return new SlidingWindowDetector(WindowGeometry.of(4, 4), 0, 1);
+  }
+
+  private static SlidingWindowDetector gated(int threshold) {
+    return new SlidingWindowDetector(WindowGeometry.of(4, 4), 0, threshold);
+  }
+
+  @Test
+  void admitThresholdForScalesSafelyAcrossRuleThresholds() {
+    assertThat(SlidingWindowDetector.admitThresholdFor(0)).isZero();
+    assertThat(SlidingWindowDetector.admitThresholdFor(1)).isZero();
+    assertThat(SlidingWindowDetector.admitThresholdFor(2)).isZero();
+    assertThat(SlidingWindowDetector.admitThresholdFor(3)).isEqualTo(1);
+    assertThat(SlidingWindowDetector.admitThresholdFor(8)).isEqualTo(1);
+    assertThat(SlidingWindowDetector.admitThresholdFor(9)).isEqualTo(2);
+    assertThat(SlidingWindowDetector.admitThresholdFor(12)).isEqualTo(2);
+    assertThat(SlidingWindowDetector.admitThresholdFor(13)).isEqualTo(3);
+    assertThat(SlidingWindowDetector.admitThresholdFor(16)).isEqualTo(3);
+    assertThat(SlidingWindowDetector.admitThresholdFor(17)).isEqualTo(4);
+    assertThat(SlidingWindowDetector.admitThresholdFor(32)).isEqualTo(7);
+    assertThat(SlidingWindowDetector.admitThresholdFor(33)).isEqualTo(8);
+    assertThat(SlidingWindowDetector.admitThresholdFor(Long.MAX_VALUE)).isEqualTo(8);
   }
 
   @Test
@@ -97,27 +119,9 @@ class SlidingWindowGateTest {
   }
 
   /**
-   * A previous block the rotation has never filled is only read: the probe answers {@code false} from
-   * an all-zero word, so clearing it eagerly would cost a 1 MiB fill under the rotation lock — and
-   * wipe whatever the window that block belongs to is still recording.
-   */
-  @Test
-  void anIdlePreviousBlockIsProbedWithoutBeingCleared() throws Exception {
-    SlidingWindowDetector detector = gated();
-
-    assertThat(detector.addCountAtSlice("first", 1, 0)).isEqualTo(1);
-
-    AtomicLongArray markers = clearedFor(detector);
-    assertThat(markers.get((int) ((0L - 1L) & 1L)))
-      .as("the block the probe only read keeps its sentinel")
-      .isEqualTo(Long.MIN_VALUE);
-    assertThat(markers.get(0)).as("the block of the hit's own window is cleared for it").isZero();
-  }
-
-  /**
-   * A key's three bits sit in one word, so one atomic read-modify-write decides the first hit: of any
-   * number of concurrent reports of a brand-new key, at most one may absorb it. Two would each drop
-   * their own access, and the window the key earns later would start short by one.
+   * With threshold 1, concurrent first hits never lose an absorbed count: the sole claimant carries
+   * the absorbed hit into the window exactly once, so every batch sums to its real access count in
+   * one window.
    */
   @Test
   void concurrentFirstHitsAbsorbAtMostOne() throws Exception {
@@ -129,21 +133,23 @@ class SlidingWindowGateTest {
       for (int round = 0; round < rounds; round++) {
         String key = "scan-" + round;
         long slice = 1_000L + round;
+        int before = detector.activeWindows();
         List<Future<Integer>> reports = new ArrayList<>(threads);
         for (int thread = 0; thread < threads; thread++) {
           reports.add(pool.submit(() -> (int) detector.addCountAtSlice(key, 1, slice)));
         }
 
-        int absorbed = 0;
         for (Future<Integer> report : reports) {
-          if (report.get(10, TimeUnit.SECONDS) == 1) {
-            absorbed++;
-          }
+          assertThat(report.get(10, TimeUnit.SECONDS)).isPositive();
         }
-        assertThat(absorbed).as("round %d absorbed this many reports", round).isLessThanOrEqualTo(1);
+        assertThat(detector.activeWindows() - before).as("round %d created one window", round).isOne();
+        assertThat(detector.windowSumAt(key, slice))
+          .as("round %d: no absorbed hit lost or duplicated", round)
+          .isEqualTo(threads);
       }
     } finally {
       pool.shutdownNow();
+      pool.awaitTermination(3, TimeUnit.SECONDS);
     }
   }
 
@@ -183,15 +189,109 @@ class SlidingWindowGateTest {
       }
     } finally {
       pool.shutdownNow();
+      pool.awaitTermination(3, TimeUnit.SECONDS);
     }
   }
 
-  private static AtomicLongArray clearedFor(SlidingWindowDetector detector) throws Exception {
-    Field gateField = SlidingWindowDetector.class.getDeclaredField("singleHitGate");
-    gateField.setAccessible(true);
-    Object gate = gateField.get(detector);
-    Field clearedField = gate.getClass().getDeclaredField("clearedFor");
-    clearedField.setAccessible(true);
-    return (AtomicLongArray) clearedField.get(gate);
+  @Test
+  void countingGateAbsorbsUpToThresholdAndCarriesPriorCountOnAdmission() {
+    SlidingWindowDetector detector = gated(8);
+
+    assertThat(detector.addCountAtSlice("cold-2", 2, 100)).isEqualTo(2);
+    assertThat(detector.addCountAtSlice("cold-2", 2, 101)).isEqualTo(4);
+    assertThat(detector.addCountAtSlice("cold-2", 2, 102)).isEqualTo(6);
+    assertThat(detector.addCountAtSlice("cold-2", 2, 103)).isEqualTo(8);
+    assertThat(detector.activeWindows()).isZero();
+
+    assertThat(detector.addCountAtSlice("cold-2", 2, 104)).isEqualTo(10);
+    assertThat(detector.activeWindows()).isOne();
+    assertThat(detector.windowSumAt("cold-2", 104)).isEqualTo(10);
+  }
+
+  @Test
+  void bypassGateCreatesWindowImmediatelyEvenWhenBelowThreshold() {
+    SlidingWindowDetector detector = gated(8);
+
+    assertThat(detector.addCountAtSlice("exact", 2, 100, true)).isEqualTo(2);
+    assertThat(detector.activeWindows()).isOne();
+  }
+
+  @Test
+  void deltaAboveThresholdBypassesGateDirectly() {
+    SlidingWindowDetector detector = gated(4);
+
+    assertThat(detector.addCountAtSlice("batch", 5, 100)).isEqualTo(5);
+    assertThat(detector.activeWindows()).isOne();
+  }
+
+  @Test
+  void carryFromPreviousBlockStopsAtThresholdAndIgnoresAdmittedSentinel() {
+    SlidingWindowDetector detector = gated(4);
+
+    assertThat(detector.addCountAtSlice("carry", 4, 4)).isEqualTo(4);
+    assertThat(detector.activeWindows()).isZero();
+    assertThat(detector.addCountAtSlice("carry", 1, 8)).isEqualTo(5);
+    assertThat(detector.activeWindows()).isOne();
+
+    detector.evictStale(0);
+    assertThat(detector.addCountAtSlice("carry", 1, 12))
+      .as("ADMITTED sentinel in predecessor block does not carry phantom counts")
+      .isEqualTo(1);
+    assertThat(detector.activeWindows()).isZero();
+  }
+
+  @Test
+  void dynamicThresholdReloadWorksWhenBoundedDetectorStartsDisabled() {
+    SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 100, 0);
+
+    assertThat(detector.addCountAtSlice("k0", 2, 100)).isEqualTo(2);
+    assertThat(detector.activeWindows()).isOne();
+
+    detector.setAdmitThreshold(8);
+    assertThat(detector.addCountAtSlice("k8", 2, 100)).isEqualTo(2);
+    assertThat(detector.addCountAtSlice("k8", 6, 100)).isEqualTo(8);
+    assertThat(detector.activeWindows()).isOne();
+
+    detector.setAdmitThreshold(0);
+    assertThat(detector.addCountAtSlice("k0b", 2, 100)).isEqualTo(2);
+    assertThat(detector.activeWindows()).isEqualTo(2);
+  }
+
+  @Test
+  void concurrentMixedDeltasSumToExactTotalUnderCountingGate() throws Exception {
+    SlidingWindowDetector detector = gated(8);
+    int[] deltas = { 1, 2, 3, 2, 1, 4, 2, 3 };
+    int expected = 0;
+    for (int delta : deltas) {
+      expected += delta;
+    }
+    int rounds = 200;
+    ExecutorService pool = Executors.newFixedThreadPool(deltas.length);
+    try {
+      for (int round = 0; round < rounds; round++) {
+        String key = "mixed-" + round;
+        long slice = 2_000L + round;
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Long>> reports = new ArrayList<>(deltas.length);
+        for (int delta : deltas) {
+          reports.add(
+            pool.submit(() -> {
+              start.await();
+              return detector.addCountAtSlice(key, delta, slice);
+            })
+          );
+        }
+        start.countDown();
+        for (Future<Long> report : reports) {
+          report.get(10, TimeUnit.SECONDS);
+        }
+        assertThat(detector.windowSumAt(key, slice))
+          .as("round %d: mixed deltas preserve exact sum", round)
+          .isEqualTo(expected);
+      }
+    } finally {
+      pool.shutdownNow();
+      pool.awaitTermination(3, TimeUnit.SECONDS);
+    }
   }
 }

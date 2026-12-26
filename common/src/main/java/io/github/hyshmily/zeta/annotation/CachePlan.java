@@ -19,11 +19,10 @@ import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.support.*;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.policy.GetPolicy;
+import io.github.hyshmily.zeta.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.PutPolicy;
+import io.github.hyshmily.zeta.policy.StalePolicy;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import java.lang.reflect.Array;
 import java.lang.reflect.Method;
@@ -150,25 +149,23 @@ sealed interface CachePlan {
   }
 
   /**
-   * {@code @ZetaPut}, optionally with the removals declared alongside it.
+   * {@code @ZetaPut} (one or more declarations), optionally with the removals declared alongside
+   * them.
    *
-   * <p><b>One written value plus N removals.</b> "Write the primary entry, then drop the index and
-   * list entries that now describe a stale set" is one business action, so it is one plan:
-   * {@code @ZetaPut(key = "'users:' + #result.id")} may carry any number of
-   * {@code @ZetaInvalidate} declarations. The removals keep their own target, condition and policy —
-   * the same {@link Invalidate.Operation} the removal-only plan runs — so one declaration's skipped
-   * condition or empty expansion can neither suppress nor re-resolve another's.
+   * <p><b>One written value per declaration plus N removals.</b> "Write the primary entry, then
+   * drop the index and list entries that now describe a stale set" is one business action, so it
+   * is one plan: {@code @ZetaPut(key = "'users:' + #result.id")} may be repeated on one method (and
+   * carry any number of {@code @ZetaInvalidate} declarations). Every write declaration is one
+   * {@link Store} with its own key, condition, unless, TTLs, sync and immediate flags; the stores
+   * execute in declaration order once the body returned. The removals keep their own target,
+   * condition and policy — the same {@link Invalidate.Operation} the removal-only plan runs — so
+   * one declaration's skipped condition or empty expansion can neither suppress nor re-resolve
+   * another's.
    */
   record Write(
     Method specific,
     ParameterBindings bindings,
-    Key key,
-    CompiledExpression condition,
-    CompiledExpression unless,
-    Ttl hardTtl,
-    Ttl softTtl,
-    @Nullable PutPolicy prebuiltPolicy,
-    boolean sync,
+    List<Store> stores,
     List<Invalidate.Operation> invalidations,
     boolean needsRoot,
     boolean needsPreContext,
@@ -179,52 +176,37 @@ sealed interface CachePlan {
     boolean optional
   ) implements CachePlan {
     public Write {
+      stores = List.copyOf(stores);
       invalidations = List.copyOf(invalidations);
     }
 
+    /**
+     * Builds a write plan holding every declared {@code @ZetaPut}, in declaration order, together
+     * with the co-declared removals.
+     */
     static Write of(
       Method specific,
       ParameterBindings bindings,
-      Key key,
-      CompiledExpression condition,
-      CompiledExpression unless,
-      Ttl hardTtl,
-      Ttl softTtl,
-      boolean sync,
+      List<Store> stores,
       List<Invalidate.Operation> invalidations,
       boolean optional
     ) {
-      PutPolicy prebuiltPolicy =
-        hardTtl.isConstant() && softTtl.isConstant()
-          ? new PutPolicy(hardTtl.evaluate(null), softTtl.evaluate(null), sync)
-          : null;
       Invalidate.Summary removals = Invalidate.Summary.of(invalidations);
-      boolean preContext =
-        condition.needsGuardContext() || (!key.resultDependent() && key.needsContext()) || removals.needsPreContext();
-      boolean postContext =
-        unless.needsGuardContext() ||
-        key.resultDependent() ||
-        hardTtl.needsContext() ||
-        softTtl.needsContext() ||
-        removals.needsPostContext();
-      boolean needsRoot = anyReferencesRoot(key, condition, unless, hardTtl, softTtl) || removals.needsRoot();
-      boolean snapshotBeforeBody =
-        bindings.mayContainArray() &&
-        (unless.referencesInvocationContext() ||
-          (key.resultDependent() && key.readsArguments()) ||
-          hardTtl.referencesInvocationContext() ||
-          softTtl.referencesInvocationContext() ||
-          removals.postReadsArguments());
+      boolean preContext = removals.needsPreContext();
+      boolean postContext = removals.needsPostContext();
+      boolean needsRoot = removals.needsRoot();
+      boolean postReadsArguments = removals.postReadsArguments();
+      for (Store store : stores) {
+        preContext |= store.needsPreContext();
+        postContext |= store.needsPostContext();
+        needsRoot |= store.needsRoot();
+        postReadsArguments |= store.postReadsArguments();
+      }
+      boolean snapshotBeforeBody = bindings.mayContainArray() && postReadsArguments;
       return new Write(
         specific,
         bindings,
-        key,
-        condition,
-        unless,
-        hardTtl,
-        softTtl,
-        prebuiltPolicy,
-        sync,
+        stores,
         invalidations,
         needsRoot,
         preContext,
@@ -236,12 +218,104 @@ sealed interface CachePlan {
       );
     }
 
-    /** The write policy: the prebuilt one, else the TTLs evaluated against the post-body context. */
-    PutPolicy policy(@Nullable ZetaEvaluationContext context) {
-      if (prebuiltPolicy != null) {
-        return prebuiltPolicy;
+    /**
+     * One declared {@code @ZetaPut}: its key shape, its own condition/unless guards, TTLs, and
+     * sync/immediate flags. Derived phase facts are fixed at resolution so the interceptor does not
+     * reclassify expressions per call.
+     */
+    static final class Store {
+
+      private final Key key;
+      private final CompiledExpression condition;
+      private final CompiledExpression unless;
+      private final Ttl hardTtl;
+      private final Ttl softTtl;
+      private final boolean sync;
+      private final boolean immediate;
+      private final @Nullable PutPolicy prebuiltPolicy;
+      private final boolean needsRoot;
+      private final boolean needsPreContext;
+      private final boolean needsPostContext;
+      private final boolean postReadsArguments;
+
+      private Store(
+        Key key,
+        CompiledExpression condition,
+        CompiledExpression unless,
+        Ttl hardTtl,
+        Ttl softTtl,
+        boolean sync,
+        boolean immediate
+      ) {
+        this.key = key;
+        this.condition = condition;
+        this.unless = unless;
+        this.hardTtl = hardTtl;
+        this.softTtl = softTtl;
+        this.sync = sync;
+        this.immediate = immediate;
+        this.prebuiltPolicy =
+          hardTtl.isConstant() && softTtl.isConstant()
+            ? PutPolicy.fromDeclared(hardTtl.evaluate(null), softTtl.evaluate(null), sync, immediate)
+            : null;
+        this.needsRoot = anyReferencesRoot(key, condition, unless, hardTtl, softTtl);
+        this.needsPreContext = condition.needsGuardContext() || (!key.resultDependent() && key.needsContext());
+        this.needsPostContext =
+          unless.needsGuardContext() || key.resultDependent() || hardTtl.needsContext() || softTtl.needsContext();
+        this.postReadsArguments =
+          unless.referencesInvocationContext() ||
+          (key.resultDependent() && key.readsArguments()) ||
+          hardTtl.referencesInvocationContext() ||
+          softTtl.referencesInvocationContext();
       }
-      return new PutPolicy(hardTtl.evaluate(context), softTtl.evaluate(context), sync);
+
+      static Store of(
+        Key key,
+        CompiledExpression condition,
+        CompiledExpression unless,
+        Ttl hardTtl,
+        Ttl softTtl,
+        boolean sync,
+        boolean immediate
+      ) {
+        return new Store(key, condition, unless, hardTtl, softTtl, sync, immediate);
+      }
+
+      Key key() {
+        return key;
+      }
+
+      CompiledExpression condition() {
+        return condition;
+      }
+
+      CompiledExpression unless() {
+        return unless;
+      }
+
+      boolean needsRoot() {
+        return needsRoot;
+      }
+
+      boolean needsPreContext() {
+        return needsPreContext;
+      }
+
+      boolean needsPostContext() {
+        return needsPostContext;
+      }
+
+      boolean postReadsArguments() {
+        return postReadsArguments;
+      }
+
+      /** The write policy: the prebuilt one, else the TTLs evaluated against the post-body context. */
+      PutPolicy policy(@Nullable ZetaEvaluationContext context) {
+        if (prebuiltPolicy != null) {
+          return prebuiltPolicy;
+        }
+        return PutPolicy.fromDeclared(hardTtl.evaluate(context), softTtl.evaluate(context), sync, immediate);
+      }
     }
   }
 
@@ -347,6 +421,8 @@ sealed interface CachePlan {
       private final InvalidatePolicy policy;
       private final CompiledExpression condition;
       private final @Nullable CompiledExpression expression;
+      private final boolean resultDependent;
+      private final @Nullable String keyPrefix;
 
       private Operation(
         int slot,
@@ -355,7 +431,9 @@ sealed interface CachePlan {
         @Nullable Key target,
         InvalidatePolicy policy,
         CompiledExpression condition,
-        @Nullable CompiledExpression expression
+        @Nullable CompiledExpression expression,
+        boolean resultDependent,
+        @Nullable String keyPrefix
       ) {
         this.slot = slot;
         this.kind = kind;
@@ -364,31 +442,67 @@ sealed interface CachePlan {
         this.policy = policy;
         this.condition = condition;
         this.expression = expression;
+        this.resultDependent = resultDependent;
+        this.keyPrefix = keyPrefix;
       }
 
-      static Operation single(Key key, InvalidatePolicy policy, CompiledExpression condition) {
-        return create(-1, Kind.SINGLE, key.resultDependent(), policy, condition, key, null);
+      static Operation single(
+        Key key,
+        InvalidatePolicy policy,
+        CompiledExpression condition,
+        boolean beforeInvocation
+      ) {
+        return create(-1, Kind.SINGLE, key.resultDependent(), policy, condition, key, null, null, beforeInvocation);
       }
 
-      static Operation prefix(Key prefix, InvalidatePolicy policy, CompiledExpression condition) {
-        return create(-1, Kind.PREFIX, prefix.resultDependent(), policy, condition, prefix, null);
+      static Operation prefix(
+        Key prefix,
+        InvalidatePolicy policy,
+        CompiledExpression condition,
+        boolean beforeInvocation
+      ) {
+        return create(
+          -1,
+          Kind.PREFIX,
+          prefix.resultDependent(),
+          policy,
+          condition,
+          prefix,
+          null,
+          null,
+          beforeInvocation
+        );
       }
 
+      /**
+       * Builds a batch operation; {@code keyPrefix} (when non-null and non-empty) is prepended
+       * verbatim to every expanded key.
+       */
       static Operation keys(
         CompiledExpression expression,
         int slot,
         InvalidatePolicy policy,
-        CompiledExpression condition
+        CompiledExpression condition,
+        @Nullable String keyPrefix,
+        boolean beforeInvocation
       ) {
         boolean resultDependent = slot < 0 && expression.referencesResult();
-        return create(slot, Kind.KEYS, resultDependent, policy, condition, null, expression);
+        String prefix = keyPrefix == null || keyPrefix.isEmpty() ? null : keyPrefix;
+        return create(slot, Kind.KEYS, resultDependent, policy, condition, null, expression, prefix, beforeInvocation);
       }
 
       /**
-       * Builds an operation and fixes its execution phase at plan time. Immediate invalidations run
-       * before the body. A deferred invalidation runs after the body when its condition or target
+       * Builds an operation and fixes its execution phase at plan time. Pre-invocation removals run
+       * before the body. A post-invocation removal runs after the body when its condition or target
        * reads invocation state; otherwise resolution happens before the body and only the apply is
-       * deferred. Fixing the phase here keeps the interceptor free of per-call branching.
+       * deferred. {@code policy.isImmediate()} controls only transaction {@code afterCommit}
+       * deferral, never the phase relative to the method body. Fixing the phase here keeps the
+       * interceptor free of per-call branching.
+       *
+       * <p>{@code resultDependent} is the null-key tolerance fact, fixed from the target
+       * expression: only a target that reads {@code #result} may resolve to {@code null} and skip;
+       * every other target treats a {@code null} resolution as a declaration error when its
+       * removal would run, whether or not a condition is present.
        */
       private static Operation create(
         int slot,
@@ -397,14 +511,16 @@ sealed interface CachePlan {
         InvalidatePolicy policy,
         CompiledExpression condition,
         @Nullable Key target,
-        @Nullable CompiledExpression expression
+        @Nullable CompiledExpression expression,
+        @Nullable String keyPrefix,
+        boolean beforeInvocation
       ) {
-        Phase phase = policy.immediate()
+        Phase phase = beforeInvocation
           ? Phase.BEFORE_BODY
           : condition.absent() && !resultDependent
             ? Phase.PRE_RESOLVE_POST_APPLY
             : Phase.AFTER_BODY;
-        return new Operation(slot, kind, phase, target, policy, condition, expression);
+        return new Operation(slot, kind, phase, target, policy, condition, expression, resultDependent, keyPrefix);
       }
 
       Phase phase() {
@@ -460,30 +576,41 @@ sealed interface CachePlan {
       /**
        * Resolves one phase.
        *
+       * <p>A {@code null} resolved key fails fast unless the target expression reads
+       * {@code #result}: adding a condition must never flip a null-key mistake into a silent
+       * no-op.
+       *
        * @return the resolved target, or {@code null} when nothing is to be removed
        */
       @Nullable
-      Object resolve(Method specific, Object[] args, @Nullable ZetaEvaluationContext context, boolean afterBody) {
+      Object resolve(
+        Method specific,
+        @Nullable Object[] args,
+        @Nullable ZetaEvaluationContext context,
+        boolean afterBody
+      ) {
         return switch (kind) {
-          case PREFIX, SINGLE -> afterBody ? target().resolveOrNull(args, context) : target().resolve(args, context);
+          case PREFIX, SINGLE -> afterBody && resultDependent
+            ? target().resolveOrNull(args, context)
+            : target().resolve(args, context);
           case KEYS -> resolveKeys(args, specific, afterBody, context);
         };
       }
 
       private @Nullable Object resolveKeys(
-        Object[] args,
+        @Nullable Object[] args,
         Method specific,
         boolean afterBody,
         @Nullable ZetaEvaluationContext context
       ) {
         Object value = slot >= 0 ? args[slot] : expression().getValue(context);
         if (value == null) {
-          if (!afterBody) {
+          if (!afterBody || !resultDependent) {
             throw nullKeyException(expression(), specific, "cache keys");
           }
           return null;
         }
-        List<String> keys = expand(value, specific);
+        List<String> keys = expand(value, specific, keyPrefix);
         return keys.isEmpty() ? null : keys;
       }
 
@@ -493,7 +620,7 @@ sealed interface CachePlan {
           return;
         }
         switch (kind) {
-          case PREFIX -> zeta.clearPrefix((String) resolved, policy);
+          case PREFIX -> zeta.invalidatePrefix((String) resolved, policy);
           case SINGLE -> zeta.invalidate((String) resolved, policy);
           case KEYS -> zeta.invalidateAll(castKeys(resolved), policy);
         }
@@ -516,26 +643,26 @@ sealed interface CachePlan {
        * Expands an array or iterable target into distinct keys, stopping at {@link #MAX_KEYS}.
        * Null elements are skipped and insertion order is preserved so the resulting batch is stable.
        * The cap turns an unbounded SpEL result into a fail-fast declaration error instead of a large
-       * invalidation burst.
+       * invalidation burst. A non-null {@code keyPrefix} is prepended verbatim to each key.
        */
-      private static List<String> expand(Object value, Method specific) {
+      private static List<String> expand(Object value, Method specific, @Nullable String keyPrefix) {
         if (value instanceof Iterable<?> iterable) {
-          return expandIterable(specific, iterable);
+          return expandIterable(specific, iterable, keyPrefix);
         }
         if (!value.getClass().isArray()) {
           throw new IllegalStateException("keys requires an array or Iterable, got " + value.getClass().getName());
         }
-        return expandArray(specific, value);
+        return expandArray(specific, value, keyPrefix);
       }
 
-      private static List<String> expandIterable(Method specific, Iterable<?> iterable) {
+      private static List<String> expandIterable(Method specific, Iterable<?> iterable, @Nullable String keyPrefix) {
         Iterator<?> elements = iterable.iterator();
         if (!elements.hasNext()) {
           return List.of();
         }
         Object first = elements.next();
         if (!elements.hasNext()) {
-          String key = stringifyKey(first, specific);
+          String key = stringifyPrefixed(first, specific, keyPrefix);
           return key == null ? List.of() : List.of(key);
         }
         Set<String> keys = new LinkedHashSet<>(
@@ -543,38 +670,53 @@ sealed interface CachePlan {
             ? CollectionSizing.capacity(Math.min(collection.size(), MAX_KEYS))
             : 16
         );
-        addKey(specific, keys, first);
+        addKey(specific, keys, first, keyPrefix);
         while (elements.hasNext()) {
-          addKey(specific, keys, elements.next());
+          addKey(specific, keys, elements.next(), keyPrefix);
         }
         return List.copyOf(keys);
       }
 
-      private static List<String> expandArray(Method specific, Object array) {
+      private static List<String> expandArray(Method specific, Object array, @Nullable String keyPrefix) {
         int length = Array.getLength(array);
         if (length == 0) {
           return List.of();
         }
         Object first = Array.get(array, 0);
         if (length == 1) {
-          String key = stringifyKey(first, specific);
+          String key = stringifyPrefixed(first, specific, keyPrefix);
           return key == null ? List.of() : List.of(key);
         }
         Set<String> keys = new LinkedHashSet<>(CollectionSizing.capacity(Math.min(length, MAX_KEYS)));
-        addKey(specific, keys, first);
+        addKey(specific, keys, first, keyPrefix);
         for (int i = 1; i < length; i++) {
-          addKey(specific, keys, Array.get(array, i));
+          addKey(specific, keys, Array.get(array, i), keyPrefix);
         }
         return List.copyOf(keys);
       }
 
-      private static void addKey(Method specific, Set<String> keys, @Nullable Object element) {
-        String key = stringifyKey(element, specific);
+      private static void addKey(
+        Method specific,
+        Set<String> keys,
+        @Nullable Object element,
+        @Nullable String keyPrefix
+      ) {
+        String key = stringifyPrefixed(element, specific, keyPrefix);
         if (key != null && keys.add(key) && keys.size() > MAX_KEYS) {
           throw new IllegalStateException(
             "keys on " + specific + " expands more than " + MAX_KEYS + " keys; split the batch"
           );
         }
+      }
+
+      /** Converts one batch element to its key and prepends the declared literal prefix when any. */
+      private static @Nullable String stringifyPrefixed(
+        @Nullable Object element,
+        Method specific,
+        @Nullable String keyPrefix
+      ) {
+        String key = stringifyKey(element, specific);
+        return key == null || keyPrefix == null ? key : keyPrefix + key;
       }
     }
   }
@@ -662,7 +804,10 @@ sealed interface CachePlan {
    * @return the read policy
    */
   static GetPolicy readPolicy(boolean softDisabled, StalePolicy stalePolicy, boolean report) {
-    return new GetPolicy(softDisabled ? StalePolicy.RETURN : stalePolicy, report, true);
+    return GetPolicy.defaults()
+      .withStalePolicy(softDisabled ? StalePolicy.RETURN : stalePolicy)
+      .withReport(report)
+      .withCallerRunsLoader(true);
   }
 
   /**
@@ -671,14 +816,19 @@ sealed interface CachePlan {
    * one per call. The shape is chosen once, so a plain hit never reclassifies it.
    *
    * <p><b>A key is the caller's own text.</b> The expression's result <em>is</em> the cache key —
-   * there is no prefix to prepend and no encoding to apply — so the only work left here is the
-   * conversion rule, and it lives in {@link CachePlan#stringifyKey}.
+   * there is no implicit namespace and no encoding to apply — so the only work left here is the
+   * conversion rule, and it lives in {@link CachePlan#stringifyKey}. An explicit
+   * {@code @ZetaInvalidate(keyPrefix = ...)} adds one literal prefix after resolution, and is
+   * never applied to a {@code null} result: a result-dependent key that safely navigates to
+   * {@code null} stays {@code null} and skips rather than becoming the bare prefix.
    *
    * <p><b>A bare argument reference skips the SpEL context.</b> {@code key = "#p0"} is the common
    * declaration on a single-argument method, and evaluating it would build an evaluation context
    * bound to the arguments on every call. The slot form reads the argument directly and still goes
    * through {@link CachePlan#stringifyKey}, so it keeps the conversion contract without paying for
-   * a context the expression never needed.
+   * a context the expression never needed. Its {@code "'prefix:' + #p0"} sibling behaves the same
+   * way and refuses a {@code null} argument with the null-key failure instead of concatenating
+   * {@code "prefix:null"}.
    */
   final class Key {
 
@@ -686,6 +836,7 @@ sealed interface CachePlan {
     private final String role;
     private final Method method;
     private final @Nullable String prefix;
+    private final @Nullable String keyPrefix;
     private final @Nullable String constant;
     private final CompiledExpression expression;
 
@@ -694,6 +845,7 @@ sealed interface CachePlan {
       String role,
       @Nullable String constant,
       @Nullable String prefix,
+      @Nullable String keyPrefix,
       int slot,
       CompiledExpression expression
     ) {
@@ -701,6 +853,7 @@ sealed interface CachePlan {
       this.role = role;
       this.method = method;
       this.prefix = prefix;
+      this.keyPrefix = keyPrefix;
       this.constant = constant;
       this.expression = expression;
     }
@@ -735,26 +888,60 @@ sealed interface CachePlan {
       return slot >= 0 || expression.referencesInvocationContext();
     }
 
+    /** The folded constant key when {@link #isConstant()}, or {@code null}. */
+    @Nullable
+    String constantKey() {
+      return constant;
+    }
+
+    /** The literal prefix folded from {@code keyPrefix} and any {@code "'prefix:' + #arg"} form. */
+    @Nullable
+    String effectivePrefix() {
+      return prefix != null ? prefix : keyPrefix;
+    }
+
+    /** Whether this key is a bare or prefixed single-argument slot. */
+    boolean isDirectOrPrefixedSlot() {
+      return slot >= 0;
+    }
+
     /**
      * The key, or {@code null} when the expression resolved to {@code null}.
      *
      * <p>A {@code null} expression result yields {@code null}: the caller decides whether that is
-     * fatal (a read) or a no-op (an after-body removal).
+     * fatal (a read or a result-independent removal) or a no-op (a {@code #result}-dependent
+     * removal that safely navigated to {@code null}). A literal {@link #keyPrefix} is prepended
+     * only to a non-{@code null} key.
      */
     @Nullable
-    String resolveOrNull(Object[] args, @Nullable ZetaEvaluationContext context) {
+    String resolveOrNull(@Nullable Object[] args, @Nullable ZetaEvaluationContext context) {
       if (constant != null) {
         return constant;
       }
       if (prefix != null) {
-        String text = prefix + args[slot];
+        Object argument = args[slot];
+        if (argument == null) {
+          throw nullKeyException(expression, method, role);
+        }
+        if (argument.getClass().isArray() || argument instanceof Collection<?> || argument instanceof Map<?, ?>) {
+          throw new IllegalStateException(
+            role +
+              " on " +
+              method +
+              " resolved to a container (" +
+              argument.getClass().getName() +
+              "); build an explicit String key in SpEL"
+          );
+        }
+        String text = prefix + argument;
         if (text.isBlank()) {
           throw blankKeyException(role, method);
         }
         return text;
       }
       Object value = slot >= 0 ? args[slot] : expression.getValue(context);
-      return stringifyKey(value, method, role);
+      String text = stringifyKey(value, method, role);
+      return text == null || keyPrefix == null ? text : keyPrefix + text;
     }
 
     /**
@@ -762,7 +949,7 @@ sealed interface CachePlan {
      *
      * @throws IllegalStateException when the expression resolves to {@code null}
      */
-    String resolve(Object[] args, @Nullable ZetaEvaluationContext context) {
+    String resolve(@Nullable Object[] args, @Nullable ZetaEvaluationContext context) {
       String resolved = resolveOrNull(args, context);
       if (resolved != null) {
         return resolved;
@@ -773,40 +960,50 @@ sealed interface CachePlan {
     /**
      * Resolves one declaration's key or prefix shape, folding a context-free expression to its
      * constant, a bare argument reference to its slot, or {@code 'prefix:' + #arg} to a prefixed
-     * slot.
+     * slot, optionally prepending a literal {@code keyPrefix} to every non-{@code null} resolved
+     * key (the {@code @ZetaInvalidate(keyPrefix = ...)} form).
      *
      * <p>A missing expression is a declaration error rather than an empty string: the annotation
      * layer already makes the attribute mandatory, so reaching here without one means a composed
      * annotation blanked it, and folding that to a shared empty key would let two methods collide.
      *
-     * @param method   the method the declaration belongs to
-     * @param compiled the compiled expression
-     * @param bindings the method's parameter bindings, consulted for the direct-slot form
-     * @param role     diagnostic label ({@code "cache key"} or {@code "cache prefix"})
+     * @param method    the method the declaration belongs to
+     * @param compiled  the compiled expression
+     * @param bindings  the method's parameter bindings, consulted for the direct-slot form
+     * @param role      diagnostic label ({@code "cache key"} or {@code "cache prefix"})
+     * @param keyPrefix a non-blank literal prefix to prepend, or {@code null}/blank for none
      * @return the resolved key shape
      */
-    static Key of(Method method, CompiledExpression compiled, ParameterBindings bindings, String role) {
+    static Key of(
+      Method method,
+      CompiledExpression compiled,
+      ParameterBindings bindings,
+      String role,
+      @Nullable String keyPrefix
+    ) {
+      String literalPrefix = keyPrefix == null || keyPrefix.isEmpty() ? null : keyPrefix;
       if (compiled.absent()) {
         throw new IllegalStateException(
           "no key expression is declared on " + method + "; write one, e.g. key = \"'users:' + #id\""
         );
       }
       if (compiled.isPureConstant()) {
-        return constant(method, role, compiled);
+        return constant(method, role, compiled, literalPrefix);
       }
       int directSlot = compiled.directArgumentSlot(method, bindings);
       if (directSlot >= 0) {
-        return new Key(method, role, null, null, directSlot, compiled);
+        return new Key(method, role, null, null, literalPrefix, directSlot, compiled);
       }
       CompiledExpression.PrefixedSlot prefixed = compiled.prefixedArgumentSlot(method, bindings);
       if (prefixed != null) {
-        return new Key(method, role, null, prefixed.prefix(), prefixed.slot(), compiled);
+        String mergedPrefix = literalPrefix == null ? prefixed.prefix() : literalPrefix + prefixed.prefix();
+        return new Key(method, role, null, mergedPrefix, null, prefixed.slot(), compiled);
       }
-      return new Key(method, role, null, null, -1, compiled);
+      return new Key(method, role, null, null, literalPrefix, -1, compiled);
     }
 
     /** Folds a context-free expression to the one key it produces. */
-    private static Key constant(Method method, String role, CompiledExpression compiled) {
+    private static Key constant(Method method, String role, CompiledExpression compiled, @Nullable String keyPrefix) {
       Object value;
       try {
         value = compiled.getValue(null);
@@ -820,7 +1017,8 @@ sealed interface CachePlan {
       if (folded == null) {
         throw nullKeyException(compiled, method, role);
       }
-      return new Key(method, role, folded, null, -1, CompiledExpression.ABSENT);
+      String prefixed = keyPrefix == null ? folded : keyPrefix + folded;
+      return new Key(method, role, prefixed, null, null, -1, CompiledExpression.ABSENT);
     }
   }
 
@@ -1071,7 +1269,7 @@ sealed interface CachePlan {
           overflow
         );
       }
-      CacheEntry.requireEncodableTtl(millis, role);
+      TtlPolicy.requireEncodableTtl(millis, role);
       return millis;
     }
 
@@ -1217,7 +1415,7 @@ sealed interface CachePlan {
         );
       }
       try {
-        CacheEntry.requireEncodableTtl(millis, role);
+        TtlPolicy.requireEncodableTtl(millis, role);
       } catch (IllegalArgumentException e) {
         throw new IllegalStateException(role + " '" + display + "' on " + method + " is out of range", e);
       }

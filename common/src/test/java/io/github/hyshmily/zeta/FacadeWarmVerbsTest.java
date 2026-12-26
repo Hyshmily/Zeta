@@ -28,18 +28,19 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.BatchCacheLoader;
+import io.github.hyshmily.zeta.CacheLoader;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
 import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.KeyPattern;
-import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
-import java.time.Duration;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
+import io.github.hyshmily.zeta.policy.RefreshPolicy;
+import io.github.hyshmily.zeta.policy.Ttl;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -49,25 +50,29 @@ import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentMatchers;
 
 /**
  * The facade warming plane ({@link Zeta#warm()}) and pattern-loader {@code refreshAll}.
  */
+@ZetaUnitTest
 class FacadeWarmVerbsTest {
 
   private static final KeyPattern PATTERN = KeyPattern.parse("users:*");
   private static final String KEY = "users:42";
   private static final String SECOND = "users:43";
 
-  private ZetaProperties properties;
-  private KeyPolicyRegistry policies;
+  private ZetaCacheProperties cacheProperties;
+  private ZetaWarmProperties warmProperties;
+  private KeyPolicyStore policies;
   private HotKeyCache cache;
   private Zeta zeta;
 
   @BeforeEach
   void setUp() {
-    properties = new ZetaProperties();
-    policies = new KeyPolicyRegistry(properties);
+    cacheProperties = new ZetaCacheProperties();
+    warmProperties = new ZetaWarmProperties();
+    policies = new KeyPolicyStore(cacheProperties, warmProperties);
     cache = mock(HotKeyCache.class);
     zeta = new DefaultZeta(cache, null, null, policies, null);
   }
@@ -80,6 +85,7 @@ class FacadeWarmVerbsTest {
       HeatTrigger.LOCAL,
       null,
       key -> "v",
+      null,
       new TtlDeclaration(30_000L, -1L)
     );
     when(cache.warmAsync(anyString(), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
@@ -92,7 +98,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("prewarm ignores the pattern's prewarm trigger: the caller named the key")
   void prewarmIgnoresThePrewarmTrigger() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, null, key -> "v", null, null);
     when(cache.warmAsync(anyString(), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
 
     assertThat(zeta.warm().prewarm(KEY).toCompletableFuture().join()).isEqualTo(WarmOutcome.STORED);
@@ -101,7 +107,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("prewarm answers NO_LOADER instead of throwing when the pattern declares none")
   void prewarmWithoutALoaderAnswersNoLoader() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, null, null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, null, null, null);
 
     assertThat(zeta.warm().prewarm(KEY).toCompletableFuture().join()).isEqualTo(WarmOutcome.NO_LOADER);
     verify(cache, never()).warmAsync(anyString(), any(), anyLong(), anyLong());
@@ -110,7 +116,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("prewarm answers ALREADY_RESIDENT without spending a load")
   void prewarmWithAResidentAnswersAlreadyResident() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", null, null);
     when(cache.hasLiveEntry(KEY)).thenReturn(true);
 
     assertThat(zeta.warm().prewarm(KEY).toCompletableFuture().join()).isEqualTo(WarmOutcome.ALREADY_RESIDENT);
@@ -120,8 +126,8 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("prewarm answers DISABLED when the global warm switch is off")
   void prewarmWithTheSwitchOffAnswersDisabled() {
-    properties.getWarm().setEnabled(false);
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", null);
+    warmProperties.setEnabled(false);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", null, null);
 
     assertThat(zeta.warm().prewarm(KEY).toCompletableFuture().join()).isEqualTo(WarmOutcome.DISABLED);
     verify(cache, never()).warmAsync(anyString(), any(), anyLong(), anyLong());
@@ -130,7 +136,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("prewarm with caller loader resolves the key's pattern lifetime through WarmGate")
   void prewarmWithCallerLoaderUsesPatternLifetime() {
-    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlDeclaration(45_000L, 5_000L));
+    policies.registerProgrammaticPattern(PATTERN, null, null, null, null, new TtlDeclaration(45_000L, 5_000L));
     when(cache.warmAsync(anyString(), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
 
     assertThat(
@@ -153,29 +159,28 @@ class FacadeWarmVerbsTest {
   }
 
   @Test
-  @DisplayName("prewarmAll skips blank keys, coalesces duplicates, and reports per-key outcomes")
+  @DisplayName("prewarmAll coalesces duplicates, reports per-key outcomes, and rejects null or blank keys")
   void prewarmAllDeduplicatesAndAggregatesOutcomes() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, null, key -> "v", null, null);
     when(cache.hasLiveEntry(KEY)).thenReturn(true);
     when(cache.warmAsync(eq(SECOND), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
 
-    Map<String, WarmOutcome> outcomes = zeta
-      .warm()
-      .prewarmAll(Arrays.asList(null, " ", KEY, SECOND, KEY))
-      .toCompletableFuture()
-      .join();
+    Map<String, WarmOutcome> outcomes = zeta.warm().prewarmAll(List.of(KEY, SECOND, KEY)).toCompletableFuture().join();
 
     assertThat(outcomes).containsExactly(
       Map.entry(KEY, WarmOutcome.ALREADY_RESIDENT),
       Map.entry(SECOND, WarmOutcome.STORED)
     );
     verify(cache, times(1)).warmAsync(eq(SECOND), any(), anyLong(), anyLong());
+    assertThatThrownBy(() -> zeta.warm().prewarmAll(Arrays.asList(null, " ", KEY))).isInstanceOf(
+      IllegalArgumentException.class
+    );
   }
 
   @Test
   @DisplayName("prewarmAll short-circuits to DISABLED without querying the cache when warming is off")
   void prewarmAllShortCircuitsWhenDisabled() {
-    properties.getWarm().setEnabled(false);
+    warmProperties.setEnabled(false);
 
     Map<String, WarmOutcome> outcomes = zeta.warm().prewarmAll(List.of(KEY, SECOND)).toCompletableFuture().join();
 
@@ -188,7 +193,7 @@ class FacadeWarmVerbsTest {
   @DisplayName("prewarmAll with BatchCacheLoader deduplicates keys and delegates one batch warm")
   @SuppressWarnings("unchecked")
   void prewarmAllWithBatchLoaderDelegatesToWarmBatchAsync() {
-    BatchCacheLoader<String, String> loader = keys -> Map.of(KEY, "v1", SECOND, "v2");
+    BatchCacheLoader<String> loader = keys -> Map.of(KEY, "v1", SECOND, "v2");
     Map<String, WarmOutcome> expected = Map.of(KEY, WarmOutcome.STORED, SECOND, WarmOutcome.STORED);
     when(cache.warmBatchAsync(eq(List.of(KEY, SECOND)), same(loader), any())).thenReturn(
       CompletableFuture.completedStage(expected)
@@ -196,30 +201,33 @@ class FacadeWarmVerbsTest {
 
     Map<String, WarmOutcome> outcomes = zeta
       .warm()
-      .prewarmAll(Arrays.asList(null, " ", KEY, SECOND, KEY), loader)
+      .prewarmAll(List.of(KEY, SECOND, KEY), loader)
       .toCompletableFuture()
       .join();
 
     assertThat(outcomes).isEqualTo(expected);
     verify(cache).warmBatchAsync(eq(List.of(KEY, SECOND)), same(loader), any());
+    assertThatThrownBy(() -> zeta.warm().prewarmAll(Arrays.asList(null, " ", KEY), loader)).isInstanceOf(
+      IllegalArgumentException.class
+    );
   }
 
   @Test
   @DisplayName("prewarmAll with a batch loader resolves each key's pattern lifetime")
   @SuppressWarnings("unchecked")
   void prewarmAllWithBatchLoaderResolvesPatternLifetime() {
-    properties.getWarm().setEnabled(false);
-    BatchCacheLoader<String, String> loader = keys -> Map.of();
+    warmProperties.setEnabled(false);
+    BatchCacheLoader<String> loader = keys -> Map.of();
 
     assertThat(zeta.warm().prewarmAll(List.of(KEY), loader).toCompletableFuture().join()).containsExactly(
       Map.entry(KEY, WarmOutcome.DISABLED)
     );
 
-    properties.getWarm().setEnabled(true);
-    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlDeclaration(20_000L, 5_000L));
+    warmProperties.setEnabled(true);
+    policies.registerProgrammaticPattern(PATTERN, null, null, null, null, new TtlDeclaration(20_000L, 5_000L));
     when(cache.warmBatchAsync(eq(List.of(KEY)), same(loader), any())).thenAnswer(inv -> {
-      Function<String, TtlContract> resolver = inv.getArgument(2);
-      assertThat(resolver.apply(KEY)).isEqualTo(new TtlContract(20_000L, 5_000L));
+      Function<String, Ttl> resolver = inv.getArgument(2);
+      assertThat(resolver.apply(KEY)).isEqualTo(Ttl.fromMillis(20_000L, 5_000L));
       return CompletableFuture.completedStage(Map.of(KEY, WarmOutcome.STORED));
     });
 
@@ -231,7 +239,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("renew asynchronously reloads a live resident and skips absent keys without touching the source")
   void renewReloadsOnlyLiveResidents() {
-    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null, null);
     when(cache.hasLiveEntry(KEY)).thenReturn(true);
     when(cache.hasLiveEntry(SECOND)).thenReturn(false);
     when(cache.renewAsync(eq(KEY), any())).thenReturn(WarmOutcome.STORED.stage());
@@ -245,7 +253,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("renew and renewAll support caller-supplied loaders and skip absent entries")
   void renewWithCallerLoaderAndPatternRenewAllSkipAbsentEntries() {
-    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null, null);
     when(cache.hasLiveEntry(KEY)).thenReturn(true);
     when(cache.hasLiveEntry(SECOND)).thenReturn(false);
     when(cache.renewAsync(eq(KEY), any())).thenReturn(WarmOutcome.STORED.stage());
@@ -282,18 +290,21 @@ class FacadeWarmVerbsTest {
 
     Map<String, WarmOutcome> outcomes = zeta
       .warm()
-      .renewAll(Arrays.asList(KEY, KEY, " "), keys -> Map.of())
+      .renewAll(List.of(KEY, KEY), keys -> Map.of())
       .toCompletableFuture()
       .join();
 
     assertThat(outcomes).containsEntry(KEY, WarmOutcome.STORED);
     verify(cache).renewBatchAsync(eq(List.of(KEY)), any());
+    assertThatThrownBy(() -> zeta.warm().renewAll(Arrays.asList(KEY, " "), keys -> Map.of())).isInstanceOf(
+      IllegalArgumentException.class
+    );
   }
 
   @Test
   @DisplayName("renewAll with a batch loader answers DISABLED without touching the engine")
   void renewAllWithABatchLoaderHonoursTheWarmSwitch() {
-    properties.getWarm().setEnabled(false);
+    warmProperties.setEnabled(false);
 
     Map<String, WarmOutcome> outcomes = zeta
       .warm()
@@ -312,19 +323,29 @@ class FacadeWarmVerbsTest {
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("no pattern declares a background loader for key 'users:42'");
 
-    verify(cache, never()).refresh(anyString(), any(Supplier.class), any(RefreshPolicy.class), any());
-    verify(cache, never()).refresh(anyString(), any(CacheLoader.class), any(RefreshPolicy.class), any());
+    verify(cache, never()).refresh(
+      anyString(),
+      ArgumentMatchers.<Supplier<Object>>any(),
+      any(RefreshPolicy.class),
+      any()
+    );
+    verify(cache, never()).refresh(
+      anyString(),
+      ArgumentMatchers.<CacheLoader<Object>>any(),
+      any(RefreshPolicy.class),
+      any()
+    );
   }
 
   @Test
   @DisplayName("refreshAll fans out through each key's pattern loader")
   void refreshAllFansOutThroughThePatternLoader() {
-    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null, null);
 
     zeta.refreshAll(List.of(KEY, SECOND), RefreshPolicy.defaults());
 
-    verify(cache).refresh(eq(KEY), any(CacheLoader.class), eq(RefreshPolicy.defaults()), any());
-    verify(cache).refresh(eq(SECOND), any(CacheLoader.class), eq(RefreshPolicy.defaults()), any());
+    verify(cache).refresh(eq(KEY), ArgumentMatchers.<CacheLoader<Object>>any(), eq(RefreshPolicy.defaults()), any());
+    verify(cache).refresh(eq(SECOND), ArgumentMatchers.<CacheLoader<Object>>any(), eq(RefreshPolicy.defaults()), any());
   }
 
   @Test
@@ -335,6 +356,7 @@ class FacadeWarmVerbsTest {
       HeatTrigger.LOCAL,
       null,
       key -> "v",
+      null,
       new TtlDeclaration(30_000L, -1L)
     );
 
@@ -343,7 +365,7 @@ class FacadeWarmVerbsTest {
     assertThat(view.resolve(KEY).ttl().hardTtlMs()).isEqualTo(30_000L);
     // The prefix rule is the one the data plane applies to the key itself.
     assertThat(view.resolve(KEY)).isEqualTo(view.resolvePattern("users:*"));
-    assertThat(view.defaultPolicy().ttl().hardTtlMs()).isEqualTo(properties.getHardTtlMs());
+    assertThat(view.defaultPolicy().ttl().hardTtlMs()).isEqualTo(cacheProperties.resolvedHardTtlMs());
     // A bare key nobody declares still resolves the global default.
     assertThat(view.resolve("home_banner")).isEqualTo(view.defaultPolicy());
   }
@@ -360,7 +382,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("resolveForKeepWarm answers null when no pattern can renew the key")
   void resolveForKeepWarmAnswersNullForADeclinedKey() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.OFF, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.OFF, key -> "v", null, null);
 
     assertThat(policies.resolveForKeepWarm(KEY)).isNull();
   }
@@ -368,7 +390,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("resolveForKeepWarm answers the policy when its pattern opts into renewal")
   void resolveForKeepWarmAnswersTheOptedInPolicy() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.ANY, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.ANY, key -> "v", null, null);
 
     assertThat(policies.resolveForKeepWarm(KEY)).isEqualTo(policies.resolve(KEY));
     // A key nothing declares inherits the global keep-warm default, which is OFF.
@@ -378,7 +400,7 @@ class FacadeWarmVerbsTest {
   @Test
   @DisplayName("the warming view answers the global switch and the armed state")
   void warmingViewAnswersStateQueries() {
-    properties.getWarm().setEnabled(false);
+    warmProperties.setEnabled(false);
     when(cache.isKeepWarmArmed(KEY)).thenReturn(true);
 
     Zeta.Warm view = zeta.warm();

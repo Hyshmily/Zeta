@@ -15,57 +15,85 @@
  */
 package io.github.hyshmily.zeta.sync.local;
 
-import io.github.hyshmily.zeta.sync.ConsumerProperties;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.hyshmily.zeta.util.Internal;
-import jakarta.validation.constraints.Positive;
-import jakarta.validation.constraints.PositiveOrZero;
+import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.NotNull;
+import java.time.Duration;
 import lombok.Getter;
 import lombok.Setter;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
 /**
- * Configuration properties for the instance-to-instance cache synchronization
- * mechanism (INVALIDATE / REFRESH and the clear family).
- *
- * <p>Binds to the {@code zeta.sync} prefix in Spring configuration sources.
- *
- * <p>Controls the deduplication window for redundant broadcasts, the jitter window that spreads
- * peer reloads and the ordered dispatcher's budget.
- *
- * @see CacheSyncPublisher
- * @see CacheSyncListener
+ * Configuration properties for instance-to-instance cache synchronization ({@code zeta.sync}).
  */
 @Getter
 @Setter
 @Validated
 @ConfigurationProperties(prefix = "zeta.sync")
 @Internal
-public class CacheSyncProperties extends ConsumerProperties {
+public class CacheSyncProperties {
 
-  /**
-   * Delay (ms) before pending sync records are flushed to the sync publisher.
-   * Combines multiple writes into one batch. Deliberately small (50ms): the
-   * window is the sync plane's propagation latency, so it trades merge
-   * efficiency for freshness — peers see a write within ~50ms.
-   */
-  @PositiveOrZero
-  private long flushDelayMs = 50;
+  /** Fixed broadcast deduplication window in milliseconds. */
+  public static final long DEDUP_WINDOW_MS = 10_000L;
 
-  /** Time window (seconds) for deduplicating repeated broadcasts of one cache key.
-   * Within this window, a send that does not outrank the recorded claim is silently
-   * dropped; an equal-version INVALIDATE still replaces a REFRESH claim. */
-  @Positive
-  private int dedupWindowSeconds = 10;
+  /** Fixed maximum entries retained in the broadcast deduplication cache. */
+  public static final int DEDUP_MAX_SIZE = 10_000;
 
-  /** Maximum number of entries in the in-memory deduplication cache.
-   * When full, Caffeine's Window TinyLFU policy evicts entries. */
-  @Positive
-  private int dedupMaxSize = 10_000;
+  /** Fixed scheduler pool size for jittered sync follow-up tasks. */
+  public static final int SCHEDULER_POOL_SIZE = 6;
 
-  public CacheSyncProperties() {
-    setJitterMs(50);
-    setSchedulerPoolSize(6);
-    setMaxPendingUnits(50_000);
+  /** Fixed global cap (weighted units) on tasks pending in the sync dispatcher. */
+  public static final int MAX_PENDING_UNITS = 50_000;
+
+  /** Plane activation override; {@code null} follows {@code zeta.cluster.enabled}. */
+  private @Nullable Boolean enabled;
+
+  /** Delay before pending sync records are flushed as one batch. */
+  @NotNull
+  private Duration flushDelay = Duration.ofMillis(50);
+
+  /** Maximum random start jitter before a key's first dispatcher cycle; {@code 0} disables. */
+  @NotNull
+  private Duration jitter = Duration.ofMillis(50);
+
+  /** Returns the flush delay in milliseconds. */
+  public long flushDelayMillis() {
+    return flushDelay == null ? 0L : flushDelay.toMillis();
+  }
+
+  /** Returns the start jitter in milliseconds. */
+  public long jitterMillis() {
+    return jitter == null ? 0L : jitter.toMillis();
+  }
+
+  /** Validates that {@link #flushDelay} is not negative and fits in millisecond precision. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.sync.flush-delay must not be negative")
+  public boolean isFlushDelayValid() {
+    if (flushDelay == null || flushDelay.isNegative()) {
+      return false;
+    }
+    try {
+      return flushDelay.toMillis() >= 0L;
+    } catch (ArithmeticException e) {
+      return false;
+    }
+  }
+
+  /** Validates that {@link #jitter} is not negative and fits in millisecond precision. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.sync.jitter must not be negative")
+  public boolean isJitterValid() {
+    if (jitter == null || jitter.isNegative()) {
+      return false;
+    }
+    try {
+      return jitter.toMillis() >= 0L;
+    } catch (ArithmeticException e) {
+      return false;
+    }
   }
 }

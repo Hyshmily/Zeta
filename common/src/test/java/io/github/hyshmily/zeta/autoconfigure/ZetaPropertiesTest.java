@@ -18,278 +18,326 @@ package io.github.hyshmily.zeta.autoconfigure;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.policy.HeatTrigger;
+import io.github.hyshmily.zeta.sync.DecisionProperties;
+import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
+import jakarta.validation.ValidatorFactory;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.util.unit.DataSize;
 
 /**
- * Tests for {@link ZetaProperties}, verifying default values, validation and TTL ownership.
+ * Tests for the Zeta 2.0 configuration properties: defaults, Bean Validation constraints, derived
+ * internal limits, cluster activation helpers, and transport TLS/frame bounds.
  */
+@ZetaUnitTest
 class ZetaPropertiesTest {
 
-  private static final Validator VALIDATOR = Validation.buildDefaultValidatorFactory().getValidator();
+  private static ValidatorFactory validatorFactory;
+  private static Validator validator;
 
-  private ZetaProperties props() {
-    return new ZetaProperties();
+  @BeforeAll
+  static void setUpValidator() {
+    validatorFactory = Validation.buildDefaultValidatorFactory();
+    validator = validatorFactory.getValidator();
   }
 
-  /**
-   * Verifies that a freshly created ZetaProperties has the expected default values.
-   */
-  @Test
-  void shouldHaveDefaultValues() {
-    ZetaProperties p = props();
-    assertThat(p.getTopK()).isEqualTo(100);
-    assertThat(p.getWidth()).isEqualTo(50_000);
-    assertThat(p.getDepth()).isEqualTo(5);
-    assertThat(p.getDecay()).isEqualTo(0.92);
-    assertThat(p.getMinCount()).isEqualTo(10);
+  @AfterAll
+  static void closeValidator() {
+    validatorFactory.close();
   }
 
-  /**
-   * The default configuration passes Bean Validation. In particular, the floating-point knobs
-   * must use decimal constraints: {@code @Min}/{@code @Max} do not support {@code double}, and
-   * Hibernate Validator would throw {@code UnexpectedTypeException} during binding when the host
-   * application has {@code spring-boot-starter-validation} on the classpath.
-   */
   @Test
   void defaultsPassBeanValidation() {
-    assertThat(violationMessages(props())).isEmpty();
+    assertThat(violationMessages(new ZetaAppProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaMonitorProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaDetectorProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaCacheProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaLoadProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaReportProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaWarmProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaCircuitBreakerProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaClusterProperties())).isEmpty();
+    assertThat(violationMessages(new ZetaExecutorProperties())).isEmpty();
+    assertThat(violationMessages(new CacheSyncProperties())).isEmpty();
+    assertThat(violationMessages(new DecisionProperties())).isEmpty();
+    assertThat(violationMessages(new TransportProperties())).isEmpty();
   }
 
-  /** The collision-decay base is a probability: values above 1 are rejected at binding. */
   @Test
-  void decayAboveOneIsRejected() {
-    ZetaProperties p = props();
-    p.setDecay(1.5);
+  void detectorAndMonitorAndWarmDefaultsMatchContract() {
+    ZetaDetectorProperties detector = new ZetaDetectorProperties();
+    assertThat(detector.getTopK()).isEqualTo(100);
+    assertThat(detector.getMinCount()).isEqualTo(10);
+    assertThat(detector.getInterval()).isEqualTo(Duration.ofMillis(500));
+    assertThat(ZetaDetectorProperties.WIDTH).isEqualTo(65_536);
+    assertThat(ZetaDetectorProperties.DEPTH).isEqualTo(5);
+    assertThat(ZetaDetectorProperties.DECAY).isEqualTo(0.92);
+    assertThat(ZetaDetectorProperties.SKETCH_WINDOW_COUNT).isEqualTo(4);
+    assertThat(ZetaDetectorProperties.EXPELLED_QUEUE_CAPACITY).isEqualTo(10_000);
 
-    assertThat(violationPropertyPaths(p)).contains("decay");
+    ZetaMonitorProperties monitor = new ZetaMonitorProperties();
+    assertThat(monitor.isRedactKeys()).isTrue();
+
+    ZetaWarmProperties warm = new ZetaWarmProperties();
+    assertThat(warm.getPrewarm()).isEqualTo(HeatTrigger.OFF);
+    assertThat(warm.getKeepWarm()).isEqualTo(HeatTrigger.OFF);
+    assertThat(warm.getKeepWarmJitter()).isEqualTo(0.15d);
   }
 
-  /** Every positive integer knob rejects 0 instead of failing later in a constructor. */
   @Test
-  void positiveIntegerKnobsRejectZero() {
-    ZetaProperties p = props();
-    p.setReportIntervalMs(0);
-    p.setDetectIntervalMs(0);
-    p.getCache().setMaxSize(0);
-    p.getCache().setTombstoneMaximumSize(0);
-    p.getCache().setTombstoneTtlSeconds(0);
+  void keepWarmJitterValidatesFiniteBounds() {
+    ZetaWarmProperties zero = new ZetaWarmProperties();
+    zero.setKeepWarmJitter(0.0d);
+    assertThat(violationPropertyPaths(zero)).isEmpty();
 
-    assertThat(violationPropertyPaths(p)).contains(
-      "reportIntervalMs",
-      "detectIntervalMs",
-      "cache.maxSize",
-      "cache.tombstoneMaximumSize",
-      "cache.tombstoneTtlSeconds"
+    ZetaWarmProperties max = new ZetaWarmProperties();
+    max.setKeepWarmJitter(0.5d);
+    assertThat(violationPropertyPaths(max)).isEmpty();
+
+    for (double invalid : new double[] {
+      -0.01d,
+      0.51d,
+      Double.NaN,
+      Double.POSITIVE_INFINITY,
+      Double.NEGATIVE_INFINITY,
+    }) {
+      ZetaWarmProperties props = new ZetaWarmProperties();
+      props.setKeepWarmJitter(invalid);
+      assertThat(violationPropertyPaths(props)).contains("keepWarmJitterValid");
+    }
+  }
+
+  @Test
+  void positiveKnobsRejectZero() {
+    ZetaDetectorProperties detector = new ZetaDetectorProperties();
+    detector.setTopK(0);
+    detector.setInterval(Duration.ZERO);
+    assertThat(violationPropertyPaths(detector)).contains("topK", "intervalValid");
+
+    ZetaCacheProperties cache = new ZetaCacheProperties();
+    cache.setMaxSize(0);
+    assertThat(violationPropertyPaths(cache)).contains("maxSize");
+
+    ZetaReportProperties report = new ZetaReportProperties();
+    report.setInterval(Duration.ZERO);
+    assertThat(violationPropertyPaths(report)).contains("intervalValid");
+  }
+
+  @Test
+  void cacheAndLoadDerivedLimitsScaleAndAvoidOverflow() {
+    ZetaCacheProperties small = new ZetaCacheProperties();
+    small.setMaxSize(500);
+    assertThat(small.derivedTombstoneMaxSize()).isEqualTo(10_000);
+
+    ZetaCacheProperties medium = new ZetaCacheProperties();
+    medium.setMaxSize(250_000);
+    assertThat(medium.derivedTombstoneMaxSize()).isEqualTo(25_000);
+
+    ZetaCacheProperties huge = new ZetaCacheProperties();
+    huge.setMaxSize(2_000_000);
+    assertThat(huge.derivedTombstoneMaxSize()).isEqualTo(100_000);
+
+    ZetaLoadProperties load = new ZetaLoadProperties();
+    assertThat(load.timeoutMillis()).isEqualTo(3_000L);
+    assertThat(load.refreshTimeoutMillis()).isEqualTo(5_000L);
+    assertThat(load.derivedInFlightTtlMillis()).isEqualTo(5_000L);
+    assertThat(small.derivedTombstoneTtlMs(load)).isEqualTo(600_000L);
+
+    load.setTimeout(Duration.ofSeconds(10));
+    load.setRefreshTimeout(Duration.ofMinutes(10));
+    assertThat(load.derivedInFlightTtlMillis()).isEqualTo(12_000L);
+    assertThat(small.derivedTombstoneTtlMs(load)).isEqualTo(1_200_000L);
+  }
+
+  @Test
+  void circuitBreakerWindowAndExceptionFiltersAreValidated() {
+    ZetaCircuitBreakerProperties tooSmall = new ZetaCircuitBreakerProperties();
+    tooSmall.setWindow(Duration.ofMillis(5));
+    assertThat(violationPropertyPaths(tooSmall)).contains("windowValid");
+
+    ZetaCircuitBreakerProperties tooLarge = new ZetaCircuitBreakerProperties();
+    tooLarge.setWindow(Duration.ofMillis(ZetaCircuitBreakerProperties.MAX_WINDOW_MS + 1L));
+    assertThat(violationPropertyPaths(tooLarge)).contains("windowValid");
+
+    ZetaCircuitBreakerProperties missing = new ZetaCircuitBreakerProperties();
+    missing.setIncludeExceptions(List.of("com.missing.DoesNotExist"));
+    assertThat(violationPropertyPaths(missing)).contains("exceptionFiltersValid");
+
+    ZetaCircuitBreakerProperties nonThrowable = new ZetaCircuitBreakerProperties();
+    nonThrowable.setExcludeExceptions(List.of("java.lang.String"));
+    assertThat(violationPropertyPaths(nonThrowable)).contains("exceptionFiltersValid");
+
+    ZetaCircuitBreakerProperties valid = new ZetaCircuitBreakerProperties();
+    valid.setIncludeExceptions(List.of("java.io.IOException"));
+    valid.setExcludeExceptions(List.of("java.lang.IllegalArgumentException"));
+    assertThat(violationPropertyPaths(valid)).isEmpty();
+  }
+
+  @Test
+  void ttlEncodabilityBoundsAndDefaultsAreValidated() {
+    ZetaCacheProperties defaults = new ZetaCacheProperties();
+    assertThat(defaults.getHardTtl()).isEqualTo("5m");
+    assertThat(defaults.resolvedHardTtlMs()).isEqualTo(300_000L);
+
+    ZetaCacheProperties permanent = new ZetaCacheProperties();
+    permanent.setHardTtl("permanent");
+    assertThat(violationMessages(permanent)).isEmpty();
+    assertThat(permanent.resolvedHardTtlMs()).isEqualTo(Long.MAX_VALUE);
+
+    ZetaCacheProperties outOfRange = new ZetaCacheProperties();
+    outOfRange.setHardTtl("3000000000000ms");
+    assertThat(violationPropertyPaths(outOfRange)).contains("hardTtlEncodable");
+  }
+
+  @Test
+  void clusterConstantsAdaptiveFloorAndActivationHelpersMatchContract() {
+    ZetaClusterProperties props = new ZetaClusterProperties();
+    assertThat(ZetaClusterProperties.CLOCK_MAX_FORWARD_DRIFT_MS).isEqualTo(60_000L);
+    assertThat(ZetaClusterProperties.RING_VIRTUAL_NODES).isEqualTo(500);
+    assertThat(ZetaClusterProperties.ADAPTIVE_FLOOR_MAX_MS).isEqualTo(3_000L);
+    assertThat(props.heartbeatTimeoutMillis()).isEqualTo(10_000L);
+    assertThat(props.adaptiveFloorMillis()).isEqualTo(3_000L);
+    props.setHeartbeatTimeout(Duration.ofSeconds(1));
+    assertThat(props.adaptiveFloorMillis()).isEqualTo(1_000L);
+
+    MockEnvironment empty = new MockEnvironment();
+    assertThat(ZetaClusterProperties.hasWorkers(empty)).isFalse();
+    assertThat(ZetaClusterProperties.isClusterDefaultActive(empty)).isFalse();
+    assertThat(ZetaClusterProperties.isAnyClusterPlaneActive(empty)).isFalse();
+
+    MockEnvironment withWorkers = new MockEnvironment().withProperty("zeta.workers[0]", "worker-1:9090");
+    assertThat(ZetaClusterProperties.hasWorkers(withWorkers)).isTrue();
+    assertThat(ZetaClusterProperties.isClusterDefaultActive(withWorkers)).isTrue();
+    assertThat(ZetaClusterProperties.isPlaneActive(withWorkers, "zeta.report")).isTrue();
+    assertThat(ZetaClusterProperties.isAnyClusterPlaneActive(withWorkers)).isTrue();
+
+    MockEnvironment killSwitch = new MockEnvironment()
+      .withProperty("zeta.workers", "worker-1:9090")
+      .withProperty("zeta.cluster.enabled", "false");
+    assertThat(ZetaClusterProperties.isClusterDefaultActive(killSwitch)).isFalse();
+    assertThat(ZetaClusterProperties.isPlaneActive(killSwitch, "zeta.sync")).isFalse();
+    assertThat(ZetaClusterProperties.isAnyClusterPlaneActive(killSwitch)).isFalse();
+
+    MockEnvironment singlePlane = new MockEnvironment()
+      .withProperty("zeta.workers", "worker-1:9090")
+      .withProperty("zeta.cluster.enabled", "false")
+      .withProperty("zeta.decision.enabled", "true");
+    assertThat(ZetaClusterProperties.isPlaneActive(singlePlane, "zeta.decision")).isTrue();
+    assertThat(ZetaClusterProperties.isAnyClusterPlaneActive(singlePlane)).isTrue();
+
+    MockEnvironment workerRole = new MockEnvironment()
+      .withProperty("zeta.workers", "worker-1:9090")
+      .withProperty("zeta.worker.enabled", "true")
+      .withProperty("zeta.report.enabled", "true");
+    assertThat(ZetaClusterProperties.isClusterDefaultActive(workerRole)).isFalse();
+    assertThat(ZetaClusterProperties.isAnyClusterPlaneActive(workerRole)).isFalse();
+  }
+
+  @Test
+  void transportPropertiesValidateDataSizeAuthTokensDiscoveryRefreshAndTlsSources() {
+    TransportProperties defaults = new TransportProperties();
+    assertThat(defaults.getPort()).isEqualTo(TransportProperties.DEFAULT_PORT);
+    assertThat(defaults.getMaxFrameSize()).isEqualTo(DataSize.ofMegabytes(8));
+    assertThat(defaults.maxFrameBytes()).isEqualTo(8 * 1024 * 1024);
+    assertThat(defaults.getDiscoveryRefresh()).isEqualTo(Duration.ofSeconds(30));
+    assertThat(defaults.discoveryRefreshMillis()).isEqualTo(30_000L);
+    assertThat(defaults.getAuthTokens()).isEmpty();
+    assertThat(defaults.primaryAuthToken()).isNull();
+    assertThat(defaults.normalizedAuthTokens()).isEmpty();
+    assertThat(defaults.getTls().getBundle()).isEmpty();
+    assertThat(defaults.getTls().isReload()).isTrue();
+    assertThat(TransportProperties.AUTH_HEADER).isEqualTo("x-zeta-auth");
+
+    TransportProperties tokens = new TransportProperties();
+    tokens.setAuthTokens(List.of("  primary  ", "secondary"));
+    assertThat(violationPropertyPaths(tokens)).isEmpty();
+    assertThat(tokens.primaryAuthToken()).isEqualTo("primary");
+    assertThat(tokens.normalizedAuthTokens()).containsExactly("primary", "secondary");
+
+    TransportProperties blankToken = new TransportProperties();
+    blankToken.setAuthTokens(List.of("ok", "   "));
+    assertThat(violationPropertyPaths(blankToken)).contains("authTokensValid");
+
+    TransportProperties nullToken = new TransportProperties();
+    nullToken.setAuthTokens(Arrays.asList("ok", null));
+    assertThat(violationPropertyPaths(nullToken)).contains("authTokensValid");
+
+    TransportProperties nullTokenList = new TransportProperties();
+    nullTokenList.setAuthTokens(null);
+    assertThat(violationPropertyPaths(nullTokenList)).contains("authTokensValid");
+
+    TransportProperties badRefresh = new TransportProperties();
+    badRefresh.setDiscoveryRefresh(Duration.ZERO);
+    assertThat(violationPropertyPaths(badRefresh)).contains("discoveryRefreshValid");
+
+    TransportProperties tooSmall = new TransportProperties();
+    tooSmall.setMaxFrameSize(DataSize.ofBytes(512));
+    assertThat(violationPropertyPaths(tooSmall)).contains("maxFrameSizeValid");
+
+    TransportProperties tooLarge = new TransportProperties();
+    tooLarge.setMaxFrameSize(DataSize.ofBytes(WireFrame.MAX_FRAME_BYTES + 1L));
+    assertThat(violationPropertyPaths(tooLarge)).contains("maxFrameSizeValid");
+
+    TransportProperties halfTls = new TransportProperties();
+    halfTls.getTls().setEnabled(true);
+    halfTls.getTls().setCertChain("/etc/tls/cert.pem");
+    assertThat(violationPropertyPaths(halfTls)).contains("tls.keyPairConsistent");
+
+    halfTls.getTls().setPrivateKey("/etc/tls/key.pem");
+    assertThat(violationPropertyPaths(halfTls)).isEmpty();
+
+    TransportProperties bundleOnly = new TransportProperties();
+    bundleOnly.getTls().setEnabled(true);
+    bundleOnly.getTls().setBundle("zeta-tls");
+    assertThat(violationPropertyPaths(bundleOnly)).isEmpty();
+
+    bundleOnly.getTls().setTrustCert("/etc/tls/ca.pem");
+    assertThat(violationPropertyPaths(bundleOnly)).contains("tls.tlsSourceExclusive");
+
+    TransportProperties bundleAndCert = new TransportProperties();
+    bundleAndCert.getTls().setBundle("zeta-tls");
+    bundleAndCert.getTls().setCertChain("/etc/tls/cert.pem");
+    bundleAndCert.getTls().setPrivateKey("/etc/tls/key.pem");
+    assertThat(violationPropertyPaths(bundleAndCert)).contains("tls.tlsSourceExclusive");
+  }
+
+  @Test
+  void effectiveRefreshConcurrencyClampsAndExecutorRejectsCoreAboveMax() {
+    ZetaLoadProperties load = new ZetaLoadProperties();
+    assertThat(load.effectiveRefreshConcurrency(16)).isEqualTo(8);
+    load.setRefreshConcurrency(64);
+    assertThat(load.effectiveRefreshConcurrency(16)).isEqualTo(16);
+    load.setRefreshConcurrency(0);
+    assertThat(load.effectiveRefreshConcurrency(10)).isEqualTo(5);
+
+    ZetaExecutorProperties executors = new ZetaExecutorProperties();
+    executors.setCorePoolSize(64);
+    executors.setMaxPoolSize(32);
+    assertThat(violationMessages(executors)).contains(
+      "zeta.executors.max-pool-size must be >= zeta.executors.core-pool-size"
     );
   }
 
-  /**
-   * The breaker divides its window into buckets; {@code windowTimeMs < windowBuckets} would
-   * otherwise survive binding and fail at the first {@code CircuitBreaker} construction.
-   */
-  @Test
-  void circuitBreakerWindowGeometryIsValidated() {
-    ZetaProperties p = props();
-    p.getCircuitBreaker().setWindowTimeMs(5);
-    p.getCircuitBreaker().setWindowBuckets(10);
-
-    assertThat(violationMessages(p)).contains(
-      "zeta.local.circuit-breaker.window-time-ms must be >= zeta.local.circuit-breaker.window-buckets"
-    );
+  private static <T> Set<String> violationMessages(T properties) {
+    return validator.validate(properties).stream().map(ConstraintViolation::getMessage).collect(Collectors.toSet());
   }
 
-  /** The 24-bit ring bounds both bucket count and window duration at binding time. */
-  @Test
-  void circuitBreakerWindowUpperBoundsAreValidated() {
-    ZetaProperties p = props();
-    p.getCircuitBreaker().setWindowBuckets(8_388_608);
-    p.getCircuitBreaker().setWindowTimeMs(1_099_511_758_849L);
-
-    assertThat(violationPropertyPaths(p)).contains("circuitBreaker.windowBuckets", "circuitBreaker.windowTimeMs");
-  }
-
-  /** Packed entry TTL bounds fail at binding rather than on the first cache write. */
-  @Test
-  void ttlEncodabilityBoundsAreValidated() {
-    ZetaProperties validPermanent = props();
-    validPermanent.setHardTtlMs(Long.MAX_VALUE);
-    validPermanent.setSoftTtlMs(Long.MAX_VALUE);
-    assertThat(violationMessages(validPermanent)).isEmpty();
-
-    ZetaProperties outOfRange = props();
-    outOfRange.setHardTtlMs(3_000_000_000_000L);
-    outOfRange.setSoftTtlMs(3_000_000_000_000L);
-    assertThat(violationPropertyPaths(outOfRange)).contains("hardTtlEncodable", "softTtlEncodable");
-  }
-
-  /**
-   * The TTL fields carry both the default and the configured value: Spring's
-   * binder overlays a property onto the initialized field, so a second
-   * "override" field would only add a branch and make an explicit 0
-   * indistinguishable from "unset".
-   */
-  @Test
-  void ttlFieldsCarryDefaultsDirectly() {
-    ZetaProperties p = props();
-    assertThat(p.getHardTtlMs()).isEqualTo(300_000L);
-    assertThat(p.getSoftTtlMs()).isZero();
-    assertThat(p.getWarm().getPrewarm().getTrigger()).isEqualTo(HeatTrigger.OFF);
-    assertThat(p.getWarm().getKeepWarm().getTrigger()).isEqualTo(HeatTrigger.OFF);
-  }
-
-  /**
-   * An explicit soft TTL of 0 disables soft expiry; it must not fall back to a
-   * default in a later resolution layer.
-   */
-  @Test
-  void softTtlCanBeDisabledWithZero() {
-    ZetaProperties p = props();
-    p.setSoftTtlMs(0L);
-    assertThat(p.getSoftTtlMs()).isZero();
-  }
-
-  /**
-   * Verifies the default values for the ConsistentHashing nested config.
-   */
-  @Test
-  void consistentHashing_shouldHaveDefaultValues() {
-    ZetaProperties p = props();
-    assertThat(p.getConsistentHashing().isEnabled()).isTrue();
-    assertThat(p.getConsistentHashing().getVirtualNodes()).isEqualTo(500);
-  }
-
-  /**
-   * Verifies the default values for the Heartbeat nested config.
-   */
-  @Test
-  void heartbeat_shouldHaveDefaultValues() {
-    ZetaProperties p = props();
-    assertThat(p.getHeartbeat().getTimeoutMs()).isEqualTo(10000);
-    assertThat(p.getHeartbeat().getMinAliveWorkers()).isEqualTo(0);
-  }
-
-  /**
-   * The refresh limiter cannot exceed the shared load pool: a higher configured
-   * value is clamped, and the default stays half the pool.
-   */
-  @Test
-  void effectiveRefreshMaxPoolsClampsToTheEffectiveLoadPool() {
-    ZetaProperties p = props();
-    p.setExecutorMaxPoolSize(16);
-    p.setRefreshMaxPools(64);
-
-    assertThat(p.effectiveRefreshMaxPools()).isEqualTo(16);
-
-    p.setRefreshMaxPools(0);
-    assertThat(p.effectiveRefreshMaxPools()).isEqualTo(8);
-
-    p.setLoadExecutorMaxPoolSize(10);
-    p.setRefreshMaxPools(0);
-    assertThat(p.effectiveRefreshMaxPools()).isEqualTo(5);
-  }
-
-  @Test
-  void dedicatedExecutorSizesInheritTheSharedDefaults() {
-    ZetaProperties p = props();
-    p.setExecutorCorePoolSize(4);
-    p.setExecutorMaxPoolSize(12);
-    p.setExecutorQueueCapacity(100);
-
-    assertThat(p.effectiveLoadCorePoolSize()).isEqualTo(4);
-    assertThat(p.effectiveLoadMaxPoolSize()).isEqualTo(12);
-    assertThat(p.effectiveLoadQueueCapacity()).isEqualTo(100);
-    assertThat(p.effectiveSendCorePoolSize()).isEqualTo(4);
-    assertThat(p.effectiveSendMaxPoolSize()).isEqualTo(12);
-    assertThat(p.effectiveSendQueueCapacity()).isEqualTo(100);
-
-    p.setLoadExecutorCorePoolSize(2);
-    p.setLoadExecutorMaxPoolSize(6);
-    p.setLoadExecutorQueueCapacity(50);
-    p.setSendExecutorCorePoolSize(1);
-    p.setSendExecutorMaxPoolSize(3);
-    p.setSendExecutorQueueCapacity(20);
-
-    assertThat(p.effectiveLoadCorePoolSize()).isEqualTo(2);
-    assertThat(p.effectiveLoadMaxPoolSize()).isEqualTo(6);
-    assertThat(p.effectiveLoadQueueCapacity()).isEqualTo(50);
-    assertThat(p.effectiveSendCorePoolSize()).isEqualTo(1);
-    assertThat(p.effectiveSendMaxPoolSize()).isEqualTo(3);
-    assertThat(p.effectiveSendQueueCapacity()).isEqualTo(20);
-  }
-
-  /**
-   * The executor's core size above its maximum makes the pool constructor
-   * reject the configuration; the properties reject it before any bean is
-   * created.
-   */
-  @Test
-  void executorPoolSizeValidationRejectsCoreAboveMax() {
-    ZetaProperties p = props();
-    p.setExecutorCorePoolSize(64);
-    p.setExecutorMaxPoolSize(32);
-
-    assertThat(violationMessages(p)).contains(
-      "zeta.local.executor-max-pool-size must be >= zeta.local.executor-core-pool-size"
-    );
-  }
-
-  @Test
-  void dedicatedPoolSizeValidationRejectsAnEffectiveCoreAboveMax() {
-    ZetaProperties p = props();
-    p.setExecutorCorePoolSize(16);
-    p.setExecutorMaxPoolSize(32);
-    p.setLoadExecutorMaxPoolSize(8);
-
-    assertThat(violationMessages(p)).contains(
-      "the effective load and send executor max pool sizes must be >= their effective core pool sizes"
-    );
-  }
-
-  /**
-   * The feed-loop range is checked only while the tuner is enabled: at
-   * {@code off} the two values are inert.
-   */
-  @Test
-  void reportIntervalValidationAppliesOnlyWhenTuningIsEnabled() {
-    ZetaProperties p = props();
-    p.setReportIntervalMinMs(200);
-    p.setReportIntervalMaxMs(100);
-
-    assertThat(violationMessages(p)).contains(
-      "zeta.local.report-interval-max-ms must be >= zeta.local.report-interval-min-ms"
-    );
-
-    p.setReportIntervalTuning(ZetaProperties.ReportIntervalTuning.OFF);
-    assertThat(violationMessages(p)).doesNotContain(
-      "zeta.local.report-interval-max-ms must be >= zeta.local.report-interval-min-ms"
-    );
-  }
-
-  /**
-   * The adaptive floor is the lower clamp and timeout-ms the ceiling; an
-   * inverted pair would make the timeout stop being a bound.
-   */
-  @Test
-  void heartbeatAdaptiveWindowValidationRejectsFloorAboveTimeout() {
-    ZetaProperties p = props();
-    p.getHeartbeat().setAdaptiveFloorMs(20_000);
-
-    assertThat(violationMessages(p)).contains(
-      "zeta.local.heartbeat.adaptive-floor-ms must be <= zeta.local.heartbeat.timeout-ms"
-    );
-  }
-
-  private static Set<String> violationMessages(ZetaProperties properties) {
-    return VALIDATOR.validate(properties).stream().map(ConstraintViolation::getMessage).collect(Collectors.toSet());
-  }
-
-  private static Set<String> violationPropertyPaths(ZetaProperties properties) {
-    return VALIDATOR.validate(properties)
+  private static <T> Set<String> violationPropertyPaths(T properties) {
+    return validator
+      .validate(properties)
       .stream()
       .map(violation -> violation.getPropertyPath().toString())
       .collect(Collectors.toSet());

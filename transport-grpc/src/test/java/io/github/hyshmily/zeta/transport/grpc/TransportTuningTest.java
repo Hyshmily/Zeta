@@ -18,69 +18,104 @@ package io.github.hyshmily.zeta.transport.grpc;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.Validation;
+import jakarta.validation.Validator;
 import java.time.Duration;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.springframework.util.unit.DataSize;
 
-/** Tests for {@link TransportTuning}: what the deployment set, and what the permit derives to. */
+/** Unit tests for {@link TransportTuning} resolution, invariants, and property bounds. */
+@ZetaUnitTest
 class TransportTuningTest {
 
+  private static final Validator VALIDATOR = Validation.buildDefaultValidatorFactory().getValidator();
+
   @Test
-  void theDefaultPropertiesBoundBothSessionQueuesAndPermitPingsBelowTheInterval() {
+  void defaultPropertiesUseInternalDefaultsAndCapPermitAt7500ms() {
     TransportTuning tuning = TransportTuning.of(new TransportProperties());
 
-    assertThat(tuning.outboundCapacity()).isEqualTo(256);
-    assertThat(tuning.outboundQueueBytes()).isEqualTo(1024 * 1024);
-    assertThat(tuning.flowControlWindowBytes()).isEqualTo(256 * 1024);
+    assertThat(tuning.outboundCapacity()).isEqualTo(TransportProperties.DEFAULT_OUTBOUND_QUEUE);
+    assertThat(tuning.outboundQueueBytes()).isEqualTo(TransportProperties.DEFAULT_OUTBOUND_QUEUE_BYTES);
+    assertThat(tuning.flowControlWindowBytes()).isEqualTo(TransportProperties.DEFAULT_FLOW_CONTROL_WINDOW);
     assertThat(tuning.keepAliveMillis()).isEqualTo(30_000L);
-    // A quarter-interval margin: a client pings from its last read, so its ping can arrive
-    // slightly early relative to the server's receipt and must still be accepted.
-    assertThat(tuning.permitKeepAliveMillis()).isEqualTo(22_500L);
-    assertThat(tuning.permitKeepAliveMillis()).isLessThan(tuning.keepAliveMillis());
-  }
-
-  @Test
-  void ofResolvesEveryPropertyAndDerivesThePermit() {
-    TransportProperties grpc = new TransportProperties();
-    grpc.setMaxInboundMessageBytes(2 * 1024 * 1024);
-    grpc.setOutboundQueue(32);
-    grpc.setOutboundQueueBytes(64 * 1024);
-    grpc.setFlowControlWindow(128 * 1024);
-    grpc.setKeepAliveTime(Duration.ofSeconds(10));
-    grpc.setKeepAliveTimeout(Duration.ofSeconds(3));
-    grpc.setKeepAliveWithoutCalls(false);
-
-    TransportTuning tuning = TransportTuning.of(grpc);
-
-    assertThat(tuning.maxInboundMessageBytes()).isEqualTo(2 * 1024 * 1024);
-    assertThat(tuning.outboundCapacity()).isEqualTo(32);
-    assertThat(tuning.outboundQueueBytes()).isEqualTo(64 * 1024);
-    assertThat(tuning.flowControlWindowBytes()).isEqualTo(128 * 1024);
-    assertThat(tuning.keepAliveMillis()).isEqualTo(10_000L);
-    assertThat(tuning.keepAliveTimeoutMillis()).isEqualTo(3_000L);
-    assertThat(tuning.keepAliveWithoutCalls()).isFalse();
-    // 10 s is Netty's floor, so the smallest accepted interval still leaves a 2.5 s margin.
+    assertThat(tuning.keepAliveWithoutCalls()).isTrue();
     assertThat(tuning.permitKeepAliveMillis()).isEqualTo(7_500L);
   }
 
   @Test
-  void aPermitNeverReachesTheIntervalItself() {
-    TransportProperties grpc = new TransportProperties();
-    grpc.setKeepAliveTime(Duration.ofSeconds(10));
+  void ofResolvesConfigurablePropertiesAndCapsPermitForRollingUpgrades() {
+    TransportProperties properties = new TransportProperties();
+    properties.setMaxFrameSize(DataSize.ofMegabytes(2));
+    properties.setKeepAliveTime(Duration.ofSeconds(60));
+    properties.setKeepAliveTimeout(Duration.ofSeconds(3));
 
-    // The margin is at least one millisecond, so the permit stays below the ping interval instead
-    // of letting a ping that arrives a hair early trip the server's limiter.
-    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isEqualTo(7_500L);
-    assertThat(TransportTuning.of(grpc).permitKeepAliveMillis()).isLessThan(10_000L);
+    TransportTuning tuning = TransportTuning.of(properties);
+
+    assertThat(tuning.maxInboundMessageBytes()).isEqualTo(2 * 1024 * 1024);
+    assertThat(tuning.keepAliveMillis()).isEqualTo(60_000L);
+    assertThat(tuning.keepAliveTimeoutMillis()).isEqualTo(3_000L);
+    assertThat(tuning.keepAliveWithoutCalls()).isTrue();
+    assertThat(tuning.permitKeepAliveMillis()).isEqualTo(7_500L);
   }
 
   @Test
-  void theRecordRejectsValuesThatBypassTheDerivedPermit() {
-    assertThatThrownBy(() -> new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 30_000L))
-      .as("a permit equal to the ping interval would reject every ping from an in-sync peer")
-      .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new TransportTuning(512, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L))
-      .as("the frame limit is bounded by the wire frame ceiling")
-      .isInstanceOf(IllegalArgumentException.class);
+  void permitNeverReachesMinimumInterval() {
+    TransportProperties properties = new TransportProperties();
+    properties.setKeepAliveTime(Duration.ofSeconds(10));
+
+    assertThat(TransportTuning.of(properties).permitKeepAliveMillis()).isEqualTo(7_500L).isLessThan(10_000L);
+  }
+
+  @Test
+  void recordRejectsOutOfBoundsValues() {
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 30_000L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, -1L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(512, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(WireFrame.MAX_FRAME_BYTES + 1, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 0, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 64, 512, 256 * 1024, 30_000L, 10_000L, true, 7_500L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 64, 1 << 20, 65_534, 30_000L, 10_000L, true, 7_500L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 9_999L, 10_000L, true, 7_500L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 9L, true, 7_500L)
+    ).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void pingIntervalAndTimeoutBelowNettyFloorsAreRejectedByBeanValidation() {
+    TransportProperties properties = new TransportProperties();
+    properties.setKeepAliveTime(Duration.ofMillis(400));
+    Set<ConstraintViolation<TransportProperties>> intervalViolations = VALIDATOR.validate(properties);
+    assertThat(intervalViolations)
+      .extracting(violation -> violation.getPropertyPath().toString())
+      .contains("keepAliveTimeValid");
+
+    TransportProperties badTimeout = new TransportProperties();
+    badTimeout.setKeepAliveTimeout(Duration.ofMillis(1));
+    Set<ConstraintViolation<TransportProperties>> timeoutViolations = VALIDATOR.validate(badTimeout);
+    assertThat(timeoutViolations)
+      .extracting(violation -> violation.getPropertyPath().toString())
+      .contains("keepAliveTimeoutValid");
   }
 }

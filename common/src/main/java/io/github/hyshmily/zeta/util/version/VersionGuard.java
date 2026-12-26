@@ -16,8 +16,8 @@
 package io.github.hyshmily.zeta.util.version;
 
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.model.DecisionStamp;
-import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
+import io.github.hyshmily.zeta.heat.DecisionStamp;
+import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.atomic.LongAdder;
@@ -48,7 +48,7 @@ import org.jspecify.annotations.Nullable;
  * owner).
  *
  * @see WorkerListener
- * @see CacheSyncListener
+ * @see SyncReceiver
  */
 @Internal
 @Slf4j
@@ -165,34 +165,26 @@ public final class VersionGuard {
   }
 
   /**
-   * Removal guard: identical to {@link #shouldSkipValueWrite} except that an <b>equal</b> version
-   * applies instead of skipping — only a strictly newer resident outranks a removal. A removal must
-   * win at its own stamp, or a soft-expired entry that was already condemned would survive it.
-   *
-   * <p>Rationale (design decisions: version comparison): replaying an equal-version refresh re-fetches the
-   * authoritative value (or falls back to a local invalidation when no value channel
-   * exists) and heals an over-stamped entry, while skipping would pin the stale value
-   * until the next write for the key or its whole TTL. The extra work for a genuine
-   * duplicate (same write, same version) is one reload plus an idempotent overwrite.
+   * Removal guard: skips only when the resident entry is strictly newer than
+   * {@code incomingDataVersion}; an equal stamp applies so a removal wins at its own version
+   * (design decisions: version comparison).
    *
    * @param existing            the existing cache entry; may be {@code null} (returns {@code false})
-   * @param incomingDataVersion the data stamp from the incoming REFRESH message
-   * @return {@code true} if the incoming refresh should be skipped (existing entry is
-   *         strictly newer); {@code false} if it should be applied
+   * @param incomingDataVersion the data stamp from the incoming removal or hint
+   * @return {@code true} if the existing entry is strictly newer and the removal should be skipped;
+   *         {@code false} if it should be applied
    */
   public static boolean shouldSkipRemoval(@Nullable CacheEntry existing, long incomingDataVersion) {
     return skip(existing, true, incomingDataVersion);
   }
 
   /**
-   * Single-space comparison behind {@link #shouldSkipValueWrite} and
-   * {@link #shouldSkipRemoval}: the two receivers differ in exactly one cell —
-   * how an <b>equal</b> version is treated.
+   * Single comparison behind {@link #shouldSkipValueWrite} and {@link #shouldSkipRemoval}:
+   * {@code equalApplies} selects whether an equal stamp applies (removals) or skips (value writes).
    *
    * @param entry        the existing cache entry; may be {@code null} (returns {@code false})
-   * @param equalApplies {@code true} → an <b>equal</b> stamp applies (strictly-newer skip,
-   *                     the REFRESH receiver, design decisions: version comparison); {@code false} → an equal stamp
-   *                     skips
+   * @param equalApplies {@code true} for removals (strictly-newer skip); {@code false} for value
+   *                     writes (equal-or-newer skip)
    * @param incoming     the data stamp from the incoming sync message
    * @return {@code true} if the incoming message should be skipped; {@code false} if it should be applied
    */
@@ -201,7 +193,7 @@ public final class VersionGuard {
       return false;
     }
 
-    long version = entry.getDataVersion();
+    long version = entry.dataVersion();
     if (version <= 0L) {
       // Unknown makes the weakest claim: accept any real stamp.
       return false;

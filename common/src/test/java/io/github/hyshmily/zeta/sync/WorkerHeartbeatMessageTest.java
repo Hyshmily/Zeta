@@ -19,12 +19,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
 /**
  * The heartbeat record's own invariants: one normalized Worker identity and one optional tenant.
  * Frame encoding and decoding are covered by {@code WireCodecTest}.
  */
+@ZetaUnitTest
 class WorkerHeartbeatMessageTest {
 
   @Test

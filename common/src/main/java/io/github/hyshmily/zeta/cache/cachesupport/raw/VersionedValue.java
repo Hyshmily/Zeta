@@ -15,7 +15,7 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.raw;
 
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
+import io.github.hyshmily.zeta.CacheLoader;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.util.function.Supplier;
@@ -50,11 +50,7 @@ public record VersionedValue(Object value, long dataVersion) {
    * @param clock  the node-local stamp allocator
    * @return a supplier producing the stamped value, or {@code null} when the source is empty
    */
-  public static Supplier<VersionedValue> stampedReload(
-    String key,
-    CacheLoader<String, Object> loader,
-    StampClock clock
-  ) {
+  public static Supplier<VersionedValue> stampedReload(String key, CacheLoader<Object> loader, StampClock clock) {
     return () -> {
       long stamp = clock.nextStamp();
       Object value = loader.reload(key);

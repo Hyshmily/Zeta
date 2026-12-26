@@ -1,4 +1,5 @@
 # Java
+target/
 **/target/**
 packaging/
 !**/target/testresult/
@@ -9,6 +10,7 @@ packaging/
 *.ear
 hs_err_pid*
 dependency-reduced-pom.xml
+.flattened-pom.xml
 
 # IDE
 .idea/
@@ -44,42 +46,28 @@ replay_pid*
 *.pid
 
 # Backup files
-*~
 *.bak
 *.orig
-*.swp
-
-# GPG signing backup (maven-gpg-plugin)
 *.releaseBackup
-
-# Version plugin backup (maven-versions-plugin)
 *.versionsBackup
 
 # Generated docs
 HELP.md
 
-# Environment / transient files
-common/cp.txt
+# Python & verification artifacts
+__pycache__/
+*.py[cod]
+results/
+jcstress-results-*.bin.gz
+Crash_*.java
+reproducer_*
 
-# k6 test results
-k6/result/*.json
-
-
-
-# AI agent instructions
-AGENTS.md
-CLAUDE.md
-
-# OpenCode config
-files.opencode/
-
-.opencode/
-.flattened-pom.xml
+# Agent / local tooling state
+.claude/
+.github/modernize/
+.history/
+.mimosa/
+.workbuddy/
 /sandbox/
-*.mimosa/
-*.history/
-.workbuddy
-/run-mvn.cmd
 .tmp.driveupload/
 .tmp.drivedownload/
-.tmp_jol/

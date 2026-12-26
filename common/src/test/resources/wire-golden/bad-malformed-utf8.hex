@@ -1,0 +1,7 @@
+# WireCodec golden vector: bad-malformed-utf8 (negative input, ByteReader replacement contract)
+# tag: 4 (TAG_HEARTBEAT)
+# payload: appName="order", id=3, epoch=17, workerId=[0xFF, 0xFE] (invalid UTF-8 sequence)
+# expected: ByteReader uses StandardCharsets.UTF_8 decoding, yielding "\uFFFD\uFFFD" with zero remaining bytes
+
+04 06 6F 72 64 65 72 00 00 00 00 00 00 00 03 00
+00 00 00 00 00 00 11 02 FF FE

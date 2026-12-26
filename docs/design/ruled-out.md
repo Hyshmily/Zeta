@@ -74,15 +74,20 @@ keeps the same four bytes, covers 68 years, and reduces idempotence to "a decode
 lands in the seconds unit again" (`CacheEntry.encodeTtl`).
 
 **A distributed lock (`LockProvider`/`RedisLockProvider`).** One implementation, no second
-provider, no in-tree caller. Cross-instance locking is the application's problem.
+provider, no in-tree caller: a lock that only one deployment could supply left other deployments
+silently unprotected while callers believed the cache serialized their load. Cross-instance locking
+is the application's problem.
 
 **An L2, a regionalized keyspace, or a logical hot limit.** A second tier or a per-region key
-space adds a consistency problem Zeta does not need; L1 + TTL convergence is the product.
+space adds a consistency problem Zeta does not need, and a per-region hot limit would let two
+regions independently warm the same key while each believed the other's heat was capped; L1 + TTL
+convergence is the product.
 
 **A sharded local table (`zeta.local.shard-count`).** The property was bound, documented and
-advertised as partitioning L1, but no code read it: `HotKeyCache` owns one Caffeine table and the
-annotation layer used to encode a namespace into the key. It implied a partitioning feature that does not
-exist; removed with its metadata entry and CONFIG rows. Owner: `ZetaProperties`.
+advertised as partitioning L1, but no code read it: an operator could tune a shard count that never
+changed capacity, eviction or lock contention while `HotKeyCache` owns one Caffeine table. It
+implied a partitioning feature that does not
+exist; removed with its metadata entry and CONFIG rows. Owner: `ZetaCacheProperties` (formerly `ZetaProperties`).
 
 **Value compression / a value codec in L1.** Per-hit decompression for values that are often
 incompressible, plus a second place where the stored form differed from the caller's value.
@@ -92,18 +97,22 @@ Values are stored as passed.
 forces every reader to distinguish two empties, and interacts badly with admission and
 versioning.
 
-**`try/finally` dedup invalidation on the load path.** Destroys the dedup cache on every
-successful load and forces the next caller to re-run the supplier; success ages out through the
-dedup TTL instead.
+**Keeping a completed result in the dedup table until a TTL expires.** SingleFlight is dedup, not
+a cache: a completed-result window would serve a value nobody revalidated and make a later miss
+return stale data until the window aged out. The leader retires its flight as soon as the load
+settles — success and failure alike — so a later miss re-runs the reader; there is no completed
+result to invalidate in `finally` because the settlement path already removes the flight.
 
-**`CALLER_RUNS` on the load or send pool.** A correctness bug, not back-pressure.
+**`CALLER_RUNS` on the load or send pool.** A correctness bug, not back-pressure: a saturated
+load pool would run the loader on the caller's thread inside a cache bin lock, and a slow source
+would then stall every reader of the key instead of shedding the request.
 
 **Inter-bucket padding in the breaker failure counter.** `failureCounts` used a 128-byte stride
 (`long[buckets × 16]`) to give each time bucket its own cache lines, but every concurrent failure
 write targets the one live bucket — padding cannot reduce that contention, while it taxed every
 rate scan with a cache miss per bucket and cost 16× the memory. The only cross-bucket writer is
 the rotation's reset of the bucket it enters, too rare to justify the layout. Replaced by a plain
-contiguous `long[]` (2026-10). Owner: `CircuitBreaker`.
+contiguous `long[]`. Owner: `CircuitBreaker`.
 
 **A monitor per breaker bucket.** Each time slice carried its own `Bucket` monitor, on the premise
 that ten buckets spread settlement contention across the window. They do not: the buckets are clock
@@ -111,14 +120,14 @@ slices, not thread shards, so every concurrent settlement of the live slice targ
 monitor while the other nine sit read-only until the clock reaches them. The monitor also made the
 rate scan take one lock per bucket. Replaced by one packed `window | failures | successes` word in
 an `AtomicLongArray`: the rotation is one CAS, the scan is one atomic read per bucket, and the ten
-objects disappear (2026-11, see [Load protection](cache-engine.md#load-protection)). Owner: `CircuitBreaker`.
+objects disappear (see [Load protection](cache-engine.md#load-protection)). Owner: `CircuitBreaker`.
 
 **Folding the breaker's `Epoch` into one `long`.** All nine fields fit the bit budget only after
 truncating the generation and the timestamp precision, and the premise was that CLOSED traffic pays
 for them. It does not: the CLOSED path only reads the immutable reference, and a new `Epoch` is
 allocated a handful of times per HALF_OPEN episode — a few objects per recovery, not per request.
 Trading timestamp wraparound and generation truncation for those allocations is a negative-return
-optimisation, so the reference stays (2026-11). Owner: `CircuitBreaker`.
+optimisation, so the reference stays. Owner: `CircuitBreaker`.
 
 **A versioned success watermark in front of the breaker's success sweep.** The trip gate packed a
 16-bit window version above a 48-bit success total so a steady-failure window could skip the
@@ -129,8 +138,7 @@ second evaluation of any window that had seen a success spun forever on the sett
 rotation calls `evaluateThreshold` last, on the same shared thread, so the spin also trapped the
 only thread that could have advanced the version — a permanent livelock of the failing request and
 of every shard's window, with the breaker still `CLOSED`. Deleted rather than repaired: the volume
-floor alone is an exact gate, needs no cross-window state, and leaves nothing to keep in sync
-(2026-10). Owner: `CircuitBreaker`.
+floor alone is an exact gate, needs no cross-window state, and leaves nothing to keep in sync. Owner: `CircuitBreaker`.
 
 **A separate `lastHalfOpenAttempt` gate, and episode retirement by zeroing the quota.** Two fields
 and a packed `probeState` for one state machine, and every gap between them was reachable. The
@@ -142,7 +150,7 @@ indistinguishable from a fresh episode to any thread that read the packed quota 
 write landed: it admitted a probe into the episode that had just failed, which could reopen again
 and pay the credit penalty a second time, or close the breaker just before the reopening thread
 overwrote it. Both windows are gone once state, generation, quota, credit and timer are one immutable
-`Epoch` swapped by one CAS (2026-10, see [Load protection](cache-engine.md#load-protection)). Owner:
+`Epoch` swapped by one CAS (see [Load protection](cache-engine.md#load-protection)). Owner:
 `CircuitBreaker`.
 
 **A table-wide flush for a prefix clear.** It is wrong for the same reason prefixes exist — clearing
@@ -157,6 +165,25 @@ breaker and keep hitting the failing source. It also spends one `HALF_OPEN` prob
 belongs to neither domain. Grouping by `CircuitBreakerRegistry.shardOf` costs a grouping map only
 when the batch actually spans shards. Owner: `SingleFlight.loadBatch`,
 `CircuitBreakerRegistry.forEachShard`.
+
+**A Lombok `@Builder` or mutable draft wrapper beside `CacheEntry.create`.** Two construction APIs for
+the same entry let a caller supply raw timestamps that disagreed with the durations, bypassing TTL
+validation and deadline arithmetic; a separate mutable `EntryDraft` builder also allocated an
+intermediate object on every write and re-encoded packed TTL fields on soft-expiry re-arms.
+`CacheEntry.create`, `withSoftExpireAt`, and `withRefreshed` are the only entry-construction paths
+now; `CacheEntry`'s constructors are `private`, and `TtlPolicy` owns all deadline arithmetic.
+
+**A global soft TTL (`zeta.cache.soft-ttl`).** One property opened a stale-while-revalidate window
+for every entry in the deployment, arming background refreshes that run the loader outside the
+caller's transaction, security and MDC context — a method whose body depends on request-scoped
+state silently refreshed under a context its author never chose, and a deployment could only switch
+soft windows off fleet-wide. It also fought per-key declarations: prior fallback shapes let a
+global soft default resurrect a window a method had explicitly disabled, and made "inherited"
+resolve to a moving global value instead of the pattern contract. The property is removed: a soft
+window exists only where a caller declares one through `@ZetaCached`, `@ZetaPut`,
+`ZetaKeyPolicyConfigurer` or `PutPolicy`, or inherits it from a pattern contract, and an
+undeclared soft tier resolves to disabled. Owner: `ZetaCacheProperties`, `TtlPolicy`,
+`KeyPolicyStore`, `HotKeyCache`.
 
 ## Counting Engine and Local Sketch
 
@@ -186,33 +213,19 @@ actually tested.
 (membership + sketch, outside the admission lock), but no production path ever restored a
 persisted snapshot — the only callers were tests and benchmarks. Deleted with the `TopK.warm` /
 `TopK.estimatedCount` surface; a future warm-up should re-seed through `addDirect(Map)` and
-re-derive the sketch-seeding discipline it had (2026-10).
+re-derive the sketch-seeding discipline it had. Owner: `HeavyKeeper`.
 
 **`LongAccumulator` for TopK membership counts.** `reset()` drops concurrent accumulates; a CAS
 re-synchronisation loop does not.
 
-**Folding `closed` and the pending budget into one `AtomicLong`.** The budget deliberately uses a
-striped `LongAdder`: every submission adds to it, and `sum()` with the two or three sync-consumer
-threads that submit is a base-field read, not a cell walk. A single word would put every submitter
-on one cache line and make settlement vulnerable to a borrow that clears the closed bit when the
-budget is discharged after `close()`. The separate volatile `closed` read is cheaper than that
-risk, and it is also the guard that stops a granted batch's `finally` from subtracting after
-`close()` has reset the counter. A settlement that read `closed` just before the reset can still
-drive the counter negative, but only after close: no admission reads it then. Exact conservation
-would need an `AtomicLong` for every submitter or an atomic grant claim on every cycle, trading the
-hot-path design for a value nobody observes. Owner: `KeyDispatcher`.
-
-**A flat-array delivery snapshot (`String[]` + `long[]`).** _Ruled out._ Building the tide snapshot
-as two primitive arrays and widening `WaveCounter.BatchConsumer` from `Map<String, Long>` to that
-pair would remove the per-tide `HashMap` — one `HashMap$Node` per key plus a boxed `Long` outside the
-cache window. The consumer chain, however, ends at `DefaultKeyReporter.publishBatch(Map, long)`:
-admission reads `counts.isEmpty()`, `shardCounts` re-shards into a `Map<String, Map<String, Long>>`
-per Worker, and the dispatcher's report message needs exactly those per-key pairs. A flat snapshot
-would be expanded into those maps one call later, so the allocation would move from the deliverer's
-`tideWatcher` to the reporter's shard pass — the same objects, a wider public reporting contract,
-and no end-to-end reduction. The snapshot stays a `Map`; the memory reductions that do reach the
-whole path (the adder-pool removal, the compact selection buffer, the merged scan arrays) are in
-place. Owner: `WaveCounter.tideWatcher`, `AccessCounter.onTide`, `KeyReporter.publishBatch`.
+**A map-shaped delivery snapshot (`Map<String, Long>`).** _Ruled out._ A per-tide `HashMap` costs
+one `HashMap$Node` per key plus a boxed `Long` outside the cache window, and the reporter's shard
+pass immediately re-expanded it into per-Worker maps. The shipped snapshot is
+`TideSnapshot(String[] keys, long[] counts)`: the deliverer fills the two primitive arrays once,
+`AccessCounter` merges them into the sketch and hands the same arrays to the reporter, and the
+reporter shards directly from them without allocating per-key boxes. Keeping a `Map` also kept a
+second shape that every consumer had to copy. Owner: `WaveCounter.tideWatcher`, `TideSnapshot`,
+`AccessCounter.onTide`, `DefaultKeyReporter`.
 
 **Inheritance-boundary pads for the counter's reference fields.** _Ruled out._ A five-class split
 (`LeadPad → HotRoFields → HotPad → HotRwFields → HotPad → WaveCounter`) was proposed to put the
@@ -220,8 +233,10 @@ routing references (`beacon`, `hotLocals`) and the deliverer-written ones (`rese
 on separate lines. JOL on the built class shows it does not: HotSpot lays the hierarchy out in one
 pass and groups equal-width fields across it, so `reservoir` landed at offset 172, four bytes after
 `hotLocals` at 168 — same line — while the object grew by ~250 bytes. The pads earn their place where
-the zones on either side happen to fall into different width groups (`Ceils`, measured: writer slot
-arrays at 144-167, deliverer `drained[]`/`lock` at 428-435). Isolating `reservoir` from the beacon
+the zones on either side happen to fall into different width groups (`Ceils`, measured JOL 0.17:
+writer fields at 136-176 with compressed oops / 136-200 uncompressed, deliverer `drained[]`/`lock`
+at 304-316 / 328-352, instance sizes 320 B / 352 B; see the measured-layout table in
+[heat-and-counting.md](heat-and-counting.md)). Isolating `reservoir` from the beacon
 would spare the beacon line one invalidation per rotation — 20/s at the default cadence — and every
 cold add must read the reservoir line anyway, so the split bought a larger object and no separation.
 Owner: `WaveCounterHotFields/HotPad`, `WaveCounterHotPad`.
@@ -268,13 +283,6 @@ decision: it reloads only when the pattern's prewarm trigger accepts the heat si
 it records a versioned tombstone (zero I/O). The cost is that a key whose prewarm is off stays
 absent on a peer that never read it, which is exactly the declared policy. Owner:
 `SyncContext.canColdRefresh`.
-
-**Four separate batch-get verbs (`getAll` / `getAllLoaded` / `getAllBatch` / `getAllBatchLoaded`)
-and per-key `BatchCacheLoader.reload(K)`.** _Reversed._ Splitting plain point-reader, loader,
-batch-reader, and batch-loader across four verb families duplicated read plumbing and still left
-N+1 soft-expired background refreshes on every batch verb. Replaced with one `getAll(Collection,
-BatchCacheLoader, GetPolicy)` verb and shard-batched `BatchCacheLoader.reloadBatch(Set)`. Owner:
-`Zeta`, `DefaultZeta`, `HotKeyCache`, `BatchCacheLoader`, `DefaultBackgroundRefresher`.
 
 **Sweeping a clear on every forwarded copy.** _Ruled out._ The per-key tombstone has no equivalent for
 a table-wide or prefix clear, so W Workers meant W full-table sweeps, W `SingleFlight` invalidations
@@ -329,6 +337,14 @@ thread (putting a blocking filesystem call on NFS in front of every subsequent f
 `nodeIdCollisions` and the startup WARN that a static conflict is still configured. Never shipped.
 Owner: `NodeIdentity`.
 
+**Equal-version `REFRESH` overwrites in `VersionGuard`.** _Reversed._ Treating an equal `dataVersion`
+as an apply for value writes let duplicate `REFRESH` redeliveries re-fetch the origin and extend
+entry TTLs, while allowing a stale background load whose creation-time stamp equaled the resident's
+to pass through the same guard. `VersionGuard.shouldSkipValueWrite` now skips `resident >= incoming`
+(only strictly newer stamps write values), while `VersionGuard.shouldSkipRemoval` keeps
+`resident > incoming` so an `INVALIDATE` or clear at the exact same version still wins over a value
+write (`SyncType.priority()`). Owner: `VersionGuard`, `DefaultBackgroundRefresher.RefreshTicket`.
+
 **Unbounded clock-skew merge, or persisting a refused peer stamp next to an unraised floor.**
 Merging observed peer stamps without a forward-drift bound lets one peer with a clock hours ahead
 raise every node's floor, leaving every local write numerically below it until physical time catches
@@ -349,6 +365,29 @@ now live exclusively on `TimeSource.monotonicMillis()` (pinned by `TimeJumpTest`
 second volatile load and let the flag and the cached value describe different instants. Encoding the
 running/stopped state in the sign of `currentMillis` keeps a running read to one volatile load and
 publishes transitions atomically. Owner: `TimeSource`.
+
+**Folding `closed` and the pending budget into one `AtomicLong`.** The budget deliberately uses a
+striped `LongAdder`: every submission adds to it, and `sum()` with the two or three sync-consumer
+threads that submit is a base-field read, not a cell walk. A single word would put every submitter
+on one cache line and make settlement vulnerable to a borrow that clears the closed bit when the
+budget is discharged after `close()`. The separate volatile `closed` read is cheaper than that
+risk, and it is also the guard that stops a granted batch's `finally` from subtracting after
+`close()` has reset the counter. A settlement that read `closed` just before the reset can still
+drive the counter negative, but only after close: no admission reads it then. Exact conservation
+would need an `AtomicLong` for every submitter or an atomic grant claim on every cycle, trading the
+hot-path design for a value nobody observes. Owner: `KeyDispatcher`.
+
+**Applying a self-INVALIDATE echo (removed).** `SyncType.ignoresSelf()` exempted the single-key and
+batched INVALIDATE from the loopback filter, on the theory that re-applying the removal on the
+sender healed a reload that started before the invalidation was stamped. It did not: `dropLocal`
+records the tombstone before its bin-locked removal and every write path re-checks that tombstone
+inside the same `asMap().compute`, so the older fill is either removed or refused without the echo.
+What the echo did do was break `InvalidatePolicy.Scope.REMOTE`, which promises to leave local L1
+untouched: the sender's own broadcast came back and deleted the entry it had just refused to delete.
+It also re-invalidated the key's SingleFlight at a stamp the sender had already covered, discarding
+the fill of a read that started afterwards, and fired `SyncPolicy.admit`/`SyncHook.afterInvalidate`
+on the sender for an event it had already applied. The filter now drops every self-originated
+message after app isolation, and `ignoresSelf` is gone. Owner: `SyncReceiver.onFrame`.
 
 ## Transport, Wire and Cluster Health
 
@@ -384,11 +423,11 @@ slotless design also drops the array from the fallback, leaving a net advantage 
 nanoseconds at the cost of a second index, a second table, a stamp field and three `HealthView`
 methods. At 1M HOT probes/s the table bought well under 0.5% of a core. Removed; `DecisionStamp`
 carries only
-node, epoch and version, and the probe is one `records.get` plus the shared liveness judgment
-(2026-11).
+node, epoch and version, and the probe is one `records.get` plus the shared liveness judgment. Owner: `ClusterHealth`.
 
 **Publisher confirms.** All three publish paths are state-oriented; confirms add latency and
-channel pressure for no durability gain.
+channel pressure for no durability gain, and a lost confirm used to be retried on a path whose
+next state broadcast already superseded it.
 
 **A damped admission limiter on the report path (`BbrRateLimiter`).** It admitted a flush against a
 Little-Law estimate (`maxPass × minRt / bucketDuration`), a damped baseline, a cubic position ratio,
@@ -402,7 +441,7 @@ backlog in count (`queue-capacity`) and in age (5 s staleness). Removed with its
 properties and eight meters. _Ruled out, too:_ the separate sampled CPU monitor
 (`SystemLoadMonitor`) that once fed the derate — a 500 ms poller, an EMA, a `zeta.cpu.load` gauge and
 two tuning knobs for a signal that was never on the admission path's critical resource. Owner:
-`DefaultKeyReporter`, `ZetaProperties`.
+`DefaultKeyReporter`, `ZetaReportProperties` (formerly `ZetaProperties`).
 
 **A second `RabbitAdmin` to pre-declare exchanges.** Boot's admin was `@ConditionalOnMissingBean`
 on the `AmqpAdmin` return type, so a second admin silently switched it off and left every
@@ -448,17 +487,28 @@ matters; comparing against "the last epoch" without persisting it cannot read st
 in Apps' `HealthView` and queued report headers; allocating epochs from Redis or etcd reintroduces
 a stateful dependency. Owner: `WorkerEpochStore`, `WorkerIdentity`.
 
-**Treating empty snapshots as censored in `ReportFeedLoop`.** With `shadow` mode's fixed window,
-every accepted non-empty sample is at least `1/W0`, so the smoothed rate can never fall below one
-key per window: `shadow` pins at `targetBatch × W0` and `on` never backs off from the high-traffic
-cadence. Zero is a real measurement, so `WaveCounter` delivers empty windows (only `destroy`
-suppresses a final empty batch). Owner: `ReportFeedLoop`, `WaveCounter`.
+**Dynamic report-interval tuning (`ReportFeedLoop`).** _Reversed._ The previous shape ran a
+rate-space `damon_feed_loop_next_input` controller (`shadow` / `on` via `report-interval-tuning`,
+`report-interval-target-batch`, `report-interval-min-ms`, `report-interval-max-ms`) that adjusted
+`KeyReporter`'s flush cadence toward a projected target batch size and disabled `TidePacer`'s
+backlog ramp in apply mode. In practice, operators had to reason about two interacting controllers
+and quantization error across the Worker's sliding window (a stretched interval of 800 ms inside a
+1 s window held up to two batches and over-counted ~1.6× steady traffic), while adding configuration
+and state for little benefit over a fixed interval. Removed; reporting runs on the fixed
+`zeta.report.interval` base (default `50ms`) with `TidePacer`'s backlog ramp and empty-tide ladder.
+Owner: `KeyReporter`, `AccessCounter`, `TidePacer`.
 
-**Dual cadence controllers (`TidePacer` + `ReportFeedLoop` tuner) or proportional-to-floor steps.**
-Letting both `TidePacer` and the feed-loop tuner move the base interval makes the measured window
-diverge from the applied input — the exact open-loop error the rate-space design removes. Scoring
-raw batch sizes in `shadow` winds up, and keeping the kernel's proportional-to-floor step produces a
-sawtooth. Owner: `ReportFeedLoop`, `KeyReporter.setCadenceAdjuster`.
+**Treating empty snapshots as censored in `ReportFeedLoop` (historical).** When `ReportFeedLoop`
+existed, `shadow` mode's fixed window forced every accepted non-empty sample to at least `1/W0`, so
+the smoothed rate could never fall below one key per window: `shadow` pinned at `targetBatch × W0`
+and `on` never backed off from the high-traffic cadence. Zero remains a real measurement, so
+`WaveCounter` still delivers empty windows (only `destroy` suppresses a final empty batch). Owner:
+`WaveCounter` (formerly `ReportFeedLoop`).
+
+**Dual cadence controllers (`TidePacer` + `ReportFeedLoop` tuner) or proportional-to-floor steps (historical).**
+Letting both `TidePacer` and the removed feed-loop tuner move the base interval made the measured
+window diverge from the applied input — the open-loop error that motivated removing dynamic tuning
+altogether. Owner: `TidePacer`, `KeyReporter`.
 
 **Purging the report queue at startup, wall-clock staleness, or queue TTL as primary replay
 defence.** Startup queue purging missed batches already held in the App dispatcher and raced the
@@ -466,6 +516,38 @@ listener container (both gone with the broker); wall-clock staleness suffers fro
 (kept only as an opt-in filter); queue TTL bounds the window without preventing replay. Incarnation
 fencing (`ReportMessage.targetEpoch`) closes the replay deterministically. Owner: `ReportConsumer`,
 `DefaultKeyReporter`.
+
+**Four separate batch-get verbs (`getAll` / `getAllLoaded` / `getAllBatch` / `getAllBatchLoaded`)
+and per-key `BatchCacheLoader.reload(K)`.** _Reversed._ Splitting plain point-reader, loader,
+batch-reader, and batch-loader across four verb families duplicated read plumbing and still left
+N+1 soft-expired background refreshes on every batch verb. Replaced with one `getAll(Collection,
+BatchCacheLoader, GetPolicy)` verb and shard-batched `BatchCacheLoader.reloadBatch(Set)`. Owner:
+`Zeta`, `DefaultZeta`, `HotKeyCache`, `BatchCacheLoader`, `DefaultBackgroundRefresher`.
+
+**App-declared Worker node ids and an explicit discovery selector.** The App carried a
+`zeta.transport.discovery` enum (default `dns`), and each static `workers[]` entry declared both
+`node-id` and `address`; the App keyed its routing map by the caller-typed id while Workers stamped
+heartbeats and decisions with their own `zeta.worker.node-id`, and SRV discovery derived the id
+from the target's first label, requiring `zeta.worker.node-id` to equal the StatefulSet pod name.
+A single-character mismatch connected, exchanged heartbeats and never failed startup, yet
+`GrpcReportSink.publish` looked up a missing id and returned null, silently losing every report and
+leaving hot keys stuck cool; static deployments also had to remember `discovery: static` or fail
+startup on a missing `dns.service`. The endpoints are now addresses only (`workers[]` of
+`host:port`, or `dns.service`); the shape selects discovery (both or neither fails startup), and
+each connection binds the node id from the Worker's greeting heartbeat before that frame reaches the
+health view, evicting a previous binding on change and refusing a duplicate id with one WARN. Owner:
+`GrpcAppLinks`, `FixedWorkerDiscovery`, `DnsWorkerDiscovery`, `ZetaGrpcTransportAutoConfiguration`.
+
+**Three default-false plane switches with transport activation derived from them.** `zeta.report.enabled`,
+`zeta.sync.enabled` and `zeta.decision.enabled` each defaulted to `false`, and the transport
+activated only when one was explicitly `true`; the stream dependency on the classpath was inert
+unless a plane was also turned on. Joining a cluster therefore required endpoint configuration plus
+three coordinated switches, and omitting one left that plane silently unwired while the App started
+normally — a forgotten `report.enabled` meant no counts reached the Worker and hot keys stayed
+cool with nothing in the log. `zeta.cluster.enabled` is now the single opt-in gate for all three
+planes and the transport, with each plane's tri-state `enabled` overriding that default when partial
+composition is wanted. Owner: `ZetaClusterAutoConfiguration`, `ZetaGrpcTransportAutoConfiguration`,
+`ZetaReportProperties`, `CacheSyncProperties`, `DecisionProperties`.
 
 ## Worker Detection, Cooling and Decision Delivery
 
@@ -526,7 +608,7 @@ would stretch the horizon to 248 days, but that is a configuration restriction i
 24 MB at the design's maximum cardinality, and the dereference it removes is one field read on a
 path already dominated by the map lookup. `KeyWindow` stays. Owner: `SlidingWindowDetector`.
 
-**A rolling-window QPS counter (`util.window.RollingWindow`).** It fed `@Intercept(QPS)`, which counted accesses in 10 × 100 ms buckets: a burst split across a bucket boundary could stay under the threshold, and the fixed bucket count both capped burst tolerance and spent per-key memory on sub-intervals. It was replaced by a per-key Bucket4j token bucket in `InterceptGate` (capacity = `threshold`, greedy refill) — and then the whole annotation family went away in the 2026-10 redesign (see [Annotations](annotations-and-warming.md#annotations)): throttling and concurrency isolation are not a hot-key cache's job, and the "cluster threshold" was really per-instance. Both classes and their tests are gone (2026-10).
+**A rolling-window QPS counter (`util.window.RollingWindow`).** It fed `@Intercept(QPS)`, which counted accesses in 10 × 100 ms buckets: a burst split across a bucket boundary could stay under the threshold, and the fixed bucket count both capped burst tolerance and spent per-key memory on sub-intervals. It was replaced by a per-key Bucket4j token bucket in `InterceptGate` (capacity = `threshold`, greedy refill) — and then the whole annotation family was removed: throttling and concurrency isolation are not a hot-key cache's job, and the "cluster threshold" was really per-instance. Owner: removed (formerly `RollingWindow`, `InterceptGate`).
 
 **Gossiping a runtime rule snapshot, versioned by the startup wall clock.** A snapshot carried on
 the heartbeat and ordered by a wall-clock timestamp lets a restart or a scale-out outrank — and
@@ -544,8 +626,9 @@ caller. A rule store, evaluator and sync protocol did not pay for themselves.
 **One merged per-key state object across the window table and the HOT registry.** Tempting on
 paper — one map lookup and one monitor per report instead of a window probe plus a registry entry —
 and rejected on the evidence: the two tables have different shapes, lifetimes and admission
-policies. The detector's entry is a `2W`-slot `int[]` whose slice crossing is one `lastSlice` CAS
-while its adds stay lock-free; the registry entry is the lifecycle record guarded by a stripe and
+policies. The detector's entry carries its counts in a `volatile long[]` ring (one packed `long`
+inline until the first slice crossing inflates it) whose slice crossing is one `VarHandle` CAS on
+`lastSlice` while its adds stay lock-free; the registry entry is the lifecycle record guarded by a stripe and
 linked into the timer wheel. Merging would move the detector's add under the registry's monitor,
 which is the one lock the design keeps out of the report path. Owner: `SlidingWindowDetector`,
 `HotKeyRegistry`.
@@ -588,8 +671,9 @@ was reported as failed converges through the next report's newer version. Owner:
 own map, so `addCount`'s timestamp write and `evictStale`'s removal shared no lock: the evictor
 needed a conditional timestamp-remove plus an orphan sweep for a timestamp whose window it had
 already dropped, and a reordered pair could still lose an add — the counts landed on a window no
-reader could see. Keeping the timestamp in the same `KeyWindow` entry gives both operations one
-monitor: a removal that wins leaves the add to re-create a fresh window, and an add that wins fails
+reader could see. Keeping the timestamp in the same `KeyWindow` entry lets both operations
+coordinate through one `VarHandle` CAS on `lastSlice` (no monitor): a removal that wins leaves the
+add to re-create a fresh window, and an add that wins fails
 the evictor's re-check. The sweep also drops its `ArrayList` candidate snapshot —
 `ConcurrentHashMap.forEach` is weakly consistent and its `compute` may remove, so one in-place pass
 is safe. Owner: `SlidingWindowDetector`.
@@ -684,13 +768,18 @@ anything. The cap is now the map's own `mappingCount()`, so there is nothing to 
 overshoot is at most one entry per report thread racing the below-cap check, and those entries are
 ordinary windows the next pass or sweep removes. Owner: `SamplingReclaimer`, `SlidingWindowDetector`.
 
-**A republishable rule set.** `RuleResolver.publish` compared the incoming set's fingerprint and
-equality, rebuilt every binding, carried counters across a retained id, registered meters only after
-the snapshot was built, rolled a partial registration back and retired removed ids. No production
-caller republished: the Worker's rules come from its startup configuration, so the machinery existed
-only to preserve an invariant (bindings and meters describe the published set) that nothing could
-violate. The resolver builds the snapshot once in its constructor, and a failed registration fails
-startup instead of leaving a half-bound publication behind. Owner: `RuleResolver`.
+**A republishable rule set.** _Reversed._ The previous startup-only shape built all bindings,
+indexes, and meters once in `RuleResolver`'s constructor and dropped `RuleResolver.publish` because
+no production caller republished rules at runtime. That forced operators to restart Worker pods to
+tune thresholds or rotate `auth-tokens`, discarding in-memory sliding windows, bumping Worker epochs,
+and severing live App streams. With `WorkerConfigReloader` (file-watched ConfigMap hot-reload) and
+`ZetaWorkerEndpoint.reload` (authenticated Actuator `@WriteOperation`) now serving as production
+callers, `RuleResolver.reload(RuleSet)` atomically swaps an immutable `RuleResolver.View`, skips
+no-op hash matches, reuses `RuleBinding.RuleCounters` by `rule.id()`, reuses matching
+`SliceTotalWindow` instances, unbinds retired rule meters via `WorkerDetectionMetrics.unbindRule`,
+re-syncs the admission gate threshold, and preserves active `HOT` leases. Runtime gossip across Workers
+remains ruled out (see **Gossiping a runtime rule snapshot** above). Owner: `RuleResolver`,
+`WorkerConfigReloader`, `ZetaWorkerEndpoint`, `WorkerDetectionMetrics`.
 
 **Catching and rolling back inside every mutation.** `promoteLocked`, `rearmNextProbe`,
 `admitAndRecord`, `DecisionDispatcher.submit(HE)` and `abort` each caught a throw, undid a seat, a
@@ -820,13 +909,6 @@ no expression can introduce state for a later phase. The slot table is built onc
 shared by every expression and every call. Owner: `ZetaEvaluationContext`, `ParameterBindings`,
 `CompiledExpression`, `PlanResolver`, `CachePlan.Key`.
 
-**A Lombok `@Builder` or mutable draft wrapper beside `CacheEntry.create`.** Two construction APIs for
-the same entry let a caller supply raw timestamps that disagreed with the durations, bypassing TTL
-validation and deadline arithmetic; a separate mutable `EntryDraft` builder also allocated an
-intermediate object on every write and re-encoded packed TTL fields on soft-expiry re-arms.
-`CacheEntry.create`, `withSoftExpireAt`, and `withRefreshed` are the only entry-construction paths
-now; `CacheEntry`'s constructors are `private`, and `TtlPolicy` owns all deadline arithmetic.
-
 **A vendored 550-line math utility (`FastMath`).** It bundled PELT decay tables, Murmur3
 x86_32/x64_128 ports, FastRange and power-of-two alignment. Once hash bit-identity stopped being
 a requirement, every remaining call site has a JDK or six-line replacement:
@@ -861,23 +943,12 @@ Cost:
 one reference-array copy per collection call, paid once at the boundary instead of a per-element
 check inside the engine's own loop.
 
-**Applying a self-INVALIDATE echo (removed).** `SyncType.ignoresSelf()` exempted the single-key and
-batched INVALIDATE from the loopback filter, on the theory that re-applying the removal on the
-sender healed a reload that started before the invalidation was stamped. It did not: `dropLocal`
-records the tombstone before its bin-locked removal and every write path re-checks that tombstone
-inside the same `asMap().compute`, so the older fill is either removed or refused without the echo.
-What the echo did do was break `InvalidatePolicy.Scope.REMOTE`, which promises to leave local L1
-untouched: the sender's own broadcast came back and deleted the entry it had just refused to delete.
-It also re-invalidated the key's SingleFlight at a stamp the sender had already covered, discarding
-the fill of a read that started afterwards, and fired `SyncPolicy.admit`/`SyncHook.afterInvalidate`
-on the sender for an event it had already applied. The filter now drops every self-originated
-message after app isolation, and `ignoresSelf` is gone. Owner: `CacheSyncListener.onFrame`.
-
 **Falling back to SpEL for a digits-only TTL literal that overflows `long`.** The fallback assumed
 SpEL could hold the number, but an unsuffixed decimal is parsed through `Integer.parseInt`, so the
 result was an obscure startup parse failure instead of a clear range error. The literal is rejected
-at resolution now, and a dynamic `BigInteger`/`BigDecimal` result is clamped to `Long.MAX_VALUE`
-rather than keeping its low 64 bits. Owner: `CachePlan.Ttl`.
+at resolution now, and a dynamic `BigInteger`/`BigDecimal` result is converted with
+`longValueExact()` and throws `IllegalStateException` on overflow or a non-integral value rather
+than silently clamping or keeping its low 64 bits. Owner: `CachePlan.Ttl`.
 
 **Encoding the periodic chain's terminal states in its `current` reference.** A terminal enum
 would remove the `int state`, but `TERMINATED` (executor shutdown) is not a cancellation:
@@ -908,27 +979,26 @@ saturation, queue full, ring probe exhaustion, epoch-fenced and foreign-app drop
 The packed layout, the suppression tally, the `needsArguments` seam, the custom 60 s heartbeat
 window and the monotonic-since-boot clock are gone with the class. Owner: every former call site.
 
-**Implicit `@Bean CacheLoader<String, Object>` pickup (`deploymentLoader` / `clusterLoader`).**
-_Reversed._ Previously an arbitrary `CacheLoader<String, Object>` Spring bean was picked up
+**Implicit `@Bean CacheLoader<Object>` pickup (`deploymentLoader` / `clusterLoader`).**
+_Reversed._ Previously an arbitrary `CacheLoader<Object>` Spring bean was picked up
 implicitly as the deployment-wide cluster/fallback loader. Any unrelated `CacheLoader` bean in an
 application context silently hijacked peer `REFRESH` and cold fallback loads for keys it never
 owned (or caused ambiguity when multiple beans existed). Background loaders now register explicitly
-through `ZetaWarmConfigurer` (`WarmRegistry.pattern(pattern, rule -> rule.loader(...))` / `WarmRegistry.fallbackLoader(...)`)
-or `@ZetaCached(warmPattern = ...)`. Owner: `ZetaClusterAutoConfiguration`, `KeyPolicyRegistry`,
-`WarmRegistry`, `SyncContext`.
+through `ZetaKeyPolicyConfigurer` (`KeyPolicyRegistry.pattern(pattern, rule -> rule.loader(...))` / `KeyPolicyRegistry.fallbackLoader(...)`)
+or `@ZetaCached(pattern = ...)`. Owner: `ZetaClusterAutoConfiguration`, `KeyPolicyRegistry`, `SyncContext`.
 
 **Inferring a dynamic-TTL contract from annotations.** _Reversed._ The former
-`NamespacePolicyRegistry` derived `TtlContract.dynamicTtl` from `@ZetaCached` SpEL TTLs and refused
+`NamespacePolicyRegistry` derived `Ttl.dynamicTtl` from `@ZetaCached` SpEL TTLs and refused
 cold peer writes / prewarms with `TTL_NOT_PREWARMABLE` / `DYNAMIC_TTL`. Pattern TTLs are now
-declared through `WarmRegistry` patterns or `@ZetaCached(warmPattern = ...)` (`KeyPolicyRegistry`),
-while a resident always keeps its own stored durations. Owner: `TtlContract`, `KeyPolicyRegistry`,
+declared through `KeyPolicyRegistry` patterns or `@ZetaCached(pattern = ...)` (`KeyPolicyRegistry`),
+while a resident always keeps its own stored durations. Owner: `Ttl`, `KeyPolicyRegistry`,
 `SyncContext`.
 
 **Cancelling every renewal on COOL, or none.** Both shapes are wrong: cancelling all drops a
 locally hot `keepWarm = LOCAL` task, while cancelling none leaves a cluster-only key renewing after
 the COOL that revoked its permission and after a dead Worker's lease was pruned. The hook cancels
-only when `keepWarm.matches(heatView, key)` is false; `OFF` is the empty mask and short-circuits
-without a heat probe. Owner: `HotKeyContext.cancelKeepWarmIfCold`, `KeepWarm.cancelIfCold`.
+only when `heatView.matches(keepWarm, key)` is false; `OFF` is the empty mask and short-circuits
+without a heat probe. Owner: `CoolContext.cancelKeepWarmIfCold`, `KeepWarm.cancelIfCold`.
 
 **Accepting an array, `Collection` or `Map` as a key.** It was shipped once as content encoding
 (`aI[I:1]`, `t[...]` with sorted parts) because a container's `toString` is an identity hash:
@@ -955,16 +1025,15 @@ receiver with no proxy behind it — a custom `MethodInvocation` without `getPro
 the refresh itself. Owner: `ZetaCacheInterceptor.resolveProxyPlan`,
 `ZetaCacheInterceptor.invokeBypassingCache`.
 
-**An implicit default key, and auto-reversing a self-warmed method's key.** Both were shipped
-together and both are refused now. The default key existed because a namespace made two methods'
-`find(Long)` and `find(String)` distinct; without one, an omitted `key` would let one method serve
-the other's value as a `ClassCastException`, so `key` is mandatory instead. Auto-reversal existed so
-a `selfWarmLoader` could decode a stored key back into the method's arguments; it worked only for
-three key shapes (a constant over no arguments, one argument at index 0, the default argument list)
-and rejected every SpEL key — `#req.userId` cannot be inverted to a `UserRequest` parameter, so a
-renewal would have invoked the method with a mismatched argument. A key the framework did not build
-cannot be un-built at runtime without loss, so the loader is declared once at the pattern and
-receives the business key it already has. Owner: `CachePlan.Key`, `ZetaWarmConfigurer`.
+**An implicit default key, and auto-reversing an arbitrary SpEL key.** An omitted `key` is refused
+because one method could otherwise serve another's value and fail as a `ClassCastException`; `key`
+stays mandatory. Auto-reversal is bounded to the key shapes `AnnotatedWarmLoader` can rebuild
+losslessly: a 0-argument method with an exact pattern key equal to the pattern text, or a
+1-scalar-parameter method whose key is the prefix literal followed only by that argument
+(`@ZetaCached(pattern = ...)`). A general SpEL key such as `#req.userId` cannot be inverted to a
+`UserRequest` parameter, so it is refused at startup and the loader is declared through
+`ZetaKeyPolicyConfigurer` receiving the business key verbatim. Owner: `CachePlan.Key`,
+`AnnotatedWarmLoader`, `ZetaKeyPolicyConfigurer`.
 
 **Swallowing an after-the-body invalidation failure by phase alone.** _Ruled out._ The rule was that
 the body already committed, so no removal failure could reach the caller. It also turned a
@@ -981,9 +1050,7 @@ buys nothing. `CachePlan.Read` now records `snapshotBeforeGet` and `snapshotOnMi
 copies in `load` just before `proceed()`. Owner: `CachePlan.Read.of`,
 `ZetaCacheInterceptor.ReadLoader.load`.
 
-**A facade-local view record per observation surface.** `TopK.Item` is already part of the public
-`TopK` contract and the actuator response, so duplicating it as a separate facade record hid nothing
-and cost a per-call mapping plus a second type to keep in step. Owner: `DefaultZeta`, `TopK`.
+**A separate facade view record per internal observation surface (historical).** `Zeta.Detector.localTopKeys(int)` now projects internal `TopK.Item` rows onto the public `TopKey` record so `@Internal` types never leak onto the facade API; duplicating raw internal types directly on the facade is ruled out by `noInternalLeakOnPublicApi`. Owner: `DefaultZeta`, `TopK`, `TopKey`.
 
 **Splitting `CacheLoader` into a local loader (with admission) and a cluster loader (without).**
 Admission is not a data-source property, so the split would codify the bypass instead of closing it;
@@ -998,6 +1065,6 @@ monitor was more state and more acquisition for a transition that happens once p
 monitor. Owner: `PeriodicChain`.
 
 **A separate `RingManager` wrapper and the SRE adaptive limiter (`SreRateLimiter`).** `RingManager`
-was absorbed into `ConsistentHashRing` (2026-10) to avoid a single-implementation manager layer, and
-`SreRateLimiter` was removed (2026-10) in favor of bounded queues and explicit backpressure. Owner:
+was absorbed into `ConsistentHashRing` to avoid a single-implementation manager layer, and
+`SreRateLimiter` was removed in favor of bounded queues and explicit backpressure. Owner:
 `ConsistentHashRing`.

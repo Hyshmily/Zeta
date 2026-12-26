@@ -48,7 +48,6 @@ public final class RuleSet {
   private final HotKeyRule defaultRule;
   private final List<HotKeyRule> rules;
   private final long minHotCount;
-  private final long minPromotableCount;
   private final String hash;
 
   /**
@@ -65,8 +64,13 @@ public final class RuleSet {
     this.rules = List.copyOf(ordered);
     this.defaultRule = defaultRule;
     this.allRules = allOf(this.rules, defaultRule);
-    this.minHotCount = floor(this.rules, defaultRule);
-    this.minPromotableCount = lowestHotCount(this.allRules);
+    long floor = defaultRule.hotCount();
+    for (HotKeyRule rule : this.rules) {
+      if (rule.type() != MatchType.EXACT) {
+        floor = Math.min(floor, rule.hotCount());
+      }
+    }
+    this.minHotCount = floor;
     this.hash = fingerprint(canonical(this.allRules));
   }
 
@@ -126,19 +130,6 @@ public final class RuleSet {
    */
   public long minHotCount() {
     return minHotCount;
-  }
-
-  /**
-   * The lowest {@code hotCount} among every rule, {@code EXACT} ones included: the smallest threshold
-   * at which any key can be promoted. This is the bound a structure that folds a key's first access
-   * must be calibrated on, not {@link #minHotCount()}: the floor skips exact rules because they are
-   * indexed and checked before it, so a snapshot whose exact rule promotes on one or two accesses
-   * still reports a floor above them.
-   *
-   * @return the smallest promotion threshold any rule declares
-   */
-  public long minPromotableCount() {
-    return minPromotableCount;
   }
 
   /**
@@ -206,28 +197,6 @@ public final class RuleSet {
       // SHA-256 is mandatory on every Java platform.
       throw new IllegalStateException("SHA-256 unavailable", e);
     }
-  }
-
-  private static long floor(List<HotKeyRule> rules, HotKeyRule defaultRule) {
-    long floor = defaultRule.hotCount();
-    // An exact rule is indexed by key and checked before the floor, so one special
-    // key with a low
-    // threshold cannot pull every warm key into the match cache; its own threshold
-    // gates that key.
-    for (HotKeyRule rule : rules) {
-      if (rule.type() != MatchType.EXACT) {
-        floor = Math.min(floor, rule.hotCount());
-      }
-    }
-    return floor;
-  }
-
-  private static long lowestHotCount(List<HotKeyRule> allRules) {
-    long lowest = Long.MAX_VALUE;
-    for (HotKeyRule rule : allRules) {
-      lowest = Math.min(lowest, rule.hotCount());
-    }
-    return lowest;
   }
 
   private static List<HotKeyRule> allOf(List<HotKeyRule> rules, HotKeyRule defaultRule) {

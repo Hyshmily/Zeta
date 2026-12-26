@@ -18,7 +18,7 @@ package io.github.hyshmily.zeta.benchmark;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.concurrent.TimeUnit;
@@ -116,7 +116,7 @@ public class CaffeineFloorBenchmark {
   @Setup(Level.Trial)
   public void setup() {
     TimeSource.start();
-    cache = build(recordStats, variableExpiry, new ZetaProperties().getCache().getMaxSize());
+    cache = build(recordStats, variableExpiry, new ZetaCacheProperties().getMaxSize());
     long now = TimeSource.monotonicMillis();
     keys = new String[KEY_SPACE];
     for (int i = 0; i < KEY_SPACE; i++) {

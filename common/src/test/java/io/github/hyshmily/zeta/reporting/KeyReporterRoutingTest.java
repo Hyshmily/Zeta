@@ -27,7 +27,10 @@ import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.ReportSink;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -45,6 +48,7 @@ import org.junit.jupiter.api.Test;
  * Multi-target routing tests for {@link DefaultKeyReporter}: one flush fans out to one batch per
  * alive Worker target, and every enqueued batch is published.
  */
+@ZetaContractTest
 class KeyReporterRoutingTest {
 
   private static final int QUEUE_CAPACITY = 1000;
@@ -102,14 +106,8 @@ class KeyReporterRoutingTest {
     hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, null));
   }
 
-  private void awaitPublish(int minCount) throws InterruptedException {
-    long deadline = System.currentTimeMillis() + 8000;
-    while (System.currentTimeMillis() < deadline) {
-      if (testPublisher.publishCount >= minCount) {
-        return;
-      }
-      Thread.sleep(10);
-    }
+  private void awaitPublish(int minCount) {
+    Await.until(() -> testPublisher.publishCount >= minCount, Duration.ofSeconds(8));
   }
 
   @Test
@@ -190,5 +188,39 @@ class KeyReporterRoutingTest {
     assertThat(new HashSet<>(testPublisher.targets))
       .as("both worker targets received a batch")
       .containsExactlyInAnyOrder("worker-1", "worker-2");
+  }
+
+  @Test
+  void publishBatch_singleTargetFastPathForwardsValidEntriesAndFiltersInvalid() {
+    registerWorker(healthView, "worker-1");
+    reporter.start();
+
+    String[] keys = { "k1", "k2" };
+    long[] counts = { 3L, 5L };
+    reporter.publishBatch(new io.github.hyshmily.zeta.counter.TideSnapshot(keys, counts, 2, 8L, 50L));
+    awaitPublish(1);
+
+    ReportMessage clean = testPublisher.messages.get(0);
+    assertThat(clean.size()).isEqualTo(2);
+    assertThat(clean.keys()).isSameAs(keys);
+    assertThat(clean.counts()).isSameAs(counts);
+
+    reporter.publishBatch(
+      new io.github.hyshmily.zeta.counter.TideSnapshot(
+        new String[] { "keep", null, "drop-zero", "keep2" },
+        new long[] { 2L, 4L, 0L, 7L },
+        4,
+        9L,
+        50L
+      )
+    );
+    awaitPublish(2);
+
+    ReportMessage filtered = testPublisher.messages.get(1);
+    assertThat(filtered.size()).isEqualTo(2);
+    assertThat(filtered.keys()[0]).isEqualTo("keep");
+    assertThat(filtered.counts()[0]).isEqualTo(2L);
+    assertThat(filtered.keys()[1]).isEqualTo("keep2");
+    assertThat(filtered.counts()[1]).isEqualTo(7L);
   }
 }

@@ -17,12 +17,18 @@ package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 /** The wheel count is aligned so masked selection keeps every wheel on its own registry stripes. */
+@ZetaUnitTest
+@ResourceLock(value = ZetaLocks.TIME_SOURCE, mode = ResourceAccessMode.READ)
 class CoolingWheelsTest {
 
   @Test

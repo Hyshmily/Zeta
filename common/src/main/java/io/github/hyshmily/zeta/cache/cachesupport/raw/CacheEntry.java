@@ -15,14 +15,12 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.raw;
 
-import lombok.AccessLevel;
-import lombok.Getter;
-import lombok.ToString;
+import io.github.hyshmily.zeta.util.Internal;
 import org.jspecify.annotations.Nullable;
 
 /**
- * One L1 value and the only metadata the data plane owns: its data stamp and the caller's TTL
- * declaration.
+ * One L1 value and the only metadata the data plane owns: its data stamp and the caller's resolved
+ * TTL durations and monotonic deadlines.
  *
  * <p>The caller's declared TTL is the entry's only lifetime. A key being hot is a runtime
  * observation and cluster leases live in the heat plane; neither supplies or rewrites a duration
@@ -31,7 +29,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p><b>Resolved durations only.</b> A hard TTL is positive ({@link Long#MAX_VALUE} = permanent)
  * and a soft TTL is {@code 0} (disabled) or positive. The declaration vocabulary ({@code 0} =
- * inherit, {@code -1} = disabled) ends at the TTL resolution boundary.
+ * inherit, {@code -1} = disabled) ends at the TTL resolution boundary
+ * ({@link io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy}); creation validates the
+ * resolved pair before packing it.
  *
  * <p><b>Compact layout.</b> The two durations share one {@code int} each as a unit bit plus a
  * 31-bit magnitude: durations up to {@code 2^31 - 1} ms round-trip exactly; longer ones are stored
@@ -42,15 +42,18 @@ import org.jspecify.annotations.Nullable;
  * milliseconds: they are minted and compared on the node that owns the entry, so they must never be
  * persisted, sent to a peer, or compared with {@link System#currentTimeMillis()}.
  *
- * <p><b>Identity is the entry's identity.</b> Every withdrawal is conditional on the exact instance
- * that was written ({@code asMap().remove(key, stored)}), and every decision about a concurrent
- * write is a {@code ==} comparison against the resident, so value equality would be worse than
- * unused: {@code remove(key, stored)} would call it inside the L1 bin lock, where a coinciding
- * version and deadline — an unversioned write, or two nodes colliding on one millisecond — would
- * take it on to the value's own {@code equals}, an arbitrary user callback under that lock.
+ * <p><b>Identity is the entry's identity.</b> {@code CacheEntry} deliberately inherits
+ * {@link Object#equals} / {@link Object#hashCode}: every withdrawal is conditional on the exact
+ * instance that was written ({@code asMap().remove(key, stored)}), and every decision about a
+ * concurrent write is a {@code ==} comparison against the resident, so value equality would be
+ * worse than unused — it would run an arbitrary user callback inside the L1 bin lock. Two entries
+ * with equal fields are therefore never "equal"; compare fields explicitly when a diagnostic needs
+ * to.
+ *
+ * <p>Internal L1 storage wrapper; public callers interact with {@link io.github.hyshmily.zeta.EntryView}
+ * snapshots instead. Creation, mutation, and deadline accessors are {@link Internal}.
  */
-@Getter
-@ToString
+@Internal
 public class CacheEntry {
 
   /**
@@ -60,14 +63,17 @@ public class CacheEntry {
    */
   private static final int TTL_UNIT_SECONDS = 0x8000_0000;
   private static final int TTL_ENCODE_INFINITE = Integer.MIN_VALUE;
-  private static final long TTL_MAGNITUDE_MAX = Integer.MAX_VALUE;
-  private static final long TTL_MAX_MS = TTL_MAGNITUDE_MAX * 1_000L;
+
+  /** Maximum magnitude representable in a packed TTL field. */
+  public static final long TTL_MAGNITUDE_MAX = Integer.MAX_VALUE;
+
+  /** Maximum finite TTL duration representable in packed storage. */
+  public static final long TTL_MAX_MS = TTL_MAGNITUDE_MAX * 1_000L;
 
   /**
    * The cached value. Production read/write paths never cache {@code null}; a null here is only
    * reachable through direct low-level construction.
    */
-  @ToString.Exclude
   private final @Nullable Object value;
 
   /**
@@ -77,16 +83,12 @@ public class CacheEntry {
   private final long dataVersion;
 
   /** Packed hard TTL duration; decoded through {@link #getHardTtlMs()}. */
-  @Getter(AccessLevel.NONE)
-  @ToString.Exclude
   private final int hardTtlMs;
 
   /** Absolute monotonic hard deadline: the entry is never served at or after it. */
   private final long hardExpireAtMs;
 
   /** Packed soft TTL duration; decoded through {@link #getSoftTtlMs()}. {@code 0} = disabled. */
-  @Getter(AccessLevel.NONE)
-  @ToString.Exclude
   private final int softTtlMs;
 
   /** Absolute monotonic soft deadline; {@link Long#MAX_VALUE} means the window never closes. */
@@ -95,9 +97,8 @@ public class CacheEntry {
   /**
    * Creates a new entry, packing both already-validated durations into compact fields.
    *
-   * <p>Private on purpose: {@link #create} validates every hard and soft duration
-   * ({@link #requireResolvedHardTtl}, {@link #requireEncodableTtl}) before invoking this
-   * constructor.
+   * <p>Private on purpose: {@link #create} validates every hard and soft duration before invoking
+   * this constructor.
    *
    * @param value           the cached value
    * @param dataVersion     the data stamp ({@code > 0} real, {@code 0} unknown)
@@ -117,6 +118,18 @@ public class CacheEntry {
     this(value, dataVersion, encodeTtl(hardTtlMs), hardExpireAtMs, encodeTtl(softTtlMs), softExpireAtMs);
   }
 
+  /**
+   * Creates a new entry from already-packed TTL fields — the copy path used by
+   * {@link #withSoftExpireAt(long)} and {@link #withRefreshed(Object, long, long, long)}, which must
+   * preserve the packed durations without decoding and re-encoding them.
+   *
+   * @param value           the cached value
+   * @param dataVersion     the data stamp
+   * @param packedHardTtlMs the packed hard TTL encoding
+   * @param hardExpireAtMs  the absolute monotonic hard deadline
+   * @param packedSoftTtlMs the packed soft TTL encoding
+   * @param softExpireAtMs  the absolute monotonic soft deadline
+   */
   private CacheEntry(
     @Nullable Object value,
     long dataVersion,
@@ -134,8 +147,66 @@ public class CacheEntry {
   }
 
   /**
-   * Validates resolved durations and creates a {@link CacheEntry}.
+   * Returns the cached value, or {@code null} only for direct low-level construction.
+   *
+   * <p>The returned reference is the entry's own value, not a copy: callers must treat it as
+   * read-only, because mutating it in place bypasses the cache's copy-on-write discipline.
+   *
+   * @return the cached value, or {@code null}
    */
+  public @Nullable Object value() {
+    return value;
+  }
+
+  /**
+   * Returns the node-local data version stamp allocated when the value was written or refreshed.
+   * {@code > 0} is a real stamp; {@code 0} means unknown and accepts any real stamp.
+   *
+   * @return the data version stamp
+   */
+  public long dataVersion() {
+    return dataVersion;
+  }
+
+  /**
+   * Internal monotonic hard-expiry deadline accessor. The entry is never served at or after this
+   * instant; {@link Long#MAX_VALUE} means the entry is permanent.
+   *
+   * @return the absolute monotonic hard deadline
+   */
+  @Internal
+  public long getHardExpireAtMs() {
+    return hardExpireAtMs;
+  }
+
+  /**
+   * Internal monotonic soft-expiry deadline accessor. Once reached, the entry is stale (a read may
+   * serve it while a background refresh runs); {@link Long#MAX_VALUE} means no soft window.
+   *
+   * @return the absolute monotonic soft deadline
+   */
+  @Internal
+  public long getSoftExpireAtMs() {
+    return softExpireAtMs;
+  }
+
+  /**
+   * Validates resolved durations and creates a {@link CacheEntry}: the hard TTL must be positive or
+   * {@link Long#MAX_VALUE}, the soft TTL encodable ({@code 0} disables it), and a soft value of
+   * {@link Long#MAX_VALUE} is normalized to {@code 0} because a window that can never close is
+   * indistinguishable from no window.
+   *
+   * @param value          the cached value (may be {@code null} only for low-level construction)
+   * @param dataVersion    the data stamp ({@code > 0} real, {@code 0} unknown)
+   * @param hardTtlMs      the resolved hard TTL (positive or {@link Long#MAX_VALUE})
+   * @param hardExpireAtMs the absolute monotonic hard deadline
+   * @param softTtlMs      the resolved soft TTL ({@code 0} = disabled)
+   * @param softExpireAtMs the absolute monotonic soft deadline
+   * @return the new immutable entry
+   * @throws IllegalArgumentException when the hard TTL is not positive or either duration is
+   *                                  outside the packed range
+   */
+  @Internal
   public static CacheEntry create(
     @Nullable Object value,
     long dataVersion,
@@ -144,8 +215,15 @@ public class CacheEntry {
     long softTtlMs,
     long softExpireAtMs
   ) {
-    requireResolvedHardTtl(hardTtlMs, "hardTtlMs");
-    requireEncodableTtl(softTtlMs, "softTtlMs");
+    if (hardTtlMs < 1L) {
+      throw new IllegalArgumentException("hardTtlMs must be >= 1 or Long.MAX_VALUE (permanent), got " + hardTtlMs);
+    }
+    if (hardTtlMs != Long.MAX_VALUE && hardTtlMs > TTL_MAX_MS) {
+      throw new IllegalArgumentException("hardTtlMs out of range [0, " + TTL_MAX_MS + "] ms: " + hardTtlMs);
+    }
+    if (softTtlMs < 0L || (softTtlMs != Long.MAX_VALUE && softTtlMs > TTL_MAX_MS)) {
+      throw new IllegalArgumentException("softTtlMs out of range [0, " + TTL_MAX_MS + "] ms: " + softTtlMs);
+    }
     long normalizedSoft = softTtlMs == Long.MAX_VALUE ? 0L : softTtlMs;
     return new CacheEntry(value, dataVersion, hardTtlMs, hardExpireAtMs, normalizedSoft, softExpireAtMs);
   }
@@ -157,6 +235,7 @@ public class CacheEntry {
    * @param nextSoftExpireAtMs the replacement absolute monotonic soft deadline
    * @return a new immutable entry with the updated soft deadline
    */
+  @Internal
   public CacheEntry withSoftExpireAt(long nextSoftExpireAtMs) {
     return new CacheEntry(value, dataVersion, hardTtlMs, hardExpireAtMs, softTtlMs, nextSoftExpireAtMs);
   }
@@ -171,6 +250,7 @@ public class CacheEntry {
    * @param nextSoftExpireAtMs the absolute monotonic soft deadline
    * @return a new immutable entry with the refreshed state
    */
+  @Internal
   public CacheEntry withRefreshed(
     @Nullable Object nextValue,
     long nextDataVersion,
@@ -178,6 +258,33 @@ public class CacheEntry {
     long nextSoftExpireAtMs
   ) {
     return new CacheEntry(nextValue, nextDataVersion, hardTtlMs, nextHardExpireAtMs, softTtlMs, nextSoftExpireAtMs);
+  }
+
+  /**
+   * Hard TTL duration in milliseconds. The entry is unconditionally unavailable when its hard
+   * deadline is reached, regardless of access patterns.
+   *
+   * <p>Decoded from the packed storage: values up to {@code 2^31 - 1} ms round-trip exactly;
+   * longer values are second-aligned (rounded up). The value is the caller's resolved duration —
+   * positive, or {@link Long#MAX_VALUE} for a permanent entry.
+   *
+   * @return the hard TTL in milliseconds ({@link Long#MAX_VALUE} = permanent)
+   */
+  @Internal
+  public long getHardTtlMs() {
+    return decodeTtl(hardTtlMs);
+  }
+
+  /**
+   * Soft TTL duration in milliseconds. After its soft deadline the entry is stale and a read may
+   * serve it while a background refresh runs. {@code 0} is a decision, not a gap: the
+   * declaration disabled the window, and no consumer may re-resolve a configured default over it.
+   *
+   * @return the soft TTL in milliseconds, {@code 0} when disabled
+   */
+  @Internal
+  public long getSoftTtlMs() {
+    return decodeTtl(softTtlMs);
   }
 
   /**
@@ -189,8 +296,7 @@ public class CacheEntry {
    * falls below the request — the safe direction for a nominal TTL — and decoding then
    * re-encoding is a no-op. {@link Long#MAX_VALUE} maps to the permanent sentinel.
    *
-   * <p>The caller has already validated the duration ({@link #requireResolvedHardTtl} or
-   * {@link #requireEncodableTtl}), so this method only packs.
+   * <p>The caller has already validated the duration, so this method only packs.
    *
    * @param ttlMs the TTL duration in milliseconds
    * @return the packed encoding
@@ -203,89 +309,6 @@ public class CacheEntry {
       return (int) ttlMs;
     }
     return (int) (TTL_UNIT_SECONDS | ceilDiv(ttlMs, 1_000L));
-  }
-
-  /**
-   * Validates a declared hard TTL at a public boundary: {@code 0} inherits the configured default,
-   * every positive duration is used exactly as written (including {@link Long#MAX_VALUE}), and any
-   * negative value — {@code -1} included — is rejected. A hard bound has no "off" state, so a
-   * disable sentinel here is a mistyped inherit rather than a second spelling of it.
-   *
-   * @param ttlMs     the declared hard TTL in milliseconds
-   * @param fieldName the field name for an error message
-   * @throws IllegalArgumentException when the value is negative or above the packed maximum other
-   *                                  than {@link Long#MAX_VALUE}
-   */
-  public static void requireDeclaredHardTtl(long ttlMs, String fieldName) {
-    requireEncodableTtl(ttlMs, fieldName);
-  }
-
-  /**
-   * Validates a declared soft TTL at a public boundary: {@code -1} disables the window, {@code 0}
-   * inherits the configured default, and every positive duration is used exactly as written
-   * (including {@link Long#MAX_VALUE}). Any other negative value is a typo and fails where it was
-   * written.
-   *
-   * @param ttlMs     the declared soft TTL in milliseconds
-   * @param fieldName the field name for an error message
-   * @throws IllegalArgumentException when the value is negative other than {@code -1}, or above
-   *                                  the packed maximum other than {@link Long#MAX_VALUE}
-   */
-  public static void requireDeclaredSoftTtl(long ttlMs, String fieldName) {
-    if (ttlMs == -1L) {
-      return;
-    }
-    requireEncodableTtl(ttlMs, fieldName);
-  }
-
-  /**
-   * Validates a resolved duration before it reaches the packed entry fields. Every public TTL
-   * boundary calls this, so an unrepresentable duration fails where the caller supplied it
-   * instead of during an L1 compute or a transaction's after-commit hook.
-   *
-   * @param ttlMs     the resolved TTL duration in milliseconds
-   * @param fieldName the field name for an error message
-   * @throws IllegalArgumentException when the value is negative or above the packed maximum
-   *                                  other than {@link Long#MAX_VALUE}
-   */
-  public static void requireEncodableTtl(long ttlMs, String fieldName) {
-    if (!isEncodableTtl(ttlMs)) {
-      throw new IllegalArgumentException(
-        fieldName + " out of range [0, " + TTL_MAX_MS + "] or Long.MAX_VALUE: " + ttlMs
-      );
-    }
-  }
-
-  /**
-   * Whether a resolved duration fits the packed field: {@code [0, TTL_MAX_MS]} or the permanent
-   * sentinel. The predicate form lets a caller branch on encodability (a runtime TTL expression
-   * degrades to the default) without using the exception as control flow.
-   *
-   * @param ttlMs the resolved TTL duration in milliseconds
-   * @return {@code true} when {@link #requireEncodableTtl(long, String)} would accept it
-   */
-  public static boolean isEncodableTtl(long ttlMs) {
-    return ttlMs == Long.MAX_VALUE || (ttlMs >= 0L && ttlMs <= TTL_MAX_MS);
-  }
-
-  /**
-   * Validates a resolved hard duration: positive or the permanent sentinel.
-   *
-   * <p>There is no "unset" hard TTL inside the entry — {@code 0} and {@code -1} are declaration
-   * values that resolution has already replaced, so seeing one here is a bug at the caller, not a
-   * request for a default.
-   *
-   * @param ttlMs     the resolved hard TTL in milliseconds
-   * @param fieldName the field name for an error message
-   * @throws IllegalArgumentException when the value is {@code 0}, negative, or unencodable
-   */
-  public static void requireResolvedHardTtl(long ttlMs, String fieldName) {
-    if (ttlMs <= 0L) {
-      throw new IllegalArgumentException(
-        fieldName + " must be resolved before it reaches an entry (positive or Long.MAX_VALUE): " + ttlMs
-      );
-    }
-    requireEncodableTtl(ttlMs, fieldName);
   }
 
   /**
@@ -309,30 +332,20 @@ public class CacheEntry {
     return encoded >= 0 ? encoded : (long) (encoded & 0x7FFF_FFFF) * 1_000L;
   }
 
-  /**
-   * Hard TTL duration in milliseconds. The entry is unconditionally unavailable when its hard
-   * deadline is reached, regardless of access patterns.
-   *
-   * <p>Decoded from the packed storage: values up to {@code 2^31 - 1} ms round-trip exactly;
-   * longer values are second-aligned (rounded up). The value is the caller's resolved duration —
-   * positive, or {@link Long#MAX_VALUE} for a permanent entry.
-   *
-   * @return the hard TTL in milliseconds ({@link Long#MAX_VALUE} = permanent)
-   */
-  @ToString.Include(name = "hardTtlMs")
-  public long getHardTtlMs() {
-    return decodeTtl(hardTtlMs);
-  }
-
-  /**
-   * Soft TTL duration in milliseconds. After its soft deadline the entry is stale and a read may
-   * serve it while a background refresh runs. {@code 0} is a decision, not a gap: the
-   * declaration disabled the window, and no consumer may re-resolve a configured default over it.
-   *
-   * @return the soft TTL in milliseconds, {@code 0} when disabled
-   */
-  @ToString.Include(name = "softTtlMs")
-  public long getSoftTtlMs() {
-    return decodeTtl(softTtlMs);
+  @Override
+  public String toString() {
+    return (
+      "CacheEntry(dataVersion=" +
+      dataVersion +
+      ", hardExpireAtMs=" +
+      hardExpireAtMs +
+      ", softExpireAtMs=" +
+      softExpireAtMs +
+      ", hardTtlMs=" +
+      getHardTtlMs() +
+      ", softTtlMs=" +
+      getSoftTtlMs() +
+      ")"
+    );
   }
 }

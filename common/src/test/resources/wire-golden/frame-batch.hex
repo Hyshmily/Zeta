@@ -1,0 +1,10 @@
+# WireCodec golden vector: frame-batch
+# tag: 0x06 (WireFrame.Tag.BATCH)
+# payload: count=2, [heartbeat(order, id=3, epoch=17, worker-1), decision(order, HOT, v=9, epoch=17, id=3, worker-1, user:42)]
+
+06 02 20 04 06 6F 72 64 65 72 00 00 00 00 00 00
+00 03 00 00 00 00 00 00 00 11 08 77 6F 72 6B 65
+72 2D 31 31 03 06 6F 72 64 65 72 01 00 00 00 00
+00 00 00 09 00 00 00 00 00 00 00 11 00 00 00 00
+00 00 00 03 09 77 6F 72 6B 65 72 2D 31 07 75 73
+65 72 3A 34 32

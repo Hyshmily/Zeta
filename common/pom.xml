@@ -35,12 +35,40 @@
       <optional>true</optional>
     </dependency>
     <dependency>
+      <groupId>org.jspecify</groupId>
+      <artifactId>jspecify</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.google.errorprone</groupId>
+      <artifactId>error_prone_annotations</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-core</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-annotations</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-validation</artifactId>
     </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-actuator</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-actuator-autoconfigure</artifactId>
       <optional>true</optional>
     </dependency>
     <dependency>
@@ -58,14 +86,170 @@
       <artifactId>spring-boot-starter-test</artifactId>
       <scope>test</scope>
     </dependency>
+    <dependency>
+      <groupId>org.springframework</groupId>
+      <artifactId>spring-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-testkit</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.tngtech.archunit</groupId>
+      <artifactId>archunit-junit5</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>net.jqwik</groupId>
+      <artifactId>jqwik</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
-        <artifactId>maven-compiler-plugin</artifactId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <configuration>
+          <ignoredUnusedDeclaredDependencies>
+            <dep>org.springframework.boot:spring-boot-starter</dep>
+            <dep>org.springframework.boot:spring-boot-starter-validation</dep>
+            <dep>org.springframework.boot:spring-boot-starter-actuator</dep>
+            <dep>org.springframework.boot:spring-boot-starter-web</dep>
+            <dep>org.springframework.boot:spring-boot-starter-test</dep>
+            <dep>io.github.hyshmily:zeta-testkit</dep>
+            <dep>com.tngtech.archunit:archunit-junit5</dep>
+            <dep>net.jqwik:jqwik</dep>
+            <dep>org.projectlombok:lombok</dep>
+          </ignoredUnusedDeclaredDependencies>
+          <ignoredUsedUndeclaredDependencies>
+            <dep>org.springframework:spring-beans</dep>
+            <dep>org.springframework.boot:spring-boot-autoconfigure</dep>
+            <dep>org.springframework:spring-context</dep>
+            <dep>org.springframework:spring-core</dep>
+            <dep>org.springframework.boot:spring-boot</dep>
+            <dep>org.springframework:spring-expression</dep>
+            <dep>jakarta.annotation:jakarta.annotation-api</dep>
+            <dep>org.springframework.boot:spring-boot-actuator</dep>
+            <dep>org.springframework:spring-aop</dep>
+            <dep>jakarta.validation:jakarta.validation-api</dep>
+            <dep>org.junit.jupiter:junit-jupiter-api</dep>
+            <dep>org.junit.jupiter:junit-jupiter-params</dep>
+            <dep>org.assertj:assertj-core</dep>
+            <dep>org.mockito:mockito-core</dep>
+            <dep>org.mockito:mockito-junit-jupiter</dep>
+            <dep>org.springframework.boot:spring-boot-test</dep>
+            <dep>com.tngtech.archunit:archunit</dep>
+            <dep>net.jqwik:jqwik-api</dep>
+            <dep>ch.qos.logback:logback-core</dep>
+            <dep>ch.qos.logback:logback-classic</dep>
+            <dep>com.fasterxml.jackson.core:jackson-databind</dep>
+          </ignoredUsedUndeclaredDependencies>
+          <ignoredNonTestScopedDependencies>
+            <dep>ch.qos.logback:logback-core</dep>
+            <dep>ch.qos.logback:logback-classic</dep>
+            <dep>com.fasterxml.jackson.core:jackson-databind</dep>
+          </ignoredNonTestScopedDependencies>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>test-jar</id>
+            <phase>test-compile</phase>
+            <goals>
+              <goal>test-jar</goal>
+            </goals>
+            <configuration>
+              <skip>${zeta.testjar.skip}</skip>
+              <includes>
+                <include>**/testkit/**</include>
+                <include>META-INF/services/**</include>
+              </includes>
+              <excludes>
+                <exclude>**/junit-platform.properties</exclude>
+              </excludes>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <profile>
+      <id>mutation</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.pitest</groupId>
+            <artifactId>pitest-maven</artifactId>
+            <configuration>
+              <skip>false</skip>
+              <targetClasses>
+                <param>io.github.hyshmily.zeta.util.version.VersionGuard</param>
+                <param>io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy</param>
+                <param>io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker</param>
+                <param>io.github.hyshmily.zeta.transport.wire.WireCodec</param>
+                <param>io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper</param>
+              </targetClasses>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+    <profile>
+      <id>fuzz</id>
+      <dependencies>
+        <dependency>
+          <groupId>com.code-intelligence</groupId>
+          <artifactId>jazzer-junit</artifactId>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>build-helper-maven-plugin</artifactId>
+            <version>3.6.0</version>
+            <executions>
+              <execution>
+                <id>add-fuzz-sources</id>
+                <phase>generate-test-sources</phase>
+                <goals>
+                  <goal>add-test-source</goal>
+                </goals>
+                <configuration>
+                  <sources>
+                    <source>${project.basedir}/src/fuzz/java</source>
+                  </sources>
+                </configuration>
+              </execution>
+              <execution>
+                <id>add-fuzz-resources</id>
+                <phase>generate-test-resources</phase>
+                <goals>
+                  <goal>add-test-resource</goal>
+                </goals>
+                <configuration>
+                  <resources>
+                    <resource>
+                      <directory>${project.basedir}/src/fuzz/resources</directory>
+                    </resource>
+                  </resources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

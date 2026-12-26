@@ -26,26 +26,33 @@ import static org.mockito.Mockito.when;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.counter.TideSnapshot;
+import io.github.hyshmily.zeta.heat.DecisionStamp;
 import io.github.hyshmily.zeta.heat.HeatDirectory;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.heat.WarmOutcome;
+import io.github.hyshmily.zeta.heat.WorkerDecision;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
-import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.KeyPattern;
-import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
-import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.sync.RaceGate;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
-import java.util.Set;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
@@ -61,12 +68,14 @@ import org.junit.jupiter.api.Test;
  * Pins the keep-warm local-read gate: a cluster lease may schedule a renewal, but only a read
  * observed since that warm cycle began may spend it; local TopK membership is its own evidence.
  */
+@ZetaContractTest
 class KeepWarmTest {
 
   private static final String KEY = "users:u-1";
   private static final KeyPattern PATTERN = KeyPattern.parse("users:*");
   private static final String NODE = "worker-1";
 
+  private VirtualClock clock;
   private Cache<String, CacheEntry> cache;
   private HotKeyCache hotKeyCache;
   private HotKeyDetector detector;
@@ -77,28 +86,29 @@ class KeepWarmTest {
   private AtomicLong scheduledDelay;
   private KeepWarm keepWarm;
   private CacheEntry entry;
-  private ZetaProperties props;
+  private ZetaCacheProperties cacheProps;
+  private ZetaWarmProperties props;
 
   @BeforeEach
-  void setUp() {
-    TimeSource.start();
-    props = new ZetaProperties();
-    props.getWarm().getKeepWarm().setMinWindowMs(1L);
-    props.getWarm().getKeepWarm().setLeadMaxMs(1_000L);
+  void setUp(VirtualClock clock) {
+    this.clock = clock;
+    cacheProps = new ZetaCacheProperties();
+    props = new ZetaWarmProperties();
 
     cache = Caffeine.newBuilder().build();
     hotKeyCache = mock(HotKeyCache.class);
     detector = mock(HotKeyDetector.class);
     cluster = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
+    KeyPolicyStore policies = new KeyPolicyStore(cacheProps, props);
     policies.registerProgrammaticPattern(
       PATTERN,
       HeatTrigger.OFF,
       HeatTrigger.CLUSTER,
       null,
+      null,
       new TtlDeclaration(0L, 30_000L)
     );
-    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null, null);
 
     refresher = new CountingRefresher(cache);
     scheduler = mock(ScheduledExecutorService.class);
@@ -113,15 +123,15 @@ class KeepWarmTest {
     keepWarm = new KeepWarm(
       cache,
       hotKeyCache,
-      new HeatView(cluster, detector),
+      new HeatView(cluster, detector, null),
       policies,
       refresher,
       scheduler,
       new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
-      new TtlPolicy(props),
+      new TtlPolicy(cacheProps),
       props
     );
-    entry = entry(new TtlPolicy(props), "v", 1L, 60_000L, 30_000L);
+    entry = entry(new TtlPolicy(cacheProps), "v", 1L, 60_000L, 30_000L);
   }
 
   private static CacheEntry entry(TtlPolicy ttlPolicy, Object value, long version, long hardTtlMs, long softTtlMs) {
@@ -136,24 +146,24 @@ class KeepWarmTest {
   }
 
   private void grantClusterLease() {
-    cluster.grant(new WorkerDecision(1L, KEY, DecisionStamp.hot(1L, NODE, 1L)));
+    cluster.grant(new WorkerDecision(KEY, DecisionStamp.hot(1L, NODE, 1L), 1L));
   }
 
   @Test
   void aSoftWindowBelowTheMinimum_shouldRenewAgainstTheHardDeadline() {
-    ZetaProperties configured = new ZetaProperties();
-    configured.getWarm().getKeepWarm().setMinWindowMs(2_000L);
-    configured.getWarm().getKeepWarm().setLeadMaxMs(1_000L);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(configured);
+    ZetaWarmProperties configured = new ZetaWarmProperties();
+    cacheProps = new ZetaCacheProperties();
+    KeyPolicyStore policies = new KeyPolicyStore(cacheProps, configured);
     policies.registerProgrammaticPattern(
       PATTERN,
       HeatTrigger.OFF,
       HeatTrigger.CLUSTER,
       null,
+      null,
       new TtlDeclaration(0L, 30_000L)
     );
-    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null);
-    TtlPolicy ttlPolicy = new TtlPolicy(configured);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null, null);
+    TtlPolicy ttlPolicy = new TtlPolicy(cacheProps);
     AtomicReference<Runnable> fire = new AtomicReference<>();
     scheduler = mock(ScheduledExecutorService.class);
     when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
@@ -163,7 +173,7 @@ class KeepWarmTest {
     KeepWarm shortSoft = new KeepWarm(
       cache,
       hotKeyCache,
-      new HeatView(cluster, detector),
+      new HeatView(cluster, detector, null),
       policies,
       refresher,
       scheduler,
@@ -187,7 +197,7 @@ class KeepWarmTest {
 
   @Test
   void aDisabledScheduler_shouldNotProbeHeatOnTheTide() {
-    props.getWarm().setEnabled(false);
+    props.setEnabled(false);
 
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
 
@@ -250,11 +260,11 @@ class KeepWarmTest {
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
-    cluster.revoke(new WorkerDecision(2L, KEY, DecisionStamp.cool(2L, NODE, 1L)));
+    cluster.revoke(new WorkerDecision(KEY, DecisionStamp.cool(2L, NODE, 1L), 2L));
 
     keepWarm.cancelIfCold(KEY);
     // Heat returns, but a task the cold judgment dropped must not spend the renewal.
-    cluster.grant(new WorkerDecision(3L, KEY, DecisionStamp.hot(3L, NODE, 1L)));
+    cluster.grant(new WorkerDecision(KEY, DecisionStamp.hot(3L, NODE, 1L), 3L));
     scheduled.get().run();
 
     assertThat(refresher.renewals).isZero();
@@ -262,11 +272,11 @@ class KeepWarmTest {
 
   /** Rebuilds the scheduler over a pattern whose keep-warm trigger accepts local heat only. */
   private void useLocalKeepWarmTrigger() {
-    ZetaProperties localProps = new ZetaProperties();
-    localProps.getWarm().getKeepWarm().setTrigger(HeatTrigger.LOCAL);
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(localProps);
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, HeatTrigger.LOCAL, null, null);
-    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null);
+    ZetaWarmProperties localProps = new ZetaWarmProperties();
+    localProps.setKeepWarm(HeatTrigger.LOCAL);
+    KeyPolicyStore policies = new KeyPolicyStore(new ZetaCacheProperties(), localProps);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, HeatTrigger.LOCAL, null, null, null);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "renewed", null, null);
     when(detector.contains(KEY)).thenReturn(true);
     scheduler = mock(ScheduledExecutorService.class);
     when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
@@ -276,12 +286,12 @@ class KeepWarmTest {
     keepWarm = new KeepWarm(
       cache,
       hotKeyCache,
-      new HeatView(cluster, detector),
+      new HeatView(cluster, detector, null),
       policies,
       refresher,
       scheduler,
       new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
-      new TtlPolicy(localProps),
+      new TtlPolicy(new ZetaCacheProperties()),
       localProps
     );
   }
@@ -289,16 +299,14 @@ class KeepWarmTest {
   @Test
   void shortWindow_shouldKeepTheLeadBelowAQuarterOfTheWindow() {
     grantClusterLease();
-    props.getWarm().getKeepWarm().setLeadMaxMs(100L);
-    CacheEntry shortEntry = entry(new TtlPolicy(props), "v", 1L, 1_000L, 0L);
+    CacheEntry shortEntry = entry(new TtlPolicy(cacheProps), "v", 1L, 4_000L, 0L);
     cache.put(KEY, shortEntry);
 
     keepWarm.scheduleIfEligible(KEY, shortEntry, WarmSignal.HEAT);
 
     assertThat(scheduled.get()).isNotNull();
-    // A 1 s window with a 100 ms lead cap must keep the task in the second half instead of firing
-    // every MIN_INTERVAL_MS; a lead capped at window/4 leaves window - lead - jitter above 500 ms.
-    assertThat(scheduledDelay.get()).isGreaterThan(500L);
+    // A 4 s window keeps the lead capped at window/4, leaving window - lead - jitter above 2 s.
+    assertThat(scheduledDelay.get()).isGreaterThan(2_000L);
   }
 
   @Test
@@ -308,7 +316,7 @@ class KeepWarmTest {
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
 
-    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 30_000L);
+    CacheEntry version2 = entry(new TtlPolicy(cacheProps), "v2", 2L, 60_000L, 30_000L);
     cache.put(KEY, version2);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.WRITE);
     scheduled.get().run();
@@ -329,7 +337,7 @@ class KeepWarmTest {
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
 
     // A write re-arms the cycle and a real read lands on it while the tide is still walking.
-    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 30_000L);
+    CacheEntry version2 = entry(new TtlPolicy(cacheProps), "v2", 2L, 60_000L, 30_000L);
     cache.put(KEY, version2);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.WRITE);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.READ);
@@ -346,7 +354,7 @@ class KeepWarmTest {
     cache.put(KEY, entry);
     keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT);
 
-    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 30_000L);
+    CacheEntry version2 = entry(new TtlPolicy(cacheProps), "v2", 2L, 60_000L, 30_000L);
     cache.put(KEY, version2);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
     scheduled.get().run();
@@ -385,20 +393,20 @@ class KeepWarmTest {
    */
   @Test
   void onLocalAdmitted_shouldArmTheResidentThePrewarmInstalled() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.LOCAL, key -> "renewed", null);
+    KeyPolicyStore policies = new KeyPolicyStore(cacheProps, props);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.LOCAL, key -> "renewed", null, null);
     when(detector.contains(KEY)).thenReturn(true);
     CompletableFuture<WarmOutcome> prewarm = new CompletableFuture<>();
     when(hotKeyCache.warmAsync(any(String.class), any(), anyLong(), anyLong())).thenReturn(prewarm);
     KeepWarm local = new KeepWarm(
       cache,
       hotKeyCache,
-      new HeatView(cluster, detector),
+      new HeatView(cluster, detector, null),
       policies,
       refresher,
       scheduler,
       new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
-      new TtlPolicy(props),
+      new TtlPolicy(cacheProps),
       props
     );
 
@@ -411,20 +419,20 @@ class KeepWarmTest {
 
   @Test
   void onLocalAdmitted_shouldArmWhenWarmReportsAlreadyResident() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(props);
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.LOCAL, key -> "renewed", null);
+    KeyPolicyStore policies = new KeyPolicyStore(cacheProps, props);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.LOCAL, key -> "renewed", null, null);
     when(detector.contains(KEY)).thenReturn(true);
     CompletableFuture<WarmOutcome> prewarm = new CompletableFuture<>();
     when(hotKeyCache.warmAsync(any(String.class), any(), anyLong(), anyLong())).thenReturn(prewarm);
     KeepWarm local = new KeepWarm(
       cache,
       hotKeyCache,
-      new HeatView(cluster, detector),
+      new HeatView(cluster, detector, null),
       policies,
       refresher,
       scheduler,
       new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
-      new TtlPolicy(props),
+      new TtlPolicy(cacheProps),
       props
     );
 
@@ -443,7 +451,7 @@ class KeepWarmTest {
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 1L);
     Runnable oldFire = scheduled.get();
 
-    CacheEntry permanent = entry(new TtlPolicy(props), "p", 2L, Long.MAX_VALUE, 0L);
+    CacheEntry permanent = entry(new TtlPolicy(cacheProps), "p", 2L, Long.MAX_VALUE, 0L);
     cache.put(KEY, permanent);
     keepWarm.scheduleIfEligible(KEY, permanent, WarmSignal.WRITE);
 
@@ -479,7 +487,7 @@ class KeepWarmTest {
     refresher.manual = true;
 
     scheduled.get().run();
-    props.getWarm().setEnabled(false);
+    props.setEnabled(false);
     refresher.pending.complete(new BackgroundRefresher.RenewOutcome.Applied(cache.getIfPresent(KEY)));
 
     verify(scheduler, times(1)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
@@ -495,7 +503,7 @@ class KeepWarmTest {
     refresher.manual = true;
 
     scheduled.get().run();
-    cluster.revoke(new WorkerDecision(2L, KEY, DecisionStamp.cool(2L, NODE, 1L)));
+    cluster.revoke(new WorkerDecision(KEY, DecisionStamp.cool(2L, NODE, 1L), 2L));
     refresher.pending.complete(new BackgroundRefresher.RenewOutcome.Applied(cache.getIfPresent(KEY)));
 
     verify(scheduler, times(1)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
@@ -505,13 +513,13 @@ class KeepWarmTest {
   @Test
   void aWriteAfterTheReadWindow_shouldNotCarryTheReadForward() throws Exception {
     grantClusterLease();
-    CacheEntry shortSoft = entry(new TtlPolicy(props), "v", 1L, 60_000L, 300L);
+    CacheEntry shortSoft = entry(new TtlPolicy(cacheProps), "v", 1L, 60_000L, 2_500L);
     cache.put(KEY, shortSoft);
     keepWarm.scheduleIfEligible(KEY, shortSoft, WarmSignal.HEAT);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis());
-    Thread.sleep(400L);
+    clock.advanceMono(Duration.ofMillis(2_600L));
 
-    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 300L);
+    CacheEntry version2 = entry(new TtlPolicy(cacheProps), "v2", 2L, 60_000L, 2_500L);
     cache.put(KEY, version2);
     keepWarm.scheduleIfEligible(KEY, version2, WarmSignal.WRITE);
     scheduled.get().run();
@@ -540,7 +548,7 @@ class KeepWarmTest {
 
     // Once a newer live version is resident, the next read tide immediately replaces the
     // exhausted placeholder without waiting for periodic cleanUp().
-    CacheEntry version2 = entry(new TtlPolicy(props), "v2", 2L, 60_000L, 30_000L);
+    CacheEntry version2 = entry(new TtlPolicy(cacheProps), "v2", 2L, 60_000L, 30_000L);
     cache.put(KEY, version2);
     keepWarm.onReads(reads(KEY), TimeSource.monotonicMillis() + 3L);
 
@@ -552,31 +560,26 @@ class KeepWarmTest {
     grantClusterLease();
     cache.put(KEY, entry);
     ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
-    AtomicReference<Thread> destroyer = new AtomicReference<>();
-    when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
-      // Run destroy() on a second thread while this compute() holds the bin lock: destroy() sets
-      // closed=true, finishes its values() pass (missing this in-flight task), and blocks on
-      // tasks.clear() until compute() exits.
-      Thread t = new Thread(keepWarm::destroy, "keepwarm-destroy-race");
-      destroyer.set(t);
-      t.start();
-      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-      while (System.nanoTime() < deadline) {
-        Thread.State state = t.getState();
-        if (state == Thread.State.BLOCKED || state == Thread.State.TERMINATED) {
-          break;
-        }
-        Thread.yield();
-      }
-      return scheduledFuture;
-    });
+    ExecutorService destroyerPool = Executors.newSingleThreadExecutor();
+    AtomicReference<Future<?>> destroyFuture = new AtomicReference<>();
+    try (RaceGate gate = new RaceGate()) {
+      when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+        Future<?> future = destroyerPool.submit(keepWarm::destroy);
+        destroyFuture.set(future);
+        gate.assertBlocked(future, Duration.ofMillis(50));
+        return scheduledFuture;
+      });
 
-    assertThat(keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT)).isFalse();
-    Thread t = destroyer.get();
-    assertThat(t).isNotNull();
-    t.join(2_000L);
-    verify(scheduledFuture).cancel(false);
-    assertThat(keepWarm.isArmed(KEY)).isFalse();
+      assertThat(keepWarm.scheduleIfEligible(KEY, entry, WarmSignal.HEAT)).isFalse();
+      Future<?> future = destroyFuture.get();
+      assertThat(future).isNotNull();
+      future.get(2, TimeUnit.SECONDS);
+      verify(scheduledFuture).cancel(false);
+      assertThat(keepWarm.isArmed(KEY)).isFalse();
+    } finally {
+      destroyerPool.shutdownNow();
+      assertThat(destroyerPool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    }
   }
 
   /** Counts renewals and resolves with the resident entry so the next cycle can be re-armed. */

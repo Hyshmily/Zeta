@@ -22,7 +22,7 @@ Caffeine L1 table mechanics, entry layout, TTL/expiry model, read/write/invalida
 **One table; a key is stored exactly as the caller wrote it.** The cache key is the business string
 the caller passed — `users:42`, `app:v1:orders:9`, `home_banner` — and nothing rewrites it on the
 way in or out. The facade, the annotation `key` expression, a `CacheLoader`, a `SyncEvent`, a
-`HeatLease`, a `WorkerDecision` and a Worker detection rule all name that same string. `unsafe().raw()`
+`HeatLease`, a `WorkerDecision` and a Worker detection rule all name that same string. `unsafe().entries()`
 prints exactly what the caller passed, and an operator can grep a log line for the key an entry is
 stored under.
 
@@ -48,13 +48,13 @@ apart. And the annotation layer loses its implicit default key: with no namespac
 methods apart, an omitted `key` would make `find(Long id)` and `find(String id)` collide and serve
 one method's value to the other as a `ClassCastException`, so `key` is mandatory (see [Annotation
 attributes](annotations-and-warming.md#annotation-attributes)). What it does not change is the table: it stays single — one size bound, one sweep, one
-`INVALIDATE_ALL` — so `zeta.local.cache.max-size` bounds the union. `clearAll(options)` is a
+`INVALIDATE_ALL` — so `zeta.cache.max-size` bounds the union. `clearAll(options)` is a
 table flush; the engine's scoped clear (`HotKeyCache.clearPrefix`, reachable from
-`Zeta.clearPrefix` and from an `INVALIDATE_PREFIX` received on the sync plane) sweeps one prefix and
+`Zeta.invalidatePrefix` and from an `INVALIDATE_PREFIX` received on the sync plane) sweeps one prefix and
 broadcasts `INVALIDATE_PREFIX` instead of `INVALIDATE_ALL`. No annotation verb exposes an
 all-entries form: it would need a facade method the three verbs deliberately do not have, and the
 verb set stays the annotation API surface; a prefix clear names its scope explicitly
-(`@ZetaInvalidate(prefix = ...)` → `clearPrefix`), so a table flush can never be reached by
+(`@ZetaInvalidate(clearPrefix = ...)`), so a table flush can never be reached by
 accident.
 
 **Scoped clears need a scoped watermark.** A full clear advances one table-wide stamp and every
@@ -128,13 +128,13 @@ previous key's result into this key's count. It distinguishes a live removal (co
 already-expired one (swept, its warm task cancelled, not counted), and one `liveResident` call per
 attempt supplies both the guard and that distinction, so an entry the clock crosses mid-attempt
 cannot be judged live and expired in the same pass. The deferred drain catches a `RuntimeException`
-from the sweep, reports it through `ZetaExceptionHandler`, and continues with the next coalesced
+from the sweep, reports it through `ZetaErrorListener` (via `TaskErrors`), and continues with the next coalesced
 marks: the watermarks are already recorded, so the anti-resurrection guard holds and the remaining
 entries converge through their hard TTL; without the guard an unexpected sweep failure escaped on
 the sweep executor and dropped the rest of that drain cycle. Owner: `SyncContext.sweep`,
 `drainSweep`.
 
-**The prefix is validated at the facade boundary, not inside the watermark table.** `Zeta.clearPrefix`
+**The prefix is validated at the facade boundary, not inside the watermark table.** `Zeta.invalidatePrefix`
 rejects a null, empty or blank prefix before the engine is called; the engine's own `clearPrefix`
 therefore assumes a validated prefix (the facade is the only production caller). A null one would
 otherwise degrade into the shared table-wide clear; an empty one matches every key while the
@@ -179,12 +179,25 @@ packed `int` fields directly without decoding or re-encoding. The
 absolute timestamps stay full `long`s and are the enforcement point — durations are nominal values
 used when a fresh value re-arms the entry.
 
-**One atomic mutation primitive.** `EntryMutations.applyChanged` owns the "judge the resident,
-rebuild or leave it, report the newly written entry" shape for every in-place value write: the peer
-`REFRESH` apply, the write-through apply and the load fill. The mutation returns the input instance
-for "no change", a new instance for a rewrite, or `null` for a removal; `applyChanged` returns the
-newly written `CacheEntry` when the post-image differs by identity from the pre-image, or `null`
-when unchanged or removed — avoiding an intermediate wrapper record on every L1 write.
+**The L1 write path is flat: no double closure, no result wrapper.** `HotKeyCache.applyWrite`,
+`applyRefreshWrite` and `loadCacheEntry` resolve the validated `CacheEntry` up front and use a
+single `caffeineCache.asMap().compute` with an inlined `writeRefused` guard; the write tail
+(`finishApplied`) decides whether the post-image was installed by identity (`stored == written`) and
+performs invalidation/renewal bookkeeping. `EntryMutations.applyChanged` remains for the sync peer
+`REFRESH` apply, which needs the removed/replaced distinction; it no longer sits under every local
+write as a second lambda layer wrapping a shared result array. The deferred non-transactional branch
+of `put`/`putAll`/`refresh`/`invalidate` also calls `execute*` directly instead of allocating a
+`TransactionSupport.run(false, …)` closure, because only the transactional path needs an
+afterCommit registration. Owner: `HotKeyCache.applyWrite`, `HotKeyCache.applyRefreshWrite`,
+`HotKeyCache.loadCacheEntry`, `HotKeyCache.put`, `TransactionSupport`.
+
+**One atomic mutation primitive for the peer value path.** `EntryMutations.applyChanged` owns the
+"judge the resident, rebuild or leave it, report the newly written entry" shape for the sync peer
+`REFRESH` apply (`SyncContext.writePeerValue`), which needs the removed/replaced distinction. The
+local write paths (`HotKeyCache.applyWrite`, `applyRefreshWrite`, `loadCacheEntry`) inline the same
+judge-and-swap through a direct `ConcurrentMap.compute` and share the `finishApplied` post-image tail
+(`stored == written` by identity), so an L1 write allocates neither `EntryMutations`' closure pair
+nor a wrapper result record.
 
 **The post-image is the only "did it apply?" answer.** Identity, not the data version, separates a
 write that landed from one the guard refused: a refusal returns the resident instance it was handed,
@@ -212,6 +225,15 @@ Owner: `CacheEntry`, `EntryLifecycle.discardIfCleared`, `SyncContext.writePeerVa
 conflate "absent" with "not yet loaded", force every reader to distinguish two empties, and
 interact badly with admission and versioning.
 
+**Measured layout (`CacheEntry`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding                                                                                          |
+| ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | -------------------------------------------------------------------------------------------------------------- |
+| `-XX:+UseCompressedOops` (ref 4 B) |                48 |         12 |                 0 |                0 | `hardTtlMs@12(4), dataVersion@16(8), hardExpireAtMs@24(8), softExpireAtMs@32(8), softTtlMs@40(4), value@44(4)` |
+| `-XX:-UseCompressedOops` (ref 8 B) |                56 |         12 |      4 (`44..48`) |                0 | `hardTtlMs@12(4), dataVersion@16(8), hardExpireAtMs@24(8), softExpireAtMs@32(8), softTtlMs@40(4), value@48(8)` |
+
+Under compressed oops the entry packs flush to 48 B with zero wasted bytes; disabling compressed oops grows only `value` to 8 B, adding a 4 B alignment gap at `44..48` for a 56 B instance.
+
 Owner: `CacheEntry`, `EntryMutations`, `EntryLifecycle`.
 
 ## TTL model
@@ -223,9 +245,10 @@ Owner: `CacheEntry`, `EntryMutations`, `EntryLifecycle`.
 | Hard | Caffeine eviction and the absolute bound: never served after it       |
 | Soft | Stale-while-revalidate: after it a read may refresh behind the caller |
 
-There is no second, heat-dependent row. `hard-ttl-ms` and `soft-ttl-ms` are the only TTL knobs a
-deployment has, and the caller's annotation/option declaration is the only per-key override. A HOT
-or COOL decision never supplies a duration.
+There is no second, heat-dependent row. `zeta.cache.hard-ttl` is the only global TTL knob; a
+soft window exists only where a caller declares one through `@ZetaCached`, `@ZetaPut`,
+`ZetaKeyPolicyConfigurer` or `PutPolicy`, or inherits it from a pattern contract. A HOT or COOL
+decision never supplies a duration.
 
 **One vocabulary, two sentinels, every layer.** `0` inherits the configured default; `-1` disables a
 soft window; every positive declaration is trusted verbatim, `Long.MAX_VALUE` included, and means
@@ -252,14 +275,16 @@ switched off came back the moment the key became hot. And because the global sof
 makes each of those branches unnecessary rather than correct: nothing downstream resolves a
 default, so nothing can resurrect a disabled window.
 
-**Configuration resolves once, in its getters.** `ZetaProperties` is the outermost declaration
-layer, so `getHardTtlMs()` / `getSoftTtlMs()` map a non-positive configured value to the built-in
-default (`300_000`, `0`) and return a duration every consumer can act on. That is the one place
-configuration applies "0 means default"; every other layer resolves a _declaration_
-(`TtlPolicy.resolveHardTtl` / `resolveSoftTtl`) and then passes the result down. Two owners of that
-reading — a field default and an `effective*()` branch — could not tell an explicit `0` from an
-unset field, which is exactly how `soft-ttl-ms=0` used to fall back to a 30-second default.
-Owner: `ZetaProperties`, `TtlPolicy`.
+**Configuration resolves once, in its getter.** `ZetaCacheProperties` is the outermost declaration
+layer: `resolvedHardTtlMs()` maps a non-positive or blank configured value to the built-in default
+(`300_000`) and returns a duration every consumer can act on. That is the one place configuration
+applies "0 means default"; every other layer resolves a _declaration_
+(`TtlPolicy.resolveHardTtl` / `resolveSoftTtl`) and then passes the result down. There is no global
+soft counterpart: an inheriting soft declaration resolves to the pattern contract and to disabled
+(`0`) when the pattern declares none. Two owners of that reading — a field default and an
+`effective*()` branch — could not tell an explicit `0` from an unset field, which is how a removed
+global soft default used to resurrect a window nobody declared. Owner: `ZetaCacheProperties`,
+`TtlPolicy`.
 
 **The entry stores resolved durations only.** `CacheEntry` never holds an unresolved TTL: hard is
 positive (`Long.MAX_VALUE` = permanent), soft is `0` (disabled) or positive (`Long.MAX_VALUE` =
@@ -273,11 +298,11 @@ a default would be changing the caller's contract. Owner: `CacheEntry`, `TtlPoli
 **`Long.MAX_VALUE` means permanent for a hard TTL, and disabled for a soft window.** Pure logical
 expiry is expressed as a permanent hard TTL, which is a supported Caffeine `Expiry` value. The soft
 window has no separate "never stale" state: `TtlPolicy.softExpireAt` already treated
-`Long.MAX_VALUE` as an unarmed window, so `TtlContract` and `CacheEntry.create`
+`Long.MAX_VALUE` as an unarmed window, so `Ttl` and `CacheEntry.create`
 normalize a declared soft `Long.MAX_VALUE` to `0` at their boundaries instead of letting
 `hasSoftTtl()` and `evict` read a positive duration as an armed window. Both are ordinary
 declarations now — an explicit value, not a side effect of writing `0`. Owner: `TtlPolicy`,
-`TtlContract`, `CacheEntry`.
+`Ttl`, `CacheEntry`.
 
 **The saturation decision belongs to the clock sample, not the sum.** `TtlPolicy.expireAtFrom` clamps to
 `Long.MAX_VALUE` only when the sample is already within the TTL of it
@@ -297,12 +322,12 @@ effect had already run. The annotation planner folds a constant TTL at bean crea
 out-of-range value there; a dynamic expression on `@ZetaPut` that evaluates out of range throws with
 the attribute role and method instead of reaching L1 or degrading to the configured default;
 `TtlDeclaration` validates a read plan's folded static lifetime, `PutPolicy` validates both in its
-compact constructor, `TtlContract` validates its resolved hard/soft pair in its compact constructor
+compact constructor, `Ttl` validates its resolved hard/soft pair in its compact constructor
 so a direct construction cannot carry an unresolved or unencodable lifetime into a `CacheEntry`,
 `WorkerIdentity` trims its node id and rejects a negative epoch at construction instead of on the
 heartbeat or snapshot thread, and `CachePlan.Ttl` validates annotation literals and dynamic results
 through one rule before entering L1 or a transaction. Owner:
-`TtlDeclaration`, `PutPolicy`, `TtlContract`, `WorkerIdentity`, `CachePlan.Ttl`, `CacheEntry`.
+`TtlDeclaration`, `PutPolicy`, `Ttl`, `WorkerIdentity`, `CachePlan.Ttl`, `CacheEntry`.
 
 **An expiry deadline saturates; it never wraps.** `TtlPolicy.expireAtFrom` computes
 `now + max(1, ttl + jitter)` and clamps to `Long.MAX_VALUE` when the jittered duration or the final
@@ -316,7 +341,7 @@ future, the only safe direction for a nominal TTL. Owner: `TtlPolicy.expireAtFro
 
 **A declaration is resolved before entry construction, never inside it.** `HotKeyCache.commitRead`
 resolves the read's fill lifetime (the plan's static `TtlDeclaration`, else the key's pattern
-`TtlContract`, else the live global defaults) before `loadCacheEntry` builds the entry, and `new
+`Ttl`, else the live global defaults) before `loadCacheEntry` builds the entry, and `new
 PutPolicy(0, -1, false)` resolves both overrides through `TtlPolicy` before `applyWrite`. `CacheEntry.create`
 rejects an unresolved `0` hard duration instead of reinterpreting it: the previous
 "`0` = permanent" mapping meant a load that never set a hard TTL would never expire, and a caller
@@ -334,21 +359,22 @@ can extend a deadline is a second owner of the caller's freshness contract, and 
 that had to carry the old "normal baseline" forward was a place where that contract could be lost.
 Owner: `TtlPolicy`, `HotKeyCache`, `DefaultBackgroundRefresher`.
 
-**A pattern TTL contract governs implicit fills without freezing live global defaults.** `TtlContract` holds a
+**A pattern TTL contract governs implicit fills without freezing live global defaults.** `Ttl` holds a
 pattern's resolved hard/soft baseline; `KeyPolicyRegistry` records it when
-the pattern is declared through `ZetaWarmConfigurer` or `@ZetaCached(warmPattern = ...)`. An
+the pattern is declared through `ZetaKeyPolicyConfigurer` or `@ZetaCached(pattern = ...)`. An
 implicit fill (read-through miss, cold prewarm, absent `refresh`, or cold peer `REFRESH`) constructs
 entries under the pattern's declared or inherited contract instead of falling back to
-`zeta.local.hard-ttl-ms`, while a partial `@ZetaCached` static declaration inherits any `0` side
-from that contract (`TtlDeclaration.resolve(TtlContract)`) before falling back to global defaults —
-without that inheritance, declaring `hardTtl = "2m"` alone on a read dropped the pattern's
-configured soft window to the global default. Keep-warm re-arms the resident's own stored durations.
+`zeta.cache.hard-ttl`, while a partial `@ZetaCached` static declaration inherits any `0` side
+from that contract (`TtlDeclaration.resolve(Ttl)`) before falling back to the global hard default
+and a disabled soft window — without that inheritance, declaring `hardTtl = "2m"` alone on a read
+dropped the pattern's configured soft window. Keep-warm re-arms the resident's own stored durations.
 A pattern that declares no TTL inherits the nearest wider prefix's declared contract at freeze, and
-any undeclared tier (`!FrozenEntry.hardDeclared` or `!FrozenEntry.softDeclared`) resolves live
-against `zeta.local.hard-ttl-ms` / `soft-ttl-ms` independently instead of pinning the startup global
-default in `FrozenSnapshot`, so runtime updates to global TTLs apply to unmatched keys, loader-only
-patterns, and partially declared patterns alike. Owner: `TtlContract`, `TtlDeclaration`,
-`KeyPolicyRegistry`, `ZetaWarmConfigurer`. The shipped
+any undeclared hard tier (`!FrozenEntry.hardDeclared`) resolves live against
+`zeta.cache.hard-ttl` instead of pinning the startup global default in `FrozenSnapshot`, so runtime
+updates to the global hard TTL apply to unmatched keys, loader-only patterns, and partially
+declared patterns alike; an undeclared soft tier resolves to the pattern contract or disabled.
+Owner: `Ttl`, `TtlDeclaration`,
+`KeyPolicyStore`, `ZetaKeyPolicyConfigurer`. The shipped
 shape published the contract from an annotation's `namespace` at plan time
 (`NamespacePolicyRegistry.registerAnnotatedNamespace`) and carried a `dynamicTtl` refusal flag for
 SpEL TTLs; moving ownership to the pattern table removes that second contract and gives every
@@ -358,21 +384,22 @@ implicit fill one explicit baseline.
 soft durations, and both windows re-arm from `now`. A new value has no older declaration to
 preserve, and carrying the previous deadline forward would let a value outlive the lifetime its
 owner just replaced — while ignoring a _shorter_ TTL would stop a caller from tightening a bound.
-Owner: `EntryLifecycle.writeValue`, `HotKeyCache.putThrough`, `HotKeyCache.executeRefreshNow`.
+Owner: `EntryLifecycle.writeValue`, `HotKeyCache.put`, `HotKeyCache.executeRefreshNow`.
 
 **Jitter only subtracts.** Every minted deadline is `now + ttl - offset`, with
 `offset ∈ [0, ttl × ratio]`. The staggering that jitter exists for (no synchronized expiry across
 instances) survives unchanged, while a declared `hardTtl = 5min` can no longer be observed as
 5min15s. A symmetric offset made the declared bound a suggestion: the caller's ceiling was exceeded
-by up to 5%. `zeta.local.ttl-jitter-ratio=0` disables it. Owner: `TtlPolicy.jitterOffset`.
+by up to 5%. `zeta.cache.ttl-jitter=0` disables it. Owner: `TtlPolicy.jitterOffset`.
 
 **A disabled soft TTL never triggers a stale branch.** The soft deadline carries its own sentinel:
-`Long.MAX_VALUE` means "no window", every other value is compared as-is. `soft-ttl-ms` defaults to
-`0`: a background refresh for an annotated read is a reflective call without the invocation's
-transaction, security or MDC context, so it is a deployment decision, not a default. `softTtl = "-1"`
-is the declaration that disables it, `0` inherits the configured default, and both reach the entry
-as a soft duration of `0` — which every consumer reads as "off" rather than "unset" — and as a
-deadline of `Long.MAX_VALUE`.
+`Long.MAX_VALUE` means "no window", every other value is compared as-is. There is no global soft
+TTL default: a background refresh for an annotated read is a reflective call without the
+invocation's transaction, security or MDC context, so a soft window exists only where the caller
+declares one (`softTtl = "-1"` disables outright, a positive value opens it, `0` inherits the
+pattern contract and stays disabled without one). Every path reaches the entry as a soft duration
+of `0` — which every consumer reads as "off" rather than "unset" — and as a deadline of
+`Long.MAX_VALUE`.
 
 The sentinel cannot be a numeric boundary such as `0`. A deadline is an instant on the monotonic
 axis, and that axis is not guaranteed positive (a negative-offset base, a test clock), so `0` is a
@@ -385,13 +412,12 @@ entry built with a 5 s soft TTL at `now = -10_000` never went stale, and the syn
 without a numeric judgment. The two spellings of "no window" — a disabled declaration and a
 permanent one — collapse onto that one deadline, which is exactly what the freshness judgment wants:
 neither ever expires. The disabled/permanent distinction survives where it is actually read —
-`CacheEntry.softTtlMs` (`0` = disabled) feeds `DefaultBackgroundRefresher` (`CacheEntry.withRefreshed`
-+ `TtlPolicy.softExpireAt`) and the keep-warm renewal inside the L1 bin lock, which read the entry's
+`CacheEntry.softTtlMs` (`0` = disabled) feeds `DefaultBackgroundRefresher` (`CacheEntry.withRefreshed` + `TtlPolicy.softExpireAt`) and the keep-warm renewal inside the L1 bin lock, which read the entry's
 stored duration directly rather than sampling it ahead of an async load (removing the risk of
 applying an older entry's soft TTL to a newer resident and eliminating `Map<String, Long>` boxing on
 batch soft refreshes).
 
-Owner: `TtlPolicy` (pure arithmetic), `ZetaProperties` (live configuration), `CachePlan.Ttl`,
+Owner: `TtlPolicy` (pure arithmetic), `ZetaCacheProperties` (live configuration), `CachePlan.Ttl`,
 `CacheEntry`, `KeepWarm`.
 
 ## Expiry and refresh
@@ -440,9 +466,16 @@ the softly expired entry, `computeDelayMs` returned `-1`, and the key lost its r
 rest of the hard TTL, which is the stampede the scheduler exists to prevent.
 The mode and the fixed from-soft flag share one int (`FLAG_HARD`, `FLAG_SETTLING`,
 `FLAG_FROM_SOFT`), and the completion word holds `null | future | outcome`. A pure soft ticket never
-allocates a future: `renewHard` installs one with a CAS and the settlement publishes the outcome
-with `getAndSet`, completing that future when it is present; a later upgrade reads the stored
-outcome instead. Previously the ticket used a `volatile boolean hardRequested`: a soft settlement
+allocates a future: `renewHard` installs one with a CAS and `complete(RenewOutcome)` publishes the
+first terminal outcome with an atomic write-once CAS loop (`getVolatile` -> return immediately if
+already a `RenewOutcome` -> `compareAndSet(this, current, outcome)`), completing any attached
+`CompletableFuture` only when that CAS wins. Previously `complete` used `getAndSet` alongside a
+separate `completeIfPending` helper that checked `getVolatile` and then called `getAndSet`: Lincheck
+4.0 caught `completeIfPending(fallback)` reading `null`, yielding to a concurrent
+`complete(SOFT_REFRESH)`, and then overwriting the published terminal outcome `SOFT_REFRESH` with
+`Failed`, turning a committed soft refresh into a reported failure. Folding both into one write-once
+CAS loop (and removing `completeIfPending`) guarantees the first terminal outcome stays immutable
+for every later reader and upgrade. Earlier still, the ticket used a `volatile boolean hardRequested`: a soft settlement
 could read `false`, a renewal could set it `true` and receive the shared future, and the soft
 write-back then completed that future as applied — while the hard deadline was never extended. The
 key expired at its original deadline even though the renewal reported success. Owner:
@@ -529,7 +562,7 @@ supplier and loader entry points, and adapts a plain supplier through `CacheLoad
 neither an adapter nor a closure. This removes the `reader`/`loader`/`loaderKey` branch split while
 keeping the common hit path allocation-free. The failure this prevents: the reader and loader shapes
 had to be kept in lockstep for `reload`/`isCacheable`, and a divergence would serve or store from
-the wrong source. The `Supplier` overloads of `Zeta` and `HotKeyContext` share the one public
+the wrong source. The `Supplier` overloads of `Zeta` and `HeatContext` share the one public
 adapter, so callers writing a zero-argument read or refresh and the facade overloads produce the
 same engine path and admission. Owner: `CacheLoader.supplying`, `HotKeyCache.toLoader`.
 
@@ -598,7 +631,7 @@ causes.** `LOADED`, `SOURCE_EMPTY`, `FAILED`, `SUPPRESSED_BREAKER`, `SUPPRESSED_
 them was a real bug: six `Optional.empty()` shapes flowed through one type, so a transient
 suppression and a real failure resolved identically. At the public boundary `ZetaSuppressedException`
 exposes `key()` and `reason()` over the closed three-value `ZetaSuppressedException.Reason` enum
-(`BREAKER_OPEN`, `TIMEOUT`, `EXECUTOR_SATURATED`), never an internal `LoadStatus` / `getStatus()`
+(`BREAKER_OPEN`, `TIMEOUT`, `SATURATED`), never an internal `LoadStatus` / `getStatus()`
 over all load outcomes — `LOADED`, `SOURCE_EMPTY`, and `FAILED` are never thrown as suppressions,
 so exposing them forced dead `switch` branches in every caller. Owner: `ZetaSuppressedException`,
 `ZetaSuppressedException.Reason`, `HotKeyCache.resolveLoaded`, `resolveSuppressed`.
@@ -647,7 +680,7 @@ reader cannot poison N unrelated business threads. Owner: `HotKeyCache.resolveFa
 **A read resolves its fill lifetime once, never per hit.** `GetPolicy` carries no TTL; a plain hit
 never resolves a lifetime, and a fill (a miss, a batch fill, or a soft-expired entry whose refresh
 needs a new lifetime) resolves the plan's static `TtlDeclaration`, then the key's pattern
-`TtlContract`, then the live global defaults in `HotKeyCache.commitRead` before building the entry.
+`Ttl`, then the live global defaults in `HotKeyCache.commitRead` before building the entry.
 There is no lazy per-call TTL supplier to evaluate on any path.
 
 **Batch reads resolve fill lifetimes once per loaded key**, take one clock sample, and submit all misses to
@@ -656,7 +689,7 @@ miss). Admission still applies per value.
 
 **Hit/miss statistics are request-level.** A key served from L1 without invoking the reader is
 a hit; a key that reaches the loader is a miss. Raw Caffeine counters are available through
-`unsafe().raw().stats()` and are not the same number.
+`zeta.cache.*` Micrometer meters (and `/actuator/zeta` `local.cache*` fields), not raw table hits.
 
 **One access record per served read.** The access is recorded wherever the value is actually served:
 a cache hit in `serveHit` (shared by `readThrough`, `getAll`, `getIfFresh`, and `lookupAll`),
@@ -681,7 +714,7 @@ renewal — already held the key it had just loaded with. The factory predicates
 `BiPredicate<? super K, ? super V>`, and the three-argument `reloading` no longer accepts a
 `@Nullable` predicate: the two-argument form already means "admit everything", so the null branch was
 a second spelling of one rule. Owner: `CacheLoader`, `HotKeyCache`, `SyncContext`,
-`DefaultWarmRegistry`.
+`DefaultKeyPolicyRegistry`.
 
 **`BatchCacheLoader` is the single batch read SPI.** Replacing the former four batch verb families
 (`getAll`, `getAllLoaded`, `getAllBatch`, `getAllBatchLoaded`) with one
@@ -699,14 +732,15 @@ plain probe passes `true` (the engine default). Owner: `HotKeyCache.getIfFresh`,
 
 ## Write path
 
-**Bump before mutate.** `put(key, value)` is local-only by default: there is no business writer
-inside Zeta, so "mutate the source, then update the cache" is the caller's orchestration.
-`PutPolicy.synced()` allocates a stamp, applies locally, then broadcasts a value-less
-`INVALIDATE` (`INVALIDATE_BATCH` for `putAll`); peers drop their copy at that version and reload
-through their own loader on the next read.
+**Bump before mutate.** `put(key, value)` is cluster-synced by default (`PutPolicy.defaults()`
+sets `sync = true`): there is no business writer inside Zeta, so "mutate the source, then update the
+cache" is the caller's orchestration. A synced put allocates a stamp, applies locally, then
+broadcasts a value-less `INVALIDATE` (`INVALIDATE_BATCH` for `putAll`); peers drop their copy at
+that version and reload through their own loader on the next read. `PutPolicy.localOnly()` (or
+`withSync(false)`) skips the broadcast for a local-only write.
 
 **Transaction-aware by default.** Inside an active transaction the write or evict waits for
-commit, and a rollback drops it. `InvalidatePolicy.bothImmediate()` is the escape hatch that
+commit, and a rollback drops it. `InvalidatePolicy.immediate()` is the escape hatch that
 runs the removal on the calling thread (the `@ZetaInvalidate(beforeInvocation = true)` contract).
 A task that runs inside `afterCommit` must not defer again: Spring snapshots its synchronization
 list before invoking the callbacks, so a callback registered from inside one is never visited and
@@ -763,7 +797,7 @@ run. Owner: `TransactionSupport`, `HotKeyCache.loadAndCache`.
 A cache write issued from a _different_ synchronization's `afterCompletion(STATUS_COMMITTED)` is
 still too late: Spring snapshots the callback list before invoking it, and the synchronization
 registered there is never visited. Such a hook must run its operation immediately
-(`InvalidatePolicy.bothImmediate()`) or after the transaction has fully completed. Owner:
+(`InvalidatePolicy.immediate()`) or after the transaction has fully completed. Owner:
 `TransactionSupport`.
 
 **Batch writes share one policy, one transaction boundary and one version block per chunk.**
@@ -771,7 +805,7 @@ registered there is never visited. Such a hook must run its operation immediatel
 values under the shared `PutPolicy` (already validated at construction), and delegates that snapshot
 to `HotKeyCache.putAll`. Copying closes the race where a concurrent mutation of the caller's map
 injects an unchecked key or value between the validation pass and the engine's traversal. Option and
-mode validation precede the empty-map short-circuit: an invalid TTL or Worker-only mode fails even
+validation precede the empty-map short-circuit: an invalid TTL fails even
 when there is nothing to write. When the store is deferred, the engine freezes the map and
 reserves one contiguous stamp block per chunk before applying each row through the shared write tail.
 A concurrent single write is ordered against the whole block — older than every chunk stamp or newer
@@ -783,7 +817,7 @@ registrations, with a concurrent write free to interleave between keys. Owner: `
 `HotKeyCache.putAll`.
 
 **Permanent entries can be cluster-synced because sync writes broadcast invalidations, not values.**
-`PutPolicy.permanentHardTtl().withSync(true)` and `@ZetaPut(hardTtl = "permanent", sync = true)` are
+`PutPolicy.permanent().withSync(true)` and `@ZetaPut(hardTtl = "permanent", sync = true)` are
 legal: peers receive a value-less `INVALIDATE` (or `INVALIDATE_BATCH`) and drop their entry,
 resolving lifetimes from their own declaration on the next load. Previously, synced writes carried or
 pinned values on peers, so `PutPolicy.requireSyncable` and `HotKeyCache.resolveSyncableHardTtl`
@@ -791,7 +825,7 @@ rejected permanent hard TTLs (including `hardTtlMs = 0` when the global default 
 keep peers from pinning stale data forever; with value-carrying `PUT` removed, no peer can receive a
 permanent entry over the wire, so that prohibition is retired. `refreshAll` resolves its shared
 `RefreshPolicy` once (`defaults()` by default, `synced()` when broadcasting) and snapshots valid keys
-and loaders before dispatch. Owner: `PutPolicy`, `DefaultZeta`, `HotKeyCache.putThrough`,
+and loaders before dispatch. Owner: `PutPolicy`, `DefaultZeta`, `HotKeyCache.put`,
 `HotKeyCache.executePutAll`.
 
 **`refresh` allocates the stamp before loading.** A concurrent synced write during the load
@@ -802,14 +836,15 @@ the value it was asked to renew.
 **A refused write neither lands, nor broadcasts, nor retires dedup.** The write apply runs behind
 `writeRefused` — the tombstone barrier plus the expiry-aware resident guard (see [Version
 comparison](sync-and-versioning.md#version-comparison)) — and the peer `INVALIDATE` (or `INVALIDATE_BATCH`) fires only when
-`EntryMutations.apply` reports a changed post-image. A refused write (a strictly newer resident, a
+the write tail observes a changed post-image (`stored == written` by identity). A refused write
+(a strictly newer resident, a
 tombstone from an INVALIDATE/CLEAR that landed between the stamp allocation and the compute, or a
 resident already carrying the same stamp) would otherwise emit a redundant invalidation for a write
 this node already superseded. The dedup removal is gated by the same post-image test: the failing
 write's stamp was superseded, so the newer write or invalidation already dropped the flight it
 outranked, and a flight created afterwards may be the load filling L1 with the newer value.
 Unconditionally invalidating that flight made its fresh value skip L1 and sent every subsequent read
-back to the source. Owner: `HotKeyCache.applyWrite`, `HotKeyCache.putThrough`,
+back to the source. Owner: `HotKeyCache.applyWrite`, `HotKeyCache.put`,
 `HotKeyCache.executePutAll`.
 
 **A read fill is not a write-through.** The load path takes a pre-read stamp, stores
@@ -832,7 +867,7 @@ deadline. A live but soft-expired resident is still `live` for this guard, so a 
 invalidation hard-removes it instead of settling as already covered. Owner: `HotKeyCache.dropLocal`.
 
 Owner: `HotKeyCache` (`putThrough`, `putLocal`, `refresh`, `applyWrite`, `writeRefused`,
-`entryForWrite`), `EntryMutations`, `TransactionSupport`.
+`entryForWrite`), `TransactionSupport`.
 
 **An equal stamp never applies to a local write.** `entryForWrite` uses the same guard as the peer
 receiver (`VersionGuard.shouldSkipValueWrite`): a resident carrying the incoming stamp is left
@@ -911,8 +946,8 @@ the clear — forcing a duplicate load for every key the sweep touches. Owner: `
 
 **The watermark guards every write path, with bounded versioned tombstones.** `EntryLifecycle` records
 the highest invalidation version per key for a bounded retention (10k keys / 10 minutes by default,
-`zeta.local.cache.tombstone-*`) plus the table-wide and prefix clear watermarks. Peer applies, load
-fills, background refreshes, Worker preloads and the write-through apply (`putThrough` / `refresh` →
+(10k keys / 10 minutes by default) plus the table-wide and prefix clear watermarks. Peer applies, load
+fills, background refreshes, Worker preloads and the write-through apply (`put` / `refresh` →
 `entryForWrite`) all consult the same `staleAgainstInvalidation` check, refusing any fill at or
 below the tombstone or watermark. The per-key boundary is inclusive, not strictly newer: even though
 `MonotonicStampClock` embeds a 10-bit `nodeId` above the 12-bit sequence, two nodes under a 10-bit
@@ -922,7 +957,7 @@ same version outranks a value write (`SyncType.priority()`), so a delayed same-v
 before the invalidation finds L1 absent (nothing to version-guard against) and re-populates the value
 the removal just dropped. The write-through apply is the path exposed by construction — it allocates
 its stamp, then (for `refresh`) loads, then computes — so the barrier is what stops an INVALIDATE
-landing inside that window from being undone by the apply (added 2026-10). The defaults outlive any
+landing inside that window from being undone by the apply. The defaults outlive any
 realistic in-flight read by orders of magnitude; the knobs exist so a mass-invalidation workload can
 trade guard window for guard memory instead of letting the size cap start evicting recent tombstones.
 
@@ -946,7 +981,8 @@ snapshot also removes one volatile read from the write hot path. Owner: `EntryLi
 
 **Tombstone expiry runs on the lifecycle clock.** The per-key tombstone cache uses `TimeSource`'s
 monotonic axis as its Caffeine ticker, so a tombstone ages with every other deadline in the class —
-and tests advance it through the offset hook — instead of a private `System.nanoTime` axis.
+and tests control it through `TimeSource`'s virtual-clock freeze seam (`freeze`/`unfreeze`) — instead
+of a private `System.nanoTime` axis.
 
 The writer side is the other half, and it is easy to lose: **every** removal must record —
 `HotKeyCache.dropLocal`, `executeBatchInvalidate`, `doClear`, and the sync receiver's
@@ -965,8 +1001,8 @@ messages that still never reached the publisher (it reported `false` or threw). 
 **A local clear never broadcasts.** `clearAll(InvalidatePolicy.localOnly())` clears one JVM, not
 the cluster — peers converge at their own entry TTL; `clearAll` with the default scope is the
 converging form. The former `flushLocalEmergency` verb was this exact operation
-(`Scope.LOCAL` + `immediate`) wearing a second name, and was folded into `clearAll`
-(2026-10); `unsafe().raw()` remains the escape hatch for anything the verbs do not cover.
+(`Scope.LOCAL` + `immediate`) wearing a second name, and was folded into `clearAll`;
+`unsafe().entries()` / `cleanUp()` / `forgetDedup(String...)` cover diagnostics without exposing raw tables (`raw()` removed).
 
 Owner: `HotKeyCache` (`invalidate`, `dropLocal`, `sweep`, `doClear`), `BroadcastBuffer`,
 `SyncContext`.
@@ -1036,8 +1072,19 @@ what frees the pool thread — but publishes the terminal outcome on a supplied 
 Settlements run on a small dedicated pool, never on the load pool: the settlements that matter most
 are those of loads that outlived their budget, and a pool wedged in exactly those loads cannot run
 them. The success path still publishes on the worker thread, so the hot path keeps its thread
-locality. Owner: `InterruptingAsync`, `ZetaAutoConfiguration.reloadSettlementExecutor`,
+locality. Owner: `InterruptingAsync`, `ZetaAutoConfiguration.zetaReloadSettlementExecutor`,
 `SingleFlight.submitReader`.
+
+**The `ABORTED` sentinel is terminal inside `InterruptingTask.run()`.** In `run()`'s `finally`
+block, `state` is cleared to `null` only when `!aborted` (`if (!aborted) { state = null; }`).
+Previously `run()` unconditionally wrote `state = null` after reading `aborted = state == ABORTED`,
+wiping out the terminal sentinel once a timeout or cancellation had already fired. A subsequent
+`cancel()` or racing timeout entering `interruptRunning()` then saw `null` instead of `ABORTED`,
+transitioned `state` back to `ABORTED`, and returned `true` — breaking `Supplier -> Thread ->
+ABORTED` monotonicity and letting `completeExceptionally(TimeoutException)` proceed as if it had won
+ownership again instead of returning early. Leaving `ABORTED` in place makes every later
+`interruptRunning()` call return `false` and guarantees single ownership of the abort transition.
+Owner: `InterruptingAsync.InterruptingTask.run`, `InterruptingAsync.InterruptingTask.interruptRunning`.
 
 **One settlement point per flight.** Breaker settlement, the L1 commit and the flight's completion
 all run in `SingleFlight.finishFlight`, and only after one thread claimed the flight's settlement
@@ -1098,10 +1145,10 @@ so one slow `@ZetaCached` namespace tripped every other namespace with it; when 
 hold one (a composite id, the default-key body), the colon split inside the logical key and
 scattered one namespace's failures across high-cardinality shards, preventing the breaker from
 tripping and evicting state. Both readings were guesses about a string the caller never wrote.
-Injecting the registry here costs no dependency edge: `KeyPolicyRegistry` reads configuration and
+Injecting the store here costs no dependency edge: `KeyPolicyStore` reads configuration and
 builds immutable policies, never touching the cache, `SingleFlight` or a Spring bean, so the breaker
 is one more reader of a frozen snapshot rather than a cycle to break with a lazy proxy. Owner:
-`CircuitBreakerRegistry`, `KeyPolicyRegistry.shardOf`.
+`CircuitBreakerRegistry`, `KeyPolicyStore.shardOf`.
 
 **Window validation and the exception filters are resolved once per configuration.** Every new
 prefix built a `CircuitBreaker`, and each construction re-ran `validateConfig` and resolved
@@ -1249,7 +1296,7 @@ CAS, exactly like an ambiguous forward distance, so a dead slice can neither be 
 counted. The hot path is untouched: a settlement inside its own window still pays one packed read
 and one CAS. Owner: `CircuitBreaker.record`, `evaluateThreshold`, `Epoch.closed`.
 
-Owner: `CircuitBreaker`, `CircuitBreakerRegistry`, `ZetaProperties.CircuitBreaker`.
+Owner: `CircuitBreaker`, `CircuitBreakerRegistry`, `ZetaCircuitBreakerProperties`.
 
 **A close that arrives through an eviction never re-enters the table.** Caffeine's
 `evictionListener` runs inside the atomic removal of the very key being shed, so

@@ -1,0 +1,337 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.transport.grpc.app;
+
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaClusterAutoConfiguration;
+import io.github.hyshmily.zeta.autoconfigure.ZetaClusterProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaRuntimeAutoConfiguration;
+import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
+import io.github.hyshmily.zeta.sharding.HealthView;
+import io.github.hyshmily.zeta.sync.local.SyncReceiver;
+import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerListener;
+import io.github.hyshmily.zeta.transport.AppIsolationFilter;
+import io.github.hyshmily.zeta.transport.ReportSink;
+import io.github.hyshmily.zeta.transport.SyncSink;
+import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.transport.WorkerDiscovery;
+import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.NodeIdentity;
+import java.util.List;
+import java.util.function.Consumer;
+import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.ssl.SslBundles;
+import org.springframework.context.SmartLifecycle;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.ConfigurationCondition;
+import org.springframework.core.type.AnnotatedTypeMetadata;
+
+/**
+ * App-side gRPC stream transport: one connection per discovered Worker, outbound report and sync
+ * sinks, and the downlink dispatcher feeding heat leases, health view, and routing ring.
+ *
+ * <p>Ordered after {@link ZetaRuntimeAutoConfiguration} and before
+ * {@link ZetaClusterAutoConfiguration} so sinks are registered before cluster-plane bean conditions
+ * run. Activation delegates to {@link ZetaClusterProperties#isAnyClusterPlaneActive}.
+ */
+@Internal
+@AutoConfiguration(after = ZetaRuntimeAutoConfiguration.class, before = ZetaClusterAutoConfiguration.class)
+@ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
+@Conditional(ZetaGrpcTransportAutoConfiguration.TransportActivationCondition.class)
+@EnableConfigurationProperties(TransportProperties.class)
+@Slf4j
+public class ZetaGrpcTransportAutoConfiguration {
+
+  /** Activates the App stream transport whenever any cluster plane is active or discovery exists. */
+  static final class TransportActivationCondition implements ConfigurationCondition {
+
+    @Override
+    public ConfigurationPhase getConfigurationPhase() {
+      return ConfigurationPhase.REGISTER_BEAN;
+    }
+
+    @Override
+    public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+      return ZetaClusterProperties.isAnyClusterPlaneActive(context);
+    }
+  }
+
+  /** Creates the default discovery resolver from {@code zeta.workers} unless overridden. */
+  @Bean
+  @ConditionalOnMissingBean(WorkerDiscovery.class)
+  public WorkerDiscovery zetaWorkerDiscovery(ZetaAppProperties appProperties) {
+    return resolveDiscovery(appProperties.getWorkers());
+  }
+
+  /**
+   * Creates the downlink dispatcher that caches optional cluster-plane references once before
+   * streams open.
+   */
+  @Bean
+  DownlinkDispatcher grpcDownlinkDispatcher(
+    ObjectProvider<WorkerListener> listeners,
+    ObjectProvider<SyncReceiver> syncReceivers,
+    ObjectProvider<HealthView> healthViews,
+    ObjectProvider<ConsistentHashRing> rings,
+    ZetaAppProperties appProperties
+  ) {
+    return new DownlinkDispatcher(listeners, syncReceivers, healthViews, rings, appProperties.getAppName());
+  }
+
+  /**
+   * Creates the link container without opening channels; {@link #grpcLinksBootstrap} starts it
+   * after singleton initialization completes.
+   */
+  @Bean(destroyMethod = "close")
+  @ConditionalOnMissingBean
+  public GrpcAppLinks grpcAppLinks(
+    TransportProperties transport,
+    ZetaAppProperties appProperties,
+    NodeIdentity identity,
+    WorkerDiscovery discovery,
+    DownlinkDispatcher downlink,
+    ObjectProvider<SslBundles> sslBundles
+  ) {
+    if (appProperties.isDefaultAppName()) {
+      log.warn(
+        "zeta.app-name is the shared default '{}': every application using it is one tenant and processes the " +
+          "others' HOT/COOL decisions and invalidations. Set a unique zeta.app-name per application.",
+        ZetaAppProperties.DEFAULT_APP_NAME
+      );
+    }
+    long refreshMillis = discovery.isDynamic() ? transport.discoveryRefreshMillis() : 0L;
+    return GrpcAppLinks.create(
+      appProperties.getAppName(),
+      identity,
+      discovery,
+      downlink,
+      downlink::acceptHeartbeat,
+      TransportTuning.of(transport),
+      refreshMillis,
+      downlink::onWorkerRemoved,
+      transport::primaryAuthToken,
+      transport.getTls(),
+      sslBundles.getIfAvailable()
+    );
+  }
+
+  /**
+   * Resolves the dispatcher and starts links from {@link SmartLifecycle} so stream delivery begins
+   * after every {@code SmartInitializingSingleton} completes. On shutdown, only inbound delivery
+   * stops; outbound streams close during singleton destruction after flush callbacks run.
+   */
+  @Bean
+  public SmartLifecycle grpcLinksBootstrap(GrpcAppLinks links, DownlinkDispatcher downlink) {
+    return new SmartLifecycle() {
+      private volatile boolean running;
+
+      @Override
+      public void start() {
+        if (running) {
+          return;
+        }
+        downlink.resolve();
+        links.start();
+        running = true;
+      }
+
+      @Override
+      public void stop() {
+        running = false;
+        downlink.stopAccepting();
+      }
+
+      @Override
+      public boolean isRunning() {
+        return running;
+      }
+
+      @Override
+      public int getPhase() {
+        return DEFAULT_PHASE - 2048;
+      }
+    };
+  }
+
+  /**
+   * Parses {@code zeta.workers}: either static {@code host[:port]} entries or a single
+   * {@code dns://<service>[?port=<portName>]} URI. Mixing shapes or repeating {@code dns://} fails
+   * startup.
+   */
+  private static WorkerDiscovery resolveDiscovery(List<String> workers) {
+    if (workers == null || workers.isEmpty()) {
+      throw new IllegalStateException(
+        "No Worker endpoints are configured: set zeta.workers to static host[:port] entries or a single " +
+          "dns://<service>[?port=<portName>] URI, register a WorkerDiscovery bean, or leave zeta.cluster.enabled off."
+      );
+    }
+    int dnsCount = 0;
+    String dnsEntry = null;
+    for (String raw : workers) {
+      String trimmed = raw == null ? "" : raw.trim();
+      if (trimmed.regionMatches(true, 0, DnsWorkerDiscovery.URI_SCHEME, 0, DnsWorkerDiscovery.URI_SCHEME.length())) {
+        dnsCount++;
+        dnsEntry = trimmed;
+      }
+    }
+    if (dnsCount > 1) {
+      throw new IllegalStateException("Configure at most one dns:// entry in zeta.workers, got: " + workers);
+    }
+    if (dnsCount == 1 && workers.size() > 1) {
+      throw new IllegalStateException("Do not mix dns:// and static entries in zeta.workers: " + workers);
+    }
+    if (dnsEntry != null) {
+      return DnsWorkerDiscovery.fromUri(dnsEntry);
+    }
+    return new FixedWorkerDiscovery(workers);
+  }
+
+  /** Report channel over the Worker connections. */
+  @Bean
+  @ConditionalOnMissingBean
+  public ReportSink grpcReportSink(GrpcAppLinks links) {
+    return new GrpcReportSink(links::transport);
+  }
+
+  /** Cache-sync channel over the Worker connections. */
+  @Bean
+  @ConditionalOnMissingBean
+  public SyncSink grpcSyncSink(GrpcAppLinks links) {
+    return new GrpcSyncSink(links::snapshot, TransportProperties.DEFAULT_SYNC_TARGETS);
+  }
+
+  /** Routes one downlink frame to the cluster plane that owns its tag. */
+  static final class DownlinkDispatcher implements Consumer<WireFrame> {
+
+    private final AppIsolationFilter isolation;
+    private final ObjectProvider<HealthView> healthViews;
+    private final ObjectProvider<ConsistentHashRing> rings;
+    private final ObjectProvider<WorkerListener> listeners;
+    private final ObjectProvider<SyncReceiver> syncReceivers;
+
+    private volatile @Nullable SyncReceiver syncReceiver;
+    private volatile @Nullable WorkerListener workerListener;
+    private volatile @Nullable ConsistentHashRing ring;
+    private volatile @Nullable HealthView healthView;
+    private volatile boolean accepting = true;
+
+    DownlinkDispatcher(
+      ObjectProvider<WorkerListener> listeners,
+      ObjectProvider<SyncReceiver> syncReceivers,
+      ObjectProvider<HealthView> healthViews,
+      ObjectProvider<ConsistentHashRing> rings,
+      @Nullable String appName
+    ) {
+      this.listeners = listeners;
+      this.syncReceivers = syncReceivers;
+      this.healthViews = healthViews;
+      this.rings = rings;
+      this.isolation = new AppIsolationFilter(appName);
+    }
+
+    /** Resolves optional cluster planes once before streams open. */
+    void resolve() {
+      workerListener = listeners.getIfAvailable();
+      syncReceiver = syncReceivers.getIfAvailable();
+      healthView = healthViews.getIfAvailable();
+      ring = rings.getIfAvailable();
+    }
+
+    /** Stops delivering downlink frames without closing outbound channels. */
+    void stopAccepting() {
+      accepting = false;
+    }
+
+    /** Evicts a Worker dropped from discovery so health and routing shrink immediately. */
+    void onWorkerRemoved(String nodeId) {
+      HealthView view = healthView;
+      if (view == null) {
+        return;
+      }
+      view.removeRecord(nodeId);
+      rebuildRing(view);
+    }
+
+    /** Records an already-decoded heartbeat without decoding its frame a second time. */
+    void acceptHeartbeat(WorkerHeartbeatMessage heartbeat) {
+      if (!accepting) {
+        return;
+      }
+      HealthView view = healthView;
+      if (view == null || isolation.dropIfForeign(heartbeat.appName(), log, "worker heartbeat")) {
+        return;
+      }
+      view.onHeartbeat(heartbeat);
+      rebuildRing(view);
+    }
+
+    @Override
+    public void accept(WireFrame frame) {
+      if (!accepting) {
+        return;
+      }
+      switch (frame.tag()) {
+        case WireFrame.TAG_DECISION -> {
+          WorkerListener listener = workerListener;
+          if (listener != null) {
+            listener.onFrame(frame);
+          }
+        }
+        case WireFrame.TAG_HOT_SNAPSHOT -> {
+          WorkerListener listener = workerListener;
+          if (listener != null) {
+            listener.onSnapshot(frame);
+          }
+        }
+        case WireFrame.TAG_SYNC -> {
+          SyncReceiver receiver = syncReceiver;
+          if (receiver != null) {
+            receiver.onFrame(frame);
+          }
+        }
+        case WireFrame.TAG_HEARTBEAT -> {
+          if (healthView == null) {
+            return;
+          }
+          WorkerHeartbeatMessage heartbeat = WireCodec.decodeHeartbeat(frame);
+          if (heartbeat != null) {
+            acceptHeartbeat(heartbeat);
+          }
+        }
+        default -> log.debug("Unhandled downlink wire frame tag {}", frame.tag());
+      }
+    }
+
+    private void rebuildRing(HealthView view) {
+      ConsistentHashRing currentRing = ring;
+      if (currentRing != null) {
+        currentRing.rebuildIfPossible(view);
+      }
+    }
+  }
+}

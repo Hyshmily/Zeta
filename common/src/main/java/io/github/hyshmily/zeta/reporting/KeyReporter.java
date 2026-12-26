@@ -19,15 +19,14 @@ import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.transport.ReportSink;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.Map;
-import java.util.function.LongConsumer;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Publishes per-key access-count batches to the Worker via {@link ReportSink}.
  *
  * <p>The read path counts once in the shared {@code AccessCounter}, whose tide delivers
- * one flat {@link TideSnapshot} per window to {@link #publishBatch(TideSnapshot)}; the reporter
- * owns routing, batching and the feed-loop cadence tuner (design decisions: reporting).
+ * one flat {@link TideSnapshot} per fixed window to {@link #publishBatch(TideSnapshot)}; the
+ * reporter owns routing and batching (design decisions: reporting).
  */
 @Internal
 public interface KeyReporter {
@@ -35,10 +34,9 @@ public interface KeyReporter {
    * Publish one flushed counting batch: group the counts by target Worker (consistent-hash
    * routing) and enqueue one batch per target for asynchronous publishing.
    *
-   * <p>The only path the cadence tuner samples, because it is the only one that knows the
-   * window its counts accumulated over. Called on the access counter's tide deliverer
-   * (single-threaded); the snapshot is borrowed and must not be retained or mutated. Failures are
-   * logged inside the implementation, never propagated.
+   * <p>Called on the access counter's tide deliverer (single-threaded); the snapshot is borrowed
+   * and must not be retained or mutated. Failures are logged inside the implementation, never
+   * propagated.
    *
    * @param batch the tide's counted keys plus the measured window they accumulated over
    *              (never {@code null}; possibly empty)
@@ -46,10 +44,8 @@ public interface KeyReporter {
   void publishBatch(TideSnapshot batch);
 
   /**
-   * Publish a single out-of-band report that is not a tide flush
-   * ({@code TagMode.REPORT_ONLY}): route and enqueue it exactly like a batch, but never
-   * sample it into the cadence tuner — a one-key report says nothing about how many keys a
-   * flush window would accumulate.
+   * Publish an out-of-band report that is not a tide flush ({@code TagMode.REPORT_ONLY}): route
+   * and enqueue it through the same dispatcher.
    *
    * @param keyCounts per-key counts to publish (never {@code null}; possibly empty)
    */
@@ -90,22 +86,6 @@ public interface KeyReporter {
    * @param refusedKeys    keys in batches the queue or shared offer budget refused
    */
   record RoutingStats(long unroutableKeys, long workerDeadKeys, long refusedKeys) {}
-
-  /**
-   * The flush-cadence tuner, or {@code null} when the tuner is off.
-   *
-   * @return the feed loop, or {@code null}
-   */
-  @Nullable
-  ReportFeedLoop feedLoop();
-
-  /**
-   * Bind the sink the feed-loop tuner applies its computed interval to. Reporters without a
-   * cadence tuner ignore this call.
-   *
-   * @param adjuster the interval sink in milliseconds, or {@code null} to stop tuning
-   */
-  default void setCadenceAdjuster(@Nullable LongConsumer adjuster) {}
 
   /**
    * A point-in-time read of the dispatcher's counters.

@@ -1,0 +1,7 @@
+# WireCodec golden vector: bad-heartbeat-negative-epoch (negative)
+# tag: 4 (TAG_HEARTBEAT)
+# payload: appName="order", id=3, epoch=-1 (invalid negative), workerId="worker-1"
+# expected: decodeHeartbeat returns null
+
+04 06 6F 72 64 65 72 00 00 00 00 00 00 00 03 FF
+FF FF FF FF FF FF FF 08 77 6F 72 6B 65 72 2D 31

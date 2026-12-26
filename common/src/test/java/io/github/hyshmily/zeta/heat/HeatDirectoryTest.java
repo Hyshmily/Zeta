@@ -22,11 +22,11 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import io.github.hyshmily.zeta.model.DecisionStamp;
+import io.github.hyshmily.zeta.heat.DecisionStamp;
+import io.github.hyshmily.zeta.heat.WorkerDecision;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.worker.DecisionSkipReason;
-import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
  * that keeps a late HOT from resurrecting a revoked lease, and the business signal that must fire
  * only for a lease that was actually hot.
  */
+@ZetaContractTest
 class HeatDirectoryTest {
 
   private static final String KEY = "quotes:q-1";
@@ -47,11 +48,11 @@ class HeatDirectoryTest {
   }
 
   private static WorkerDecision hot(long version, long epoch) {
-    return new WorkerDecision(version, KEY, DecisionStamp.hot(version, NODE, epoch));
+    return new WorkerDecision(KEY, DecisionStamp.hot(version, NODE, epoch), version);
   }
 
   private static WorkerDecision cool(long version, long epoch) {
-    return new WorkerDecision(version, KEY, DecisionStamp.cool(version, NODE, epoch));
+    return new WorkerDecision(KEY, DecisionStamp.cool(version, NODE, epoch), version);
   }
 
   @Test
@@ -72,7 +73,7 @@ class HeatDirectoryTest {
     HeatDirectory.LeaseOutcome result = heat.grant(hot(1L, 1L));
 
     assertThat(result.applied()).isFalse();
-    assertThat(result.skipReason()).isEqualTo(DecisionSkipReason.VERSION_STALE);
+    assertThat(result.skipReason()).isEqualTo(HeatListener.SkipReason.VERSION_STALE);
     assertThat(heat.liveStampOf(KEY).version()).isEqualTo(2L);
   }
 
@@ -99,7 +100,7 @@ class HeatDirectoryTest {
     HeatDirectory.LeaseOutcome result = heat.grant(hot(1L, 1L));
 
     assertThat(result.applied()).isFalse();
-    assertThat(result.skipReason()).isEqualTo(DecisionSkipReason.INCARNATION_DEAD);
+    assertThat(result.skipReason()).isEqualTo(HeatListener.SkipReason.INCARNATION_DEAD);
     assertThat(heat.liveStampOf(KEY)).isNull();
   }
 
@@ -140,7 +141,7 @@ class HeatDirectoryTest {
     HeatDirectory.LeaseOutcome newer = heat.grant(hot(7L, 1L));
 
     assertThat(late.applied()).isFalse();
-    assertThat(late.skipReason()).isEqualTo(DecisionSkipReason.VERSION_STALE);
+    assertThat(late.skipReason()).isEqualTo(HeatListener.SkipReason.VERSION_STALE);
     assertThat(newer.applied()).isTrue();
     assertThat(heat.isClusterHot(KEY)).isTrue();
   }

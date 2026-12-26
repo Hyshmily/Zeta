@@ -19,12 +19,8 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.RemovalCause;
-import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.worker.DecisionSkipReason;
-import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -448,6 +444,36 @@ public final class HeatDirectory {
   }
 
   /**
+   * Whether the cluster health view currently considers the Worker cluster healthy.
+   */
+  public boolean isClusterHealthy() {
+    return healthView != null && healthView.isClusterHealthy();
+  }
+
+  /**
+   * Number of Workers currently considered alive by the cluster health view.
+   */
+  public int aliveWorkers() {
+    return healthView != null ? healthView.aliveWorkerCount() : 0;
+  }
+
+  /**
+   * Number of live HOT lease records currently in the table whose Worker incarnation is still
+   * alive; COOL tombstones and dead-incarnation leases are excluded.
+   *
+   * @return the count of live HOT leases
+   */
+  public int leaseCount() {
+    int count = 0;
+    for (HeatLease lease : clusterLeases.asMap().values()) {
+      if (lease.hot() && isIncarnationAlive(lease.stamp())) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /**
    * Reclaims state no query will revisit: expired COOL tombstones, and the HOT leases of an
    * incarnation that died or restarted.
    *
@@ -679,23 +705,29 @@ public final class HeatDirectory {
     @Nullable HeatLease grantedLease,
     @Nullable HeatLease endedLease,
     HeatLease.@Nullable EndReason endReason,
-    @Nullable DecisionSkipReason skipReason
+    HeatListener.@Nullable SkipReason skipReason
   ) {
     static final LeaseOutcome SKIPPED_DEAD = new LeaseOutcome(
       false,
       null,
       null,
       null,
-      DecisionSkipReason.INCARNATION_DEAD
+      HeatListener.SkipReason.INCARNATION_DEAD
     );
     static final LeaseOutcome SKIPPED_STALE = new LeaseOutcome(
       false,
       null,
       null,
       null,
-      DecisionSkipReason.VERSION_STALE
+      HeatListener.SkipReason.VERSION_STALE
     );
-    static final LeaseOutcome SKIPPED_GHOST = new LeaseOutcome(false, null, null, null, DecisionSkipReason.GHOST_COOL);
+    static final LeaseOutcome SKIPPED_GHOST = new LeaseOutcome(
+      false,
+      null,
+      null,
+      null,
+      HeatListener.SkipReason.GHOST_COOL
+    );
     static final LeaseOutcome APPLIED_UNCHANGED = new LeaseOutcome(false, null, null, null, null);
 
     public boolean applied() {

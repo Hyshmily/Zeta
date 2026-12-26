@@ -1,0 +1,262 @@
+name: Nightly
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      run_fuzz:
+        description: "Run fuzz profile (-Pfuzz)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  jdk17-runtime:
+    name: JDK 21 Verify & JDK 17 Runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21 (Maven JVM)
+        id: jdk21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Set up JDK 17 (test runtime)
+        id: jdk17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "17"
+          distribution: "temurin"
+      - name: Run full verification on a JDK 17 test JVM
+        env:
+          JAVA_HOME: ${{ steps.jdk21.outputs.path }}
+          JDK17_JAVA: ${{ steps.jdk17.outputs.path }}/bin/java
+        run: |
+          "$JDK17_JAVA" -version
+          mvn -T 1C verify -Djacoco.skip=true "-Dzeta.test.jvm=${JDK17_JAVA}" --no-transfer-progress
+      - name: Run JDK 17 Worker process smoke check
+        env:
+          JAVA_HOME: ${{ steps.jdk17.outputs.path }}
+        run: |
+          java -version
+          python3 scripts/worker_smoke.py --mode process
+      - name: Run Worker Docker smoke check (eclipse-temurin:17-jre)
+        run: python3 scripts/worker_smoke.py --mode docker --remove-image
+
+  grpc-loopback:
+    name: gRPC Loopback (Netty PARANOID)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Run grpc-loopback profile
+        run: >-
+          mvn -Pgrpc-loopback verify -Djacoco.skip=true
+          "-Dzeta.surefire.excludedGroups=unit,contract,integration,grpc-loopback,concurrency,quarantined"
+          -pl transport-grpc -am --no-transfer-progress
+      - name: Upload loopback diagnostics on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: grpc-loopback-reports
+          path: |
+            **/target/surefire-reports/*.flight.log
+            **/target/failsafe-reports/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+  grpc-compat:
+    name: gRPC Downlevel Compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Verify transport-grpc against gRPC 1.72.0
+        run: >-
+          mvn test -Djacoco.skip=true -Denforcer.skip=true -Dgrpc.version=1.72.0
+          -pl transport-grpc -am --no-transfer-progress
+
+  concurrency:
+    name: Concurrency Stress Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Build Lincheck tests and JCStress harness
+        run: mvn -Pconcurrency package -pl testing/concurrency-verify -am --no-transfer-progress
+      - name: Run JCStress (quick mode)
+        run: java -jar testing/concurrency-verify/target/jcstress.jar -m quick
+      - name: Upload JCStress results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: jcstress-results
+          path: |
+            results/
+            testing/concurrency-verify/results/
+            jcstress-results-*.bin.gz
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload flight logs on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: concurrency-diagnostics
+          path: "**/target/surefire-reports/*.flight.log"
+          if-no-files-found: ignore
+          retention-days: 7
+
+  mutation:
+    name: Mutation Testing
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Run mutation profile on common, transport-grpc, and worker
+        run: >-
+          mvn -Pmutation test-compile org.pitest:pitest-maven:mutationCoverage
+          -pl common,transport-grpc,worker -am --no-transfer-progress
+      - name: Upload PIT mutation reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: pit-reports
+          path: |
+            common/target/pit-reports/
+            transport-grpc/target/pit-reports/
+            worker/target/pit-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  fuzz:
+    name: Fuzz Suite
+    # Runs on every scheduled nightly; manual dispatches can opt out with run_fuzz=false.
+    if: ${{ github.event_name == 'schedule' || inputs.run_fuzz != false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Run fuzz profile
+        run: mvn -Pfuzz test -pl common -am --no-transfer-progress
+      - name: Upload fuzz crash reproducers on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: fuzz-reproducers
+          path: |
+            **/Crash_*.java
+            **/reproducer_*
+            common/target/surefire-reports/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  jol-layout:
+    name: JOL Object Layout Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Package benchmark jar and run dual-mode JOL audit
+        run: >-
+          mvn -q -DskipTests package -pl benchmark -am --no-transfer-progress
+          && python3 scripts/run_jol_audit.py --output target/jol-layout-report.md
+      - name: Upload JOL layout report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: jol-layout-report
+          path: target/jol-layout-report.md
+          if-no-files-found: ignore
+          retention-days: 14
+
+  quarantined-probe:
+    name: Quarantined Tests Probe (Non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Run quarantined unit and integration tests
+        run: >-
+          mvn verify -Djacoco.skip=true "-Dzeta.surefire.groups=quarantined"
+          -Dzeta.surefire.excludedGroups= "-Dzeta.failsafe.groups=quarantined"
+          -Dzeta.failsafe.excludedGroups= --no-transfer-progress
+      - name: Upload diagnostics on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: quarantined-reports
+          path: |
+            **/target/surefire-reports/*.flight.log
+            **/target/surefire-reports/**
+            **/target/failsafe-reports/**
+          if-no-files-found: ignore
+          retention-days: 7

@@ -32,12 +32,12 @@ import lombok.extern.slf4j.Slf4j;
  * {@link WorkerHeartbeatMessage} broadcasts from all Worker nodes.
  *
  * <p>This is the central health authority for the local app instance. It tracks
- * every known Worker by ID with its epoch (restart counter), last heartbeat
- * timestamp and readiness flag.
+ * every known Worker by ID with its epoch (restart counter) and last heartbeat
+ * timestamp.
  *
  * <p><b>Health judgment:</b> The cluster is considered healthy when at least one
  * third of the Workers observed via heartbeats (rounded up, minimum 1) are alive
- * (ready and within their effective liveness window). When the cluster
+ * (within their effective liveness window). When the cluster
  * becomes unhealthy, the system may enter graceful degradation mode
  * (see design decisions: hot state and design decisions: heartbeat and health).
  *
@@ -156,6 +156,7 @@ public class ClusterHealth implements HealthView {
    * @param minAliveWorkers minimum alive Workers for a healthy cluster; {@code <= 0}
    *                        restores the records-derived one-third threshold
    */
+  @Override
   public void setMinAliveWorkers(int minAliveWorkers) {
     this.minAliveWorkers = minAliveWorkers;
     invalidateHealthCache();
@@ -170,8 +171,8 @@ public class ClusterHealth implements HealthView {
    * its record is replaced with fresh timestamps and all state from the previous
    * incarnation is discarded.
    *
-   * <p><b>Known Worker:</b> Updates the last alive evidence timestamp and readiness
-   * flag. The inter-arrival sample that feeds the adaptive window is taken here, from
+   * <p><b>Known Worker:</b> Updates the last alive evidence timestamp. The
+   * inter-arrival sample that feeds the adaptive window is taken here, from
    * heartbeat arrivals only.
    *
    * <p><b>Replayed heartbeat:</b> An epoch below the stored one is a heartbeat from a
@@ -354,6 +355,18 @@ public class ClusterHealth implements HealthView {
       }
     }
     return alive;
+  }
+
+  @Override
+  public int aliveWorkerCount() {
+    long now = TimeSource.monotonicMillis();
+    int aliveCount = 0;
+    for (WorkerHealthRecord record : records.values()) {
+      if (aliveAt(record, now)) {
+        aliveCount++;
+      }
+    }
+    return aliveCount;
   }
 
   /**

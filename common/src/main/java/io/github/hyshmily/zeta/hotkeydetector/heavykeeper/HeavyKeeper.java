@@ -28,6 +28,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.random.RandomGenerator;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.util.Assert;
@@ -138,6 +140,7 @@ public class HeavyKeeper implements TopK {
   private final int expelBelowCount;
   private final boolean widthIsPow2;
   private final double[] decayPowers;
+  private final Supplier<RandomGenerator> randomSupplier;
 
   /** Flattened per-slot state: {@code [fingerprint, slotSum, w0..w(windowCount-1)]}. */
   private final int[] table;
@@ -202,6 +205,43 @@ public class HeavyKeeper implements TopK {
     int windowCount,
     boolean autoAlignWidth
   ) {
+    this(
+      k,
+      width,
+      depth,
+      decay,
+      minCount,
+      expelledQueueCapacity,
+      windowCount,
+      autoAlignWidth,
+      ThreadLocalRandom::current
+    );
+  }
+
+  /**
+   * Constructs a {@link HeavyKeeper} with an injectable random source for deterministic decay sampling.
+   *
+   * @param k                     maximum number of hot keys tracked
+   * @param width                 sketch width (buckets per row)
+   * @param depth                 sketch depth (number of rows / hash functions)
+   * @param decay                 collision-decay base in {@code [0.0, 1.0]}
+   * @param minCount              minimum sketch estimate required for Top-K admission
+   * @param expelledQueueCapacity capacity of the bounded queue receiving expelled items
+   * @param windowCount           time windows per slot (at least 2; rounded up to a power of two)
+   * @param autoAlignWidth        {@code true} to round {@code width} up to a power of two
+   * @param randomSupplier        supplier of PRNG sources for decay sampling
+   */
+  public HeavyKeeper(
+    int k,
+    int width,
+    int depth,
+    double decay,
+    int minCount,
+    int expelledQueueCapacity,
+    int windowCount,
+    boolean autoAlignWidth,
+    Supplier<RandomGenerator> randomSupplier
+  ) {
     if (autoAlignWidth && !isPowerOfTwo(width)) {
       Assert.isTrue(
         width <= MAX_AUTO_ALIGN_WIDTH,
@@ -251,6 +291,7 @@ public class HeavyKeeper implements TopK {
 
     this.decayBase = decay;
     this.decayPowers = buildDecayPowers(decay);
+    this.randomSupplier = Objects.requireNonNull(randomSupplier, "randomSupplier");
     this.table = new int[tableLength];
     // Contiguous slot blocks, one monitor each: a monitor's slots cover whole cache lines, so two
     // threads writing neighbouring slots never ping-pong one line under two different locks, and a
@@ -292,6 +333,7 @@ public class HeavyKeeper implements TopK {
    *
    * @param keyCounts map from key to positive access count, or {@code null}
    */
+  @Override
   public void ingestBatch(@Nullable Map<String, Long> keyCounts) {
     if (keyCounts == null) {
       return;
@@ -324,6 +366,7 @@ public class HeavyKeeper implements TopK {
    * @param counts the parallel counts, valid over {@code [0, size)}
    * @param size   the number of valid entries
    */
+  @Override
   public void ingestBatch(String[] keys, long[] counts, int size) {
     long batchTotal = 0L;
     for (int i = 0; i < size; i++) {
@@ -347,6 +390,7 @@ public class HeavyKeeper implements TopK {
    *
    * @param listener the admission listener, or {@code null} to detach
    */
+  @Override
   public void setAdmissionListener(@Nullable Consumer<String> listener) {
     this.admissionListener = listener;
   }
@@ -371,7 +415,7 @@ public class HeavyKeeper implements TopK {
   @Override
   public List<Item> listTopN(int limit) {
     Assert.isTrue(limit >= 0, "limit must be non-negative, but got: " + limit);
-    return limit == 0 ? Collections.emptyList() : snapshotItemsSorted(limit);
+    return limit == 0 ? List.of() : snapshotItemsSorted(limit);
   }
 
   /**
@@ -449,7 +493,7 @@ public class HeavyKeeper implements TopK {
    */
   List<Item> snapshotItemsSorted(int limit) {
     if (members.isEmpty()) {
-      return Collections.emptyList();
+      return List.of();
     }
     List<Item> snapshot = new ArrayList<>(members.size());
     for (Node node : members.values()) {
@@ -628,7 +672,7 @@ public class HeavyKeeper implements TopK {
    * @param hash64 the member's captured 64-bit hash
    * @return the current non-negative estimate, or {@code -1} when no row carries the fingerprint
    */
-  private long probeSketch(long hash64) {
+  long probeSketch(long hash64) {
     int itemFingerprint = fingerprint(hash64);
     long max = 0L;
     boolean present = false;
@@ -691,7 +735,7 @@ public class HeavyKeeper implements TopK {
     if (probability <= 0.0d) {
       return 0L;
     }
-    long decays = probability >= 1.0d ? delta : sampleBinomial(delta, probability, ThreadLocalRandom.current());
+    long decays = probability >= 1.0d ? delta : sampleBinomial(delta, probability, randomSupplier.get());
     return Math.min(decays, Math.min(delta, cur));
   }
 
@@ -1176,7 +1220,7 @@ public class HeavyKeeper implements TopK {
    * @param random thread-local PRNG source
    * @return sampled integer in {@code [0, n]}
    */
-  private static long sampleBinomial(long n, double p, ThreadLocalRandom random) {
+  private static long sampleBinomial(long n, double p, RandomGenerator random) {
     if (n <= 0L || p <= 0.0d) {
       return 0L;
     }
@@ -1219,7 +1263,7 @@ public class HeavyKeeper implements TopK {
    * Mutable Top-K membership entry whose {@link #count} is updated atomically via
    * {@link #MEMBER_COUNT} and set to {@link #DETACHED} upon removal.
    */
-  private static final class Node {
+  static final class Node {
 
     /** The tracked cache key. */
     final String key;

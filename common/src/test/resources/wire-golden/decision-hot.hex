@@ -1,0 +1,10 @@
+# WireCodec golden vector: decision-hot (positive)
+# format: versionless tagged frame (WireFrame v1 layout)
+# tag: 3 (TAG_DECISION), kind: 1 (HOT)
+# payload: appName="order", version=9, epoch=17, id=3, nodeId="worker-1", cacheKey="user:42"
+# expected: WorkerDecision(3, "user:42", DecisionStamp(9, "worker-1", 17, HOT))
+
+03 06 6F 72 64 65 72 01 00 00 00 00 00 00 00 09
+00 00 00 00 00 00 00 11 00 00 00 00 00 00 00 03
+09 77 6F 72 6B 65 72 2D 31 07 75 73 65 72 3A 34
+32

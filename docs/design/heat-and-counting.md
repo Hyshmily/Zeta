@@ -2,7 +2,7 @@
 
 [← Design Decisions Index](../design-decisions.md)
 
-Cluster vs. local heat leases, access counting, HeavyKeeper TopK sketch, and the WaveCounter counting engine (`common/heat`, `common/detection`, `common/counting`).
+Cluster vs. local heat leases, access counting, HeavyKeeper TopK sketch, and the WaveCounter counting engine (`common/heat`, `common/hotkeydetector`, `common/counter`).
 
 ## Contents
 
@@ -66,13 +66,13 @@ stamp against the health view, exactly as `isClusterHot` checks a resident one. 
 a HOT left in the queue when a Worker restarts or dies installed a lease and returned
 `newlyHot = true`; `prewarmIfAbsent` then called `isClusterHot`, which pruned the lease and queued
 `onCool(CoolEvent(..., INCARNATION_DEAD, false))` on the notification executor while the dispatcher
-thread was already running `HotKeyListener.onHot`. The two callbacks could arrive cool-first, leaving
+thread was already running `HeatListener.onHot`. The two callbacks could arrive cool-first, leaving
 the caller's hot state permanently set for a key no Worker owns. A skipped incoming decision is reported through
-`DecisionSkipReason.INCARNATION_DEAD` and never reaches the handler or the listeners. Owner:
+`HeatListener.SkipReason.INCARNATION_DEAD` and never reaches the handler or the listeners. Owner:
 `HeatDirectory.grant`, `WorkerListener.applyDecision`.
 
 **A COOL leaves a tombstone, not an absence.** `revoke` writes a short-lived COOL record
-(`zeta.local.warm.cool-tombstone-ms`, default 60 s) because version ordering needs a resident
+(default 60 s) because version ordering needs a resident
 stamp: deleting the record would make a late HOT below the COOL's version look like a first grant
 and resurrect the lease. The tombstone expires only after the Worker's in-flight decision window,
 measured from its grant time; a `compute` that returns the resident instance must not re-arm the
@@ -108,21 +108,21 @@ a background load; it does not evict the resident or shorten a deadline. Evictin
 throw away a valid value and send every node's next read back to the source exactly when the
 cluster decided the key is cooling; shortening a deadline would let a detection signal override
 the caller's freshness contract. It does drop a renewal task whose keep-warm trigger no longer
-accepts any live heat signal (`HotKeyContext.cancelKeepWarmIfCold`): a cluster-only key that
+accepts any live heat signal (`CoolContext.cancelKeepWarmIfCold`): a cluster-only key that
 received a COOL, or whose Worker died and was passively pruned, must not keep renewing without a
 real access, while a key still locally hot for `LOCAL`/`ANY` keeps its task. The lease-end observer
-`HotKeyListener.onCool` fires only when the COOL actually ended a HOT lease
+`HeatListener.onCool` fires only when the COOL actually ended a HOT lease
 (`LeaseOutcome.endedLease`), so a COOL for a key this node never held — or one already past its
-lease — does not trigger spurious lease-end cleanup. `HotKeyHandler.onCool` is the decision hook
+lease — does not trigger spurious lease-end cleanup. `HeatPolicy.onCool` is the decision hook
 and runs for every applied COOL, including one that only wrote a tombstone: it reports "the cluster
 no longer considers the key hot", and a handler that cleans up its own `onHot` state must track
 whether it created one. A lease pruned by `isClusterHot`, size eviction or tombstone expiry is
 reported through the passive executor and cancels the same cold renewal.
-Owner: `WorkerListener.applyDecision`, `HotKeyHandler.onCool`, `HotKeyContext.cancelKeepWarmIfCold`,
+Owner: `WorkerListener.applyDecision`, `HeatPolicy.onCool`, `CoolContext.cancelKeepWarmIfCold`,
 `KeepWarm.cancelIfCold`, `HeatDirectory`.
 
 **A repeated HOT is not a new heat event.** `WorkerListener` puts `newlyHot` from the lease table on
-the decision's context, and the default handler prewarms only when `newlyHot()` is true and the
+the decision's context, and the default handler prewarms only when `isNewlyHot()` is true and the
 decision is not a connect-time snapshot. A repeat broadcast or a shard takeover over a live lease must
 not spend a load: with `keepWarm = OFF` it bypassed the pattern's opt-out, and for a key the source
 returns as absent it re-ran the loader on every broadcast. A snapshot is different for a live
@@ -130,12 +130,12 @@ resident: the key may have been read while this instance was disconnected, so th
 resident that has no renewal task. The default handler therefore still calls `armKeepWarm()` for
 `fromSnapshot() && hasLiveEntry()` and skips only the prewarm; skipping the whole snapshot left that
 key without renewal until a later read tide, and a low-traffic key expired under the lease the Worker
-had just granted. The listener hook `HotKeyListener.onHot(HotEvent)` (carrying `(lease, newlyHot, fromSnapshot)`) still observes every
+had just granted. The listener hook `HeatListener.onHot(HotEvent)` (carrying `(lease, newlyHot, fromSnapshot)`) still observes every
 applied HOT, so business state that needs the decision itself keeps full visibility. Owner:
-`WorkerListener.invokeHandler`, `HotKeyHandler.onHot`.
+`WorkerListener.invokeHotPolicy`, `HeatPolicy.onHot`.
 
 **Keep-warm is a local hard renewal.** `KeepWarm` schedules one task per key and, when it fires,
-reloads through the loader `KeyPolicyRegistry.resolveForKeepWarm(key)` answers at that moment and
+reloads through the loader `KeyPolicyStore.resolveForKeepWarm(key)` answers at that moment and
 stores a fresh value under the entry's own declared hard/soft durations; it never extends the old
 value's deadline and never broadcasts. The task is armed from the earlier of the two deadlines, minus a lead and jitter.
 The lead is capped at `min(lead-max-ms, window / 4)` with a floor of `min(1 s, that cap)`, so the
@@ -205,12 +205,12 @@ prewarm or a renewal cannot manufacture heat on the node that performed it. The 
 non-blocking: the prewarm caller submits the reader and attaches to the flight's completion stage
 instead of waiting on an executor thread the reader may need. The prewarm trigger (`HeatTrigger`)
 only decides whether a load may be spent; it is not an access record. Owner:
-`HotKeyCache.warmAsync`, `SingleFlight.loadAsync`, `HotKeyContext`. This is also why the context
+`HotKeyCache.warmAsync`, `SingleFlight.loadAsync`, `HeatContext`. This is also why the context
 exposes actions and heat queries but never the pattern loader: a caller that could call
 `loader.reload` itself would run the load on the dispatcher thread, outside SingleFlight and the
 version guard.
 
-**The renewal is value-only; the loader is pattern-scoped.** `WarmRegistry.pattern(...)` declares a
+**The renewal is value-only; the loader is pattern-scoped.** `KeyPolicyRegistry.pattern(...)` declares a
 prewarm trigger, a keep-warm trigger, an optional loader and a static TTL; `KeyPolicyRegistry`
 resolves them with `YAML override > programmatic registration > nearest wider prefix > global
 default`. Keep-warm is independent of the soft TTL: a hard-only pattern can renew, and a positive
@@ -219,7 +219,7 @@ renewals on, so a pattern that wants one declares `keepWarm` (or inherits the gl
 `KeepWarm` asks `resolveForKeepWarm`, which runs the complete longest-prefix resolution before it judges the
 trigger — a trigger scan over only the active prefixes would let `"users:vip:*"`'s `OFF` be
 bypassed by its parent (see [Key policy resolution and background warming](annotations-and-warming.md#key-policy-resolution-and-background-warming)). Owner:
-`KeyPolicyRegistry`, `WarmRegistry`, `TtlContract`, `KeepWarm`. The shipped shape declared the two
+`KeyPolicyRegistry`, `KeyPolicyRegistry`, `Ttl`, `KeepWarm`. The shipped shape declared the two
 triggers on `@ZetaCached` and resolved them by namespace; a flat key has no derivable namespace at
 startup, so the declaration moved to the pattern registry and the annotation kept none.
 
@@ -235,7 +235,7 @@ at most one COOL followed by one HOT. Dropping only the HOT left `[COOL(v2), COO
 `[COOL(v2), HOT(v3), COOL(v4)]`, and the second COOL found the tombstone the first had written:
 the business `onCool` ran twice for one hot cycle while the receiver neither prewarmed a key it was
 about to cool nor ran `onHot` three times for three versions. The covered decision is reported as
-`COVERED_BY_NEWER_DECISION`; the version-stale one as `VERSION_STALE`. The fold lives directly in
+`SUPERSEDED`; the version-stale one as `VERSION_STALE`. The fold lives directly in
 `dispatchBatch` as two locals (`cool`, `hot`) because its result shape is fixed at
 `∅ / [COOL] / [HOT] / [COOL, HOT]`; a list and its remove/set branches allocated on every batch for
 a value that never grows past two. Mixed-node, mixed-epoch or anonymous runs are applied sequentially, because
@@ -260,7 +260,16 @@ nodes and is not. A COOL tombstone now stays inside `HeatDirectory` (`hot()` / `
 `grantedAtMonoMs()` are package-private) and `age()` answers the only cross-safe question. Owner:
 `HeatLease`, `HeatDirectory`.
 
-**`HotKeyListener` receives typed `HotEvent` and `CoolEvent` records.** Previously `onHot` / `onCool`
+**Measured layout (`HeatLease`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding                           |
+| ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | ----------------------------------------------- |
+| `-XX:+UseCompressedOops` (ref 4 B) |                32 |         12 |                 0 |     4 (`28..32`) | `key@12(4), grantedAtMonoMs@16(8), stamp@24(4)` |
+| `-XX:-UseCompressedOops` (ref 8 B) |                40 |         12 |      4 (`12..16`) |                0 | `grantedAtMonoMs@16(8), key@24(8), stamp@32(8)` |
+
+Compressed oops packs `key` into the 4 B header hole (`28..32` external alignment gap); uncompressed oops aligns `grantedAtMonoMs` at `16` and leaves a 4 B internal gap at `12..16` for a 40 B instance.
+
+**`HeatListener` receives typed `HotEvent` and `CoolEvent` records.** Previously `onHot` / `onCool`
 took positional parameters (`(HeatLease, boolean, boolean)` / `(HeatLease, EndReason, boolean)`, and
 earlier `(WorkerDecision, boolean)`), so callers could easily swap or misread adjacent `newlyHot`
 and `fromSnapshot` booleans and adding any field broke every listener override. `onHot(HotEvent)`
@@ -268,8 +277,8 @@ and `onCool(CoolEvent)` wrap `HeatLease`, `boolean newlyHot` / `HeatLease.EndRea
 `boolean fromSnapshot` in immutable records with `Objects.requireNonNull` validation and
 `key()`/`stamp()`/`inPrefix()`/`stripPrefix()` convenience delegates; passive ends (eviction, dead
 incarnation) report `fromSnapshot = false` because this node observed the end live rather than
-reconciling missed history. Owner: `HotKeyListener`, `HotKeyListener.HotEvent`,
-`HotKeyListener.CoolEvent`, `WorkerListener`.
+reconciling missed history. Owner: `HeatListener`, `HeatListener.HotEvent`,
+`HeatListener.CoolEvent`, `WorkerListener`.
 
 **A cross-node takeover is applied in arrival order, not folded.** Folding
 `[HOT(newOwner, v1), COOL(newOwner, v2)]` into the COOL alone leaves the resident lease with the old
@@ -309,7 +318,7 @@ on the read path, while the adder's uncontended base field costs the same as the
 Owner: `AccessCounter.record`, `AccessCounter.drainLocalOnlyReads`.
 
 **Every served read counts once.** `AccessCounter` owns a single `WaveCounter`. Each tide
-feeds the reporter's batch; once `detect-interval-ms` (500 ms) has elapsed, or a tide reaches the
+feeds the reporter's batch; once `zeta.detector.interval` (500 ms) has elapsed, or a tide reaches the
 accumulator's key cap, the residual accumulator and that tide go into `HotKeyDetector.ingest`.
 Before this, the read path appended to two counters with
 two hashes, two thread-local lookups, two capacity decisions and two independent reservoir caps
@@ -341,13 +350,33 @@ exposed three non-intersecting overloads (`tag(key)`, `tag(key, mode)`, `tag(key
 batch form; a caller needing both axes had to pick one. Owner: `Zeta.tagAll`, `DefaultZeta.tagAll`,
 `AccessCounter.recordAll`.
 
-**The tide period and the sketch cadence are two clocks.** The tide base starts at
-`report-interval-ms` and the reporter's feed-loop tuner moves it inside
-`[report-interval-min-ms, report-interval-max-ms]` (50–1000 ms); the sketch cadence is the fixed
-`detect-interval-ms` the accumulator checks on every tide. Detection must not follow the reporting
-control loop — a tuner that slows reporting under pressure would otherwise slow TopK admission with
-it. The configured interval is a floor, not a ceiling: a tide slower than it stretches the ingest
-with it.
+**The tide period and the sketch cadence are two clocks.** The tide base uses the fixed
+`zeta.report.interval` (default `50ms`, bounded by `TidePacer`'s backlog ramp and empty-tide ladder);
+the sketch cadence is the fixed `zeta.detector.interval` the accumulator checks on every tide.
+Detection must not follow a reporting slowdown — a slow report interval would otherwise slow TopK
+admission with it. The configured interval is a floor, not a ceiling: a tide slower than it
+stretches the ingest with it.
+
+**`KeepWarm.WarmTask` packs state to stay within 64 bytes under compressed oops.** Packing mutable
+state and retry count into one `int` (`stateAndRetries`) next to five `long` timestamps/version and
+two references cuts per-armed-key heap overhead under large hot-key sets without adding an external
+wrapper object. Dual-mode JOL audit (`mvn -q -DskipTests package -pl benchmark -am` then
+`python scripts/run_jol_audit.py`, which runs `ObjectLayoutAudit` with `-Djol.magicFieldOffset=true`
+under `-XX:+UseCompressedOops` and `-XX:-UseCompressedOops`) — setup: Windows 11 (`10.0.29728`,
+`AMD64`), Java HotSpot 64-Bit Server VM `25.0.2+10-LTS-69`, `jol-core` `0.17`, `12 B` object header,
+`4 B` compressed class pointer, `8 B` object alignment; observable: instance size and internal/external
+alignment losses in bytes:
+
+| JVM mode                 | Ref size (B) | Total (B) | Header (B) | Internal / external loss (B) | Field layout (`name@offset(size)`)                                                                                                                                         |
+| ------------------------ | -----------: | --------: | ---------: | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-XX:+UseCompressedOops` |            4 |        64 |         12 | 0 / 0                        | `stateAndRetries@12(4)`, `dataVersion@16(8)`, `hardExpireAtMs@24(8)`, `targetDeadlineMs@32(8)`, `armedAtMonoMs@40(8)`, `lastReadMonoMs@48(8)`, `key@56(4)`, `future@60(4)` |
+| `-XX:-UseCompressedOops` |            8 |        72 |         12 | 0 / 0                        | `stateAndRetries@12(4)`, `dataVersion@16(8)`, `hardExpireAtMs@24(8)`, `targetDeadlineMs@32(8)`, `armedAtMonoMs@40(8)`, `lastReadMonoMs@48(8)`, `key@56(8)`, `future@64(8)` |
+
+Finding: the 64-byte bound holds with `-XX:+UseCompressedOops` (zero wasted bytes); with
+`-XX:-UseCompressedOops`, the two uncompressed references (`key`, `future`) add 8 bytes for a
+72-byte instance (still 0 B internal and 0 B external loss). All padding presence and >= 64 B
+separation checks on `WaveCounter.Reservoir` and `WaveCounter.Ceils` passed in both modes.
+Owner: `KeepWarm.WarmTask`.
 
 **Without a reporter the accumulator is still the cadence bridge.** The tide base is the detector's
 cadence, but the pacer is not a fixed batch: under a scan it compresses the tide toward 50 ms to
@@ -657,6 +686,15 @@ of 100 was raised to 70 by a hit that returned `isHotKey = true`, the write was 
 "interior", and the same window's sweep then expelled the key — the caller was told the key is hot
 while `contains` said it was gone. Owner: `HeavyKeeper.raiseCount`.
 
+**Measured layout (`HeavyKeeper.Node`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding                  |
+| ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | -------------------------------------- |
+| `-XX:+UseCompressedOops` (ref 4 B) |                32 |         12 |                 0 |     4 (`28..32`) | `count@12(4), hash64@16(8), key@24(4)` |
+| `-XX:-UseCompressedOops` (ref 8 B) |                32 |         12 |                 0 |                0 | `count@12(4), hash64@16(8), key@24(8)` |
+
+`HeavyKeeper.Node` stays 32 B in both modes with zero internal gaps: the 4 B `count` fills the header hole in both, and uncompressed oops absorbs the 4 B trailing alignment gap at `28..32` into the 8 B `key` reference.
+
 ## Counting engine (WaveCounter)
 
 The App-side routing counter: how a count reaches the shared table, what the precision budget is per
@@ -918,7 +956,7 @@ already-priced ladder state survives, so the backoff throttle keeps an oscillati
 `floodLock` deliberately survives, because clearing it would re-arm into the same flood. Owner:
 `MoonsTidalForce.collapse`, `emptyCollapse`, `floodCollapse`.
 
-**`deliverIntervalMs` (500 ms standalone default; `report-interval-ms` when the reporter wires the
+**`deliverIntervalMs` (500 ms standalone default; `zeta.report.interval` when the reporter wires the
 counter), adaptive.** Delivery latency is bounded by one adaptive interval: a
 tide that delivered ≥ 20,000 distinct keys re-schedules at 50 ms, scaling linearly back to the base
 as the backlog shrinks — trading burst-detection latency against delivery overhead, self-damping as
@@ -927,10 +965,7 @@ reference with fast-attack (bursts shorten the cycle immediately) / slow-release
 drains over ~5 tides instead of snapping back) asymmetry and a still band (in-band jitter moves
 nothing). Consecutive empty tides stretch the cadence up to 2× the base — the empty-tide ladder, so
 idle cycles stop paying quiescence, decay and wakeups at the base rate — reset by any non-empty
-tide. An external cadence owner (the reporter's feed-loop tuner in apply mode) bypasses the ramp
-entirely: its base is the non-empty delay verbatim, because the loop scores a rate onto the input it
-applied and two controllers cannot own the same actuator. The ladder still applies; ownership never
-returns (see [Reporting](transport-and-reporting.md#reporting)).
+tide. (The former `ReportFeedLoop` cadence tuner was removed; see [Ruled out](ruled-out.md).)
 
 **`SNAPSHOT_QUIESCENCE = 1 ms`** is the price of the cold approximate window. It is paid when the
 shared table received any write this cycle: the cold-write flag in `Reservoir.state` is set by every
@@ -1037,10 +1072,7 @@ guarantees that a field before it and a field after it never share a 64-byte lin
 the object base lands: two offsets more than 64 bytes apart cannot collide. What a pad cannot do is
 separate two fields that HotSpot places on the same side of the run, and the JVM's layout groups
 fields by width across the whole hierarchy — an inheritance boundary is not a cache-line boundary,
-so a 4-byte `int` lands in the header gap and every reference is packed together after it. Measured
-with `Unsafe.objectFieldOffset` on this class: in `Ceils` the writer's slot arrays and MRU keys
-(144-164) and the deliverer's `resetRequested`/`drained[]`/`lock` (296-304) sit on opposite sides of
-one pad (168-295), which is the split the drain protocol needs. A second 128-byte block added
+so a 4-byte `int` lands in the header gap and every reference is packed together after it. Measured with JOL 0.17 `ObjectLayoutAudit` (see [Cache-line layout of the two hot classes](#cache-line-layout-of-the-two-hot-classes) for setup): in `Ceils`, `CeilsWriterFields` (`writer=136..176` compressed, `136..200` uncompressed) and the deliverer's `resetRequested`/`drained[]`/`lock` (`deliverer=304..316` compressed, `328..352` uncompressed) sit on opposite sides of one 128 B pad (`pad1=176..304` compressed, `200..328` uncompressed), which is the split the drain protocol needs. A second 128-byte block added
 nothing to that gap and cost 128 bytes on every writer's `ThreadLocal` value, so the chain is
 `CeilsPad0 → CeilsWriterFields → CeilsPad1 → Ceils`. In `WaveCounter` the `beacon` reference (164)
 and the `reservoir` reference (172) still share a line, because both are references and the pad
@@ -1078,6 +1110,25 @@ and every one of those paths reads them without unboxing; `toMap()` exists for a
 that genuinely need the boxed form. The volume the governor folds is accumulated during the same
 drain and rides in the record, which retired the `lastSnapshotSum` field that existed only to save a
 second O(n) pass over the delivered map.
+
+**The snapshot's arrays are read-only and flow through the reporter without copies.** `TideSnapshot`
+documents a read-only ownership contract: the counter allocates fresh `keys`/`counts` arrays for each
+tide and never reuses or mutates them, so `DefaultKeyReporter` passes them straight into a
+single-Worker batch without copying. Its `Admission` holds targets and epochs in parallel primitive
+arrays rather than a `HashMap` plus boxed `Long`s, and the single-target flush (`enqueueSingleTarget`)
+forwards `TideSnapshot.keys()` and `counts()` unchanged after a validity scan, allocating no
+`Shards`, `HashMap`, predicate or bucket. For multiple Workers the sharded path still builds only the
+per-shard batches needed. This removes the per-50 ms map/boxing garbage from the App's steady-state
+reporting path; `toMap()` remains for adapters and tests. Owner: `TideSnapshot`, `DefaultKeyReporter`,
+`DefaultKeyReporter.Admission`.
+
+**An idle tide keeps its reservoir and reuses its task.** `WaveCounter.tideWatcher` returns
+`TideSnapshot.empty(windowMs)` when the current reservoir has an empty map, no cold write was seen
+and no merge is in flight, leaving the live reservoir in place instead of allocating a fresh
+`ConcurrentHashMap` and `Reservoir` on every idle cycle. The scheduled `tideTask` is a cached
+`final Runnable` rather than a per-schedule lambda, so an idle App's steady-state tide allocates
+nothing. `destroy()` forces one final rotation to drain and quiesce. Owner: `WaveCounter.tideWatcher`,
+`WaveCounter.tideTask`.
 Dead writers' registry entries are removed, and their residual local counts are merged first; a
 writer that dies between that drain and the liveness re-check is drained once more before its map is
 recycled, because the final batch may have landed after the drain released the map. The deliverer's
@@ -1119,10 +1170,19 @@ dozens of writers draining the same hot key after a swap — takes the existing 
 that has not been published yet — for every first insert, i.e. for the 80-90% of cold-tail keys a
 Zipfian tide writes exactly once (measured: 20-30 cycles plus the store-buffer drain, on a path that
 was doing nothing but publishing an initial value). Seeding the count in the constructor makes that
-store plain, and the object is 24B against `LongAdder`'s 32B (measured with JOL on the shipped
-classes) — 8B per live key, i.e. 800KB per 100k-key tide and a matching cut in allocation rate. The
-spill keeps the contention behaviour the striped class exists for: the first failed CAS creates the
-`LongAdder` once, and every later add routes there, so a hot key still scales.
+store plain, and the object is 24 B under compressed oops against `LongAdder`'s 32 B — 8 B per live
+key, i.e. 800 KB per 100k-key tide and a matching cut in allocation rate. The spill keeps the
+contention behaviour the striped class exists for: the first failed CAS creates the `LongAdder` once,
+and every later add routes there, so a hot key still scales.
+
+**Measured layout (`WaveCounter.ColdAdder`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding        |
+| ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | ---------------------------- |
+| `-XX:+UseCompressedOops` (ref 4 B) |                24 |         12 |                 0 |                0 | `overflow@12(4), base@16(8)` |
+| `-XX:-UseCompressedOops` (ref 8 B) |                32 |         12 |      4 (`12..16`) |                0 | `base@16(8), overflow@24(8)` |
+
+Compressed oops packs `overflow` flush into the header hole (24 B, zero loss); uncompressed oops widens `overflow` to 8 B, leaving a 4 B internal gap at `12..16` for a 32 B instance.
 
 **The drained table is not recycled.** The previous shape published the previous cycle's table
 behind a single `SoftReference` and reused its adders on the next cycle's first inserts. Every reuse
@@ -1199,12 +1259,27 @@ dispatcher counters.
 
 `Reservoir` (one per delivery cycle) and `Ceils` (one per writer) are the two objects whose fields
 sit under concurrent writes and reads from different cores, so both are laid out to keep a
-read-mostly line away from a written one. Measured with JOL on the shipped classes, Java 17,
-compressed oops: `Reservoir` has `map` at 140, `state`/`approximateSize` at 280/272 (two lines
-apart); `Ceils` has its writer block at 136-172 and its deliverer block (`drained`, `lock`) at
-304-308.
+read-mostly line away from a written one.
 
-**Three failures this shape prevents — each of them shipped.**
+**Measured post-fix layouts.** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Class                   | Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding                                              |
+| ----------------------- | ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | ------------------------------------------------------------------ |
+| `WaveCounter.Reservoir` | `-XX:+UseCompressedOops` (ref 4 B) |               424 |         12 |    3 (`285..288`) |   4 (`420..424`) | `pad0=12..136, map@136, tablePad=140..272, approx@272, state@280`  |
+| `WaveCounter.Reservoir` | `-XX:-UseCompressedOops` (ref 8 B) |               424 |         12 |    3 (`289..292`) |                0 | `pad0=12..136, map@136, tablePad=144..276, approx@280, state@276`  |
+| `WaveCounter.Ceils`     | `-XX:+UseCompressedOops` (ref 4 B) |               320 |         12 |    3 (`305..308`) |   4 (`316..320`) | `pad0=12..136, writer=136..176, pad1=176..304, deliverer=304..316` |
+| `WaveCounter.Ceils`     | `-XX:-UseCompressedOops` (ref 8 B) |               352 |         12 |    7 (`329..336`) |                0 | `pad0=12..136, writer=136..200, pad1=200..328, deliverer=328..352` |
+
+Exact inheritance chains and zone boundaries:
+
+- `WaveCounter.Reservoir` (`-XX:+UseCompressedOops`): `ReservoirPad0 [12..136] -> ReservoirTable [136..140] -> ReservoirTablePad [140..272] -> ReservoirCycle [272..285] -> Reservoir [288..420]` (`map@136(4)`, `t00@140(4)`, `t01..t16@144..272`, `approximateSize@272(8)`, `state@280(4)`, `bounded@284(1)`, `r01..r16@288..416`, `r00@416(4)`).
+- `WaveCounter.Reservoir` (`-XX:-UseCompressedOops`): `ReservoirPad0 [12..136] -> ReservoirTable [136..144] -> ReservoirTablePad [144..276] -> ReservoirCycle [276..289] -> Reservoir [292..424]` (`map@136(8)`, `t01..t16@144..272`, `t00@272(4)`, `state@276(4)`, `approximateSize@280(8)`, `bounded@288(1)`, `r00@292(4)`, `r01..r16@296..424`).
+- `WaveCounter.Ceils` (`-XX:+UseCompressedOops`): `CeilsPad0 [12..136] -> CeilsWriterFields [136..176] -> CeilsPad1 [176..304] -> Ceils [304..316]` (`lastSlot@136(4)`, `prevSlot@140(4)`, `size@144(4)`, `w00@148(4)`, `occupied@152(4)`, `keys@156(4)`, `counts@160(4)`, `tags@164(4)`, `lastKey@168(4)`, `prevKey@172(4)`, `q01..q16@176..304`, `resetRequested@304(1)`, `drained@308(4)`, `lock@312(4)`).
+- `WaveCounter.Ceils` (`-XX:-UseCompressedOops`): `CeilsPad0 [12..136] -> CeilsWriterFields [136..200] -> CeilsPad1 [200..328] -> Ceils [328..352]` (`lastSlot@136(4)`, `prevSlot@140(4)`, `size@144(4)`, `w00@148(4)`, `occupied@152(8)`, `keys@160(8)`, `counts@168(8)`, `tags@176(8)`, `lastKey@184(8)`, `prevKey@192(8)`, `q01..q16@200..328`, `resetRequested@328(1)`, `drained@336(8)`, `lock@344(8)`).
+
+All padding presence and >= 64 B separation checks pass in both oops modes.
+
+**Four failures this shape prevents — each of them shipped.**
 
 1. **A write to the sampled estimate invalidated the line a cold hit reads.** `map`, `state`, the
    120B of `p01..p16` and `approximateSize` were all declared in one class. HotSpot lays a class out
@@ -1218,15 +1293,33 @@ apart); `Ceils` has its writer block at 136-172 and its deliverer block (`draine
    after the 12B header free — and JDK 15+ reuses exactly those slots, so a subclass field took it:
    measured, `lastSlot` (a field the add path writes on every MRU update) sat at offset 12, i.e. the
    object's first 4 bytes shared a line with the allocation before it. A leading pad must fill the
-   header hole itself, and every block boundary needs the same treatment: the pad that separates
-   `map` from the cycle's mutable words had the same gap, and `state` filled it (`state` sat at 140
-   next to `map`) until the boundary got an `int` of its own.
-3. **The deliverer's flag was on the writer's hottest line.** Rejected: moving `resetRequested` into
+   header hole itself (`p00`), and every block boundary must leave no gap a subclass field can
+   backfill.
+3. **Superclass interior and tail gaps let HotSpot backfill hot fields across pads in both oops
+   modes.** Dual-mode JOL 0.17 `ObjectLayoutAudit` caught three backfills before the `WaveCounter`
+   layout fix:
+   - Under `-XX:+UseCompressedOops`, `CeilsWriterFields` ended at `prevKey@168(4)`, leaving a 4 B
+     tail gap `172..176` where HotSpot backfilled `boolean Ceils.resetRequested` at `172` (separation
+     `0 B` — the deliverer's flag landed on the writer's MRU cache line).
+   - Under `-XX:-UseCompressedOops`, `ReservoirTable.m00@136(4)` before the 8 B ref `map@144(8)`
+     left a 4 B interior gap `140..144` where HotSpot backfilled `int ReservoirCycle.state` at `140`
+     (separation `-12 B` — the mutable CAS word shared a line with the read-only `map` ref).
+   - Under `-XX:-UseCompressedOops`, `CeilsWriterFields` had only 3 `int`s (`136, 140, 144`) before
+     the 8 B ref `occupied@152(8)`, leaving a 4 B interior gap `148..152` where HotSpot backfilled
+     `boolean Ceils.resetRequested` at `148` (separation `-52 B`).
+     Moving the 4 B pad `int` out of `ReservoirTable.m00` into `ReservoirTablePad.t00` closes both
+     modes on `Reservoir`: under compressed oops `t00@140(4)` fills `ReservoirTable`'s 4 B tail gap
+     ahead of `t01..t16@144..272`; under uncompressed oops `map@136(8)` is already 8 B-aligned with no
+     gap and `t00@272(4)` lands after `t01..t16@144..272`, preserving the full 128 B pad. Adding
+     `int w00` to `CeilsWriterFields` rounds its `int` block to 4 fields (`16 B`, `136..152`), closing
+     both the uncompressed interior gap and the compressed tail gap so `CeilsPad1` stays strictly
+     between `CeilsWriterFields` and `Ceils`.
+4. **The deliverer's flag was on the writer's hottest line.** Rejected: moving `resetRequested` into
    the writer block to save the second line the add path loads. Both lines belong to the writer's
    own object and stay in L1 (the extra load is an L1 hit on a line the object's other fields
    already brought in), whereas a deliverer store of the flag into that block invalidates
    `lastKey`/`lastSlot`/`size` on every stale-set tide. Owner: `ReservoirPad0`, `ReservoirTable`,
-   `ReservoirCycle`, `CeilsPad0`, `CeilsPad1`.
+   `ReservoirTablePad`, `ReservoirCycle`, `CeilsPad0`, `CeilsWriterFields`, `CeilsPad1`.
 
 ### What not to change
 

@@ -16,12 +16,15 @@
 package io.github.hyshmily.zeta.worker.dispatch;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
+import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
@@ -30,11 +33,15 @@ import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 /**
  * The snapshot is a set of leases with no expiry, so it may only carry decisions the wire already
  * accepted, and every frame it writes must fit the transport's frame limit.
  */
+@ZetaUnitTest
+@ResourceLock(value = ZetaLocks.TIME_SOURCE, mode = ResourceAccessMode.READ)
 class HotSnapshotPublisherTest {
 
   private static final int DEFAULT_FRAME_BYTES = 8 * 1024 * 1024;
@@ -137,6 +144,44 @@ class HotSnapshotPublisherTest {
       "order",
       maxInboundMessageBytes
     );
+  }
+
+  @Test
+  void publishAllSharesEncodedFramesAndContinuesPastRefusingTarget() {
+    HotKeyRegistry registry = registry(List.of(entry("k1", 1L), entry("k2", 2L)));
+    HotSnapshotPublisher publisher = publisher(registry, acceptedEveryEntry(), DEFAULT_FRAME_BYTES);
+    List<WireFrame> first = new ArrayList<>();
+    List<WireFrame> second = new ArrayList<>();
+
+    publisher.publishAll(
+      List.of(
+        frame -> {
+          first.add(frame);
+          return 1;
+        },
+        frame -> 0,
+        frame -> {
+          second.add(frame);
+          return 1;
+        }
+      )
+    );
+
+    assertThat(first).hasSize(1);
+    assertThat(second).hasSize(1);
+    assertThat(second.get(0)).isSameAs(first.get(0));
+    assertThat(keys(first)).containsExactly("k1", "k2");
+  }
+
+  @Test
+  void constructorRejectsAFrameLimitThatCannotHoldTheFixedHeader() {
+    HotKeyRegistry registry = registry(List.of());
+    WorkerBroadcaster broadcaster = mock(WorkerBroadcaster.class);
+
+    assertThatThrownBy(() -> publisher(registry, broadcaster, 1))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("max-frame-size")
+      .hasMessageContaining("HOT snapshot header");
   }
 
   /** Answers with each entry's own version: the state a fully acknowledged hot set would have. */

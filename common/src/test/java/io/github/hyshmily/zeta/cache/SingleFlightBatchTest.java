@@ -26,20 +26,24 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCircuitBreakerProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoadStatus;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
-import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
+import io.github.hyshmily.zeta.policy.DefaultKeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.testkit.sync.RaceGate;
 import java.util.AbstractMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -58,7 +62,9 @@ import org.junit.jupiter.api.Timeout;
  * Batch flight behaviour: one source call per shard, deduplication in both directions, and the
  * settlement rules that keep a batch's followers from hanging.
  */
+@ZetaUnitTest
 @Timeout(10)
+@SuppressWarnings({ "ThreadPriorityCheck" })
 class SingleFlightBatchTest {
 
   private ExecutorService executor;
@@ -67,7 +73,7 @@ class SingleFlightBatchTest {
   @BeforeEach
   void setUp() {
     executor = Executors.newCachedThreadPool();
-    singleFlight = new SingleFlight(1000, 10, 5, executor, Runnable::run, shardedBreakers());
+    singleFlight = new SingleFlight(1000, 10, 5000, executor, Runnable::run, shardedBreakers());
   }
 
   /**
@@ -75,13 +81,13 @@ class SingleFlightBatchTest {
    * which is what makes a failing family observable beside a healthy one.
    */
   private static CircuitBreakerRegistry shardedBreakers() {
-    ZetaProperties properties = new ZetaProperties();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
-    DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*", rule -> rule.disableWarm());
-    warm.pattern("orders:*", rule -> rule.disableWarm());
-    policies.validateAndFreeze();
-    return new CircuitBreakerRegistry(properties.getCircuitBreaker(), 100, policies);
+    ZetaCircuitBreakerProperties properties = new ZetaCircuitBreakerProperties();
+    KeyPolicyStore store = new KeyPolicyStore(new ZetaCacheProperties(), new ZetaWarmProperties());
+    KeyPolicyRegistry policies = DefaultKeyPolicyRegistry.create(store);
+    policies.pattern("users:*", rule -> rule.disableWarm());
+    policies.pattern("orders:*", rule -> rule.disableWarm());
+    store.validateAndFreeze();
+    return new CircuitBreakerRegistry(properties, 100, store);
   }
 
   @AfterEach
@@ -96,7 +102,7 @@ class SingleFlightBatchTest {
     Map<String, String> committed = new ConcurrentHashMap<>();
 
     Map<String, LoaderOutcome<String>> outcomes = singleFlight.loadBatch(
-      List.of("users:1", "users:2", "users:1"),
+      List.of("users:1", "users:2"),
       keys -> {
         calls.add(keys);
         return Map.of("users:1", "a", "users:2", "b");
@@ -306,25 +312,26 @@ class SingleFlightBatchTest {
     singleFlight = new SingleFlight(
       1000,
       10,
-      1,
+      1000,
       executor,
       Runnable::run,
-      new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 100, null)
+      new CircuitBreakerRegistry(new ZetaCircuitBreakerProperties(), 100, null)
     );
+    try (RaceGate gate = new RaceGate()) {
+      Map<String, LoaderOutcome<String>> outcomes = singleFlight.loadBatch(
+        List.of("users:1", "users:2"),
+        keys -> {
+          gate.arriveAndWait("slow-batch");
+          return Map.of("users:1", "late", "users:2", "late");
+        },
+        false,
+        (key, value) -> {}
+      );
 
-    Map<String, LoaderOutcome<String>> outcomes = singleFlight.loadBatch(
-      List.of("users:1", "users:2"),
-      keys -> {
-        sleep(3000);
-        return Map.of("users:1", "late", "users:2", "late");
-      },
-      false,
-      (key, value) -> {}
-    );
-
-    assertThat(outcomes.get("users:1").status()).isEqualTo(LoadStatus.SUPPRESSED_TIMEOUT);
-    assertThat(outcomes.get("users:2").status()).isEqualTo(LoadStatus.SUPPRESSED_TIMEOUT);
-    assertThat(singleFlight.loadTimeoutCount()).isEqualTo(1);
+      assertThat(outcomes.get("users:1").status()).isEqualTo(LoadStatus.SUPPRESSED_TIMEOUT);
+      assertThat(outcomes.get("users:2").status()).isEqualTo(LoadStatus.SUPPRESSED_TIMEOUT);
+      assertThat(singleFlight.loadTimeoutCount()).isEqualTo(1);
+    }
   }
 
   @Test
@@ -459,30 +466,6 @@ class SingleFlightBatchTest {
   }
 
   @Test
-  void loadBatchAsyncDispatchesOneSourceCallPerShard() {
-    List<Set<String>> calls = new CopyOnWriteArrayList<>();
-    Map<String, String> committed = new ConcurrentHashMap<>();
-
-    Map<String, CompletableFuture<LoaderOutcome<String>>> futures = singleFlight.loadBatchAsync(
-      List.of("users:1", "users:2", "orders:1"),
-      keys -> {
-        calls.add(keys);
-        Map<String, String> out = new LinkedHashMap<>();
-        keys.forEach(k -> out.put(k, "v-" + k));
-        return out;
-      },
-      committed::put
-    );
-
-    assertThat(futures).containsOnlyKeys("users:1", "users:2", "orders:1");
-    assertThat(futures.get("users:1").join().value()).isEqualTo("v-users:1");
-    assertThat(futures.get("users:2").join().value()).isEqualTo("v-users:2");
-    assertThat(futures.get("orders:1").join().value()).isEqualTo("v-orders:1");
-    assertThat(calls).hasSize(2);
-    assertThat(committed).hasSize(3);
-  }
-
-  @Test
   void isolatedBatchThrowingMapRecordsBreakerFailureNotSuccess() {
     CircuitBreaker breaker = mock(CircuitBreaker.class);
     when(breaker.tryAcquireStamp()).thenReturn(7L);
@@ -490,7 +473,7 @@ class SingleFlightBatchTest {
     when(registry.shardOf(anyString())).thenReturn("users:*");
     when(registry.breakerForShard("users:*")).thenReturn(breaker);
 
-    SingleFlight sf = new SingleFlight(1000, 10, 5, executor, Runnable::run, registry);
+    SingleFlight sf = new SingleFlight(1000, 10, 5000, executor, Runnable::run, registry);
     try {
       Map<String, String> brokenMap = new AbstractMap<>() {
         @Override
@@ -568,15 +551,6 @@ class SingleFlightBatchTest {
   private static void await(CountDownLatch latch) {
     try {
       latch.await(5, TimeUnit.SECONDS);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IllegalStateException(e);
-    }
-  }
-
-  private static void sleep(long millis) {
-    try {
-      Thread.sleep(millis);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IllegalStateException(e);

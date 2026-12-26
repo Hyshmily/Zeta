@@ -16,10 +16,11 @@
 package io.github.hyshmily.zeta.sync.worker;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.github.hyshmily.zeta.ZetaErrorListener;
 import io.github.hyshmily.zeta.heat.*;
-import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.sync.DecisionPlaneSupport;
+import io.github.hyshmily.zeta.sync.DecisionProperties;
 import io.github.hyshmily.zeta.sync.dispatcher.KeyDispatcher;
 import io.github.hyshmily.zeta.transport.AppIsolationFilter;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
@@ -43,12 +44,12 @@ import org.jspecify.annotations.Nullable;
  * through a per-key ordered {@link KeyDispatcher}.
  *
  * <p>Decisions are applied once submitted; {@link HeatDirectory} owns
- * version, epoch, incarnation, and ghost-COOL guards, {@link HotKeyHandler} runs optional business
- * actions, and {@link HotKeyListener}s observe settled transitions. Nothing on this plane alters
+ * version, epoch, incarnation, and ghost-COOL guards, {@link HeatPolicy} runs optional business
+ * actions, and {@link HeatListener}s observe settled transitions. Nothing on this plane alters
  * an entry's TTL.
  *
  * <p><b>Every heat transition runs on the per-key dispatcher.</b> That is the only thread that
- * runs {@link HotKeyHandler} and {@link HotKeyListener} callbacks, so the order in which a key's
+ * runs {@link HeatPolicy} and {@link HeatListener} callbacks, so the order in which a key's
  * decisions are submitted is the order in which its business callbacks run. The receiving
  * transport thread only decodes and submits: a callback there would race the dispatcher's
  * {@code onHot} for the same key (letting {@code onCool} precede the grant it ends) and would run
@@ -74,11 +75,11 @@ public class WorkerListener {
   /** How long a chunk sequence may stay incomplete before its assembly is dropped. */
   private static final long SNAPSHOT_ASSEMBLY_TTL_MS = 60_000L;
 
-  private final HotKeyHandler handler;
+  private final HeatPolicy policy;
   private final HeatDirectory heatDirectory;
   private final AppIsolationFilter isolation;
-  private final HotKeyContextFactory contexts;
-  private final List<HotKeyListener> listeners;
+  private final HeatContextFactory contexts;
+  private final List<HeatListener> listeners;
   private final @Nullable WarmScheduler warmScheduler;
   private final KeyDispatcher<DispatchTask> dispatcher;
   private final Predicate<@Nullable String> decisionTenant;
@@ -116,24 +117,52 @@ public class WorkerListener {
    * @param properties    listener configuration supplying dispatcher bounds and start jitter
    * @param scheduler     scheduler driving ordered per-key dispatch cycles
    * @param heatDirectory cluster lease table owning ordering and incarnation guards
-   * @param handler       replaceable HOT/COOL business handler
+   * @param policy        replaceable HOT/COOL business policy
    * @param listeners     best-effort lifecycle observers
-   * @param contexts      factory creating a guarded {@link HotKeyContext} for one applied decision
+   * @param contexts      factory creating guarded {@link HotContext}/{@link CoolContext} instances
    * @param warmScheduler the local renewal scheduler, or {@code null} when warming is unavailable
    * @param appName       application name for tenant isolation, or {@code null}/blank to disable
    */
   public WorkerListener(
-    WorkerListenerProperties properties,
+    DecisionProperties properties,
     ScheduledExecutorService scheduler,
     HeatDirectory heatDirectory,
-    HotKeyHandler handler,
-    List<HotKeyListener> listeners,
-    HotKeyContextFactory contexts,
+    HeatPolicy policy,
+    List<HeatListener> listeners,
+    HeatContextFactory contexts,
     @Nullable WarmScheduler warmScheduler,
     @Nullable String appName
   ) {
+    this(properties, scheduler, heatDirectory, policy, listeners, contexts, warmScheduler, appName, null);
+  }
+
+  /**
+   * Creates a Worker decision listener with an optional error listener receiving background
+   * dispatcher task failures.
+   *
+   * @param properties    listener configuration supplying dispatcher bounds and start jitter
+   * @param scheduler     scheduler driving ordered per-key dispatch cycles
+   * @param heatDirectory cluster lease table owning ordering and incarnation guards
+   * @param policy        replaceable HOT/COOL business policy
+   * @param listeners     best-effort lifecycle observers
+   * @param contexts      factory creating guarded {@link HotContext}/{@link CoolContext} instances
+   * @param warmScheduler the local renewal scheduler, or {@code null} when warming is unavailable
+   * @param appName       application name for tenant isolation, or {@code null}/blank to disable
+   * @param errorListener optional listener receiving dispatcher task failures, or {@code null} to log
+   */
+  public WorkerListener(
+    DecisionProperties properties,
+    ScheduledExecutorService scheduler,
+    HeatDirectory heatDirectory,
+    HeatPolicy policy,
+    List<HeatListener> listeners,
+    HeatContextFactory contexts,
+    @Nullable WarmScheduler warmScheduler,
+    @Nullable String appName,
+    @Nullable ZetaErrorListener errorListener
+  ) {
     this.heatDirectory = heatDirectory;
-    this.handler = handler;
+    this.policy = policy;
     this.listeners = List.copyOf(listeners);
     this.contexts = contexts;
     this.warmScheduler = warmScheduler;
@@ -144,8 +173,9 @@ public class WorkerListener {
       scheduler,
       "worker-listener",
       this::dispatchBatch,
-      properties.getMaxPendingUnits(),
-      properties.getJitterMs()
+      DecisionProperties.MAX_PENDING_UNITS,
+      properties.jitterMillis(),
+      errorListener
     );
     heatDirectory.setPassiveEndSink((lease, reason) -> {
       if (!closed) {
@@ -183,7 +213,13 @@ public class WorkerListener {
     if (closed) {
       return;
     }
-    WorkerDecision decision = WireCodec.decodeDecision(frame, decisionTenant);
+    WorkerDecision decision;
+    try {
+      decision = WireCodec.decodeDecision(frame, decisionTenant);
+    } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+      log.debug("Dropping malformed decision frame: {}", e.toString());
+      return;
+    }
     if (decision == null) {
       return;
     }
@@ -209,7 +245,7 @@ public class WorkerListener {
    * Entry point for one chunk of the Worker's live HOT set, pushed when a downlink opens.
    *
    * <p>Every listed key is granted through the same ordered dispatcher a live HOT uses, so the
-   * version guard, the handler and the listeners behave identically — a snapshot grant is a HOT
+   * version guard, the policy and the listeners behave identically — a snapshot grant is a HOT
    * decision that simply arrives out of band. The difference check runs only on the last chunk of a
    * complete sequence: it revokes this incarnation's live leases that the snapshot did not list,
    * which is what clears a COOL this instance missed while it was disconnected.
@@ -239,7 +275,13 @@ public class WorkerListener {
     if (closed) {
       return;
     }
-    HotSnapshot chunk = WireCodec.decodeHotSnapshot(frame, snapshotTenant);
+    HotSnapshot chunk;
+    try {
+      chunk = WireCodec.decodeHotSnapshot(frame, snapshotTenant);
+    } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+      log.debug("Dropping malformed hot snapshot frame: {}", e.toString());
+      return;
+    }
     if (chunk == null) {
       return;
     }
@@ -322,8 +364,8 @@ public class WorkerListener {
    * followed by one HOT so redundant prewarms and duplicate cool callbacks are avoided.
    *
    * <p>Cross-node or anonymous batches are non-comparable and execute verbatim in arrival order.
-   * Stale candidates report {@link DecisionSkipReason#VERSION_STALE}; superseded kept candidates
-   * report {@link DecisionSkipReason#COVERED_BY_NEWER_DECISION}.
+   * Stale candidates report {@link HeatListener.SkipReason#VERSION_STALE}; superseded kept candidates
+   * report {@link HeatListener.SkipReason#SUPERSEDED}.
    *
    * @param batch live decisions for one key in arrival order; may be empty
    */
@@ -357,22 +399,22 @@ public class WorkerListener {
     LiveDecision cool = null;
     for (LiveDecision candidate : batch) {
       if (VersionGuard.shouldSkipForWorker(effective, candidate.decision().stamp())) {
-        notifySkipped(candidate.decision(), DecisionSkipReason.VERSION_STALE);
+        notifySkipped(candidate.decision(), HeatListener.SkipReason.VERSION_STALE);
         continue;
       }
       if (candidate.decision().isHot()) {
         if (hot != null) {
-          notifySkipped(hot.decision(), DecisionSkipReason.COVERED_BY_NEWER_DECISION);
+          notifySkipped(hot.decision(), HeatListener.SkipReason.SUPERSEDED);
         }
         hot = candidate;
       } else {
         // A newer COOL supersedes both any preceding HOT and any earlier COOL in this batch.
         if (hot != null) {
-          notifySkipped(hot.decision(), DecisionSkipReason.COVERED_BY_NEWER_DECISION);
+          notifySkipped(hot.decision(), HeatListener.SkipReason.SUPERSEDED);
           hot = null;
         }
         if (cool != null) {
-          notifySkipped(cool.decision(), DecisionSkipReason.COVERED_BY_NEWER_DECISION);
+          notifySkipped(cool.decision(), HeatListener.SkipReason.SUPERSEDED);
         }
         cool = candidate;
       }
@@ -407,7 +449,7 @@ public class WorkerListener {
   }
 
   /**
-   * Applies one HOT or COOL decision to {@link #heatDirectory}, invokes {@link #handler}, and
+   * Applies one HOT or COOL decision to {@link #heatDirectory}, invokes {@link #policy}, and
    * notifies listeners in strict causal order so a replaced dead lease's {@code onCool} always
    * precedes the new lease's {@code onHot}.
    *
@@ -430,17 +472,19 @@ public class WorkerListener {
         notifyCool(endedLease, endReason, fromSnapshot);
       }
 
-      invokeHandler(decision, result.newlyHot(), result.grantedLease(), endedLease, endReason, fromSnapshot);
       HeatLease grantedLease = result.grantedLease();
+      if (grantedLease != null) {
+        invokeHotPolicy(decision, result.newlyHot(), grantedLease, endedLease, fromSnapshot);
+      }
       if (!listeners.isEmpty() && grantedLease != null) {
         // An applied HOT always carries its lease; the guard is what proves that to the compiler
         // instead of a dereference that would only fail on a broken invariant.
         fireListeners("onHot", decision.key(), listener ->
-          listener.onHot(new HotKeyListener.HotEvent(grantedLease, result.newlyHot(), fromSnapshot))
+          listener.onHot(new HeatListener.HotEvent(grantedLease, result.newlyHot(), fromSnapshot))
         );
       }
     } else {
-      invokeHandler(decision, false, null, endedLease, endReason, fromSnapshot);
+      invokeCoolPolicy(decision, endedLease, endReason, fromSnapshot);
       if (endedLease != null && endReason != null) {
         notifyCool(endedLease, endReason, fromSnapshot);
       }
@@ -449,7 +493,7 @@ public class WorkerListener {
 
   /**
    * Ends one lease a complete snapshot proved absent, reporting it exactly like a COOL that arrived
-   * on the wire: the handler's clean-up runs and listeners observe the end.
+   * on the wire: the policy's clean-up runs and listeners observe the end.
    *
    * <p>The lease is matched again here, at apply time, because the candidate list is a snapshot of
    * the table taken on the transport thread: a re-promotion, a shard takeover or a newer COOL that
@@ -468,14 +512,14 @@ public class WorkerListener {
       return;
     }
     WorkerDecision cool = new WorkerDecision(
-      0L,
       lease.key(),
-      DecisionStamp.cool(lease.stamp().version(), revoke.workerId(), revoke.epoch())
+      DecisionStamp.cool(lease.stamp().version(), revoke.workerId(), revoke.epoch()),
+      0L
     );
     // A snapshot reconciliation is exactly the "this did not happen just now" case: the lease was
-    // granted while this instance was disconnected, so a handler must not treat the revoke as a
+    // granted while this instance was disconnected, so a policy must not treat the revoke as a
     // live transition.
-    invokeHandler(cool, false, null, lease, HeatLease.EndReason.COOL, true);
+    invokeCoolPolicy(cool, lease, HeatLease.EndReason.COOL, true);
     notifyCool(lease, HeatLease.EndReason.COOL, true);
   }
 
@@ -524,41 +568,44 @@ public class WorkerListener {
   }
 
   /**
-   * Invokes {@link #handler} after the lease transition, containing failures so registered
-   * listeners still run. The context is built from the post-transition lease, so a handler always
-   * observes the HOT or COOL state that the decision just established; a throwing handler is
+   * Invokes {@link #policy} after the lease transition, containing failures so registered
+   * listeners still run. The context is built from the post-transition lease, so a policy always
+   * observes the HOT or COOL state that the decision just established; a throwing policy is
    * logged and swallowed rather than aborting notification of the other listeners.
    */
-  private void invokeHandler(
+  private void invokeHotPolicy(
     WorkerDecision decision,
     boolean newlyHot,
-    @Nullable HeatLease grantedLease,
+    HeatLease grantedLease,
+    @Nullable HeatLease replacedLease,
+    boolean fromSnapshot
+  ) {
+    try {
+      policy.onHot(contexts.hot(decision, newlyHot, grantedLease, replacedLease, fromSnapshot));
+    } catch (Exception e) {
+      log.warn("HeatPolicy.onHot failed: {}", decision, e);
+    }
+  }
+
+  private void invokeCoolPolicy(
+    WorkerDecision decision,
     @Nullable HeatLease endedLease,
     HeatLease.@Nullable EndReason endReason,
     boolean fromSnapshot
   ) {
     try {
-      HotKeyContext context = contexts.create(decision, newlyHot, grantedLease, endedLease, endReason, fromSnapshot);
-      if (decision.isHot()) {
-        handler.onHot(context);
-      } else {
-        handler.onCool(context);
-      }
+      policy.onCool(contexts.cool(decision, endedLease, endReason, fromSnapshot));
     } catch (Exception e) {
-      log.warn("HotKeyHandler.{} failed: {}", decision.isHot() ? "onHot" : "onCool", decision, e);
+      log.warn("HeatPolicy.onCool failed: {}", decision, e);
     }
   }
 
   /** Reports a skipped or folded-away decision to registered listeners. */
-  private void notifySkipped(WorkerDecision decision, @Nullable DecisionSkipReason reason) {
+  private void notifySkipped(WorkerDecision decision, HeatListener.@Nullable SkipReason reason) {
     if (reason == null || listeners.isEmpty()) {
       return;
     }
-    if (decision.isHot()) {
-      fireListeners("onHotSkipped", decision.key(), listener -> listener.onHotSkipped(decision, reason));
-    } else {
-      fireListeners("onCoolSkipped", decision.key(), listener -> listener.onCoolSkipped(decision, reason));
-    }
+    fireListeners("onSkipped", decision.key(), listener -> listener.onSkipped(decision, reason));
   }
 
   /** Notifies registered listeners that a heat lease ended. */
@@ -567,13 +614,13 @@ public class WorkerListener {
       return;
     }
     fireListeners("onCool", lease.key(), listener ->
-      listener.onCool(new HotKeyListener.CoolEvent(lease, reason, fromSnapshot))
+      listener.onCool(new HeatListener.CoolEvent(lease, reason, fromSnapshot))
     );
   }
 
   /** Dispatches a listener callback safely through {@link DecisionPlaneSupport#fireHooks}. */
-  private void fireListeners(String hookName, String key, Consumer<HotKeyListener> callback) {
-    DecisionPlaneSupport.fireHooks(listeners, "HotKeyListener", hookName, key, callback, log);
+  private void fireListeners(String hookName, String key, Consumer<HeatListener> callback) {
+    DecisionPlaneSupport.fireHooks(listeners, "HeatListener", hookName, key, callback, log);
   }
 
   /**
@@ -581,7 +628,7 @@ public class WorkerListener {
    *
    * <p>A refusal is dropped, never applied here. Applying a grant on the receiving thread would
    * race the worker already applying that key — the two would interleave the version guard, the
-   * handler and the listeners — and after {@link #destroy()} it would run a prewarm against a
+   * policy and the listeners — and after {@link #destroy()} it would run a prewarm against a
    * closed listener. The key stays cold until the next live HOT or the next reconnect, which is
    * the correct trade for keeping every heat transition on one ordered thread.
    *
@@ -590,9 +637,9 @@ public class WorkerListener {
   private void applySnapshotEntries(HotSnapshot chunk) {
     for (HotSnapshot.Entry entry : chunk.entries()) {
       WorkerDecision decision = new WorkerDecision(
-        0L,
         entry.key(),
-        DecisionStamp.hot(entry.version(), chunk.workerId(), chunk.epoch())
+        DecisionStamp.hot(entry.version(), chunk.workerId(), chunk.epoch()),
+        0L
       );
       if (!dispatcher.submitControl(entry.key(), new LiveDecision(decision, true), true)) {
         log.debug(

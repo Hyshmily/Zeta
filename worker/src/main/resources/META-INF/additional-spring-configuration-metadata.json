@@ -7,155 +7,101 @@
       "defaultValue": false
     },
     {
-      "name": "zeta.worker.max-tracked-keys",
-      "type": "java.lang.Long",
-      "description": "Upper bound on distinct keys holding a sliding-window entry; a brand-new key at the cap first reclaims an idle window and is refused while the table stays full. 0 disables the cap.",
-      "defaultValue": 1000000
-    },
-    {
       "name": "zeta.worker.node-id",
       "type": "java.lang.String",
-      "description": "Explicit Worker node id stamped on decisions and heartbeats and used in the default epoch file name. When blank, INSTANCE_ID is tried; an auto-generated id is used when it is blank too and a WARN is logged because epoch persistence then changes on every restart.",
+      "description": "Explicit Worker node id stamped on decisions and heartbeats and used in the default epoch file name. Falls back to INSTANCE_ID, non-ephemeral HOSTNAME, then a random id.",
       "defaultValue": ""
     },
     {
       "name": "zeta.worker.epoch-file",
       "type": "java.lang.String",
-      "description": "File used to persist and increment the Worker epoch across restarts. When empty, ${java.io.tmpdir}/zeta-epoch-<workerId> is used, with filesystem-significant characters in the id replaced by '_'.",
+      "description": "File used to persist and increment the Worker epoch across restarts. Empty defaults to ${java.io.tmpdir}/zeta-epoch-<workerId>.",
       "defaultValue": ""
     },
     {
-      "name": "zeta.worker.report-consumer.staleness-threshold-ms",
-      "type": "java.lang.Long",
-      "description": "Optional consumer-side staleness filter in milliseconds; 0 disables it. The stream transport has no queue TTL, so enabling it opts into a cross-host wall-clock comparison.",
+      "name": "zeta.worker.rules-file",
+      "type": "java.lang.String",
+      "description": "Path to a reloadable YAML rules file. Empty falls back to the first existing file: entry in spring.config.additional-location.",
+      "defaultValue": ""
+    },
+    {
+      "name": "zeta.worker.max-tracked-keys",
+      "type": "java.lang.Integer",
+      "description": "Soft cap on distinct keys in the sliding-window table: 0 auto-sizes from 30% of max heap clamped to [10000, 1000000], positive values set an explicit cap, and -1 disables the cap.",
       "defaultValue": 0
     },
     {
-      "name": "zeta.worker.heartbeat.ping-interval-ms",
+      "name": "zeta.worker.max-hot-keys",
       "type": "java.lang.Integer",
-      "description": "Interval in ms between Worker heartbeats; minimum 100.",
-      "defaultValue": 1000
-    },
-    {
-      "name": "zeta.worker.broadcast.hot-queue-capacity",
-      "type": "java.lang.Integer",
-      "description": "Pending HOT decisions before drop-on-saturation. A HOT dropped at saturation, expiry, publish failure or shutdown undoes its promotion and returns the seat.",
+      "description": "Maximum number of keys concurrently holding a HOT seat.",
       "defaultValue": 10000
     },
     {
-      "name": "zeta.worker.broadcast.cool-queue-capacity",
-      "type": "java.lang.Integer",
-      "description": "Pending COOL decisions before drop-on-saturation. A burst buffer, not a per-seat guarantee: a dropped COOL converges through the App's hard TTL.",
-      "defaultValue": 10000
-    },
-    {
-      "name": "zeta.worker.broadcast.cool-burst",
-      "type": "java.lang.Integer",
-      "description": "Most COOL decisions sent in one drain round before yielding to HOT.",
-      "defaultValue": 32
-    },
-    {
-      "name": "zeta.worker.broadcast.hot-burst",
-      "type": "java.lang.Integer",
-      "description": "Most HOT decisions sent in one drain round; the floor that keeps COOL from starving HOT.",
-      "defaultValue": 8
-    },
-    {
-      "name": "zeta.worker.broadcast.max-decision-age-ms",
-      "type": "java.lang.Long",
-      "description": "Maximum time a decision may wait in its queue before the drain drops it as expired (1ms-1h). An expired HOT returns its seat. This is a latency bound; a COOL-state accepted record is retained for twice this value, a HOT record until a COOL is accepted, and either tier is evicted oldest-first once the accepted-record capacity cap is reached.",
-      "defaultValue": 30000
-    },
-    {
-      "name": "zeta.worker.detection.enabled",
+      "name": "zeta.worker.detection-enabled",
       "type": "java.lang.Boolean",
-      "description": "When false the listener stays registered but every evaluation is skipped and counted. detection.defaults is not required in this mode.",
+      "description": "When false, inbound reports are dropped and counted without running detection.",
       "defaultValue": true
     },
     {
-      "name": "zeta.worker.detection.window.duration",
+      "name": "zeta.worker.window",
       "type": "java.time.Duration",
-      "description": "Configured window length. The effective length is alignedSlices * sliceMs, which can be shorter.",
+      "description": "Shared sliding-window duration. Must be at least 100ms.",
       "defaultValue": "1s"
     },
     {
-      "name": "zeta.worker.detection.window.slices",
-      "type": "java.lang.Integer",
-      "description": "Slice count (enforced range 1..65536); rounded up to a power of two at startup.",
-      "defaultValue": 16
-    },
-    {
-      "name": "zeta.worker.detection.window.retention",
+      "name": "zeta.worker.heartbeat-interval",
       "type": "java.time.Duration",
-      "description": "Idle-window reclamation threshold. Memory only: an idle window sums to zero anyway. Keep it near the sweep interval.",
-      "defaultValue": "15s"
+      "description": "Interval between Worker heartbeats. Must be at least 100ms.",
+      "defaultValue": "1s"
     },
     {
-      "name": "zeta.worker.detection.defaults.hot-qps",
-      "type": "java.lang.Integer",
-      "description": "HOT threshold for keys no rule matches. In standalone Worker, WorkerDetectionDefaults injects defaults (hot-qps=1000, COOL_FOR_LOW_QPS, cool-qps=100, low-qps-for=30s) when the entire defaults block is omitted; required when overriding any key under defaults or embedding without WorkerDetectionDefaults (waived when detection.enabled=false)."
-    },
-    {
-      "name": "zeta.worker.detection.defaults.cool.strategy",
-      "type": "io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy",
-      "description": "COOL_FOR_LOW_QPS or COOL_FOR_EXPIRE. In standalone Worker, WorkerDetectionDefaults injects defaults (hot-qps=1000, COOL_FOR_LOW_QPS, cool-qps=100, low-qps-for=30s) when the entire defaults block is omitted; required when overriding any key under defaults or embedding without WorkerDetectionDefaults (waived when detection.enabled=false)."
-    },
-    {
-      "name": "zeta.worker.detection.defaults.cool.cool-qps",
-      "type": "java.lang.Integer",
-      "description": "COOL_FOR_LOW_QPS cool-band ceiling; must convert to a coolCount strictly below hotCount."
-    },
-    {
-      "name": "zeta.worker.detection.defaults.cool.low-qps-for",
+      "name": "zeta.worker.shutdown-drain-delay",
       "type": "java.time.Duration",
-      "description": "How long the key must stay below cool-qps before it cools; must be at least the effective window (alignedSlices * sliceMs)."
+      "description": "Delay after marking readiness REFUSING_TRAFFIC before draining Worker gRPC streams. Must be >= 0.",
+      "defaultValue": "0s"
     },
     {
-      "name": "zeta.worker.detection.defaults.cool.cool-after",
+      "name": "zeta.worker.broadcast-rate.hot",
+      "type": "java.lang.Integer",
+      "description": "Sustained HOT decisions broadcast per second.",
+      "defaultValue": 5000
+    },
+    {
+      "name": "zeta.worker.broadcast-rate.cool",
+      "type": "java.lang.Integer",
+      "description": "Sustained COOL decisions broadcast per second.",
+      "defaultValue": 5000
+    },
+    {
+      "name": "zeta.worker.defaults.hot-qps",
+      "type": "java.lang.Integer",
+      "description": "Default HOT promotion threshold in QPS when omitted (defaults to 1000)."
+    },
+    {
+      "name": "zeta.worker.defaults.hot-share",
+      "type": "java.lang.Double",
+      "description": "Optional default relative traffic share in (0.0, 1.0] paired with hot-qps as its absolute floor."
+    },
+    {
+      "name": "zeta.worker.defaults.cool-qps",
+      "type": "java.lang.Integer",
+      "description": "Default low-QPS cooling threshold in QPS when cool-after is unset (defaults to max(1, hot-qps / 10))."
+    },
+    {
+      "name": "zeta.worker.defaults.cool-for",
       "type": "java.time.Duration",
-      "description": "COOL_FOR_EXPIRE HOT lifetime; at least 1s. Setting it on a LOW_QPS rule is a startup failure."
+      "description": "Default low-QPS dwell duration when cool-after is unset (defaults to 30s)."
     },
     {
-      "name": "zeta.worker.detection.rules",
-      "type": "java.util.List<io.github.hyshmily.zeta.worker.config.WorkerProperties$Rule>",
-      "description": "Ordered rules; each one must be complete (match + hot-qps + cool). match.type accepts exact, prefix or regex. A prefix rule may write one trailing '*' (key `users:*` is the prefix `users:`) and no other '*' is accepted. At one priority an exact rule outranks every prefix and the longest matching prefix outranks the shorter ones, which outrank regex.",
+      "name": "zeta.worker.defaults.cool-after",
+      "type": "java.time.Duration",
+      "description": "Fixed-expire HOT lifetime (>= 1s); cannot be combined with cool-qps or cool-for."
+    },
+    {
+      "name": "zeta.worker.rules",
+      "type": "java.util.List<io.github.hyshmily.zeta.worker.config.WorkerProperties$RuleSpec>",
+      "description": "Ordered detection rules supporting live reload. match uses regex:<pattern>, <prefix>* (single trailing *), or literal exact match. Each rule requires hot-qps, optionally sets hot-share in (0.0, 1.0] on prefix/regex rules, and infers cooling mode from cool-after vs cool-qps/cool-for.",
       "defaultValue": []
-    },
-    {
-      "name": "zeta.worker.detection.cooling.low-qps-check-interval",
-      "type": "java.time.Duration",
-      "description": "LOW_QPS re-check period. Between one slice and the configured window duration. Used only when at least one rule selects COOL_FOR_LOW_QPS.",
-      "defaultValue": "1s"
-    },
-    {
-      "name": "zeta.worker.detection.cooling.sweep-interval",
-      "type": "java.time.Duration",
-      "description": "Period of the window-reclamation and timer-repair sweep.",
-      "defaultValue": "15s"
-    },
-    {
-      "name": "zeta.worker.detection.cooling.threads",
-      "type": "java.lang.Integer",
-      "description": "Striped cool-down wheels, one advancing thread each (validated range 1..128; aligned upward to a power of two at startup).",
-      "defaultValue": 2
-    },
-    {
-      "name": "zeta.worker.detection.limits.max-active-hot-keys",
-      "type": "java.lang.Integer",
-      "description": "HOT seats; new promotions are refused at the cap and existing keys are never evicted.",
-      "defaultValue": 10000
-    },
-    {
-      "name": "zeta.worker.detection.limits.max-hot-broadcasts-per-second",
-      "type": "java.lang.Integer",
-      "description": "HOT send budget enforced on the drain thread.",
-      "defaultValue": 500
-    },
-    {
-      "name": "zeta.worker.detection.limits.max-cool-broadcasts-per-second",
-      "type": "java.lang.Integer",
-      "description": "COOL send budget enforced on the drain thread.",
-      "defaultValue": 500
     }
   ]
 }

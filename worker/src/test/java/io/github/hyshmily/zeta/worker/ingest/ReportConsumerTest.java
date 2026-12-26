@@ -26,6 +26,8 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.reporting.ReportMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -33,15 +35,23 @@ import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mock;
+import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
 
-/** Transport concerns only: fence, tenant, staleness, malformed entries, and forwarding. */
+/** Unit tests for {@link ReportConsumer} tenant, epoch, enablement, malformed-entry, and error contracts. */
+@ZetaUnitTest
+@ResourceLock(value = ZetaLocks.TIME_SOURCE, mode = ResourceAccessMode.READ)
 @ExtendWith(MockitoExtension.class)
 class ReportConsumerTest {
 
@@ -55,21 +65,20 @@ class ReportConsumerTest {
     lenient().when(pipeline.enabled()).thenReturn(true);
   }
 
-  private ReportConsumer consumer(long stalenessMs) {
-    return new ReportConsumer(pipeline, EPOCH, stalenessMs, new WorkerDetectionMetrics(null), "app");
+  private ReportConsumer consumer() {
+    return new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(null), "app");
   }
 
   @Test
   void dropsReportsAddressedToAnotherIncarnation() {
-    consumer(0).onFrame(frame(EPOCH - 1, Map.of("k", 5L)));
+    consumer().onFrame(frame(EPOCH - 1, Map.of("k", 5L)));
     verify(pipeline).enabled();
     verifyNoMoreInteractions(pipeline);
   }
 
   @Test
   void dropsReportsForAnotherApplication() {
-    ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, 0L, new WorkerDetectionMetrics(null), "app");
-
+    ReportConsumer consumer = consumer();
     consumer.onFrame(frame(EPOCH, Map.of("k", 1L)));
     consumer.onFrame(frame("other", TimeSource.currentTimeMillis(), EPOCH, Map.of("x", 1L)));
 
@@ -82,7 +91,7 @@ class ReportConsumerTest {
 
   @Test
   void forwardsEveryWellFormedEntry() {
-    consumer(0).onFrame(frame(EPOCH, Map.of("a", 1L, "b", 2L)));
+    consumer().onFrame(frame(EPOCH, Map.of("a", 1L, "b", 2L)));
     verify(pipeline).onReport(eq("a"), eq(1L), anyLong());
     verify(pipeline).onReport(eq("b"), eq(2L), anyLong());
   }
@@ -90,9 +99,7 @@ class ReportConsumerTest {
   @Test
   void disabledDetectionDropsTheWholeBatchWithoutIteratingIt() {
     when(pipeline.enabled()).thenReturn(false);
-
-    consumer(0).onFrame(frame(EPOCH, Map.of("a", 1L, "b", 2L)));
-
+    consumer().onFrame(frame(EPOCH, Map.of("a", 1L, "b", 2L)));
     verify(pipeline).enabled();
     verifyNoMoreInteractions(pipeline);
   }
@@ -106,7 +113,7 @@ class ReportConsumerTest {
     counts.put("zero", 0L);
     counts.put("negative", -1L);
 
-    consumer(0).onFrame(frame(EPOCH, counts));
+    consumer().onFrame(frame(EPOCH, counts));
 
     verify(pipeline).onReport(eq("ok"), eq(3L), anyLong());
     verify(pipeline, never()).onReport(eq(""), eq(1L), anyLong());
@@ -115,15 +122,11 @@ class ReportConsumerTest {
     verify(pipeline, never()).onReport(eq("negative"), eq(-1L), anyLong());
   }
 
-  /**
-   * A batch with no well-formed entry never reaches the pipeline; it must not add a near-zero
-   * sample to the evaluation timer. One valid entry resets the sample count to one.
-   */
   @Test
   void anAllMalformedBatchDoesNotRecordAnEvaluationSample() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
-      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, 0L, new WorkerDetectionMetrics(registry), "app");
+      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(registry), "app");
       Map<String, Long> counts = new HashMap<>();
       counts.put("zero", 0L);
       counts.put("negative", -1L);
@@ -139,23 +142,8 @@ class ReportConsumerTest {
   }
 
   @Test
-  void dropsReportsOlderThanTheStalenessThreshold() {
-    long staleTimestamp = TimeSource.currentTimeMillis() - 5_000L;
-    consumer(1_000L).onFrame(frame("app", staleTimestamp, EPOCH, Map.of("k", 5L)));
-    verify(pipeline).enabled();
-    verifyNoMoreInteractions(pipeline);
-  }
-
-  @Test
-  void acceptsAFutureTimestampBecauseClockSkewIsNotStaleness() {
-    long future = TimeSource.currentTimeMillis() + 5_000L;
-    consumer(1_000L).onFrame(frame("app", future, EPOCH, Map.of("k", 5L)));
-    verify(pipeline).onReport(eq("k"), eq(5L), anyLong());
-  }
-
-  @Test
   void ignoresAnEmptyBatchWithoutTouchingThePipeline() {
-    consumer(0).onFrame(
+    consumer().onFrame(
       WireCodec.encodeReport(
         new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), EPOCH, new String[0], new long[0], 0)
       )
@@ -164,41 +152,27 @@ class ReportConsumerTest {
     verifyNoMoreInteractions(pipeline);
   }
 
-  /**
-   * A frame whose structure contradicts itself throws to the transport's handler boundary, which
-   * logs it and drops the frame: the stream also carries every other batch, so the discard belongs
-   * to the one place that owns the stream.
-   */
   @Test
   void anUnreadableFrameThrowsToTheTransportBoundary() {
     byte[] truncated = WireCodec.encodeReport(
       new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), EPOCH, new String[] { "k" }, new long[] { 1L }, 1)
     ).bytes();
-    WireFrame frame = new WireFrame(java.util.Arrays.copyOf(truncated, truncated.length - 1));
+    WireFrame frame = new WireFrame(Arrays.copyOf(truncated, truncated.length - 1));
 
-    assertThatThrownBy(() -> consumer(0).onFrame(frame)).isInstanceOf(RuntimeException.class);
-    // The header gate asked whether detection was enabled; no key was ever evaluated.
-    verify(pipeline, org.mockito.Mockito.atLeastOnce()).enabled();
-    verify(pipeline, org.mockito.Mockito.never()).onReport(
-      org.mockito.ArgumentMatchers.anyString(),
-      anyLong(),
-      anyLong()
-    );
+    assertThatThrownBy(() -> consumer().onFrame(frame)).isInstanceOf(RuntimeException.class);
+    verify(pipeline, Mockito.atLeastOnce()).enabled();
+    verify(pipeline, never()).onReport(ArgumentMatchers.anyString(), anyLong(), anyLong());
     verifyNoMoreInteractions(pipeline);
   }
 
-  /**
-   * A failing entry aborts the batch and propagates: a pipeline failure is a defect, not a data
-   * condition, and the transport boundary discards the frame.
-   */
   @Test
   void aPipelineFailurePropagatesAndAbortsTheBatch() {
     lenient().doThrow(new IllegalStateException("boom")).when(pipeline).onReport(eq("bad"), eq(1L), anyLong());
-    Map<String, Long> counts = new java.util.LinkedHashMap<>();
+    Map<String, Long> counts = new LinkedHashMap<>();
     counts.put("bad", 1L);
     counts.put("good", 2L);
 
-    assertThatThrownBy(() -> consumer(0).onFrame(frame(EPOCH, counts))).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> consumer().onFrame(frame(EPOCH, counts))).isInstanceOf(IllegalStateException.class);
     verify(pipeline, never()).onReport(eq("good"), eq(2L), anyLong());
   }
 

@@ -1,0 +1,274 @@
+[← Back to Home](../README.md) · [Configuration Reference](CONFIG.md) · [Monitoring Guide](MONITOR.md)
+
+# Zeta Deployment Guide
+
+Day-1 deployment and Day-2 operations guide for the standalone Zeta Worker (`ghcr.io/hyshmily/zeta-worker:2.0.0`) across Docker, Docker Compose, Kubernetes, and bare-metal/VM runtimes.
+
+## Table of Contents
+
+- [1. Runtime Requirements and Image Layout](#1-runtime-requirements-and-image-layout)
+- [2. Docker and Docker Compose](#2-docker-and-docker-compose)
+- [3. Kubernetes StatefulSet](#3-kubernetes-statefulset)
+- [4. Security: Auth Token and TLS / mTLS](#4-security-auth-token-and-tls--mtls)
+- [5. Rolling Rule Updates and `rulesHash` Verification](#5-rolling-rule-updates-and-ruleshash-verification)
+- [6. Post-Deploy Smoke Verification](#6-post-deploy-smoke-verification)
+- [7. Day-2 Operations](#7-day-2-operations)
+
+---
+
+## 1. Runtime Requirements and Image Layout
+
+- **Ports**: `9090` (gRPC stream endpoint: App uplinks in, decisions/heartbeats/snapshots out), `8080` (Spring Boot Actuator management: `health,prometheus` exposed by bundled `application.yml`).
+- **Shutdown**: `spring.lifecycle.timeout-per-shutdown-phase: 15s` (drain streams and final decision queues cleanly on `SIGTERM`).
+- **Container image (`worker/Dockerfile`)**:
+  - Multi-stage Spring Boot 3.5 layered extract (`java -Djarmode=tools -jar app.jar extract --layers --destination extracted`).
+  - Runs as non-root user `zeta` (UID/GID `10001`) on `eclipse-temurin:17-jre`.
+  - Preconfigured env defaults: `ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch`, `SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/etc/zeta/`, `JAVA_OPTS=""`.
+  - Baked JVM flags: `-XX:MaxRAMPercentage=65 -XX:MaxDirectMemorySize=256m -XX:+ExitOnOutOfMemoryError`.
+  - Multi-arch images published for `linux/amd64` and `linux/arm64` with OCI labels, provenance, and SBOMs.
+- **Identity & Epoch persistence**:
+  - `zeta.worker.node-id` resolves in order: explicit property → `INSTANCE_ID` → non-ephemeral `HOSTNAME` → random `worker-<uuid8>`.
+  - Mount a persistent volume at `/var/lib/zeta` so `epoch` stays strictly monotonic across NTP clock steps and sub-millisecond restarts.
+  - Set `ZETA_APP_NAME` (or `zeta.app-name`) to match every App instance exactly; leaving `"default"` logs a startup warning.
+
+---
+
+## 2. Docker and Docker Compose
+
+### Single Container
+
+```bash
+docker run -d --name zeta-worker \
+  -p 9090:9090 \
+  -e ZETA_APP_NAME=order-service \
+  -e ZETA_WORKER_NODE_ID=worker-1 \
+  -v zeta_worker_epoch:/var/lib/zeta \
+  ghcr.io/hyshmily/zeta-worker:2.0.0
+```
+
+Override JVM options via `JAVA_OPTS` (for example `-e JAVA_OPTS="-XX:MaxRAMPercentage=60"`). Supply external rules by mounting a directory containing `application.yml` at `/etc/zeta` (read-only).
+
+### Docker Compose
+
+`worker/docker-compose.yml` pulls `ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}` and sets `hostname: worker-1` / `worker-2` with separate epoch volumes:
+
+```bash
+# Single Worker (localhost:9090)
+ZETA_APP_NAME=order-service docker compose -f worker/docker-compose.yml up -d
+
+# Two-Worker cluster (adds worker-2 on localhost:9091)
+ZETA_APP_NAME=order-service docker compose -f worker/docker-compose.yml --profile cluster up -d
+
+# Local build overlay (after `mvn clean package -pl worker -am`)
+docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml --profile cluster up -d --build
+
+# Stop and remove containers (keep epoch volumes unless decommissioning permanently)
+docker compose -f worker/docker-compose.yml --profile cluster down
+```
+
+Point Apps at the compose host or service names:
+
+```yaml
+zeta:
+  app-name: order-service
+  workers:
+    - worker:9090
+    - worker-2:9090
+```
+
+---
+
+## 3. Kubernetes StatefulSet
+
+`worker/kubernetes.yaml` is **namespace-agnostic** (no `kind: Namespace`, no hardcoded `namespace:`) and conforms to Pod Security Standards **`restricted`**:
+
+- `automountServiceAccountToken: false`
+- `runAsNonRoot: true`, `runAsUser: 10001`, `runAsGroup: 10001`, `fsGroup: 10001`, `seccompProfile.type: RuntimeDefault`
+- `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`
+- Dedicated `emptyDir` mounted at `/tmp`, ConfigMap mounted read-only at `/etc/zeta`, PVC mounted at `/var/lib/zeta`
+- `persistentVolumeClaimRetentionPolicy: { whenDeleted: Retain, whenScaled: Retain }`
+- `terminationGracePeriodSeconds: 45`, `lifecycle.preStop` `sleep 5`, `readinessProbe.periodSeconds: 5`, and `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"` so `WorkerGracefulShutdown` flips readiness to `REFUSING_TRAFFIC` and lets CoreDNS / EndpointSlices drop the pod before gRPC drains
+- `startupProbe`, `livenessProbe`, and `readinessProbe` with `timeoutSeconds: 3`
+- Headless Service exposes both `stream` (`9090`) and `management` (`8080`) with Prometheus scrape annotations
+- `NetworkPolicy` admits port `9090` from same-namespace pods (`podSelector: {}`) and port `8080` from the `monitoring` namespace
+
+Deploy into any namespace:
+
+```bash
+kubectl -n orders apply -f worker/kubernetes.yaml
+kubectl -n orders set env statefulset/zeta-worker ZETA_APP_NAME=order-service
+kubectl -n orders rollout status statefulset/zeta-worker
+```
+
+Configure Apps in the same namespace with a single DNS URI (auto-expands `/etc/resolv.conf` search domains to `<ns>.svc.cluster.local`, falling back to A/AAAA + `:9090`):
+
+```yaml
+zeta:
+  app-name: order-service
+  workers:
+    - dns://zeta-worker
+```
+
+For cross-namespace access, use `dns://zeta-worker.orders.svc.cluster.local?port=stream` and widen the `NetworkPolicy` `ingress.from` selector accordingly. Apps using a custom service registry (for example EndpointSlice watches, Nacos, or Consul) can register a `@Bean WorkerDiscovery` implementing `resolve()`, `isDynamic()`, and optional push `subscribe(Runnable)`; registering the bean automatically activates cluster mode without setting `zeta.workers` (unless `zeta.cluster.enabled=false`).
+
+---
+
+## 4. Security: Auth Token and TLS / mTLS
+
+### Shared Auth Token and Dual-Active Rotation
+
+Configure ordered secrets under `zeta.transport.auth-tokens` on every App and Worker (via Kubernetes Secret or ConfigMap). Apps send the first entry in `x-zeta-auth` on every call; Workers verify against all entries via a non-short-circuiting constant-time `MessageDigest.isEqual` scan and reject missing or mismatched tokens with `UNAUTHENTICATED`:
+
+```yaml
+zeta:
+  transport:
+    auth-tokens:
+      - ${ZETA_TRANSPORT_AUTH_TOKEN}
+```
+
+To rotate tokens with zero downtime:
+
+1. Add the new token ahead of or behind the current token on all Workers (`auth-tokens: [new, old]`) — either via ConfigMap hot-reload or rolling update. Workers swap accepted tokens atomically without disconnecting live streams.
+2. Roll Apps to `auth-tokens: [new, old]` so new calls authenticate with `new`.
+3. Remove `old` from Workers (`auth-tokens: [new]`). Note that rule-file hot-reloads leave active tokens untouched whenever `zeta.transport.auth-tokens` is omitted from the YAML, and token values are never logged.
+
+### TLS, Optional mTLS, and Live Rotation
+
+Configure PEM files or a Spring Boot `SslBundles` entry on both sides. `ReloadableTls` uses `SslProvider.JDK` with generation-tagged key managers and delegating trust managers so leaf certificates and mTLS client CA roots rotate live on new handshakes without restarting listeners or dropping established HTTP/2 streams (`zeta.transport.tls.reload` defaults to `true`):
+
+```yaml
+# Worker (server TLS; add trust-cert to require client certs for mTLS)
+zeta:
+  transport:
+    tls:
+      enabled: true
+      reload: true
+      cert-chain: /etc/zeta/tls/tls.crt
+      private-key: /etc/zeta/tls/tls.key
+      trust-cert: /etc/zeta/tls/ca.crt # optional; enables mTLS when set
+```
+
+```yaml
+# App (client TLS; add cert-chain + private-key for mTLS)
+zeta:
+  transport:
+    tls:
+      enabled: true
+      reload: true
+      trust-cert: /etc/zeta/tls/ca.crt
+      cert-chain: /etc/zeta/tls/client.crt # optional; required if Worker enforces mTLS
+      private-key: /etc/zeta/tls/client.key # optional; required if Worker enforces mTLS
+```
+
+Direct PEM files are watched via `FileWatcher` (handling cert-manager renewals and Kubernetes `..data` symlink swaps with SHA-256 fingerprinting, debouncing, and fallback polling; corrupt or partial writes keep the last valid credentials). Alternatively, reference a Spring Boot `SslBundles` name with `zeta.transport.tls.bundle` (mutually exclusive with `cert-chain`, `private-key`, and `trust-cert`) and enable `reload-on-update: true` on the bundle:
+
+```yaml
+spring:
+  ssl:
+    bundle:
+      pem:
+        zeta-grpc:
+          reload-on-update: true
+          keystore:
+            certificate: file:/etc/zeta/tls/tls.crt
+            private-key: file:/etc/zeta/tls/tls.key
+          truststore:
+            certificate: file:/etc/zeta/tls/ca.crt
+zeta:
+  transport:
+    tls:
+      enabled: true
+      bundle: zeta-grpc
+```
+
+See [SECURITY.md](../SECURITY.md) for disclosure SLAs and management-port protection guidance.
+
+---
+
+## 5. Rolling Rule Updates and `rulesHash` Verification
+
+External Worker rules live in `/etc/zeta/application.yml` using the flat `zeta.worker.defaults` and `zeta.worker.rules[]` schema (partial `defaults` overrides are supported):
+
+```yaml
+zeta:
+  worker:
+    defaults:
+      hot-qps: 1000
+      cool-qps: 100
+      cool-for: 30s
+    rules:
+      - id: users-prefix
+        match: "users:*"
+        priority: 10
+        hot-qps: 2000
+        cool-qps: 200
+        cool-for: 30s
+      - id: feed-prefix
+        match: "feed:*"
+        hot-qps: 200
+        hot-share: 0.05
+      - id: session-prefix
+        match: "session:*"
+        hot-qps: 500
+        cool-after: 10m
+```
+
+`WorkerConfigReloader` watches `zeta.worker.rules-file` (or, when blank, the first existing `file:` entry from `spring.config.additional-location` / `SPRING_CONFIG_ADDITIONAL_LOCATION`, probing `application.yml` then `application.yaml` for directories). Edit the ConfigMap to hot-reload rules (and `zeta.transport.auth-tokens` when present) with zero restart — kubelet `..data` symlink swaps trigger an atomic `RuleResolver.reload` that preserves active `HOT` leases, reuses rule counters, and keeps the last valid snapshot on parse/validation errors:
+
+```bash
+kubectl -n orders edit configmap zeta-worker-config
+```
+
+You can also trigger an immediate synchronous reload (when `zeta` is exposed on Actuator):
+
+```bash
+kubectl -n orders exec zeta-worker-0 -- \
+  curl -fsS -X POST -H "Content-Type: application/json" \
+  -d '{"token":"<active-auth-token>"}' http://localhost:8080/actuator/zeta | jq
+```
+
+Restart the StatefulSet only when changing non-reloadable settings (such as `zeta.worker.window`, `zeta.transport.port`, or TLS files with `reload: false`).
+
+Verify that every replica converged on the exact same `rulesHash` (requires `zeta` exposed on `management.endpoints.web.exposure.include`):
+
+```bash
+for pod in zeta-worker-0 zeta-worker-1; do
+  echo -n "$pod: "
+  kubectl -n orders exec "$pod" -- curl -fsS http://localhost:8080/actuator/zeta | jq -r '.detection.rulesHash'
+done
+```
+
+A mismatch indicates a pod has not yet picked up the refreshed ConfigMap (or rejected an invalid YAML update and kept its prior snapshot; check Worker `WARN` logs).
+
+---
+
+## 6. Post-Deploy Smoke Verification
+
+Use the stdlib-only verifier in `scripts/worker_smoke.py` to check liveness, readiness, Prometheus metrics (`zeta_worker_*`), and the gRPC TCP listener:
+
+```bash
+python3 scripts/worker_smoke.py --mode verify --http http://127.0.0.1:8080 --grpc 127.0.0.1:9090
+```
+
+For Kubernetes pods, port-forward both ports first (or run from a jump pod inside the namespace):
+
+```bash
+kubectl -n orders port-forward pod/zeta-worker-0 8080:8080 9090:9090 &
+python3 scripts/worker_smoke.py --mode verify --http http://127.0.0.1:8080 --grpc 127.0.0.1:9090
+```
+
+Expected output:
+
+```text
+[smoke:verify] http://127.0.0.1:8080 health+prometheus UP, gRPC 127.0.0.1:9090 accepting connections
+```
+
+---
+
+## 7. Day-2 Operations
+
+- **Scaling**: `kubectl -n orders scale statefulset/zeta-worker --replicas=3`. Apps using `dns://zeta-worker` pick up the new pod on the next `zeta.transport.discovery-refresh` cycle (default `30s`) with no App restart. Static lists (`FixedWorkerDiscovery`) skip background polling; custom `WorkerDiscovery` beans may push updates via `subscribe(Runnable)`.
+- **Scale-down and PVCs**: `whenScaled: Retain` keeps orphaned epoch PVCs so re-scaling preserves monotonicity. Delete old PVCs only after confirming permanent decommissioning.
+- **Heap sizing**: `zeta.worker.max-tracked-keys: 0` (default) auto-sizes the window cap to 30% of max heap clamped to `[10_000, 1_000_000]`. Watch `zeta.worker.window.evictions{reason="capacity"}` and `zeta.worker.hot.capacity.rejected` in Prometheus before adjusting memory limits or `max-tracked-keys`.
+- **Keep-alive**: Workers automatically allow `permitKeepAlive = min(7.5s, 3/4 * keepAlive)`. Apps and Workers do not need identical `keep-alive-time` values to avoid `GOAWAY too_many_pings`.
+- **Release artifact verification**: When downloading archives from GitHub Releases, verify checksums against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`).

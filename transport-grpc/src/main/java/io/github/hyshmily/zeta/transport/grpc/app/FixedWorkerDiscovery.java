@@ -16,6 +16,8 @@
 package io.github.hyshmily.zeta.transport.grpc.app;
 
 import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.transport.WorkerDiscovery;
+import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayList;
@@ -24,8 +26,8 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * The declared endpoint list: {@code zeta.transport.workers[]}, resolved once and reused on
- * every refresh, so a malformed address fails startup instead of failing a send later.
+ * The declared static endpoint list from {@code zeta.workers}, resolved once and reused on every
+ * refresh, so a malformed address fails startup instead of failing a send later.
  */
 @Internal
 public final class FixedWorkerDiscovery implements WorkerDiscovery {
@@ -33,27 +35,24 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
   private final List<WorkerEndpoint> endpoints;
 
   /**
-   * Parses the configured list.
+   * Parses the configured static addresses. An omitted port defaults to
+   * {@link TransportProperties#DEFAULT_PORT}.
    *
-   * @param workers the configured Workers, each {@code node-id} plus {@code host:port}
-   * @throws IllegalArgumentException when an address is not {@code host:port}, an IPv6 literal is
-   *                                  not bracketed, a node id is blank, or one node id is declared
-   *                                  twice
+   * @param workers addresses in {@code host}, {@code host:port}, {@code [ipv6]}, or {@code [ipv6]:port} form
+   * @throws IllegalArgumentException when an address is malformed, an IPv6 literal is unbracketed,
+   *                                  or one resolved endpoint is declared twice
    */
-  public FixedWorkerDiscovery(List<TransportProperties.Worker> workers) {
+  public FixedWorkerDiscovery(List<String> workers) {
     List<WorkerEndpoint> parsed = new ArrayList<>(workers.size());
-    Set<String> nodeIds = new HashSet<>(CollectionSizing.capacity(workers.size()));
-    for (TransportProperties.Worker worker : workers) {
-      String nodeId = worker.getNodeId() == null ? null : worker.getNodeId().trim();
-      if (nodeId == null || nodeId.isEmpty()) {
-        throw new IllegalArgumentException("Worker node id must not be blank");
+    Set<WorkerEndpoint> seen = new HashSet<>(CollectionSizing.capacity(workers.size()));
+    for (String worker : workers) {
+      WorkerEndpoint endpoint = parse(worker);
+      if (!seen.add(endpoint)) {
+        // Each endpoint gets one channel; a duplicate entry would open a second connection whose
+        // greeting claims the same node id and is refused as a collision.
+        throw new IllegalArgumentException("Worker address is declared more than once: " + worker);
       }
-      if (!nodeIds.add(nodeId)) {
-        // The ring routes by node id and the live map is keyed by it: two entries for one id mean
-        // the second silently replaces the first, so one configured Worker never receives traffic.
-        throw new IllegalArgumentException("Worker node id '" + nodeId + "' is declared more than once");
-      }
-      parsed.add(parse(nodeId, worker.getAddress()));
+      parsed.add(endpoint);
     }
     this.endpoints = List.copyOf(parsed);
   }
@@ -63,44 +62,77 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
     return endpoints;
   }
 
+  @Override
+  public boolean isDynamic() {
+    return false;
+  }
+
   /**
-   * Splits one {@code host:port} address in a single pass.
+   * Parses one static address, defaulting omitted ports to {@link TransportProperties#DEFAULT_PORT}.
    *
-   * <p>A bare IPv6 literal has more than one colon, so {@code lastIndexOf(':')} would silently take
-   * its final group as the port and hand the rest to the resolver as a hostname. Only the bracketed
-   * form is accepted for IPv6; the brackets are address syntax, not part of the host the channel
-   * resolver expects. The port range belongs to {@link WorkerEndpoint}, which is the type that
-   * carries it.
+   * <p>Bare IPv6 literals carry multiple colons, so only the bracketed form ({@code [::1]} or
+   * {@code [::1]:9090}) is accepted; brackets are stripped before constructing {@link WorkerEndpoint}.
    *
-   * @param nodeId  the Worker's routing id
    * @param address the configured address
    * @return the parsed endpoint
-   * @throws IllegalArgumentException when the address is empty or not {@code host:port}
+   * @throws IllegalArgumentException when the address is blank or malformed
    */
-  private static WorkerEndpoint parse(String nodeId, String address) {
+  private static WorkerEndpoint parse(String address) {
     String trimmed = address == null ? "" : address.trim();
     if (trimmed.isEmpty()) {
       throw new IllegalArgumentException("Worker address must not be blank");
     }
-    int colon = trimmed.lastIndexOf(':');
-    if (colon <= 0 || colon == trimmed.length() - 1) {
-      throw new IllegalArgumentException("Worker address must be host:port, got: " + address);
+    if (trimmed.startsWith("[")) {
+      int close = trimmed.indexOf(']');
+      if (close <= 1) {
+        throw new IllegalArgumentException(
+          "Worker IPv6 address must be bracketed as [host] or [host]:port, got: " + address
+        );
+      }
+      String host = trimmed.substring(1, close);
+      if (host.isBlank()) {
+        throw new IllegalArgumentException("Worker address must not be blank");
+      }
+      if (close == trimmed.length() - 1) {
+        return new WorkerEndpoint(host, TransportProperties.DEFAULT_PORT);
+      }
+      if (trimmed.charAt(close + 1) != ':' || close + 2 >= trimmed.length()) {
+        throw new IllegalArgumentException(
+          "Worker IPv6 address must be bracketed as [host] or [host]:port, got: " + address
+        );
+      }
+      return new WorkerEndpoint(host, parsePort(trimmed.substring(close + 2), address));
     }
-    String host = trimmed.substring(0, colon);
-    if (host.startsWith("[") && host.endsWith("]")) {
-      host = host.substring(1, host.length() - 1);
-    } else if (host.startsWith("[") || host.endsWith("]") || host.indexOf(':') >= 0) {
-      throw new IllegalArgumentException("Worker IPv6 address must be bracketed as [host]:port, got: " + address);
+    if (trimmed.indexOf('[') >= 0 || trimmed.indexOf(']') >= 0) {
+      throw new IllegalArgumentException(
+        "Worker IPv6 address must be bracketed as [host] or [host]:port, got: " + address
+      );
     }
-    if (host.isEmpty()) {
-      throw new IllegalArgumentException("Worker address must be host:port, got: " + address);
+    int firstColon = trimmed.indexOf(':');
+    if (firstColon < 0) {
+      return new WorkerEndpoint(trimmed, TransportProperties.DEFAULT_PORT);
     }
-    int port;
+    int lastColon = trimmed.lastIndexOf(':');
+    if (firstColon != lastColon) {
+      throw new IllegalArgumentException(
+        "Worker IPv6 address must be bracketed as [host] or [host]:port, got: " + address
+      );
+    }
+    if (firstColon == 0 || firstColon == trimmed.length() - 1) {
+      throw new IllegalArgumentException("Worker address must be host or host:port, got: " + address);
+    }
+    String host = trimmed.substring(0, firstColon);
+    if (host.isBlank()) {
+      throw new IllegalArgumentException("Worker address must be host or host:port, got: " + address);
+    }
+    return new WorkerEndpoint(host, parsePort(trimmed.substring(firstColon + 1), address));
+  }
+
+  private static int parsePort(String rawPort, String address) {
     try {
-      port = Integer.parseInt(trimmed.substring(colon + 1));
+      return Integer.parseInt(rawPort);
     } catch (NumberFormatException e) {
       throw new IllegalArgumentException("Worker port is not a number, got: " + address, e);
     }
-    return new WorkerEndpoint(nodeId, host, port);
   }
 }

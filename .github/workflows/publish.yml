@@ -5,105 +5,231 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # Read-only gate that runs on tags AND manual dispatches, so a dry-run exercises
+  # everything the publish jobs would push: full verify, artifacts, flattened POMs, and image.
+  verify:
+    name: Build & Verify Release Artifacts
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      packages: write
+      contents: read
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # Single owner for the tag/version guard: both publish jobs depend on verify,
+      # so a mismatched tag fails once before either job builds.
+      - name: Verify tag matches pom.xml version
+        if: github.ref_type == 'tag'
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG_VERSION="${REF_NAME#v}"
+          POM_VERSION="$(python3 -c "import xml.etree.ElementTree as ET
+          root = ET.parse('pom.xml').getroot()
+          print(next(e.text for e in root if e.tag.split('}')[-1] == 'version').strip())")"
+          echo "Tag version: ${TAG_VERSION}; pom.xml version: ${POM_VERSION}"
+          if [ "${TAG_VERSION}" != "${POM_VERSION}" ]; then
+            echo "::error::Tag ${REF_NAME} does not match pom.xml version ${POM_VERSION}"
+            exit 1
+          fi
       - name: Set up JDK 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           java-version: "21"
           distribution: "temurin"
           cache: maven
+      - name: Run full Maven verification
+        run: mvn -T 1C verify --no-transfer-progress
+      - name: Run Python harness and repo-contract tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Build release jars with sources, Javadocs, and flattened POMs
+        run: >-
+          mvn clean -P artifacts package -Dmaven.test.skip=true -Dzeta.testjar.skip=true
+          -pl .,common,transport-grpc,worker -am --no-transfer-progress
+      - name: Verify release artifacts
+        run: python3 scripts/verify_release.py
+      - name: Smoke test Worker Docker image
+        run: python3 scripts/worker_smoke.py --mode docker --remove-image
 
-      - name: Build all JARs
-        run: mvn clean package -DskipTests --no-transfer-progress
-
-      # Sources and Javadoc jars without GPG: the release assets are built from the
-      # published modules only, and signing belongs to the Central profile.
-      - name: Build sources and Javadoc jars
-        run: mvn package -P artifacts -DskipTests -pl common,transport-grpc -am --no-transfer-progress
-
-      # README pulls ghcr.io/hyshmily/zeta-worker:<version>; keep the package
-      # public so anonymous `docker run` works.
+  publish:
+    name: Publish Release
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21 with GitHub Packages credentials
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+          server-id: github
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
+      # Also builds worker/target/zeta-worker-<version>-exec.jar for the Docker build below;
+      # worker itself is never deployed because it sets zeta.publish.skip=true.
+      - name: Build and deploy parent POM & starter to GitHub Packages
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          mvn -P artifacts,github-packages deploy -Dmaven.test.skip=true -Dzeta.testjar.skip=true
+          -pl .,common,transport-grpc,worker -am --no-transfer-progress
       - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Resolve Worker image tag
-        if: startsWith(github.ref, 'refs/tags/v')
         id: worker-image
         run: echo "tag=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - name: Set up Docker Buildx
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and push Worker image
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/build-push-action@v6
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      # README pulls ghcr.io/hyshmily/zeta-worker:<version>; keep the package
+      # public so anonymous `docker run` works.
+      - name: Build and push multi-arch Worker image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: worker
+          platforms: linux/amd64,linux/arm64
           push: true
+          provenance: mode=max
+          sbom: true
           tags: ghcr.io/hyshmily/zeta-worker:${{ steps.worker-image.outputs.tag }}
-
-      - name: Publish parent POM & starter to GitHub Packages
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: mvn deploy -pl .,common,transport-grpc -P artifacts,github-packages -DskipTests --no-transfer-progress
+          labels: |
+            org.opencontainers.image.title=zeta-worker
+            org.opencontainers.image.description=Zeta cluster decision-plane Worker
+            org.opencontainers.image.url=https://github.com/Hyshmily/Zeta
+            org.opencontainers.image.source=https://github.com/Hyshmily/Zeta
+            org.opencontainers.image.version=${{ steps.worker-image.outputs.tag }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Package release assets and checksums
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Package release assets
-        if: startsWith(github.ref, 'refs/tags/v')
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          VER=${{ github.ref_name }}
+          VER="${REF_NAME}"
           VERSION="${VER#v}"
           PKDIR="packaging/zeta-worker-${VER}"
-          mkdir -p "${PKDIR}/lib"
           mkdir -p "${PKDIR}/worker/target"
-          cp worker/target/zeta-worker-*.jar "${PKDIR}/lib/"
-          # Keep the repository layout: the shipped Dockerfile copies target/..., and every README
-          # command addresses worker/. .env is regenerated so the shipped tag always equals the
-          # release version; the checked-in copy carries the development tag and must not be
-          # trusted as the release's image tag.
-          cp worker/target/zeta-worker-*.jar "${PKDIR}/worker/target/"
-          cp worker/Dockerfile worker/docker-compose.yml worker/kubernetes.yaml worker/.dockerignore "${PKDIR}/worker/"
-          printf '# Worker image tag and tenant name; see docker-compose.yml.\nZETA_WORKER_TAG=%s\nZETA_APP_NAME=default\n' \
-            "${VERSION}" > "${PKDIR}/worker/.env"
+          # Keep the repository layout so worker/Dockerfile finds target/zeta-worker-*-exec.jar.
+          cp "worker/target/zeta-worker-${VERSION}-exec.jar" "${PKDIR}/worker/target/"
+          cp worker/Dockerfile worker/docker-compose.yml worker/docker-compose.build.yml worker/kubernetes.yaml worker/.dockerignore "${PKDIR}/worker/"
           cp -r docs "${PKDIR}/"
-          cp README.md README.zh.md LICENSE "${PKDIR}/"
+          cp README.md README.zh.md CHANGELOG.md LICENSE "${PKDIR}/"
           (cd packaging && zip -r "../zeta-worker-${VER}.zip" "zeta-worker-${VER}")
           (cd packaging && tar czf "../zeta-worker-${VER}.tar.gz" "zeta-worker-${VER}")
-
+          rm -rf release-assets
+          mkdir -p release-assets
+          cp \
+            "common/target/zeta-${VERSION}.jar" \
+            "common/target/zeta-${VERSION}-sources.jar" \
+            "common/target/zeta-${VERSION}-javadoc.jar" \
+            "transport-grpc/target/zeta-transport-grpc-${VERSION}.jar" \
+            "transport-grpc/target/zeta-transport-grpc-${VERSION}-sources.jar" \
+            "transport-grpc/target/zeta-transport-grpc-${VERSION}-javadoc.jar" \
+            "worker/target/zeta-worker-${VERSION}-exec.jar" \
+            "worker/kubernetes.yaml" \
+            "zeta-worker-${VER}.zip" \
+            "zeta-worker-${VER}.tar.gz" \
+            release-assets/
+          (cd release-assets && sha256sum * > ../SHA256SUMS.txt)
       - name: Create Release and upload assets
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Zeta ${{ github.ref_name }}
           generate_release_notes: true
           files: |
-            common/target/zeta-*.jar
-            common/target/zeta-*-sources.jar
-            common/target/zeta-*-javadoc.jar
-            transport-grpc/target/zeta-transport-grpc-*.jar
-            transport-grpc/target/zeta-transport-grpc-*-sources.jar
-            transport-grpc/target/zeta-transport-grpc-*-javadoc.jar
-            worker/target/zeta-worker-*.jar
-            worker/kubernetes.yaml
-            zeta-worker-*.zip
-            zeta-worker-*.tar.gz
+            release-assets/*
+            SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Maven Central runs as its own job: it authenticates to the `central` server id
+  # (not `github`), signs with the release GPG key, and a Central failure must not
+  # block GitHub Packages, GHCR or the GitHub Release. Re-run only this job after
+  # fixing credentials or a Central validation error. Only tag pushes publish here:
+  # a manual dispatch never burns a Central version.
+  publish-central:
+    name: Publish to Maven Central
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: maven-central
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21 with Central credentials
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+          server-id: central
+          server-username: CENTRAL_USERNAME
+          server-password: CENTRAL_PASSWORD
+      - name: Check Central publishing secrets
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          missing=""
+          for name in CENTRAL_USERNAME CENTRAL_PASSWORD GPG_PRIVATE_KEY; do
+            if [ -z "${!name}" ]; then
+              missing="${missing} ${name}"
+            fi
+          done
+          if [ -n "${missing}" ]; then
+            echo "::error::Missing repository secrets:${missing}. Configure them under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          if [ -z "${GPG_PASSPHRASE}" ]; then
+            echo "::warning::GPG_PASSPHRASE is empty; signing works only for a GPG key without a passphrase."
+          fi
+      - name: Import GPG signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [ -n "${GPG_PASSPHRASE}" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | tr -d '\r' | gpg --batch --no-tty --pinentry-mode loopback --passphrase-fd 3 --import 3<<<"$GPG_PASSPHRASE"
+          else
+            printf '%s\n' "$GPG_PRIVATE_KEY" | tr -d '\r' | gpg --batch --no-tty --pinentry-mode loopback --import
+          fi
+          gpg --list-secret-keys --keyid-format LONG
+      # maven-gpg-plugin 3.2 reads MAVEN_GPG_PASSPHRASE by default (passphraseEnvName);
+      # passing it via env instead of -Dgpg.passphrase keeps it out of Maven's argv.
+      # Javadoc must not be skipped: Central rejects artifacts without sources/Javadoc.
+      - name: Build, sign, and deploy to Maven Central
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: >-
+          mvn clean -P release deploy -pl .,common,transport-grpc -am
+          -Dmaven.test.skip=true -Djacoco.skip=true --batch-mode --no-transfer-progress

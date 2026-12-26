@@ -17,151 +17,179 @@ package io.github.hyshmily.zeta.transport.grpc.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.sync.local.SyncType;
-import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
-import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.sync.SyncType;
+import io.github.hyshmily.zeta.testkit.contract.SyncSinkContract;
+import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
+import io.github.hyshmily.zeta.testkit.sync.Await;
+import io.github.hyshmily.zeta.testkit.sync.ManualScheduledExecutor;
+import io.github.hyshmily.zeta.transport.SyncSink;
+import io.github.hyshmily.zeta.transport.grpc.testkit.GrpcCluster;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-/**
- * Pins the sync target window: one frame reaches one Worker by default, a refused stream fails over
- * to the next Worker instead of losing the message, and every frame walks the connection set the
- * links published for that send rather than a view that a concurrent refresh can shift.
- */
-class GrpcSyncSinkTest {
+/** In-process tests for {@link GrpcSyncSink} target windowing, failover, and immutable-snapshot rotation. */
+@ZetaIntegrationTest
+class GrpcSyncSinkTest implements SyncSinkContract {
 
-  private final AtomicInteger firstHits = new AtomicInteger();
-  private final AtomicInteger secondHits = new AtomicInteger();
-  private GrpcWorkerServer first;
-  private GrpcWorkerServer second;
-  private GrpcTransport firstTransport;
-  private GrpcTransport secondTransport;
-  private GrpcTransport[] members = new GrpcTransport[0];
+  @Override
+  public SyncSink createSink() {
+    FakeManagedChannel channel = new FakeManagedChannel();
+    GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, new ManualScheduledExecutor(), 4096);
+    return new GrpcSyncSink(() -> new GrpcTransport[] { transport }, 1);
+  }
 
-  @AfterEach
-  void tearDown() {
-    if (firstTransport != null) {
-      firstTransport.close();
+  @Override
+  public SyncSink createRejectingSink() {
+    return new GrpcSyncSink(() -> new GrpcTransport[0], 1);
+  }
+
+  @Test
+  void oneFrameReachesOneWorkerByDefaultWithoutDuplicates() {
+    ConcurrentHashMap<Long, AtomicInteger> counts = new ConcurrentHashMap<>();
+    ConcurrentHashMap<Long, AtomicInteger> worker0 = new ConcurrentHashMap<>();
+    ConcurrentHashMap<Long, AtomicInteger> worker1 = new ConcurrentHashMap<>();
+    try (
+      GrpcCluster cluster = GrpcCluster.builder()
+        .workers(2)
+        .apps(1)
+        .workerHandler(0, WireFrame.Tag.SYNC, frame -> record(frame, worker0, counts))
+        .workerHandler(1, WireFrame.Tag.SYNC, frame -> record(frame, worker1, counts))
+        .start()
+    ) {
+      cluster.awaitConnected();
+      awaitReady(cluster);
+      GrpcSyncSink single = new GrpcSyncSink(cluster.links(0)::snapshot, 1);
+      GrpcSyncSink fence = new GrpcSyncSink(cluster.links(0)::snapshot, 2);
+
+      assertThat(single.send(syncFrame(1L))).isEqualTo(1);
+      assertThat(single.send(syncFrame(2L))).isEqualTo(1);
+      // Wait for a full fan-out fence on both streams so FIFO delivery guarantees prior frames arrived.
+      assertThat(fence.send(syncFrame(99L))).isEqualTo(2);
+      Await.until(() -> count(worker0, 99L) == 1 && count(worker1, 99L) == 1);
+
+      assertThat(count(counts, 1L)).isEqualTo(1);
+      assertThat(count(counts, 2L)).isEqualTo(1);
     }
-    if (secondTransport != null) {
-      secondTransport.close();
+  }
+
+  @Test
+  void refusedStreamFailsOverToNextWorker() {
+    AtomicInteger firstHits = new AtomicInteger();
+    AtomicInteger secondHits = new AtomicInteger();
+    try (
+      GrpcCluster cluster = GrpcCluster.builder()
+        .workers(2)
+        .apps(1)
+        .workerHandler(0, WireFrame.Tag.SYNC, frame -> firstHits.incrementAndGet())
+        .workerHandler(1, WireFrame.Tag.SYNC, frame -> secondHits.incrementAndGet())
+        .start()
+    ) {
+      cluster.awaitConnected();
+      awaitReady(cluster);
+      GrpcSyncSink sink = new GrpcSyncSink(cluster.links(0)::snapshot, 1);
+      cluster.transport(0, 0).close();
+
+      assertThat(sink.send(syncFrame(2L))).isEqualTo(1);
+      Await.until(() -> secondHits.get() == 1);
+      assertThat(firstHits.get()).isZero();
     }
-    if (first != null) {
-      first.close();
+  }
+
+  @Test
+  void everyTargetInWindowReceivesFrameExactlyOnce() {
+    ConcurrentHashMap<Long, AtomicInteger> worker0 = new ConcurrentHashMap<>();
+    ConcurrentHashMap<Long, AtomicInteger> worker1 = new ConcurrentHashMap<>();
+    ConcurrentHashMap<Long, AtomicInteger> totals = new ConcurrentHashMap<>();
+    try (
+      GrpcCluster cluster = GrpcCluster.builder()
+        .workers(2)
+        .apps(1)
+        .workerHandler(0, WireFrame.Tag.SYNC, frame -> record(frame, worker0, totals))
+        .workerHandler(1, WireFrame.Tag.SYNC, frame -> record(frame, worker1, totals))
+        .start()
+    ) {
+      cluster.awaitConnected();
+      awaitReady(cluster);
+      GrpcSyncSink sink = new GrpcSyncSink(cluster.links(0)::snapshot, 4);
+
+      assertThat(sink.send(syncFrame(3L))).isEqualTo(2);
+      assertThat(sink.send(syncFrame(100L))).isEqualTo(2);
+      Await.until(() -> count(worker0, 100L) == 1 && count(worker1, 100L) == 1);
+
+      assertThat(count(worker0, 3L)).isEqualTo(1);
+      assertThat(count(worker1, 3L)).isEqualTo(1);
     }
-    if (second != null) {
-      second.close();
+  }
+
+  @Test
+  void rotationFollowsConnectionSetPublishedForThatSend() {
+    ConcurrentHashMap<Long, AtomicInteger> worker0 = new ConcurrentHashMap<>();
+    ConcurrentHashMap<Long, AtomicInteger> worker1 = new ConcurrentHashMap<>();
+    ConcurrentHashMap<Long, AtomicInteger> totals = new ConcurrentHashMap<>();
+    try (
+      GrpcCluster cluster = GrpcCluster.builder()
+        .workers(2)
+        .apps(1)
+        .workerHandler(0, WireFrame.Tag.SYNC, frame -> record(frame, worker0, totals))
+        .workerHandler(1, WireFrame.Tag.SYNC, frame -> record(frame, worker1, totals))
+        .start()
+    ) {
+      cluster.awaitConnected();
+      awaitReady(cluster);
+      GrpcTransport[][] holder = { cluster.links(0).snapshot() };
+      GrpcSyncSink sink = new GrpcSyncSink(() -> holder[0], 1);
+
+      assertThat(sink.send(syncFrame(4L))).isEqualTo(1);
+      Await.until(() -> count(totals, 4L) == 1);
+      int firstReceiver = count(worker0, 4L) == 1 ? 0 : 1;
+      GrpcTransport surviving = firstReceiver == 0 ? cluster.transport(0, 1) : cluster.transport(0, 0);
+
+      // Re-point the same sink's supplier to a shorter array so its incremented cursor wraps safely.
+      holder[0] = new GrpcTransport[] { surviving };
+      assertThat(sink.send(syncFrame(5L))).isEqualTo(1);
+      Await.until(() -> count(firstReceiver == 0 ? worker1 : worker0, 5L) == 1);
+      assertThat(count(worker0, 4L) + count(worker1, 4L)).isEqualTo(1);
+      assertThat(count(firstReceiver == 0 ? worker0 : worker1, 5L)).isZero();
     }
   }
 
   @Test
-  void oneFrameReachesOneWorkerByDefault() throws Exception {
-    startBoth();
-    GrpcSyncSink sink = sink(1);
-
-    sink.send(syncFrame(1L));
-
-    await(() -> firstHits.get() + secondHits.get() == 1);
-    Thread.sleep(200);
-    assertThat(firstHits.get() + secondHits.get()).isEqualTo(1);
+  void frameWithNoConnectionsIsRefusedAndZeroTargetsClampsToOne() {
+    GrpcSyncSink empty = new GrpcSyncSink(() -> new GrpcTransport[0], 0);
+    assertThat(empty.send(syncFrame(6L))).isZero();
   }
 
-  @Test
-  void aRefusedStreamFailsOverToTheNextWorker() throws Exception {
-    startBoth();
-    GrpcSyncSink sink = sink(1);
-    firstTransport.close();
-
-    sink.send(syncFrame(2L));
-
-    await(() -> secondHits.get() == 1);
-    assertThat(firstHits.get()).isZero();
-  }
-
-  @Test
-  void everyTargetInTheWindowReceivesTheFrameExactlyOnce() throws Exception {
-    startBoth();
-    GrpcSyncSink sink = sink(2);
-
-    sink.send(syncFrame(3L));
-
-    await(() -> firstHits.get() == 1 && secondHits.get() == 1);
-    Thread.sleep(200);
-    assertThat(firstHits.get()).isEqualTo(1);
-    assertThat(secondHits.get()).isEqualTo(1);
-  }
-
-  @Test
-  void aRotationFollowsTheConnectionSetPublishedForThatSend() throws Exception {
-    startBoth();
-    GrpcSyncSink sink = sink(1);
-
-    sink.send(syncFrame(4L));
-    await(() -> firstHits.get() == 1);
-    // Discovery dropped the first Worker between the two sends; the next rotation starts over on
-    // the shorter array instead of indexing the one it was built from.
-    members = new GrpcTransport[] { secondTransport };
-
-    sink.send(syncFrame(5L));
-
-    await(() -> secondHits.get() == 1);
-    assertThat(firstHits.get()).isEqualTo(1);
-    assertThat(secondHits.get()).isEqualTo(1);
-  }
-
-  @Test
-  void aFrameWithNoWorkerConnectionIsRefused() {
-    GrpcSyncSink sink = sink(1);
-
-    assertThat(sink.send(syncFrame(6L))).isZero();
-  }
-
-  private GrpcSyncSink sink(int targets) {
-    return new GrpcSyncSink(() -> members, targets);
-  }
-
-  private void startBoth() throws Exception {
-    first = new GrpcWorkerServer(0, tuning(), "order");
-    second = new GrpcWorkerServer(0, tuning(), "order");
-    first.on(WireFrame.Tag.SYNC, frame -> firstHits.incrementAndGet());
-    second.on(WireFrame.Tag.SYNC, frame -> secondHits.incrementAndGet());
-    first.start();
-    second.start();
-    firstTransport = connect(first);
-    secondTransport = connect(second);
-    members = new GrpcTransport[] { firstTransport, secondTransport };
-    await(() -> firstTransport.isConnected() && secondTransport.isConnected());
+  private static void awaitReady(GrpcCluster cluster) {
+    Await.until(() -> {
+      for (int worker = 0; worker < cluster.workerCount(); worker++) {
+        GrpcTransport transport = cluster.transport(0, worker);
+        if (transport == null || !transport.isReady()) {
+          return false;
+        }
+      }
+      return true;
+    });
   }
 
   private static WireFrame syncFrame(long version) {
     return WireCodec.encodeSync("order", "instance-1", 1L, SyncType.INVALIDATE, 1L, version, "k");
   }
 
-  private static GrpcTransport connect(GrpcWorkerServer server) {
-    return GrpcTransport.connect("127.0.0.1", server.port(), "order", "instance-1", frame -> {}, tuning(), null, null);
+  private static void record(
+    WireFrame frame,
+    ConcurrentHashMap<Long, AtomicInteger> perWorker,
+    ConcurrentHashMap<Long, AtomicInteger> totals
+  ) {
+    long version = ((WireCodec.SingleSync) WireCodec.decodeSync(frame, app -> true, "peer")).event().version();
+    perWorker.computeIfAbsent(version, ignored -> new AtomicInteger()).incrementAndGet();
+    totals.computeIfAbsent(version, ignored -> new AtomicInteger()).incrementAndGet();
   }
 
-  private static TransportTuning tuning() {
-    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
-  }
-
-  private static void await(BooleanSupplier condition) {
-    long deadline = System.nanoTime() + 5_000_000_000L;
-    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
-      try {
-        Thread.sleep(20L);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        return;
-      }
-    }
-  }
-
-  @FunctionalInterface
-  private interface BooleanSupplier {
-    boolean getAsBoolean();
+  private static int count(ConcurrentHashMap<Long, AtomicInteger> map, long version) {
+    AtomicInteger counter = map.get(version);
+    return counter == null ? 0 : counter.get();
   }
 }

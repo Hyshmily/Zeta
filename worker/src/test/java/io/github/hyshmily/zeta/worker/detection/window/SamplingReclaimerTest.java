@@ -17,19 +17,25 @@ package io.github.hyshmily.zeta.worker.detection.window;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.util.TimeSource;
-import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 /** Admission, reclaim and the saturation verdict are one locked pass over a softly capped map. */
+@ZetaContractTest
 class SamplingReclaimerTest {
 
   private static SamplingReclaimer<Long> twoEntryReclaimer(ConcurrentHashMap<String, Long> map) {
@@ -72,48 +78,40 @@ class SamplingReclaimerTest {
   }
 
   @Test
-  void aPassThatFindsNothingIdleOpensTheSaturationWindowAndRefusesItsOwnKey() {
-    long base = TimeSource.monotonicMillis();
-    try {
-      TimeSource.setTimeOffsetForTest(0, -base);
-      ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
-      map.put("live", 1L);
-      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 1);
-      AtomicInteger calls = new AtomicInteger();
-      SamplingReclaimer.IdleEvictor<Long> predicate = (entry, slice) -> {
+  void aPassThatFindsNothingIdleOpensTheSaturationWindowAndRefusesItsOwnKey(VirtualClock clock) {
+    ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
+    map.put("live", 1L);
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 1);
+    AtomicInteger calls = new AtomicInteger();
+    SamplingReclaimer.IdleEvictor<Long> predicate = (entry, slice) -> {
+      calls.incrementAndGet();
+      return false;
+    };
+
+    assertThat(reclaimer.tryAdmit("new", 0L, predicate))
+      .as("the pass's own admission is the overshoot the cap exists to stop")
+      .isFalse();
+    assertThat(calls).hasValue(1);
+    assertThat(reclaimer.consumeReliefRequest())
+      .as("a pass that found nothing idle arms the accelerated sweep")
+      .isTrue();
+    assertThat(reclaimer.tryAdmit("next", 0L, predicate))
+      .as("the saturation window rejects the arrival behind the pass without sampling")
+      .isFalse();
+    assertThat(calls).hasValue(1);
+    assertThat(reclaimer.rejectedNewKeys()).isEqualTo(2);
+
+    clock.advanceMono(Duration.ofMillis(60));
+    assertThat(
+      reclaimer.tryAdmit("later", 0L, (entry, slice) -> {
         calls.incrementAndGet();
-        return false;
-      };
-
-      assertThat(reclaimer.tryAdmit("new", 0L, predicate))
-        .as("the pass's own admission is the overshoot the cap exists to stop")
-        .isFalse();
-      assertThat(calls).hasValue(1);
-      assertThat(reclaimer.consumeReliefRequest())
-        .as("a pass that found nothing idle arms the accelerated sweep")
-        .isTrue();
-      // Pin the clock so the 50 ms window cannot expire between these two calls on a slow CI.
-      TimeSource.setTimeOffsetForTest(0, -base);
-      assertThat(reclaimer.tryAdmit("next", 0L, predicate))
-        .as("the saturation window rejects the arrival behind the pass without sampling")
-        .isFalse();
-      assertThat(calls).hasValue(1);
-      assertThat(reclaimer.rejectedNewKeys()).isEqualTo(2);
-
-      TimeSource.setTimeOffsetForTest(0, -base + 60);
-      assertThat(
-        reclaimer.tryAdmit("later", 0L, (entry, slice) -> {
-          calls.incrementAndGet();
-          return map.remove(entry.getKey(), entry.getValue());
-        })
-      )
-        .as("the window expired and the pass reclaimed the resident")
-        .isTrue();
-      assertThat(calls).hasValue(2);
-      assertThat(reclaimer.capacityEvictions()).isEqualTo(1);
-    } finally {
-      TimeSource.setTimeOffsetForTest(0, 0);
-    }
+        return map.remove(entry.getKey(), entry.getValue());
+      })
+    )
+      .as("the window expired and the pass reclaimed the resident")
+      .isTrue();
+    assertThat(calls).hasValue(2);
+    assertThat(reclaimer.capacityEvictions()).isEqualTo(1);
   }
 
   /**
@@ -121,27 +119,25 @@ class SamplingReclaimerTest {
    * a real instant, not the inactive sentinel. The next arrival at the cap must still be suppressed.
    */
   @Test
-  void aSaturationDeadlineAtZeroStillSuppressesAdmissions() throws Exception {
+  void aSaturationDeadlineAtZeroStillSuppressesAdmissions() {
     ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
     map.put("live", 1L);
     SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 2, 1);
-    Field until = SamplingReclaimer.class.getDeclaredField("saturatedUntilMs");
-    until.setAccessible(true);
-    until.setLong(reclaimer, 0L);
-
-    long base = TimeSource.monotonicMillis();
+    TimeSource.freeze(1L, -50L);
     try {
-      TimeSource.setTimeOffsetForTest(0, -base - 50L);
       AtomicInteger calls = new AtomicInteger();
-      assertThat(
-        reclaimer.tryAdmit("next", 0L, (entry, slice) -> {
-          calls.incrementAndGet();
-          return false;
-        })
-      ).isFalse();
-      assertThat(calls.get()).as("the zero deadline is a real saturation instant").isZero();
+      SamplingReclaimer.IdleEvictor<Long> predicate = (entry, slice) -> {
+        calls.incrementAndGet();
+        return false;
+      };
+      assertThat(reclaimer.tryAdmit("first", 0L, predicate))
+        .as("the pass opens a saturation window ending at monotonic zero")
+        .isFalse();
+      assertThat(calls).hasValue(1);
+      assertThat(reclaimer.tryAdmit("next", 0L, predicate)).isFalse();
+      assertThat(calls.get()).as("the zero deadline is a real saturation instant").isOne();
     } finally {
-      TimeSource.setTimeOffsetForTest(0, 0);
+      TimeSource.unfreeze();
     }
   }
 
@@ -151,30 +147,24 @@ class SamplingReclaimerTest {
    * full, and a refusal costs one walk rather than one entry.
    */
   @Test
-  void everyAdmissionAtTheCapIsRefusedAfterAPassFindsNothingIdle() {
-    long base = TimeSource.monotonicMillis();
-    try {
-      TimeSource.setTimeOffsetForTest(0, -base);
-      ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
-      for (int i = 0; i < 10; i++) {
-        map.put("k" + i, 1L);
-      }
-      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 10);
-      AtomicInteger samples = new AtomicInteger();
-      SamplingReclaimer.IdleEvictor<Long> predicate = (entry, slice) -> {
-        samples.incrementAndGet();
-        return false;
-      };
-
-      assertThat(reclaimer.tryAdmit("first", 0L, predicate)).isFalse();
-      for (int i = 0; i < 32; i++) {
-        assertThat(reclaimer.tryAdmit("next-" + i, 0L, predicate)).isFalse();
-      }
-      assertThat(samples).as("one walk over the table, then the window suppresses the rest").hasValue(10);
-      assertThat(reclaimer.rejectedNewKeys()).isEqualTo(33);
-    } finally {
-      TimeSource.setTimeOffsetForTest(0, 0);
+  void everyAdmissionAtTheCapIsRefusedAfterAPassFindsNothingIdle(VirtualClock clock) {
+    ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
+    for (int i = 0; i < 10; i++) {
+      map.put("k" + i, 1L);
     }
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 32, 10);
+    AtomicInteger samples = new AtomicInteger();
+    SamplingReclaimer.IdleEvictor<Long> predicate = (entry, slice) -> {
+      samples.incrementAndGet();
+      return false;
+    };
+
+    assertThat(reclaimer.tryAdmit("first", 0L, predicate)).isFalse();
+    for (int i = 0; i < 32; i++) {
+      assertThat(reclaimer.tryAdmit("next-" + i, 0L, predicate)).isFalse();
+    }
+    assertThat(samples).as("one walk over the table, then the window suppresses the rest").hasValue(10);
+    assertThat(reclaimer.rejectedNewKeys()).isEqualTo(33);
   }
 
   /**
@@ -190,28 +180,33 @@ class SamplingReclaimerTest {
 
     CountDownLatch insidePass = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
-    Thread holder = new Thread(() ->
-      reclaimer.tryAdmit("holder", 0L, (entry, slice) -> {
-        insidePass.countDown();
-        await(release);
-        return false;
-      })
-    );
-    holder.start();
+    ExecutorService pool = Executors.newSingleThreadExecutor();
     try {
-      assertThat(insidePass.await(3, TimeUnit.SECONDS)).isTrue();
-      AtomicInteger calls = new AtomicInteger();
-      assertThat(
-        reclaimer.tryAdmit("new", 0L, (entry, slice) -> {
-          calls.incrementAndGet();
+      Future<?> holder = pool.submit(() ->
+        reclaimer.tryAdmit("holder", 0L, (entry, slice) -> {
+          insidePass.countDown();
+          await(release);
           return false;
         })
-      ).isFalse();
-      assertThat(calls).hasValue(0);
-      assertThat(reclaimer.rejectedNewKeys()).isEqualTo(1);
+      );
+      try {
+        assertThat(insidePass.await(3, TimeUnit.SECONDS)).isTrue();
+        AtomicInteger calls = new AtomicInteger();
+        assertThat(
+          reclaimer.tryAdmit("new", 0L, (entry, slice) -> {
+            calls.incrementAndGet();
+            return false;
+          })
+        ).isFalse();
+        assertThat(calls).hasValue(0);
+        assertThat(reclaimer.rejectedNewKeys()).isEqualTo(1);
+      } finally {
+        release.countDown();
+        holder.get(3, TimeUnit.SECONDS);
+      }
     } finally {
-      release.countDown();
-      holder.join(3_000L);
+      pool.shutdownNow();
+      pool.awaitTermination(3, TimeUnit.SECONDS);
     }
   }
 
@@ -358,45 +353,39 @@ class SamplingReclaimerTest {
    * evictor again and again, holding the sampler lock against every concurrent arrival while it did.
    */
   @Test
-  void aResumedPassThatRunsOffTheTailWrapsOnlyOnce() {
-    long base = TimeSource.monotonicMillis();
-    try {
-      TimeSource.setTimeOffsetForTest(0, -base);
-      ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
-      for (int i = 0; i < 8; i++) {
-        map.put("k" + i, 1L);
-      }
-      SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 6, 8);
-
-      // The first pass walks six of the eight entries and leaves the hand at the seventh.
-      assertThat(reclaimer.tryAdmit("first", 0L, (entry, slice) -> false)).isFalse();
-      assertThat(map).hasSize(8);
-      // Let the 50 ms window the empty pass opened expire.
-      TimeSource.setTimeOffsetForTest(0, -base + 60);
-
-      AtomicInteger calls = new AtomicInteger();
-      boolean[] swept = { false };
-      String[] survivor = new String[1];
-      assertThat(
-        reclaimer.tryAdmit("second", 0L, (entry, slice) -> {
-          calls.incrementAndGet();
-          if (!swept[0]) {
-            swept[0] = true;
-            // The periodic sweep freed every seat but the one this pass is looking at.
-            survivor[0] = entry.getKey();
-            map.keySet().retainAll(Set.of(survivor[0]));
-          }
-          return false;
-        })
-      ).isTrue();
-
-      assertThat(calls)
-        .as("two samples to the tail, one survivor after the wrap, and no rescan of that survivor")
-        .hasValue(3);
-      assertThat(map).containsOnlyKeys(survivor[0]);
-    } finally {
-      TimeSource.setTimeOffsetForTest(0, 0);
+  void aResumedPassThatRunsOffTheTailWrapsOnlyOnce(VirtualClock clock) {
+    ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
+    for (int i = 0; i < 8; i++) {
+      map.put("k" + i, 1L);
     }
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 6, 8);
+
+    // The first pass walks six of the eight entries and leaves the hand at the seventh.
+    assertThat(reclaimer.tryAdmit("first", 0L, (entry, slice) -> false)).isFalse();
+    assertThat(map).hasSize(8);
+    // Let the 50 ms window the empty pass opened expire.
+    clock.advanceMono(Duration.ofMillis(60));
+
+    AtomicInteger calls = new AtomicInteger();
+    boolean[] swept = { false };
+    String[] survivor = new String[1];
+    assertThat(
+      reclaimer.tryAdmit("second", 0L, (entry, slice) -> {
+        calls.incrementAndGet();
+        if (!swept[0]) {
+          swept[0] = true;
+          // The periodic sweep freed every seat but the one this pass is looking at.
+          survivor[0] = entry.getKey();
+          map.keySet().retainAll(Set.of(survivor[0]));
+        }
+        return false;
+      })
+    ).isTrue();
+
+    assertThat(calls)
+      .as("two samples to the tail, one survivor after the wrap, and no rescan of that survivor")
+      .hasValue(3);
+    assertThat(map).containsOnlyKeys(survivor[0]);
   }
 
   /**
@@ -432,23 +421,45 @@ class SamplingReclaimerTest {
     assertThat(reclaimer.rejectedNewKeys()).isZero();
   }
 
-  /**
-   * A pass that consumed the iterator's last entry has no hand left to resume from. Keeping the
-   * reference would pin the table array it was created over and the entry it last returned until the
-   * next pass or the next sweep.
-   */
   @Test
-  void aPassThatEndedAtTheTailDropsItsHand() throws Exception {
+  void onReliefFiresOncePerArmedEdgeOutsideLock() {
+    ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
+    map.put("live", 1L);
+    AtomicInteger calls = new AtomicInteger();
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 2, 1, calls::incrementAndGet);
+
+    assertThat(reclaimer.tryAdmit("r1", 0L, (entry, slice) -> false)).isFalse();
+    assertThat(reclaimer.tryAdmit("r2", 0L, (entry, slice) -> false)).isFalse();
+    assertThat(calls).hasValue(1);
+
+    assertThat(reclaimer.consumeReliefRequest()).isTrue();
+    assertThat(reclaimer.tryAdmit("r3", 0L, (entry, slice) -> false)).isFalse();
+    assertThat(calls).hasValue(2);
+  }
+
+  @Test
+  void onReliefOnPostReclaimFullPathRunsOutsideLock() {
     ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
     map.put("a", 1L);
-    map.put("b", 2L);
-    SamplingReclaimer<Long> reclaimer = twoEntryReclaimer(map);
-    Field hand = SamplingReclaimer.class.getDeclaredField("cursor");
-    hand.setAccessible(true);
+    map.put("b", 1L);
+    AtomicBoolean lockedInCallback = new AtomicBoolean();
+    AtomicInteger calls = new AtomicInteger();
+    SamplingReclaimer<Long>[] holder = new SamplingReclaimer[1];
+    SamplingReclaimer<Long> reclaimer = new SamplingReclaimer<>(map, 1, 1, () -> {
+      calls.incrementAndGet();
+      // Confirm callback does not execute while holding the reclaimer lock by re-entering tryAdmit.
+      lockedInCallback.set(holder[0].tryAdmit("reenter", 0L, (entry, slice) -> false));
+    });
+    holder[0] = reclaimer;
 
-    assertThat(reclaimer.tryAdmit("new", 0L, (entry, slice) -> false)).isFalse();
-
-    assertThat(hand.get(reclaimer)).as("the exhausted hand is dropped when the pass ends").isNull();
+    assertThat(
+      reclaimer.tryAdmit("new", 0L, (entry, slice) -> {
+        map.put("extra", 1L);
+        return map.remove(entry.getKey(), entry.getValue());
+      })
+    ).isTrue();
+    assertThat(calls).hasValue(1);
+    assertThat(lockedInCallback).isFalse();
   }
 
   private static void await(CountDownLatch latch) {

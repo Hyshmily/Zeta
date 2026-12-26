@@ -15,177 +15,251 @@
  */
 package io.github.hyshmily.zeta.transport;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.Internal;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
-import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import lombok.Getter;
 import lombok.Setter;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.util.StringUtils;
+import org.springframework.util.unit.DataSize;
 import org.springframework.validation.annotation.Validated;
 
 /**
- * The stream transport's knobs, under {@code zeta.transport}.
+ * Direct-stream transport settings bound from {@code zeta.transport}.
  *
- * <p>The direct stream is the only transport: every App instance connects to every Worker instead
- * of meeting at a broker, so the settings have no transport selector in front of them.
- *
- * <p>The Worker address list is static by design: a Worker cannot announce its address to an App
- * that has no connection to it yet, so discovery belongs to the deployment (a compose service name,
- * a headless Service, or a StatefulSet's stable DNS names).
+ * <p>Worker endpoints live on {@code zeta.workers} (or a {@link WorkerDiscovery} bean); this class
+ * carries listener port, frame cap, keep-alive timings, discovery refresh cadence, ordered shared
+ * auth tokens, and optional TLS credentials or Spring Boot SSL bundle settings.
  */
+@Internal
 @Getter
 @Setter
 @Validated
 @ConfigurationProperties("zeta.transport")
 public class TransportProperties {
 
-  /** Lower bound enforced on idle keep-alive ping interval by grpc-netty's KeepAliveManager. */
-  private static final long MIN_KEEP_ALIVE_MS = 10_000L;
+  /** Default Worker gRPC listen port. */
+  public static final int DEFAULT_PORT = 9090;
 
-  /** Lower bound enforced on keep-alive ping acknowledgement timeout by grpc-netty. */
+  /** Default per-session frame capacity of the control and sync outbound queues. */
+  public static final int DEFAULT_OUTBOUND_QUEUE = 256;
+
+  /** Default per-session payload byte bound of the sync outbound queue. */
+  public static final int DEFAULT_OUTBOUND_QUEUE_BYTES = 1024 * 1024;
+
+  /** Default number of Workers offered each sync frame before failing the send. */
+  public static final int DEFAULT_SYNC_TARGETS = 1;
+
+  /** Default per-stream HTTP/2 flow-control window in bytes. */
+  public static final int DEFAULT_FLOW_CONTROL_WINDOW = 256 * 1024;
+
+  /** gRPC metadata header carrying the shared cluster auth token. */
+  public static final String AUTH_HEADER = "x-zeta-auth";
+
+  private static final long MIN_FRAME_BYTES = 1024L;
+  private static final long MIN_KEEP_ALIVE_MS = 10_000L;
   private static final long MIN_KEEP_ALIVE_TIMEOUT_MS = 10L;
+  private static final long DEFAULT_MAX_FRAME_BYTES = 8L * 1024L * 1024L;
 
   /** Worker listen port for the stream endpoint; {@code 0} binds an ephemeral port. */
   @Min(0)
   @Max(65535)
-  private int port = 9090;
+  private int port = DEFAULT_PORT;
 
-  /**
-   * Largest accepted frame; a report batch or a sync frame must fit. Capped at
-   * {@link WireFrame#MAX_FRAME_BYTES}: the frame marshaller reads with that hard bound, so a larger
-   * value would tear the stream instead of rejecting one oversized frame.
-   */
-  @Min(1024)
-  @Max(WireFrame.MAX_FRAME_BYTES)
-  private int maxInboundMessageBytes = 8 * 1024 * 1024;
+  /** Largest accepted wire frame, bounded to {@code [1024B, WireFrame.MAX_FRAME_BYTES]}. */
+  @NotNull
+  private DataSize maxFrameSize = DataSize.ofMegabytes(8);
 
-  /** Per-session frame capacity of the control queue and of the sync queue; a full queue drops. */
-  @Min(1)
-  private int outboundQueue = 256;
-
-  /** Per-session payload bound of the sync queue; a session over it drops instead of growing. */
-  @Min(1024)
-  private int outboundQueueBytes = 1024 * 1024;
-
-  /**
-   * Workers a sync frame is offered to before the send is declared failed; the first healthy Worker
-   * is enough in a full mesh, and a second target restores redundancy in a partial one.
-   */
-  @Min(1)
-  private int syncTargets = 1;
-
-  /** Per-stream HTTP/2 flow-control window; at least the 65,535-byte HTTP/2 connection floor. */
-  @Min(65_535)
-  private int flowControlWindow = 256 * 1024;
-
-  /** Interval between keep-alive pings on an idle connection; set it the same on both ends. */
+  /** Interval between keep-alive pings on an idle connection. */
+  @NotNull
   private Duration keepAliveTime = Duration.ofSeconds(30);
 
-  /** How long a keep-alive ping may stay unanswered before the connection is torn down. */
+  /** How long a keep-alive ping may stay unanswered before tearing down the connection. */
+  @NotNull
   private Duration keepAliveTimeout = Duration.ofSeconds(10);
 
+  /** Refresh interval for dynamic Worker discovery resolvers. */
+  @NotNull
+  private Duration discoveryRefresh = Duration.ofSeconds(30);
+
   /**
-   * {@code grpc-netty} clamps the idle keep-alive interval up to 10 s; reject smaller settings at
-   * startup so both ends agree on the true probe period.
-   *
-   * @return {@code true} when the configured ping interval is at least 10 s
+   * Optional ordered shared bearer tokens accepted in {@value #AUTH_HEADER}; clients send the first
+   * entry while servers accept any entry for zero-downtime rotation.
    */
+  @NotNull
+  private List<String> authTokens = new ArrayList<>();
+
+  /** Optional TLS / mTLS configuration. */
+  @Valid
+  @NotNull
+  private Tls tls = new Tls();
+
+  /** Returns the configured maximum frame size in bytes. */
+  public int maxFrameBytes() {
+    long bytes = maxFrameSize != null ? maxFrameSize.toBytes() : DEFAULT_MAX_FRAME_BYTES;
+    return (int) Math.min(bytes, WireFrame.MAX_FRAME_BYTES);
+  }
+
+  /** Returns the configured keep-alive ping interval in milliseconds. */
+  public long keepAliveTimeMillis() {
+    return keepAliveTime != null ? keepAliveTime.toMillis() : 30_000L;
+  }
+
+  /** Returns the configured keep-alive acknowledgement timeout in milliseconds. */
+  public long keepAliveTimeoutMillis() {
+    return keepAliveTimeout != null ? keepAliveTimeout.toMillis() : 10_000L;
+  }
+
+  /** Returns the configured discovery refresh cadence in milliseconds. */
+  public long discoveryRefreshMillis() {
+    return discoveryRefresh != null ? discoveryRefresh.toMillis() : 30_000L;
+  }
+
+  /** Returns the first trimmed auth token, or {@code null} when none is configured. */
+  public @Nullable String primaryAuthToken() {
+    if (authTokens == null || authTokens.isEmpty()) {
+      return null;
+    }
+    String first = authTokens.get(0);
+    return first == null || first.isBlank() ? null : first.trim();
+  }
+
+  /** Returns an immutable list of trimmed non-blank auth tokens in declaration order. */
+  public List<String> normalizedAuthTokens() {
+    if (authTokens == null || authTokens.isEmpty()) {
+      return List.of();
+    }
+    List<String> normalized = new ArrayList<>(authTokens.size());
+    for (String token : authTokens) {
+      if (token != null && !token.isBlank()) {
+        normalized.add(token.trim());
+      }
+    }
+    return List.copyOf(normalized);
+  }
+
+  /** Validates that {@link #maxFrameSize} lies in {@code [1024B, WireFrame.MAX_FRAME_BYTES]}. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.transport.max-frame-size must be between 1024B and 64MB")
+  public boolean isMaxFrameSizeValid() {
+    if (maxFrameSize == null) {
+      return false;
+    }
+    long bytes = maxFrameSize.toBytes();
+    return bytes >= MIN_FRAME_BYTES && bytes <= WireFrame.MAX_FRAME_BYTES;
+  }
+
+  /** Validates that {@link #keepAliveTime} is at least 10 seconds. */
+  @JsonIgnore
   @AssertTrue(message = "zeta.transport.keep-alive-time must be >= 10s")
   public boolean isKeepAliveTimeValid() {
-    return keepAliveTime != null && keepAliveTime.toMillis() >= MIN_KEEP_ALIVE_MS;
-  }
-
-  /**
-   * {@code grpc-netty} clamps the ping timeout up to 10 ms; reject smaller settings at startup.
-   *
-   * @return {@code true} when the configured ping timeout is at least 10 ms
-   */
-  @AssertTrue(message = "zeta.transport.keep-alive-timeout must be >= 10ms")
-  public boolean isKeepAliveTimeoutValid() {
-    return keepAliveTimeout != null && keepAliveTimeout.toMillis() >= MIN_KEEP_ALIVE_TIMEOUT_MS;
-  }
-
-  /** Whether to ping while no call is active, so a half-open connection is detected. */
-  private boolean keepAliveWithoutCalls = true;
-
-  /** Workers this App connects to, each with the node id its heartbeats carry. */
-  @NotNull
-  @Valid
-  private List<Worker> workers = new ArrayList<>();
-
-  /**
-   * Where the Worker endpoints come from. The default is SRV discovery: a Kubernetes App that names
-   * its headless Service needs no endpoint list at all. A deployment with a fixed list opts into
-   * {@link Discovery#STATIC}.
-   */
-  @NotNull
-  private Discovery discovery = Discovery.DNS;
-
-  /** SRV discovery settings; read only when {@link #discovery} is {@link Discovery#DNS}. */
-  @Valid
-  private final Dns dns = new Dns();
-
-  /** The endpoint source of the App's Worker connections. */
-  public enum Discovery {
-    /** The declared {@code workers[]} list, resolved once. */
-    STATIC,
-
-    /**
-     * SRV records of a Kubernetes headless Service, refreshed on a cadence. Requires every Worker's
-     * {@code zeta.worker.node-id} to equal its StatefulSet pod name.
-     */
-    DNS,
-  }
-
-  /** SRV discovery settings. */
-  @Getter
-  @Setter
-  public static class Dns {
-
-    /**
-     * The headless Service to query, fully qualified:
-     * {@code zeta-worker.<namespace>.svc.cluster.local}.
-     */
-    @NotNull
-    private String service = "";
-
-    /** The Service port name whose SRV records are read; must match the Service's port name. */
-    @NotBlank
-    private String portName = "stream";
-
-    /** How often the SRV records are re-read; new pods appear within roughly this window. */
-    private Duration refreshInterval = Duration.ofSeconds(30);
-
-    /**
-     * A zero or negative interval asks CoreDNS for the SRV record on every scheduling pass; the
-     * discovery loop is not a retry budget and must not become one.
-     *
-     * @return {@code true} when the configured refresh interval is at least one millisecond
-     */
-    @AssertTrue(message = "zeta.transport.dns.refresh-interval must be >= 1ms")
-    public boolean isRefreshIntervalPositive() {
-      return refreshInterval != null && refreshInterval.toMillis() >= 1L;
+    if (keepAliveTime == null) {
+      return false;
+    }
+    try {
+      return keepAliveTime.toMillis() >= MIN_KEEP_ALIVE_MS;
+    } catch (ArithmeticException e) {
+      return false;
     }
   }
 
-  /** One Worker endpoint as the deployment declares it. */
+  /** Validates that {@link #keepAliveTimeout} is at least 10 milliseconds. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.transport.keep-alive-timeout must be >= 10ms")
+  public boolean isKeepAliveTimeoutValid() {
+    if (keepAliveTimeout == null) {
+      return false;
+    }
+    try {
+      return keepAliveTimeout.toMillis() >= MIN_KEEP_ALIVE_TIMEOUT_MS;
+    } catch (ArithmeticException e) {
+      return false;
+    }
+  }
+
+  /** Validates that {@link #discoveryRefresh} is at least 1 millisecond. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.transport.discovery-refresh must be >= 1ms")
+  public boolean isDiscoveryRefreshValid() {
+    if (discoveryRefresh == null) {
+      return false;
+    }
+    try {
+      return discoveryRefresh.toMillis() >= 1L;
+    } catch (ArithmeticException e) {
+      return false;
+    }
+  }
+
+  /** Validates that {@link #authTokens} is non-null and contains no {@code null} or blank entries. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.transport.auth-tokens must not be null or contain blank entries")
+  public boolean isAuthTokensValid() {
+    if (authTokens == null) {
+      return false;
+    }
+    for (String token : authTokens) {
+      if (token == null || token.isBlank()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** TLS and optional mTLS certificate paths or Spring Boot SSL bundle name for direct streams. */
   @Getter
   @Setter
-  public static class Worker {
+  public static class Tls {
 
-    /** The node id this Worker stamps on decisions and heartbeats; must match its own config. */
-    @NotBlank
-    private String nodeId = "";
+    /** Whether TLS is enabled on the transport listener and client channels. */
+    private boolean enabled = false;
 
-    /** {@code host:port} of the Worker's stream endpoint. */
-    @NotBlank
-    private String address = "";
+    /** Whether to watch direct PEM files and reload TLS credentials when contents change. */
+    private boolean reload = true;
+
+    /** Optional Spring Boot {@code SslBundles} bundle name (mutually exclusive with PEM paths). */
+    @NotNull
+    private String bundle = "";
+
+    /** Path to PEM-encoded certificate chain (required on server; optional client identity for mTLS). */
+    @NotNull
+    private String certChain = "";
+
+    /** Path to PEM-encoded private key matching {@link #certChain}. */
+    @NotNull
+    private String privateKey = "";
+
+    /** Optional path to PEM-encoded CA certificate bundle used to verify peer certificates. */
+    @NotNull
+    private String trustCert = "";
+
+    /** Validates that {@link #certChain} and {@link #privateKey} are either both blank or both set. */
+    @JsonIgnore
+    @AssertTrue(
+      message = "zeta.transport.tls.cert-chain and zeta.transport.tls.private-key must both be set or both blank"
+    )
+    public boolean isKeyPairConsistent() {
+      return StringUtils.hasText(certChain) == StringUtils.hasText(privateKey);
+    }
+
+    /** Validates that {@link #bundle} is not combined with {@link #certChain}, {@link #privateKey}, or {@link #trustCert}. */
+    @JsonIgnore
+    @AssertTrue(message = "zeta.transport.tls.bundle cannot be combined with cert-chain, private-key, or trust-cert")
+    public boolean isTlsSourceExclusive() {
+      if (!StringUtils.hasText(bundle)) {
+        return true;
+      }
+      return !StringUtils.hasText(certChain) && !StringUtils.hasText(privateKey) && !StringUtils.hasText(trustCert);
+    }
   }
 }

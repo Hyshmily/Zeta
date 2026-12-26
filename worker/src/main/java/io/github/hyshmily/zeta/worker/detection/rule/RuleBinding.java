@@ -18,37 +18,31 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import java.util.concurrent.atomic.LongAdder;
+import org.jspecify.annotations.Nullable;
 
 /**
- * A published rule paired with the counters that belong to its id.
+ * A published rule paired with its cumulative counters and optional relative-share traffic window.
  *
  * <p>A promotion captures the binding, so the report path and the cooling check read thresholds and
- * advance that rule's counters directly instead of chasing a second lookup through the published
- * rule set and the metrics maps. The resolver builds and publishes the rule set once, so an entry
- * keeps the binding that judged it.
- *
- * <p>Every total is a {@link LongAdder} read by the endpoint. The three Micrometer meters are
- * {@link io.micrometer.core.instrument.FunctionCounter}s bound to those adders, so one rule event
- * is one add: a per-step {@code Counter} would report a delta instead of a total on a step registry
- * (OTLP, Datadog, StatsD, ...) and zero forever on a meter-less one.
+ * advance that rule's counters directly without re-resolving the rule set. {@link RuleCounters} are
+ * shared across reloads of the same rule id so cumulative totals and Micrometer
+ * {@link io.micrometer.core.instrument.FunctionCounter}s remain monotonic.
  */
 @Internal
 public final class RuleBinding {
 
-  private final LongAdder promotions = new LongAdder();
-  private final LongAdder matches = new LongAdder();
-  private final LongAdder aborts = new LongAdder();
-  private final LongAdder cools = new LongAdder();
+  private final @Nullable SliceTotalWindow trafficWindow;
+  private final RuleCounters counters;
   private final HotKeyRule rule;
 
-  /**
-   * Creates a binding over one published rule. The rule is immutable, so every threshold read is a
-   * direct final-field access.
-   *
-   * @param rule the published rule; never {@code null}
-   */
   RuleBinding(HotKeyRule rule) {
+    this(rule, new RuleCounters(), null);
+  }
+
+  RuleBinding(HotKeyRule rule, RuleCounters counters, @Nullable SliceTotalWindow trafficWindow) {
     this.rule = rule;
+    this.counters = counters;
+    this.trafficWindow = trafficWindow;
   }
 
   /** @return the rule this binding was published with */
@@ -56,56 +50,95 @@ public final class RuleBinding {
     return rule;
   }
 
-  /**
-   * Registers this rule's meters under its id. Called once while the resolver builds the published
-   * rule set.
-   *
-   * @param metrics the detection meters
-   */
+  RuleCounters counters() {
+    return counters;
+  }
+
+  @Nullable
+  SliceTotalWindow trafficWindow() {
+    return trafficWindow;
+  }
+
+  /** Registers this binding's counters under {@code rule.id()}. */
   void bind(WorkerDetectionMetrics metrics) {
-    String ruleId = rule.id();
-    metrics.ruleMatches(ruleId, matches);
-    metrics.rulePromotions(ruleId, promotions);
-    metrics.ruleCools(ruleId, cools);
+    counters.bind(rule.id(), metrics);
+  }
+
+  /** @return {@code true} when this binding tracks rule-level traffic for share gating */
+  public boolean hasShare() {
+    return trafficWindow != null;
+  }
+
+  /** Records reported traffic for a share-gated rule; no-op when share mode is disabled. */
+  public void recordTraffic(long nowSlice, long count) {
+    if (trafficWindow != null) {
+      trafficWindow.record(nowSlice, count);
+    }
+  }
+
+  /** Returns total rule traffic at {@code nowSlice}, or {@code 0} when share mode is disabled. */
+  public long trafficSum(long nowSlice) {
+    return trafficWindow != null ? trafficWindow.sum(nowSlice) : 0L;
+  }
+
+  /** Returns total rule traffic at monotonic instant {@code nowMonoMs}, or {@code 0} when disabled. */
+  public long trafficSumAt(long nowMonoMs) {
+    return trafficWindow != null ? trafficWindow.sumAt(nowMonoMs) : 0L;
   }
 
   /** @return eligible-report count */
   public long matches() {
-    return matches.sum();
+    return counters.matches.sum();
   }
 
   /** @return promotion count */
   public long promotions() {
-    return promotions.sum();
+    return counters.promotions.sum();
   }
 
   /** @return aborted-promotion count */
   public long aborts() {
-    return aborts.sum();
+    return counters.aborts.sum();
   }
 
   /** @return cool-out count */
   public long cools() {
-    return cools.sum();
+    return counters.cools.sum();
   }
 
   /** Records one resolved key against the rule. */
   public void recordMatch() {
-    matches.increment();
+    counters.matches.increment();
   }
 
   /** Records one promotion against the rule. */
   public void recordPromotion() {
-    promotions.increment();
+    counters.promotions.increment();
   }
 
   /** Records one promotion whose HOT decision never reached the wire. */
   public void recordAbort() {
-    aborts.increment();
+    counters.aborts.increment();
   }
 
   /** Records one cool-down against the rule. */
   public void recordCool() {
-    cools.increment();
+    counters.cools.increment();
+  }
+
+  /** Shared per-rule-id cumulative adders retained across reloads. */
+  static final class RuleCounters {
+
+    final LongAdder promotions = new LongAdder();
+    final LongAdder matches = new LongAdder();
+    final LongAdder aborts = new LongAdder();
+    final LongAdder cools = new LongAdder();
+
+    void bind(String ruleId, WorkerDetectionMetrics metrics) {
+      metrics.ruleMatches(ruleId, matches);
+      metrics.rulePromotions(ruleId, promotions);
+      metrics.ruleCools(ruleId, cools);
+      metrics.ruleAborts(ruleId, aborts);
+    }
   }
 }

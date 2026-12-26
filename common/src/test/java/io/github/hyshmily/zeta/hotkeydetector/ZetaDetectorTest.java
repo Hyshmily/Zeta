@@ -22,6 +22,7 @@ import static org.mockito.Mockito.*;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.AddResult;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.HashMap;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,6 +34,7 @@ import org.junit.jupiter.api.Test;
  * every query goes to the {@code TopK} bean directly, so this class must never
  * be one itself.
  */
+@ZetaUnitTest
 class ZetaDetectorTest {
 
   private HeavyKeeper heavyKeeper;

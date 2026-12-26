@@ -42,16 +42,33 @@ and an App instance keeps its own L1, so any instance may need any Worker's deci
 between Workers would be a hand-built broker: membership, forwarding and loop prevention. The cost is
 one TCP connection per pair, which gRPC multiplexing makes cheap. Owner: `GrpcAppLinks`.
 
-**Discovery enumerates endpoints; it never load-balances them.** The App's Worker endpoints come
-from a `WorkerDiscovery` — the declared `workers[]` list, or the SRV records of a Kubernetes
-headless Service refreshed on a cadence — and every resolved endpoint still gets its own channel,
+**Discovery enumerates endpoints; each connection learns its Worker's node id from the greeting.**
+The App's Worker endpoints come from the public, zero-dependency `WorkerDiscovery` SPI
+(`io.github.hyshmily.zeta.transport.WorkerDiscovery` and `WorkerEndpoint(String host, int port)`):
+`resolve()`, `default boolean isDynamic()` (`false` for `FixedWorkerDiscovery` to skip polling;
+`true` for `DnsWorkerDiscovery`), and `default AutoCloseable subscribe(Runnable onChange)` for push
+triggers (such as EndpointSlice, Nacos, or Consul watches). `GrpcAppLinks` subscribes to
+`subscribe(Runnable)`, coalesces push triggers onto its scheduler, and unsubscribes cleanly on
+`close()`. Built-in discovery is selected from `zeta.workers` (static `host:port` entries or a
+single `dns://` URI), while registering a `@Bean WorkerDiscovery` automatically activates cluster
+planes and gRPC transport via `ConfigurationPhase.REGISTER_BEAN` without requiring `zeta.workers` or
+`zeta.cluster.enabled=true` (`zeta.cluster.enabled=false` and `zeta.worker.enabled=true` still
+disable it). Dynamic resolvers poll on `zeta.transport.discovery-refresh` (default `30s`, `>= 1ms`).
+Every resolved endpoint still gets its own channel,
 because a report must land on the Worker that owns the key and a decision comes back from that same
 Worker. A `dns:///` channel with round-robin would treat StatefulSet pods as interchangeable and
 split one key's counts across windows, and a single load-balanced downlink would receive only one
-Worker's decisions. The SRV target's first label is the node id, so discovery needs no API server
-access and no registry — but it requires `zeta.worker.node-id` to equal the pod name, which is why
-the Worker ships as a StatefulSet. An empty or failed resolution keeps every live stream: a DNS blip
-must not close half the topology. Owner: `WorkerDiscovery`, `DnsWorkerDiscovery`, `GrpcAppLinks`.
+Worker's decisions. The greeting heartbeat the Worker queues before a session becomes reachable
+carries its authoritative node id; the links bind that connection to the id before forwarding the
+frame to the health view, so the routing map and the ring learn a Worker from the same frame. A
+connection reporting a new id rebinds and evicts its old id from health; a second connection
+claiming an id already bound to another transport is refused with one WARN. The failure this closes:
+the previous shape made callers type each Worker's node id into `workers[].node-id` (and required
+SRV target labels to equal `zeta.worker.node-id`); a one-character mismatch connected, exchanged
+heartbeats and ran the ring, yet `GrpcReportSink.publish` looked up an id absent from `byNodeId`
+and returned null — every report silently lost. An empty or failed resolution keeps every live
+stream: a DNS blip must not close half the topology. Owner: `WorkerDiscovery`, `WorkerEndpoint`,
+`FixedWorkerDiscovery`, `DnsWorkerDiscovery`, `GrpcAppLinks`, `ZetaGrpcTransportAutoConfiguration`.
 
 **Cache-sync is sent to a small rotating Worker window, not every Worker.** In a full mesh every App
 instance holds a session on every Worker, so one Worker's relay already reaches every peer. Crossing
@@ -59,7 +76,7 @@ all W Workers delivered the same frame W times to every App and multiplied parsi
 by W; the default is one target with failover on a refused stream. A partial topology — a peer
 connected only to a Worker this instance cannot reach — is the reason `sync-targets` can be raised.
 Delivery stays best-effort: a peer that missed the frame converges through its hard TTL, and a
-duplicate is harmless under the per-key version guard. Owner: `GrpcSyncSink`, `CacheSyncListener`.
+duplicate is harmless under the per-key version guard. Owner: `GrpcSyncSink`, `SyncReceiver`.
 
 **The sync sink rotates over a published array, not the live map view.** `GrpcAppLinks` republishes a
 `GrpcTransport[]` after every refresh that changed the connection map, and one send walks that array
@@ -73,24 +90,29 @@ the frame. The array also removes a per-send iterator and a linear skip of `star
 `GrpcAppLinks`, `GrpcSyncSink`.
 
 **Every downlink tag has exactly one dispatcher arm.** The downlink switch is the complete routing
-table: `TAG_DECISION` and `TAG_HOT_SNAPSHOT` to the `WorkerListener` (a live decision and the connection-time snapshot of the same lease table), `TAG_SYNC` to the `CacheSyncListener`, `TAG_HEARTBEAT` to the health view and ring. A tag without an arm is not ignored traffic — it is a
-silently dropped plane. The `sync` arm is what makes cross-instance REFRESH/INVALIDATE reach the
-receiver; without it every sync frame fell into the default debug line while the sender's `send`
-still reported success, so the instances diverged until their hard TTL. Owner:
-`GrpcAppTransportConfiguration.DownlinkDispatcher`.
+table: `TAG_DECISION` and `TAG_HOT_SNAPSHOT` to the `WorkerListener` (a live decision and the
+connection-time snapshot of the same lease table), `TAG_SYNC` to the `SyncReceiver`, and
+`TAG_HEARTBEAT` to the health view and ring. `TAG_BATCH` is not a plane arm: `GrpcAppLinks.onFrame`
+unwraps it with `WireCodec.decodeFrameBatch` and routes each validated inner frame back through
+the same switch (and its link-state binding rules), so batches never enter the dispatcher as a
+fourth message kind. A tag without an arm is not ignored traffic — it is a silently dropped plane.
+The `sync` arm is what makes cross-instance REFRESH/INVALIDATE reach the receiver; without it every
+sync frame fell into the default debug line while the sender's `send` still reported success, so
+the instances diverged until their hard TTL. Owner:
+`ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher`, `GrpcAppLinks`.
 
-**The downlink planes are resolved and the links opened from a lifecycle callback.** `ZetaAutoConfiguration.warmRegistryFinalizer`
-freezes the key-policy registry and attaches the renewal scheduler in
+**The downlink planes are resolved and the links opened from a lifecycle callback.** `ZetaAutoConfiguration.zetaPolicyFinalizer`
+freezes the key-policy store and attaches the renewal scheduler in
 `afterSingletonsInstantiated`, and those callbacks run in bean-definition order. This configuration is
 ordered _before_ the cluster planes so the sinks it publishes gate them with `@ConditionalOnBean`,
 which put the link start ahead of the freeze: the first HOT or REFRESH frame of a freshly started App
-reached a registry that was not frozen and a keep-warm scheduler that was not attached yet, and both
+reached a store that was not frozen and a keep-warm scheduler that was not attached yet, and both
 silently skipped their work — a warm-up that never happened, with nothing in the log. Starting the
 links from `SmartLifecycle` puts the same two steps (resolve the dispatcher, open the streams) after
 every initializing-singleton callback by construction, and still before the first frame: nothing is
 subscribed until `start()`. Stopping only refuses new downlink callbacks and leaves the outbound channels open, because the Web server is still draining and those requests still broadcast sync frames; the links themselves close from the bean's `destroyMethod`, after the reporter, the broadcast buffer and the send executor have stopped — dependents are destroyed before the bean they depend on.
-Owner: `GrpcAppTransportConfiguration.grpcLinksBootstrap`,
-`ZetaAutoConfiguration.warmRegistryFinalizer`.
+Owner: `ZetaGrpcTransportAutoConfiguration.grpcLinksBootstrap`,
+`ZetaAutoConfiguration.zetaPolicyFinalizer`.
 
 **A session replaces the report fence.** A reconnect rebuilds both directions, and the outbound
 report buffer dies with the connection, so a pre-restart window cannot be replayed into the new
@@ -111,9 +133,30 @@ tenant and the instance id — together the session key — and nothing else, be
 neither side reads is a second contract nobody checks. The uplink names the same two values in its
 call metadata rather than in a message, because it has no session to name and its gate has to run
 before the first frame is granted (see [Discovery, reconnects and wire bounds](#discovery-reconnects-and-wire-bounds)). The
-gRPC service name carries a `v6` segment, so a mixed-version peer fails with `UNIMPLEMENTED` instead
+gRPC service name carries a `v8` segment, so a mixed-version peer fails with `UNIMPLEMENTED` instead
 of feeding its frames to a decoder that reads a different layout, or to an endpoint that expects the
-uplink handshake. Owner: `WireFrame`, `WireCodec`, `TransportMethods`, `SessionRegistry`.
+uplink handshake. The segmentation is deliberate: v8 added `TAG_BATCH` on the downlink, and an old
+App that does not know tag 6 would silently drop a batched burst instead of reconnecting, so the
+service name moved with the batch feature. Owner: `WireFrame`, `WireCodec`, `TransportMethods`,
+`SessionRegistry`.
+
+**A batch is a fully validated frame, never nested and never half-decoded.** `TAG_BATCH = 6`
+wraps up to `MAX_BATCH_FRAMES = 128` non-batch frames with layout
+`[TAG_BATCH][count:varint]([len:varint][frameBytes])*count`. `WireCodec.decodeFrameBatch`
+validates the whole bundle before invoking its consumer for any inner frame: tag, count bounds,
+each entry's positive length and bounds, the non-nesting rule (`TAG_BATCH` inside `TAG_BATCH` is
+refused), and exact payload consumption (no trailing bytes). A malformed bundle therefore yields
+no partial delivery. `frame-batch.hex` is the golden vector for the encoding. Owner: `WireFrame`,
+`WireCodec`.
+
+**Measured layout (`WireFrame`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding |
+| ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | --------------------- |
+| `-XX:+UseCompressedOops` (ref 4 B) |                16 |         12 |                 0 |                0 | `bytes@12(4)`         |
+| `-XX:-UseCompressedOops` (ref 8 B) |                24 |         12 |      4 (`12..16`) |                0 | `bytes@16(8)`         |
+
+Compressed oops fits the single `byte[]` reference in the 4 B header hole (16 B, zero waste); uncompressed oops adds a 4 B alignment gap at `12..16` for a 24 B wrapper.
 
 **A slow session drops, never blocks, and control outranks sync.** Each session owns two outbound
 queues: control (decisions and heartbeats) bounded by frame count, and sync bounded by frame count
@@ -169,14 +212,40 @@ healthy connection that received no decision. Closing a displaced session also r
 `registryLock`: its gRPC cancel callback re-enters the registry, and a callback under the index lock
 is a lock-order inversion against the open that holds it while publishing. Owner: `SessionRegistry`.
 
-**The fan-out walks a published array.** `broadcast` is the Worker's hottest path, and it iterates
-`Session[]`, republished under `registryLock` only when a session opens or closes: no view object,
-no iterator, no empty bin and no allocation per frame, and `size()` reads the same array length
-instead of a second counter that could drift from the index. A `ConcurrentHashMap` view cost an
-iterator per frame and could not be swept safely at shutdown — a bin whose head was still a
+**The fan-out walks a published array per shard.** `broadcast` is the Worker's hottest path.
+In the inline registry it iterates one `Session[]`; in sharded mode each `FanoutShard` publishes
+its own `Session[]` under `registryLock` only when a session opens or closes, and the shard's
+single drainer walks that array. Neither path allocates a view object, iterator or empty bin per
+frame, and `size()` reads the cached counter instead of walking shards. A `ConcurrentHashMap` view
+cost an iterator per frame and could not be swept safely at shutdown — a bin whose head was still a
 `compute` reservation was skipped, which is why `open` had to complete such a session itself. The
 array removes both: the index is only ever read as a snapshot, and the close path swaps in a shorter
-one. Owner: `SessionRegistry`.
+one. Owner: `SessionRegistry`, `SessionRegistry.FanoutShard`.
+
+**Sharded asynchronous fan-out bounds a stalled shard, not the whole broadcast.** `SessionRegistry`
+keeps a no-arg constructor over the flat index for deterministic unit tests, and adds a sharded
+mode used by `GrpcWorkerServer`: sessions hash by `Hashes.mix64(instanceId)` into a power-of-two
+shard count (`2^k`, capped at 16 and scaled from available processors). Every shard owns an
+independent bounded control queue (`SHARD_CONTROL_CAPACITY = 4096` frames), sync queue
+(`SHARD_SYNC_CAPACITY = 4096`, `SHARD_SYNC_BYTE_CAPACITY = 16 MiB`) and a single drainer token.
+A burst of consecutive broadcast frames is encoded once per shard into one shared `TAG_BATCH`
+frame (at most `FANOUT_BATCH_FRAMES = 32` inner frames and `maxBatchBytes`, capped at 64 KiB by
+`GrpcWorkerServer`), while a low-QPS single frame keeps its original encoding with no batch
+wrapper. Targeted sends, excluded-instance sends and already-batched frames are not nested into a
+new bundle. A sync batch still passes through `Session.offer(frame, true)` so `syncPending` keeps
+enforcing the per-session byte budget. `SessionRegistry.drainPending(timeoutMs)` waits for shard
+queues to drain, which `GrpcWorkerServer.close()` calls (1000 ms budget) before completing
+downlink streams, so COOL decisions queued just before shutdown still reach connected peers; the
+redundant `Session.drain` branch was removed. Owner: `SessionRegistry`, `SessionRegistry.FanoutShard`,
+`GrpcWorkerServer`.
+
+**Fan-out and App pools are sized for concurrent drains.** `GrpcWorkerServer.DRAIN_THREADS_MAX`
+rose from 4 to 16 and the Worker owns a dedicated `zeta-grpc-fanout` pool (shut down in `close()`
+after the bounded drain). `ZetaGrpcTransportAutoConfiguration` raises the `zeta-grpc-app` pool
+ceiling from 4 to 8. `TransportProperties` corrects its `max-frame-size` validation message to the
+`64MB` codec ceiling, and `GrpcTransport.send` drops a duplicate `isReady()` check before its lock.
+Owner: `GrpcWorkerServer`, `ZetaGrpcTransportAutoConfiguration`, `TransportProperties`,
+`GrpcTransport`.
 
 **The fan-out takes no tenant argument.** Both directions refuse a foreign tenant at the handshake —
 the uplink in its metadata, the downlink in `Hello` — and the endpoint serves exactly one, so a
@@ -221,7 +290,20 @@ exactly-sized frame is encoded without a growth or final full-frame copy; `toByt
 for callers that need a detached copy. Each varint write reserves only the width its value encodes
 to rather than the five- or ten-byte maximum, so a frame whose trailing count or key is short still
 reaches `takeBytes()` at the exact capacity instead of growing the buffer, copying the prefix and
-then trimming-copying the frame a second time. Owner: `WireCodec`, `ByteWriter`.
+then trimming-copying the frame a second time. The ASCII single-pass fast path in `ByteWriter`
+covers keys shorter than `16384 - lengthBias` characters (previously under 128), writing the bytes
+directly from the `String` into the destination buffer with a one- or two-byte length varint, so a
+long ASCII key no longer pays a full `utf8Length` scan before encoding. Owner: `WireCodec`,
+`ByteWriter`.
+
+**The Worker relays a sync frame without decoding routing fields into strings.** `GrpcWorkerServer`'s
+`TAG_SYNC` handler checks the tenant with `WireCodec.matchesSyncTenant(frame, expectedTenantField)`,
+comparing the pre-encoded tenant bytes directly against the wire header, and resolves the origin
+with `WireCodec.syncOriginInstance(...)`: an ASCII `PEER_INSTANCE_ID` from the call metadata is
+matched byte-for-byte without allocation, falling back to a decoder only for a non-ASCII id or a
+mismatch. The frame is then broadcast unchanged. The previous shape decoded the app name and origin
+strings on every relayed sync frame, which allocated two objects per frame on the Worker's hottest
+forwarding path. Owner: `WorkerAutoConfiguration`, `WireCodec`.
 
 **start() is idempotent, and a failed bind leaves nothing behind.** A second `start()` on the same
 endpoint overwrote `server` and leaked the first server with both of its pools; a bind that threw
@@ -300,7 +382,8 @@ single-threaded, so only one diff is applied at a time either way. Owner: `GrpcA
 `DnsWorkerDiscovery`.
 
 **A retired transport is registered under the lock that detaches it.** `refresh()` removes a
-transport from `byNodeId` and adds it to `retiring` inside one `refreshLock` section, and only then
+connection's transport from the routing map and adds it to `retiring` inside one `refreshLock`
+section, and only then
 closes it outside the lock. Registering after the unlock left a window in which the transport was in
 neither collection, so a `close()` that landed there closed the executor and returned while the
 retired channel was still running callbacks — one leaked channel per scale-in, with no thread left
@@ -320,13 +403,13 @@ manual `refresh()` from another thread shares no state with the scheduler, and d
 half the interval is reached so an extremely large configured interval cannot overflow the delay
 negative and turn the schedule into a zero-delay loop. Owner: `GrpcAppLinks.refreshLoop`.
 
-**The endpoint map is the alignment marker, so it moves with the transport.** `endpoints` records
-which address a node's stream was opened to, and `current.equals(endpoint)` is what tells a refresh
-there is nothing to do. A replacement detached the old transport from `byNodeId` but left its address
-in `endpoints`; when the new `connect` threw, the next refresh compared the discovery against that
-stale entry, found them equal and skipped the node — no stream existed, and none was ever rebuilt, so
-that Worker's share of the keys silently stopped receiving decisions. Removing the address in the
-same branch as the transport keeps the two maps keyed the same. Owner: `GrpcAppLinks`.
+**The connection map is keyed by the dialed endpoint, and a failed connect removes it in the same
+branch.** `connections` records each endpoint's open link; `refresh()` opens only endpoints absent
+from it, and a `connect` throw removes the entry before the lock releases so the next refresh
+retries instead of treating the endpoint as aligned. A connection's bound node id lives in a
+separate map written only by the greeting bind, so detaching the endpoint drops both the routing
+entry and the health record; the published snapshot is rebuilt whenever the connection set changed.
+Owner: `GrpcAppLinks`.
 
 **An oversize uplink frame is refused by the sender, not by the peer.** Reports, sync and every other
 plane share one long-lived uplink, and a batch over the peer's `max-inbound-message-bytes` makes the
@@ -438,18 +521,24 @@ exists to close — so a rolling deployment that omitted the header fed another 
 this Worker's detection. `zeta.app-name` is mandatory for a cluster; an instance that declares
 none still disables its own gate. Owner: `AppIsolationFilter`.
 
-**The Worker's stream endpoint starts last and stops in two phases.** `grpcServerLifecycle` is a
-`SmartLifecycle` at `Integer.MAX_VALUE - 5`, above `CoolingScheduler` (-10) and
-`DecisionDispatcher` (-20): every producer and consumer is running before the port binds and any
-frame can be dispatched. On shutdown, `grpcServerLifecycle.stop()` runs first and calls only
-`server.stopAccepting()`, stopping new uplinks while keeping live downlinks open so
-`CoolingScheduler` and `DecisionDispatcher` can finish draining queued COOL/HOT decisions; the
-`GrpcWorkerServer` bean `destroyMethod` (`close()`) then closes the live sessions and server last.
-The server assigns its call executor before publishing the started server, guards `start`/`close`
-with one lock and an idempotent flag, and restores an interrupt only after both waits. The failure
-this closes: binding before the funnel existed could drop early frames, tearing down downlinks
-before the funnel drained would drop in-flight COOLs, and a `close()` reached twice could shut the
-executor down under a live server. Owner: `WorkerAutoConfiguration`, `GrpcWorkerServer`.
+**The Worker's stream endpoint starts last and stops behind a readiness drain phase.**
+`WorkerGracefulShutdown` (`SmartLifecycle` at `Integer.MAX_VALUE`) stops first, publishing
+`ReadinessState.REFUSING_TRAFFIC` via `AvailabilityChangeEvent` and waiting
+`zeta.worker.shutdown-drain-delay` (default `0s`; `3s` with `preStop: sleep 5` in
+`worker/kubernetes.yaml`). Shutdown then proceeds `WorkerScheduling` (`MAX_VALUE - 2`) →
+`grpcServerLifecycle` (`MAX_VALUE - 5`) → `CoolingScheduler` (`MAX_VALUE - 10`) →
+`DecisionDispatcher` (`MAX_VALUE - 20`) → `WorkerConfigReloader` (`MAX_VALUE - 30`).
+On shutdown, `grpcServerLifecycle.stop()` calls only `server.stopAccepting()`, stopping new uplinks
+while keeping live downlinks open so `CoolingScheduler` and `DecisionDispatcher` can finish draining
+queued COOL/HOT decisions; the `GrpcWorkerServer` bean `destroyMethod` (`close()`) then closes the
+live sessions and server last. The server assigns its call executor before publishing the started
+server, guards `start`/`close` with one lock and an idempotent flag, and restores an interrupt only
+after both waits. The failure this closes: dropped handshakes and failed mid-flight RPCs during the
+CoreDNS / EndpointSlice removal window when a terminating pod closed its gRPC listener before load
+balancers stopped routing to it, plus binding before the funnel existed (dropping early frames),
+tearing down downlinks before the funnel drained (dropping in-flight COOLs), and double-`close()`
+shutting down the executor under a live server. Owner: `WorkerGracefulShutdown`,
+`WorkerAutoConfiguration`, `GrpcWorkerServer`.
 
 **A session completes its stream outside its own monitor.** `Session.finishClose` runs
 `observer.onCompleted()` and the deregistration hook after the session lock is released, and
@@ -512,22 +601,25 @@ path (the start node is alive) allocates nothing; a walk that starts on a dead n
 `long[]` bitmap indexed by physical node, so each distinct node is probed at most once regardless
 of cluster size. Owner: `ConsistentHashRing`, `ClusterHealth`, `DefaultKeyReporter`.
 
-**Inspection reconciles before listing when a health view is wired.** `/actuator/hotkeyring` calls
+**Unified `/actuator/zeta` reconciles before listing when a health view is wired.** `/actuator/zeta?key=` calls
 `rebuildIfPossible` on every read when the endpoint has a health view. The reporter tide is the
 routing rebuild, but an operator asking for topology must not see a Worker that died since the last
 flush; the endpoint is the observability path and owns the refresh that makes its answer current.
 Without a wired view it reports the current published snapshot without rebuilding: an empty
-liveness set would empty a ring the endpoint does not own. Owner: `RingEndpoint`.
+liveness set would empty a ring the endpoint does not own. Owner: `ZetaEndpoint`.
 
 **One freshness judgment.** The ring, the health gate and Decision Validity all use
 `!stale && heartbeat < effectiveTimeout` — the configured static window (default 10 s), or the
 per-Worker adaptive estimate once warmed up. Using different judgments would create windows where
 reports route to a new owner while L1 still trusts the old one.
 
-**Graceful degradation triggers only on a failed health gate.** Cluster leases, cluster-gated
-prewarm, and cluster-only `KeepWarm` pause while local TopK-driven `KeepWarm` continues, and the
-reporter keeps accepting counts while its bounded queue applies backpressure. Recovery is automatic
-on the next valid heartbeat and lease. Owner: `ConsistentHashRing`, `HealthView`.
+**Graceful degradation is per Worker incarnation.** Cluster leases authorize actions only while
+their Worker incarnation is current (`HealthView.isCurrentIncarnation(workerId, epoch)`): a dead or
+restarted Worker's leases stop authorizing prewarm and cluster-only `KeepWarm` while local
+TopK-driven `KeepWarm` continues, and the reporter keeps accepting counts while its bounded queue
+applies backpressure. Recovery is automatic on the next valid heartbeat and lease. `isClusterHealthy()`
+is an operational health indicator (`zeta.cluster.healthy` / `cluster.health`), not the lease guard.
+Owner: `ConsistentHashRing`, `HealthView`, `HeatDirectory`.
 
 ## Heartbeat and health
 
@@ -597,6 +689,22 @@ receives now arrives the moment its downlink opens, so a newly scaled or reconne
 Worker's incarnation without waiting for the next ping. Owner: `ClusterHealth`,
 `WorkerHeartbeatProducer`, `GrpcWorkerServer.onSessionOpened`.
 
+**A steady-state heartbeat is decoded once and stays off the refresh lock.** `GrpcAppLinks.onFrame`
+decodes a `TAG_HEARTBEAT` once and passes the decoded `WorkerHeartbeatMessage` to the pre-decoded
+downlink consumer (`ZetaGrpcTransportAutoConfiguration.acceptHeartbeat`), instead of handing the
+frame to the dispatcher to decode a second time. When the link is already `BOUND` to the same
+`workerId`, the heartbeat takes a lock-free field comparison and skips `bind()` and the `refreshLock`
+path entirely; only a new id takes the rebind lock. The previous steady path decoded twice and
+acquired the refresh lock on every heartbeat. Owner: `GrpcAppLinks.onFrame`, `GrpcAppLinks.bind`,
+`ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher.acceptHeartbeat`.
+
+**The alive-Worker gauge counts records without a set.** `HealthView.aliveWorkerCount()` defaults to
+`getAliveWorkerIds().size()`, while `ClusterHealth` overrides it to walk its health records once and
+count live entries under one clock sample. `ZetaMicrometerAutoConfiguration` binds
+`zeta.cluster.workers.alive` to `aliveWorkerCount()`, so scraping the gauge no longer allocates a
+`HashSet` of Worker ids per scrape. Owner: `HealthView.aliveWorkerCount`, `ClusterHealth.aliveWorkerCount`,
+`ZetaMicrometerAutoConfiguration`.
+
 **A heartbeat is tenant-scoped at the sender and checked at the receiver.** Under the removed shared
 broker the topic exchange and the `heartbeat.*` binding were global, so every App received every
 Worker's heartbeat and put a foreign Worker into its ring. The stream scopes it structurally: the
@@ -604,32 +712,31 @@ Worker's shared frame channel (`WorkerAutoConfiguration.GrpcWorkerTransportConfi
 broadcasts a heartbeat frame only to the sessions registered under one `app-name`, and a session is
 registered by the `Hello` handshake. The frame still carries the sender's `zeta.app-name` alongside
 the epoch, so a record names its tenant; the heartbeat arm
-(`GrpcAppTransportConfiguration.DownlinkDispatcher`) records it for the health view and the ring. The
+(`ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher`) records it for the health view and the ring. The
 Worker's tenant is validated non-blank at startup (`zeta.app-name`), so every heartbeat it sends
 names one; the frame field stays nullable because the decoder must still accept a peer that declares
 none. Owner: `WorkerHeartbeatProducer`,
-`GrpcAppTransportConfiguration`.
+`ZetaGrpcTransportAutoConfiguration`.
 
 **Health is one third of observed Workers.** Healthy when at least `ceil(observedWorkers/3)`
 are alive, floored at 1. `observedWorkers` is every Worker id ever seen in a heartbeat record:
 records are added on the first heartbeat and replaced on a newer epoch. `HealthView.removeRecord`
 exists for an external caller that has confirmed a Worker dead, but no production path calls it, so
 the denominator never shrinks on its own and a transient blip cannot collapse the threshold.
-`zeta.local.heartbeat.min-alive-workers` overrides it with an absolute count. A single surviving
+`zeta.cluster.min-alive-workers` overrides it with an absolute count. A single surviving
 Worker is deliberately healthy: report traffic is compressed and batched, so one Worker can serve
 the cluster, and degrading on every partial failure would be worse. The override is folded into
 the one `ClusterHealth` factory behind the shared bean, and every consumer injects that bean
 rather than building a private view: a locally built view would miss heartbeat updates and
 silently disagree with the rest of the process. Owner:
-`ZetaFacadeAutoConfiguration.clusterHealthView`.
+`ZetaRuntimeAutoConfiguration.zetaClusterHealthView`.
 
 **A non-positive heartbeat window is a configuration error, not an always-dead cluster.**
 `ClusterHealth` rejects `heartbeatTimeoutMs <= 0` and a negative health-cache TTL at construction:
 a zero window makes `now - lastHeartbeat < timeout` false for every record, so every Worker is
 declared dead the instant it arrives and the cluster silently degrades forever. The endpoint has no
 synthetic zero-timeout view: without a wired health view it reports the current ring snapshot and
-does not rebuild it, so an empty liveness set can never empty a live ring. Owner: `ClusterHealth`,
-`RingEndpoint`.
+does not rebuild it, so an empty liveness set can never empty a live ring. Owner: `ClusterHealth`, `ZetaEndpoint`.
 
 **The heartbeat fast path allocates, logs and invalidates nothing.** A same-epoch heartbeat
 mutates the existing record in place, so no record or cache entry is created, and the
@@ -698,7 +805,7 @@ auto-configuration exclude filter keeps component scanning from registering it. 
 `WorkerAutoConfiguration`, `WorkerApplication`.
 
 **The Worker's identity is explicit, not ambient.** `zeta.worker.node-id` is resolved before
-`INSTANCE_ID` and the auto-generated fallback — a Worker deliberately reads no `zeta.local.*`
+`INSTANCE_ID` and the auto-generated fallback — a Worker deliberately reads no `zeta.cluster.*`
 identity — and it names both the Worker's session identity on the stream and the default epoch
 file. Relying on `INSTANCE_ID` alone left the Worker with a random id whenever the deployment did
 not inject it: every restart changed the epoch-file name (so the persisted epoch was lost and Apps
@@ -740,7 +847,7 @@ therefore its ring — counted a Worker that serves none of its keys, so a clust
 Worker looked healthy while keys routed to the other. The two gates disagreed before: the frame
 gate rejected an unlabelled sender while the heartbeat arm accepted it, so one unlabelled Worker
 entered the ring and had every decision and sync frame it sent discarded. Owner:
-`GrpcAppTransportConfiguration.DownlinkDispatcher`, `AppIsolationFilter`.
+`ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher`, `AppIsolationFilter`.
 
 ## Reporting
 
@@ -757,12 +864,12 @@ post-routing `epochOf`. A Worker restart therefore drops the whole batch at the 
 incarnation check instead of re-basing pre-restart counts onto the new epoch. The epoch read is
 fused with the liveness check in `HealthView.aliveEpochOf(workerId, now)` (overridden in
 `ClusterHealth` with a single `records.get(workerId)` lookup, halving per-flush map probes and
-closing the TOCTOU window between `epochOf` and `isCurrentIncarnation`): a Worker that restarted
-into its cold-start window or went stale between the alive-set snapshot and the epoch read returns
-`UNKNOWN_EPOCH` and is omitted, so pre-restart counts are not stamped with an incarnation that is
-not ready to serve. When every alive Worker is still in that cold-start window the map is empty,
-and the flush is censored exactly like a no-alive-Worker cycle: it is dropped (and counted in the
-dead-Worker ledger) instead of routing each key through a predicate that can never match. Routing
+closing the TOCTOU window between `epochOf` and `isCurrentIncarnation`): a Worker that is absent or
+went stale between the alive-set snapshot and the epoch read returns `UNKNOWN_EPOCH` and is
+omitted, so pre-restart counts are not stamped with an incarnation that cannot serve them. When no
+alive Worker has a captured epoch the map is empty, and the flush is censored exactly like a
+no-alive-Worker cycle: it is dropped (and counted in the dead-Worker ledger) instead of routing
+each key through a predicate that can never match. Routing
 then uses the captured epoch map as its liveness predicate: a concurrent ring rebuild may expose a
 new owner without a captured epoch, and the key walks past it to a captured node instead of being
 dropped as unroutable. Owner: `DefaultKeyReporter`, `HealthView`, `ClusterHealth`.
@@ -789,17 +896,15 @@ during the offer is a shutdown signal, but the batch is still lost, so `enqueue`
 ledger before returning. The key-level counters
 (unroutable, no alive Worker, queue-refused) are exposed as `RoutingStats` instead of living only
 in log lines. A publisher call that throws is added to `DispatcherStats.publishFailed` and exposed
-as `reportPublishFailedCount` / `zeta.reporter.publish.failed.total`: before that, a transport outage
+as `report.publishFailed` / `zeta.reporter.publish.failed`: before that, a transport outage
 only produced a WARN per batch while the queue still had room, so the stall was invisible to every
 counter until the queue overflowed. Owner: `DefaultKeyReporter.enqueueShards`,
 `DefaultKeyReporter.consumeLoop`, `KeyReporter.DispatcherStats`, `KeyReporter.RoutingStats`.
 
-**The feed loop scores the unrounded projection.** Rounding the projected batch before the
-target ratio loses the whole signal for a small target: 4.6 keys against a target of 5 becomes 5,
-scores exactly `10000 bp`, and the loop stops moving. `scoreBp` therefore consumes the raw
-`rate × interval` double, while the published `batchSize` remains a rounded display value (zero
-for a completely idle window, not a floored one). The floor was also why a target of one could
-never back off: every idle window looked on-target. Owner: `ReportFeedLoop.onFlushCompleted`.
+**Empty snapshots still reflect real zero-traffic windows.** `WaveCounter` delivers empty
+windows (only `destroy` suppresses a final empty batch) so downstream listeners and empty-tide
+backoffs observe idle periods rather than stalling on stale non-empty samples. Owner:
+`WaveCounter`, `AccessCounter`.
 
 **The bounded queue is the only producer backpressure.** Reports are aggregated by `AccessCounter`
 and published in batches through a bounded dispatch queue; a consumer hands each batch to a
@@ -808,8 +913,8 @@ rather than a blocked consumer; the queue bound remains the producer's only back
 queue's default (1024 batches) covers one 5 s staleness window at ~200 batches/s, and a batch
 older than 5 s is discarded on dequeue: the backlog is bounded in count and in age together, and a
 transient stall is absorbed rather than shed. A full queue blocks the offering thread for at most
-`queue-offer-timeout-ms` **for the whole flush**, not once per routed Worker, and then drops every
-remaining shard. The previous shape paid the timeout per target: on an N-worker ring one tide could
+`queue-offer-timeout-ms` **for the whole flush**, not once per routed Worker, and then switches to
+non-blocking `offer` for the remaining shards, dropping only those whose offer still fails. The previous shape paid the timeout per target: on an N-worker ring one tide could
 block for N × 100 ms and delay the local sketch merge behind it, letting the cold table fill and
 drop new keys. The detector merge now runs before the reporter leg for the same reason — a remote
 stall must not become a local-detection stall. A zero timeout is a **mode**, not a spent budget:
@@ -848,39 +953,55 @@ key's measured rate down by the drop ratio. That is accepted because the queue a
 transient case, and a permanent stall would lose the reports anyway. Nothing retries a dropped
 batch, and no publisher confirm is requested. Owner: `DefaultKeyReporter`.
 
-**Flush cadence is tuned by a feed loop in rate space.** The reporter's base interval is a
-`damon_feed_loop_next_input` port, but its plant input and its observable are different units: the
-input is the flush interval, the observable the arrival rate `batch / measured window`. The loop
-projects that rate onto its own input and scores the projection against
-`report-interval-target-batch` in basis points (`10000` = on target). Scoring the raw batch instead
-makes `shadow` wind up — a shadow loop never applies its input, so every window is measured at the
-configured interval while the loop believes the cadence is its own, and the integral diverges. In
-`on` the measured window _is_ the input, so the projection collapses back to the observed batch:
-one law, both modes. The rate is a first-order low-pass in wall-clock time (`τ = 250 ms`,
-`α = 1 − e^(−Δt/τ)`), weighted by the time since the last accepted sample, so a short window earns
-proportionally less weight and a long gap ages the old estimate out instead of averaging across
-scales. An empty tide _is_ sampled, at rate zero: the flush happened and nothing arrived. Only
-cycles censored by the delivery path (no alive Worker) are withheld.
+**Flush cadence uses a fixed `zeta.report.interval` base with `TidePacer` ramping.** The dynamic
+`ReportFeedLoop` rate-space controller (`report-interval-tuning`, `report-interval-target-batch`,
+`min-ms`/`max-ms`) was removed (see [Ruled out](ruled-out.md)). `zeta.report.interval` (default
+`50ms`) is the fixed base interval; `TidePacer` compresses toward `50ms` under backlog pressure and
+stretches idle cycles up to `2×` via the empty-tide ladder, keeping behavior predictable with one
+controller instead of two. Owner: `KeyReporter`, `AccessCounter`, `TidePacer`.
 
-**The step is the plant's exact inverse.** `next = last × goal / score`: a 1.9× batch asks for
-1/1.9 of the input and a 20× batch for 1/20, with no proportional-to-floor cliff. A `±500 bp`
-deadband holds the input through Poisson jitter; outside it the input moves at least 1 ms, so
-integer-millisecond truncation cannot stall the loop; one step is rate limited to `[0.5x, 2x]`; and
-the result is clamped into `[report-interval-min-ms, report-interval-max-ms]`. The floor is a
-parameter because the kernel's `10000` is a microsecond value — taken literally it would be a
-10-second floor for millisecond intervals. Censored cycles (no alive Worker) never
-feed the loop: traffic existed but never reached routing. An empty snapshot is not censored — zero
-is the measurement, so the upstream `WaveCounter` delivers empty windows (only `destroy` suppresses
-a final empty batch).
+**DNS search-domain expansion and A/AAAA fallback on `zeta.workers`.** Requiring a full
+`zeta-worker.<ns>.svc.cluster.local` FQDN in Kubernetes duplicated namespace knowledge across App
+configs and failed when headless services lacked SRV records. A single `dns://<service>[?port=<name>]`
+entry expands `/etc/resolv.conf` search domains and falls back to A/AAAA records with
+`zeta.transport.port` (`9090`). Failure prevented: cold-start discovery deadlock when SRV records
+are omitted or namespace names change. Owner: `ZetaGrpcTransportAutoConfiguration`.
 
-**The feed loop owns the cadence in apply mode.** The first `adjustDeliverIntervalMs` call disables
-the pacer's backlog-pressure compression for good: a controller that scores a rate onto its own
-input needs the window it measures to be the input it applied, and two controllers cannot own one
-actuator. The empty-tide ladder stays (an idle cycle still stretches to 2× the tuned base).
-`shadow` keeps the pacer, so the default deployment behaviour is unchanged, and ownership never
-reverts — the tuner is configured once at startup through `KeyReporter.setCadenceAdjuster(LongConsumer)`
-(primitive-specialized directly on `KeyReporter`, with no separate `CadenceTunable` interface or boxed
-`Long`). Owner: `ReportFeedLoop`, `KeyReporter.setCadenceAdjuster`.
+**`GrpcAppLinks` state machine and lock-free `onNodeRemoved`.** Holding the link registry lock
+while notifying removal callbacks risked deadlocks against health/ring listeners re-entering link
+queries. `GrpcAppLinks` tracks connection lifecycle through an explicit state machine and emits
+`onNodeRemoved` lock-free outside state transitions. Failure prevented: shutdown/reconnect deadlock
+between transport links and `ClusterHealth`. Owner: `GrpcAppLinks`.
+
+**Decoupled Worker `permitKeepAlive` ceiling (`min(7.5s, 3/4 * keepAlive)`).** Requiring identical
+`keep-alive-time` values on both App and Worker caused `GOAWAY too_many_pings` storms during rolling
+updates or independent tuning. The Worker clamps `permitKeepAlive` to `min(7.5s, 3/4 * keepAlive)` so
+default App pings never trip the server guard even when values differ. Failure prevented: reconnect
+storms from `too_many_pings` disconnects. Owner: `GrpcWorkerServer`.
+
+**Dual-active token rotation (`auth-tokens`) and zero-downtime TLS/mTLS rotation (`ReloadableTls`).**
+Exposing plaintext, unauthenticated gRPC streams allowed any pod reaching port `9090` to inject
+reports or spoof decisions, while single-token equality and startup-only PEM loading forced
+coordinated restarts and caused outages whenever a secret or cert rotated.
+`zeta.transport.auth-tokens` (`List<String>`, default `[]`, no null/blank entries) carries ordered
+shared secrets: Apps send `primaryAuthToken()` (the first entry) on every call via a dynamic
+per-call interceptor, and Workers verify against every entry using a non-short-circuiting
+constant-time `MessageDigest.isEqual` scan in `GrpcWorkerServer.verifyAuthToken` (rejecting
+missing/mismatched tokens with `UNAUTHENTICATED`). `GrpcWorkerServer.updateAuthTokens(List<String>)`
+swaps accepted tokens atomically at runtime without disconnecting existing streams. For TLS/mTLS,
+`ReloadableTls` configures a single `SslContext` with `GrpcSslContexts.configure(..., SslProvider.JDK)`
+backed by a generation-tagged `DelegatingKeyManager` (retaining current and previous generation
+prefixes so concurrent handshakes cannot pair Cert A with Key B) and a `DelegatingTrustManager` so
+both leaf certs and mTLS client CA roots rotate live for new handshakes while existing HTTP/2 streams
+stay alive. Credentials load either from a Spring Boot `SslBundles` name
+(`zeta.transport.tls.bundle`, mutually exclusive with `cert-chain`/`private-key`/`trust-cert`, with a
+`reload-on-update` listener) or from direct PEM files watched by `FileWatcher` (parent-directory
+`WatchService` handling Kubernetes `..data` symlink swaps, length-delimited SHA-256 fingerprint,
+debounce, and fallback polling; corrupt or partial writes log a warning and retain the last valid
+credentials). Failure prevented: `UNAUTHENTICATED` outages during token rotation, timing side
+channels, handshake failures pairing mismatched rotated cert/key generations, and expired-cert
+restarts. Owner: `TransportProperties`, `GrpcWorkerServer`, `GrpcAppLinks`, `ReloadableTls`,
+`FileWatcher`.
 
 **Cadence quantizes the detection window.** `addCountAtSlice` places a whole reported batch in the slice
 of its arrival and `ReportMessage` has no span, so the Worker cannot spread a batch across the
@@ -888,28 +1009,19 @@ interval it accumulated over. A 1 s window at an 800 ms cadence holds one or two
 second can carry up to 800 ms of extra traffic, ~1.6× a steady one-second count — while the 50 ms
 default holds ~20 and tracks closely. The window sum is a count-per-window estimate, not a
 count-per-second measurement: when a threshold must mean counts per second, keep
-`report-interval-max-ms` well below `zeta.worker.detection.window.duration`. Owner:
-`SlidingWindowDetector`, `ReportFeedLoop`.
+the report interval well below `zeta.worker.window`. Note (Rule 15 measurement gap): no raw cadence
+sweep table is archived under `docs/design/`; keep the `README.md` latency block as the current
+measured baseline. Owner: `SlidingWindowDetector`, `DefaultKeyReporter`.
 
-**The 100–800 ms operating point.** The example keeps every non-empty cycle inside the default 1 s
-Worker window while the loop trades cadence for batch size:
+**Fixed-cadence operating point.** Keep `zeta.report.interval` well below the default 1 s Worker
+window so each window holds multiple samples instead of over-counting across boundaries:
 
 ```yaml
 zeta:
-  local:
-    report-interval-ms: 200 # seed; keep it inside [min, max]
-    report-interval-min-ms: 100
-    report-interval-max-ms: 800 # idle worst case: 2 × 800 = 1600 ms, under 2× the 1 s window
-    report-interval-target-batch: 512
-    report-interval-tuning: on
+  report:
+    enabled: true
+    interval: 50ms # fixed base reporting interval inside the 1s Worker window
 ```
-
-`report-interval-ms` is the fixed base in `off`, the base the loop observes but does not move in
-`shadow`, and the starting point in `on`. `min-ms` bounds the message overhead of dense traffic,
-`max-ms` the first-report lag (doubled after an idle cycle), and `target-batch` is the projected
-batch the loop converges to. The 800 ms ceiling still admits two batches in a 1 s window — the
-overcount described above — so a threshold that must mean counts per second should keep `max-ms`
-well below the window rather than merely at it.
 
 **Reports are fenced by the target Worker's incarnation.** `ReportMessage.targetEpoch` captures
 the target's epoch when the batch is routed, and `ReportConsumer` drops any report whose epoch
@@ -928,14 +1040,21 @@ body — logs at DEBUG, because the cumulative counter (or meter) is the operati
 per-message line under a systemic condition is a log flood rather than diagnosis. No call site
 throttles.
 
-Owner: `KeyReporter`, `ReportFeedLoop`, `GrpcReportSink`,
+Owner: `KeyReporter`, `GrpcReportSink`,
 `ReportConsumer`.
 
-**Reporting is opt-in.** `zeta.report.enabled` defaults to `false`: the report plane, its hash ring
-and the reporter's queue are created only when a deployment asks for them. The failure this closes:
-a starter that opened outbound streams and sent batches on every default import surprised a
-deployment that wanted the local layer only — and with no Worker to receive the reports, every tide
-was routed and dropped. Owner: `ZetaClusterAutoConfiguration.ReportPlane`.
+**Cluster planes share one gate.** `zeta.cluster.enabled` is unset (`null`) by default: cluster
+mode auto-activates whenever `zeta.workers` is non-empty or a `WorkerDiscovery` bean is registered
+(unless `zeta.worker.enabled=true`). When active, the report plane, its hash ring, the sync and
+decision planes and the stream transport activate together, and each plane's own `enabled` flag
+overrides that default when partial composition is wanted. The
+failure this closes: the previous shape had three default-false plane flags and derived transport
+activation from them, so joining a cluster meant coordinating a Worker endpoint configuration with
+three separate switches — static setups carried a `discovery: static` selector plus repeated
+`node-id`/`address` pairs — and forgetting one switch left that plane silently unwired while the App
+started cleanly and served from L1. A missing `report.enabled` in particular meant no counts reached
+any Worker, so hot keys stayed cool with nothing in the log. Owner: `ZetaClusterAutoConfiguration`,
+`ZetaGrpcTransportAutoConfiguration`, `ZetaReportProperties`, `CacheSyncProperties`, `DecisionProperties`.
 
 **A report frame is bounded by bytes, not only by entries.** `ReportMessage.MAX_FRAME_BYTES` caps
 the encoded frame (128 KiB, inside the default 256 KiB HTTP/2 window), and `enqueueShards` cuts a

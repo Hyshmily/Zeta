@@ -31,7 +31,6 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongConsumer;
 import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -61,12 +60,6 @@ public class DefaultKeyReporter implements KeyReporter {
   private final ConsistentHashRing ring;
   private final int queueOfferTimeoutMs;
 
-  /** Optional flush-cadence tuner; {@code null} keeps a fixed reporting interval. */
-  private final @Nullable ReportFeedLoop intervalFeedLoop;
-
-  /** Callback through which the cadence tuner updates the upstream tide interval. */
-  private volatile @Nullable LongConsumer cadenceAdjuster;
-
   /** Keys dropped because no routable target with a captured epoch remained. */
   private final AtomicLong unroutableDropCounter = new AtomicLong();
 
@@ -86,7 +79,7 @@ public class DefaultKeyReporter implements KeyReporter {
    *
    * @param reportSink          channel used to send report messages
    * @param appName             application instance name stamped on every message
-   * @param queueCapacity       bounded dispatcher work-queue capacity (positive; validated at {@code ZetaProperties})
+   * @param queueCapacity       bounded dispatcher work-queue capacity (positive; validated at {@code ZetaReportProperties})
    * @param queueOfferTimeoutMs shared whole-flush offer timeout budget in milliseconds (non-negative)
    * @param consumerCount       number of consumer threads draining the dispatcher queue (positive)
    * @param ring                consistent-hash ring for Worker target routing (non-null)
@@ -101,49 +94,13 @@ public class DefaultKeyReporter implements KeyReporter {
     ConsistentHashRing ring,
     HealthView healthView
   ) {
-    this(reportSink, appName, queueCapacity, queueOfferTimeoutMs, consumerCount, ring, healthView, null);
-  }
-
-  /**
-   * Creates a reporter with an optional adaptive flush-cadence tuner.
-   *
-   * @param reportSink          channel used to send report messages
-   * @param appName             application instance name stamped on every message
-   * @param queueCapacity       bounded dispatcher work-queue capacity (positive; validated at {@code ZetaProperties})
-   * @param queueOfferTimeoutMs shared whole-flush offer timeout budget in milliseconds (non-negative)
-   * @param consumerCount       number of consumer threads draining the dispatcher queue (positive)
-   * @param ring                consistent-hash ring for Worker target routing (non-null)
-   * @param healthView          cluster health view supplying liveness and Worker epochs (non-null)
-   * @param intervalFeedLoop    optional flush-cadence tuner, or {@code null} for fixed cadence
-   */
-  public DefaultKeyReporter(
-    ReportSink reportSink,
-    String appName,
-    int queueCapacity,
-    int queueOfferTimeoutMs,
-    int consumerCount,
-    ConsistentHashRing ring,
-    HealthView healthView,
-    @Nullable ReportFeedLoop intervalFeedLoop
-  ) {
-    this.reportSink = reportSink;
-    this.appName = appName;
     this.ring = ring;
+    this.appName = appName;
     this.healthView = healthView;
+    this.reportSink = reportSink;
+    this.consumerCount = consumerCount;
     this.queueCapacity = queueCapacity;
     this.queueOfferTimeoutMs = queueOfferTimeoutMs;
-    this.consumerCount = consumerCount;
-    this.intervalFeedLoop = intervalFeedLoop;
-  }
-
-  /**
-   * Registers the callback used by {@link #intervalFeedLoop} to adjust the tide interval.
-   *
-   * @param adjuster callback accepting the computed interval in milliseconds, or {@code null}
-   */
-  @Override
-  public void setCadenceAdjuster(@Nullable LongConsumer adjuster) {
-    this.cadenceAdjuster = adjuster;
   }
 
   /**
@@ -178,11 +135,9 @@ public class DefaultKeyReporter implements KeyReporter {
         created.shutdown();
         return;
       }
-      ReportFeedLoop feedLoop = intervalFeedLoop;
       log.info(
-        "DefaultKeyReporter started: appName={}, cadence={}, queueCapacity={}, consumers={}",
+        "DefaultKeyReporter started: appName={}, queueCapacity={}, consumers={}",
         appName,
-        feedLoop == null ? "fixed" : "feed-loop/" + feedLoop.mode() + " seed=" + feedLoop.intervalMs() + "ms",
         queueCapacity,
         consumerCount
       );
@@ -218,8 +173,7 @@ public class DefaultKeyReporter implements KeyReporter {
   }
 
   /**
-   * Publishes one tide batch of key counts, feeding both empty and admitted non-empty windows into
-   * the optional cadence tuner before routing to Workers.
+   * Publishes one tide batch of key counts by routing non-empty windows to Workers.
    *
    * @param batch the tide's counted keys and its measured accumulation window (may be empty)
    */
@@ -231,23 +185,24 @@ public class DefaultKeyReporter implements KeyReporter {
     try {
       int keyCount = batch.size();
       if (keyCount == 0) {
-        // Sample idle windows at rate zero so the cadence tuner can back off.
-        sampleFeedLoop(0, batch.windowMs());
         return;
       }
       Admission admission = admit(keyCount);
       if (admission == null) {
         return;
       }
-      sampleFeedLoop(keyCount, batch.windowMs());
-      enqueueShards(shardCounts(batch, admission.epochs()), admission);
+      if (admission.count() == 1) {
+        enqueueSingleTarget(batch, admission);
+      } else {
+        enqueueShards(shardCounts(batch, admission), admission);
+      }
     } catch (Exception e) {
       log.error("Flush callback failed", e);
     }
   }
 
   /**
-   * Publishes a batch directly without sampling the cadence tuner.
+   * Publishes an out-of-band batch directly.
    *
    * @param counts map of key counts to route and enqueue
    */
@@ -256,7 +211,7 @@ public class DefaultKeyReporter implements KeyReporter {
     try {
       Admission admission = admit(counts.size());
       if (admission != null) {
-        enqueueShards(shardCounts(counts, admission.epochs()), admission);
+        enqueueShards(shardCounts(counts, admission), admission);
       }
     } catch (Exception e) {
       log.error("Direct report failed", e);
@@ -296,16 +251,6 @@ public class DefaultKeyReporter implements KeyReporter {
   }
 
   /**
-   * Returns the configured adaptive cadence tuner, or {@code null} if fixed cadence is used.
-   *
-   * @return the {@link ReportFeedLoop}, or {@code null}
-   */
-  @Override
-  public @Nullable ReportFeedLoop feedLoop() {
-    return intervalFeedLoop;
-  }
-
-  /**
    * Performs per-flush admission: validates non-empty running state, reconciles the hash ring once,
    * and captures current epochs for all alive Workers.
    *
@@ -324,23 +269,27 @@ public class DefaultKeyReporter implements KeyReporter {
       return null;
     }
 
-    Map<String, Long> epochs = new HashMap<>(CollectionSizing.capacity(aliveNodes.size()));
+    int nodeCount = aliveNodes.size();
+    long[] epochs = new long[nodeCount];
+    String[] targets = new String[nodeCount];
     // One clock sample for the whole admission: the two-argument form samples the clock again for
     // every node, so a handful of Workers cost a handful of clock reads per flush for one answer.
+    int count = 0;
     long now = TimeSource.monotonicMillis();
     for (String node : aliveNodes) {
       long epoch = healthView.aliveEpochOf(node, now);
       if (epoch != HealthView.UNKNOWN_EPOCH) {
-        epochs.put(node, epoch);
+        targets[count] = node;
+        epochs[count] = epoch;
+        count++;
       }
     }
-    if (epochs.isEmpty()) {
+    if (count == 0) {
       dropWithoutWorker(keyCount, "No Worker node has a routable epoch");
       return null;
     }
-    // The map is local to this admission and only read by enqueueShards; no defensive copy is
-    // needed, and the immutable-record field keeps it from being published to another writer.
-    return new Admission(current, TimeSource.currentTimeMillis(), epochs);
+    // The parallel arrays are local to this admission and never mutated after publication.
+    return new Admission(current, TimeSource.currentTimeMillis(), targets, epochs, count);
   }
 
   /**
@@ -355,35 +304,12 @@ public class DefaultKeyReporter implements KeyReporter {
   }
 
   /**
-   * Samples one completed flush into {@link #intervalFeedLoop} and applies the adjusted tide
-   * interval when operating in {@link ReportFeedLoop.Mode#ON}.
-   *
-   * @param batchSize number of distinct keys in the flush
-   * @param windowMs  measured monotonic window in milliseconds
-   */
-  private void sampleFeedLoop(int batchSize, long windowMs) {
-    ReportFeedLoop feedLoop = intervalFeedLoop;
-    if (feedLoop == null || windowMs <= 0L) {
-      return;
-    }
-    try {
-      ReportFeedLoop.State feedState = feedLoop.onFlushCompleted(batchSize, windowMs);
-      LongConsumer adjuster = cadenceAdjuster;
-      if (feedLoop.mode() == ReportFeedLoop.Mode.ON && adjuster != null) {
-        adjuster.accept(feedState.intervalMs());
-      }
-    } catch (RuntimeException e) {
-      log.debug("feed-loop sample failed; flush proceeds at the unchanged cadence", e);
-    }
-  }
-
-  /**
    * Shards a map of counts across the admitted targets. The map form is the direct-publish path;
-   * {@link #shardCounts(TideSnapshot, Map)} is the counts path. Both land in the same
+   * {@link #shardCounts(TideSnapshot, Admission)} is the counts path. Both land in the same
    * structure-of-arrays bucket, so the dispatcher and the wire never reintroduce a boxed entry.
    */
-  private Map<String, ShardBucket> shardCounts(Map<String, Long> counts, Map<String, Long> epochs) {
-    Shards shards = new Shards(epochs, counts.size());
+  private Map<String, ShardBucket> shardCounts(Map<String, Long> counts, Admission admission) {
+    Shards shards = new Shards(admission, counts.size());
     for (Map.Entry<String, Long> entry : counts.entrySet()) {
       Long count = entry.getValue();
       if (count == null) {
@@ -395,12 +321,12 @@ public class DefaultKeyReporter implements KeyReporter {
   }
 
   /**
-   * Shards a flat tide snapshot across the admitted targets without boxing a single count.
+   * Shards a flat tide snapshot across multiple admitted targets without boxing a single count.
    */
-  private Map<String, ShardBucket> shardCounts(TideSnapshot batch, Map<String, Long> epochs) {
+  private Map<String, ShardBucket> shardCounts(TideSnapshot batch, Admission admission) {
     String[] keys = batch.keys();
     long[] counts = batch.counts();
-    Shards shards = new Shards(epochs, batch.size());
+    Shards shards = new Shards(admission, batch.size());
     for (int i = 0, n = batch.size(); i < n; i++) {
       shards.add(keys[i], counts[i]);
     }
@@ -419,14 +345,15 @@ public class DefaultKeyReporter implements KeyReporter {
     private final Predicate<String> admitted;
     private final @Nullable ShardBucket sole;
 
-    Shards(Map<String, Long> epochs, int keyCount) {
-      int perShard = Math.max(1, keyCount / Math.max(1, epochs.size()));
-      this.buckets = new HashMap<>(CollectionSizing.capacity(epochs.size()));
-      for (String target : epochs.keySet()) {
-        buckets.put(target, new ShardBucket(perShard));
+    Shards(Admission admission, int keyCount) {
+      int targetCount = admission.count();
+      int perShard = Math.max(1, keyCount / Math.max(1, targetCount));
+      this.buckets = new HashMap<>(CollectionSizing.capacity(targetCount));
+      for (int i = 0; i < targetCount; i++) {
+        buckets.put(admission.targets()[i], new ShardBucket(perShard));
       }
-      this.admitted = epochs::containsKey;
-      this.sole = epochs.size() == 1 ? buckets.get(epochs.keySet().iterator().next()) : null;
+      this.admitted = buckets::containsKey;
+      this.sole = targetCount == 1 ? buckets.get(admission.targets()[0]) : null;
     }
 
     Map<String, ShardBucket> buckets() {
@@ -474,6 +401,71 @@ public class DefaultKeyReporter implements KeyReporter {
   }
 
   /**
+   * Enqueues a single-target tide snapshot without allocating {@link Shards}, {@link HashMap},
+   * {@link Predicate}, or {@link ShardBucket}. Compacts into fresh arrays only if any entry carries
+   * a {@code null} key or non-positive count.
+   */
+  private void enqueueSingleTarget(TideSnapshot batch, Admission admission) {
+    int n = batch.size();
+    String[] keys = batch.keys();
+    long[] counts = batch.counts();
+    for (int i = 0; i < n; i++) {
+      if (keys[i] == null || counts[i] <= 0L) {
+        enqueueFilteredSingleTarget(keys, counts, n, i, admission);
+        return;
+      }
+    }
+    long deadlineNanos =
+      queueOfferTimeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
+    enqueueTarget(
+      admission.targets()[0],
+      admission.epochs()[0],
+      admission.timestamp(),
+      admission.dispatcher(),
+      keys,
+      counts,
+      n,
+      TimeSource.monotonicMillis(),
+      deadlineNanos
+    );
+  }
+
+  private void enqueueFilteredSingleTarget(String[] keys, long[] counts, int n, int firstInvalid, Admission admission) {
+    int size = firstInvalid;
+    long[] validCounts = new long[n - 1];
+    String[] validKeys = new String[n - 1];
+    if (firstInvalid > 0) {
+      System.arraycopy(keys, 0, validKeys, 0, firstInvalid);
+      System.arraycopy(counts, 0, validCounts, 0, firstInvalid);
+    }
+    for (int i = firstInvalid + 1; i < n; i++) {
+      String key = keys[i];
+      long count = counts[i];
+      if (key != null && count > 0L) {
+        validKeys[size] = key;
+        validCounts[size] = count;
+        size++;
+      }
+    }
+    if (size == 0) {
+      return;
+    }
+    long deadlineNanos =
+      queueOfferTimeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
+    enqueueTarget(
+      admission.targets()[0],
+      admission.epochs()[0],
+      admission.timestamp(),
+      admission.dispatcher(),
+      validKeys,
+      validCounts,
+      size,
+      TimeSource.monotonicMillis(),
+      deadlineNanos
+    );
+  }
+
+  /**
    * Offers all sharded batches to the admitted {@link Dispatcher} under one shared whole-flush
    * timeout budget, degrading to non-blocking offers once the budget is exhausted.
    *
@@ -482,47 +474,71 @@ public class DefaultKeyReporter implements KeyReporter {
    */
   private void enqueueShards(Map<String, ShardBucket> sharded, Admission admission) {
     long timestamp = admission.timestamp();
-    boolean hasBudget = queueOfferTimeoutMs > 0;
     Dispatcher current = admission.dispatcher();
     long enqueuedAt = TimeSource.monotonicMillis();
-    long deadlineNanos = hasBudget ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
+    long deadlineNanos =
+      queueOfferTimeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
 
-    for (Map.Entry<String, ShardBucket> entry : sharded.entrySet()) {
-      String target = entry.getKey();
-      ShardBucket bucket = entry.getValue();
-      Long targetEpoch = admission.epochs().get(target);
-      if (targetEpoch == null || bucket.size == 0) {
+    for (int i = 0, n = admission.count(); i < n; i++) {
+      String target = admission.targets()[i];
+      ShardBucket bucket = sharded.get(target);
+      if (bucket == null || bucket.size == 0) {
         continue;
       }
+      enqueueTarget(
+        target,
+        admission.epochs()[i],
+        timestamp,
+        current,
+        bucket.keys,
+        bucket.counts,
+        bucket.size,
+        enqueuedAt,
+        deadlineNanos
+      );
+    }
+  }
 
-      // A frame may declare neither more entries than the wire's decoder accepts nor more bytes
-      // than the transport will carry. Splitting here, where the arrays are still local, keeps a
-      // long-keyed shard from becoming one oversized frame the transport drops whole. A shard that
-      // already fits is handed over without a copy.
-      for (int offset = 0; offset < bucket.size; ) {
-        int size = frameSize(bucket.keys, offset, bucket.size - offset, appName.length());
-        ShardBatch batch = new ShardBatch(
+  private void enqueueTarget(
+    String target,
+    long targetEpoch,
+    long timestamp,
+    Dispatcher current,
+    String[] keys,
+    long[] counts,
+    int totalSize,
+    long enqueuedAt,
+    long deadlineNanos
+  ) {
+    boolean hasBudget = deadlineNanos != 0L;
+    // A frame may declare neither more entries than the wire's decoder accepts nor more bytes
+    // than the transport will carry. Splitting here, where the arrays are still local, keeps a
+    // long-keyed shard from becoming one oversized frame the transport drops whole. A shard that
+    // already fits is handed over without a copy.
+    for (int offset = 0; offset < totalSize; ) {
+      int size = frameSize(keys, offset, totalSize - offset, appName.length());
+      boolean whole = offset == 0 && size == totalSize;
+      ShardBatch batch = new ShardBatch(
+        target,
+        targetEpoch,
+        timestamp,
+        whole ? keys : Arrays.copyOfRange(keys, offset, offset + size),
+        whole ? counts : Arrays.copyOfRange(counts, offset, offset + size),
+        size,
+        enqueuedAt
+      );
+      offset += size;
+      long remainingNanos = hasBudget ? Math.max(0L, deadlineNanos - System.nanoTime()) : 0L;
+      if (!current.enqueue(batch, remainingNanos)) {
+        long dropped = droppedCounter.addAndGet(size);
+        log.debug(
+          "report queue full, dropped target={} keys={}, depth={}/{}, cumulativeDrops={}",
           target,
-          targetEpoch,
-          timestamp,
-          offset == 0 && size == bucket.size ? bucket.keys : Arrays.copyOfRange(bucket.keys, offset, offset + size),
-          offset == 0 && size == bucket.size ? bucket.counts : Arrays.copyOfRange(bucket.counts, offset, offset + size),
           size,
-          enqueuedAt
+          current.depth(),
+          queueCapacity,
+          dropped
         );
-        offset += size;
-        long remainingNanos = hasBudget ? Math.max(0L, deadlineNanos - System.nanoTime()) : 0L;
-        if (!current.enqueue(batch, remainingNanos)) {
-          long dropped = droppedCounter.addAndGet(size);
-          log.debug(
-            "report queue full, dropped target={} keys={}, depth={}/{}, cumulativeDrops={}",
-            target,
-            size,
-            current.depth(),
-            queueCapacity,
-            dropped
-          );
-        }
       }
     }
   }
@@ -615,14 +631,15 @@ public class DefaultKeyReporter implements KeyReporter {
 
   /**
    * Per-flush admission snapshot capturing the active dispatcher, wire wall-clock timestamp and
-   * target Worker epochs.
+   * parallel arrays of admitted Worker node IDs and epochs.
    *
    * @param dispatcher active dispatcher captured at admission
    * @param timestamp  wall-clock milliseconds stamped on every shard batch
-   * @param epochs     map from admitted Worker node ID to captured epoch, owned by this admission
-   *                   and never mutated after it is published
+   * @param targets    admitted Worker node IDs, valid over {@code [0, count)}
+   * @param epochs     captured epochs parallel to {@code targets}, valid over {@code [0, count)}
+   * @param count      number of admitted Workers (positive)
    */
-  private record Admission(Dispatcher dispatcher, long timestamp, Map<String, Long> epochs) {}
+  private record Admission(Dispatcher dispatcher, long timestamp, String[] targets, long[] epochs, int count) {}
 
   /**
    * One target Worker's shard while it is being assembled: parallel arrays that grow by doubling.
@@ -865,18 +882,25 @@ public class DefaultKeyReporter implements KeyReporter {
         return;
       }
 
-      boolean sent = reportSink.publish(
-        batch.target(),
-        new ReportMessage(
-          TimeSource.currentTimeMillis(),
-          appName,
-          batch.timestamp(),
-          batch.targetEpoch(),
-          batch.keys(),
-          batch.counts(),
-          batch.size()
-        )
-      );
+      boolean sent;
+      try {
+        sent = reportSink.publish(
+          batch.target(),
+          new ReportMessage(
+            TimeSource.currentTimeMillis(),
+            appName,
+            batch.timestamp(),
+            batch.targetEpoch(),
+            batch.keys(),
+            batch.counts(),
+            batch.size()
+          )
+        );
+      } catch (RuntimeException e) {
+        publishFailedCount.incrementAndGet();
+        log.warn("Report sink threw while publishing batch for target={}, keys={}", batch.target(), batch.size(), e);
+        return;
+      }
       if (!sent) {
         publishFailedCount.incrementAndGet();
         log.debug("Report sink refused batch for target={}, keys={}", batch.target(), batch.size());

@@ -1,0 +1,7 @@
+# Local build overlay (run `mvn clean package -pl worker -am` first):
+#   docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml up -d --build
+services:
+  worker:
+    build: .
+  worker-2:
+    build: .

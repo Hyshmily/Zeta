@@ -15,71 +15,48 @@
  */
 package io.github.hyshmily.zeta.autoconfigure;
 
-import jakarta.annotation.PostConstruct;
+import io.github.hyshmily.zeta.util.Internal;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
+import java.util.ArrayList;
+import java.util.List;
 import lombok.Data;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
 /**
- * Deployment-identity properties bound to the {@code zeta} prefix.
+ * Deployment-identity and cluster-endpoint properties bound to the {@code zeta} prefix.
  *
- * <p>The application name is the tenant discriminator for every cross-process
- * channel: the {@code appName} handshake that scopes a session to its tenant, the {@code appName}
- * headers on sync and decision frames, and the Worker-side report tenant check. It lives here — one
- * key ({@code zeta.app-name}) bound by a single class consumed by <b>both</b> the
- * App side and the Worker side — so the two ends cannot disagree by
- * construction.
- *
- * <p>A shared default keeps single-application deployments working untouched;
- * deployments sharing a Worker must set a unique value per application (a
- * startup WARN flags the default).
+ * <p>The application name scopes every cross-process channel to one tenant. {@link #workers}
+ * supplies Worker endpoints as either static host entries ({@code "worker-1:9090"},
+ * {@code "[::1]:9090"}) or a single DNS URI ({@code "dns://zeta-worker"},
+ * {@code "dns://zeta-worker.orders.svc.cluster.local?port=stream"}).
  */
+@Internal
 @Data
-@Slf4j
 @Validated
 @ConfigurationProperties(prefix = "zeta")
 public class ZetaAppProperties {
 
-  /**
-   * Default application name, so single-application deployments need no
-   * configuration. Two applications that both keep it consider each other "the
-   * same app" and keep processing one another's broadcasts: the shared default
-   * switches off cross-application isolation (design
-   * decisions: sync messages).
-   */
+  /** Shared default application name; disables cross-application isolation when reused. */
   public static final String DEFAULT_APP_NAME = "default";
 
-  /** Application name used for tenant isolation of every cluster plane. Must match {@code [A-Za-z0-9_-]+}. */
+  /** Application name used for tenant isolation of every cluster plane. */
   @NotBlank
   @Pattern(regexp = "^[A-Za-z0-9_-]+$", message = "appName must match ^[A-Za-z0-9_-]+$")
   private String appName = DEFAULT_APP_NAME;
 
+  /** Static Worker endpoints or a single {@code dns://...} discovery URI. */
+  @NotNull
+  private List<String> workers = new ArrayList<>();
+
   /**
-   * Whether the application is still using the shared default name — the one
-   * value that silently disables cross-application isolation.
+   * Whether the application still uses the shared default name.
    *
    * @return {@code true} when {@code app-name} equals {@link #DEFAULT_APP_NAME}
    */
   public boolean isDefaultAppName() {
     return DEFAULT_APP_NAME.equals(appName);
-  }
-
-  /**
-   * Flags the shared default tenant once per context. Two applications that keep it consider each
-   * other "the same app", so a deployment sharing a Worker cluster processes one another's decisions
-   * and invalidations — and nothing else in the process indicates it.
-   */
-  @PostConstruct
-  void warnOnSharedDefaultName() {
-    if (isDefaultAppName()) {
-      log.warn(
-        "zeta.app-name is the shared default '{}': every application using it is one tenant and processes the " +
-          "others' HOT/COOL decisions and invalidations. Set a unique zeta.app-name per application.",
-        DEFAULT_APP_NAME
-      );
-    }
   }
 }

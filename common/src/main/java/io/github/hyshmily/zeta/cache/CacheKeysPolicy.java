@@ -41,8 +41,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p><b>Validation.</b> Keys and prefixes are validated once at each entry boundary: the facade
  * asserts its single-key and prefix arguments ({@link #requireValidKey},
- * {@link #requireValidPrefix}) and filters/deduplicates its collection arguments through
- * {@link #distinctValidKeys}; the annotation integration rejects a blank or absent key expression;
+ * {@link #requireValidPrefix}) and validates/deduplicates its collection arguments all-or-nothing
+ * through {@link #distinctValidKeys} (throwing {@link IllegalArgumentException} on any null or
+ * blank element); the annotation integration rejects a blank or absent key expression;
  * and the sync layer guards the wire. Engine methods ({@link HotKeyCache}, {@link AccessCounter})
  * therefore assume valid, distinct keys on every path — single-key and collection alike.
  */
@@ -117,7 +118,7 @@ public final class CacheKeysPolicy {
 
   /**
    * Whether {@code key} lies under {@code prefix} — the one prefix test every extension point
-   * ({@code HotKeyContext.inPrefix}, {@code HeatLease.inPrefix}, {@code WorkerDecision.inPrefix},
+   * ({@code HeatContext.inPrefix}, {@code HeatLease.inPrefix}, {@code WorkerDecision.inPrefix},
    * {@code SyncEvent.affectsPrefix}) answers with.
    *
    * <p><b>A blank prefix is an error, not a wildcard.</b> {@code startsWith("")} is true for every
@@ -149,17 +150,16 @@ public final class CacheKeysPolicy {
   }
 
   /**
-   * Filters a caller-supplied key collection down to its distinct valid elements, keeping the first
-   * occurrence of each key in input order.
+   * Validates every element of a caller-supplied key collection (all-or-nothing) and collapses
+   * duplicates in first-seen order.
    *
-   * <p>The facade's collection verbs call this once at the boundary so the engine below neither
-   * re-validates keys nor allocates duplicate stamps, flights or wire entries for repeated keys.
-   * The returned list is an immutable snapshot, so a concurrent mutation of the caller's collection
-   * cannot inject an unchecked element into deferred transactional work.
+   * <p>The facade's collection verbs call this once at the boundary so the engine below assumes
+   * validated, distinct keys. The returned list is an immutable snapshot, so a concurrent mutation
+   * of the caller's collection cannot inject an unchecked element into deferred transactional work.
    *
-   * @param cacheKeys the keys to filter (never {@code null}; {@code null} elements are allowed and
-   *                  dropped)
+   * @param cacheKeys the keys to validate and deduplicate (never {@code null})
    * @return an immutable list of distinct non-null, non-blank keys in first-seen order
+   * @throws IllegalArgumentException when any element is {@code null} or blank
    */
   public static List<String> distinctValidKeys(Collection<String> cacheKeys) {
     Iterator<String> it = cacheKeys.iterator();
@@ -167,20 +167,18 @@ public final class CacheKeysPolicy {
       return List.of();
     }
     String first = it.next();
+    requireValidKey(first);
     if (!it.hasNext()) {
-      return invalidCacheKey(first) ? List.of() : List.of(first);
+      return List.of(first);
     }
     Set<String> distinct = new LinkedHashSet<>(CollectionSizing.capacity(cacheKeys.size()));
-    if (!invalidCacheKey(first)) {
-      distinct.add(first);
-    }
+    distinct.add(first);
     while (it.hasNext()) {
       String key = it.next();
-      if (!invalidCacheKey(key)) {
-        distinct.add(key);
-      }
+      requireValidKey(key);
+      distinct.add(key);
     }
-    return distinct.isEmpty() ? List.of() : List.copyOf(distinct);
+    return List.copyOf(distinct);
   }
 
   /**

@@ -15,13 +15,13 @@
  */
 package io.github.hyshmily.zeta.annotation;
 
+import io.github.hyshmily.zeta.CacheLoader;
 import io.github.hyshmily.zeta.annotation.PlanResolver.InvocableMethod;
 import io.github.hyshmily.zeta.annotation.PlanResolver.WarmSpec;
 import io.github.hyshmily.zeta.annotation.support.CompiledExpression;
 import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.KeyPattern;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.WarmLoaderBinder;
@@ -57,7 +57,7 @@ import org.springframework.beans.factory.config.ConfigurableBeanFactory;
 import org.springframework.util.ClassUtils;
 
 /**
- * Binds every {@code @ZetaCached(warmPattern = ...)} method as its pattern's background loader.
+ * Binds every {@code @ZetaCached(pattern = ...)} method as its pattern's background loader.
  *
  * <p><b>Declared, not inferred.</b> The plan layer already refused every declaration it could not
  * invert — the method's arity, its argument type and the key's own text were probed while the bean
@@ -86,7 +86,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     Map.entry(
       Boolean.class,
       new ScalarCodec(new Object[] { Boolean.TRUE, Boolean.FALSE }, s ->
-        "true".equals(s) || "false".equals(s) ? Boolean.valueOf(s) : null
+        ("true".equals(s) || "false".equals(s)) ? Boolean.valueOf(s) : null
       )
     ),
     Map.entry(Byte.class, new ScalarCodec(new Object[] { (byte) 7, (byte) -11 }, Byte::valueOf)),
@@ -197,13 +197,58 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     Class<?> targetClass = ProxySupport.targetClass(target, spec.plan().specific().getDeclaringClass());
     warnUnhonouredAdvice(spec, target, targetClass, chain);
     InvocableMethod invocable = resolver.targetMethod(spec.plan().specific(), target);
-    policies.registerProgrammaticPattern(
-      spec.pattern(),
-      null,
-      null,
-      new AnnotatedLoader(spec, target, invocable, resolver),
-      spec.plan().fillTtl()
-    );
+    register(spec, new AnnotatedLoader(spec, target, invocable, resolver));
+  }
+
+  /**
+   * Registers one pattern through the fluent {@link KeyPolicyRegistry#pattern(String,
+   * java.util.function.Consumer)} API: the reflective loader, the annotation's static TTL
+   * declaration when present, and any declared (non-{@link WarmTrigger#INHERIT}) prewarm/keep-warm
+   * trigger.
+   *
+   * <p>{@link WarmTrigger#INHERIT} leaves the trigger unregistered so it falls through to
+   * {@code ZetaKeyPolicyConfigurer}, {@code zeta.warm.overrides}, or the global default, whereas
+   * {@link WarmTrigger#OFF} explicitly registers {@link HeatTrigger#OFF}. A declared TTL side is
+   * registered alone (never forcing the undeclared side), so an annotation that sets only
+   * {@code hardTtl} still inherits the soft window from a wider pattern or the global default.
+   *
+   * @param spec   the validated warm specification
+   * @param loader the reflective background loader to bind
+   */
+  private void register(WarmSpec spec, CacheLoader<Object> loader) {
+    policies.pattern(spec.pattern().raw(), registration -> {
+      registration.loader(loader);
+      declareTtl(registration, spec.plan().fillTtl());
+      if (spec.prewarm() != null) {
+        registration.prewarm(spec.prewarm());
+      }
+      if (spec.keepWarm() != null) {
+        registration.keepWarm(spec.keepWarm());
+      }
+    });
+  }
+
+  /**
+   * Declares each side of the annotation's static TTL only when that side was actually written
+   * ({@code hardTtlMs > 0} or {@code softTtlMs != 0}); an undeclared ({@code 0}) side keeps
+   * inheriting from wider patterns and global defaults like {@code zeta.cache.hard-ttl}.
+   */
+  private static void declareTtl(KeyPolicyRegistry.KeyRegistration registration, @Nullable TtlDeclaration ttl) {
+    if (ttl == null) {
+      return;
+    }
+    if (ttl.hardTtlMs() > 0L) {
+      if (ttl.hardTtlMs() == Long.MAX_VALUE) {
+        registration.hardTtlPermanent();
+      } else {
+        registration.hardTtl(Duration.ofMillis(ttl.hardTtlMs()));
+      }
+    }
+    if (ttl.softTtlMs() > 0L) {
+      registration.softTtl(Duration.ofMillis(ttl.softTtlMs()));
+    } else if (ttl.softTtlMs() < 0L) {
+      registration.disableSoftTtl();
+    }
   }
 
   /**
@@ -241,8 +286,8 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
       return;
     }
     log.warn(
-      "@ZetaCached(warmPattern = \"{}\") on {} binds a background load that {}. These advisors cannot run for it " +
-        "as they do for a caller: {}. The foreground call keeps them; register the loader with a ZetaWarmConfigurer " +
+      "@ZetaCached(pattern = \"{}\") on {} binds a background load that {}. These advisors cannot run for it " +
+        "as they do for a caller: {}. The foreground call keeps them; register the loader with a ZetaKeyPolicyConfigurer " +
         "if the body depends on one.",
       spec.pattern().raw(),
       spec.plan().specific(),
@@ -422,7 +467,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
 
   private static IllegalStateException multipleBeans(WarmSpec spec, List<String> names) {
     return new IllegalStateException(
-      "@ZetaCached(warmPattern = \"" +
+      "@ZetaCached(pattern = \"" +
         spec.pattern().raw() +
         "\") on " +
         spec.plan().specific() +
@@ -433,7 +478,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
 
   private static IllegalStateException noBean(WarmSpec spec) {
     return new IllegalStateException(
-      "@ZetaCached(warmPattern = \"" +
+      "@ZetaCached(pattern = \"" +
         spec.pattern().raw() +
         "\") on " +
         spec.plan().specific() +
@@ -508,7 +553,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     Object target,
     InvocableMethod invocable,
     PlanResolver resolver
-  ) implements CacheLoader<String, Object> {
+  ) implements CacheLoader<Object> {
     /**
      * Rebuilds the method's argument from {@code key} and invokes the target method directly.
      *
@@ -519,7 +564,8 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
      */
     @Override
     public @Nullable Object load(String key) {
-      Object[] args = argsOf(key);
+      @Nullable
+      Object@Nullable [] args = argsOf(key);
       if (args == null) {
         return null;
       }
@@ -557,12 +603,12 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     /**
      * The method arguments one key reproduces, or {@code null} when the key is not this pattern's.
      */
-    private Object@Nullable [] argsOf(String key) {
+    private @Nullable Object@Nullable [] argsOf(String key) {
       KeyPattern pattern = spec.pattern();
       if (!pattern.matches(key)) {
         return null;
       }
-      if (!pattern.prefix()) {
+      if (!pattern.isPrefix()) {
         return ParameterBindings.EMPTY_ARGS;
       }
       Class<?> argumentType = Objects.requireNonNull(spec.argumentType(), "a prefix spec carries its argument type");
@@ -573,7 +619,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
 
   /**
    * Representative arguments for one reversible scalar type, used by {@link PlanResolver} to verify
-   * that a {@code warmPattern} key expression is invertible at startup.
+   * that a {@code pattern} key expression is invertible at startup.
    *
    * <p>Every type with at least two distinct values supplies two probes (mixed case and edge
    * whitespace for strings, opposite signs for numbers), so a constant key or a case-, trim- or

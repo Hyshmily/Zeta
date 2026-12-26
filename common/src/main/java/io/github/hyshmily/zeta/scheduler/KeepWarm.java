@@ -16,29 +16,29 @@
 package io.github.hyshmily.zeta.scheduler;
 
 import com.github.benmanes.caffeine.cache.Cache;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.CacheLoader;
+import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.ReadObserver;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
 import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.heat.WarmOutcome;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
-import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
 import io.github.hyshmily.zeta.policy.ResolvedKeyPolicy;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.clock.StampClock;
+import jakarta.annotation.PreDestroy;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jspecify.annotations.Nullable;
-import org.springframework.beans.factory.DisposableBean;
 
 /**
  * Local hard-renewal scheduler.
@@ -63,7 +63,7 @@ import org.springframework.beans.factory.DisposableBean;
  * for that version, which is what keeps a failing source from being re-hit on every read tide.
  */
 @Internal
-public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBean {
+public final class KeepWarm implements WarmScheduler, ReadObserver {
 
   /** Never schedule a renewal after this point: it would only re-load a dead key. */
   private static final long MIN_INTERVAL_MS = 200L;
@@ -80,16 +80,17 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
   /** Retries a refused renewal may make before the cycle is given up. */
   private static final int MAX_RETRY_BACKOFFS = 4;
 
+  private final int maxTasks;
   private final HeatView heatView;
   private final TtlPolicy ttlPolicy;
   private final StampClock stampClock;
   private final HotKeyCache hotKeyCache;
-  private final KeyPolicyRegistry policies;
-  private final ZetaProperties.Warm config;
+  private final KeyPolicyStore policies;
+  private final ZetaWarmProperties config;
   private final BackgroundRefresher refresher;
   private final Cache<String, CacheEntry> cache;
   private final ScheduledExecutorService scheduler;
-  /** Number of {@link WarmTask.State#EXHAUSTED} placeholders currently in {@link #tasks}. */
+  /** Number of exhausted placeholders currently in {@link #tasks}. */
   private final AtomicInteger exhaustedPlaceholders = new AtomicInteger();
   private final ConcurrentHashMap<String, WarmTask> tasks = new ConcurrentHashMap<>();
 
@@ -99,23 +100,23 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    * @param cache       the L1 table
    * @param hotKeyCache the L1 engine, used to spend a local-admission prewarm
    * @param heatView    the heat query
-   * @param policies    the key policy registry
+   * @param policies    the key policy store
    * @param refresher   the shared refresh executor
    * @param scheduler   the scheduler for due tasks
    * @param stampClock  the data-stamp allocator for renewal loads
    * @param ttlPolicy   the shared TTL arithmetic
-   * @param properties  the live configuration
+   * @param properties  the live warm configuration
    */
   public KeepWarm(
     Cache<String, CacheEntry> cache,
     HotKeyCache hotKeyCache,
     HeatView heatView,
-    KeyPolicyRegistry policies,
+    KeyPolicyStore policies,
     BackgroundRefresher refresher,
     ScheduledExecutorService scheduler,
     StampClock stampClock,
     TtlPolicy ttlPolicy,
-    ZetaProperties properties
+    ZetaWarmProperties properties
   ) {
     this.cache = cache;
     this.hotKeyCache = hotKeyCache;
@@ -125,7 +126,15 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     this.scheduler = scheduler;
     this.stampClock = stampClock;
     this.ttlPolicy = ttlPolicy;
-    this.config = properties.getWarm();
+    this.config = properties;
+    this.maxTasks = (int) Math.max(
+      1L,
+      cache
+        .policy()
+        .eviction()
+        .map(e -> e.getMaximum())
+        .orElse(100_000L)
+    );
     if (scheduler instanceof ScheduledThreadPoolExecutor stpe) {
       // A write, a peer REFRESH, a soft refresh or an invalidation replaces the task; without this the
       // cancelled future, its task and its key stay in the delay queue until the original deadline.
@@ -160,7 +169,17 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
   @Override
   public boolean isArmed(String key) {
     WarmTask task = tasks.get(key);
-    return task != null && task.state == WarmTask.State.ARMED;
+    return task != null && task.isArmed();
+  }
+
+  public int armedCount() {
+    int armed = 0;
+    for (WarmTask task : tasks.values()) {
+      if (task.isArmed()) {
+        armed++;
+      }
+    }
+    return armed;
   }
 
   /**
@@ -183,18 +202,18 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     long nowMono,
     long carryReadMono
   ) {
-    long version = entry.getDataVersion();
+    long version = entry.dataVersion();
     WarmTask current = tasks.get(key);
     if (current != null && current.dataVersion > version) {
-      return current.state == WarmTask.State.ARMED;
+      return current.isArmed();
     }
     if (current != null && current.dataVersion == version) {
-      if (current.state == WarmTask.State.ARMED && signal.isReadEvidence()) {
+      if (current.isArmed() && signal.isReadEvidence()) {
         current.recordRead(nowMono);
       }
-      return current.state == WarmTask.State.ARMED;
+      return current.isArmed();
     }
-    if (current == null && tasks.size() >= config.getKeepWarm().getMaxTasks()) {
+    if (current == null && tasks.size() >= maxTasks) {
       return false;
     }
     RenewalPlan plan = planRenewal(entry, nowMono);
@@ -220,13 +239,13 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       }
 
       if (existing == null) {
-        if (tasks.size() >= config.getKeepWarm().getMaxTasks()) {
+        if (tasks.size() >= maxTasks) {
           return null;
         }
       } else if (existing.dataVersion > version) {
         return existing;
       } else if (existing.dataVersion == version) {
-        if (existing.state == WarmTask.State.ARMED && signal.isReadEvidence()) {
+        if (existing.isArmed() && signal.isReadEvidence()) {
           existing.recordRead(nowMono);
         }
         return existing;
@@ -267,7 +286,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     if (disarmIfClosed(key, armed)) {
       return false;
     }
-    return armed != null && armed.state == WarmTask.State.ARMED;
+    return armed != null && armed.isArmed();
   }
 
   /** Shut down or warming disabled — the state every entry gate shares before any policy read. */
@@ -313,7 +332,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       return;
     }
     ResolvedKeyPolicy policy = policies.resolve(key);
-    CacheLoader<String, Object> loader = policy.loader();
+    CacheLoader<Object> loader = policy.loader();
     if (loader == null) {
       return;
     }
@@ -372,21 +391,20 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     // One size sample per tide; the loop maintains an approximation and every schedule still
     // re-checks the real bound under the map's bin lock.
     int approxSize = tasks.size();
-    int maxTasks = config.getKeepWarm().getMaxTasks();
     for (int k = 0, n = reads.size(); k < n; k++) {
-      approxSize = observeRead(keys[k], nowMonoMs, maxTasks, approxSize);
+      approxSize = observeRead(keys[k], nowMonoMs, approxSize);
     }
   }
 
   /** Applies one read's evidence to its warm task, returning the running task-count estimate. */
-  private int observeRead(String key, long nowMonoMs, int maxTasks, int approxSize) {
+  private int observeRead(String key, long nowMonoMs, int approxSize) {
     WarmTask task = tasks.get(key);
     if (task != null) {
-      WarmTask.State state = task.state;
-      if (state == WarmTask.State.CANCELLED) {
+      int state = task.state();
+      if (state == WarmTask.STATE_CANCELLED) {
         return approxSize;
       }
-      boolean armed = state == WarmTask.State.ARMED;
+      boolean armed = state == WarmTask.STATE_ARMED;
       if (armed) {
         // One sample serves the whole tide, so a task re-armed mid-walk can already hold a newer
         // read; the evidence only ever moves forward.
@@ -399,7 +417,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       }
       // A logically expired resident may be the subject of a renewal already in flight, so only
       // a newer live version re-arms or retires the task (or replaces an exhausted placeholder).
-      if (raw.getDataVersion() > task.dataVersion && !ttlPolicy.isLogicallyExpired(raw, nowMonoMs)) {
+      if (raw.dataVersion() > task.dataVersion && !ttlPolicy.isLogicallyExpired(raw, nowMonoMs)) {
         if (
           armed && raw.getHardExpireAtMs() == task.hardExpireAtMs && raw.getSoftExpireAtMs() >= task.targetDeadlineMs
         ) {
@@ -483,7 +501,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
   @Override
   public void cancelIfCold(String key) {
     WarmTask current = tasks.get(key);
-    if (current == null || current.state != WarmTask.State.ARMED) {
+    if (current == null || !current.isArmed()) {
       return;
     }
     if (canKeepWarm(key)) {
@@ -515,13 +533,11 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     long now = TimeSource.monotonicMillis();
     for (Map.Entry<String, WarmTask> entry : tasks.entrySet()) {
       WarmTask candidate = entry.getValue();
-      if (candidate.state != WarmTask.State.EXHAUSTED) {
+      if (!candidate.isExhausted()) {
         continue;
       }
       CacheEntry resident = cache.policy().getIfPresentQuietly(entry.getKey());
-      if (
-        resident != null && resident.getDataVersion() <= candidate.dataVersion && resident.getHardExpireAtMs() > now
-      ) {
+      if (resident != null && resident.dataVersion() <= candidate.dataVersion && resident.getHardExpireAtMs() > now) {
         continue;
       }
       // Removal is identity-compared under the bin lock and the counter is decremented by the same
@@ -547,11 +563,11 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
   private void fire(WarmTask task) {
     boolean handedOff = false;
     try {
-      if (task.state != WarmTask.State.ARMED || stoppedOrDisabled()) {
+      if (!task.isArmed() || stoppedOrDisabled()) {
         return;
       }
       ResolvedKeyPolicy policy = policies.resolve(task.key);
-      CacheLoader<String, Object> loader = policy.loader();
+      CacheLoader<Object> loader = policy.loader();
       if (loader == null) {
         return;
       }
@@ -569,7 +585,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       if (resident == null) {
         return;
       }
-      if (resident.getDataVersion() != task.dataVersion && resident.getHardExpireAtMs() != task.hardExpireAtMs) {
+      if (resident.dataVersion() != task.dataVersion && resident.getHardExpireAtMs() != task.hardExpireAtMs) {
         // The resident was replaced and its hard boundary moved (a write or a peer REFRESH), so this
         // cycle's plan no longer describes it: re-arm against the resident, carrying this cycle's
         // read evidence while it still falls inside the new window. A pure soft rewrite leaves the
@@ -587,7 +603,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
         value -> loader.isCacheable(task.key, value)
       );
       handedOff = true;
-      renewal.whenComplete((outcome, error) -> onRenewalSettled(task, outcome, error));
+      var unused = renewal.whenComplete((outcome, error) -> onRenewalSettled(task, outcome, error));
     } finally {
       if (!handedOff) {
         retire(task.key, task);
@@ -656,7 +672,8 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    * @return whether a retry was armed
    */
   private boolean retryAfterBackoff(WarmTask task) {
-    if (task.retries >= MAX_RETRY_BACKOFFS || stoppedOrDisabled()) {
+    int retries = task.retries();
+    if (retries >= MAX_RETRY_BACKOFFS || stoppedOrDisabled()) {
       return false;
     }
     CacheEntry resident = liveResident(task.key);
@@ -671,12 +688,12 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
 
     WarmTask retry = new WarmTask(
       task.key,
-      resident.getDataVersion(),
+      resident.dataVersion(),
       resident.getHardExpireAtMs(),
       plan.targetDeadlineMs(),
       task.armedAtMonoMs,
       task.lastReadMonoMs,
-      task.retries + 1
+      retries + 1
     );
     WarmTask armed = tasks.compute(task.key, (k, existing) -> {
       // Only the cycle that produced this retry may install it. A missing entry means the cycle was
@@ -753,7 +770,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
 
   /**
    * Whether the key can keep warm under its resolved policy and current heat signals. Uses
-   * {@link KeyPolicyRegistry#resolveForKeepWarm(String)} so a deployment with no active keep-warm
+   * {@link KeyPolicyStore#resolveForKeepWarm(String)} so a deployment with no active keep-warm
    * pattern skips the prefix scan entirely.
    */
   private boolean canKeepWarm(String key) {
@@ -781,9 +798,11 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
    * <p><b>Eligibility is the declared TTL, not the remaining window.</b> An entry that became hot
    * with 1.5 s left of a 60 s hard TTL is exactly the entry that needs renewing now; checking
    * {@code remaining < minWindow} would refuse it and let a live hot key expire. The
-   * remaining window only shapes the lead: it is capped at a quarter of the window and never below
-   * 1 s unless the window itself is smaller, so lead plus jitter always consumes less than 3/8 of
-   * it, and a window already inside the floor renews at {@link #MIN_INTERVAL_MS}.
+   * remaining window shapes the safety lead ({@code clamp(window / 8, min(LEAD_FLOOR_MS, leadMax),
+   * leadMax)} where {@code leadMax = min(KEEP_WARM_LEAD_MAX_MS, window / 4)}). An additional
+   * one-sided subtractive jitter sampled uniformly from {@code [0, min(floor(window *
+   * keepWarmJitter), max(0, window - lead - MIN_INTERVAL_MS))]} disperses simultaneous renewals,
+   * and the final delay is clamped to at least {@link #MIN_INTERVAL_MS}.
    *
    * @param entry   the resident entry whose deadlines bound the renewal
    * @param nowMono one monotonic sample for this event
@@ -794,7 +813,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     if (hardDeadline == Long.MAX_VALUE && softDeadline == Long.MAX_VALUE) {
       return null;
     }
-    long minWindow = config.getKeepWarm().getMinWindowMs();
+    long minWindow = ZetaWarmProperties.KEEP_WARM_MIN_WINDOW_MS;
     long target;
     if (
       entry.getSoftTtlMs() >= minWindow &&
@@ -810,15 +829,18 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
     }
 
     long window = Math.max(0L, target - nowMono);
-    long leadMax = Math.min(config.getKeepWarm().getLeadMaxMs(), window / 4L);
+    long leadMax = Math.min(ZetaWarmProperties.KEEP_WARM_LEAD_MAX_MS, window / 4L);
     long leadFloor = Math.min(LEAD_FLOOR_MS, leadMax);
     long lead = Math.max(leadFloor, Math.min(leadMax, window / 8L));
-    long jitter = lead > 1L ? ThreadLocalRandom.current().nextLong(lead / 2L) : 0L;
+    double jitterRatio = config.getKeepWarmJitter();
+    long maxSpread = Math.max(0L, window - lead - MIN_INTERVAL_MS);
+    long jitterSpan = jitterRatio > 0.0d ? Math.min((long) (window * jitterRatio), maxSpread) : 0L;
+    long jitter = jitterSpan > 0L ? ThreadLocalRandom.current().nextLong(jitterSpan + 1L) : 0L;
     return new RenewalPlan(Math.max(MIN_INTERVAL_MS, window - lead - jitter), target);
   }
 
   /** Stops all scheduled renewals at context shutdown. */
-  @Override
+  @PreDestroy
   public void destroy() {
     closed = true;
     tasks.values().forEach(this::cancelTask);
@@ -832,22 +854,18 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
   /** One per-key warm cycle, bound to one data version and one hard deadline. */
   private static final class WarmTask {
 
-    /** What the cycle is doing: a pending fire, a definitive refusal for this version, or removed. */
-    private enum State {
-      ARMED,
-      EXHAUSTED,
-      CANCELLED,
-    }
+    private static final int STATE_ARMED = 0;
+    private static final int STATE_EXHAUSTED = 1;
+    private static final int STATE_CANCELLED = 2;
+    private static final int STATE_MASK = 0x3;
+    private static final int RETRY_SHIFT = 2;
 
-    /** Atomic state-transition handle over {@link #state}. */
-    private static final VarHandle STATE;
-
-    /** Atomic max-merge handle over {@link #lastReadMonoMs}. */
+    private static final VarHandle STATE_AND_RETRIES;
     private static final VarHandle LAST_READ;
 
     static {
       try {
-        STATE = MethodHandles.lookup().findVarHandle(WarmTask.class, "state", State.class);
+        STATE_AND_RETRIES = MethodHandles.lookup().findVarHandle(WarmTask.class, "stateAndRetries", int.class);
         LAST_READ = MethodHandles.lookup().findVarHandle(WarmTask.class, "lastReadMonoMs", long.class);
       } catch (ReflectiveOperationException e) {
         throw new ExceptionInInitializerError(e);
@@ -856,32 +874,14 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
 
     private final String key;
     private final long dataVersion;
-    /** The hard deadline of the resident this cycle was planned against. */
     private final long hardExpireAtMs;
-    /** The soft or hard deadline {@link #planRenewal} aimed for, used to ignore pure soft rewrites. */
     private final long targetDeadlineMs;
     private final long armedAtMonoMs;
-    /** How many capacity refusals this cycle already retried. */
-    private final int retries;
-    private volatile State state = State.ARMED;
-    /**
-     * Highest read evidence of this cycle, raised only through {@link #LAST_READ}. Volatile so the
-     * plain reader in {@code scheduleWithPolicy} observes a whole value: the CAS-merged field is a
-     * {@code long}, and a non-volatile read of it can tear.
-     */
+    /** Low 2 bits hold lifecycle state; upper 30 bits hold the immutable retry count. */
+    private volatile int stateAndRetries;
     private volatile long lastReadMonoMs;
     private volatile @Nullable ScheduledFuture<?> future;
 
-    /**
-     * @param key              the business key
-     * @param dataVersion      the resident version this task is bound to
-     * @param hardExpireAtMs   the hard deadline it was planned against
-     * @param targetDeadlineMs the deadline the renewal aims for
-     * @param armedAtMonoMs    when this warm cycle began, or the previous cycle's start when a write
-     *                         replaced it
-     * @param initialReadMonoMs the read evidence carried into this cycle, or {@link Long#MIN_VALUE}
-     * @param retries          how many capacity refusals this cycle already retried
-     */
     private WarmTask(
       String key,
       long dataVersion,
@@ -897,20 +897,25 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       this.targetDeadlineMs = targetDeadlineMs;
       this.armedAtMonoMs = armedAtMonoMs;
       this.lastReadMonoMs = initialReadMonoMs;
-      this.retries = retries;
+      this.stateAndRetries = (retries << RETRY_SHIFT) | STATE_ARMED;
     }
 
-    /**
-     * Raises the read evidence to {@code nowMono}. Never lowers it: a read tide carries one sample
-     * for the whole batch, while a task replaced during that walk is armed by a newer cycle — an
-     * unconditional write of the older sample would push the evidence back before
-     * {@link #armedAtMonoMs} and make the next fire read "no local read" for a key that was just
-     * served.
-     *
-     * <p>An already-satisfying evidence is not re-merged within {@link #READ_EVIDENCE_RESOLUTION_MS}:
-     * a warm key's every tide would otherwise pay a compare-and-exchange for a flag that is already
-     * true, and 500 ms is far below the 2 s window the flag is judged in.
-     */
+    private int state() {
+      return stateAndRetries & STATE_MASK;
+    }
+
+    private int retries() {
+      return stateAndRetries >>> RETRY_SHIFT;
+    }
+
+    private boolean isArmed() {
+      return state() == STATE_ARMED;
+    }
+
+    private boolean isExhausted() {
+      return state() == STATE_EXHAUSTED;
+    }
+
     private void recordRead(long nowMono) {
       long cur = lastReadMonoMs;
       if (cur >= armedAtMonoMs && nowMono - cur < READ_EVIDENCE_RESOLUTION_MS) {
@@ -925,30 +930,19 @@ public final class KeepWarm implements WarmScheduler, ReadObserver, DisposableBe
       }
     }
 
-    /**
-     * Makes this cycle exhausted, returning whether <em>this</em> call performed the transition. A
-     * cycle already cancelled or exhausted returns {@code false}, so the placeholder counter moves
-     * exactly once per task.
-     */
     private boolean markExhaustedOnce() {
-      return STATE.compareAndSet(this, State.ARMED, State.EXHAUSTED);
+      int shifted = stateAndRetries & ~STATE_MASK;
+      return STATE_AND_RETRIES.compareAndSet(this, shifted | STATE_ARMED, shifted | STATE_EXHAUSTED);
     }
 
-    /**
-     * Cancels the pending scheduled fire and reports whether the cycle was an exhausted
-     * placeholder, which is what the caller needs to release its count. A task already dequeued by
-     * the scheduler cannot be stopped here; {@link #state} is what keeps it from spending a
-     * renewal.
-     *
-     * @return whether the task was {@link State#EXHAUSTED} before this call
-     */
     private boolean cancelAndWasExhausted() {
-      State previous = (State) STATE.getAndSet(this, State.CANCELLED);
+      int shifted = stateAndRetries & ~STATE_MASK;
+      int previous = (int) STATE_AND_RETRIES.getAndSet(this, shifted | STATE_CANCELLED);
       ScheduledFuture<?> scheduled = future;
       if (scheduled != null) {
         scheduled.cancel(false);
       }
-      return previous == State.EXHAUSTED;
+      return (previous & STATE_MASK) == STATE_EXHAUSTED;
     }
   }
 }

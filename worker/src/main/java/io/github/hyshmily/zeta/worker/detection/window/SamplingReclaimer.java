@@ -88,6 +88,9 @@ public final class SamplingReclaimer<V> {
 
   private final int sampleSize;
 
+  /** Optional edge-triggered callback invoked outside {@link #lock} when relief flips to armed. */
+  private volatile @Nullable Runnable onRelief;
+
   /**
    * Cumulative idle entries reclaimed to admit a new key at the cap. Written by one thread — the
    * holder of {@link #lock} — so a plain volatile field carries it; a {@link LongAdder} would add a
@@ -146,9 +149,36 @@ public final class SamplingReclaimer<V> {
    * @param maxTrackedKeys the admission cap; {@code <= 0} disables it
    */
   public SamplingReclaimer(ConcurrentHashMap<String, V> map, int sampleSize, long maxTrackedKeys) {
+    this(map, sampleSize, maxTrackedKeys, null);
+  }
+
+  /**
+   * Creates a reclaimer over the given map with an optional edge-triggered relief callback.
+   *
+   * @param map            the map to sample
+   * @param sampleSize     the maximum number of entries visited per pass
+   * @param maxTrackedKeys the admission cap; {@code <= 0} disables it
+   * @param onRelief       optional callback invoked outside {@link #lock} when relief flips armed
+   */
+  public SamplingReclaimer(
+    ConcurrentHashMap<String, V> map,
+    int sampleSize,
+    long maxTrackedKeys,
+    @Nullable Runnable onRelief
+  ) {
     this.map = map;
     this.sampleSize = sampleSize;
     this.maxTrackedKeys = maxTrackedKeys;
+    this.onRelief = onRelief;
+  }
+
+  /**
+   * Registers or clears the edge-triggered relief callback invoked outside {@link #lock}.
+   *
+   * @param onRelief callback to schedule a prompt relief sweep, or {@code null} to disable
+   */
+  public void setOnRelief(@Nullable Runnable onRelief) {
+    this.onRelief = onRelief;
   }
 
   /**
@@ -206,6 +236,7 @@ public final class SamplingReclaimer<V> {
     }
 
     boolean admitted;
+    boolean notifyRelief = false;
     try {
       long count = map.mappingCount();
       if (count < cap) {
@@ -231,13 +262,16 @@ public final class SamplingReclaimer<V> {
             saturatedUntilMs = Long.MIN_VALUE;
           }
           if (afterCount >= cap) {
-            requestRelief();
+            notifyRelief = requestRelief();
           }
           admitted = true;
         }
       }
     } finally {
       lock.unlock();
+    }
+    if (notifyRelief) {
+      notifyRelief();
     }
     return admitted || reject(key);
   }
@@ -303,11 +337,19 @@ public final class SamplingReclaimer<V> {
   }
 
   /**
-   * Arms the periodic relief scan; the read-before-write avoids a needless cache-line bounce.
+   * Arms the relief scan on the {@code false -> true} edge; the read-before-CAS avoids cache-line
+   * bounces while relief is already armed.
+   *
+   * @return {@code true} only for the caller that transitioned relief from {@code false} to {@code true}
    */
-  private void requestRelief() {
-    if (!reliefRequested.getOpaque()) {
-      reliefRequested.set(true);
+  private boolean requestRelief() {
+    return !reliefRequested.getOpaque() && reliefRequested.compareAndSet(false, true);
+  }
+
+  private void notifyRelief() {
+    Runnable callback = onRelief;
+    if (callback != null) {
+      callback.run();
     }
   }
 
@@ -320,7 +362,9 @@ public final class SamplingReclaimer<V> {
    * @return always {@code false}
    */
   private boolean reject(String key) {
-    requestRelief();
+    if (requestRelief()) {
+      notifyRelief();
+    }
     rejectedNewKeys.increment();
     if (log.isDebugEnabled()) {
       log.debug(

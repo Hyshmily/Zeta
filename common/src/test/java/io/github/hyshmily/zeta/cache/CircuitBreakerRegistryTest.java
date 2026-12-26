@@ -17,23 +17,28 @@ package io.github.hyshmily.zeta.cache;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCircuitBreakerProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
-import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
+import io.github.hyshmily.zeta.policy.DefaultKeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /** Shard selection: the policy's longest-prefix rule, shared with the breaker. */
+@ZetaUnitTest
 class CircuitBreakerRegistryTest {
 
   @Test
   @DisplayName("keys under one prefix share a breaker, keys under another do not")
   void keysShardOnThePolicyPrefix() {
     CircuitBreakerRegistry registry = new CircuitBreakerRegistry(
-      new ZetaProperties.CircuitBreaker(),
+      new ZetaCircuitBreakerProperties(),
       16,
       frozenPolicies()
     );
@@ -48,7 +53,7 @@ class CircuitBreakerRegistryTest {
   @DisplayName("an exact pattern shards on its own key")
   void exactKeyShardsOnItself() {
     CircuitBreakerRegistry registry = new CircuitBreakerRegistry(
-      new ZetaProperties.CircuitBreaker(),
+      new ZetaCircuitBreakerProperties(),
       16,
       frozenPolicies()
     );
@@ -61,7 +66,7 @@ class CircuitBreakerRegistryTest {
   @DisplayName("a key no pattern governs shards on the default bucket")
   void unmatchedKeyShardsOnTheDefaultBucket() {
     CircuitBreakerRegistry registry = new CircuitBreakerRegistry(
-      new ZetaProperties.CircuitBreaker(),
+      new ZetaCircuitBreakerProperties(),
       16,
       frozenPolicies()
     );
@@ -73,7 +78,7 @@ class CircuitBreakerRegistryTest {
   @Test
   @DisplayName("a null key and a registry without policies both use the default bucket")
   void nullKeyAndNoPoliciesUseTheDefaultBucket() {
-    CircuitBreakerRegistry withoutPolicies = new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 16, null);
+    CircuitBreakerRegistry withoutPolicies = new CircuitBreakerRegistry(new ZetaCircuitBreakerProperties(), 16, null);
 
     assertThat(withoutPolicies.shardOf("users:1")).isEqualTo(CircuitBreakerRegistry.DEFAULT_BUCKET);
     assertThat(withoutPolicies.shardOf(null)).isEqualTo(CircuitBreakerRegistry.DEFAULT_BUCKET);
@@ -83,7 +88,7 @@ class CircuitBreakerRegistryTest {
   @Test
   @DisplayName("breakerForShard creates one breaker per shard and reuses it")
   void breakerPerShardIsReused() {
-    CircuitBreakerRegistry registry = new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 16, null);
+    CircuitBreakerRegistry registry = new CircuitBreakerRegistry(new ZetaCircuitBreakerProperties(), 16, null);
 
     CircuitBreaker shard = registry.breakerForShard("users:");
     assertThat(registry.breakerForShard("users:")).isSameAs(shard);
@@ -93,7 +98,7 @@ class CircuitBreakerRegistryTest {
   @Test
   @DisplayName("close drops every live shard")
   void closeDropsEveryShard() {
-    CircuitBreakerRegistry registry = new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 16, null);
+    CircuitBreakerRegistry registry = new CircuitBreakerRegistry(new ZetaCircuitBreakerProperties(), 16, null);
     CircuitBreaker before = registry.breakerForShard("users:");
 
     registry.close();
@@ -102,12 +107,12 @@ class CircuitBreakerRegistryTest {
   }
 
   /** The policy every shard test reads: one prefix family, one exact key, nothing else. */
-  private static KeyPolicyRegistry frozenPolicies() {
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(new ZetaProperties());
-    DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
-    warm.pattern("home_banner", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
-    policies.validateAndFreeze();
-    return policies;
+  private static KeyPolicyStore frozenPolicies() {
+    KeyPolicyStore store = new KeyPolicyStore(new ZetaCacheProperties(), new ZetaWarmProperties());
+    KeyPolicyRegistry policies = DefaultKeyPolicyRegistry.create(store);
+    policies.pattern("users:*", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
+    policies.pattern("home_banner", rule -> rule.prewarm(HeatTrigger.LOCAL).loader(key -> "v"));
+    store.validateAndFreeze();
+    return store;
   }
 }

@@ -17,397 +17,255 @@ package io.github.hyshmily.zeta.endpoint;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.AccessCounter;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
+import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
+import io.github.hyshmily.zeta.heat.DecisionStamp;
+import io.github.hyshmily.zeta.heat.HeatDirectory;
+import io.github.hyshmily.zeta.heat.WorkerDecision;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
+import io.github.hyshmily.zeta.policy.DefaultKeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
-import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
+import io.github.hyshmily.zeta.scheduler.KeepWarm;
+import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
-import io.github.hyshmily.zeta.util.clock.StampClock;
+import io.github.hyshmily.zeta.sync.local.SyncReceiver;
+import io.github.hyshmily.zeta.sync.worker.WorkerListener;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.util.NodeIdentity;
+import io.github.hyshmily.zeta.util.TimeSource;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException;
 
 /**
- * Aggregate verification for {@link ZetaEndpoint}.
- *
- * <p>Covers every field in every section (local, worker, sync), HeavyKeeper-specific
- * algorithm parameters, null-safety for all components, and partial-deployment scenarios.
+ * Verification for the unified {@code /actuator/zeta} {@link ZetaEndpoint}: summary diagnostics,
+ * per-key inspection, key redaction, absent-ring tolerance, and value non-exposure.
  */
 @SuppressWarnings("unchecked")
+@ZetaUnitTest
 class ZetaEndpointTest {
 
   private TopK hotKeyDetector;
   private Cache<String, CacheEntry> caffeineCache;
-  private SingleFlight singleFlight;
-  private KeyReporter keyReporter;
-  private BackgroundRefresher backgroundRefresher;
-  private StampClock stampClock;
-  private HealthView healthView;
   private AccessCounter accessCounter;
-  private CacheSyncListener syncListener;
+  private KeyReporter keyReporter;
+  private WorkerListener workerListener;
+  private SyncReceiver syncReceiver;
+  private HeatDirectory heatDirectory;
+  private KeyPolicyStore policyStore;
+  private KeepWarm keepWarm;
+  private CircuitBreakerRegistry circuitBreakers;
+  private ConsistentHashRing ring;
+  private HealthView healthView;
+  private TtlPolicy ttlPolicy;
 
   @BeforeEach
-  @SuppressWarnings("unchecked")
   void setUp() {
     hotKeyDetector = mock(TopK.class);
-    caffeineCache = mock(Cache.class);
-    singleFlight = mock(SingleFlight.class);
-    keyReporter = mock(KeyReporter.class);
-    backgroundRefresher = mock(BackgroundRefresher.class);
-    stampClock = mock(StampClock.class);
-    healthView = mock(HealthView.class);
+    ZetaCacheProperties cacheProps = new ZetaCacheProperties();
+    ttlPolicy = new TtlPolicy(cacheProps);
+    caffeineCache = Caffeine.newBuilder().recordStats().build();
     accessCounter = mock(AccessCounter.class);
-    syncListener = mock(CacheSyncListener.class);
-    when(healthView.isClusterHealthy()).thenReturn(true);
-  }
-
-  /* helpers */
-
-  private ZetaEndpoint endpointWithAll() {
-    return ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
-      .keyRedactor(KeyRedactor.of(true))
-      .hotKeyDetector(hotKeyDetector)
-      .caffeineCache(caffeineCache)
-      .singleFlight(singleFlight)
-      .hotKeyReporter(keyReporter)
-      .backgroundRefresher(backgroundRefresher)
-      .stampClock(stampClock)
-      .healthView(healthView)
-      .accessCounter(accessCounter)
-      .syncListener(syncListener)
-      .build();
-  }
-
-  private void mockTopK(TopK topK, List<Item> items, long total) {
-    when(topK.listTopN(100)).thenReturn(items);
-    when(topK.total()).thenReturn(total);
-  }
-
-  /**
-   * The default response carries the business key as-is: an operator reading the ranking needs the
-   * key they can look up elsewhere. Redaction is the opt-in.
-   */
-  @Test
-  void defaultEndpointReturnsTheBusinessKey() {
-    mockTopK(hotKeyDetector, List.of(new Item("13800000000", 3)), 3L);
-    ZetaEndpoint endpoint = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
-      .hotKeyDetector(hotKeyDetector)
-      .build();
-
-    Map<String, Object> local = (Map<String, Object>) endpoint.hotKeyInfo(100).get("local");
-
-    List<Map<String, Object>> topK = (List<Map<String, Object>>) local.get("topK");
-    assertThat(topK.get(0)).containsEntry("key", "13800000000").containsEntry("count", 3L);
-  }
-
-  /**
-   * With redaction turned on, the ranking keeps its shape and counts but carries a token whose
-   * length suffix keeps two different-length keys distinguishable.
-   */
-  @Test
-  void redactingEndpointRendersTopKKeysAsTokens() {
-    mockTopK(hotKeyDetector, List.of(new Item("13800000000", 3)), 3L);
-    ZetaEndpoint endpoint = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
-      .keyRedactor(KeyRedactor.of(false))
-      .hotKeyDetector(hotKeyDetector)
-      .build();
-
-    Map<String, Object> local = (Map<String, Object>) endpoint.hotKeyInfo(100).get("local");
-
-    List<Map<String, Object>> topK = (List<Map<String, Object>>) local.get("topK");
-    assertThat(topK.get(0)).containsEntry("count", 3L);
-    String rendered = (String) topK.get(0).get("key");
-    assertThat(rendered).startsWith("k#").endsWith("(len=11)").doesNotContain("13800000000");
-  }
-
-  /* all components present */
-
-  /**
-   * Verifies that hotKeyInfo returns all three sections (local, worker, sync) with their respective fields when all components are present.
-   */
-  @Test
-  void hotKeyInfo_shouldContainLocalWorkerAndSyncSections() {
-    mockTopK(hotKeyDetector, List.of(new Item("k1", 10), new Item("k2", 7)), 200L);
-    when(caffeineCache.estimatedSize()).thenReturn(42L);
-    when(singleFlight.estimatedInFlightSize()).thenReturn(3L);
-    when(keyReporter.dispatcherStats()).thenReturn(new KeyReporter.DispatcherStats(7, 2, 0, 0, 1));
-    when(accessCounter.pendingKeyCount()).thenReturn(5L);
-    when(backgroundRefresher.availablePermits()).thenReturn(50);
-    when(stampClock.skewMillis()).thenReturn(0L);
-    when(syncListener.foreignAppDrops()).thenReturn(4L);
-    when(syncListener.lastForeignApp()).thenReturn("other-app");
-    when(syncListener.nodeIdCollisions()).thenReturn(2L);
-
-    Map<String, Object> info = endpointWithAll().hotKeyInfo(100);
-
-    assertThat(info).containsKeys("instanceId", "jvmId");
-    assertThat(info).doesNotContainKey("dataVersionNodeId");
-    assertThat(info).containsKeys("local", "worker", "sync");
-
-    // ── local ──
-    Map<String, Object> local = (Map<String, Object>) info.get("local");
-    assertThat(local).containsEntry("totalRequests", 200L);
-    assertThat(local).containsKey("topK");
-    @SuppressWarnings("unchecked")
-    List<Map<String, Object>> topK = (List<Map<String, Object>>) local.get("topK");
-    assertThat(topK.get(0)).containsEntry("key", "k1").containsEntry("count", 10L).doesNotContainKey("add");
-    assertThat(local).containsEntry("cacheSize", 42L);
-    assertThat(local).containsEntry("inFlightSize", 3L);
-    assertThat(local).containsEntry("reportQueueDepth", 7);
-    assertThat(local).containsEntry("reportQueueFullCount", 1L);
-    assertThat(local).containsEntry("reportPublishFailedCount", 0L);
-    assertThat(local).containsEntry("reportPendingKeys", 5L);
-    assertThat(local).containsEntry("refreshPoolAvailable", 50);
-    assertThat(local).containsEntry("versionClockSkewMillis", 0L);
-    assertThat(local)
-      .as("configuration echoes, derived counts and internals are not exposed")
-      .doesNotContainKeys(
-        "reportExpiredCount",
-        "topKCount",
-        "recentlyExpelled",
-        "expelledQueueSize",
-        "expelledQueueRemaining",
-        "topKCapacity",
-        "sketchWidth",
-        "sketchDepth",
-        "minCountThreshold",
-        "cacheMaxSize",
-        "inFlightMaxSize",
-        "inFlightTtlSec",
-        "inFlightTimeoutSec",
-        "reportQueueCapacity",
-        "hardTtlMs",
-        "softTtlMs",
-        "hotHardTtlMs",
-        "hotSoftTtlMs",
-        "refreshFailureLeased",
-        "leaseStaleCapped",
-        "leaseSuppressedByClassifier"
-      );
-
-    // ── worker ──
-    Map<String, Object> worker = (Map<String, Object>) info.get("worker");
-    assertThat(worker).containsKey("health");
-
-    // ── sync ──
-    Map<String, Object> sync = (Map<String, Object>) info.get("sync");
-    assertThat(sync).containsEntry("foreignAppDrops", 4L);
-    assertThat(sync).containsEntry("lastForeignApp", "other-app");
-    assertThat(sync).containsEntry("nodeIdCollisions", 2L);
-    assertThat(sync).doesNotContainKey("dedupCacheSize");
-  }
-
-  /* algorithm parameters are configuration, not runtime state */
-
-  /**
-   * The detector's algorithm parameters (capacity, sketch width/depth, min add) are
-   * configuration: identical between scrapes and readable from {@code configprops}. The
-   * response carries only what the detector observes — the ranking and the total.
-   */
-  @Test
-  void localSection_shouldNotExposeDetectorConfiguration() {
-    HeavyKeeper hk = new HeavyKeeper(10, 500, 4, 0.9, 5, 10_000, 3, false);
-    hk.addDirect("k1", 20);
-    ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
-      .hotKeyDetector(hk)
-      .caffeineCache(caffeineCache)
-      .singleFlight(singleFlight)
-      .hotKeyReporter(keyReporter)
-      .healthView(healthView)
-      .build();
-    when(caffeineCache.estimatedSize()).thenReturn(10L);
-
-    Map<String, Object> info = ep.hotKeyInfo(100);
-    Map<String, Object> local = (Map<String, Object>) info.get("local");
-
-    assertThat((List<?>) local.get("topK")).hasSize(1);
-    assertThat(local).doesNotContainKeys(
-      "topKCapacity",
-      "sketchWidth",
-      "sketchDepth",
-      "minCountThreshold",
-      "topKCount",
-      "expelledQueueSize",
-      "expelledQueueRemaining",
-      "recentlyExpelled"
+    keyReporter = mock(KeyReporter.class);
+    workerListener = mock(WorkerListener.class);
+    syncReceiver = mock(SyncReceiver.class);
+    heatDirectory = new HeatDirectory(64, 60_000L, Runnable::run, healthView, ring);
+    policyStore = new KeyPolicyStore(cacheProps, new ZetaWarmProperties());
+    DefaultKeyPolicyRegistry.create(policyStore).pattern("users:*", rule ->
+      rule.hardTtl(Duration.ofMinutes(1)).loader(k -> "v")
     );
+    policyStore.validateAndFreeze();
+    keepWarm = mock(KeepWarm.class);
+    circuitBreakers = mock(CircuitBreakerRegistry.class);
+    ring = mock(ConsistentHashRing.class);
+    healthView = mock(HealthView.class);
+    when(healthView.isClusterHealthy()).thenReturn(true);
+    when(healthView.isCurrentIncarnation("w1", 2L)).thenReturn(true);
+    when(healthView.aliveWorkerCount()).thenReturn(2);
+    when(ring.getNodes()).thenReturn(Set.of("w2", "w1"));
+    when(ring.locateNode("users:42", healthView)).thenReturn("w1");
   }
 
-  /* null components */
-
-  /**
-   * Verifies that hotKeyInfo omits all three sections when all optional components are null.
-   */
-  @Test
-  void hotKeyInfo_shouldOmitSectionWhenAllComponentsNull() {
-    ZetaEndpoint minimal = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
-      .build();
-    Map<String, Object> info = minimal.hotKeyInfo(100);
-    assertThat(info).doesNotContainKeys("local", "worker", "sync");
-    assertThat(info).containsKeys("instanceId", "jvmId");
-  }
-
-  @Test
-  void hotKeyInfo_shouldRejectANonPositiveLimit() {
-    ZetaEndpoint ep = endpointWithAll();
-
-    assertThatThrownBy(() -> ep.hotKeyInfo(0))
-      .as("a caller error is a 400, not a silently clamped value")
-      .isInstanceOf(InvalidEndpointRequestException.class);
-  }
-
-  @Test
-  void hotKeyInfo_shouldCapTheTopKRequest() {
-    when(hotKeyDetector.listTopN(1_000)).thenReturn(List.of());
-    when(hotKeyDetector.total()).thenReturn(0L);
-
-    endpointWithAll().hotKeyInfo(10_000_000);
-
-    verify(hotKeyDetector).listTopN(1_000);
-  }
-
-  /* partial: only local, no worker/sync */
-
-  /**
-   * Verifies that hotKeyInfo includes local but omits worker and sync when only local components are provided.
-   */
-  @Test
-  void hotKeyInfo_shouldOmitWorkerAndSyncWhenOnlyLocalComponents() {
-    when(hotKeyDetector.listTopN(100)).thenReturn(List.of());
-    when(hotKeyDetector.total()).thenReturn(0L);
-    when(caffeineCache.estimatedSize()).thenReturn(5L);
-    ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
+  private ZetaEndpoint fullEndpoint(KeyRedactor redactor) {
+    return ZetaEndpoint.builder()
+      .appName("orders")
+      .identity(NodeIdentity.resolve("inst-1", 7))
+      .keyRedactor(redactor)
       .hotKeyDetector(hotKeyDetector)
       .caffeineCache(caffeineCache)
+      .accessCounter(accessCounter)
+      .hotKeyReporter(keyReporter)
+      .workerListener(workerListener)
+      .syncReceiver(syncReceiver)
+      .heatDirectory(heatDirectory)
+      .policyStore(policyStore)
+      .keepWarm(keepWarm)
+      .circuitBreakers(circuitBreakers)
+      .ring(ring)
+      .ttlPolicy(ttlPolicy)
+      .healthView(healthView)
       .build();
-
-    Map<String, Object> info = ep.hotKeyInfo(100);
-    assertThat(info).containsKey("local");
-    assertThat(info).doesNotContainKeys("worker", "sync");
   }
 
-  /* partial: only sync, no local/worker */
-
-  /**
-   * Verifies that hotKeyInfo includes sync but omits local and worker when only sync components are provided.
-   */
   @Test
-  void hotKeyInfo_shouldIncludeSyncWhenOnlySyncComponents() {
-    when(syncListener.foreignAppDrops()).thenReturn(3L);
-    ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
-      .syncListener(syncListener)
-      .build();
+  void summaryContainsUnifiedLocalReportAndClusterSectionsWithoutJvmId() {
+    long now = TimeSource.monotonicMillis();
+    caffeineCache.put("users:42", CacheEntry.create("secret-value", 99L, 60_000L, now + 60_000L, 0L, Long.MAX_VALUE));
+    assertThat(caffeineCache.getIfPresent("users:42")).isNotNull();
+    assertThat(caffeineCache.getIfPresent("missing")).isNull();
+    when(hotKeyDetector.estimatedSize()).thenReturn(2);
+    when(hotKeyDetector.total()).thenReturn(200L);
+    when(hotKeyDetector.listTopN(100)).thenReturn(List.of(new Item("users:42", 120L)));
+    when(keepWarm.armedCount()).thenReturn(3);
+    when(circuitBreakers.openShardCount()).thenReturn(1);
+    when(keyReporter.dispatcherStats()).thenReturn(new KeyReporter.DispatcherStats(7, 2, 0, 3, 5));
+    when(accessCounter.pendingKeyCount()).thenReturn(9L);
+    for (int i = 0; i < 4; i++) {
+      heatDirectory.grant(new WorkerDecision("hot:" + i, DecisionStamp.hot(i + 1L, "w1", 2L), i + 1L));
+    }
+    when(syncReceiver.foreignAppDrops()).thenReturn(2L);
+    when(workerListener.foreignAppDrops()).thenReturn(6L);
+    when(workerListener.coolDispatchRejections()).thenReturn(1L);
+    when(healthView.getLastAnyHeartbeatTime()).thenReturn(0L);
 
-    Map<String, Object> info = ep.hotKeyInfo(100);
-    assertThat(info).doesNotContainKeys("local", "worker");
-    assertThat(info).containsKey("sync");
-    assertThat(((Map<String, Object>) info.get("sync"))).containsEntry("foreignAppDrops", 3L);
+    Map<String, Object> info = fullEndpoint(KeyRedactor.of(true)).info(null);
+
+    assertThat(info)
+      .containsEntry("appName", "orders")
+      .containsEntry("instanceId", "inst-1")
+      .containsEntry("nodeId", 7L);
+    assertThat(info).doesNotContainKey("jvmId");
+
+    Map<String, Object> local = (Map<String, Object>) info.get("local");
+    assertThat(local)
+      .containsEntry("cacheSize", 1L)
+      .containsEntry("cacheHits", 1L)
+      .containsEntry("cacheMisses", 1L)
+      .containsEntry("cacheHitRate", 0.5d)
+      .containsEntry("topKSize", 2)
+      .containsEntry("topKCount", 200L)
+      .containsEntry("policyRules", 1)
+      .containsEntry("keepWarmArmed", 3)
+      .containsEntry("circuitBreakerOpenShards", 1);
+    List<Map<String, Object>> topKeys = (List<Map<String, Object>>) local.get("topKeys");
+    assertThat(topKeys).containsExactly(Map.of("key", "users:42", "count", 120L));
+
+    Map<String, Object> report = (Map<String, Object>) info.get("report");
+    assertThat(report)
+      .containsEntry("enabled", true)
+      .containsEntry("queueDepth", 7)
+      .containsEntry("dropped", 5L)
+      .containsEntry("publishFailed", 3L)
+      .containsEntry("pendingKeys", 9L);
+
+    Map<String, Object> cluster = (Map<String, Object>) info.get("cluster");
+    assertThat(cluster)
+      .containsEntry("health", "healthy")
+      .containsEntry("aliveWorkers", 2)
+      .containsEntry("ringNodes", List.of("w1", "w2"))
+      .containsEntry("msSinceLastAnyHeartbeat", -1L)
+      .containsEntry("leases", 4)
+      .containsEntry("foreignAppDrops", 8L)
+      .containsEntry("coolDispatchRejections", 1L);
   }
 
-  /* worker section with multiple shards */
-
-  /**
-   * Verifies that the worker section lists health info for all known Worker nodes.
-   */
   @Test
-  void workerSection_shouldListWorkerHealth() {
-    ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
+  void defaultRedactorRedactsSummaryTopKeysAndPerKeyEcho() {
+    when(hotKeyDetector.listTopN(100)).thenReturn(List.of(new Item("13800000000", 3L)));
+    ZetaEndpoint endpoint = ZetaEndpoint.builder()
+      .identity(NodeIdentity.resolve("inst", 1))
+      .hotKeyDetector(hotKeyDetector)
+      .ring(ring)
       .healthView(healthView)
       .build();
 
-    Map<String, Object> info = ep.hotKeyInfo(100);
-    Map<String, Object> worker = (Map<String, Object>) info.get("worker");
-    assertThat(worker).containsKey("health");
+    Map<String, Object> local = (Map<String, Object>) endpoint.info(null).get("local");
+    List<Map<String, Object>> topKeys = (List<Map<String, Object>>) local.get("topKeys");
+    assertThat((String) topKeys.get(0).get("key")).startsWith("k#").endsWith("(len=11)").doesNotContain("13800000000");
+
+    Map<String, Object> perKey = endpoint.info("13800000000");
+    assertThat((String) perKey.get("key")).startsWith("k#").endsWith("(len=11)").doesNotContain("13800000000");
   }
 
-  /* refresh pool permits */
-
-  /**
-   * Verifies that the local section reports the refresh limiter's free permits.
-   */
   @Test
-  void localSection_shouldReportRefreshPoolPermits() {
-    mockTopK(hotKeyDetector, List.of(), 0L);
-    when(caffeineCache.estimatedSize()).thenReturn(0L);
-    when(backgroundRefresher.availablePermits()).thenReturn(0);
-    ZetaEndpoint ep = endpointWithAll();
-    Map<String, Object> info = ep.hotKeyInfo(100);
-    Map<String, Object> local = (Map<String, Object>) info.get("local");
-    assertThat(local).containsEntry("refreshPoolAvailable", 0);
+  void perKeyInfoIncludesLeasePolicyAndOwnerWithoutExposingValue() {
+    long now = TimeSource.monotonicMillis();
+    caffeineCache.put(
+      "users:42",
+      CacheEntry.create("super-secret", 77L, 60_000L, now + 60_000L, 10_000L, now + 10_000L)
+    );
+    when(hotKeyDetector.contains("users:42")).thenReturn(true);
+    when(keepWarm.isArmed("users:42")).thenReturn(true);
+    heatDirectory.grant(new WorkerDecision("users:42", DecisionStamp.hot(55L, "w1", 2L), 55L));
+
+    Map<String, Object> keyInfo = fullEndpoint(KeyRedactor.of(true)).info("users:42");
+
+    assertThat(keyInfo)
+      .containsEntry("key", "users:42")
+      .containsEntry("resident", true)
+      .containsEntry("fresh", true)
+      .containsEntry("stale", false)
+      .containsEntry("dataVersion", 77L)
+      .containsEntry("localHot", true)
+      .containsEntry("clusterHot", true)
+      .containsEntry("keepWarmArmed", true)
+      .containsEntry("ringOwner", "w1")
+      .doesNotContainKey("value");
+    assertThat(keyInfo.values()).doesNotContain("super-secret");
+    assertThat((Long) keyInfo.get("remainingHardMs")).isPositive();
+    assertThat((Long) keyInfo.get("remainingSoftMs")).isPositive();
+    assertThat((Map<String, Object>) keyInfo.get("clusterLease"))
+      .containsEntry("nodeId", "w1")
+      .containsEntry("epoch", 2L)
+      .containsEntry("version", 55L);
+    assertThat((Map<String, Object>) keyInfo.get("policy"))
+      .containsEntry("matchedPattern", "users:*")
+      .containsEntry("prewarm", "OFF")
+      .containsEntry("keepWarm", "OFF")
+      .containsEntry("hasLoader", true);
   }
 
-  /* non-HeavyKeeper TopK should not expose algorithm params */
-
-  /**
-   * Verifies that the local section does NOT contain HeavyKeeper-specific keys when a non-HeavyKeeper TopK impl is used.
-   */
   @Test
-  void localSection_shouldNotExposeHeavyKeeperParamsForNonHeavyKeeper() {
-    TopK customTopK = mock(TopK.class);
-    when(customTopK.listTopN(100)).thenReturn(List.of(new Item("k1", 1)));
-    when(customTopK.total()).thenReturn(10L);
-    when(caffeineCache.estimatedSize()).thenReturn(0L);
-    ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
-      .hotKeyDetector(customTopK)
-      .caffeineCache(caffeineCache)
-      .healthView(healthView)
-      .build();
+  void blankKeyIsRejectedAndAbsentRingOrHealthViewDegradesGracefully() {
+    ZetaEndpoint minimal = ZetaEndpoint.builder().identity(NodeIdentity.resolve("inst", 1)).build();
+    assertThatThrownBy(() -> minimal.info("")).isInstanceOf(InvalidEndpointRequestException.class);
+    assertThatThrownBy(() -> minimal.info("   ")).isInstanceOf(InvalidEndpointRequestException.class);
 
-    Map<String, Object> info = ep.hotKeyInfo(100);
-    Map<String, Object> local = (Map<String, Object>) info.get("local");
+    Map<String, Object> summary = minimal.info(null);
+    assertThat(summary).containsKeys("appName", "instanceId", "nodeId", "local", "report", "cluster");
+    assertThat(summary).doesNotContainKey("jvmId");
+    assertThat((Map<String, Object>) summary.get("report")).containsEntry("enabled", false);
 
-    assertThat((List<?>) local.get("topK")).hasSize(1);
-    assertThat(local).doesNotContainKeys("topKCapacity", "sketchWidth", "sketchDepth", "minCountThreshold");
-  }
+    Map<String, Object> missingKey = minimal.info("users:99");
+    assertThat(missingKey)
+      .containsEntry("resident", false)
+      .containsEntry("localHot", false)
+      .containsEntry("clusterHot", false)
+      .containsEntry("clusterLease", null)
+      .containsEntry("policy", null)
+      .containsEntry("ringOwner", null);
 
-  /* worker section with null health view */
-
-  /**
-   * Verifies that the worker section omits health when the health view provider returns null.
-   */
-  @Test
-  void workerSection_shouldBeOmittedWhenNoWorkerComponentExists() {
-    ZetaEndpoint ep = ZetaEndpoint.builder()
-      .identity(io.github.hyshmily.zeta.util.NodeIdentity.resolve("test", 1))
-      .build();
-
-    Map<String, Object> info = ep.hotKeyInfo(100);
-    assertThat(info).doesNotContainKey("worker");
-  }
-
-  /* topK list values match mock data */
-
-  /**
-   * Verifies that the local and worker TopK sections correctly reflect the counts from mock data.
-   */
-  @Test
-  void localAndWorkerTopK_shouldRespectMockData() {
-    mockTopK(hotKeyDetector, List.of(new Item("k1", 10)), 200L);
-    when(caffeineCache.estimatedSize()).thenReturn(0L);
-    Map<String, Object> info = endpointWithAll().hotKeyInfo(100);
-    Map<String, Object> local = (Map<String, Object>) info.get("local");
-    assertThat((List<?>) local.get("topK")).hasSize(1);
-    assertThat(local).containsEntry("totalRequests", 200L);
+    ZetaEndpoint snapshotOnly = ZetaEndpoint.builder().identity(NodeIdentity.resolve("inst", 1)).ring(ring).build();
+    when(ring.locateNode("k")).thenReturn("w1");
+    assertThat(snapshotOnly.info("k")).containsEntry("ringOwner", "w1");
+    verify(ring, never()).rebuildIfPossible(any());
   }
 }

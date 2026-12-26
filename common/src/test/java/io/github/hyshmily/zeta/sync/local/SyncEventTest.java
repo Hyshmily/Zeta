@@ -18,19 +18,23 @@ package io.github.hyshmily.zeta.sync.local;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.sync.SyncEvent;
+import io.github.hyshmily.zeta.sync.SyncType;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /** Pins the prefix a {@link SyncPolicy} sees: flat keys, so reachability is textual containment. */
 @DisplayName("sync event prefix")
+@ZetaUnitTest
 class SyncEventTest {
 
   private static SyncEvent keyEvent(String key) {
-    return new SyncEvent(1L, key, SyncType.REFRESH, 1L);
+    return new SyncEvent(key, SyncType.REFRESH, 1L, 1L);
   }
 
   private static SyncEvent prefixClear(String prefix) {
-    return new SyncEvent(2L, prefix, SyncType.INVALIDATE_PREFIX, 2L);
+    return new SyncEvent(prefix, SyncType.INVALIDATE_PREFIX, 2L, 2L);
   }
 
   @Test
@@ -44,7 +48,7 @@ class SyncEventTest {
   @Test
   void isRefresh_shouldCoverRefreshOnly() {
     assertThat(keyEvent("users:42").isRefresh()).isTrue();
-    assertThat(new SyncEvent(1L, "users:42", SyncType.INVALIDATE, 1L).isRefresh()).isFalse();
+    assertThat(new SyncEvent("users:42", SyncType.INVALIDATE, 1L, 1L).isRefresh()).isFalse();
   }
 
   @Test
@@ -53,12 +57,12 @@ class SyncEventTest {
     assertThat(keyEvent("orders:1").affectsPrefix("users:")).isFalse();
     // No boundary is invented: the caller owns the separator.
     assertThat(keyEvent("users:42").affectsPrefix("user")).isTrue();
-    assertThat(new SyncEvent(1L, "users_audit:1", SyncType.REFRESH, 1L).affectsPrefix("users:")).isFalse();
+    assertThat(new SyncEvent("users_audit:1", SyncType.REFRESH, 1L, 1L).affectsPrefix("users:")).isFalse();
   }
 
   @Test
   void affectsPrefix_shouldTreatATableWideClearAsAffectingEveryPrefix() {
-    SyncEvent clear = new SyncEvent(3L, null, SyncType.INVALIDATE_ALL, 3L);
+    SyncEvent clear = new SyncEvent(null, SyncType.INVALIDATE_ALL, 3L, 3L);
 
     assertThat(clear.affectsPrefix("users:")).isTrue();
     assertThat(clear.affectsPrefix("orders:")).isTrue();
@@ -91,16 +95,16 @@ class SyncEventTest {
 
   @Test
   void constructor_shouldEnforceKeyAndVersionBoundaryInvariants() {
-    assertThatThrownBy(() -> new SyncEvent(1L, "users:42", SyncType.REFRESH, 0L)).isInstanceOf(
+    assertThatThrownBy(() -> new SyncEvent("users:42", SyncType.REFRESH, 0L, 0L)).isInstanceOf(
       IllegalArgumentException.class
     );
-    assertThatThrownBy(() -> new SyncEvent(1L, "   ", SyncType.INVALIDATE_PREFIX, 1L)).isInstanceOf(
+    assertThatThrownBy(() -> new SyncEvent("   ", SyncType.INVALIDATE_PREFIX, 1L, 0L)).isInstanceOf(
       IllegalArgumentException.class
     );
-    assertThatThrownBy(() -> new SyncEvent(1L, "", SyncType.INVALIDATE, 1L)).isInstanceOf(
+    assertThatThrownBy(() -> new SyncEvent("", SyncType.INVALIDATE, 1L, 0L)).isInstanceOf(
       IllegalArgumentException.class
     );
-    assertThatThrownBy(() -> new SyncEvent(1L, "users:", SyncType.INVALIDATE_ALL, 1L)).isInstanceOf(
+    assertThatThrownBy(() -> new SyncEvent("users:", SyncType.INVALIDATE_ALL, 1L, 0L)).isInstanceOf(
       IllegalArgumentException.class
     );
   }
@@ -110,9 +114,9 @@ class SyncEventTest {
     assertThat(keyEvent("users:42").stripPrefix("users:")).isEqualTo("42");
     assertThat(keyEvent("users:42").stripPrefix("orders:")).isNull();
     assertThat(keyEvent("users_audit:1").stripPrefix("users:")).isNull();
-    assertThat(prefixClear("users:vip:").stripPrefix("users:")).isEqualTo("vip:");
+    assertThat(prefixClear("users:vip:").stripPrefix("users:")).isNull();
 
-    SyncEvent clearAll = new SyncEvent(3L, null, SyncType.INVALIDATE_ALL, 3L);
+    SyncEvent clearAll = new SyncEvent(null, SyncType.INVALIDATE_ALL, 3L, 3L);
     assertThat(clearAll.stripPrefix("users:")).isNull();
     assertThatThrownBy(() -> clearAll.stripPrefix(" ")).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> clearAll.stripPrefix(null)).isInstanceOf(IllegalArgumentException.class);

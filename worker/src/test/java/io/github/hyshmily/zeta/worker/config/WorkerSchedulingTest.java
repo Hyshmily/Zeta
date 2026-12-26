@@ -25,6 +25,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /** A Worker whose required periodic task cannot be scheduled must fail startup, not run degraded. */
+@ZetaUnitTest
 class WorkerSchedulingTest {
 
   @Test

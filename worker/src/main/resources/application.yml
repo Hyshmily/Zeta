@@ -1,6 +1,8 @@
 spring:
   application:
     name: zeta-worker
+  lifecycle:
+    timeout-per-shutdown-phase: 15s
 
 server:
   # Management-only port: the Worker serves no business traffic.
@@ -10,17 +12,10 @@ management:
   endpoints:
     web:
       exposure:
-        # The Worker serves health only. The detection diagnostic endpoint
-        # (/actuator/hotkey-worker) is opt-in: add `hotkeyworker` to this include
-        # and map `hotkeyworker: hotkey-worker` when an operator explicitly needs
-        # the read-only key view. WorkerApplication excludes the App-only actuator
-        # auto-configuration, and the empty /actuator/info stays unexposed.
-        # Endpoint ids are alphanumeric (Boot 3.5).
-        include: health
+        # Expose health and prometheus by default; add zeta to opt in to /actuator/zeta.
+        include: health,prometheus
   endpoint:
     health:
-      # Readiness is the context state: the stream endpoint binds during
-      # refresh, so a Worker that cannot accept streams fails startup instead.
       probes:
         enabled: true
       group:
@@ -30,16 +25,8 @@ management:
           include: readinessState
 
 zeta:
-  report:
-    enabled: false
   worker:
     enabled: true
-
-    # Detection rules are NOT packaged here. Spring merges configuration sources per leaf key, so a
-    # default rule in this file would leak `cool-qps`/`low-qps-for` into an operator's
-    # COOL_FOR_EXPIRE block and fail startup, and a container that configures only environment
-    # variables has no way to unset them. WorkerDetectionDefaults injects the fallback rule only
-    # when the deployment configures no zeta.worker.detection.defaults.* at all.
 
 logging:
   level:

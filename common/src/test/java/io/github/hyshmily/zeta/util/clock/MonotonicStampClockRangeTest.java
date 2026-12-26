@@ -18,17 +18,18 @@ package io.github.hyshmily.zeta.util.clock;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import io.github.hyshmily.zeta.util.NodeIdentity;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -38,6 +39,8 @@ import org.junit.jupiter.api.Test;
  * against a whole batch at once instead of interleaving between two of its
  * keys.
  */
+@ZetaContractTest
+@SuppressWarnings({ "FutureReturnValueIgnored" })
 class MonotonicStampClockRangeTest {
 
   @Test
@@ -57,23 +60,20 @@ class MonotonicStampClockRangeTest {
    * {@code candidate + count - 1} overflows exactly as it did before the subtraction-based bound.
    */
   @Test
-  void nextStamps_refusesABlockWhoseTailWouldOverflowTheStampSpace() throws Exception {
+  void nextStamps_refusesABlockWhoseTailWouldOverflowTheStampSpace() {
+    long maxEpochMs = StampClock.EPOCH + ((1L << (Long.SIZE - 1 - StampClock.TIMESTAMP_SHIFT)) - 1L);
     MonotonicStampClock clock = new MonotonicStampClock(
       NodeIdentity.MAX_NODE_ID,
-      MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS
+      MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS,
+      () -> maxEpochMs
     );
-    AtomicLong floor = floorOf(clock);
-    long start = Long.MAX_VALUE - 10L;
-    floor.set(start);
+    long base = clock.nextStamps(StampClock.MAX_ATOMIC_RANGE - 10);
+    long expectedLast = base + StampClock.MAX_ATOMIC_RANGE - 11L;
 
     assertThatThrownBy(() -> clock.nextStamps(16)).isInstanceOf(IllegalStateException.class);
-    assertThat(floor.get()).as("the refused block must not store a negative tail").isEqualTo(start);
-  }
-
-  private static AtomicLong floorOf(MonotonicStampClock clock) throws ReflectiveOperationException {
-    Field last = MonotonicStampClock.class.getDeclaredField("last");
-    last.setAccessible(true);
-    return (AtomicLong) last.get(clock);
+    assertThat(clock.nextStamp())
+      .as("the refused block must not store a negative tail or advance the clock")
+      .isEqualTo(expectedLast + 1L);
   }
 
   @Test
@@ -122,7 +122,7 @@ class MonotonicStampClockRangeTest {
     // Range threads record [base, top] blocks; single threads record their
     // stamps. Every allocation is unique, ranges never overlap, and no single
     // stamp may fall inside a range — the atomicity the batch paths rely on.
-    List<long[]> ranges = new ArrayList<>();
+    Collection<long[]> ranges = new ConcurrentLinkedQueue<>();
     Set<Long> singleStamps = ConcurrentHashMap.newKeySet();
     Set<Long> rangeStamps = ConcurrentHashMap.newKeySet();
     CountDownLatch ready = new CountDownLatch(threads);
@@ -177,11 +177,8 @@ class MonotonicStampClockRangeTest {
   }
 
   /**
-   * A range allocation that lands on this node's own non-zero sequence must
-   * continue that sequence, not treat the floor as a higher-ranked peer and
-   * roll into the next millisecond. The old range copy compared its rebuilt
-   * base (sequence 0) with the raw floor, so alternating single + range
-   * allocation burned one full window per pair.
+   * A range allocation that lands on this node's own non-zero sequence must continue that sequence
+   * rather than rolling into the next millisecond.
    */
   @Test
   void nextStamps_doesNotBurnAWindowPerCall() {
@@ -190,9 +187,7 @@ class MonotonicStampClockRangeTest {
       clock.nextStamp();
       clock.nextStamps(4);
     }
-    // The buggy path pushed the logical clock ~2s ahead of the wall; the fixed
-    // one only runs ahead on genuine sequence overflow (a few ms here). A slow
-    // machine makes the wall clock advance more, which lowers this value.
+    // Logical clock only advances past wall time on genuine sequence overflow (a few ms here).
     assertThat(clock.skewMillis()).isLessThan(500L);
   }
 

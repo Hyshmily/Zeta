@@ -18,46 +18,34 @@ package io.github.hyshmily.zeta.sync;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import java.time.Duration;
 import org.junit.jupiter.api.Test;
 
-/** Tests for {@link CacheSyncProperties} verifying its default configuration values. */
+/** Tests for {@link CacheSyncProperties} defaults, constants, and setters. */
+@ZetaUnitTest
 class CacheSyncPropertiesTest {
 
-  /**
-   * Verifies that CacheSyncProperties initializes with expected default values.
-   */
   @Test
-  void shouldHaveDefaultValues() {
+  void shouldHaveDefaultValuesAndConstants() {
     CacheSyncProperties props = new CacheSyncProperties();
-    assertThat(props.isEnabled()).isFalse();
-    assertThat(props.getDedupWindowSeconds()).isEqualTo(10);
-    assertThat(props.getDedupMaxSize()).isEqualTo(10_000);
-    assertThat(props.getJitterMs()).isEqualTo(50);
+    assertThat(props.getEnabled()).isNull();
+    assertThat(props.flushDelayMillis()).isEqualTo(50L);
+    assertThat(props.jitterMillis()).isEqualTo(50L);
+    assertThat(CacheSyncProperties.DEDUP_WINDOW_MS).isEqualTo(10_000L);
+    assertThat(CacheSyncProperties.DEDUP_MAX_SIZE).isEqualTo(10_000);
+    assertThat(CacheSyncProperties.SCHEDULER_POOL_SIZE).isEqualTo(6);
+    assertThat(CacheSyncProperties.MAX_PENDING_UNITS).isEqualTo(50_000);
   }
 
-  /**
-   * Verifies all default values are properly initialized.
-   */
-  @Test
-  void shouldHaveAllDefaultValues() {
-    CacheSyncProperties props = new CacheSyncProperties();
-    assertThat(props.getSchedulerPoolSize()).isEqualTo(6);
-    assertThat(props.getMaxPendingUnits()).isEqualTo(50_000);
-  }
-
-  /**
-   * Verifies that setters are functional.
-   */
   @Test
   void shouldAllowSettingValues() {
     CacheSyncProperties props = new CacheSyncProperties();
     props.setEnabled(true);
-    props.setDedupWindowSeconds(30);
-    props.setDedupMaxSize(50_000);
-    props.setJitterMs(200);
-    assertThat(props.isEnabled()).isTrue();
-    assertThat(props.getDedupWindowSeconds()).isEqualTo(30);
-    assertThat(props.getDedupMaxSize()).isEqualTo(50_000);
-    assertThat(props.getJitterMs()).isEqualTo(200);
+    props.setFlushDelay(Duration.ofMillis(25));
+    props.setJitter(Duration.ofMillis(200));
+    assertThat(props.getEnabled()).isTrue();
+    assertThat(props.flushDelayMillis()).isEqualTo(25L);
+    assertThat(props.jitterMillis()).isEqualTo(200L);
   }
 }

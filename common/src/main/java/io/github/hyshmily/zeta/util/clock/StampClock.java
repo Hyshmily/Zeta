@@ -162,8 +162,7 @@ public interface StampClock {
   /**
    * How far behind the fastest observed stamp this node currently is, in milliseconds.
    *
-   * <p>This is the quantity that bounds convergence (design decisions: version stamps consequence 1) and is
-   * exported as the {@code zeta.version.clock.skew} gauge.
+   * <p>This is the quantity that bounds convergence (design decisions: version stamps consequence 1).
    *
    * @return the observed lead in milliseconds, {@code 0} when nothing has been observed
    */

@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Unit tests for Zeta's stdlib-only Python harness scripts."""
+
+from __future__ import annotations
+
+import http.server
+import io
+import os
+import pathlib
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from collections.abc import Iterable
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+import ci_summary
+import harness
+import run_jol_audit
+import verify_release
+import worker_smoke
+
+ARTIFACT_IDS = {"common": "zeta", "transport-grpc": "zeta-transport-grpc"}
+UP = '{"status":"UP"}'
+
+
+def make_class_bytes(major: int) -> bytes:
+    return struct.pack(">IHH", 0xCAFEBABE, 0, major) + b"\x00\x01"
+
+
+def write_jar(path: pathlib.Path, entries: dict[str, bytes]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+
+
+def write_pom(
+    path: pathlib.Path,
+    artifact_id: str,
+    version: str | None = "2.0.0",
+    *,
+    parent: str | None = None,
+    modules: Iterable[str] = (),
+    profile_modules: Iterable[str] = (),
+) -> None:
+    def module_list(names: Iterable[str]) -> str:
+        return "<modules>" + "".join(f"<module>{name}</module>" for name in names) + "</modules>"
+
+    parts = []
+    if parent:
+        parts.append(f"<parent><artifactId>zeta-parent</artifactId><version>{parent}</version></parent>")
+    parts.append(f"<artifactId>{artifact_id}</artifactId>")
+    if version:
+        parts.append(f"<version>{version}</version>")
+    if modules:
+        parts.append(module_list(modules))
+    if profile_modules:
+        parts.append(f"<profiles><profile><id>extra</id>{module_list(profile_modules)}</profile></profiles>")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'<?xml version="1.0"?>\n<project xmlns="http://maven.apache.org/POM/4.0.0">{"".join(parts)}</project>\n',
+        encoding="utf-8",
+    )
+
+
+def write_flattened_pom(root: pathlib.Path, module: str, artifact_id: str, body_extra: str = "") -> None:
+    pom = root / module / "target" / ".flattened-pom.xml"
+    pom.parent.mkdir(parents=True, exist_ok=True)
+    pom.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <artifactId>{artifact_id}</artifactId>
+  <version>2.0.0</version>
+  <dependencies>
+    <dependency>
+      <artifactId>caffeine</artifactId>
+      <version>3.2.4</version>
+    </dependency>
+  </dependencies>
+{body_extra}</project>
+""",
+        encoding="utf-8",
+    )
+
+
+def create_valid_release_tree(root: pathlib.Path) -> None:
+    write_pom(root / "pom.xml", "zeta-parent", modules=["common", "transport-grpc", "worker"])
+    write_flattened_pom(root, "", "zeta-parent")
+    for module, artifact_id in ARTIFACT_IDS.items():
+        write_pom(root / module / "pom.xml", artifact_id, version=None, parent="2.0.0")
+        target = root / module / "target"
+        base = f"{artifact_id}-2.0.0"
+        write_jar(target / f"{base}.jar", {"META-INF/MANIFEST.MF": b"x", "a/Demo.class": make_class_bytes(61)})
+        write_jar(target / f"{base}-sources.jar", {"a/Demo.java": b"class Demo {}"})
+        write_jar(target / f"{base}-javadoc.jar", {"index.html": b"<html></html>"})
+        write_flattened_pom(root, module, artifact_id)
+
+
+class TempRootTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+
+class HarnessTest(TempRootTest):
+    def test_pom_version_prefers_own_version_over_parent(self) -> None:
+        write_pom(self.root / "own.xml", "a", version="2.5.0", parent="2.0.0")
+        write_pom(self.root / "inherited.xml", "a", version=None, parent="2.0.0")
+        write_pom(self.root / "none.xml", "a", version=None)
+        self.assertEqual(harness.pom_version(self.root / "own.xml"), "2.5.0")
+        self.assertEqual(harness.pom_version(self.root / "inherited.xml"), "2.0.0")
+        with self.assertRaises(ValueError):
+            harness.pom_version(self.root / "none.xml")
+
+    def test_reactor_modules_include_profile_modules(self) -> None:
+        write_pom(self.root / "pom.xml", "p", modules=["common", "worker"], profile_modules=["testing/extra", "common"])
+        self.assertEqual(harness.reactor_modules(self.root), ["common", "testing/extra", "worker"])
+
+    def test_resolve_java_prefers_java_home_and_falls_back_to_path(self) -> None:
+        java_bin = self.root / "jdk" / "bin" / ("java.exe" if os.name == "nt" else "java")
+        java_bin.parent.mkdir(parents=True)
+        java_bin.write_bytes(b"")
+        with mock.patch.dict(os.environ, {"JAVA_HOME": str(self.root / "jdk")}):
+            self.assertEqual(harness.resolve_java(), str(java_bin))
+        with (
+            mock.patch.dict(os.environ, {"JAVA_HOME": str(self.root / "missing")}),
+            mock.patch.object(harness.shutil, "which", return_value="/usr/bin/java"),
+        ):
+            self.assertEqual(harness.resolve_java(), "/usr/bin/java")
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(harness.shutil, "which", return_value=None):
+            with self.assertRaises(FileNotFoundError):
+                harness.resolve_java()
+
+
+class VerifyReleaseTest(TempRootTest):
+    def setUp(self) -> None:
+        super().setUp()
+        create_valid_release_tree(self.root)
+
+    def verify(self) -> tuple[list[str], str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            errors = verify_release.verify(self.root)
+        return errors, out.getvalue()
+
+    def test_valid_release_passes(self) -> None:
+        errors, out = self.verify()
+        self.assertEqual(errors, [])
+        self.assertIn("Verified 6 release artifacts", out)
+        self.assertIn("Checked 2 class files", out)
+
+    def test_rejects_test_jar(self) -> None:
+        write_jar(self.root / "common" / "target" / "zeta-2.0.0-tests.jar", {"a/T.class": make_class_bytes(61)})
+        errors, _ = self.verify()
+        self.assertEqual(errors, ["Unexpected test-jar in release output: common/target/zeta-2.0.0-tests.jar"])
+
+    def test_rejects_junit_properties_in_any_reactor_jar_only(self) -> None:
+        write_jar(self.root / "common" / "target" / "leak-root.jar", {"junit-platform.properties": b"a=b"})
+        write_jar(self.root / "worker" / "target" / "leak-nested.jar", {"META-INF/junit-platform.properties": b"a=b"})
+        write_jar(self.root / "common" / "target" / "unrelated.jar", {"custom-junit-platform.properties": b"a=b"})
+        (self.root / "worker" / "target" / "not-a-zip.jar").write_bytes(b"plain text")
+        write_jar(self.root / "sandbox" / "target" / "outside.jar", {"junit-platform.properties": b"a=b"})
+        errors, _ = self.verify()
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("common/target/leak-root.jar" in err for err in errors))
+        self.assertTrue(any("worker/target/leak-nested.jar" in err for err in errors))
+
+    def test_rejects_missing_empty_and_corrupt_release_artifacts(self) -> None:
+        (self.root / "common" / "target" / "zeta-2.0.0-sources.jar").unlink()
+        (self.root / "common" / "target" / "zeta-2.0.0.jar").write_bytes(b"")
+        (self.root / "transport-grpc" / "target" / "zeta-transport-grpc-2.0.0-javadoc.jar").write_bytes(b"not a zip")
+        errors, out = self.verify()
+        joined = "\n".join(errors)
+        self.assertIn("Missing release artifact: common/target/zeta-2.0.0-sources.jar", joined)
+        self.assertIn("Unreadable release artifact common/target/zeta-2.0.0.jar", joined)
+        self.assertIn("Unreadable release artifact transport-grpc/target/zeta-transport-grpc-2.0.0-javadoc.jar", joined)
+        self.assertIn("Verified 3 release artifacts", out)
+
+    def test_rejects_jars_missing_required_entries(self) -> None:
+        target = self.root / "transport-grpc" / "target"
+        write_jar(self.root / "common" / "target" / "zeta-2.0.0.jar", {"META-INF/MANIFEST.MF": b"x"})
+        write_jar(target / "zeta-transport-grpc-2.0.0-sources.jar", {"a.txt": b"x"})
+        write_jar(target / "zeta-transport-grpc-2.0.0-javadoc.jar", {"a/Demo.html": b"<html></html>"})
+        errors, out = self.verify()
+        joined = "\n".join(errors)
+        self.assertIn("No .class entries in common/target/zeta-2.0.0.jar", joined)
+        self.assertIn("No .java entries in transport-grpc/target/zeta-transport-grpc-2.0.0-sources.jar", joined)
+        self.assertIn("No index.html in transport-grpc/target/zeta-transport-grpc-2.0.0-javadoc.jar", joined)
+        self.assertIn("Verified 3 release artifacts", out, "a jar failing its content check is not verified")
+
+    def test_flattened_pom_rejects_internal_artifacts_modules_test_scope_properties_and_dev_profiles(self) -> None:
+        write_flattened_pom(
+            self.root,
+            "",
+            "zeta-parent",
+            body_extra="""  <modules><module>common</module></modules>
+  <dependencies>
+    <dependency>
+      <artifactId>zeta-worker</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+  <profiles><profile><id>mutation</id></profile></profiles>
+""",
+        )
+        errors, _ = self.verify()
+        rel = "target/.flattened-pom.xml"
+        self.assertEqual(
+            sorted(errors),
+            sorted(
+                [
+                    f"<modules> leaked into {rel}",
+                    f"Internal module artifact zeta-worker leaked into {rel}",
+                    f"test-scoped dependency leaked into {rel}",
+                    f"Profile(s) leaked into {rel}: mutation",
+                    f"Unresolved property expression in {rel}: ${{project.version}}",
+                ]
+            ),
+        )
+
+    def test_missing_flattened_poms_reported(self) -> None:
+        (self.root / "target" / ".flattened-pom.xml").unlink()
+        (self.root / "common" / "target" / ".flattened-pom.xml").unlink()
+        errors, _ = self.verify()
+        self.assertEqual(
+            errors,
+            ["Missing flattened POM: target/.flattened-pom.xml", "Missing flattened POM: common/target/.flattened-pom.xml"],
+        )
+
+    def test_rejects_post_java17_bytecode_in_jar_and_worker_classes(self) -> None:
+        classes = {
+            "META-INF/MANIFEST.MF": b"x",
+            "a/Demo.class": make_class_bytes(61),
+            "a/Java21.class": make_class_bytes(65),
+            "a/Short.class": b"\x01\x02",
+            "a/Fake.class": struct.pack(">IHH", 0xDEADBEEF, 0, 99),
+        }
+        write_jar(self.root / "common" / "target" / "zeta-2.0.0.jar", classes)
+        worker_dir = self.root / "worker" / "target" / "classes" / "a"
+        worker_dir.mkdir(parents=True)
+        (worker_dir / "WorkerDemo.class").write_bytes(make_class_bytes(61))
+        (worker_dir / "Worker21.class").write_bytes(make_class_bytes(65))
+        errors, out = self.verify()
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("common/target/zeta-2.0.0.jar: a/Java21.class" in err and "major 65" in err for err in errors))
+        self.assertTrue(any("worker/target/classes/a/Worker21.class" in err for err in errors))
+        self.assertIn("Checked 5 class files", out)
+
+    def test_empty_build_output_reports_every_missing_artifact(self) -> None:
+        for target in ("target", "common/target", "transport-grpc/target"):
+            for path in (self.root / target).iterdir():
+                path.unlink()
+        errors, _ = self.verify()
+        self.assertEqual(sum(err.startswith("Missing release artifact") for err in errors), 6)
+        self.assertEqual(sum(err.startswith("Missing flattened POM") for err in errors), 3)
+        self.assertIn("No .class files found in published jars or worker classes", errors)
+
+    def test_unreadable_root_pom_is_the_only_error(self) -> None:
+        (self.root / "pom.xml").unlink()
+        errors, _ = self.verify()
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("Cannot read root pom.xml"))
+
+
+def write_surefire_report(directory: pathlib.Path, name: str, tests: int, failures=0, errors=0, skipped=0) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_text(
+        f'<testsuite tests="{tests}" failures="{failures}" errors="{errors}" skipped="{skipped}"/>', encoding="utf-8"
+    )
+
+
+def write_jacoco_report(directory: pathlib.Path, line: tuple[int, int], branch: tuple[int, int]) -> None:
+    """Write report-level counters as (missed, covered) pairs, plus a nested counter that must be ignored."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "jacoco.xml").write_text(
+        f"""<report name="module">
+  <package name="a"><counter type="LINE" missed="999" covered="999"/></package>
+  <counter type="LINE" missed="{line[0]}" covered="{line[1]}"/>
+  <counter type="BRANCH" missed="{branch[0]}" covered="{branch[1]}"/>
+</report>""",
+        encoding="utf-8",
+    )
+
+
+def summary(line: tuple[int, int], branch: tuple[int, int]) -> ci_summary.ModuleSummary:
+    return ci_summary.ModuleSummary(
+        line_missed=line[0], line_covered=line[1], branch_missed=branch[0], branch_covered=branch[1]
+    )
+
+
+class CiSummaryTest(TempRootTest):
+    def test_collects_surefire_failsafe_and_jacoco_per_module(self) -> None:
+        write_pom(self.root / "pom.xml", "p", modules=["alpha", "beta"])
+        alpha = self.root / "alpha" / "target"
+        beta = self.root / "beta" / "target"
+        write_surefire_report(alpha / "surefire-reports", "TEST-One.xml", 10, failures=1, skipped=2)
+        write_surefire_report(alpha / "surefire-reports", "TEST-Two.xml", 5, errors=1)
+        write_surefire_report(alpha / "failsafe-reports", "TEST-LoopbackIT.xml", 4, skipped=1)
+        write_surefire_report(beta / "surefire-reports", "TEST-Only.xml", 3, skipped=1)
+        write_jacoco_report(alpha / "site" / "jacoco", line=(25, 75), branch=(10, 10))
+
+        md = ci_summary.render_markdown(ci_summary.collect_modules(self.root))
+        self.assertIn("| `alpha` | 19 | 1 | 1 | 3 | 75.0% | 50.0% |", md)
+        self.assertIn("| `beta` | 3 | 0 | 0 | 1 | N/A | N/A |", md)
+        self.assertIn("| **Total** | **22** | **1** | **1** | **4** | **75.0%** | **50.0%** |", md)
+        self.assertNotIn(ci_summary.AGGREGATE_LABEL, md)
+
+    def test_only_reactor_modules_are_collected(self) -> None:
+        write_pom(self.root / "pom.xml", "p", modules=["common"], profile_modules=["testing/extra"])
+        write_surefire_report(self.root / "common" / "target" / "surefire-reports", "TEST-C.xml", 4)
+        write_surefire_report(self.root / "testing" / "extra" / "target" / "surefire-reports", "TEST-E.xml", 2)
+        write_surefire_report(self.root / "sandbox" / "target" / "surefire-reports", "TEST-S.xml", 99)
+        write_surefire_report(self.root / "target" / "surefire-reports", "TEST-Root.xml", 77)
+        modules = ci_summary.collect_modules(self.root)
+        self.assertEqual({name: item.tests for name, item in modules.items()}, {"common": 4, "testing/extra": 2})
+
+    def test_aggregate_jacoco_is_rendered_but_not_a_module(self) -> None:
+        write_pom(self.root / "pom.xml", "p", modules=["testing/coverage-report"])
+        aggregate_dir = self.root / "testing" / "coverage-report" / "target" / "site" / "jacoco-aggregate"
+        write_jacoco_report(aggregate_dir, line=(1712, 14531), branch=(2048, 7582))
+
+        modules = ci_summary.collect_modules(self.root)
+        self.assertEqual(modules, {}, "jacoco-aggregate must not be treated as a per-module report")
+        aggregate = ci_summary.collect_aggregate(self.root)
+        self.assertIsNotNone(aggregate)
+        assert aggregate is not None
+        md = ci_summary.render_markdown(modules, aggregate)
+        self.assertIn("| _none_ | 0 | 0 | 0 | 0 | N/A | N/A |", md)
+        self.assertIn("| **Aggregate (incl. ITs)** | — | — | — | — | **89.5%** | **78.7%** |", md)
+
+    def test_check_aggregate_floor(self) -> None:
+        self.assertEqual(ci_summary.check_aggregate_floor(summary(line=(1050, 8950), branch=(2130, 7870))), [])
+        violations = ci_summary.check_aggregate_floor(summary(line=(2000, 8000), branch=(3000, 7000)))
+        self.assertEqual(len(violations), 2)
+        self.assertTrue(any("LINE" in item and "80.00%" in item for item in violations))
+        self.assertTrue(any("BRANCH" in item and "70.00%" in item for item in violations))
+        missing_branch = ci_summary.check_aggregate_floor(summary(line=(100, 900), branch=(0, 0)))
+        self.assertEqual(len(missing_branch), 1)
+        self.assertIn("BRANCH", missing_branch[0])
+        self.assertIn("missing or empty", missing_branch[0])
+
+    def test_unreadable_xml_warns_and_continues(self) -> None:
+        write_pom(self.root / "pom.xml", "p", modules=["mod"])
+        surefire = self.root / "mod" / "target" / "surefire-reports"
+        jacoco = self.root / "mod" / "target" / "site" / "jacoco"
+        write_surefire_report(surefire, "TEST-Good.xml", 4)
+        (surefire / "TEST-Bad.xml").write_text("<testsuite", encoding="utf-8")
+        jacoco.mkdir(parents=True)
+        (jacoco / "jacoco.xml").write_text("<report", encoding="utf-8")
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            modules = ci_summary.collect_modules(self.root)
+        self.assertEqual(modules["mod"].tests, 4)
+        self.assertIsNone(modules["mod"].line)
+        self.assertIn("TEST-Bad.xml", err.getvalue())
+        self.assertIn("jacoco.xml", err.getvalue())
+
+    def test_main_appends_to_github_step_summary(self) -> None:
+        summary_file = self.root / "summary.md"
+        summary_file.write_text("# Header\n", encoding="utf-8")
+        modules = {"common": ci_summary.ModuleSummary(tests=7, line_covered=9, line_missed=1)}
+        out = io.StringIO()
+        with (
+            mock.patch.object(ci_summary, "collect_modules", return_value=modules),
+            mock.patch.object(ci_summary, "collect_aggregate", return_value=None),
+            mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}),
+            redirect_stdout(out),
+        ):
+            self.assertEqual(ci_summary.main([]), 0)
+        content = summary_file.read_text(encoding="utf-8")
+        self.assertTrue(content.startswith("# Header\n### Test & Coverage Summary"))
+        self.assertIn("| `common` | 7 | 0 | 0 | 0 | 90.0% | N/A |", content)
+        self.assertIn("### Test & Coverage Summary", out.getvalue())
+
+    def test_main_enforce_aggregate_fails_below_floor_or_when_missing(self) -> None:
+        cases = (
+            (summary(line=(2000, 8000), branch=(3000, 7000)), 1, "FAIL: Aggregate LINE coverage"),
+            (summary(line=(1000, 9000), branch=(2000, 8000)), 0, "PASS: aggregate coverage meets floors"),
+            (None, 1, "is missing, unreadable or empty"),
+        )
+        for aggregate, code, message in cases:
+            with self.subTest(expected=message):
+                out = io.StringIO()
+                with (
+                    mock.patch.object(ci_summary, "collect_modules", return_value={}),
+                    mock.patch.object(ci_summary, "collect_aggregate", return_value=aggregate),
+                    mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
+                    redirect_stdout(out),
+                    redirect_stderr(out),
+                ):
+                    self.assertEqual(ci_summary.main(["--enforce-aggregate"]), code)
+                self.assertIn(message, out.getvalue())
+
+
+class _HealthHandler(http.server.BaseHTTPRequestHandler):
+    responses: list[tuple[int, str]] = []
+    paths: list[str] = []
+    lock = threading.Lock()
+
+    def _reply(self, status: int, body: str) -> None:
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:  # noqa: N802
+        with self.lock:
+            self.paths.append(self.path)
+            status, body = self.responses[min(len(self.paths), len(self.responses)) - 1]
+        self._reply(status, body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        with self.lock:
+            self.paths.append(f"POST {self.path}")
+        self._reply(200, '{"message":"Shutting down, bye..."}')
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+class _FakeProc:
+    def __init__(self, code: int | None):
+        self.code = code
+        self.polls = 0
+
+    def poll(self) -> int | None:
+        self.polls += 1
+        return self.code
+
+
+def deadline(seconds: float) -> float:
+    return time.monotonic() + seconds
+
+
+class WorkerSmokeTest(TempRootTest):
+    def serve(self, responses: list[tuple[int, str]]) -> tuple[list[str], int]:
+        """Serve ``responses`` in order (repeating the last); return the live list of requested paths and the port."""
+        paths: list[str] = []
+        handler = type("_Stub", (_HealthHandler,), {"responses": responses, "paths": paths, "lock": threading.Lock()})
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return paths, int(server.server_address[1])
+
+    def test_fatal_error_regex_and_assertion(self) -> None:
+        fatal_lines = [
+            "2026-01-01 ERROR main Application run failed",
+            "2026-01-01 ERROR main Failed to start bean 'grpcServer'",
+            "2026-01-01 ERROR main Caused by: BeanCreationException: boom",
+            "2026-01-01 ERROR main java.net.BindException: Address already in use",
+            "2026-01-01 ERROR main java.lang.UnsupportedClassVersionError: class file version 65.0",
+            "2026-01-01 ERROR main java.lang.NoClassDefFoundError: io/grpc/Server",
+            "2026-01-01 ERROR main UnsatisfiedDependencyException: missing bean",
+            "2026-01-01 ERROR main PortInUseException: port 9090",
+            "2026-01-01 ERROR main java.lang.OutOfMemoryError: Java heap space",
+            "2026-01-01 ERROR main Error starting ApplicationContext. To display the condition evaluation report",
+        ]
+        for line in fatal_lines:
+            with self.subTest(line=line):
+                with self.assertRaises(AssertionError) as ctx:
+                    worker_smoke.assert_no_fatal_errors(line)
+                self.assertIn(line, str(ctx.exception))
+
+        worker_smoke.assert_no_fatal_errors(
+            "2026-01-01 INFO main Started WorkerApplication\n"
+            "2026-01-01 WARN main BeanCreationException suppressed during retry\n"
+            "2026-01-01 ERROR worker transient stream reset"
+        )
+
+    def test_locate_worker_jar_resolves_exact_pom_version(self) -> None:
+        target = self.root / "worker" / "target"
+        target.mkdir(parents=True)
+        write_pom(self.root / "worker" / "pom.xml", "zeta-worker", version=None, parent="2.10.0")
+        (target / "zeta-worker-2.9.0-exec.jar").write_bytes(b"old")
+        (target / "zeta-worker-2.10.0.jar").write_bytes(b"non-exec")
+        with self.assertRaises(FileNotFoundError) as ctx:
+            worker_smoke.locate_worker_jar(self.root)
+        self.assertIn("zeta-worker-2.10.0-exec.jar", str(ctx.exception))
+
+        exact = target / "zeta-worker-2.10.0-exec.jar"
+        exact.write_bytes(b"new")
+        self.assertEqual(worker_smoke.locate_worker_jar(self.root), exact)
+
+    def test_wait_for_up_bypasses_proxy(self) -> None:
+        _, port = self.serve([(200, UP)])
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
+            self.assertEqual(worker_smoke.wait_for_up(port, worker_smoke.LIVENESS, deadline(2.0)), UP)
+
+    def test_wait_for_up_retries_503_and_down_until_up(self) -> None:
+        responses = [(503, '{"status":"OUT_OF_SERVICE"}'), (200, '{"status":"DOWN"}'), (200, UP)]
+        paths, port = self.serve(responses)
+        self.assertEqual(worker_smoke.wait_for_up(port, worker_smoke.READINESS, deadline(3.0)), UP)
+        self.assertEqual(paths, [worker_smoke.READINESS] * 3)
+
+    def test_wait_for_up_times_out_on_down_and_503(self) -> None:
+        _, down_port = self.serve([(200, '{"status":"DOWN","components":{"disk":{"status":"UP"}}}')])
+        with self.assertRaises(TimeoutError) as down_ctx:
+            worker_smoke.wait_for_up(down_port, worker_smoke.LIVENESS, deadline(0.35))
+        self.assertIn("status=200", str(down_ctx.exception))
+        self.assertIn("DOWN", str(down_ctx.exception))
+
+        _, err_port = self.serve([(503, '{"status":"OUT_OF_SERVICE"}')])
+        with self.assertRaises(TimeoutError) as err_ctx:
+            worker_smoke.wait_for_up(err_port, worker_smoke.LIVENESS, deadline(0.35))
+        self.assertIn("503", str(err_ctx.exception))
+
+    def test_request_graceful_stop_uses_shutdown_endpoint_on_windows_and_sigterm_on_posix(self) -> None:
+        paths, port = self.serve([(200, UP)])
+        proc = mock.Mock()
+        with mock.patch.object(worker_smoke.os, "name", "nt"):
+            self.assertEqual(worker_smoke.request_graceful_stop(proc, port), "POST /actuator/shutdown")
+        self.assertEqual(paths, ["POST /actuator/shutdown"])
+        proc.send_signal.assert_not_called()
+
+        with mock.patch.object(worker_smoke.os, "name", "posix"):
+            self.assertEqual(worker_smoke.request_graceful_stop(proc, port), "SIGTERM")
+        proc.send_signal.assert_called_once_with(worker_smoke.signal.SIGTERM)
+
+    def test_wait_for_startup_probes_liveness_then_readiness_then_grpc(self) -> None:
+        paths, port = self.serve([(200, UP)])
+        worker_smoke.wait_for_startup(port, port, 3.0, _FakeProc(None).poll)
+        self.assertEqual(paths, [worker_smoke.LIVENESS, worker_smoke.READINESS])
+
+    def test_wait_fails_fast_when_worker_already_exited(self) -> None:
+        proc = _FakeProc(1)
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx:
+            worker_smoke.wait_for_startup(1, 1, 10.0, proc.poll)
+        self.assertLess(time.monotonic() - started, 5.0, "a dead Worker must not wait out the startup deadline")
+        self.assertIn("exited early with code 1", str(ctx.exception))
+        self.assertEqual(proc.polls, 1)
+        with self.assertRaises(RuntimeError):
+            worker_smoke.wait_for_tcp(1, deadline(10.0), _FakeProc(137).poll)
+
+    def test_wait_for_tcp_accepts_listening_socket_and_times_out_when_closed(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            worker_smoke.wait_for_tcp(int(server.getsockname()[1]), deadline(2.0))
+
+        (closed_port,) = worker_smoke.free_ports(1)
+        with self.assertRaises(TimeoutError) as ctx:
+            worker_smoke.wait_for_tcp(closed_port, deadline(0.35))
+        self.assertIn("TCP probe", str(ctx.exception))
+
+    def test_stop_exit_codes_do_not_accept_masked_code_1(self) -> None:
+        codes = worker_smoke.allowed_stop_exit_codes()
+        expected = {0, 143} if os.name == "nt" else {0, 143, -15}
+        self.assertEqual(codes, expected)
+        self.assertNotIn(1, codes)
+
+    def test_docker_failure_surfaces_captured_output(self) -> None:
+        failed = subprocess.CompletedProcess(["docker"], 1, stdout="step 3/7\n", stderr="COPY failed: no jar\n")
+        with mock.patch.object(worker_smoke.subprocess, "run", return_value=failed):
+            with self.assertRaises(RuntimeError) as ctx:
+                worker_smoke.docker("build", "-t", "img", "worker")
+            self.assertIsNotNone(worker_smoke.docker("logs", "c", check=False))
+        self.assertIn("docker build -t img worker failed with exit code 1", str(ctx.exception))
+        self.assertIn("COPY failed: no jar", str(ctx.exception))
+
+    def test_docker_mode_rejects_sigkill_exit_code_and_dumps_logs(self) -> None:
+        def fake_docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            stdout = {"inspect": "exited 137\n", "logs": "worker log line\n", "exec": "zeta\n"}.get(args[0], "")
+            return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(worker_smoke, "docker", side_effect=fake_docker) as docker_mock,
+            mock.patch.object(worker_smoke, "wait_for_startup"),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            with self.assertRaises(AssertionError) as ctx:
+                worker_smoke.run_docker_mode(self.root, "img:test", 5.0, 15.0, remove_image=True)
+        self.assertIn("137", str(ctx.exception))
+        self.assertIn("worker log line", err.getvalue())
+        commands = [call.args[0] for call in docker_mock.call_args_list]
+        self.assertEqual(commands[-2:], ["rm", "rmi"])
+
+    def test_docker_mode_fails_fast_when_container_crashes_during_startup(self) -> None:
+        def fake_docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            stdout = {"inspect": "exited 1\n", "logs": "crashed during startup\n"}.get(args[0], "")
+            return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
+
+        err = io.StringIO()
+        started = time.monotonic()
+        with (
+            mock.patch.object(worker_smoke, "docker", side_effect=fake_docker),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                worker_smoke.run_docker_mode(self.root, "img:test", 30.0, 15.0, remove_image=False)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn("exited early with code 1", str(ctx.exception))
+        self.assertIn("crashed during startup", err.getvalue())
+
+    def test_parse_host_port_supports_ipv4_hostname_and_ipv6(self) -> None:
+        self.assertEqual(worker_smoke.parse_host_port("worker-1:9090"), ("worker-1", 9090))
+        self.assertEqual(worker_smoke.parse_host_port("[::1]:9090"), ("::1", 9090))
+        for bad in ("worker-1", "worker-1:0", "worker-1:70000", "[::1]", ":9090"):
+            with self.subTest(addr=bad), self.assertRaises(ValueError):
+                worker_smoke.parse_host_port(bad)
+
+    def test_verify_mode_checks_health_metrics_and_grpc(self) -> None:
+        metrics = "# TYPE zeta_worker_sessions_active gauge\nzeta_worker_sessions_active 0\n"
+        paths, port = self.serve([(200, UP), (200, UP), (200, metrics)])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            worker_smoke.run_verify_mode(f"http://127.0.0.1:{port}", f"127.0.0.1:{port}", 3.0)
+        self.assertEqual(paths, [worker_smoke.LIVENESS, worker_smoke.READINESS, worker_smoke.PROMETHEUS])
+        self.assertIn("[smoke:verify]", out.getvalue())
+
+    def test_verify_mode_rejects_missing_zeta_worker_metrics_and_bad_url(self) -> None:
+        _, port = self.serve([(200, UP), (200, UP), (200, "jvm_threads_live 10\n")])
+        with self.assertRaises(TimeoutError) as ctx:
+            worker_smoke.run_verify_mode(f"http://127.0.0.1:{port}", f"127.0.0.1:{port}", 0.35)
+        self.assertIn("zeta_worker", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            worker_smoke.run_verify_mode("ftp://127.0.0.1:8080", "127.0.0.1:9090", 1.0)
+
+
+class RunJolAuditTest(TempRootTest):
+    def setUp(self) -> None:
+        super().setUp()
+        # platform.system()/version() shell out on Windows; keep the mocked subprocess.run for Java only.
+        for name in ("system", "release", "version", "machine"):
+            self.enterContext(mock.patch.object(run_jol_audit.platform, name, return_value="test"))
+        self.enterContext(mock.patch.object(harness, "resolve_java", return_value="java"))
+        self.jar = self.root / "benchmarks.jar"
+        self.jar.write_bytes(b"jar")
+        self.output = self.root / "nested" / "jol.md"
+
+    def run_main(self, fake_run, *extra: str) -> tuple[int, str]:
+        err = io.StringIO()
+        with (
+            mock.patch.object(run_jol_audit, "read_java_version", return_value='openjdk version "21.0.2"'),
+            mock.patch.object(run_jol_audit.subprocess, "run", side_effect=fake_run),
+            mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.root / "step-summary.md")}),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            code = run_jol_audit.main(["--jar", str(self.jar), "--output", str(self.output), *extra])
+        return code, err.getvalue()
+
+    def test_main_writes_markdown_report_to_output_and_step_summary(self) -> None:
+        flags: list[str] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            flag = cmd[4]
+            flags.append(flag)
+            self.assertEqual(kwargs["timeout"], run_jol_audit.DEFAULT_TIMEOUT_S)
+            stderr = "minor warning" if flag == "-XX:+UseCompressedOops" else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"layout for {flag}\n", stderr=stderr)
+
+        code, _ = self.run_main(fake_run)
+        self.assertEqual(code, 0)
+        self.assertEqual(flags, list(run_jol_audit.OOPS_FLAGS))
+        report = self.output.read_text(encoding="utf-8")
+        for fragment in (
+            "# Zeta JOL Object Layout Audit",
+            "## Mode: `-XX:+UseCompressedOops`",
+            "layout for -XX:+UseCompressedOops",
+            "### stderr (`+UseCompressedOops`)",
+            "minor warning",
+            "## Mode: `-XX:-UseCompressedOops`",
+            "layout for -XX:-UseCompressedOops",
+        ):
+            self.assertIn(fragment, report)
+        self.assertNotIn("### stderr (`-UseCompressedOops`)", report)
+        self.assertEqual((self.root / "step-summary.md").read_text(encoding="utf-8"), report)
+
+    def test_main_propagates_mode_failure_and_timeout(self) -> None:
+        def failing(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[4] == "-XX:-UseCompressedOops":
+                return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="boom")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        def timing_out(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[4] == "-XX:-UseCompressedOops":
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=float(kwargs["timeout"]))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        for fake_run, extra, expected in (
+            (failing, (), "-XX:-UseCompressedOops (exit 2)"),
+            (timing_out, ("--timeout", "2"), "-XX:-UseCompressedOops (timed out after 2s)"),
+        ):
+            with self.subTest(expected=expected):
+                code, err = self.run_main(fake_run, *extra)
+                self.assertEqual(code, 1)
+                self.assertFalse(self.output.exists())
+                self.assertIn(expected, err)
+        self.assertIn("boom", self.run_main(failing)[1])
+
+    def test_read_java_version_timeout_and_failure(self) -> None:
+        timeout = subprocess.TimeoutExpired(cmd=["java"], timeout=1.0)
+        with mock.patch.object(run_jol_audit.subprocess, "run", side_effect=timeout):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_jol_audit.read_java_version("java", timeout_s=1.0)
+            self.assertIn("timed out", str(ctx.exception))
+        failed = subprocess.CompletedProcess(["java"], 3, stdout="", stderr="boom")
+        with mock.patch.object(run_jol_audit.subprocess, "run", return_value=failed):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_jol_audit.read_java_version("java")
+            self.assertIn("exit code 3", str(ctx.exception))
+
+    def test_main_returns_1_when_jar_missing(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = run_jol_audit.main(["--jar", str(self.root / "missing.jar")])
+        self.assertEqual(code, 1)
+        self.assertIn("benchmark JAR not found", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

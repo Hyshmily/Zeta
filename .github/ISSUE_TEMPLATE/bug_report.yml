@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a defect in Zeta App starter, gRPC transport, or Worker
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, **do not** open a public issue — use [Private Vulnerability Reporting](https://github.com/Hyshmily/Zeta/security/advisories/new) or see [SECURITY.md](https://github.com/Hyshmily/Zeta/blob/master/SECURITY.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - App cache / API (`common`)
+        - Annotations & warming (`common`)
+        - gRPC transport / discovery (`transport-grpc`)
+        - Worker detection / cooling (`worker`)
+        - Observability / Actuator / Micrometer
+        - Deployment / CI / Docs
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Deployment mode
+      options:
+        - Standalone (local L1 cache only)
+        - Cluster — Static Worker list
+        - Cluster — Kubernetes DNS discovery
+        - Cluster — Custom WorkerDiscovery SPI
+        - Worker server only
+        - Other / N/A
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal code, configuration, or steps to reproduce.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Zeta version, Spring Boot version, Java runtime, OS/orchestrator, and gRPC version (if overridden via `grpc-bom`).
+      placeholder: "Zeta 2.0.0, Spring Boot 3.5.16, Temurin 17, Linux/Kubernetes, gRPC 1.85.1"
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration (redact secrets and keys)
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or diagnostics
+      description: Relevant stack traces or `/actuator/zeta` output (keep `zeta.monitor.redact-keys=true`).
+      render: text

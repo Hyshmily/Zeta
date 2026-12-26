@@ -18,21 +18,27 @@ package io.github.hyshmily.zeta.cache;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.counter.TideSnapshot;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
-import io.github.hyshmily.zeta.util.TimeSource;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -50,6 +56,7 @@ import org.mockito.ArgumentCaptor;
  * (zero copy), while a burst compressed toward 50 ms is merged into it and flushed once per
  * detector interval.
  */
+@ZetaContractTest
 class AccessCounterTideTest {
 
   /** Below the cap on its own, and exactly the overlap whose pre-merge sum would exceed it. */
@@ -120,16 +127,12 @@ class AccessCounterTideTest {
    * scheduler lands the tide a millisecond or two early.
    */
   @Test
-  void withoutReporter_aBoundaryTideIsIngestedDirectly() {
+  void withoutReporter_aBoundaryTideIsIngestedDirectly(VirtualClock clock) {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     AccessCounter counter = new AccessCounter(detector, null, mock(ScheduledExecutorService.class), 50L, 500L);
 
-    try {
-      TimeSource.setTimeOffsetForTest(0L, 600L);
-      counter.onTide(snap(Map.of("k", 1L), 500L));
-    } finally {
-      TimeSource.setTimeOffsetForTest(0L, 0L);
-    }
+    clock.advanceMono(Duration.ofMillis(600L));
+    counter.onTide(snap(Map.of("k", 1L), 500L));
 
     ArgumentCaptor<String[]> keys = ArgumentCaptor.forClass(String[].class);
     ArgumentCaptor<long[]> counts = ArgumentCaptor.forClass(long[].class);
@@ -143,17 +146,13 @@ class AccessCounterTideTest {
    * ten times the configured ingest rate exactly during the burst it exists to batch.
    */
   @Test
-  void withoutReporter_aBurstOfEarlyTidesIsBatchedIntoOneIngest() {
+  void withoutReporter_aBurstOfEarlyTidesIsBatchedIntoOneIngest(VirtualClock clock) {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     AccessCounter counter = new AccessCounter(detector, null, mock(ScheduledExecutorService.class), 50L, 500L);
 
-    try {
-      for (int tide = 1; tide <= 10; tide++) {
-        TimeSource.setTimeOffsetForTest(0L, 50L * tide);
-        counter.onTide(snap(Map.of("k", 1L), 50L));
-      }
-    } finally {
-      TimeSource.setTimeOffsetForTest(0L, 0L);
+    for (int tide = 1; tide <= 10; tide++) {
+      clock.advanceMono(Duration.ofMillis(50L));
+      counter.onTide(snap(Map.of("k", 1L), 50L));
     }
 
     ArgumentCaptor<long[]> counts = ArgumentCaptor.forClass(long[].class);
@@ -230,19 +229,15 @@ class AccessCounterTideTest {
    * the overlapping hot set is updated once, not once per source map.
    */
   @Test
-  void dueTide_mergesIntoTheResidualBeforeIngest() {
+  void dueTide_mergesIntoTheResidualBeforeIngest(VirtualClock clock) {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
     Map<String, Long> hot = hotSet("k", 10);
     counter.onTide(snap(hot, 50L));
-    try {
-      TimeSource.setTimeOffsetForTest(0L, 600L);
-      counter.onTide(snap(hot, 50L));
-    } finally {
-      TimeSource.setTimeOffsetForTest(0L, 0L);
-    }
+    clock.advanceMono(Duration.ofMillis(600L));
+    counter.onTide(snap(hot, 50L));
 
     assertThat(ingested).hasSize(1);
     assertThat(ingested.get(0)).hasSize(10).containsEntry("k0", 2L);
@@ -254,20 +249,16 @@ class AccessCounterTideTest {
    * out a full detector interval instead of being ingested immediately.
    */
   @Test
-  void emptyTideAtCadenceBoundary_doesNotAdvanceTheDetectorAnchor() {
+  void emptyTideAtCadenceBoundary_doesNotAdvanceTheDetectorAnchor(VirtualClock clock) {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
-    try {
-      TimeSource.setTimeOffsetForTest(0L, 600L);
-      counter.onTide(snap(Map.of(), 50L));
+    clock.advanceMono(Duration.ofMillis(600L));
+    counter.onTide(snap(Map.of(), 50L));
 
-      TimeSource.setTimeOffsetForTest(0L, 650L);
-      counter.onTide(snap(Map.of("k", 1L), 50L));
-    } finally {
-      TimeSource.setTimeOffsetForTest(0L, 0L);
-    }
+    clock.advanceMono(Duration.ofMillis(50L));
+    counter.onTide(snap(Map.of("k", 1L), 50L));
 
     assertThat(ingested).hasSize(1);
     assertThat(ingested.get(0)).containsEntry("k", 1L);
@@ -278,54 +269,59 @@ class AccessCounterTideTest {
    * return only suppresses the anchor advance, not the pending batch.
    */
   @Test
-  void emptyTideAtCadenceBoundary_drainsTheResidual() {
+  void emptyTideAtCadenceBoundary_drainsTheResidual(VirtualClock clock) {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     List<Map<String, Long>> ingested = captureIngest(detector);
 
     AccessCounter counter = counterFor(detector);
     counter.onTide(snap(Map.of("k", 1L), 50L));
-    try {
-      TimeSource.setTimeOffsetForTest(0L, 600L);
-      counter.onTide(snap(Map.of(), 50L));
-    } finally {
-      TimeSource.setTimeOffsetForTest(0L, 0L);
-    }
+    clock.advanceMono(Duration.ofMillis(600L));
+    counter.onTide(snap(Map.of(), 50L));
 
     assertThat(ingested).hasSize(1);
     assertThat(ingested.get(0)).containsEntry("k", 1L);
   }
 
-  /** A task that started before cancellation must not drain the replacement schedule. */
+  /** A task scheduled before a boundary flush must not drain the replacement schedule. */
   @Test
-  void staleDetectorFlush_doesNotDrainTheReplacementSchedule() throws Exception {
+  void staleDetectorFlush_doesNotDrainTheReplacementSchedule(VirtualClock clock) {
     HotKeyDetector detector = mock(HotKeyDetector.class);
     List<Map<String, Long>> ingested = captureIngest(detector);
+    List<Runnable> scheduled = new ArrayList<>();
+    ScheduledExecutorService scheduler = capturingScheduler(scheduled);
+    AccessCounter counter = new AccessCounter(detector, mock(KeyReporter.class), scheduler, 50L, 500L);
 
-    AccessCounter counter = counterFor(detector);
     counter.onTide(snap(Map.of("first", 1L), 50L));
-    long firstGeneration = detectorFlushGeneration(counter);
-    runDetectorFlush(counter, firstGeneration);
+    assertThat(scheduled).hasSize(1);
+    Runnable staleFlush = scheduled.get(0);
+
+    clock.advanceMono(Duration.ofMillis(600L));
+    counter.onTide(snap(Map.of(), 50L));
     assertThat(ingested).hasSize(1);
 
     counter.onTide(snap(Map.of("second", 1L), 50L));
-    long secondGeneration = detectorFlushGeneration(counter);
-    runDetectorFlush(counter, firstGeneration);
+    assertThat(scheduled).hasSize(2);
+    Runnable currentFlush = scheduled.get(1);
+
+    staleFlush.run();
     assertThat(ingested).as("the stale task must not consume the new accumulation").hasSize(1);
 
-    runDetectorFlush(counter, secondGeneration);
+    currentFlush.run();
     assertThat(ingested).hasSize(2);
     assertThat(ingested.get(1)).containsEntry("second", 1L);
   }
 
-  private static long detectorFlushGeneration(AccessCounter counter) throws Exception {
-    Field field = AccessCounter.class.getDeclaredField("detectorFlushGen");
-    field.setAccessible(true);
-    return (long) field.get(counter);
-  }
-
-  private static void runDetectorFlush(AccessCounter counter, long generation) throws Exception {
-    Method method = AccessCounter.class.getDeclaredMethod("flushDetector", long.class);
-    method.setAccessible(true);
-    method.invoke(counter, generation);
+  private static ScheduledExecutorService capturingScheduler(List<Runnable> scheduled) {
+    ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+    doAnswer(invocation -> {
+      scheduled.add(invocation.getArgument(0));
+      @SuppressWarnings("unchecked")
+      ScheduledFuture<Object> future = mock(ScheduledFuture.class);
+      when(future.isDone()).thenReturn(false);
+      return future;
+    })
+      .when(scheduler)
+      .schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+    return scheduler;
   }
 }

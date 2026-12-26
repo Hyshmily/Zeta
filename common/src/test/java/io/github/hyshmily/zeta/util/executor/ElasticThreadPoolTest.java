@@ -18,7 +18,13 @@ package io.github.hyshmily.zeta.util.executor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.sync.Await;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -34,6 +40,8 @@ import org.junit.jupiter.api.Test;
  * the {@code submittedTasksCount} accounting, the {@link ElasticTaskQueue#force}
  * fallback, and the rejection path.
  */
+@ZetaContractTest
+@SuppressWarnings({ "FutureReturnValueIgnored" })
 class ElasticThreadPoolTest {
 
   private ElasticThreadPool newExecutor(int core, int max, int queueCapacity) {
@@ -49,11 +57,7 @@ class ElasticThreadPoolTest {
       60L,
       TimeUnit.SECONDS,
       queueCapacity,
-      r -> {
-        Thread t = new Thread(r, "test-standard-executor");
-        t.setDaemon(true);
-        return t;
-      },
+      new ZetaThreadFactory("test-standard-executor"),
       handler
     );
   }
@@ -103,10 +107,14 @@ class ElasticThreadPoolTest {
       assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
       executor.execute(queuedRan::countDown);
 
-      Thread shutdown = new Thread(executor::shutdownGracefully, "graceful-shutdown");
-      shutdown.start();
-      release.countDown();
-      shutdown.join(5_000);
+      ExecutorService shutdownPool = Executors.newSingleThreadExecutor();
+      try {
+        Future<?> shutdown = shutdownPool.submit(executor::shutdownGracefully);
+        release.countDown();
+        shutdown.get(5, TimeUnit.SECONDS);
+      } finally {
+        shutdownPool.shutdownNow();
+      }
 
       assertThat(queuedRan.await(1, TimeUnit.SECONDS)).as("queued task drains").isTrue();
       assertThat(executor.isTerminated()).isTrue();
@@ -265,19 +273,13 @@ class ElasticThreadPoolTest {
    * @param executor the pool under test
    * @return true if the counter reached zero within the timeout
    */
-  private static boolean awaitSubmittedCountZero(ElasticThreadPool executor) throws InterruptedException {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-    while (System.nanoTime() < deadline) {
-      if (executor.getSubmittedTasksCount() == 0) {
-        return true;
-      }
-      Thread.sleep(1L);
-    }
-    return executor.getSubmittedTasksCount() == 0;
+  private static boolean awaitSubmittedCountZero(ElasticThreadPool executor) {
+    Await.until(() -> executor.getSubmittedTasksCount() == 0, Duration.ofSeconds(5));
+    return true;
   }
 
   @Test
-  void force_afterShutdown_shouldReturnFalse() throws Exception {
+  void force_afterShutdown_shouldReturnFalse() {
     var executor = newExecutor(1, 2, 10);
     ElasticTaskQueue queue = (ElasticTaskQueue) executor.getQueue();
     executor.shutdownNow();
@@ -490,11 +492,7 @@ class ElasticThreadPoolTest {
       20L,
       TimeUnit.MILLISECONDS,
       10,
-      r -> {
-        Thread t = new Thread(r, "test-timeout-executor");
-        t.setDaemon(true);
-        return t;
-      },
+      new ZetaThreadFactory("test-timeout-executor"),
       (r, e) -> {
         throw new RejectedExecutionException("rejected");
       }
@@ -506,10 +504,7 @@ class ElasticThreadPoolTest {
       CountDownLatch first = new CountDownLatch(1);
       executor.execute(first::countDown);
       assertThat(first.await(5, TimeUnit.SECONDS)).isTrue();
-      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-      while (executor.getPoolSize() > 0 && System.nanoTime() < deadline) {
-        Thread.sleep(10L);
-      }
+      Await.until(() -> executor.getPoolSize() == 0, Duration.ofSeconds(5));
       assertThat(executor.getPoolSize()).as("the core worker timed out").isZero();
 
       CountDownLatch forced = new CountDownLatch(1);
@@ -580,7 +575,7 @@ class ElasticThreadPoolTest {
   }
 
   @Test
-  void callerRunsPolicy_onPoolInternalReject_shouldNotLeakSubmittedCount() throws Exception {
+  void callerRunsPolicy_onPoolInternalReject_shouldNotLeakSubmittedCount() {
     // Pins the accounting wrapper for NON-throwing rejection handlers: the pool itself
     // rejects (shutdown) and CallerRunsPolicy returns without throwing, so
     // super.execute() returns normally and afterExecute never fires. Without the
@@ -597,7 +592,7 @@ class ElasticThreadPoolTest {
   }
 
   @Test
-  void discardPolicy_onPoolInternalReject_shouldNotLeakSubmittedCount() throws Exception {
+  void discardPolicy_onPoolInternalReject_shouldNotLeakSubmittedCount() {
     // Same compensation contract for a silently-dropping handler: the task is discarded
     // (never queued, never executed, afterExecute never fires), so the increment must
     // be rolled back by the accounting wrapper.
@@ -660,7 +655,7 @@ class ElasticThreadPoolTest {
   }
 
   @Test
-  void rejectedHandlerThrowingError_shouldStillBalanceSubmittedCount() throws Exception {
+  void rejectedHandlerThrowingError_shouldStillBalanceSubmittedCount() {
     // CallerRuns/discard handlers can throw an Error (OOM, StackOverflow,
     // AssertionError) from inside the rejection handler. The compensation must
     // be a finally, not catch(RuntimeException), or the slot leaks forever.
@@ -671,6 +666,36 @@ class ElasticThreadPoolTest {
       executor.shutdown();
       assertThatThrownBy(() -> executor.execute(() -> {})).isInstanceOf(AssertionError.class);
       assertThat(executor.getSubmittedTasksCount()).isZero();
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void taskDecoratorCapturesCallerContextAtSubmission() throws Exception {
+    var executor = newExecutor(1, 1, 4);
+    ThreadLocal<String> context = new ThreadLocal<>();
+    executor.setTaskDecorator(task -> {
+      String captured = context.get();
+      return () -> {
+        context.set(captured);
+        try {
+          task.run();
+        } finally {
+          context.remove();
+        }
+      };
+    });
+    try {
+      CountDownLatch done = new CountDownLatch(1);
+      AtomicReference<String> seen = new AtomicReference<>();
+      context.set("trace-42");
+      executor.execute(() -> {
+        seen.set(context.get());
+        done.countDown();
+      });
+      assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(seen.get()).isEqualTo("trace-42");
     } finally {
       executor.shutdownNow();
     }

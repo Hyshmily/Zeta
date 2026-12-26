@@ -17,23 +17,26 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Resolves the rule for a report against one immutable {@link RuleSet} and caches per-key pattern
- * resolutions.
+ * Resolves the rule for a report against an atomically swappable {@link RuleSet} snapshot and
+ * caches per-key pattern resolutions.
  *
- * <p>The cache holds the resolved rule binding for rules that need a pattern scan, default
- * included; effective {@code EXACT} keys do not enter it. The cache is bounded because a per-key
- * cache that grows with key cardinality would be a second {@code windows} table: a miss after
- * eviction simply re-scans. When no rule needs a pattern scan (default-only or {@code EXACT}-only),
- * no cache is allocated.
+ * <p>The cache holds resolved bindings for rules that need a pattern scan, default included;
+ * effective {@code EXACT} keys are indexed directly and do not enter the cache. Reloads publish a
+ * new immutable {@link View} while reusing per-rule-id counters and matching traffic windows so
+ * active HOT entries and cumulative meters stay continuous.
  *
  * <p>design decisions: worker detection
  */
@@ -42,51 +45,186 @@ public class RuleResolver {
   /** Floor for the match cache, so a tiny HOT capacity still gets a usable cache. */
   private static final int MIN_CACHE_SIZE = 1_024;
 
-  private final @Nullable Cache<String, RuleBinding> matchCache;
-  private final @Nullable Map<String, RuleBinding> exactRules;
-  private final Function<String, RuleBinding> scanLoader = this::scan;
-  private final Map<String, RuleBinding> bindingsById;
-  private final RuleBinding defaultBinding;
-  private final RuleBinding[] scanBindings;
-  private final List<RuleBinding> bindings;
-  private final long minHotCount;
-  private final long globalFloor;
-  private final String hash;
+  private final AtomicLong reloadCount = new AtomicLong();
+  private final @Nullable Consumer<RuleSet> onReload;
+  private final @Nullable WindowGeometry window;
+  private final Object reloadLock = new Object();
+  private final WorkerDetectionMetrics metrics;
+  private final int maxActiveHotKeys;
+
+  private volatile View snapshot;
 
   /**
    * Builds the immutable indexes over the configured rule set and registers its per-rule meters.
-   *
-   * <p>Indexes and bindings are constructed before any meter is registered, so a failed
-   * registration fails startup instead of leaving partially wired counters.
    *
    * @param ruleSet          the configured rule set
    * @param maxActiveHotKeys the HOT capacity, for sizing the match cache
    * @param metrics          detection meters (a meter-less instance is a no-op)
    */
   public RuleResolver(RuleSet ruleSet, int maxActiveHotKeys, WorkerDetectionMetrics metrics) {
+    this(ruleSet, maxActiveHotKeys, metrics, null, null);
+  }
+
+  /**
+   * Builds the immutable indexes with optional share-window geometry and reload callback.
+   *
+   * @param ruleSet          the initial rule set
+   * @param maxActiveHotKeys the HOT capacity, for sizing the match cache
+   * @param metrics          detection meters (a meter-less instance is a no-op)
+   * @param window           aligned window geometry; required when any rule configures {@code hotShare}
+   * @param onReload         optional lightweight callback invoked on the reloading thread after
+   *                         each published reload, serialized with reloads
+   */
+  public RuleResolver(
+    RuleSet ruleSet,
+    int maxActiveHotKeys,
+    WorkerDetectionMetrics metrics,
+    @Nullable WindowGeometry window,
+    @Nullable Consumer<RuleSet> onReload
+  ) {
+    this.metrics = metrics;
+    this.window = window;
+    this.onReload = onReload;
+    this.maxActiveHotKeys = maxActiveHotKeys;
+    View initial = buildView(ruleSet, null);
+    for (RuleBinding binding : initial.bindings) {
+      binding.bind(metrics);
+    }
+    this.snapshot = initial;
+  }
+
+  /**
+   * Atomically publishes {@code newRuleSet} if its fingerprint differs from the active snapshot.
+   *
+   * <p>Counters are reused for retained rule IDs without re-registering meters. Traffic windows are
+   * reused when {@code (id, type, pattern)} is unchanged and both old and new rules enable share
+   * mode. Retired rule IDs are unbound from {@link WorkerDetectionMetrics} after publication.
+   *
+   * @param newRuleSet validated candidate rule set
+   * @return {@code true} when a new snapshot was published; {@code false} when the hash matched
+   */
+  public boolean reload(RuleSet newRuleSet) {
+    synchronized (reloadLock) {
+      View current = this.snapshot;
+      if (newRuleSet.hash().equals(current.hash)) {
+        return false;
+      }
+      View next = buildView(newRuleSet, current.bindingsById);
+      for (RuleBinding binding : next.bindings) {
+        if (!current.bindingsById.containsKey(binding.rule().id())) {
+          binding.bind(metrics);
+        }
+      }
+      this.snapshot = next;
+      reloadCount.incrementAndGet();
+      for (String oldId : current.bindingsById.keySet()) {
+        if (!next.bindingsById.containsKey(oldId)) {
+          metrics.unbindRule(oldId);
+        }
+      }
+      if (onReload != null) {
+        onReload.accept(newRuleSet);
+      }
+      return true;
+    }
+  }
+
+  /** Returns the currently published immutable resolution snapshot. */
+  @Internal
+  public View current() {
+    return snapshot;
+  }
+
+  /** Resolves the governing binding for {@code key}. */
+  public RuleBinding resolveBinding(String key) {
+    return snapshot.resolveBinding(key);
+  }
+
+  /**
+   * Resolves the rule for one report using static {@code hotCount} eligibility and records one
+   * match when eligible.
+   */
+  @Nullable
+  public RuleBinding resolveIfEligible(String key, long windowSum) {
+    return snapshot.resolveIfEligible(key, windowSum);
+  }
+
+  /** Read-only rule lookup without touching the match cache or match counter. */
+  public HotKeyRule resolveRule(String key) {
+    return snapshot.resolveRule(key);
+  }
+
+  /** @return whether any rule in the active snapshot enables {@code hotShare} */
+  public boolean hasShareRules() {
+    return snapshot.hasShareRules;
+  }
+
+  /** @return number of published reloads since construction */
+  public long reloadCount() {
+    return reloadCount.get();
+  }
+
+  /** @return number of explicit non-default rules in the active snapshot */
+  public int ruleCount() {
+    return snapshot.ruleSet.rules().size();
+  }
+
+  /** @return the active rule set */
+  public RuleSet ruleSet() {
+    return snapshot.ruleSet;
+  }
+
+  /** @return the promotion floor */
+  public long minHotCount() {
+    return snapshot.minHotCount;
+  }
+
+  /** @return the rule-set fingerprint */
+  public String hash() {
+    return snapshot.hash;
+  }
+
+  /** @return the default binding first, then every rule in precedence order */
+  public List<RuleBinding> bindings() {
+    return snapshot.bindings;
+  }
+
+  /**
+   * The binding for one rule id, for tests and diagnostics.
+   *
+   * @param ruleId the rule id
+   * @return its binding, or {@code null} when no rule carries that id
+   */
+  @Nullable
+  public RuleBinding binding(String ruleId) {
+    return snapshot.bindingsById.get(ruleId);
+  }
+
+  private View buildView(RuleSet ruleSet, @Nullable Map<String, RuleBinding> previousById) {
     List<HotKeyRule> allRules = ruleSet.allRules();
     Map<String, RuleBinding> byId = new HashMap<>(allRules.size());
     List<RuleBinding> ordered = new ArrayList<>(allRules.size());
+    boolean anyShare = false;
     for (HotKeyRule rule : allRules) {
-      RuleBinding binding = new RuleBinding(rule);
+      RuleBinding previous = previousById == null ? null : previousById.get(rule.id());
+      RuleBinding.RuleCounters counters = previous != null ? previous.counters() : new RuleBinding.RuleCounters();
+      SliceTotalWindow trafficWindow = null;
+      if (rule.hasShare()) {
+        anyShare = true;
+        trafficWindow = resolveTrafficWindow(rule, previous);
+      }
+      RuleBinding binding = new RuleBinding(rule, counters, trafficWindow);
       byId.put(rule.id(), binding);
       ordered.add(binding);
     }
 
-    this.hash = ruleSet.hash();
-    this.bindings = List.copyOf(ordered);
-    this.bindingsById = Map.copyOf(byId);
-    this.defaultBinding = this.bindings.get(0);
-    this.minHotCount = ruleSet.minHotCount();
-
-    // Index effective EXACT rules (those not shadowed by an earlier rule), collect remaining
-    // rules for the precedence scan (HotKeyRule.ORDER already sorts prefixes longest-first within
-    // a priority), and fold exact thresholds into globalFloor in a single pass.
-    long floor = this.minHotCount;
+    List<RuleBinding> bindings = List.copyOf(ordered);
+    long minHotCount = ruleSet.minHotCount();
+    long floor = minHotCount;
     Map<String, RuleBinding> exact = null;
     List<RuleBinding> scan = new ArrayList<>();
-    for (int i = 1; i < this.bindings.size(); i++) {
-      RuleBinding binding = this.bindings.get(i);
+    for (int i = 1; i < bindings.size(); i++) {
+      RuleBinding binding = bindings.get(i);
       HotKeyRule rule = binding.rule();
       if (rule.type() != MatchType.EXACT) {
         scan.add(binding);
@@ -98,50 +236,39 @@ public class RuleResolver {
         floor = Math.min(floor, rule.hotCount());
       }
     }
-    this.exactRules = exact == null ? null : Map.copyOf(exact);
-    this.scanBindings = scan.toArray(RuleBinding[]::new);
-    this.globalFloor = floor;
+    RuleBinding[] scanBindings = scan.toArray(RuleBinding[]::new);
     long cacheSize = Math.max(MIN_CACHE_SIZE, 4L * maxActiveHotKeys);
-    this.matchCache = this.scanBindings.length == 0 ? null : Caffeine.newBuilder().maximumSize(cacheSize).build();
+    Cache<String, RuleBinding> matchCache =
+      scanBindings.length == 0 ? null : Caffeine.newBuilder().maximumSize(cacheSize).build();
 
-    for (RuleBinding binding : this.bindings) {
-      binding.bind(metrics);
-    }
+    return new View(
+      ruleSet,
+      bindings,
+      Map.copyOf(byId),
+      bindings.get(0),
+      exact == null ? null : Map.copyOf(exact),
+      scanBindings,
+      matchCache,
+      minHotCount,
+      floor,
+      anyShare,
+      ruleSet.hash()
+    );
   }
 
-  /**
-   * Resolves the rule for one report, applying the promotion gates and the exact index.
-   *
-   * <p>An effective exact rule is authoritative for its key, so its own threshold decides here,
-   * before the match cache: a cold report for a special key must not occupy a cache slot or run the
-   * scan. Every other rule is checked against its own {@code hotCount} after resolution, so the
-   * caller receives a binding that is already eligible and can hand it straight to
-   * {@code HotKeyRegistry.promote}.
-   *
-   * <p>An eligible report advances the governing rule's match counter, whichever kind of rule it
-   * is. That is the single definition of {@code zeta.worker.rule.matches}.
-   *
-   * @param key       the cache key
-   * @param windowSum the reported window sum
-   * @return the governing binding, or {@code null} when the report is below the promotion threshold
-   *         of the rule that governs it
-   */
-  @Nullable
-  public RuleBinding resolveIfEligible(String key, long windowSum) {
-    if (windowSum < globalFloor) {
-      return null;
+  private SliceTotalWindow resolveTrafficWindow(HotKeyRule rule, @Nullable RuleBinding previous) {
+    if (window == null) {
+      throw new IllegalArgumentException(
+        "WindowGeometry is required when rule '" + rule.id() + "' configures hotShare"
+      );
     }
-    if (exactRules != null) {
-      RuleBinding exact = exactRules.get(key);
-      if (exact != null) {
-        return eligible(exact, windowSum);
-      }
-      if (windowSum < minHotCount) {
-        return null;
+    if (previous != null && previous.rule().type() == rule.type() && previous.rule().pattern().equals(rule.pattern())) {
+      SliceTotalWindow existing = previous.trafficWindow();
+      if (existing != null) {
+        return existing;
       }
     }
-    RuleBinding binding = matchCache == null ? defaultBinding : matchCache.get(key, scanLoader);
-    return eligible(binding, windowSum);
+    return new SliceTotalWindow(window);
   }
 
   @Nullable
@@ -149,67 +276,106 @@ public class RuleResolver {
     if (!binding.rule().eligible(windowSum)) {
       return null;
     }
-
     binding.recordMatch();
     return binding;
   }
 
-  /**
-   * The rule that governs one key, resolved exactly as the report path resolves it: the exact
-   * index, then the precedence scan with the default as the fallback. Eligibility and the match
-   * counter are report-path concerns and stay out of this read-only view.
-   *
-   * @param key the cache key
-   * @return the governing rule; never {@code null}
-   */
-  public HotKeyRule resolveRule(String key) {
-    RuleBinding exact = exactRules == null ? null : exactRules.get(key);
-    return (exact != null ? exact : scan(key)).rule();
-  }
+  /** Immutable rule-resolution view captured once per report so reloads never tear a decision. */
+  @Internal
+  public static final class View {
 
-  /** @return the promotion floor */
-  public long minHotCount() {
-    return minHotCount;
-  }
+    private final Function<String, RuleBinding> scanLoader = this::scan;
+    private final @Nullable Cache<String, RuleBinding> matchCache;
+    private final @Nullable Map<String, RuleBinding> exactRules;
+    private final Map<String, RuleBinding> bindingsById;
+    private final RuleBinding defaultBinding;
+    private final RuleBinding[] scanBindings;
+    private final List<RuleBinding> bindings;
+    private final boolean hasShareRules;
+    private final long minHotCount;
+    private final long globalFloor;
+    private final RuleSet ruleSet;
+    private final String hash;
 
-  /** @return the rule-set fingerprint */
-  public String hash() {
-    return hash;
-  }
-
-  /** @return the default binding first, then every rule in precedence order */
-  public List<RuleBinding> bindings() {
-    return bindings;
-  }
-
-  /**
-   * The binding for one rule id, for tests and diagnostics.
-   *
-   * @param ruleId the rule id
-   * @return its binding, or {@code null} when no rule carries that id
-   */
-  @Nullable
-  public RuleBinding binding(String ruleId) {
-    return bindingsById.get(ruleId);
-  }
-
-  /**
-   * The match-cache loader: scans the pattern rules in precedence order and falls back to the
-   * default binding. Exact rules are not in the scan; the index resolves them before it.
-   *
-   * <p><b>Longest prefix wins for free.</b> {@link HotKeyRule#compareTo} orders by priority
-   * descending, specificity, then pattern length descending, so the first {@code startsWith} hit is
-   * the most specific one.
-   *
-   * @param key the cache key
-   * @return the governing binding; never {@code null}
-   */
-  private RuleBinding scan(String key) {
-    for (RuleBinding binding : scanBindings) {
-      if (binding.rule().matches(key)) {
-        return binding;
-      }
+    private View(
+      RuleSet ruleSet,
+      List<RuleBinding> bindings,
+      Map<String, RuleBinding> bindingsById,
+      RuleBinding defaultBinding,
+      @Nullable Map<String, RuleBinding> exactRules,
+      RuleBinding[] scanBindings,
+      @Nullable Cache<String, RuleBinding> matchCache,
+      long minHotCount,
+      long globalFloor,
+      boolean hasShareRules,
+      String hash
+    ) {
+      this.hash = hash;
+      this.ruleSet = ruleSet;
+      this.bindings = bindings;
+      this.matchCache = matchCache;
+      this.exactRules = exactRules;
+      this.globalFloor = globalFloor;
+      this.minHotCount = minHotCount;
+      this.bindingsById = bindingsById;
+      this.scanBindings = scanBindings;
+      this.hasShareRules = hasShareRules;
+      this.defaultBinding = defaultBinding;
     }
-    return defaultBinding;
+
+    /** @return whether any rule in this view enables {@code hotShare} */
+    public boolean hasShareRules() {
+      return hasShareRules;
+    }
+
+    /** @return whether this view indexes an effective {@code EXACT} rule for {@code key} */
+    public boolean hasExactRule(String key) {
+      return exactRules != null && exactRules.containsKey(key);
+    }
+
+    /** Resolves the governing binding for {@code key} via exact index, match cache, or scan. */
+    public RuleBinding resolveBinding(String key) {
+      if (exactRules != null) {
+        RuleBinding exact = exactRules.get(key);
+        if (exact != null) {
+          return exact;
+        }
+      }
+      return matchCache == null ? defaultBinding : matchCache.get(key, scanLoader);
+    }
+
+    /** Resolves the governing binding using static {@code hotCount} eligibility and counts a match. */
+    @Nullable
+    public RuleBinding resolveIfEligible(String key, long windowSum) {
+      if (windowSum < globalFloor) {
+        return null;
+      }
+      if (exactRules != null) {
+        RuleBinding exact = exactRules.get(key);
+        if (exact != null) {
+          return eligible(exact, windowSum);
+        }
+        if (windowSum < minHotCount) {
+          return null;
+        }
+      }
+      RuleBinding binding = matchCache == null ? defaultBinding : matchCache.get(key, scanLoader);
+      return eligible(binding, windowSum);
+    }
+
+    /** Read-only rule lookup without touching the match cache or match counter. */
+    public HotKeyRule resolveRule(String key) {
+      RuleBinding exact = exactRules == null ? null : exactRules.get(key);
+      return (exact != null ? exact : scan(key)).rule();
+    }
+
+    private RuleBinding scan(String key) {
+      for (RuleBinding binding : scanBindings) {
+        if (binding.rule().matches(key)) {
+          return binding;
+        }
+      }
+      return defaultBinding;
+    }
   }
 }

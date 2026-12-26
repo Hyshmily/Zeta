@@ -124,8 +124,8 @@ public final class InterruptingAsync {
    * otherwise block the timeout path from delivering its interrupt.
    *
    * <p>Mutually exclusive {@link #state} phases under {@link #lock}:
-   * {@code Supplier} (queued) -&gt; {@code Thread} (running) -&gt; {@code ABORTED} (timed out or
-   * cancelled) -&gt; {@code null} (exited).
+   * {@code Supplier} (queued) -&gt; {@code Thread} (running) -&gt; {@code ABORTED} (terminal timeout
+   * or cancellation) or {@code null} (exited normally).
    */
   private static final class InterruptingTask<T> extends CompletableFuture<T> implements Runnable {
 
@@ -169,7 +169,9 @@ public final class InterruptingAsync {
       synchronized (lock) {
         // Guard against cancellation that landed while queued so the supplier never runs.
         if (!(state instanceof Supplier<?> queued) || isDone()) {
-          state = null;
+          if (state != ABORTED) {
+            state = null;
+          }
           return;
         }
         supplier = (Supplier<? extends T>) queued;
@@ -190,7 +192,9 @@ public final class InterruptingAsync {
           // Leave the interruptible phase and clear any stale interrupt before publishing:
           // complete*() runs dependent callbacks inline on this thread.
           aborted = state == ABORTED;
-          state = null;
+          if (!aborted) {
+            state = null;
+          }
           Thread.interrupted();
         }
       }

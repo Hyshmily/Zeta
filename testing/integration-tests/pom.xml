@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<project
+  xmlns="http://maven.apache.org/POM/4.0.0"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd"
+>
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>io.github.hyshmily</groupId>
+    <artifactId>zeta-parent</artifactId>
+    <version>2.0.0</version>
+    <relativePath>../../pom.xml</relativePath>
+  </parent>
+
+  <artifactId>zeta-integration-tests</artifactId>
+  <packaging>jar</packaging>
+
+  <name>Zeta Integration Tests</name>
+  <description>Cross-module integration and container tests for Zeta (never published)</description>
+
+  <properties>
+    <zeta.publish.skip>true</zeta.publish.skip>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-transport-grpc</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-worker</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-testkit</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta</artifactId>
+      <version>${project.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-transport-grpc</artifactId>
+      <version>${project.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.grpc</groupId>
+      <artifactId>grpc-inprocess</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework</groupId>
+      <artifactId>spring-tx</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <configuration>
+          <ignoredUnusedDeclaredDependencies>
+            <dep>io.github.hyshmily:zeta:test-jar</dep>
+            <dep>io.github.hyshmily:zeta-transport-grpc:test-jar</dep>
+            <dep>org.springframework.boot:spring-boot-starter-test</dep>
+            <dep>org.springframework:spring-tx</dep>
+          </ignoredUnusedDeclaredDependencies>
+          <ignoredUsedUndeclaredDependencies>
+            <dep>org.assertj:assertj-core</dep>
+            <dep>org.springframework.boot:spring-boot-autoconfigure</dep>
+            <dep>io.micrometer:micrometer-core</dep>
+            <dep>org.springframework:spring-context</dep>
+            <dep>org.springframework.boot:spring-boot-test</dep>
+            <dep>org.springframework.boot:spring-boot</dep>
+            <dep>org.junit.jupiter:junit-jupiter-api</dep>
+            <dep>io.grpc:grpc-stub</dep>
+            <dep>com.github.ben-manes.caffeine:caffeine</dep>
+            <dep>org.jspecify:jspecify</dep>
+            <dep>org.slf4j:slf4j-api</dep>
+            <dep>io.grpc:grpc-api</dep>
+            <dep>com.tngtech.archunit:archunit</dep>
+            <dep>org.junit.platform:junit-platform-commons</dep>
+            <dep>org.springframework:spring-beans</dep>
+            <dep>io.grpc:grpc-netty-shaded</dep>
+          </ignoredUsedUndeclaredDependencies>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.jacoco</groupId>
+        <artifactId>jacoco-maven-plugin</artifactId>
+        <executions>
+          <!-- Keep prepare-agent active for coverage-report; this module has no main sources. -->
+          <execution>
+            <id>report</id>
+            <phase>none</phase>
+          </execution>
+          <execution>
+            <id>check</id>
+            <phase>none</phase>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>
