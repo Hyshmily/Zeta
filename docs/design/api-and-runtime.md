@@ -27,25 +27,24 @@ Public Java facade API, configuration surface, locking, executors, periodic sche
 ```java
 V        get(key, loader|reader, GetPolicy)            // read-through; null = miss
 Map<K,V> getAll(keys, batchLoader, GetPolicy)          // batch: one call per shard, admission + batched soft reload
-V        lookup(key, report)                           // cache-only fresh request read; counts hit/miss, no load/refresh
-Map<K,V> lookupAll(keys, report)                       // batch cache-only read; one clock sample, distinct valid keys
-void     put(key, value, PutPolicy)                    // local by default; synced() = cluster invalidation
+V        getIfPresent(key)                             // cache-only fresh request read; counts hit/miss, no load/refresh
+Map<K,V> getAllPresent(keys)                           // batch cache-only read; one clock sample, distinct valid keys
+void     put(key, value, PutPolicy)                    // cluster-synced by default; localOnly() = no broadcast
 void     putAll(entries, PutPolicy)                    // batch write under one tx boundary + contiguous stamp block
 void     invalidate(key, InvalidatePolicy)             // sync on by default
 void     invalidateAll(keys, InvalidatePolicy)         // distinct valid keys batched per chunk
-void     clearPrefix(prefix, InvalidatePolicy)         // scoped clear + INVALIDATE_PREFIX
+void     invalidatePrefix(prefix, InvalidatePolicy)    // scoped clear + INVALIDATE_PREFIX
 void     clearAll(InvalidatePolicy)                    // one INVALIDATE_ALL; Scope.LOCAL = this JVM only
 T        peek(key)                                     // L1 only, no load, no detection (also peek(key, Class<T>))
 Map<K,T> peekAll(keys)                                 // batch quiet probe (also peekAll(keys, Class<T>))
 EntryView peekEntry(key)                               // snapshot: value, dataVersion, remaining lifetimes, expiry flags
-Map<String, EntryView> peekEntries(keys)               // batch snapshot probe
+Map<String, EntryView> peekAllEntries(keys)            // batch snapshot probe
 void     refresh(key, reader|loader, RefreshPolicy)    // value-only renewal; defaults() = local, deferred in tx
 void     refresh(key, RefreshPolicy)                   // renewal through the pattern's registered loader
 void     refreshAll(loaders, RefreshPolicy)            // heterogeneous per-key supplier fan-out
 void     refreshAll(keys, batchLoader, RefreshPolicy)  // single batch reloadBatch call under one transaction
 void     refreshAll(keys, RefreshPolicy)               // each key's own pattern loader
 void     tag(key, count, TagMode) / tagAll(...)        // manual access tagging (RECORD, DETECT_ONLY, REPORT_ONLY)
-boolean  isCacheAvailable()                            // false in Worker-only mode
 ZetaCacheStats stats()                                 // request-level hit/miss + raw size/evictions
 Zeta.Warm warm()                                       // async prewarm/prewarmAll, renew/renewAll (+ batch), policy & state
 Zeta.Detector detector()                               // isLocalHot, isClusterHot, isHot, clusterLease, localTopKeys
@@ -55,18 +54,18 @@ Zeta.Unsafe unsafe()                                   // raw Caffeine table + f
 **Proactive async warming and renewal live together under `Zeta.warm()`, backed by `WarmGate`.**
 Synchronous `refresh` blocks the caller, throws on error, supports peer sync, and recreates absent
 keys; proactive async `prewarm`/`renew` never block, never pollute access counts, respect
-`zeta.local.warm.enabled` and the shared background budget, and report every refusal/failure as a
+`zeta.warm.enabled` and the shared background budget, and report every refusal/failure as a
 `WarmOutcome`. Keeping top-level `Zeta.prewarm(String)` beside `Zeta.refresh(...)` while leaving
-`renew` only on `HotKeyContext` and hiding `isKeepWarmArmed`/`isWarmEnabled` inside a separate
+`renew` only on `HeatContext` and hiding `isKeepWarmArmed`/`isWarmEnabled` inside a separate
 `Zeta.WarmPolicies` view forced callers to hunt across three surfaces and left facade callers
 without non-blocking resident renewal (`renew`/`renewAll`) or batch startup warm-up (`prewarmAll`).
 `Zeta.warm()` (`Zeta.Warm`) unifies all five `prewarm`/`renew` shapes (plus `prewarmAll`/`renewAll`
 and policy/state inspection `resolve`, `resolvePattern`, `defaultPolicy`, `isEnabled`,
 `isKeepWarmArmed`), and `WarmGate` owns the gate order for all five so `Zeta.Warm` and
-`HotKeyContext` share one implementation without drift. Similarly, `Zeta.detector()` (`Zeta.Detector`)
-uses `isLocalHot`/`isClusterHot`/`isHot`, matching `HotKeyContext`, `SyncPolicy.Context` and
+`HeatContext` share one implementation without drift. Similarly, `Zeta.detector()` (`Zeta.Detector`)
+uses `isLocalHot`/`isClusterHot`/`isHot`, matching `HeatContext`, `SyncPolicy.Context` and
 `HeatView`, while `Zeta.unsafe()` (`Zeta.Unsafe`) drops the redundant `*Admin` suffix. Owner:
-`Zeta.Warm`, `DefaultZeta.WarmView`, `WarmGate`, `HotKeyContextFactory`, `Zeta.Detector`,
+`Zeta.Warm`, `DefaultZeta.WarmView`, `WarmGate`, `HeatContextFactory`, `Zeta.Detector`,
 `Zeta.Unsafe`.
 
 **A batch renewal is one source call per shard, not one per key.** `Zeta.Warm.renewAll(Collection,
@@ -101,7 +100,7 @@ answers `ALREADY_RESIDENT` even when the global switch is off, because the refus
 calls `prewarm()` itself. The branch answers with the constant's cached stage, which is why
 `WarmOutcome.stage()` is public: composing outcomes is a caller's job too, and the alternative
 allocates a future per decision on exactly the path the constants exist to keep alloc-free. Owner:
-`HotKeyContext.prewarmAndArmKeepWarm`, `HotKeyContextFactory.armKeepWarm`, `WarmOutcome.stage`.
+`HotContext.prewarmAndArmKeepWarm`, `DefaultHeatContextFactory.armKeepWarm`, `WarmOutcome.stage`.
 
 **`refreshAll(keys, policy)` resolves every loader before submitting one task.** The batch form of
 `refresh(key, policy)` — a message handler holds a list of keys and no loader. A missing pattern
@@ -110,6 +109,20 @@ which keys were refreshed, so the whole batch is resolved first and the call thr
 submission. An _invalid_ key is still skipped rather than rejecting the batch: it has no entry to
 renew, and a batch built from a query result legitimately contains no-key rows. Owner:
 `DefaultZeta.refreshAll`.
+
+**The pattern-backed `get(key, type)` serves a fresh hit before it resolves the loader.** The read
+probes L1 through `HotKeyCache.getIfFresh` — the same counted fresh-hit branch the annotation
+interceptor uses — and resolves the key's pattern only when the full read path must run. Resolving
+first made every hit pay a longest-prefix pattern match (plus a `ResolvedKeyPolicy` rebuild whenever
+the live default TTL had drifted from the frozen one) for a loader the hit never calls, so an admin
+endpoint or message handler polling a hot key spent policy resolution on each served read. It also
+threw `IllegalStateException` for a key written by `put` under a loader-less pattern even though L1
+could serve it. The wiring check still fires before any load, so a miss under a loader-less pattern is
+never silent; a soft-expired entry answers `null` from the probe without counting and falls through
+to `get`, which owns its stale-while-revalidate and miss accounting. The batch form
+`getAll(keys, type)` keeps resolving every key first: its all-or-nothing wiring check is what stops a
+batch from being half-served. Owner: `DefaultZeta.get(String, Class, GetPolicy)`,
+`HotKeyCache.getIfFresh`.
 
 **Type-safe `peek` and `peekAll` check value types at the quiet probe boundary.** `Zeta.peek(key,
 Class<T>)` and `Zeta.peekAll(keys, Class<T>)` (alongside `EntryView.valueAs(Class<T>)`) filter
@@ -121,45 +134,52 @@ caller wrote a different type under the same key. Owner: `Zeta`, `DefaultZeta`, 
 
 **The explicit-duration prewarm overloads are withdrawn; prewarm uses the pattern contract.**
 `Zeta.Warm.prewarm(key, loader, Duration)`, `prewarm(key, Supplier, Duration)`, `prewarmAll(keys,
-loader, Duration)`, and the `HotKeyContext` explicit-lifetime `prewarm(loader, hardTtl[, softTtl])`
-forms were removed so every warming entry point resolves the key's pattern `TtlContract` through
+loader, Duration)`, and the `HeatContext` explicit-lifetime `prewarm(loader, hardTtl[, softTtl])`
+forms were removed so every warming entry point resolves the key's pattern `Ttl` through
 `WarmGate` (global defaults when no pattern declares one). Previously those overloads resolved the
-caller's durations against the global defaults (`1`-arg inherited `zeta.local.soft-ttl-ms`; `2`-arg
-`null` disabled the soft window), a second lifetime source beside the pattern contract that let one
-key live differently depending on which path stored it. Owner: `Zeta.Warm`, `DefaultZeta.WarmView`,
-`WarmGate`, `HotKeyContext`, `HotKeyContextFactory`, `KeyPolicyRegistry`.
+caller's durations against the global defaults (`1`-arg inherited the since-removed
+`zeta.cache.soft-ttl`; `2`-arg `null` disabled the soft window), a second lifetime source beside
+the pattern contract that let one key live differently depending on which path stored it. Owner:
+`Zeta.Warm`, `DefaultZeta.WarmView`,
+`WarmGate`, `HeatContext`, `HeatContextFactory`, `KeyPolicyRegistry`.
 
 **The policy context is the one shape both extension points see.** `SyncPolicy` decided on
 `(SyncEvent, EntryView)` and nothing else: a custom policy could not tell a hot key from a cold one
 and could not see the pattern's declaration. The workaround —
 injecting `Zeta` — invites a Spring cycle (the sync plane is built before the facade) and hands a
-decision layer the whole write surface. `SyncPolicy.Context` is the same answer `HotKeyContext`
+decision layer the whole write surface. `SyncPolicy.Context` is the same answer `HeatContext`
 gives a handler: event, snapshot, both heat sources and a loader-less
 `KeyPolicyView`. The flat signatures were _replaced_, not kept beside the context: two ways to
 implement one policy means an implementer can override the one the framework no longer calls, and
 the decision silently becomes a no-op — the failure mode this codebase refuses everywhere else. The
-view record `KeyPolicyView` is shared by both `SyncPolicy.Context` and `HotKeyContext` for the same
+view record `KeyPolicyView` is shared by both `SyncPolicy.Context` and `HeatContext` for the same
 reason: two records with the same fields drift, and a fact added to one is a fact a custom policy
 cannot see. For `INVALIDATE_PREFIX` events, `SyncPolicy.Context.isLocalHot()` and `isClusterHot()`
 answer `false` (never probing HeavyKeeper or `HeatDirectory` with a prefix string), while `policy()`
 still resolves the prefix pattern. Owner: `SyncPolicy`, `SyncPolicy.Context`,
 `SyncContext.PolicyContext`, `KeyPolicyView`.
 
+**The default pass-through policy is a singleton fast path.** `SyncPolicy.DEFAULT` (returned by
+`SyncPolicy.defaults()`) is a shared instance; `SyncContext` checks `policy == SyncPolicy.DEFAULT` at
+the admit path and skips building a `PolicyContext` plus its lambda for every sync event when no
+custom policy bean is wired. A custom policy still receives the full context on both `admit` and
+`settle`. Owner: `SyncPolicy.DEFAULT`, `SyncContext`.
+
 **`KeyPolicyView` is the only published policy record, and the facade resolves it.** `Zeta.Warm.resolve`,
 `resolvePattern` and `defaultPolicy()` used to answer the resolved record, which carries the pattern's
-`CacheLoader` — including the reflective loader `@ZetaCached(warmPattern = ...)` installs. A caller
+`CacheLoader` — including the reflective loader `@ZetaCached(pattern = ...)` installs. A caller
 holding it can invoke `loader.reload(key)` directly: on an ordered dispatcher that blocks every key
 queued behind it, and in every case it bypasses SingleFlight, the shared background permit, the
 circuit breaker, the timeout budget and the version stamp, so a value lands unguarded, unstamped and
 unbroadcast — invisible to read dedup and unreachable by a peer's invalidation. The resolved record
 therefore became the registry's own working type (`@Internal`) and the loader-free
 `KeyPolicyView` is what `Zeta.Warm` answers and what both extension points already projected. The
-projection lives in one place, `KeyPolicyRegistry.view(cacheKey)`, because it needs both halves —
-the frozen policy and the live `zeta.local.warm.enabled` switch — and pairing them by hand at three
+projection lives in one place, `KeyPolicyStore.view(cacheKey)`, because it needs both halves —
+the frozen policy and the live `zeta.warm.enabled` switch — and pairing them by hand at three
 call sites is how the view and the gate drift apart. `Source` moved onto the view for the same
 reason: a public record cannot name an internal enum in a component signature, and the trigger's
 originating layer (`YAML_OVERRIDE` / `PROGRAMMATIC` / `GLOBAL`) is exactly what a custom policy
-branches on. Owner: `KeyPolicyView`, `KeyPolicyView.Source`, `KeyPolicyRegistry.view`,
+branches on. Owner: `KeyPolicyView`, `KeyPolicyView.Source`, `KeyPolicyStore.view`,
 `Zeta.Warm`, `DefaultZeta.WarmView`, `ResolvedKeyPolicy`.
 
 **A prewarm reports its own verdict, not the resident someone else left.** The leader commit records
@@ -183,7 +203,7 @@ miss another. Owner: `HotKeyCache.warmOutcome`, `warmAsync`, `warmBatchAsync`,
 `CircuitBreakerRegistry.forEachShard`, `SingleFlight.loadShardAsync`.
 
 **Diagnostic probes are quiet at the Caffeine level.** `peek`, `peekEntry`, `peekAll` and
-`peekEntries` read through `getIfPresentQuietly`: `getIfPresent` feeds the W-TinyLFU sketch, the
+`peekAllEntries` read through `getIfPresentQuietly`: `getIfPresent` feeds the W-TinyLFU sketch, the
 recency queue and the hit counter, so a dashboard polling `peekEntry` would keep cold keys alive and
 skew the eviction policy it is inspecting — and `recordStats`-based tests would have counted those
 probes as real hits. Owner: `HotKeyCache.residentEntry`.
@@ -192,7 +212,7 @@ probes as real hits. Owner: `HotKeyCache.residentEntry`.
 
 **Named factories replace sentinels at the call site.** `Long.MAX_VALUE` for a permanent entry, `-1`
 for a disabled soft window, and a chained pair of copy setters for "both lifetimes" are all
-engine vocabulary that leaked into application code. `permanentHardTtl()`, `withTtl(hard, soft)`,
+engine vocabulary that leaked into application code. `permanent()`, `withTtl(hard, soft)`,
 `ofTtl(...)`, `revalidate()`, `noReport()` and `synced(hard, soft)` state the intent once and keep
 the encoding inside the record. `CacheLoader` gained `admitting(...)` and `reloading(...)` rather
 than one overloaded `of(...)`: a single `of(load, second)` shape is ambiguous for an implicit
@@ -209,15 +229,15 @@ branching is the caller's question, a metric tag needs exactly one value. Owner:
 transaction-timing control. Call sites read as intent. The `immediate(boolean sync)` shorthand was
 deleted for the same reason: `immediate(Scope.BOTH)` says which scope and that the removal bypasses
 the transaction deferral, where `immediate(true)` reads as "yes, immediate" and hides the scope it
-also chose. Named factories avoid colliding with record component accessors (`sync()`, `immediate()`):
-`PutPolicy.synced()`, `InvalidatePolicy.bothImmediate()`, and `RefreshPolicy.localImmediate()` /
+also chose. Named factories avoid colliding with boolean accessors (`isSync()`, `isImmediate()`):
+`PutPolicy.localOnly()`, `InvalidatePolicy.immediate()`, and `RefreshPolicy.immediate()` /
 `syncedImmediate()`.
 
 **Options are closed per family.** `GetPolicy` carries only read knobs, `PutPolicy` only write
 knobs, `InvalidatePolicy` only invalidation knobs, and `RefreshPolicy` only refresh knobs. A
 mis-scoped knob is a compile error instead of a silent no-op. Each record is immutable:
-`defaults()` and the semantic shorthands (`synced()`, `localOnly()`, `bothImmediate()`,
-`localImmediate()`, `syncedImmediate()`) build one, and a copy setter (`withScope(...)`,
+`defaults()` and the semantic shorthands (`localOnly()`, `immediate()`,
+`synced()`, `syncedImmediate()`) build one, and a copy setter (`withScope(...)`,
 `withSync(...)`, `withImmediate(...)`, and friends) returns a new instance instead
 of mutating the receiver, so a plan's prebuilt policy stays safe to share across calls and threads.
 The `with` prefix is part of the contract, not a style choice: a `set`-named copy setter reads as an
@@ -232,22 +252,24 @@ per-write heap allocation and indirection for zero laziness gain. Owner: `GetPol
 test), duplicated the options records, and offered runtime `Assert`s instead of type safety.
 One-off configuration is a `GetPolicy` constant.
 
-**`unsafe().raw()` is an escape hatch, not a peer API.** It exposes the live Caffeine table for
-eviction introspection, bulk scans and diagnostics. A raw write skips version allocation,
-broadcast, admission and the decision stamp; the caller owns every guarantee it skips. One of
-those guarantees the caller cannot uphold alone: a raw removal cannot forget the SingleFlight
-dedup entry (the engine wires the forget into every mutation site — see [Dedup
-lifecycle](sync-and-versioning.md#dedup-lifecycle)), so `unsafe().forgetDedup(keys)` hands them the same tool. That is the shape of any
-future addition to the view: a contract-preserving companion, never a new capability.
+**`unsafe()` is an escape hatch, not a peer API.** It exposes read-only `entries()` snapshots of
+the live Caffeine table, `cleanUp()` maintenance, and `forgetDedup(keys)` (`raw()` was removed). A
+raw external removal cannot forget the SingleFlight dedup entry (the engine wires the forget into
+every mutation site — see [Dedup lifecycle](sync-and-versioning.md#dedup-lifecycle)), so
+`unsafe().forgetDedup(keys)` hands callers the same tool. That is the shape of any future addition
+to the view: a contract-preserving companion, never a new capability.
 
 **`stats()` is the one aggregate the raw table cannot provide** (request-level hit/miss).
 Everything else is a raw-table call.
 
-**The local-TopK view returns the detector's `Item`.** `detector().localTopKeys(limit)` answers with
-`List<Item>` — the same `(key, count)` record `TopK#list()`/`listTopN()` produce — instead of a
-parallel facade record. `Item` is already part of the public `TopK` contract and of the actuator
-response, so a duplicate shape hid nothing and cost a per-call mapping plus a second type to keep in
-step. `listTopN` builds a detached list, so the snapshot belongs to the caller.
+**The local-TopK view projects internal `Item` rows onto the public `TopKey` record.**
+`detector().localTopKeys(limit)` answers with an unmodifiable `List<TopKey>` (`io.github.hyshmily.zeta.heat.TopKey`)
+rather than exposing `hotkeydetector.heavykeeper.Item`. The previous shape returned `List<Item>`
+directly to avoid a per-call copy, which leaked an `@Internal` sketch type onto the public `Zeta`
+facade (`ZetaArchitectureRules.noInternalLeakOnPublicApi`) and coupled callers to the detector's
+internal package. `TopKey` validates a non-blank key and non-negative count, and `DefaultZeta`
+maps `appTopK.listTopN(limit)` into an unmodifiable snapshot belonging to the caller. Owner:
+`DefaultZeta`, `TopKey`.
 
 **Admission governs the L1 store, not the read.** `CacheLoader.isCacheable(K, V)` is consulted
 wherever the engine is about to store a value it obtained on the loader's behalf: the read path
@@ -255,7 +277,7 @@ wherever the engine is about to store a value it obtained on the loader's behalf
 caller's own write and is never filtered. Because the predicate receives both key and value, per-key
 admission rules work uniformly across all loader-backed paths. A declined value is answered as "no
 authoritative value", so each plane takes its existing fallback — prewarm reports `DECLINED`,
-REFRESH degrades to local invalidation with `SyncHook.DegradeReason.DECLINED` — and a value the
+REFRESH degrades to local invalidation with `SyncListener.DegradeReason.DECLINED` — and a value the
 application declared non-cacheable is never stored in L1. The predicate must stay cheap and context-free because it now
 runs on sync-listener and ordered-dispatcher threads, not only on the read path's load thread; a
 REFRESH reload is checked once at the loader call and again at the shared apply gate, which is a
@@ -265,9 +287,11 @@ everywhere: the single-key renewal passed a raw `loader::isCacheable` and let th
 onto the keep-warm thread, where its own batch form and every sibling path had already converted it
 to a declined value.
 
-**Worker-only mode fails fast.** Data-plane methods throw `ZetaModeException` (exposing
-record-style `operation()`, `currentMode()`, and `requiredMode()` accessors); `isCacheAvailable()`
-lets callers gate. Silent no-ops hid wiring errors.
+**The facade exists only in App mode.** `ZetaRuntimeAutoConfiguration` and
+`ZetaAutoConfiguration` (which folds `Zeta` facade bean registration behind
+`@ConditionalOnBean(HotKeyCache.class)`) are conditional on `zeta.worker.enabled=false` (matching
+when missing), so a Worker-only deployment has no injectable `Zeta` bean and no cache-less facade
+whose data-plane methods could silently no-op.
 
 **TTL packing round-trips through one unit switch.** The unit-bit / 31-bit-magnitude `int` is
 the stored form and `@EqualsAndHashCode` compares it, so `decode` followed by `encode` has to
@@ -305,9 +329,9 @@ re-normalize `null` through `StalePolicy.orDefault`. Owner: `GetPolicy`, `HotKey
 `StalePolicy`.
 
 **Policies decide; the framework applies and reports.** The heat plane has one replaceable
-strategy: `HotKeyHandler.onHot`/`onCool(HotKeyContext)` returns nothing and receives only guarded
+strategy: `HeatPolicy.onHot(HotContext)` / `onCool(CoolContext)` returns nothing and receives only guarded
 operations plus the applied decision's read-only facts, so a handler can request a prewarm or
-re-judge a renewal but cannot write an entry or a deadline directly; `HotKeyListener` observes
+re-judge a renewal but cannot write an entry or a deadline directly; `HeatListener` observes
 applied and skipped decisions. The sync
 plane keeps `SyncPolicy.admit`/`settle`, receiving a read-only `EntryView` and the clean
 `SyncEvent`, never a write context, a `Batch` or a `CacheEntry` it can mutate. The framework calls
@@ -317,7 +341,7 @@ and `POLICY_FAILED` for a refusal or an exception. A `null` policy result is a b
 logs one WARN and settles as `POLICY_FAILED`. The previous shape handed a policy a mutable write
 context; a policy that forgot `context.skip()` left a covered message without its terminal
 callback, and one that called `context.value` twice could double-apply a value. Owner:
-`HotKeyHandler`, `HotKeyListener`, `HotKeyContext`, `SyncPolicy`, `SyncContext`, `EntryView`,
+`HeatPolicy`, `HeatListener`, `HeatContext`, `SyncPolicy`, `SyncContext`, `EntryView`,
 `SyncEvent`.
 
 ### Identity, boundaries and public types
@@ -336,7 +360,7 @@ sees the same process UUID. Any of those pairs made two instances resolve the sa
 gave them the same queue name (competing consumers, each losing most invalidation messages) and the
 same derived 10-bit node id (equal stamps in one millisecond). A random suffix per call is the only
 component that is unique by construction. Owner: `NodeIdentity.autoInstanceId`,
-`ZetaFacadeAutoConfiguration`, `WorkerAutoConfiguration`.
+`ZetaRuntimeAutoConfiguration`, `WorkerAutoConfiguration`.
 
 **Validation happens before any cache work, at one boundary.** A blank single key throws
 `IllegalArgumentException`, a null callback `NullPointerException`, a negative TTL or top-K limit
@@ -352,7 +376,7 @@ every path, single-key and collection alike.
 
 `GetPolicy` carries no TTL and no lazy supplier, so the facade forwards the caller's policy
 untouched and the engine resolves a fill's lifetime once at commit (`commitRead`: the plan's static
-`TtlDeclaration`, inheriting any `0` side from the key's pattern `TtlContract`, then the pattern
+`TtlDeclaration`, inheriting any `0` side from the key's pattern `Ttl`, then the pattern
 contract, then the live global defaults). A batch of pure hits resolves no lifetime and an empty
 collection needs no TTL validation before the engine is consulted. The previous shape validated lazy
 (SpEL-backed) TTL suppliers at first use inside the deleted `ReadContext` and resolved them per
@@ -360,29 +384,30 @@ call; reading a TTL from a read call was the behavior removed when reads stopped
 Owner: `DefaultZeta.getAll*`, `HotKeyCache`, `HotKeyCache.commitRead`.
 
 **The decision context carries the event facts; the callback signature carries nothing else.**
-`HotKeyHandler.onHot`/`onCool` take one argument. `HotKeyContext` exposes `decision()`,
-`newlyHot()` and `fromSnapshot()` beside the guarded operations, so a new per-decision fact is a
-getter rather than a fourth parameter on a method every handler overrides. A context is created per
-invocation and never memoized per key: the facts belong to one applied decision, and a cached
-instance would answer a later handler with the previous event's `newlyHot`. `newlyHot()` is `false`
-on a COOL context, which is truthful — a COOL grants nothing. The previous shape passed
-`(decision, context, newlyHot)`: a repeat HOT and a first grant reached the handler through a
-positional boolean every override had to restate, and the next fact would have broken every
-override again. Owner: `HotKeyContext`, `HotKeyContextFactory`, `HotKeyHandler`,
-`WorkerListener.invokeHandler`.
+`HeatPolicy.onHot(HotContext)` and `HeatPolicy.onCool(CoolContext)` each take one argument.
+`HeatContext` exposes `decision()` and `fromSnapshot()` beside the shared read-only facts and heat
+queries, while `HotContext` adds `isNewlyHot()`, `lease()`, `replacedLease()`, and the warm actions,
+and `CoolContext` adds `endedLease()`, `endReason()`, and `cancelKeepWarmIfCold()`, so a new
+per-decision fact is a getter rather than a fourth parameter on a method every handler overrides. A
+context is created per invocation and never memoized per key: the facts belong to one applied
+decision, and a cached instance would answer a later handler with the previous event's `isNewlyHot`.
+The previous shape passed `(decision, context, newlyHot)`: a repeat HOT and a first grant reached
+the handler through a positional boolean every override had to restate, and the next fact would have
+broken every override again. Owner: `HeatContext`, `HotContext`, `CoolContext`, `HeatContextFactory`,
+`HeatPolicy`, `WorkerListener.invokeHotPolicy`, `WorkerListener.invokeCoolPolicy`.
 
-**A cancellation is a re-judgment, not a switch.** `HotKeyContext.cancelKeepWarmIfCold` and its two
+**A cancellation is a re-judgment, not a switch.** `CoolContext.cancelKeepWarmIfCold` and its two
 internal callers — `WorkerListener`'s passive lease end and its dispatch-rejected COOL — delegate to
 `WarmScheduler.cancelIfCold`, which resolves the key's policy and drops the task only when the
 keep-warm trigger no longer accepts any live heat signal. The unconditional `cancelKeepWarm()` is
 gone: it held only until the next read, write or admission re-armed the task from that same
 trigger, so a handler that believed it had stopped the renewal watched the next tide restore it.
 Deleting it also removed a context allocation from those two paths, which hold a lease or a
-rejected decision and never needed the guarded operations. Owner: `HotKeyContext`,
-`HotKeyHandler`, `WarmScheduler.cancelIfCold`, `KeepWarm.cancelIfCold`,
+rejected decision and never needed the guarded operations. Owner: `CoolContext`,
+`HeatPolicy`, `WarmScheduler.cancelIfCold`, `KeepWarm.cancelIfCold`,
 `WorkerListener.cancelColdRenewal`.
 
-**Eligibility is answered by the action, not by a sibling predicate.** `HotKeyContext` exposes
+**Eligibility is answered by the action, not by a sibling predicate.** `HeatContext` exposes
 `armKeepWarm(): boolean` and the `prewarm(...)`/`renew(...)` family returning
 `CompletableFuture<WarmOutcome>` instead of `canPrewarm()`/`shouldKeepWarm()`/`isTtlPrewarmable()`
 predicates. The action already re-checks the resolved policy, so a companion predicate would be a
@@ -392,15 +417,15 @@ effect that made a prewarm arm a renewal for a resident key: an action named for
 job, the store path does not offer a prewarm to the warm scheduler, and the default `onHot` branches
 on `hasLiveEntry()` and calls `armKeepWarm()` separately. Previously a handler calling the prewarm
 action on an absent key could neither observe nor prevent a renewal armed for a resident one, and
-"renew only" had to be expressed through an action named "prewarm". Owner: `HotKeyContext`,
-`HotKeyHandler.onHot`, `HotKeyCache.warmAsync`, `WarmScheduler.scheduleIfEligible`.
+"renew only" had to be expressed through an action named "prewarm". Owner: `HeatContext`,
+`HeatPolicy.onHot`, `HotKeyCache.warmAsync`, `WarmScheduler.scheduleIfEligible`.
 
 **A key is compared as written, because nothing rewrites it.** There is no namespace to decode:
-`HotKeyContext` sees the caller's key, a `SyncEvent` names the key or prefix a peer sent, and the
+`HeatContext` sees the caller's key, a `SyncEvent` names the key or prefix a peer sent, and the
 circuit-breaker shard is the longest matching pattern's literal (see [Load protection](cache-engine.md#load-protection)). A policy
 that branches on a family writes `key.startsWith("users:")` — the same text the read stored. The
 shipped shape exposed `logicalNamespaceOf` (`users` for `5:users[J:42]`) precisely because the
-physical key carried a length segment and a body marker, and `HotKeyContext.namespace()`,
+physical key carried a length segment and a body marker, and `HeatContext.namespace()`,
 `SyncEvent.namespace()` and the breaker shard all delegated to it; the two forms then had to be kept
 apart, because a comparison against the physical form answered `false` for every key.
 `SyncEvent.affectsPrefix` keeps the one real question of that shape — may this clear touch keys under
@@ -411,17 +436,17 @@ one-way test would let a wider clear silently miss the keys it sweeps; the price
 owns the separator, and asks with `"users:"` when `user_audit` must not match.
 
 The test itself lives in `CacheKeysPolicy` (`startsWith`, `requireValidPrefix`), beside the flat-key
-and nesting-prefix rules it is derived from, and the four callers — `HotKeyContext.inPrefix`,
+and nesting-prefix rules it is derived from, and the four callers — `HeatContext.inPrefix`,
 `HeatLease.inPrefix`, `WorkerDecision.inPrefix`, `SyncEvent.affectsPrefix` — answer with it instead
 of each carrying a private helper. **An absent prefix is an invalid argument, not a null dereference
 and not a wildcard**: the separate `Prefixes` helper threw `NullPointerException` for `null` and
-`IllegalArgumentException` for blank, while `Zeta.clearPrefix(null)` and `KeyPattern.parse(null)`
+`IllegalArgumentException` for blank, while `Zeta.invalidatePrefix(null)` and `KeyPattern.parse(null)`
 threw `IllegalArgumentException` for both, so one caller mistake produced two exception types
 depending on which prefix method it reached, and a handler's `catch (IllegalArgumentException)`
 missed half of them. The blank case is the one that matters most — `startsWith("")` is true for
 every key, so a handler fed a missing configuration value would keep-warm, tag and sweep the whole
 table — and it is refused at the same boundary as the null. Owner: `CacheKeysPolicy.startsWith`,
-`CacheKeysPolicy.requireValidPrefix`, `HotKeyContext.inPrefix`, `HeatLease.inPrefix`,
+`CacheKeysPolicy.requireValidPrefix`, `HeatContext.inPrefix`, `HeatLease.inPrefix`,
 `WorkerDecision.inPrefix`, `SyncEvent.affectsPrefix`.
 
 **An admission that fits the event never leaves a stale entry.** `INVALIDATE_LOCAL` on an INVALIDATE
@@ -433,25 +458,25 @@ on INVALIDATE and the clear family alike; only a value event degrades. `POLICY_F
 real meaning: an unactionable `SyncPolicy.ValueAction` or a throwing policy. Owner:
 `SyncContext.applyInvalidate`, `SyncPolicy.Admission`.
 
-**`WarmRegistry.pattern` uses a scoped Lambda DSL that publishes on return and seals in `finally`.**
-`DefaultWarmRegistry.pattern(pattern, spec)` builds a `Registration`, passes it to
+**`KeyPolicyRegistry.pattern` uses a scoped Lambda DSL that publishes on return and seals in `finally`.**
+`DefaultKeyPolicyRegistry.pattern(pattern, spec)` builds a `Registration`, passes it to
 `spec.accept(registration)`, seals it in `finally`, and calls `publish()` on normal completion
 (rejecting empty declarations that specify no loader, trigger, or TTL). Any late mutation against an
 escaped `KeyRegistration` reference fails immediately with `IllegalStateException`. Previously
-`WarmRegistry.pattern(String)` returned an unsealed builder requiring `.register()`, tracked by
-`DefaultWarmRegistry` and checked late at freeze by `assertFullyRegistered` — a configurer that
-forgot `.register()` deferred failure until `warmRegistryFinalizer` (or silently dropped the rule)
+`KeyPolicyRegistry.pattern(String)` returned an unsealed builder requiring `.register()`, tracked by
+`DefaultKeyPolicyRegistry` and checked late at freeze by `assertFullyRegistered` — a configurer that
+forgot `.register()` deferred failure until `zetaPolicyFinalizer` (or silently dropped the rule)
 and left escaped builders mutable. The same `KeyRegistration` accepts a triggers-only declaration
-when an inherited prefix, fallback loader, or annotated `warmPattern` supplies the loader; freeze
-still rejects an active trigger with no loader anywhere. Owner: `WarmRegistry`,
-`DefaultWarmRegistry`, `ZetaAutoConfiguration.warmRegistryFinalizer`.
+when an inherited prefix, fallback loader, or annotated `pattern` supplies the loader; freeze
+still rejects an active trigger with no loader anywhere. Owner: `KeyPolicyRegistry`,
+`DefaultKeyPolicyRegistry`, `ZetaAutoConfiguration.zetaPolicyFinalizer`.
 
 **A pattern's static TTL is declared once, and an undeclared one inherits.** `KeyRegistration.ttl`
-pins a pattern's lifetime, `KeyPolicyRegistry` refuses a second, different one for the same pattern,
+pins a pattern's lifetime, `KeyPolicyStore` refuses a second, different one for the same pattern,
 and freeze fills an undeclared TTL from the nearest wider prefix before falling back to
-`zeta.local.hard-ttl-ms`. Without the inheritance a pattern populated only through the programmatic
+`zeta.cache.hard-ttl`. Without the inheritance a pattern populated only through the programmatic
 verbs resolved to the global default on every path that builds an entry with no invocation to ask:
-`HotKeyContext.prewarm`, the keep-warm renewal and — the one that bites hardest —
+`HotContext.prewarm`, the keep-warm renewal and — the one that bites hardest —
 `SyncContext.writePeerValue`, where a cold peer receiving a value event stored the key under the
 global 5min while the writer had written it for 30s. The same key then lived under two lifetimes and
 nothing failed; the drift surfaced only as an entry outliving its source by an order of magnitude.
@@ -461,16 +486,16 @@ loser would be silently inert. A dynamic baseline is refused one step earlier fo
 the annotated methods already disagree, so accepting a programmatic value would declare the
 disagreement resolved and re-enable a cold prewarm that could load under a lifetime one of them
 never declared. The builder accepts only real durations (>=1ms) and spells "no soft window" as
-`null`, so `ofNanos(500)` fails instead of truncating to `0`. Owner: `WarmRegistry.KeyRegistration`,
-`KeyPolicyRegistry.registerProgrammaticPattern`, `SyncContext.writePeerValue`.
+`null`, so `ofNanos(500)` fails instead of truncating to `0`. Owner: `KeyPolicyRegistry.KeyRegistration`,
+`KeyPolicyStore.registerProgrammaticPattern`, `SyncContext.writePeerValue`.
 
-**No internal type appears in a public signature.** `HotKeyContextFactory` moved out of
-`HotKeyContext`, so the extension interface no longer publishes a factory over `HeatView`, the
-cache and the policy registry; `WarmRegistry.create` moved to the `@Internal`
-`DefaultWarmRegistry`; `HeatTrigger.matches(HeatView, String)` became
+**No internal type appears in a public signature.** `HeatContextFactory` moved out of
+`HeatContext`, so the extension interface no longer publishes a factory over `HeatView`, the
+cache and the policy registry; `KeyPolicyRegistry.create` moved to the `@Internal`
+`DefaultKeyPolicyRegistry`; `HeatTrigger.matches(HeatView, String)` became
 `HeatView.matches(HeatTrigger, String)`, which keeps the public `HeatTrigger` free of the internal
 heat view while `matches(boolean, boolean)` remains the composition primitive a caller can use with
-values it already has. `TtlContract` keeps its `@Internal` off only because `KeyPolicyView` publishes
+values it already has. `Ttl` keeps its `@Internal` off only because `KeyPolicyView` publishes
 it through `Zeta.warm()`, while `SyncEntry` and `Batch` gained it because they are
 transport and reduction shapes the policy never sees. The snapshot factory followed the same rule
 once it was observed to break it: `EntryView.of`/`snapshot` took a `TtlPolicy`, so the pair moved
@@ -479,7 +504,7 @@ class — a record that publishes an internal collaborator through a static fact
 exactly as a field would, and the one collaborator that owns the arithmetic already held the table
 handle the key form needs. Two snapshot factories (a wrapper's `of`/`snapshot` and the policy's own
 `view`) drifted into near-duplicates, and the wrapper's copy was reachable from no caller at all.
-Owner: `HotKeyContextFactory`, `DefaultWarmRegistry`, `HeatView`, `TtlContract`, `EntryView`,
+Owner: `HeatContextFactory`, `DefaultKeyPolicyRegistry`, `HeatView`, `Ttl`, `EntryView`,
 `TtlPolicy.view`, `TtlPolicy.snapshot`.
 
 **Every collection verb de-duplicates at the boundary, and `CacheKeysPolicy` is the one place that
@@ -506,7 +531,7 @@ attribute was asked to do. Owner: `ZetaCached`, `CachePlan.Read.of`, `CachePlan.
 
 **Batch refresh with one shared loader uses `BatchCacheLoader` and `RefreshPolicy`, eliminating
 N+1 and fixing transaction scope.** The former `refreshAll(Collection, CacheLoader, boolean)`
-fanned out N separate `loader.reload(key)` calls onto `hotKeyExecutor`, turning a homogeneous batch
+fanned out N separate `loader.reload(key)` calls onto `zetaRefreshExecutor`, turning a homogeneous batch
 refresh into N+1 downstream queries and detaching every task from an active Spring transaction
 (worker threads saw no thread-local transaction). Replacing it with `refreshAll(Collection,
 BatchCacheLoader, RefreshPolicy)` aligns batch refresh with `getAll(Collection, BatchCacheLoader,
@@ -522,11 +547,11 @@ read split (`getAll(Function)`, `getAllLoaded(CacheLoader)`, `getAllBatch(Functi
 `isCacheable` admission, or missing reload hooks — and even `getAllBatch`/`getAllBatchLoaded`
 dispatched soft-expired background refreshes one key at a time inside the probe loop, turning a
 stale batch into N background queries and N refresh-limiter permits. `Zeta` now exposes a single
-`getAll(Collection<String>, BatchCacheLoader<String, V>, GetPolicy)` verb backed by
-`HotKeyCache.getAll`. Because `BatchCacheLoader` is a `@FunctionalInterface` with
-`loadBatch(Set<K>)`, plain lambdas (`zeta.getAll(keys, missing -> repo.findAll(missing))`) work
+`getAll(Collection<String>, BatchCacheLoader<V>, GetPolicy)` verb backed by
+`HotKeyCache.getAll`. Because `BatchCacheLoader<V>` is a `@FunctionalInterface` with
+`loadBatch(Set<String>)`, plain lambdas (`zeta.getAll(keys, missing -> repo.findAll(missing))`) work
 directly with zero overload ambiguity, while `BatchCacheLoader.admitting(...)` / `reloading(...)`
-and `reloadBatch(Set<K>)` carry admission and shard-batched background reload through
+and `reloadBatch(Set<String>)` carry admission and shard-batched background reload through
 `BackgroundRefresher.triggerBackgroundRefreshBatch` + `BackgroundReloader.reloadShard` (one breaker
 admission and one limiter permit per shard, with per-key `RefreshTicket` dedup and `renewHard`
 preservation). Owner: `Zeta.getAll`, `DefaultZeta.getAll`, `BatchCacheLoader`, `HotKeyCache.getAll`,
@@ -555,28 +580,66 @@ Boot cannot infer from a plain getter/setter: name, type and default must agree 
 `@ConfigurationProperties` field — or, for a condition-only gate, the `@ConditionalOnProperty`
 annotation — and with `docs/CONFIG.md` / `docs/CONFIG.zh.md`. A live property missing from the JSON
 is invisible to completion; an entry left behind by a removed property is a phantom knob, which is
-why a field no code reads is deleted rather than documented. The 2026-10 cleanup deleted entries for
-properties that no longer exist (Redis, lock, SRE, `shard-count`) and added the missing
-`detect-interval-ms`, `node-id`, `max-tracked-keys` and `epoch-file` entries (`put-allowed-packages`
-was later removed alongside value-carrying `PUT`).
-Owner: `ZetaProperties`, `WorkerProperties`, `CacheSyncProperties`, `WorkerListenerProperties`.
+why a field no code reads is deleted rather than documented. Removed knobs (Redis, lock, SRE,
+`shard-count`, `put-allowed-packages`, legacy raw-ms fields) are deleted from metadata rather than
+carried forward.
+Owner: `ZetaClusterProperties`, `ZetaCacheProperties`, `CacheSyncProperties`, `DecisionProperties`, `TransportProperties`, `WorkerProperties`.
+
+**Top-level `zeta.workers` auto-activates cluster mode with an explicit kill-switch.** Requiring
+both `zeta.cluster.enabled: true` and an endpoint list caused silent no-ops when operators supplied
+endpoints alone. `zeta.cluster.enabled` now defaults to `null` (auto-enabled iff `zeta.workers` is
+non-empty), while explicit `zeta.cluster.enabled: false` disables the cluster plane without deleting
+endpoints. Failure prevented: a cluster deployment that starts silently in standalone mode after
+omitting a redundant boolean. Owner: `ZetaClusterProperties`, `ZetaAutoConfiguration`, `ZetaGrpcTransportAutoConfiguration`.
+
+**Unified `/actuator/zeta` and normalized Micrometer naming.** Maintaining separate `/actuator/zetaring`
+and `/actuator/zetaworker` endpoints and `.total`-suffixed counters fragmented alerting rules and
+duplicated Prometheus `_total` suffixes. Both App (`ZetaEndpoint`) and Worker (`ZetaWorkerEndpoint`)
+now expose `/actuator/zeta` with `?key=` inspection (HTTP 400 on blank key), App summary omits
+`jvmId` / renames `totalRequests`→`topKCount` and `worker`→`cluster` / adds hit metrics, and Worker
+summary adds `identity` and `sessions` while serializing `Long.MAX_VALUE` as `null`. All Micrometer
+meters omit `.total`, include descriptions and base units, and report `Double.NaN` for unsampled
+gauges instead of `-1`. Owner: `ZetaEndpoint`, `ZetaWorkerEndpoint`, `ZetaMicrometerAutoConfiguration`, `WorkerDetectionMetrics`.
 
 **Bean Validation constraints match the field's type and the cross-field relation.** Floating-point
 knobs use `@DecimalMin` / `@DecimalMax`; `@Min` / `@Max` do not support `double`, and with
 `spring-boot-starter-validation` on the classpath Hibernate Validator throws
-`UnexpectedTypeException` while binding `ZetaProperties`, so the application fails to start even
+`UnexpectedTypeException` while binding the properties bean, so the application fails to start even
 though the default value is valid. Positive integer limits use `@Min(1)`. The circuit breaker's
 `windowTimeMs >= windowBuckets` is an `@AssertTrue` because a per-field range cannot express the
 relation; without it the invalid pair survives binding and crashes at the first
 `CircuitBreaker` construction, long after the operator could connect it to the configuration.
-Owner: `ZetaProperties`.
+Owner: `ZetaCircuitBreakerProperties`, `ZetaCacheProperties`.
 
 **Nested transport settings are validated at binding time.** `@Validated` on `TransportProperties`
-and `@Valid` on its `grpc` and `workers[]` fields is what makes the class's `@Min` / `@Max` /
-`@NotBlank` constraints run at all; without them a port of `0` or a blank Worker address survived
-binding and failed later in the transport, or silently used a value the operator never saw accepted.
-The validation is at the configuration boundary, so the discovery and tuning code may assume the
-values are in range. Owner: `TransportProperties`.
+and `@Valid` on its `dns` block, plus the address and port checks `FixedWorkerDiscovery` and
+`WorkerEndpoint` run when the links are created, make invalid values fail at the boundary; without
+them a port of `0`, an unbracketed IPv6 literal or a blank endpoint survived binding and failed
+later in the transport, or silently used a value the operator never saw accepted. The validation is
+at the configuration boundary, so the transport and tuning code may assume the values are in range.
+Owner: `TransportProperties`.
+
+**Exception filter class names are resolved at the boundary.** `CircuitBreaker` used to skip an
+unloadable `include-exceptions` / `exclude-exceptions` entry with a WARN; one misspelled class name
+or a renamed package left the filter silently narrowed or, when every include name failed, counted
+no exception as a failure and disabled the breaker exactly when it was needed. The properties
+validate every entry as a loadable `Throwable` subtype, and `CircuitBreaker` throws
+`IllegalArgumentException` for direct construction, so a bad name fails startup instead of
+disabling protection. Owner: `ZetaCircuitBreakerProperties`, `CircuitBreaker.resolveClasses`.
+
+**Monitoring knobs share one prefix and endpoint enablement is Spring Boot's own.** Key redaction
+used a scatter of `@Value("${zeta.monitor.redact-keys}")` bindings while `zeta.actuator.ring-enabled`
+duplicated Spring Boot's `management.endpoint.<id>.enabled` switch; the same concern required two
+prefixes, the ring switch did not appear in Boot's endpoint metadata, and a typo in the `@Value`
+path was invisible to IDE completion. `ZetaMonitorProperties` binds `zeta.monitor.*` for both App
+and Worker endpoints, and endpoint registration follows the native
+`management.endpoint.zeta.enabled` switch (both App and Worker use `/actuator/zeta`; `RingEndpoint` is removed). Owner:
+`ZetaMonitorProperties`, `ZetaActuatorAutoConfiguration`.
+
+**The detector scheduling switch stops only detector ticks.** Detector maintenance scheduling
+previously could starve the 5 s cleanup tick for L1, `HeatDirectory` and `KeepWarm`, leaking expired
+entries and dead leases on idle caches. The cleanup tick always runs while its collaborator exists.
+Owner: `ZetaSchedulingAutoConfiguration`.
 
 **A nested configuration block is a live instance that cannot be rebound.** `broadcast`,
 `reportConsumer`, `heartbeat`, `detection` and detection's `window`/`defaults`/`cooling`/`limits`
@@ -588,30 +651,25 @@ created. A final field gives the loader a nest to bind into and makes `null` unr
 reader carries a check that the configuration layer cannot actually honour. Owner:
 `WorkerProperties`.
 
-**The default detection rule is supplied by the application, not by the packaged
-`application.yml`.** Spring merges configuration sources per leaf key, so a shipped
-`defaults.cool.cool-qps` survived an operator's switch to `COOL_FOR_EXPIRE` (whose only legal fields
-are `strategy` and `cool-after`) and the startup validator rejected the mixture; a container driven by
-environment variables had no way to unset the inherited keys at all. `WorkerDetectionDefaults` — an
-`ApplicationEnvironmentPreparedEvent` listener registered by `WorkerApplication` — binds
-`zeta.worker.detection.defaults` and adds the fallback rule as the lowest-precedence source only when
-nothing is bound. One configured key therefore makes the block the operator's own, and the validator
-reports an incomplete rule by name instead of the listener completing it silently. Owner:
-`WorkerDetectionDefaults`, `application.yml`.
+**Flattened Worker defaults support safe partial overrides without a separate listener.**
+Previously, `WorkerProperties` nested `defaults.cool.*` under a `CoolStrategy` enum and relied on a
+separate `WorkerDetectionDefaults` listener to avoid Spring leaf-key merge failures when switching
+to `COOL_FOR_EXPIRE`. Flattening `zeta.worker.defaults` to `{hot-qps, cool-qps, cool-for, cool-after}`
+(and `rules[].match` to `"exact"`, `"prefix:*"`, or `"regex:<pattern>"`) lets operators override any
+single field safely without leaving stale incompatible keys. Failure prevented: startup crashes
+when overriding only `hot-qps` or `cool-after` via environment variables. Owner: `WorkerProperties`.
 
 **A Worker context does not build App-only beans, and a fatal error is not a task failure.**
-`ZetaFacadeAutoConfiguration#zeta` (`zeta` bean, replacing `hotKey`) and `clusterHealthView` (along
-with `nodeIdentity`, `hotKeyScheduler`, and `stampClock`) are conditional on
-`zeta.worker.enabled=false`, while `ZetaFacadeAutoConfiguration#zeta` resolves `TopK` via
-`appTopKProvider.getIfUnique(defaultTopKProvider::getIfAvailable)` (so a single custom `TopK` bean
-wins without ambiguity, falling back to `@Qualifier("heavyKeeper")` when multiple exist) and binds
-`@Qualifier("hotKeyExecutor")` for bulk refreshes; the maintenance tick rethrows a
-`VirtualMachineError` instead of reporting it as a failed tick. The failure this closes: a Worker
-started a facade and a health view it never used, and printed the "min-alive-workers is not
+`ZetaAutoConfiguration#zeta` (`zeta` bean) and `zetaClusterHealthView` (along with `nodeIdentity`,
+`zetaScheduler`, and `stampClock`) are conditional on `zeta.worker.enabled=false`; `ZetaAutoConfiguration#zeta`
+resolves `TopK` via `ObjectProvider` cleanly and binds `@Qualifier("zetaRefreshExecutor")` for bulk
+refreshes; the maintenance tick rethrows a `VirtualMachineError` instead of reporting it as a failed
+tick. The failure this closes: a Worker started a facade and a health view it never used, and printed
+the "min-alive-workers is not
 configured" warning about a threshold that deployment does not have — the first line an operator
 reads on a Worker start, and a false one — while an `OutOfMemoryError` swallowed by the tick guard
 left the scheduler running a task that could no longer allocate, with no OOM on the console. Owner:
-`ZetaFacadeAutoConfiguration`, `ZetaSchedulingConfiguration.scheduleGuarded`.
+`ZetaRuntimeAutoConfiguration`, `ZetaSchedulingAutoConfiguration.scheduleGuarded`.
 
 ## Locking
 
@@ -632,13 +690,13 @@ Owner: `HeavyKeeper`, `HotKeyCache`.
 
 **Pool roles are not interchangeable.**
 
-| Pool                        | Work                                      | Saturation policy     |
-| --------------------------- | ----------------------------------------- | --------------------- |
-| `hotKeyExecutor`            | bulk refresh fan-out, isolated cache work | `CALLER_RUNS` allowed |
-| `interruptibleLoadExecutor` | read-miss loads and background refresh    | abort                 |
-| `zetaSendExecutor`          | broadcast sends                           | abort                 |
+| Pool                  | Work                                      | Saturation policy     |
+| --------------------- | ----------------------------------------- | --------------------- |
+| `zetaRefreshExecutor` | bulk refresh fan-out, isolated cache work | `CALLER_RUNS` allowed |
+| `zetaLoadExecutor`    | read-miss loads and background refresh    | abort                 |
+| `zetaSendExecutor`    | broadcast sends                           | abort                 |
 
-`CALLER_RUNS` is honoured **only** on `hotKeyExecutor`. On the load pool the caller would block
+`CALLER_RUNS` is honoured **only** on `zetaRefreshExecutor`. On the load pool the caller would block
 inside SingleFlight's mapping function while holding a Caffeine bin lock, and `orTimeout`'s
 interrupt would land on the business thread. On the send pool the caller is the commit thread,
 so a saturated transport would stall transaction commit — the exact failure the deferral exists to
@@ -682,26 +740,26 @@ interrupts the recorded thread, while a supplier failure arrives wrapped in `Com
 and is not mistaken for it. The timeout completes the future **before** interrupting: a reader that
 catches the interrupt can otherwise return and win the race with `complete(value)`, turning a budget
 timeout into a loaded value. One guarded `state` reference carries the phase — queued supplier →
-running thread → null — so the interrupt and the task exit are mutually exclusive, the supplier is
+running thread → `ABORTED` (terminal timeout/cancel) or `null` (normal exit) — so the interrupt and
+the task exit are mutually exclusive, the supplier is
 released when `run()` takes it or a cancellation clears the phase, and each task costs one object
 instead of three fields, and the budget is stored once in nanoseconds so the time unit is not
 retained as a second field. Owner: `InterruptingAsync`, `SingleFlight`.
 
 **The refresh semaphore must stay below the load pool.** Background refreshes and read-miss
-loads share `interruptibleLoadExecutor`, so a `refresh-max-pools` value at or above the pool's
+loads share `zetaLoadExecutor`, so a `zeta.load.refresh-concurrency` value at or above the pool's
 max size bounds nothing: refreshes take every thread and read-miss loads queue behind them. The
-default derives half the effective load-pool maximum (`refresh-max-pools = 0` →
+default derives half the effective load-pool maximum (`zeta.load.refresh-concurrency = 0` →
 `max(1, loadMax / 2)`), and a configured value above it is clamped with one WARN — the pool, not the
 semaphore, is the real bound. The earlier default (100 against a 32-thread pool) read as a limit
-while providing none. Owner: `ZetaProperties.effectiveRefreshMaxPools`, `ZetaAutoConfiguration`.
+while providing none. Owner: `ZetaLoadProperties.effectiveRefreshConcurrency`, `ZetaAutoConfiguration`.
 
-**The load and send pools have their own size knobs.** Both inherit the shared
-`executor-*-size` defaults, but a slow data source needs a wider load pool while the send pool's
-queue capacity is the bound on frames in flight per session. Sharing one pair meant widening the
-load pool also enlarged the send pool and pushed more frames at the transport; the
-`load-executor-*` and `send-executor-*` overrides keep the two decisions independent. `0` is the
-inheritance sentinel, and each effective pair is validated before a pool is constructed. Owner:
-`ZetaProperties`, `ZetaAutoConfiguration.newPool`.
+**The send pool uses fixed internal bounds rather than sharing user-facing pool knobs.**
+`zetaRefreshExecutor` and `zetaLoadExecutor` read `zeta.executors.{core-pool-size,max-pool-size,queue-capacity}`,
+and `zetaPeerRefreshExecutor` uses `refresh-concurrency` for both thread bounds with
+`zeta.executors.queue-capacity`. By contrast, `zetaSendExecutor` stays pinned to `4..16` threads and
+queue `2000` so widening the load pool for a slow data source cannot enlarge frames in flight toward
+the transport. Owner: `ZetaExecutorProperties`, `ZetaAutoConfiguration.newPool`.
 
 **The send pool drains before it is forced down.** An immediate `shutdownNow()` on context close
 discards queued INVALIDATE/PUT broadcasts that were submitted after a committed transaction — the
@@ -779,19 +837,17 @@ exception's stack capture from the shutdown path and leaves the shutdown check i
 The queue is still attached exactly once; an unattached `force` also returns `false` rather than
 throwing.
 
-**`ZetaExceptionHandler` is the single failure sink** for executor tasks (thread-local →
-inheritable → default → WARN-log fallback) and never throws. It resolves the handler exactly once
-and passes the call-site context through `ZetaExceptionHandler.Handler#handleException(String, Throwable)` —
-a default method, so a single-arg lambda remains a valid handler — and a handler that throws is
-reported at ERROR with the original throwable attached as a suppressed exception: a broken
-monitoring SDK must not make the task failure disappear from diagnostics. Inheritable handlers are
-copied at thread-creation time by the thread that spawns the worker, not registered pool-wide;
-`setDefaultExceptionHandler` is the process-wide path. Handlers must not throw: they run on paths
-that are already handling a failure. `ZetaExceptionHandler.Handler` and `ZetaExceptionHandler` are
-supported extension points, not `@Internal`: the documented Micrometer/alerting use requires
-application code to implement and register them.
+**`ZetaErrorListener` (routed through `TaskErrors`) is the single failure sink** for background
+executor and scheduler tasks without mutable thread-local or JVM-wide static registries. Spring
+composes all `ZetaErrorListener` beans in `@Order` sequence via `TaskErrors.compose` and injects
+the composed listener into each executor, scheduler, ordered dispatcher and background refresher;
+when no bean is registered, `TaskErrors.report` logs at `WARN`. Each listener runs independently
+and never throws: a listener that throws is caught and logged at `ERROR` with the original
+throwable attached as a suppressed exception, so a broken monitoring SDK cannot hide the task
+failure or block remaining listeners. `ZetaErrorListener` is a supported public `@FunctionalInterface`
+extension point (`onError(String, Throwable)`), while `TaskErrors` stays `@Internal`.
 
-Owner: `ZetaAutoConfiguration`, `ElasticThreadPool`, `ZetaExceptionHandler`.
+Owner: `ZetaAutoConfiguration`, `ElasticThreadPool`, `ZetaErrorListener`, `TaskErrors`.
 
 ## Scheduling
 
@@ -834,17 +890,12 @@ consumer — a timeout wait, `invokeAll`, a test harness — read that as comple
 live chain. A caller that needs "wait for one run" owns a latch in the command, not the chain
 future. Owner: `PeriodicChain.get`.
 
-**A Worker process runs no application infrastructure.** The facade auto-configuration is
-always active because the `Zeta` singleton and the JVM-wide `TimeSource` lifecycle are context-wide,
-but three of its beans are app-only: the deployment identity, the data-version `StampClock` and the
-shared `hotKeyScheduler`. A Worker is not an application — it stamps no data versions, publishes no
-reports and owns no L1 table — yet it created all three: an identity nothing read, a clock no decision
-carries, and an eight-thread pool on which it scheduled exactly one period task. The identity had a
-second cost: the Worker resolved its own node id through a third fallback into
-`zeta.local.instance-id`, a property that deployment never sets, so the heartbeat stamp and the epoch
-file name could disagree with the decision node after a `NodeIdentity` re-resolution. The Worker now
-resolves its id from `zeta.worker.node-id` then `INSTANCE_ID` only, and its repair sweep runs on a
-one-thread `workerSweepScheduler` next to the control-plane thread. Owner: `ZetaFacadeAutoConfiguration`,
+**A Worker process runs no application infrastructure.** Every facade auto-configuration bean is
+gated by `zeta.worker.enabled=false` (matching when missing): the `Zeta` facade, deployment identity,
+data-version `StampClock` and shared `zetaScheduler` are all absent in a Worker context. A Worker
+stamps no data versions, publishes no reports and owns no L1 table; it resolves its node id from
+`zeta.worker.node-id` then `INSTANCE_ID` only, and its repair sweep runs on a one-thread
+`workerSweepScheduler` next to the control-plane thread. Owner: `ZetaRuntimeAutoConfiguration`,
 `WorkerAutoConfiguration.workerIdentity`, `WorkerAutoConfiguration.workerSweepScheduler`.
 
 **A chain publishes its next link before a worker can see it.** `PeriodicScheduler`
@@ -890,12 +941,12 @@ or TopK means the corresponding `scheduleWithFixedDelay` call is never made (wit
 running whenever any of L1 table, engine, or `WorkerListener` is present, so abandoned half-received
 snapshot assemblies in `WorkerListener.maintain()` are pruned even without a local cache), and a
 present tick never re-tests the absence or unpacks a container handle on the scheduler thread. The
-returned futures are kept and cancelled in `@PreDestroy`, so a host-supplied `hotKeyScheduler` that
+returned futures are kept and cancelled in `@PreDestroy`, so a host-supplied `zetaScheduler` that
 outlives the context cannot keep running against a destroyed cache, reporter or sketch. The expelled drain is a
 memory-protection pass, not an event stream: production calls `clear()` on each queue (no batch
 list, no per-item copy), and only DEBUG drains a bounded sample for the summary line.
 
-Each tick runs behind one guard that forwards a throwable to `ZetaExceptionHandler` — the single
+Each tick runs behind one guard that forwards a throwable to `ZetaErrorListener` (via `TaskErrors`) — the single
 failure sink every Zeta executor uses — instead of logging a private ERROR and swallowing it. The
 guard exists for a substituted plain `ScheduledExecutorService`, whose JDK implementation cancels a
 fixed-delay task after its first uncaught exception; on the shared `PeriodicScheduler` the chain's
@@ -904,7 +955,7 @@ only owner of the failure: the configured handler chain — the documented Micro
 never saw a maintenance failure, and an operator who registered a handler still had to grep for a
 second log format to find it.
 
-Owner: `PeriodicScheduler`, `ZetaSchedulingConfiguration`, `WorkerAutoConfiguration`.
+Owner: `PeriodicScheduler`, `ZetaSchedulingAutoConfiguration`, `WorkerAutoConfiguration`.
 
 **An Error ends its periodic chain; it does not reschedule it.** `PeriodicChain.run` rethrows a
 `VirtualMachineError` after terminating the chain, and `shutdownNow` sets `closing`, drains the
@@ -935,21 +986,21 @@ for a processing failure, because the broker's ack and the Spring listener conta
 channel recovery were removed with it. What the old rule protected is preserved: the plane's `run()`
 is the only thing inside the catch, so a transport-level failure is never reported as a payload
 failure and a frame whose body already ran is never counted as failed. Owner:
-`GrpcWorkerServer.uplink`, `CacheSyncListener.onFrame`, `WorkerListener.onFrame`.
+`GrpcWorkerServer.uplink`, `SyncReceiver.onFrame`, `WorkerListener.onFrame`.
 
-| Failure                             | Effect                                                                                                            | Recovery                                                                                                  |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Stream down (App)                   | reports/sync frames fail or drop for that session, counted; reads unaffected                                      | reconnect backoff; next tide/write re-sends                                                               |
-| Stream down (Worker)                | decisions dropped once a session queue saturates, counted; App state not rolled back                              | key converges through the App's entry hard TTL and local TopK signal; undelivered HOTs return their seats |
-| Worker cluster below health gate    | cluster leases and cluster-only warm actions pause; local TopK KeepWarm and reporter counting continue            | next valid heartbeat and lease restore cluster actions                                                    |
-| One Worker dead                     | its keys re-hash to survivors                                                                                     | ring rebuild from heartbeats                                                                              |
-| Worker restarted                    | higher epoch accepted; old-epoch decisions skipped and dead leases pruned on probe/maintenance                    | next broadcasts refresh cluster leases                                                                    |
-| Source failing (background refresh) | stale value leased (never shortened, 30 min cap)                                                                  | first successful refresh returns to normal                                                                |
-| Source failing (synchronous read)   | the reader's cause is rethrown; a breaker-open load degrades to a hard-valid stale entry, else a miss             | the source recovers; the breaker closes and loads resume                                                  |
-| L1 eviction / hard expiry           | next read reloads through SingleFlight                                                                            | normal                                                                                                    |
-| Clock skew between nodes            | stamps merged on observe up to `clock-max-forward-drift-ms`; convergence bounded by skew + TTL                    | later writes / TTL                                                                                        |
-| Send executor saturated             | message dropped, counter incremented                                                                              | peers converge by next write or TTL                                                                       |
-| Worker key flood                    | idle window reclaimed first; rejected at `max-tracked-keys` when contended or when the sample finds none, counted | next scan admits (accelerated to the window length); single batches above threshold still promote         |
+| Failure                             | Effect                                                                                                                                                     | Recovery                                                                                                  |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Stream down (App)                   | reports/sync frames fail or drop for that session, counted; reads unaffected                                                                               | reconnect backoff; next tide/write re-sends                                                               |
+| Stream down (Worker)                | decisions dropped once a session queue saturates, counted; App state not rolled back                                                                       | key converges through the App's entry hard TTL and local TopK signal; undelivered HOTs return their seats |
+| Worker dead or restarted            | that Worker's leases stop authorizing (`isCurrentIncarnation` false); local TopK KeepWarm and reporter counting continue                                   | next valid heartbeat/epoch restores cluster actions                                                       |
+| One Worker dead                     | its keys re-hash to survivors                                                                                                                              | ring rebuild from heartbeats                                                                              |
+| Worker restarted                    | higher epoch accepted; old-epoch decisions skipped and dead leases pruned on probe/maintenance                                                             | next broadcasts refresh cluster leases                                                                    |
+| Source failing (background refresh) | stale value keeps serving until its hard TTL (never shortened or extended); failed renewal leaves deadlines untouched                                      | first successful refresh returns to normal                                                                |
+| Source failing (synchronous read)   | the reader's cause is rethrown; a breaker-open load serves a hard-valid stale entry when present, otherwise throws `ZetaSuppressedException(BREAKER_OPEN)` | the source recovers; the breaker closes and loads resume                                                  |
+| L1 eviction / hard expiry           | next read reloads through SingleFlight                                                                                                                     | normal                                                                                                    |
+| Clock skew between nodes            | stamps merged on observe up to `clock-max-forward-drift-ms`; convergence bounded by skew + TTL                                                             | later writes / TTL                                                                                        |
+| Send executor saturated             | INVALIDATE falls back to the caller thread; deferred REFRESH drops and increments the counter                                                              | peers converge by next write or TTL                                                                       |
+| Worker key flood                    | idle window reclaimed first; rejected at `max-tracked-keys` when contended or when the sample finds none, counted                                          | next scan admits (accelerated to the window length); single batches above threshold still promote         |
 
 ## Metrics
 
@@ -958,7 +1009,7 @@ emitted, queue drops, sync failures, rejected checks) must carry counter semanti
 applies `_total` and rate() works. A `Counter` is incremented at the event; a `FunctionCounter` reads
 a total the component already keeps (the detector's eviction and rejection tallies, the HOT rejected
 tally). A value that can move down — current
-queue depth, in-flight batches, lease debt, clock skew, `zeta.topk.count` (decay-adjusted recent
+queue depth, in-flight batches, clock skew, `zeta.topk.count` (decay-adjusted recent
 traffic, not a lifetime count) — stays a gauge. Registering a monotonic total as a gauge gives
 dashboards a flat line and breaks `rate()`. Owner: `ZetaMicrometerAutoConfiguration`,
 `WorkerDetectionMetrics`.
@@ -972,8 +1023,7 @@ reference.** Micrometer's `Gauge` holds its state object weakly by default. The 
 wheel-count suppliers are method references created in `WorkerDetectionMetrics.bindMeters` (from
 `WorkerAutoConfiguration.workerDetectionMeterBinder`), and no field owns them; a young collection can
 therefore clear the supplier and the gauge starts reading `NaN`. `bindMeters` registers
-`zeta.worker.broadcast.hot.depth`, `zeta.worker.broadcast.cool.depth` and
-`zeta.worker.cooling.scheduled` with `.strongReference(true)`. The captured dispatcher and wheels are
+`zeta.worker.broadcast.queue.depth{kind=hot|cool}` with `.strongReference(true)`. The captured dispatcher and wheels are
 application-lifetime beans, so the strong reference extends nothing that would otherwise be
 collectible. Without it, a queue-depth alert disappears exactly when the process is under memory
 pressure and the backlog is most likely. Owner: `WorkerAutoConfiguration.workerDetectionMeterBinder`,
@@ -983,11 +1033,11 @@ pressure and the backlog is most likely. Owner: `WorkerAutoConfiguration.workerD
 `MeterBinder` can be initialized during the early reporter/access-counter cycle, before the cache,
 detector or reporter it reads exists; its `ObjectProvider` checks then register nothing and every
 `zeta.*` series silently disappears. A late `SmartInitializingSingleton` resolves the
-`hotKeyCaffeineMetrics` and `hotKeyCustomMetrics` beans by name and binds those instances again
+`zetaCacheMetrics` and `zetaCustomMetrics` beans by name and binds those instances again
 after all singletons are ready; Micrometer returns the existing meter for an identical id, so a
 successful early bind is harmless. The previous shape called the `@Bean` factory methods directly
 (bypassing a user override under the same name) and skipped the re-bind whenever any `zeta.*` meter
-already existed, so one early meter — `zeta.version.clock.skew` or `zeta.worker.alive` — silently
+already existed, so one early meter — `zeta.cluster.healthy` — silently
 suppressed every late series. Owner: `ZetaMicrometerAutoConfiguration.zetaLateMetrics`.
 
 **A per-rule total is a `LongAdder`, and its Micrometer meter is a `FunctionCounter` over that
@@ -1001,22 +1051,21 @@ non-zero and the `promotions == cools + aborted + active` invariant appeared bro
 `WorkerDetectionMetrics`, `RuleResolver`, `RuleBinding`.
 
 **Every diagnostic surface renders keys through one redactor, and the redaction is keyed, not
-hashed.** The Actuator endpoints return business keys by default because that is what an operator
-correlates against a slow query or a support ticket; `zeta.monitor.redact-keys=true` swaps in a
-process-local HMAC token (`k#9f2c1ab7d4e0(len=13)`) for a management plane that must not carry key
-names. The failure the keyed digest prevents: an un-salted hash of a phone number, an email or a
+hashed.** `zeta.monitor.redact-keys` defaults to `true`, rendering business keys as process-local
+HMAC tokens (`k#9f2c1ab7d4e0(len=13)`) so management planes do not leak raw key names; setting
+`false` exposes raw business keys when an operator must correlate against a slow query or support
+ticket. The failure the keyed digest prevents: an un-salted hash of a phone number, an email or a
 numeric id is inverted by enumeration in seconds, so "redaction" built on `hash(key)` leaks the very
 value it claims to hide while looking safe in review — and a per-call salt would defeat the only
 thing the token is good for, correlating one key across two responses in the same process. The salt
 is 256 random bits drawn once per process, so tokens are unguessable, stable for that process's
-lifetime and meaningless after a restart. Owner: `KeyRedactor`, `ZetaEndpoint`, `RingEndpoint`,
-`HotKeyEndpoint`.
+lifetime and meaningless after a restart. Owner: `KeyRedactor`, `ZetaEndpoint`, `ZetaWorkerEndpoint`.
 
 ## Class layout
 
 **Internal seam types keep one interface and one implementation; single-implementation engines stay concrete.**
 `HealthView` (`ClusterHealth`), `BackgroundRefresher` (`DefaultBackgroundRefresher`), `KeyReporter`
-(`DefaultKeyReporter`), `WarmScheduler` (`KeepWarm`), `WarmRegistry` (`DefaultWarmRegistry`), and
+(`DefaultKeyReporter`), `WarmScheduler` (`KeepWarm`), `KeyPolicyRegistry` (`DefaultKeyPolicyRegistry`), and
 `StampClock` (`MonotonicStampClock`) each pair an interface with one implementation in the same
 feature package: the interface is the seam Spring's `ObjectProvider` / `@ConditionalOnMissingBean`
 resolution and tests program against, while the implementation carries the state. By contrast, `ConsistentHashRing`,
@@ -1026,20 +1075,19 @@ single-implementation interfaces duplicated every signature and Javadoc, and the
 were load-bearing traps (`SingleFlight.loadAsync` blocked the caller and batch `load` degenerated into
 a serial loop). A helper with one call site is a private method, not a file.
 
-**The inbound-plane configuration is one abstract field base.** `ConsumerProperties` carries what
-both listener planes share — enablement, the start-jitter bound, the ordered dispatcher's pending
-budget and the jitter scheduler's pool size — so `CacheSyncProperties` and `WorkerListenerProperties`
-cannot drift on those four knobs. It carries nothing about the wire: the transport owns frame
-limits, per-session bounds and keep-alive, and a plane that grows a transport-specific field would
-give the App two places to configure one bound. Owner: `ConsumerProperties`,
-`ZetaClusterAutoConfiguration`.
+**The inbound-plane configuration keeps sync and decision settings as separate `@ConfigurationProperties` beans.**
+`CacheSyncProperties` (`zeta.sync.*`) and `DecisionProperties` (`zeta.decision.*`) expose only the
+minimal plane enablement switches (plus `sync-targets` / `max-clear-prefixes` on sync) without
+duplicating transport knobs: the transport owns frame limits, per-session bounds, and keep-alive, so
+a plane cannot give the App two places to configure one bound. Owner: `CacheSyncProperties`,
+`DecisionProperties`, `ZetaClusterAutoConfiguration`.
 
-**Published strategy SPIs stay interfaces.** `SyncPolicy` and `HotKeyHandler` are
+**Published strategy SPIs stay interfaces.** `SyncPolicy` and `HeatPolicy` are
 documented in the README as caller-replaceable: the interface's default methods are the standard
-actions (run the framework's admit/settle pipeline, prewarm on HOT and do nothing on COOL), and a
-`SyncContext` and the default `HotKeyContext` are the framework-owned write paths; the
+actions (run the framework's admit/settle pipeline, prewarm on HOT and cancel keep-warm on COOL), and a
+`SyncContext` and the default `HeatContext` are the framework-owned write paths; the
 policy/handler is the published seam. The same applies to `CacheLoader`, `BatchCacheLoader`, `TopK`,
-`SyncHook`, and `HotKeyListener` — each has a real second implementation (test doubles, benchmark
+`SyncListener`, and `HeatListener` — each has a real second implementation (test doubles, benchmark
 stubs, or caller-supplied loaders).
 
 **Small helpers live with their only caller.** The TTL-jitter arithmetic lives in `TtlPolicy`; a
@@ -1057,6 +1105,6 @@ its caller applied. Owner: `ProxySupport`, `PlanResolver.PlanTable.of`,
 
 **Wire framing and tenant isolation are separate, single-owner types.** `WireCodec` owns all binary
 frame encoding/decoding and bounds checks, while `AppIsolationFilter` in `transport/` owns the
-shared foreign-app predicate, drop counter, and DEBUG log line used by both `CacheSyncListener` and
+shared foreign-app predicate, drop counter, and DEBUG log line used by both `SyncReceiver` and
 `WorkerListener`. Keeping tenant isolation in one helper prevents the two listeners' foreign-app
 checks from diverging. Owner: `WireCodec`, `AppIsolationFilter`.

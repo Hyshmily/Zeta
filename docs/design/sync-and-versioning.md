@@ -2,7 +2,7 @@
 
 [← Design Decisions Index](../design-decisions.md)
 
-Hybrid logical stamps, version comparison, cross-instance sync messages, deduplication lifecycle, and ordered buffering (`common/version`, `common/sync`).
+Hybrid logical stamps, version comparison, cross-instance sync messages, deduplication lifecycle, and ordered buffering (`common/util/version`, `common/util/clock`, `common/sync`).
 
 ## Contents
 
@@ -58,17 +58,17 @@ same node id therefore mint identical stamps whenever they write in the same mil
 `shouldSkipValueWrite` reads equality as "already current" and skips both directions, so neither
 peer applies the other's write until a later millisecond or TTL expiry. The default derives the
 node id as a stable CRC32 hash of the instance id and logs it once when resolved;
-`zeta.local.node-id` (`0..1023`) makes the identity explicit and unique per instance. Every sync
+`zeta.cluster.node-id` (`0..1023`) makes the identity explicit and unique per instance. Every sync
 message carries the sender's id in `originNodeId`, letting the receiver detect a shared id and heal
 itself (next entry). `NodeIdentity` is a per-context `final class` Bean (`resolve(...)`) holding
 an immutable `instanceId()` and a `volatile long nodeId()` (updated in place by `reassignNodeId(long)`
 on collision heal), so session naming, message origins and stamp allocation all read the same
 context-scoped identity without any JVM-global static override. The process-wide `getJvmId()` is
 exposure-only — no stamp or trace ID embeds it.
-Owners: `NodeIdentity`, `CacheSyncPublisher`, `CacheSyncListener`.
+Owners: `NodeIdentity`, `CacheSyncPublisher`, `SyncReceiver`.
 
 **A node-id collision is healed by the observer, and the heal is written into both the holder and
-the clock.** `CacheSyncListener` keeps a 1024-bit bitmap of observed peer node ids (read lock-free
+the clock.** `SyncReceiver` keeps a 1024-bit bitmap of observed peer node ids (read lock-free
 on the steady path, setting a bit only on first sighting). When a decoded frame's `originNodeId`
 equals this instance's own, `detectNodeIdCollision` raises the collision meter, re-checks under one
 lock (so a concurrent frame cannot move the instance twice), picks an id the bitmap marks free,
@@ -78,19 +78,19 @@ issuing stamps the peer's equal-version guard discards, which is exactly the fai
 to end. The heal is unconditional; nothing arbitrates which side yields. `NodeIdentity` alone is
 the wrong place to read the id from on the stamp path and `StampClock` alone is the wrong place to
 read it from for session/origin identity, which is why both are written and why the choice lives in
-one place. Owners: `CacheSyncListener`, `NodeIdentity`, `MonotonicStampClock`.
+one place. Owners: `SyncReceiver`, `NodeIdentity`, `MonotonicStampClock`.
 
 _Known boundary:_ the 10-bit birthday bound makes a colliding pair the normal state above ~38
 instances (50% chance of one pair at 38), and widening the field is not the fix: the threshold
 scales as √N, so two extra node bits move it to 54 and cost half the 4096/ms sequence window. The
 heal is also not free — it costs one frame of divergence plus a WARN, and it dies with the process,
 so a fleet that restarts often re-heals the same pair on every boot. The answer is a unique id per
-instance (`zeta.local.node-id`), which removes the collision instead of compensating for it.
+instance (`zeta.cluster.node-id`), which removes the collision instead of compensating for it.
 
 **The clock merges observed stamps, within a forward-drift bound — and reports acceptance.**
 `observe(stamp)` raises a local floor to the highest accepted stamp and returns whether the stamp
 was accepted. Without the merge, a node whose wall clock lags loses every conflict permanently.
-The merge is bounded by `zeta.local.clock-max-forward-drift-ms`
+The merge is bounded by the internal forward-drift guard (`60s` default)
 (default 60s): a stamp that leads local physical time by more than that is refused (DEBUG line) and does not raise the floor. This is the anti-drift rule mature HLC implementations apply
 (uhlc defaults to 500 ms); Zeta's bound is looser because its LWW contract already tolerates
 bounded skew, and the guard targets broken clocks rather than ordinary NTP drift.
@@ -100,7 +100,7 @@ definition above every stamp this node will mint until wall time catches up, so 
 a `dataVersion` blinds every later local write to that key — the version guard rejects each one
 for the whole lead duration. The sync receiver therefore re-stamps a refused message with a
 freshly allocated local stamp when the mutation is **applied**, not when it is consumed: the
-listener (`CacheSyncListener`) only merges the observed stamp, and `SyncContext`
+listener (`SyncReceiver`) only merges the observed stamp, and `SyncContext`
 allocates the replacement on the per-key serialized dispatcher after `Batch.reduce`. The
 replacement is cached per peer version for a short bounded window: the same message forwarded by
 every Worker maps to one local stamp, so the second copy cannot mint a higher stamp and overwrite a
@@ -150,9 +150,9 @@ against the same axis. A deadline never leaves the node that minted it — entri
 entry — so the wall clock buys TTL nothing. Keeping the two axes separate is what stops a
 stamp-space rollback from rewriting entry lifetimes and a clock step from reordering versions.
 `EntryView` keeps those monotonic instants (`softExpireAtMs` / `hardExpireAtMs`) private and exposes
-relative remaining lifetimes (`remainingHardMs()`, `remainingSoftMs()`) computed against
+relative remaining lifetimes (`remainingHard()`, `remainingSoft()`) computed against
 `TimeSource.monotonicMillis()` plus status predicates (`isLive()`, `isFresh()`, `isStale()`,
-`hasSoftTtl()`, `isPermanent()`, `softExpired()`, `hardExpired()`): exposing raw monotonic deadlines
+`hasSoftTtl()`, `isPermanent()`, `isSoftExpired()`, `isHardExpired()`): exposing raw monotonic deadlines
 invited callers to subtract them from wall-clock `System.currentTimeMillis()`, producing bogus
 negative or multi-decade durations whenever the monotonic axis differed from the Unix epoch. Owner:
 `TtlPolicy`, `ZetaAutoConfiguration.remainingHardTtlNanos`, `EntryView`,
@@ -172,21 +172,19 @@ the last context in the JVM is destroyed, because the clock is JVM-global and on
 must not degrade the others to a native clock read per call.
 
 **The ticker state lives in the sign of the cached value.** Epoch milliseconds are positive, so
-`currentMillis > 0` is the running state and `~currentMillis` is the stopped state's raw monotonic
-floor. A running read is therefore one volatile load and no second offset read: the ticker stores
-`wallNow + wallOffset`, while the stopped fallback adds the offset to
-`max(floor, System.currentTimeMillis())`. `start()` and `stopTicker()` encode the transition under
-the class monitor; the ticker publishes each tick with a CAS, so a tick that raced a stop fails
-instead of resurrecting the running sign. Both `publishRunning()` and the ticker clamp the
-published value to at least `1`, so a synthetic negative offset cannot flip the sign, publish the
-stopped encoding, and make the ticker exit on its next iteration. The test offset adjusts a running
-cached value by the delta and leaves a stopped floor raw, which keeps the existing time-jump tests
-exact. `publishRunning()` and
-`publishStopped()` publish through a `compareAndExchange` loop that only ever moves the raw floor
-forward: they used to take the class monitor and do a plain read-then-write, so a start/stop or
-backoff recovery could overwrite a larger value a concurrent ticker or fallback had just CAS-ed in,
-and every subsequent stamp went backwards. Owner: `TimeSource.publishRunning`,
-`TimeSource.publishStopped`.
+`currentMillis > 0` is the running state, `0` is the frozen virtual-clock sentinel (reads answer
+`frozenWallMs`/`frozenMonoMs`), and `~currentMillis` is the stopped state's raw monotonic floor. A
+running read is therefore one volatile load and no second offset read; the stopped fallback adds
+the shared elapsed slew budget to `max(floor, System.currentTimeMillis())`. `start()` and
+`stopTicker()` encode the transition under the class monitor; the ticker publishes each tick with a
+CAS, so a tick that raced a stop fails instead of resurrecting the running sign. Both
+`publishRunning()` and the ticker clamp the published value to at least `1`, so a synthetic value
+cannot flip the sign and make the ticker exit on its next iteration. A lifecycle owner registered
+while the clock is frozen starts the ticker on `unfreeze()`, so the owner never inherits a stopped
+clock. `publishRunning()` and `publishStopped()` publish through a `compareAndExchange` loop that
+only ever moves the raw floor forward, so a start/stop or backoff recovery cannot overwrite a
+larger value a concurrent ticker or fallback just CAS-ed in and push stamps backwards. Owner:
+`TimeSource.publishRunning`, `TimeSource.publishStopped`.
 
 **An interrupted ticker re-arms in place; the stop join runs outside the monitor.** An unexpected
 interrupt of the ticker's sleep is transient — the thread is alive — so it marks the clock stopped
@@ -336,17 +334,18 @@ grew without bound while no sweep was ever scheduled, and the table never observ
 watermarks' effect. Owner: `SyncContext.dispatchClearFallback`, `SyncContext.drainFallbackSweep`,
 `SyncContext.submitFallbackSweep`.
 
-**Four business operations, five wire frames.** `SyncType` defines the four operations visible to
-`SyncPolicy` and `SyncHook`; `INVALIDATE_BATCH` is a wire-only framing carrier unpacked into per-key
-`INVALIDATE` events by `WireCodec.decodeSync`.
+**Four business operations, six wire frames.** `SyncType` defines the four operations visible to
+`SyncPolicy` and `SyncListener`; `INVALIDATE_BATCH` and `REFRESH_BATCH` are wire-only framing
+carriers unpacked into per-key `INVALIDATE` / `REFRESH` events by `WireCodec.decodeSync`.
 
-| Wire frame          | Carries                         | Sent when                                  | Receiver effect                                                           |
-| ------------------- | ------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------- |
-| `REFRESH`           | key, version                    | synced refresh                             | reload a resident (or prewarm-eligible cold key), else guarded invalidate |
-| `INVALIDATE`        | key, version                    | invalidation                               | version-guarded removal                                                   |
-| `INVALIDATE_BATCH`  | up to 1000 (key, version) pairs | collection invalidation                    | unpacked into per-key `INVALIDATE` events on the ordered dispatcher       |
-| `INVALIDATE_ALL`    | clear stamp                     | `clearAll()`                               | sweep entries at or below the stamp + watermark                           |
-| `INVALIDATE_PREFIX` | key prefix, clear stamp         | a scoped prefix clear received from a peer | sweep entries under the prefix + scoped watermark                         |
+| Wire frame          | Carries                         | Sent when                                       | Receiver effect                                                           |
+| ------------------- | ------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------- |
+| `REFRESH`           | key, version                    | single-key synced refresh                       | reload a resident (or prewarm-eligible cold key), else guarded invalidate |
+| `REFRESH_BATCH`     | up to 1000 (key, version) pairs | multi-key refresh (`broadcastRefreshBatch`)     | unpacked into per-key `REFRESH` events on the ordered dispatcher          |
+| `INVALIDATE`        | key, version                    | invalidation                                    | version-guarded removal                                                   |
+| `INVALIDATE_BATCH`  | up to 1000 (key, version) pairs | collection invalidation / coalesced invalidates | unpacked into per-key `INVALIDATE` events on the ordered dispatcher       |
+| `INVALIDATE_ALL`    | clear stamp                     | `clearAll()`                                    | sweep entries at or below the stamp + watermark                           |
+| `INVALIDATE_PREFIX` | key prefix, clear stamp         | a scoped prefix clear received from a peer      | sweep entries under the prefix + scoped watermark                         |
 
 **The type is decoded once into `SyncType`.** The frame's type byte becomes an enum inside
 `WireCodec`, before a listener sees the message; self-ignore, clear-family and jitter requirements
@@ -354,7 +353,7 @@ are predicates on that enum, so the listener, the dispatcher and the handler nev
 value. An unknown type, a non-positive version or a self-origin frame is dropped in the decoder and
 never enters the collision probe, the body decode or the ordered dispatcher. The origin instance is
 read once per delivery and shared by the self-filter and the node-id collision diagnostic. Owner:
-`SyncType`, `WireCodec`, `CacheSyncListener`.
+`SyncType`, `WireCodec`, `SyncReceiver`.
 
 **The decision plane uses the same decoded-type shape, keeping `DecisionKind` pure domain.**
 `WorkerDecision(id, key, stamp)` carries one `DecisionStamp(version, nodeId, epoch, kind)`, where
@@ -382,7 +381,15 @@ key/version pair directly as the `INVALIDATE` sub-message the listener submits. 
 never holds the batch type, the dispatch layer never sees it, and a refused peer stamp is the only
 case that re-stamps a sub-message. The frame is all-or-nothing — an out-of-range count, no usable
 entry, or bytes left over after the last entry reject the whole frame — so a truncated batch can
-never be applied halfway. Owner: `SyncEvent`, `WireCodec`, `CacheSyncListener`.
+never be applied halfway. Owner: `SyncEvent`, `WireCodec`, `SyncReceiver`.
+
+**Both batch encodings share one codec path.** `WireCodec.encodeSyncBatch` and `decodeBatch` carry
+`SyncType.INVALIDATE` under wire code 5 and `SyncType.REFRESH` under
+`SYNC_WIRE_REFRESH_BATCH = 6`; the payload shape is identical (up to
+`SyncEntry.MAX_BATCH_ENTRIES = 1000` entries and `MAX_BATCH_BYTES = 128 KiB`, all-or-nothing,
+stamped with the highest entry version). `sync-refresh-batch.hex` is the golden vector for the
+refresh encoding, paired with `sync-invalidate-batch.hex` for invalidation. Owner: `WireCodec`,
+`SyncEntry`.
 
 **Same-version priority is INVALIDATE > REFRESH, in arrival order too.** The publisher's
 `BroadcastClaim` treats an equal-version INVALIDATE as an upgrade over a REFRESH. The batch fold
@@ -391,7 +398,7 @@ version, or the final state depends on message arrival order. A value-carrying P
 REFRESH at the same version; with the payload gone there is nothing left for it to carry, so the
 claim table holds the two remaining value-plane types. Every covered INVALIDATE is retained in the
 covered list, so each reports
-`onSkipped(COVERED_BY_NEWER_EVENT)` exactly once; the highest one is also kept as the batch's
+`onSkipped(SUPERSEDED)` exactly once; the highest one is also kept as the batch's
 fallback removal. When the winning value message falls back to an eviction, the value event
 reports `afterRefreshDegraded`. When the policy refuses the winner before it writes, or the
 policy call fails, that highest covered INVALIDATE evicts at its own version instead of being
@@ -477,10 +484,10 @@ already received its terminal callback (applied, skipped or degraded), and a pol
 re-enter the cleanup with that settled task still in hand, so the same message was degraded a second
 time — `afterRefreshDegraded` fired twice for one delivery and the second eviction could undo a value a
 later message had just written. The pool is the
-bounded `peerRefreshExecutor`, sized from the refresh concurrency bound and separate from the
+bounded `zetaPeerRefreshExecutor`, sized from the refresh concurrency bound and separate from the
 interruptible load pool, so a peer burst cannot park a local read-miss load. Owner:
 `SyncContext.scheduleAsyncRefresh`, `drainAsyncRefresh`, `KeyDispatcher`,
-`ZetaAutoConfiguration.peerRefreshExecutor`.
+`ZetaAutoConfiguration.zetaPeerRefreshExecutor`.
 
 **A cold REFRESH is a prewarm, not a write mirror.** A peer write of a key this node never served
 previously loaded it on every instance: an N-way source amplification and an L1 pollution, because
@@ -503,9 +510,9 @@ pays nothing. Similarly,
 when `applyValue` observes a covered removal or an invalidation tombstone while a strictly newer
 in-flight refresh (`coveredVersion + 1 <= activeVersion`) is already running for the key, it folds
 that covered stamp into the active slot instead of evicting the resident out from under the newer
-refresh; a missing loader declaration emits `SyncHook.DegradeReason.NO_LOADER` rather than conflating
+refresh; a missing loader declaration emits `SyncListener.DegradeReason.NO_LOADER` rather than conflating
 missing wiring with `EMPTY`. Owner: `SyncContext.canColdRefresh`, `applyValue`,
-`writePeerValue`, `executeRefreshTask`, `SyncHook.DegradeReason.NO_LOADER`.
+`writePeerValue`, `executeRefreshTask`, `SyncListener.DegradeReason.NO_LOADER`.
 
 **Clear runs resolve subsumption in one pass over actually recorded stamps.** A `Batch.Clear` can
 mix `INVALIDATE_ALL` and nested `INVALIDATE_PREFIX` events (`users:vip:` followed by `users:`) while
@@ -522,11 +529,11 @@ Owner: `SyncContext.applyClearRun`, `appliedClearStamp`.
 **Control invalidations bypass the global pending budget.** `INVALIDATE`, `INVALIDATE_ALL` and
 `INVALIDATE_PREFIX` are O(1) control messages, like a COOL. Under a heavy `REFRESH` burst, weighting
 them against the global pending budget caused them to be refused at submission — skipping the
-single-key batch fold and the `SyncPolicy`/`SyncHook` path entirely. `CacheSyncListener.submit`
+single-key batch fold and the `SyncPolicy`/`SyncListener` path entirely. `SyncReceiver.submit`
 routes every non-`REFRESH` event (`!event.isRefresh()`) through `KeyDispatcher.submitControl`,
 which keeps their per-key ordering and per-key bound while exempting them from the global budget.
 A refused control message still falls back to the no-hook inline invalidation. Owner:
-`CacheSyncListener.submit`, `KeyDispatcher.submitControl`.
+`SyncReceiver.submit`, `KeyDispatcher.submitControl`.
 
 **A degraded REFRESH cannot keep a fresh value; hot keys soft-expire under any heat signal.** The
 peer's write already happened, so the local copy is stale by definition. When a REFRESH fails,
@@ -541,12 +548,12 @@ disabled that fallback in a deployment without the Worker plane or for a purely 
 **A clear batch has no winner; its shape is the classification.** The clear family shares one
 dispatcher channel so all table sweeps serialize, and every clear watermark covers a different key
 set. `Batch` is sealed into `Batch.Value` (a non-clear batch reduced to one effective message) and
-`Batch.Clear` (every table-wide and prefix clear, applied in one sweep). `CacheSyncListener`
+`Batch.Clear` (every table-wide and prefix clear, applied in one sweep). `SyncReceiver`
 routes on the batch type, not on a synthesized winner, so the old `outranksClear` reduction and
 the meaningless clear-batch `winner` field are gone. `Batch.Value` still takes a single-message
 fast path without allocating a covered list, and `allowSoftExpire()` is derived from the winner
 and the covered invalidate rather than stored as a second field that could drift. Owner: `Batch`,
-`CacheSyncListener.dispatchBatch`, `SyncContext.applyClearBatch`.
+`SyncReceiver.dispatchBatch`, `SyncContext.applyClearBatch`.
 
 **Semantics, stated once.** At-most-once for every sync/decision message (ack before update). A
 crash between ack and update loses one message; the next write or the TTL heals it.
@@ -566,7 +573,7 @@ was then discarded. The loopback was kept to heal an invalidate-vs-reload race, 
 already closes: `dropLocal` records it before the bin-locked removal, and every L1 write path
 re-checks `staleAgainstInvalidation` inside the same `asMap().compute`, so an older fill either
 loses the lock and is removed or observes the tombstone and is refused. Frames that declare no
-origin instance are still processed. Owner: `CacheSyncListener.onFrame`.
+origin instance are still processed. Owner: `SyncReceiver.onFrame`.
 
 **Foreign-app isolation: session for the transport, field for the plane.** A decision and a
 heartbeat are broadcast only to the sessions of this Worker's single tenant — the endpoint refuses a
@@ -584,10 +591,10 @@ peer that omits the header would otherwise bypass isolation entirely. Only an in
 no `zeta.app-name` of its own disables the gate. Drops are counted and surfaced as
 `foreignAppDrops`/`lastForeignApp`; the drop is logged at DEBUG because a misconfigured app name
 silently discards all traffic while the process looks healthy. Owner: `AppIsolationFilter`,
-`SessionRegistry`, `CacheSyncListener`, `WorkerListener`.
+`SessionRegistry`, `SyncReceiver`, `WorkerListener`.
 
 **The REFRESH receiver does not share the read path's SingleFlight.** Peer `REFRESH` loads run on
-`peerRefreshExecutor` with per-key active/parked slots rather than joining `SingleFlight`. A read
+`zetaPeerRefreshExecutor` with per-key active/parked slots rather than joining `SingleFlight`. A read
 flight already in progress may have started before the peer's write and carries its own pre-read
 lower-bound stamp, whereas the `REFRESH` receiver stamps whatever it loads with the **message's**
 version: joining an older in-flight read would stamp pre-write data with the post-write version,
@@ -598,7 +605,7 @@ isolated `CacheLoader.reload` per refresh slot. Owner: `SyncContext.executeRefre
 delegates distinct valid keys to `HotKeyCache.invalidate(List, InvalidatePolicy)`, which allocates
 one contiguous version block per `MAX_BATCH_ENTRIES` chunk and sends one `INVALIDATE_BATCH`
 frame instead of N single-key broadcasts; a `REMOTE` scope uses the same wire shape while leaving
-local L1 untouched (and any self-originated loopback echo is dropped by `CacheSyncListener.onFrame`).
+local L1 untouched (and any self-originated loopback echo is dropped by `SyncReceiver.onFrame`).
 The decoded batch exposes the highest entry version as the
 message version, so the receiver can merge the sender's clock upper bound once. It must not
 re-stamp a refused batch with one local stamp: each entry is observed on its own, and only an entry
@@ -621,7 +628,7 @@ message's version and tombstone — but it reports the value event as `afterRefr
 delivery told observers a peer had explicitly invalidated a key when it had merely failed to
 deliver a value, and left the value event with no callback that named its cause. A covered
 INVALIDATE folded out of the same batch lost the reduction, so it too is reported as
-`onSkipped(COVERED_BY_NEWER_EVENT)`; only the winning event carries the removal effect. The
+`onSkipped(SUPERSEDED)`; only the winning event carries the removal effect. The
 loader's `isCacheable` is a caller-supplied SPI: an exception is treated as a refusal and takes
 the same versioned invalidation path, so it cannot escape the applier and skip the terminal hook
 or the covered-INVALIDATE fallback. A loader exception used to be swallowed and reported as `EMPTY`,
@@ -630,7 +637,7 @@ so a source outage looked like an absent row and `FAILED` was unreachable on the
 `null` for an absent value, and `SyncContext.reloadFailureReason` maps each failure vs. empty
 outcome to its own `DegradeReason` on `afterRefreshDegraded`. Owner:
 `SyncContext.executeRefreshTask`, `SyncContext.reloadFailureReason`, `BackgroundReloader.reloadNow`,
-`SyncHook`.
+`SyncListener`.
 
 **A failed deduped send drops its claim instead of restoring the displaced version.** The
 claim previously rolled back to the version it displaced — but that version's own send may
@@ -664,24 +671,24 @@ transport, not the operation. `SyncType` now holds the four business operations 
 tie-break shared by the batch reducer and the publisher, so no enum leaks a wire or dispatcher API. `SyncEvent.withVersion`
 became package-private for the same reason: re-stamping is the plane's clock-drift repair, and a
 policy that re-stamped would have its answer applied at a version no peer ever published. Owner:
-`SyncType`, `SyncEvent`, `WireCodec`, `CacheSyncListener`, `Batch`,
+`SyncType`, `SyncEvent`, `WireCodec`, `SyncReceiver`, `Batch`,
 `CacheSyncPublisher`.
 
 **Skips and degradations are different enums.** One fourteen-value skip reason served both
 `onSkipped` (five "nothing happened" reasons) and `afterRefreshDegraded` ("something else happened"
-reasons), so every `switch` on either side carried a dead half. `SyncHook.SkipReason` keeps the five,
-`SyncHook.DegradeReason` takes the nine value-side reasons (including `NO_LOADER`, separating missing
+reasons), so every `switch` on either side carried a dead half. `SyncListener.SkipReason` keeps the five,
+`SyncListener.DegradeReason` takes the nine value-side reasons (including `NO_LOADER`, separating missing
 loader wiring from `EMPTY` where a loader ran and returned `null`), and `afterRefresh` /
 `afterRefreshDegraded` replace `afterValueApplied` / `afterValueDegraded`;
-`afterRefreshDegraded` also reports `SyncHook.DegradeEffect` (`REMOVED` / `SOFT_EXPIRED`): the same reason
+`afterRefreshDegraded` also reports `SyncListener.DegradeEffect` (`REMOVED` / `SOFT_EXPIRED`): the same reason
 reaches both effects depending on whether the event's batch carried its own removal, and the
 difference is the whole question a hook auditing "did this cost us a query" asks. Owner:
-`SyncHook`, `SyncHook.SkipReason`, `SyncHook.DegradeReason`, `SyncHook.DegradeEffect`, `SyncContext`.
+`SyncListener`, `SyncListener.SkipReason`, `SyncListener.DegradeReason`, `SyncListener.DegradeEffect`, `SyncContext`.
 
-**`SyncPolicy.Context` mirrors `HotKeyContext` and answers the clear question directly.** `current()`
+**`SyncPolicy.Context` mirrors `HeatContext` and answers the clear question directly.** `current()`
 became `entry()`, and `hasLiveEntry()`, `isLocalHot()`, `isClusterHot()`, `isHot()`,
 `isKeepWarmArmed()` and `policy()` join it, so the two decision contexts answer the same read-only
-questions with the same words (on `HotKeyContext`, the trivial `hadActiveLease()` alias for
+questions with the same words (on `HeatContext`, the trivial `hadActiveLease()` alias for
 `endedLease() != null` was dropped). The shipped
 shape exposed `namespace()` and a `decodeKey`, and the decoder had a real bug: it only tested
 `event.key() == null`, so a PLAIN `INVALIDATE_PREFIX` with `key = "users:"` decoded to the empty
@@ -699,7 +706,7 @@ identity, invisible to any `==` a policy or a test might make. They stay in the 
 so pattern matching and exhaustive switches are unchanged. Owner: `SyncPolicy.ValueAction`.
 
 **The sync plane has one event type.** A wire frame decodes straight into the `SyncEvent` that
-`SyncPolicy`, `SyncHook` and `SyncContext` consume; the transport shape (`SyncMessage`) is
+`SyncPolicy`, `SyncListener` and `SyncContext` consume; the wire sync frame is
 gone. _The failure it removes:_ the two records were isomorphic except for how a table-wide clear
 named its target — `"*"` in the transport shape, `null` in the event — so every path between the
 decoder and the context had to translate, and a clear that missed a translation point carried a
@@ -747,7 +754,7 @@ every synced eviction, and lengthened the L1 bin hold with work the answer did n
 asynchronous suggestion, never part of the eviction invariant. `softExpireHot` stays `false` for a
 plain `INVALIDATE`, so the probe is not even consulted there. Owner: `SyncContext.evict`.
 
-**A closed sync listener drops frames before decoding.** `CacheSyncListener.destroy()` sets `closed`
+**A closed sync listener drops frames before decoding.** `SyncReceiver.destroy()` sets `closed`
 before closing the dispatcher and `onFrame` returns on it, matching `WorkerListener`. The failure
 this closes: frames in flight during shutdown still decoded, mutated the stamp clock, triggered a
 node-id collision heal, incremented `syncDispatchRejections` on a dispatcher that can only refuse,
@@ -885,7 +892,7 @@ after the traversal running, which matches `invalidatePrefix`: its stamp outrank
 fill is legitimate. Owner: `SingleFlight.invalidateAll`, `invalidate`.
 
 **Shutdown fails every live flight.** Spring destroys `SingleFlight` before
-`interruptibleLoadExecutor`, but the executor's `shutdownNow` drains queued tasks without completing
+`zetaLoadExecutor`, but the executor's `shutdownNow` drains queued tasks without completing
 their `CompletableFuture`. Without a close hook a caller already joining one of those flights blocked
 forever, `pendingLoads` never returned, and a HALF_OPEN probe slot stayed reserved. `close()` sets a
 closed flag, removes every live flight, releases its backlog slot once when the load has already
@@ -1069,16 +1076,48 @@ last window (up to `flush-delay-ms`) is not lost on restart. A transport failure
 drops the batch — the buffer is lossy and the sync plane is at-most-once. Owner:
 `BroadcastBuffer.destroy`.
 
-**A flushed snapshot is chunked into detached carrier lists.** The send executor receives at most
-`SEND_CHUNK_SIZE` (1,024) entries per submission, and each chunk is its own `ArrayList` of
-`SyncEntry(key, version)` records — never a `subList` view and never the swapped map's `Map.Entry`
-objects. A view keeps the parent array, and a `ConcurrentHashMap` entry keeps a field reference to its
-whole map, so either would let one surviving chunk pin every entry and payload of the snapshot until
-the last chunk ran; the detached carrier releases the map and each sent chunk as soon as its send
-returns. `SyncEntry` is that carrier — the same record the INVALIDATE batch already sends — so the
-async path needs no private `SendItem` duplicating its shape. The synchronous path sends the quiescent
-map itself. Chunks are submitted in iteration order, but per-key convergence is version-guarded and
-order-independent. Owner: `BroadcastBuffer.submitSendChunks`, `sendMap`, `SyncEntry`.
+**A flushed snapshot is chunked into detached carrier lists and sent as REFRESH batches.** The send
+executor receives at most `SEND_CHUNK_SIZE` (1,024) entries per submission, and each chunk is its
+own `ArrayList` of `SyncEntry(key, version)` records — never a `subList` view and never the swapped
+map's `Map.Entry` objects. A view keeps the parent array, and a `ConcurrentHashMap` entry keeps a
+field reference to its whole map, so either would let one surviving chunk pin every entry and
+payload of the snapshot until the last chunk ran; the detached carrier releases the map and each
+sent chunk as soon as its send returns. Each chunk then goes through
+`CacheSyncPublisher.broadcastRefreshBatch`, which splits at `SyncEntry.MAX_BATCH_ENTRIES` and
+`MAX_BATCH_BYTES`: one entry is sent as a single-key `REFRESH`, multiple entries as one
+`REFRESH_BATCH`. This removes the previous amplification where a 50 ms coalescing window of N
+distinct keys was split back into N single-key `REFRESH` frames. The synchronous path sends the
+quiescent map through the same `broadcastRefreshBatch` interface. Chunks are submitted in iteration
+order, but per-key convergence is version-guarded and order-independent. Owner:
+`BroadcastBuffer.submitSendChunks`, `BroadcastBuffer.sendMap`, `CacheSyncPublisher.broadcastRefreshBatch`,
+`SyncEntry`.
+
+**Refresh batch dedup claims roll back only on the failed chunk.** `broadcastRefreshBatch` claims
+each entry through the shared per-key `BroadcastClaim` window before encoding. If a chunk's
+publish returns false or throws, only the claims installed by that call for the failed entries are
+released, so a retry is not suppressed by a phantom claim from an undelivered batch while claims
+from earlier successful chunks remain in force. Owner: `CacheSyncPublisher.broadcastRefreshBatch`.
+
+**Single-key INVALIDATE micro-batches opportunistically, and never drops.** `BroadcastBuffer.invalidate(key,
+version)` first performs the causal cancel of buffered REFRESH entries at or below `version`. With no
+`sendExecutor` it publishes the single-key frame inline as before. With a `sendExecutor` it merges
+the `(key, version)` pair into a bounded `pendingInvalidates` map (same-key keeps the maximum
+version) and reuses a cached `invalidateDrainTask` to drain immediately, so a low-QPS invalidation
+still leaves as one `INVALIDATE` frame with no extra latency while a concurrent burst coalesces
+into a single `INVALIDATE_BATCH` (chunked at `SyncEntry.MAX_BATCH_ENTRIES`). If the pending map is
+at its cap, the buffer is closing, or the executor rejects the drain task, the invalidation is
+published on the caller's thread instead of being dropped; `destroy()` drains pending invalidates
+synchronously before Spring stops the executor. Owner: `BroadcastBuffer.invalidate`,
+`BroadcastBuffer.invalidateDrainTask`, `BroadcastBuffer.destroy`.
+
+**Measured layout (`SyncEntry`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding      |
+| ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | -------------------------- |
+| `-XX:+UseCompressedOops` (ref 4 B) |                24 |         12 |                 0 |                0 | `key@12(4), version@16(8)` |
+| `-XX:-UseCompressedOops` (ref 8 B) |                32 |         12 |      4 (`12..16`) |                0 | `version@16(8), key@24(8)` |
+
+Compressed oops packs `key` into the 4 B header hole for a zero-waste 24 B record; uncompressed oops leaves a 4 B internal gap at `12..16` and places `key` at `24` for a 32 B instance.
 
 **A send failure is counted where the batch is sent.** `CacheSyncPublisher.publishSync`
 returns `false` on a transport error instead of logging one WARN per message, and
@@ -1086,7 +1125,7 @@ returns `false` on a transport error instead of logging one WARN per message, an
 the publisher swallowed each exception and logged it with a full stack trace, while the public
 broadcast methods returned `void`; a 1,024-key chunk produced 1,024 WARNs, and
 `BroadcastBuffer.sendFailureCounter` stayed at zero because the catch around the void calls could
-never fire. The `zeta.stall.broadcast.storm.stopped.total` meter therefore missed a real transport
+never fire. The `zeta.sync.refresh.dropped` meter therefore missed a real transport
 outage while the log flooded. Invalidation publishes are one message each and log one WARN on
 failure; their volume counter stays in the publisher. Owner: `CacheSyncPublisher.publishSync`,
 `publishDeduped`, `BroadcastBuffer.send`.
@@ -1104,14 +1143,14 @@ so chunk order adds no ordering requirement. Owner: `BroadcastBuffer.submitSendC
 
 **The batch is the unit of work, and it is reduced before anything is applied.** The receive side
 does not preserve an origin's send order: the ordered dispatcher runs on
-`zeta.sync.scheduler-pool-size` lanes (default 6) that deliver concurrently, and the publisher
+the ordered dispatcher lanes (default 6) that deliver concurrently, and the publisher
 submits each message type independently, so even one origin's `[REFRESH v10, INVALIDATE v5]` can
 reach the dispatcher with the INVALIDATE first. `KeyDispatcher` therefore hands a key's whole
 granted batch to `Batch.reduce`, and the handler keeps only its highest-version message: the
 final state of a key is decided by that one message, so every message it covers would be applied
 and immediately overwritten. Reducing first means a superseded REFRESH never runs the loader, and a
 superseded INVALIDATE never takes a cache-bin lock. Every covered REFRESH/INVALIDATE still reports one terminal
-`onSkipped(COVERED_BY_NEWER_EVENT)`. The highest covered INVALIDATE is also the fallback removal:
+`onSkipped(SUPERSEDED)`. The highest covered INVALIDATE is also the fallback removal:
 when the winner's load yields nothing, that removal is the winning value event's degraded effect
 (`afterRefreshDegraded`); when the policy refuses or fails the winner before a write, the covered
 removal applies at its own version. Its effective version is resolved together with the winner's,
@@ -1126,7 +1165,7 @@ and a refused value winner left the covered removal unapplied.
 **A closed dispatcher does not re-classify an appended task.** The submission path checks
 `closed` inside the per-key bin lock, but a task appended to an existing worker may be granted
 and executed by that worker before the submitter's post-compute `closed` re-check. Returning
-`false` then made `CacheSyncListener` replay the already-applied `REFRESH` as a same-version
+`false` then made `SyncReceiver` replay the already-applied `REFRESH` as a same-version
 `INVALIDATE`, which the equal-version guard accepts and which erased the value the worker had just
 written. A task appended to an existing worker therefore reports acceptance even when shutdown
 wins the race; only a worker this call created (which never started) returns `false` and lets the
@@ -1157,7 +1196,7 @@ collapsing a scoped clear
 into the table-wide one, or two prefixes into their maximum, would evict entries written
 legitimately after the lower-stamped clear. Ordering against per-key work is unaffected either
 way — anti-resurrection is carried by `EntryLifecycle`'s watermarks, not by the dispatcher.
-Owner: `CacheSyncListener` (`CLEAR_DISPATCH_KEY`), `SyncContext.applyClearBatch`.
+Owner: `SyncReceiver` (`CLEAR_DISPATCH_KEY`), `SyncContext.applyClearBatch`.
 
 **A refusal is applied on the consumer thread, without hooks.** The sync plane acks before the
 ordered dispatcher runs, so a message the dispatcher refuses (per-key queue full, global budget
@@ -1172,7 +1211,7 @@ entry past its hard deadline is removed and its warm task cancelled, but the cle
 servable value away, and counting it inflated `afterClear` by every expired resident the sweep walked
 past. The refusal path is one call — `fallbackEvict(SyncEvent)` — instead of rebuilding a batch,
 a `Batch.Clear`, a `TreeSet` of stamps and a `ClearMarks` for a single message. Owner:
-`CacheSyncListener.onDispatchRejected`, `SyncContext.fallbackEvict` /
+`SyncReceiver.onDispatchRejected`, `SyncContext.fallbackEvict` /
 `dispatchClearFallback`, `sweep`.
 
 **A refused first drive publishes no worker; a refused re-drive retires it.** `submit` hands the
@@ -1260,7 +1299,7 @@ subtracts the task weight from the cap instead of adding it to the sum, so a con
 `Long.MAX_VALUE` cannot overflow into admission. Both the first-merge compute and the retire compute
 return the map's current worker unchanged when it is no longer this worker, so a successor is never
 deleted as a side effect of the old cycle finishing. A consumer failure is reported through
-`ZetaExceptionHandler`; a fatal `Error` retires the key (dropping its queued tail) before
+`ZetaErrorListener`; a fatal `Error` retires the key (dropping its queued tail) before
 propagating, and an `InterruptedException` found in the cause chain restores the thread's interrupt
 flag.
 

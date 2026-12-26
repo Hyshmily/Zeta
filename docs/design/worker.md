@@ -42,11 +42,14 @@ epoch it had already read. Owner: `WireCodec.decodeReport`, `WireCodec.ReportGat
 
 **The Worker's lifecycle phases follow the report path.** Spring starts `SmartLifecycle` beans
 lowest phase first and stops them highest first, and components sharing a phase have no defined
-order. The shipped ladder is `DecisionDispatcher` (`MAX_VALUE - 20`) → `CoolingScheduler`
-(`MAX_VALUE - 10`) → the stream endpoint (`MAX_VALUE - 5`) → `WorkerScheduling`
-(`DEFAULT_PHASE`, i.e. `Integer.MAX_VALUE`). Starting therefore readies the final drain and the cool-down wheels
-before the endpoint binds, and starts the heartbeat last; stopping reverses it, so `WorkerScheduling`
-cancels the heartbeat before anything else moves, and the drain stops before the last COOL. A
+order. The shipped ladder is `WorkerConfigReloader` (`MAX_VALUE - 30`) → `DecisionDispatcher`
+(`MAX_VALUE - 20`) → `CoolingScheduler` (`MAX_VALUE - 10`) → the stream endpoint (`MAX_VALUE - 5`) →
+`WorkerScheduling` (`MAX_VALUE - 2`) → `WorkerGracefulShutdown` (`Integer.MAX_VALUE`). Starting
+therefore readies rule watching, the final drain, and the cool-down wheels before the endpoint binds,
+starts heartbeats next, and marks readiness last; stopping reverses it, so `WorkerGracefulShutdown`
+publishes `ReadinessState.REFUSING_TRAFFIC` and waits `zeta.worker.shutdown-drain-delay` so DNS and
+load balancers drop the pod before `WorkerScheduling` cancels heartbeats, `grpcServerLifecycle` stops
+accepting new streams, and the drain stops before the last COOL. A
 default-phase consumer and `WorkerScheduling` in the same phase made that order a race in both
 directions: on shutdown the heartbeat kept advertising the Worker while the report ingress was still
 draining, delaying the App's view of it leaving the ring.
@@ -127,6 +130,16 @@ without it, a trickle of new keys slower than one per 50 ms keeps running fruitl
 and rejecting arrivals while the periodic scan stays at its slow cadence. Owner:
 `SamplingReclaimer.tryAdmit`.
 
+**Relief schedules an immediate sweep, rate-limited to one window.** `SamplingReclaimer` exposes a
+lock-free edge-triggered `onRelief` callback: the first refusal that flips the relief flag from
+false to true invokes it after releasing the sampler lock. `WorkerAutoConfiguration` wires it to
+submit a `runSweep(pipeline)` task on the data-plane scheduler, throttled by the window length
+(`reliefInterval = windowMs`) with a CAS on the last relief timestamp. Previously relief only
+marked a flag for the next periodic sweep, so a table saturated by cold keys could keep rejecting
+newhot arrivals for up to the 15 s sweep cadence; the callback shrinks that blind spot to roughly
+one window while preserving the lock and frequency bounds. Owner: `SamplingReclaimer.onRelief`,
+`WorkerAutoConfiguration.workerScheduling`.
+
 **The sweep hand is a Clock hand over the table.** The walk resumes where the previous pass
 stopped and is bounded by an entry budget derived from the size read under the sampler lock; a hand
 that runs off the tail wraps to the head once — a pass that already started at the head stops when it
@@ -192,10 +205,10 @@ node is due, so the sweep need not broadcast to every wheel, yet moves no still-
 `RuleBinding` compute every deadline with a saturating add, so a very large `cool-after` or
 `low-qps-for` stays at `Long.MAX_VALUE` instead of wrapping negative and firing immediately. The
 repair scan reads only the entry's wheel state — it never subtracts the deadline to decide whether
-to repair — so a saturated deadline stays future. `HotKeyEndpoint.keyState` likewise keeps
+to repair — so a saturated deadline stays future. `ZetaWorkerEndpoint.keyState` likewise keeps
 `Long.MAX_VALUE` instead of subtracting a monotonic sample that may be zero or negative (where
 `Long.MAX_VALUE - now` would wrap negative and report a live check as long overdue). Owner:
-`HotKeyRule`, `RuleBinding`, `HotKeyEndpoint.keyState`.
+`HotKeyRule`, `RuleBinding`, `ZetaWorkerEndpoint.keyState`.
 
 **A due check is evaluated once, under the stripe lock.** The wheel detaches an entry and calls
 `evaluate`; between the detach and the stripe lock, a report can re-arm the same entry. `evaluate`
@@ -227,7 +240,7 @@ acquires a permit before it inserts, and only the call whose two-argument
 `hotKeys.remove(key, entry)` returns `true` releases the permit. The two-argument remove is the
 single commit point; a one-argument remove would let a swept check and a fired check — both holding
 the entry reference — each release the same seat, inflating available permits and admitting more
-than `max-active-hot-keys`. The wheel schedules the entry object itself, and every removal retires
+than `max-hot-keys`. The wheel schedules the entry object itself, and every removal retires
 it with the `HE.RETIRED` tombstone under the stripe lock, so an evaluation reads the entry's own
 tombstone instead of hashing the key for a second map lookup. A cooled-and-re-promoted key has a
 different entry, so a stale wheel event is discarded without a token and without a second release;
@@ -291,10 +304,11 @@ inserted into the bounded match cache: the index is already O(1), and the entry 
 prefix/regex answer that needs the cache. `resolveIfEligible` applies the governing binding's own
 `hotCount` and counts exactly one match when it clears, for every rule type: `matches` is "reports
 that cleared a rule's promotion threshold", not a cache miss and not a once-per-startup flag.
-The cache and the exact index decide only where the binding comes from. All of `RuleResolver`'s
-structures — its bindings, exact index, non-`EXACT` scan array, optional match cache, and derived
-floors — are `final` fields built once in the constructor (rules come from startup configuration and
-are never republished), so readers pay no volatile indirection and cannot observe a mixed view.
+The cache and the exact index decide only where the binding comes from. All structures for one
+published snapshot — its bindings, exact index, non-`EXACT` scan array, optional match cache,
+share-mode flag, and derived floors — live on an immutable `RuleResolver.View` swapped atomically
+through a single `volatile` reference on reload, so readers capture one consistent view per report
+and never observe a torn rule set.
 Owner: `DetectionSettings`, `RuleSet`, `RuleResolver`, `DetectionPipeline`.
 
 **A report below every rule's threshold is rejected by one comparison.** `RuleResolver` precomputes
@@ -352,26 +366,41 @@ the slot add to reject the word by its tag. The same branch compares the tag dif
 so the negated test reads as "inside the window" for a slice `2^31` away and expands where it must
 re-tag. Owner: `SlidingWindowDetector.addToSingleSlot`.
 
-**A single hit costs one bit, not one window.** With `max-tracked-keys` in force and no rule able to
-promote a key from fewer than three accesses, a brand-new key whose report carries exactly one access
-is recorded in a two-block rotating Bloom filter instead of the window table; the second hit creates
-the window with both accesses, so the absorbed hit is still counted. The failure this closes is a
-cold flood that blinds a real hotspot: a scan or crawl reports millions of distinct keys once each,
-every one becomes a window, and at the cap none of them is reclaimable — they are all inside the
-summation window — so the pass finds nothing idle and the arrivals behind it are refused, including a
-key whose single batch carries thousands of accesses. Only a report of exactly one access may be
-absorbed: a batch of 500 carries 500 accesses and folding it would lose 499 of them. Two fixed
-blocks rotate in place by the window length, so the filter never allocates on the rotation path, and
-the effective memory spans one to two windows. The gate is armed from
-`RuleSet.minPromotableCount()`, the lowest `hotCount` any rule declares — the exact rules included.
-The floor the resolver uses skips them, because an exact rule is indexed and checked before it, so
-calibrating on that floor arms the gate for a deployment whose only low threshold sits on an exact
-key: the second of two scattered hits then enters the table as a window of two and promotes a key
-that had two accesses. Owner: `SlidingWindowDetector`, `SlidingWindowDetector.Gate`,
-`WorkerAutoConfiguration.slidingWindowDetector`.
+**A cold hit costs four bits in a rotating twin-block gate, not a window.** With
+`max-tracked-keys` in force, a brand-new key's count is recorded in a two-block rotating 4-bit
+counting filter (`SlidingWindowDetector.AdmissionGate`) instead of the window table, provided its
+report delta is within the absorption threshold. Each 64-bit word packs 16 four-bit nibbles:
+`0..14` hold absorbed counts and `0xF` is the absorbing `ADMITTED` sentinel. A key hashes to one
+word and two distinct nibbles in that word, so the conservative increment and the admission claim
+execute as a single CAS with no cross-word race: at most one writer wins the transition to
+`ADMITTED` and carries `priorAbsorbed`, and later writers observe `ADMITTED` and contribute only
+their own delta. A report that is absorbed returns without creating a window; the admitting writer
+creates the window with `priorAbsorbed + delta`, so no absorbed access is lost or double-counted.
+Two fixed blocks rotate in place by the window length, with no allocation on rotation, in a total
+budget capped at 2 MiB (`MIN_BLOCK_BYTES = 8 KiB`, `MAX_BLOCK_BYTES = 1 MiB` each).
 
-**The absorbed hit belongs to exactly one window.** A report that finds the gate's bits already set
-still carries that earlier access into the window it creates, but only the thread that wins the
+**The absorption threshold is calibrated to the smallest rule floor.** `WorkerAutoConfiguration`
+computes the detector's `admitThreshold` with `SlidingWindowDetector.admitThresholdFor(minHotCount)`:
+`0` when `minHotCount <= 2`, otherwise `clamp((minHotCount - 1) / 4, 1, MAX_ADMIT_THRESHOLD = 8)`.
+The threshold is capped at 8 absorbed accesses, and because `priorAbsorbed + delta <= 2 * threshold
+< minHotCount`, even full hash collisions across both blocks cannot push a key over its promotion
+floor. It covers both scattered single-access reports and batch reports with `delta <= threshold`,
+while a larger delta enters a window directly. The gate is allocated whenever `maxTrackedKeys > 0`
+even when the initial threshold is `0` (and `setAdmitThreshold` re-arms it when rules reload), which
+closes the previous bug where a startup configuration with a zero threshold never allocated the
+gate and later rule reloads could not enable absorption. Owner: `SlidingWindowDetector.AdmissionGate`,
+`SlidingWindowDetector.admitThresholdFor`, `WorkerAutoConfiguration.slidingWindowDetector`.
+
+**Exact-match rules bypass the gate, and threshold calibration ignores their low floors.** An
+exact rule is indexed and checked before promotion, so `DetectionPipeline` passes
+`bypassGate = view.hasExactRule(key)` to `addCountAtSlice`: an exact-rule key always creates its
+window immediately even when its delta would otherwise be absorbed. Conversely, the gate threshold is derived solely from `ruleSet.minHotCount()` — ignoring exact
+rules' potentially lower floors — so a single exact rule with a low threshold can no longer drag the
+global gate calibration down for all prefix rules. Owner: `DetectionPipeline`,
+`RuleResolver.RuleView.hasExactRule`, `WorkerAutoConfiguration`.
+
+**The absorbed hit belongs to exactly one window.** A report that finds the gate's nibbles already
+set still carries that earlier access into the window it creates, but only the thread that wins the
 mapping may start from it. The first shape gave every loser `delta = 2`, so four concurrent
 single-access reports of a new key were summed as six and eight as fourteen: each loser replayed the
 same absorbed access into the window the winner had published. The admission now takes the initial
@@ -382,29 +411,23 @@ The failure this closes is a false promotion, not a rounding error: a key below 
 above it for a whole window and takes a HOT seat every App then holds. Owner:
 `SlidingWindowDetector.recordCount`, `SlidingWindowDetector.admitAndRecord`.
 
-**A probe is one word.** A key's three bits sit in the same 64-bit word, and one
-`getAndBitwiseOr` both records them and returns the word as it was, so "was this key already seen"
-and "did this report complete the probe" share a single linearization point. The previous shape
-probed two words with two read-modify-writes: whenever the two indexes fell in different words the
-pair was interleavable, each thread saw its own bit set and the other's missing, both absorbed the
-key, and the window it earned later started one access short — permanently, since the absorbed
-reports are the only record of those accesses. The same call probes the previous block by reading
-it: a marker equality plus one load, because a block the rotation never filled answers from an
-all-zero word. Clearing it eagerly filled 1 MiB under the rotation lock to read that zero, and a
-block that still belonged to the window before the probe could lose the bits that window was still
-recording. Owner: `SlidingWindowDetector.Gate.seen`.
+**A gate probe is one word and one CAS.** Both of a key's nibbles live in the same 64-bit word of
+the current block, and one compare-and-set updates the pair while returning the previous word, so
+"how much was already absorbed" and "does this report admit the key" share a single linearization
+point. The winning CAS that reaches `ADMITTED` marks both nibbles at once and returns its
+`priorAbsorbed`, while every losing or later writer observes `ADMITTED` and is admitted with only
+its own delta. A read-modify-write pair per nibble would have allowed two concurrent writers to
+observe an incomplete state and both create a window that starts one access short or double-counts
+the absorbed access.
 
-**The rotation marker only moves forward.** `clearedFor` records which window each block holds, and a
-batch asks for its own window's block only while the slot has not passed that window; a slot already
-ahead belongs to a newer window, so the batch reads nothing from it and clears nothing. The failure
-this closes: report batches are dispatched on several threads, so every boundary has a batch still
-walking the old window beside one that has rotated into the new one. Compared for equality alone, the
-older batch's request for the window before its own — a block the newer window had already taken over
-— matched "not this window", cleared the block the newer window had just written, and moved the
-marker back a window; the two rotations then cleared each other's block on every boundary, each clear
-an `Arrays.fill` of the whole 1 MiB block under the slot lock, while a key first reported in the new
-window lost its bit, was absorbed a second time, and started its window one access short. Owner:
-`SlidingWindowDetector.Gate.block`.
+**The rotation marker only moves forward.** `clearedFor` records which window each block holds, and
+`block(index, window)` returns a block only for the slot's current or next window; a batch older
+than the slot's marker sees `clearedFor > window`, gets `null` and neither reads nor clears the
+newer block. Clearing a block happens once under its rotation lock with `Arrays.fill`, and the
+marker is advanced only after the clear, so concurrent report batches from different slices cannot
+clear a block that already belongs to a newer window or roll the marker backward. This bounds the
+clear cost to one block per rotation rather than repeated sweeps by late batches. Owner:
+`SlidingWindowDetector.AdmissionGate`.
 
 **An already-hot report bypasses the tracked-key cap.** The cool-down window is the only evidence that
 a key is still being served, so a key that already holds a registry seat is recorded even while a cold
@@ -449,7 +472,7 @@ while `aborts` (already a `LongAdder`) was correct, and the seat invariant
 `promotions == cools + aborts + active` could not hold. Backing both the endpoint and the
 `FunctionCounter`s with the same `LongAdder`s makes the endpoint independent of the registry backend
 while keeping the scrape series in sync. Owner: `RuleBinding`, `WorkerDetectionMetrics`,
-`HotKeyEndpoint`.
+`ZetaWorkerEndpoint`.
 
 **A rule scan is one immutable ordered array, and scrapes read one immutable view.**
 `RuleSet.allRules()` is the single default-first list walked by the fingerprint, resolver, and
@@ -465,20 +488,58 @@ allocated at all, avoiding a hot-path hash probe and up to `4 * maxActiveHotKeys
 strings. `WindowGeometry.toWindowCount` / `toEffectiveQps` own all QPS↔window-count conversions and
 `HotKeyRule.firstDue` / `nextDue` / `describeCool` own cool-down arithmetic; no caller keeps a
 private `Math.round`, integer division, or `instanceof` chain. Owner: `RuleSet`, `RuleResolver`,
-`MatchType`, `WindowGeometry`, `HotKeyRule`, `RuleBinding`, `HotKeyEndpoint`.
+`MatchType`, `WindowGeometry`, `HotKeyRule`, `RuleBinding`, `ZetaWorkerEndpoint`.
 
-**A promotion captures a rule binding, and the rule set is built once.** The resolver pairs each
-configured rule with a `RuleBinding`: the immutable rule and the four `LongAdder` counters of its
-id. The entry stores that binding, so the report path and the cooling check read the retained rule's
-thresholds by field access instead of resolving the rule through the rule set, and a promotion, an
-abort and a cool-down advance the counters through the captured binding — no second lookup through
-the rule set, the active-id set and the metrics maps, and no per-call lambda. The Worker's rules
-come from its startup configuration, so the bindings, indexes and match cache are built once in
-`RuleResolver`'s constructor and never replaced: there is no publication to diff, no binding to roll
-back and no id to retire. An id duplicated across the default and the precedence list is rejected by
-`RuleSet.of`; otherwise two bindings would collapse onto one counter set, so a promotion under one
-rule would advance the other's counters and the endpoint would attribute both to one id. Owner:
-`RuleResolver`, `RuleBinding`, `WorkerDetectionMetrics`.
+**A promotion captures a rule binding, and reloads swap immutable views atomically.** The resolver
+pairs each configured rule with a `RuleBinding`: the immutable rule, its `RuleCounters` (four
+`LongAdder`s for its id), and — when `hasShare()` is true — its `SliceTotalWindow`. The entry stores
+that binding, so the report path and the cooling check read the retained rule's thresholds by field
+access instead of resolving the rule through the rule set, and a promotion, an abort and a cool-down
+advance the counters through the captured binding — no second lookup through the rule set, the
+active-id set and the metrics maps, and no per-call lambda. An id duplicated across the default and
+the precedence list is rejected by `RuleSet.of`; otherwise two bindings would collapse onto one
+counter set, so a promotion under one rule would advance the other's counters and the endpoint would
+attribute both to one id. Owner: `RuleResolver`, `RuleBinding`, `WorkerDetectionMetrics`.
+
+**Adaptive relative share threshold (`hot-share` and `SliceTotalWindow`).** Static `hot-qps`
+thresholds either miss genuine hot keys during off-peak traffic or trigger hot-key storms at 10×
+peak traffic. `zeta.worker.defaults.hot-share` (default rule only, not inherited onto explicit
+rules) and `zeta.worker.rules[].hot-share` accept a finite ratio in `(0.0, 1.0]` (rejected on
+`EXACT` rules). Promotion requires both the static floor and the relative share:
+`windowSum >= hotCount && windowSum >= ruleTotal * hotShare`. Cooling derives
+`coolShare = (hotShare * coolCount) / hotCount`, preserving hysteresis at every traffic scale with no
+extra configuration knob. Only rules with `hasShare()` allocate a lock-free 4-stripe
+`SliceTotalWindow` (`long[4][2 * alignedSlices]`); `DetectionPipeline` records every matching
+report into `binding.recordTraffic(nowSlice, count)` before the `isHot` early return and before
+`addCountAtSlice` so both already-hot keys and admission-gate-absorbed keys contribute to the
+denominator, while static-only deployments stay on the zero-overhead fast path. Failure prevented:
+missed hot keys off-peak or runaway promotions during traffic surges, and skewed share denominators
+that omitted already-hot or gate-absorbed traffic. Owner: `HotKeyRule`, `SliceTotalWindow`,
+`DetectionPipeline`, `RuleBinding`.
+
+**Atomic rule and auth-token hot-reload (`RuleResolver.reload` and `WorkerConfigReloader`).**
+`WorkerConfigReloader` watches `zeta.worker.rules-file` (or, when blank, the first existing `file:`
+entry from `spring.config.additional-location` / `SPRING_CONFIG_ADDITIONAL_LOCATION`, probing
+`application.yml` then `application.yaml` for directories) via `FileWatcher`, parses through Spring
+Boot's `YamlPropertySourceLoader` + `Binder`, and validates via `DetectionSettings.resolveRuleSet`
+as the single validation boundary (an empty `{}` resets to defaults). When
+`zeta.transport.auth-tokens` is present in the YAML, it validates and calls
+`GrpcWorkerServer.updateAuthTokens(...)` without disconnecting streams; omitting the key leaves
+active tokens untouched, and token values are never logged. `RuleResolver.reload(RuleSet)` swaps an
+immutable `RuleResolver.View` atomically, skips no-op hash matches, reuses `RuleBinding.RuleCounters`
+by `rule.id()` (preserving Micrometer monotonicity), reuses `SliceTotalWindow` when
+`(id, type, pattern)` match and both rules enable share mode, unbinds retired rule meters via
+`WorkerDetectionMetrics.unbindRule`, syncs
+`SlidingWindowDetector.setAdmitThreshold(admitThresholdFor(ruleSet.minHotCount()))` when
+`maxTrackedKeys > 0`, and preserves active `HOT`
+leases in `HotKeyRegistry`. Automatic watcher failures log `WARN` and retain the prior snapshot;
+explicit Actuator `POST /actuator/zeta` calls (`ZetaWorkerEndpoint.reload(token)`) verify `token`
+constant-time against active `auth-tokens` and throw `InvalidEndpointRequestException` (HTTP 400)
+when unconfigured, unauthorized, or invalid. Failure prevented: restarting Workers to tune rules or
+rotate tokens (dropping in-memory windows, bumping epochs, and severing App streams), stale
+admission-gate threshold state after rule reloads, and leaked Micrometer meters for retired rule IDs.
+Owner: `WorkerConfigReloader`, `RuleResolver`, `WorkerDetectionMetrics`, `SlidingWindowDetector`,
+`ZetaWorkerEndpoint`.
 
 **Rule metadata is not bit-packed, and `HE` is not pooled.** A rule set is an
 operator-authored constant (tens of entries), so packing priority, order, match type and strategy
@@ -684,7 +745,7 @@ module is built against (`spring-boot-dependencies` 3.5.x here), and a migration
 step, not a local cleanup. The failure this prevents is a diagnosis-by-null: with the wrong
 annotation a parameterless `GET` looks optional in the source, and Actuator treats it as required at
 runtime, so every no-argument scrape fails with a missing-parameter error and the class still
-compiles. Owner: `HotKeyEndpoint.info`.
+compiles. Owner: `ZetaWorkerEndpoint.info`.
 
 **Window inflation always migrates the inline count.** `inflate` writes the frozen single-slice
 count into its tagged ring slot whether or not the window has already advanced past that slice. The
@@ -699,6 +760,15 @@ receiving traffic, which is the one input a COOL decision must not get wrong. Ow
 fresh window that was never published is passed to both `putIfAbsent` and `replace`, and a HOT
 snapshot chunk buffer is cleared and reused after `HotSnapshot` copies its entries, so neither path
 allocates per retry or per chunk.
+
+**Measured layout (`SlidingWindowDetector.KeyWindow`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding                             |
+| ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | ------------------------------------------------- |
+| `-XX:+UseCompressedOops` (ref 4 B) |                32 |         12 |                 0 |                0 | `slices@12(4), lastSlice@16(8), singleSlot@24(8)` |
+| `-XX:-UseCompressedOops` (ref 8 B) |                40 |         12 |      4 (`12..16`) |                0 | `lastSlice@16(8), singleSlot@24(8), slices@32(8)` |
+
+Compressed oops packs `slices` into the 4 B header hole (32 B, zero waste); uncompressed oops leaves a 4 B internal gap at `12..16` and puts `slices` at `32` (40 B).
 
 ## Worker cooling
 
@@ -731,6 +801,15 @@ value-based `CoolCheck` (32 B) and its queue reference slot (4–8 B) disappear,
 footprint drops by roughly 30 B and a re-arm allocates nothing. One entry holds at most one scheduled check — a re-arm moves the node, a cool-down unlinks
 it — so the queue's cap, depth counter, rejection metric and stale-check amplification all disappear
 with it. Owner: `HE`, `TimerWheel`.
+
+**Measured layout (`HE`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
+
+| Mode                               | Instance Size (B) | Header (B) | Internal Gaps (B) | External Gap (B) | Key Offsets / Padding                                                                                                                                |
+| ---------------------------------- | ----------------: | ---------: | ----------------: | ---------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-XX:+UseCompressedOops` (ref 4 B) |                64 |         12 |                 0 |                0 | `wheelState@12(4), promotedAt@16(8), version@24(8), nextCheckAt@32(8), belowSince@40(8), binding@48(4), key@52(4), wheelPrev@56(4), wheelNext@60(4)` |
+| `-XX:-UseCompressedOops` (ref 8 B) |                80 |         12 |                 0 |                0 | `wheelState@12(4), promotedAt@16(8), version@24(8), nextCheckAt@32(8), belowSince@40(8), binding@48(8), key@56(8), wheelPrev@64(8), wheelNext@72(8)` |
+
+`HE` has zero internal or external waste in both modes: `wheelState` fills the 4 B header hole, and the four references widen cleanly from 16 B (`48..64`, one exact 64 B cache line) to 32 B (`48..80`).
 
 **The wheel state is written under the wheel lock, except the registry's hand-off.** `schedule`,
 `reschedule` and `deschedule` move the node and set its state under the wheel lock; `advance`
@@ -765,7 +844,7 @@ re-arm is deferred (the owner re-evaluates it and links the fresh deadline), and
 cool-down is discarded by the map identity check. Owner: `HotKeyRegistry`, `TimerWheel`.
 
 **The wheels are striped by key, one advancing thread each.** A wheel's links and clock are
-single-owner by construction, so `detection.cooling.threads` sizes a striped set of independent
+single-owner by construction, so `CoolingWheels(count)` sizes a striped set of independent
 wheels rather than a pool of pollers: a key is assigned by its hash, and different wheels advance
 in parallel with no shared queue. Each wheel also owns its wakeup semaphore, released when a
 schedule lands earlier than the thread's current sleep. The wait drains the permits under the wheel
@@ -866,16 +945,22 @@ the forward chain once, re-linking each node directly: no
 scratch list, no `transfer`, and no per-node `unlink` whose four pointer writes would be overwritten
 by the re-link immediately afterwards. Owner: `TimerWheel`, `CoolingScheduler`.
 
-**The startup projection warns at 200,000 cool-down checks per second per wheel.** A wheel insert and fire is O(1) and allocation-free; the per-check cost is the registry evaluation plus the wheel link. At 200k checks/s one wheel still spends only a few percent of a core, so crossing the projection means the deployment is an order of magnitude beyond the design point, not that the wheel is full. `DetectionSettings.warn` divides `max-active-hot-keys` by the LOW_QPS check interval to project checks/s and compares it with `200_000 × coolingThreads`; the warning names `detection.cooling.threads` as the remedy. Without the warning, a configuration that projects millions of checks/s silently saturates the wheel owners' cores, delays cool-downs, and lets hot keys outlive their window until the App's hard TTL. Owner: `DetectionSettings.warn`.
+**The startup projection warns at 200,000 cool-down checks per second per wheel.** A wheel insert and fire is O(1) and allocation-free; the per-check cost is the registry evaluation plus the wheel link. At 200k checks/s one wheel still spends only a few percent of a core, so crossing the projection means the deployment is an order of magnitude beyond the design point, not that the wheel is full. `DetectionSettings.warn` divides `max-hot-keys` by the LOW_QPS check interval to project checks/s and compares it with `200_000 × coolingThreads`; the warning names the cooling wheel thread count as the remedy. Without the warning, a configuration that projects millions of checks/s silently saturates the wheel owners' cores, delays cool-downs, and lets hot keys outlive their window until the App's hard TTL. Owner: `DetectionSettings.warn`.
 
 **A due check fires on its millisecond, and the removed machinery is the reason to use the wheel.**
-A scratch benchmark (JDK 26, Epsilon GC, 10k/100k hot keys re-armed every second, 1 ms simulated
-clock; the production `TimerWheel` linked against the worker classes) measured ~50 ns per
-fire+re-arm with no allocation, versus ~150 ns and 40 B for the `DelayQueue<CoolCheck>` and
-~137 ns for an intrusive indexed heap at 10k keys. At the default 10k checks/s all three are below
-0.2 % of one core, so the choice is not the constant factor: the wheel deletes the check value, the
-queue heap, the admission cap and the stale-check path, and its cost does not grow with the seat
-count. Owner: `TimerWheel`.
+Setup: scratch benchmark on JDK 26 with Epsilon GC, 10k / 100k hot keys re-armed every second,
+1 ms simulated clock, comparing the production `TimerWheel` linked against worker classes against
+`DelayQueue<CoolCheck>` and an intrusive indexed heap.
+
+| Structure               | Reported Cost (fire+re-arm) | Allocation / Op | Notes                                     |
+| ----------------------- | --------------------------: | --------------: | ----------------------------------------- |
+| `TimerWheel` (shipped)  |                      ~50 ns |             0 B | No check object, heap, cap, or stale path |
+| `DelayQueue<CoolCheck>` |                     ~150 ns |            40 B | Allocates wrapper node per schedule       |
+| Intrusive indexed heap  |       ~137 ns (at 10k keys) |               — | Cost grows with seat count                |
+
+At the default 10k checks/s all three are below 0.2 % of one core, so the choice is not the constant
+factor: the wheel deletes the check value, the queue heap, the admission cap and the stale-check
+path, and its cost does not grow with the seat count. Owner: `TimerWheel`.
 
 **A stop is recorded even when no thread was started.** `CoolingScheduler.shutdown()` used to return
 early on an empty thread list — the state `@PreDestroy` sees when a context fails while
@@ -938,6 +1023,17 @@ every connect while logging one WARN per hot key. The failure this closes is a r
 lost frame: a snapshot over `max-inbound-message-bytes` is answered with `RESOURCE_EXHAUSTED`, which
 resets the whole stream pair, and the reconnect produces the same oversize snapshot — every
 heartbeat, decision and sync frame on that link stops with it. Owner: `HotSnapshotPublisher`.
+
+**One reconnect burst shares one snapshot walk and one chunk encoding.** `HotSnapshotPublisher`
+exposes `publishAll(List<FrameSender>)` (single-target `publish` delegates to it).
+`DecisionDispatcher` drains snapshot targets in batches of at most `SNAPSHOT_BATCH_LIMIT = 64` and
+invokes the batch publisher once per round. `publishAll` walks `HotKeyRegistry` once, resolves each
+published HOT version once, encodes the `HotSnapshot` chunks once, and offers those same immutable
+`WireFrame` instances to every session in the batch. Previously N reconnecting sessions each
+walked the registry and encoded the full hot set independently, multiplying CPU and garbage by N
+during a rolling restart or network flap. A session that refuses a chunk aborts only its own
+sequence and logs one warning; the remaining targets still receive the complete sequence. Owner:
+`HotSnapshotPublisher.publishAll`, `DecisionDispatcher`, `WorkerAutoConfiguration`.
 
 **A snapshot publishes only decisions that reached the wire.** A lease carries no expiry, so an entry
 the funnel has not accepted yet — the HOT is still queued, or the lane was full and `abort` removed the
@@ -1133,7 +1229,7 @@ then reads `queued.get(head.key)` to confirm the newest pending decision is stil
 **A decision no session accepted is counted, not called sent — and it still spends the budget.** The
 Worker's frame channel returns the number of sessions that accepted the frame.
 `WorkerBroadcaster.emit` turns a zero count into `Delivery.UNDELIVERED`, increments
-`zeta.worker.decisions.undelivered{type=hot|cool}` and leaves the accepted record unconfirmed. The
+`zeta.worker.decisions{kind=hot|cool,outcome=undelivered}` and leaves the accepted record unconfirmed. The
 distinction is the difference between "the Worker decided" and "the cluster was told": folding both
 into `decisions.hot`/`decisions.cool` made a Worker with no connected App look healthy while every
 HOT was rolled back and re-promoted on the next report. An undelivered HOT returns its seat — the
@@ -1366,7 +1462,7 @@ monotonic instant: the previous 30-bit field wrapped every 12.4 days, and a real
 other deadline in the Worker. The ledger is two insertion-ordered tiers: a record whose last wire
 state is HOT lives in the `hot` tier and has no time bound, because `COOL_FOR_LOW_QPS` can keep a busy
 seat indefinitely and `COOL_FOR_EXPIRE` is configurable in minutes; a COOL-state, unconfirmed or
-retention-limited record lives in the `cool` tier and expires after `2 * max-decision-age-ms`, which
+retention-limited record lives in the `cool` tier and expires after `2 * maxDecisionAge`, which
 is strictly longer than the residency of any decision that can still be compared against it. Because
 the drain thread's samples are non-decreasing and every write re-inserts at the tail, the `cool` tier
 is ordered by `updatedAtMs`, so expiry is a head walk that stops at the first live record. The tier
@@ -1381,7 +1477,7 @@ rate. A synthetic 50,000-step randomized `get`/`put` run (single thread, `maxEnt
 100 ms, negative monotonic start) exercised the head walk 50,000 times before and 890 times after —
 a shape check, not a throughput measurement. The tier move probes `hot` first and only then `cool`,
 because a key lives in exactly one tier, so a HOT update pays one hash probe instead of two. The cap —
-`max(65_536, 4 × (max-active-hot-keys + hot-queue-capacity + cool-queue-capacity))`, 120 000 at the
+`max(65_536, 4 × (max-hot-keys + hot-queue-capacity + cool-queue-capacity))`, 120 000 at the
 defaults — is the backstop for a COOL dropped at queue saturation, which never reaches the funnel and
 so never updates the record. Owner: `WorkerBroadcaster.AcceptedStore`, `DecisionDispatcher.submit`.
 
@@ -1403,7 +1499,7 @@ the default order of magnitude: 100 silent HOT records all keep their watermark 
 records flow through a 1 000-entry ledger. Owner: `WorkerBroadcaster.AcceptedStore`.
 
 **The failure this closes (wasted replay after a long hot episode).** An accepted record used to be
-retained for a flat `2 * max-decision-age-ms` whatever its wire state. A key could stay hot for 65 s;
+retained for a flat `2 * maxDecisionAge` whatever its wire state. A key could stay hot for 65 s;
 its record expired; a stale HOT or an old COOL then found an empty record and was re-sent. The App's
 version guard makes the replay harmless, and a COOL with no record is sent as the correction, so an
 expired hot record costs a redundant send, not a stuck key; the `hot` tier keeps the watermark for the
@@ -1449,14 +1545,14 @@ outcome, so `submit` cannot report success for an item the shutdown drain silent
 failure handling covers transport errors, but a runtime failure from a future collaborator or a poisoned
 decision would otherwise escape the loop while `running` stayed true: submissions would keep filling
 the queues, every HOT would be aborted on refusal and every COOL lost. The round is caught and logged
-with its stack, the in-flight decision is charged to `zeta.worker.decisions.dropped` for its type,
+with its stack, the in-flight decision is charged to `zeta.worker.decisions{kind=...,outcome=dropped}`,
 the HOT returns its seat, and the loop retries after the send-failure backoff. An exception after the
 funnel returned an outcome does not count a second outcome or roll back a delivered promotion. Owner:
 `DecisionDispatcher`.
 
 **A suppressed or expired decision costs no send budget.** The drain consumes a token, and a burst
 slot, only when the funnel attempts a fan-out (`SENT` or `UNDELIVERED`). A decision elided by the
-100 ms debounce, dropped as superseded, or expired by `max-decision-age-ms` never touches the wire;
+100 ms debounce, dropped as superseded, or expired by the decision-age ceiling never touches the wire;
 charging it against `max-hot-broadcasts-per-second` / `max-cool-broadcasts-per-second` or against
 the per-round burst made a queue of stale versions starve the decisions that would actually be
 delivered. An expired queue head is removed before the token gate, so a starved bucket cannot delay
@@ -1482,10 +1578,10 @@ the submission semaphore, not `Thread.sleep`: the wake mask is zero during a bac
 can consume the permit and shutdown's release ends the wait at once. A sleep would run out the full
 interval and then drive one more round that is certain to fail again. Shutdown covers the decision
 lanes only: a snapshot still queued when it begins describes a session that is about to close, so
-`drainRound` skips the publication and `drainRemaining` clears the queue — publishing it would render a
+`drainLoop` skips the publication and `drainRemaining` clears the queue — publishing it would render a
 whole hot set, in 48 KiB chunks, into a peer that is already going away, and it once kept the drain
 busy until the join timeout while real decisions waited behind it. Owner:
-`DecisionDispatcher.drainRound`, `DecisionDispatcher.backoff`, `DecisionDispatcher.drainRemaining`.
+`DecisionDispatcher.drainLoop`, `DecisionDispatcher.backoff`, `DecisionDispatcher.drainRemaining`.
 
 **The wait bound uses saturating arithmetic.** An expiry of `Long.MAX_VALUE` (the unbounded sentinel)
 minus a negative monotonic sample overflows to a negative remainder; clamping that with
@@ -1535,8 +1631,8 @@ thread. A COOL has no re-send either, and dropping it would leave the key's `Hea
 indefinitely (until reconnect snapshot, lease eviction, or Worker restart), so the App applies it
 inline (`WorkerListener.onDispatchRejected` applies it via `HeatDirectory.revoke` — the same
 in-memory compute the dispatched path uses; hooks are skipped so the consumer thread never waits on
-user code). Rejections are counted (`zeta.worker.decision.cool.rejected.total`,
-`/actuator/hotkey` → `coolDispatchRejections`): a saturation signal, not data loss.
+user code). Rejections are counted (`zeta.decision.cool.rejected`,
+`/actuator/zeta` → `coolDispatchRejections`): a saturation signal, not data loss.
 
 **The Worker's senders encode their own frames.** `WorkerBroadcaster` and `WorkerHeartbeatProducer`
 hold a `FrameSender` and encode the bytes themselves; the `DecisionSink` / `MembershipSink`

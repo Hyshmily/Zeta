@@ -1,0 +1,25 @@
+# Binary fuzz corpus and wire-format golden fixtures
+common/src/fuzz/resources/**
+common/src/test/resources/**/*.hex
+
+# Python stdlib harnesses
+scripts/**
+
+# Build, coverage, and verification outputs
+target/**
+**/target/**
+testing/coverage-report/target/**
+results/**
+jcstress-results-*.bin.gz
+node_modules/**
+
+# Local IDE, agent, and scratch directories
+.idea/**
+.vscode/**
+.claude/**
+.workbuddy/**
+.history/**
+sandbox/**
+.github/modernize/**
+**/.tmp.driveupload/**
+**/.tmp.drivedownload/**
