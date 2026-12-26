@@ -98,6 +98,8 @@
     <zeta.pit.threads>4</zeta.pit.threads>
     <zeta.pit.mutationThreshold>78</zeta.pit.mutationThreshold>
     <maven.deploy.skip>${zeta.publish.skip}</maven.deploy.skip>
+    <gpg.skip>${zeta.publish.skip}</gpg.skip>
+    <skipPublishing>${zeta.publish.skip}</skipPublishing>
     <!--
       JUnit tags excluded from Surefire and Failsafe runs:
       `grpc-loopback` = real-socket gRPC loopback tests (`-Pgrpc-loopback`),
@@ -419,6 +421,7 @@
           <artifactId>flatten-maven-plugin</artifactId>
           <version>${flatten.version}</version>
           <configuration>
+            <skip>${zeta.publish.skip}</skip>
             <flattenMode>oss</flattenMode>
             <outputDirectory>${project.build.directory}</outputDirectory>
             <flattenedPomFilename>.flattened-pom.xml</flattenedPomFilename>
@@ -766,7 +769,9 @@
         </repository>
       </distributionManagement>
     </profile>
-    <!-- Maven Central releases pass `-P release -pl .,common,transport-grpc` to exclude worker/benchmark. -->
+    <!-- Maven Central releases pass `-P release -pl .,common,transport-grpc -am` so zeta-testkit
+         resolves from the reactor; zeta.publish.skip=true excludes it from flattening, sources,
+         Javadoc, GPG signing, and Central publishing. -->
     <profile>
       <id>release</id>
       <properties>

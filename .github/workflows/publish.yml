@@ -231,5 +231,5 @@ jobs:
           CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: >-
-          mvn clean -P release deploy -pl .,common,transport-grpc
+          mvn clean -P release deploy -pl .,common,transport-grpc -am
           -Dmaven.test.skip=true -Djacoco.skip=true --batch-mode --no-transfer-progress

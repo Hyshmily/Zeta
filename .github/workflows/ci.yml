@@ -169,7 +169,7 @@ jobs:
           cache: maven
       - name: Package published modules and verify release artifacts
         run: >-
-          mvn clean -P release -pl .,common,transport-grpc -Dmaven.test.skip=true -Djacoco.skip=true
+          mvn clean -P release -pl .,common,transport-grpc -am -Dmaven.test.skip=true -Djacoco.skip=true
           -Dgpg.skip=true package --no-transfer-progress && python3 scripts/verify_release.py
 
   finish:

@@ -474,9 +474,22 @@ class RepoContractsTest(unittest.TestCase):
             "REF_NAME: ${{ github.ref_name }}",
             "POM_VERSION",
             "-P artifacts,github-packages",
+            "-P release deploy -pl .,common,transport-grpc -am",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, publish_text)
+
+        ci_text = read(".github/workflows/ci.yml")
+        self.assertIn("-P release -pl .,common,transport-grpc -am", ci_text)
+
+        root_text = read("pom.xml")
+        for fragment in (
+            "<gpg.skip>${zeta.publish.skip}</gpg.skip>",
+            "<skipPublishing>${zeta.publish.skip}</skipPublishing>",
+            "<skip>${zeta.publish.skip}</skip>",
+        ):
+            with self.subTest(pom_fragment=fragment):
+                self.assertIn(fragment, root_text)
 
         self.assertNotIn('worker/.env', publish_text)
         self.assertNotIn('${PKDIR}/lib/', publish_text)
