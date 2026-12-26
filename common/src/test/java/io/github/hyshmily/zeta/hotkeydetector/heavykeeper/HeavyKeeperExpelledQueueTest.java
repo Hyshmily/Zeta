@@ -17,70 +17,68 @@ package io.github.hyshmily.zeta.hotkeydetector.heavykeeper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.lang.reflect.Field;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
-/**
- * Tests the {@code expelledQueue} offer-failure accounting: a full expelled
- * queue silently drops the item (the admission path never blocks on a slow
- * consumer), and BOTH offer sites — admission eviction in
- * {@code admitOrEvict} and the decay drop in {@code decayMembership} — feed
- * the same {@code expelledLogCounter} whose value rate-limits the WARN (one
- * per {@code EXPELLED_LOG_INTERVAL} failures). Before the accounting fix,
- * {@code decayMembership} ignored the offer result, so decay drops were
- * lost with no trace.
- */
+/** Tests expelled-queue overflow drops and warning emission on decay and admission eviction. */
+@ZetaContractTest
 class HeavyKeeperExpelledQueueTest {
 
-  /** Reflection seam (same style as CurMeasurementTest): the log-rate counter is private. */
-  private static AtomicLong expelledLogCounter(HeavyKeeper hk) throws Exception {
-    Field f = HeavyKeeper.class.getDeclaredField("expelledLogCounter");
-    f.setAccessible(true);
-    return (AtomicLong) f.get(hk);
+  private static ListAppender<ILoggingEvent> attachAppender(Logger logger) {
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    logger.addAppender(appender);
+    return appender;
   }
 
-  /**
-   * A decay drop into a full queue is accounted (one counter increment per
-   * failed offer) and the member is still removed from the TopK set — the
-   * accounting must not resurrect or wedge the member.
-   */
   @Test
-  void decayDrop_withFullQueue_shouldBeAccountedAndMemberRemoved() throws Exception {
-    HeavyKeeper hk = new HeavyKeeper(2, 1024, 4, 0.9, 1, 1, 3, false);
-    hk.ingestBatch(Map.of("a", 1L, "b", 1L));
-    // Fill the single-slot queue so both decay drops below fail to offer.
-    assertThat(hk.expelled().offer(new Item("dummy", 1L))).isTrue();
-
-    // addDirect(Map) seeds the sketch (decayMembership treats it as the single source
-    // of truth), so the seeded counts expire with the sliding window: roll
-    // every window past the seed (windowCount = 4, one zeroed per fading) and
-    // both members decay-drop, both offers failing into the full queue.
-    for (int i = 0; i < 5; i++) {
-      hk.fading();
+  void decayDropIntoFullQueueLogsWarningAndRemovesMembers() {
+    Logger logger = (Logger) LoggerFactory.getLogger(HeavyKeeper.class);
+    ListAppender<ILoggingEvent> appender = attachAppender(logger);
+    try {
+      HeavyKeeper hk = new HeavyKeeper(2, 1_024, 4, 0.9, 1, 1, 3, false);
+      hk.ingestBatch(Map.of("a", 1L, "b", 1L));
+      assertThat(hk.expelled().offer(new Item("dummy", 1L))).isTrue();
+      for (int i = 0; i < 5; i++) {
+        hk.fading();
+      }
+      assertThat(hk.estimatedSize()).isZero();
+      assertThat(hk.expelled()).containsExactly(new Item("dummy", 1L));
+      assertThat(appender.list).anySatisfy(event -> {
+        assertThat(event.getLevel()).isEqualTo(Level.WARN);
+        assertThat(event.getFormattedMessage()).contains("Failed to offer");
+      });
+    } finally {
+      logger.detachAppender(appender);
     }
-
-    assertThat(hk.estimatedSize()).as("decay-dropped members leave the TopK set").isZero();
-    assertThat(expelledLogCounter(hk).get()).as("one accounted failure per dropped member").isEqualTo(2);
   }
 
-  /**
-   * The admission-eviction site keeps its existing accounting (regression
-   * guard for the shared counter): an eviction into a full queue increments
-   * the same counter once.
-   */
   @Test
-  void admissionEvict_withFullQueue_shouldBeAccounted() throws Exception {
-    HeavyKeeper hk = new HeavyKeeper(1, 1024, 4, 0.9, 1, 1, 3, false);
-    assertThat(hk.addDirect("a", 10).isHotKey()).isTrue();
-    assertThat(hk.expelled().offer(new Item("dummy", 1L))).isTrue();
+  void admissionEvictIntoFullQueueLogsWarningAndReplacesMember() {
+    Logger logger = (Logger) LoggerFactory.getLogger(HeavyKeeper.class);
+    ListAppender<ILoggingEvent> appender = attachAppender(logger);
+    try {
+      HeavyKeeper hk = new HeavyKeeper(1, 1_024, 4, 0.9, 1, 1, 3, false);
+      assertThat(hk.addDirect("a", 10).isHotKey()).isTrue();
+      assertThat(hk.expelled().offer(new Item("dummy", 1L))).isTrue();
 
-    AddResult result = hk.addDirect("b", 20);
-
-    assertThat(result.isHotKey()).isTrue();
-    assertThat(result.expelledKey()).isEqualTo("a");
-    assertThat(hk.list()).extracting(Item::key).containsExactly("b");
-    assertThat(expelledLogCounter(hk).get()).as("eviction offer failure accounted").isEqualTo(1);
+      AddResult result = hk.addDirect("b", 20);
+      assertThat(result.isHotKey()).isTrue();
+      assertThat(result.expelledKey()).isEqualTo("a");
+      assertThat(hk.list()).extracting(Item::key).containsExactly("b");
+      assertThat(hk.expelled()).containsExactly(new Item("dummy", 1L));
+      assertThat(appender.list).anySatisfy(event -> {
+        assertThat(event.getLevel()).isEqualTo(Level.WARN);
+        assertThat(event.getFormattedMessage()).contains("Failed to offer");
+      });
+    } finally {
+      logger.detachAppender(appender);
+    }
   }
 }

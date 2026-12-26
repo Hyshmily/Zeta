@@ -28,11 +28,15 @@ import static org.mockito.Mockito.verify;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import org.junit.jupiter.api.Test;
 
 /** Tag-mode routing: each mode must run exactly its slice of the counting pipeline. */
+@ZetaContractTest
 class AccessCounterRecordTest {
 
   private final HotKeyDetector detector = mock(HotKeyDetector.class);
@@ -79,15 +83,11 @@ class AccessCounterRecordTest {
 
   /** The buffered detection leg reaches the sketch on the next tide, not on the read thread. */
   @Test
-  void readPathNoReportFeedsTheSketchOnTheNextTide() {
+  void readPathNoReportFeedsTheSketchOnTheNextTide(VirtualClock clock) {
     AccessCounter counter = counter();
     counter.record("k", false);
-    try {
-      io.github.hyshmily.zeta.util.TimeSource.setTimeOffsetForTest(0L, 600L);
-      counter.onTide(io.github.hyshmily.zeta.counter.TideSnapshot.empty(50L));
-    } finally {
-      io.github.hyshmily.zeta.util.TimeSource.setTimeOffsetForTest(0L, 0L);
-    }
+    clock.advanceMono(Duration.ofMillis(600L));
+    counter.onTide(io.github.hyshmily.zeta.counter.TideSnapshot.empty(50L));
 
     org.mockito.ArgumentCaptor<String[]> keys = org.mockito.ArgumentCaptor.forClass(String[].class);
     verify(detector).ingest(keys.capture(), org.mockito.ArgumentMatchers.any(long[].class), eq(1));

@@ -17,8 +17,10 @@ package io.github.hyshmily.zeta.endpoint;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
+@ZetaUnitTest
 class KeyRedactorTest {
 
   @Test

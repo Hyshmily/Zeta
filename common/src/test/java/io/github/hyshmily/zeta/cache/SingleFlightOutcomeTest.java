@@ -20,102 +20,134 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCircuitBreakerProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoadStatus;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.testkit.sync.RaceGate;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 
 /**
  * Tests for the explicit {@link LoaderOutcome} load paths: every terminal state of the dedup
  * execution maps to exactly one {@link LoadStatus}.
  */
+@ZetaUnitTest
 class SingleFlightOutcomeTest {
 
-  private static TestSingleFlight directFlight() {
-    return new TestSingleFlight(1000, 10, 5, Runnable::run, disabledRegistry());
+  private static SingleFlight directFlight() {
+    return new SingleFlight(1000, 10, 5000, Runnable::run, Runnable::run, disabledRegistry());
   }
 
-  /** A registry wired the production way, whose every shard is a disabled (force-closed) breaker. */
   private static CircuitBreakerRegistry disabledRegistry() {
-    return registryOf(new CircuitBreaker(new ZetaProperties.CircuitBreaker()));
+    return registryOf(new CircuitBreaker(new ZetaCircuitBreakerProperties()));
   }
 
-  /** Production-shaped wiring (see {@code ZetaAutoConfiguration}): a registry whose every shard is {@code breaker}. */
   private static CircuitBreakerRegistry registryOf(CircuitBreaker breaker) {
     CircuitBreakerRegistry registry = mock(CircuitBreakerRegistry.class);
     when(registry.breakerFor(anyString())).thenReturn(breaker);
     return registry;
   }
 
+  private static <T> LoaderOutcome<T> loadOutcome(SingleFlight sf, String key, Supplier<T> reader) {
+    return sf.load(key, reader, false, value -> {});
+  }
+
+  private static <T> Map<String, LoaderOutcome<T>> loadOutcomes(
+    SingleFlight sf,
+    Iterable<String> keys,
+    Function<String, T> reader
+  ) {
+    Map<String, CompletableFuture<LoaderOutcome<T>>> futures = new LinkedHashMap<>();
+    for (String key : keys) {
+      futures.computeIfAbsent(key, k -> sf.loadAsync(k, () -> reader.apply(k), value -> {}));
+    }
+    Map<String, LoaderOutcome<T>> out = new LinkedHashMap<>();
+    futures.forEach((k, future) -> out.put(k, future.join()));
+    return out;
+  }
+
   @Test
   void loadOutcome_loadedAndSourceEmpty() {
-    TestSingleFlight sf = directFlight();
+    SingleFlight sf = directFlight();
+    try {
+      LoaderOutcome<String> loaded = loadOutcome(sf, "k1", () -> "v");
+      assertThat(loaded.status()).isEqualTo(LoadStatus.LOADED);
+      assertThat(loaded.value()).isEqualTo("v");
 
-    LoaderOutcome<String> loaded = sf.loadOutcome("k1", () -> "v");
-    assertThat(loaded.status()).isEqualTo(LoadStatus.LOADED);
-    assertThat(loaded.value()).isEqualTo("v");
-
-    LoaderOutcome<String> empty = sf.loadOutcome("k2", () -> null);
-    assertThat(empty.status()).isEqualTo(LoadStatus.SOURCE_EMPTY);
-    assertThat(empty.value()).isNull();
+      LoaderOutcome<String> empty = loadOutcome(sf, "k2", () -> null);
+      assertThat(empty.status()).isEqualTo(LoadStatus.SOURCE_EMPTY);
+      assertThat(empty.value()).isNull();
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
   void loadOutcome_readerFailure_isFailedWithCause() {
-    TestSingleFlight sf = directFlight();
-    IllegalStateException boom = new IllegalStateException("boom");
-
-    LoaderOutcome<String> outcome = sf.loadOutcome("k", () -> {
-      throw boom;
-    });
-
-    assertThat(outcome.status()).isEqualTo(LoadStatus.FAILED);
-    assertThat(outcome.cause()).isSameAs(boom);
+    SingleFlight sf = directFlight();
+    try {
+      IllegalStateException boom = new IllegalStateException("boom");
+      LoaderOutcome<String> outcome = loadOutcome(sf, "k", () -> {
+        throw boom;
+      });
+      assertThat(outcome.status()).isEqualTo(LoadStatus.FAILED);
+      assertThat(outcome.cause()).isSameAs(boom);
+    } finally {
+      sf.close();
+    }
   }
 
-  /**
-   * A reader that submits to a saturated pool of its own throws
-   * {@link RejectedExecutionException}; that is a reader failure, not a suppressed
-   * submission by the dedup layer.
-   */
   @Test
   void loadOutcome_readerRejectedExecution_isFailedNotSuppressed() {
-    TestSingleFlight sf = directFlight();
-    RejectedExecutionException rejected = new RejectedExecutionException("reader pool saturated");
-
-    LoaderOutcome<String> outcome = sf.loadOutcome("k", () -> {
-      throw rejected;
-    });
-
-    assertThat(outcome.status()).isEqualTo(LoadStatus.FAILED);
-    assertThat(outcome.cause()).isSameAs(rejected);
+    SingleFlight sf = directFlight();
+    try {
+      RejectedExecutionException rejected = new RejectedExecutionException("reader pool saturated");
+      LoaderOutcome<String> outcome = loadOutcome(sf, "k", () -> {
+        throw rejected;
+      });
+      assertThat(outcome.status()).isEqualTo(LoadStatus.FAILED);
+      assertThat(outcome.cause()).isSameAs(rejected);
+    } finally {
+      sf.close();
+    }
   }
 
-  /** A reader-thrown timeout is a supplier failure, not the dedup layer's own budget timeout. */
   @Test
   void loadOutcome_readerTimeout_isFailedNotSuppressed() {
-    TestSingleFlight sf = directFlight();
-    java.util.concurrent.TimeoutException timeout = new java.util.concurrent.TimeoutException("downstream");
-
-    LoaderOutcome<String> outcome = sf.loadOutcome("k", () -> {
-      throw new java.util.concurrent.CompletionException(timeout);
-    });
-
-    assertThat(outcome.status()).isEqualTo(LoadStatus.FAILED);
-    assertThat(outcome.cause()).isSameAs(timeout);
+    SingleFlight sf = directFlight();
+    try {
+      TimeoutException timeout = new TimeoutException("downstream");
+      LoaderOutcome<String> outcome = loadOutcome(sf, "k", () -> {
+        throw new CompletionException(timeout);
+      });
+      assertThat(outcome.status()).isEqualTo(LoadStatus.FAILED);
+      assertThat(outcome.cause()).isSameAs(timeout);
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
@@ -123,60 +155,63 @@ class SingleFlightOutcomeTest {
     CircuitBreaker openBreaker = mock(CircuitBreaker.class);
     when(openBreaker.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_REJECTED);
     when(openBreaker.isOpen()).thenReturn(true);
-    TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, Runnable::run, registryOf(openBreaker));
-
-    LoaderOutcome<String> outcome = sf.loadOutcome("k", () -> {
-      throw new AssertionError("reader must not run under an open breaker");
-    });
-
-    assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
+    SingleFlight sf = new SingleFlight(1000, 10, 5000, Runnable::run, Runnable::run, registryOf(openBreaker));
+    try {
+      LoaderOutcome<String> outcome = loadOutcome(sf, "k", () -> {
+        throw new AssertionError("reader must not run under an open breaker");
+      });
+      assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
+    } finally {
+      sf.close();
+    }
   }
 
-  /**
-   * A rejection that races the shutdown drain must not be mistaken for a leader:
-   * the created-flight holder is null on both sides. The load settles as a
-   * suppression instead of touching a null flight.
-   */
   @Test
   void loadOutcome_breakerRejectsWhileCloseRuns_doesNotThrow() {
     CircuitBreaker openBreaker = mock(CircuitBreaker.class);
-    AtomicReference<TestSingleFlight> flight = new AtomicReference<>();
+    AtomicReference<SingleFlight> flight = new AtomicReference<>();
     when(openBreaker.tryAcquireStamp()).thenAnswer(inv -> {
       flight.get().close();
       return CircuitBreaker.STAMP_REJECTED;
     });
-    TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, Runnable::run, registryOf(openBreaker));
-    flight.set(sf);
-
-    LoaderOutcome<String> outcome = sf.loadOutcome("k", () -> {
-      throw new AssertionError("reader must not run after close");
-    });
-
-    assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
+    SingleFlight sf = new SingleFlight(1000, 10, 5000, Runnable::run, Runnable::run, registryOf(openBreaker));
+    try {
+      flight.set(sf);
+      LoaderOutcome<String> outcome = loadOutcome(sf, "k", () -> {
+        throw new AssertionError("reader must not run after close");
+      });
+      assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
   void loadIsolated_runsInlineWithoutPublishingAFlight() {
-    TestSingleFlight sf = directFlight();
-
-    LoaderOutcome<String> outcome = sf.loadIsolated("k", () -> "v");
-
-    assertThat(outcome.status()).isEqualTo(LoadStatus.LOADED);
-    assertThat(outcome.value()).isEqualTo("v");
-    assertThat(sf.estimatedInFlightSize()).isZero();
+    SingleFlight sf = directFlight();
+    try {
+      LoaderOutcome<String> outcome = sf.loadIsolated("k", () -> "v");
+      assertThat(outcome.status()).isEqualTo(LoadStatus.LOADED);
+      assertThat(outcome.value()).isEqualTo("v");
+      assertThat(sf.estimatedInFlightSize()).isZero();
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
   void loadIsolated_rejectedProbe_isSuppressedBreakerWithoutRunningReader() {
     CircuitBreaker openBreaker = mock(CircuitBreaker.class);
     when(openBreaker.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_REJECTED);
-    TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, Runnable::run, registryOf(openBreaker));
-
-    LoaderOutcome<String> outcome = sf.loadIsolated("k", () -> {
-      throw new AssertionError("reader must not run under an open breaker");
-    });
-
-    assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
+    SingleFlight sf = new SingleFlight(1000, 10, 5000, Runnable::run, Runnable::run, registryOf(openBreaker));
+    try {
+      LoaderOutcome<String> outcome = sf.loadIsolated("k", () -> {
+        throw new AssertionError("reader must not run under an open breaker");
+      });
+      assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_BREAKER);
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
@@ -184,50 +219,51 @@ class SingleFlightOutcomeTest {
     Executor rejecting = command -> {
       throw new RejectedExecutionException("saturated");
     };
-    TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, rejecting, disabledRegistry());
-
-    LoaderOutcome<String> outcome = sf.loadOutcome("k", () -> "v");
-
-    assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_EXECUTOR);
+    SingleFlight sf = new SingleFlight(1000, 10, 5000, rejecting, Runnable::run, disabledRegistry());
+    try {
+      LoaderOutcome<String> outcome = loadOutcome(sf, "k", () -> "v");
+      assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_EXECUTOR);
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
   void loadOutcome_timeout_isSuppressedTimeout() {
-    Executor async = Executors.newCachedThreadPool();
-    try {
-      TestSingleFlight sf = new TestSingleFlight(1000, 10, 1, async, disabledRegistry());
-
-      LoaderOutcome<String> outcome = sf.loadOutcome("k", () -> {
-        try {
-          Thread.sleep(5_000);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
+    ExecutorService async = Executors.newCachedThreadPool();
+    SingleFlight sf = new SingleFlight(1000, 10, 1000, async, Runnable::run, disabledRegistry());
+    try (RaceGate gate = new RaceGate()) {
+      LoaderOutcome<String> outcome = loadOutcome(sf, "k", () -> {
+        gate.arriveAndWait("slow-reader");
         return "too-late";
       });
 
       assertThat(outcome.status()).isEqualTo(LoadStatus.SUPPRESSED_TIMEOUT);
-      assertThat(sf.loadTimeoutCount()).isEqualTo(1);
+      assertThat(sf.loadTimeoutCount()).isEqualTo(1L);
     } finally {
-      ((ExecutorService) async).shutdownNow();
+      sf.close();
+      async.shutdownNow();
     }
   }
 
   @Test
   void loadOutcome_batch_reportsPerKeyWithoutThrowing() {
-    TestSingleFlight sf = directFlight();
+    SingleFlight sf = directFlight();
+    try {
+      Map<String, LoaderOutcome<String>> outcomes = loadOutcomes(sf, List.of("a", "b", "c"), key -> {
+        if (key.equals("b")) {
+          throw new IllegalStateException("boom");
+        }
+        return key.equals("a") ? "v" : null;
+      });
 
-    Map<String, LoaderOutcome<String>> outcomes = sf.loadOutcome(List.of("a", "b", "c"), key -> {
-      if (key.equals("b")) {
-        throw new IllegalStateException("boom");
-      }
-      return key.equals("a") ? "v" : null;
-    });
-
-    assertThat(outcomes.get("a").status()).isEqualTo(LoadStatus.LOADED);
-    assertThat(outcomes.get("b").status()).isEqualTo(LoadStatus.FAILED);
-    assertThat(outcomes.get("b").cause()).isInstanceOf(IllegalStateException.class);
-    assertThat(outcomes.get("c").status()).isEqualTo(LoadStatus.SOURCE_EMPTY);
+      assertThat(outcomes.get("a").status()).isEqualTo(LoadStatus.LOADED);
+      assertThat(outcomes.get("b").status()).isEqualTo(LoadStatus.FAILED);
+      assertThat(outcomes.get("b").cause()).isInstanceOf(IllegalStateException.class);
+      assertThat(outcomes.get("c").status()).isEqualTo(LoadStatus.SOURCE_EMPTY);
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
@@ -235,26 +271,31 @@ class SingleFlightOutcomeTest {
     CircuitBreaker openBreaker = mock(CircuitBreaker.class);
     when(openBreaker.tryAcquireStamp()).thenReturn(CircuitBreaker.STAMP_REJECTED);
     when(openBreaker.isOpen()).thenReturn(true);
-    TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, Runnable::run, registryOf(openBreaker));
-
-    Map<String, LoaderOutcome<String>> outcomes = sf.loadOutcome(List.of("a", "b"), k -> "v");
-
-    assertThat(outcomes.values()).allMatch(o -> o.status() == LoadStatus.SUPPRESSED_BREAKER);
+    SingleFlight sf = new SingleFlight(1000, 10, 5000, Runnable::run, Runnable::run, registryOf(openBreaker));
+    try {
+      Map<String, LoaderOutcome<String>> outcomes = loadOutcomes(sf, List.of("a", "b"), k -> "v");
+      assertThat(outcomes.values()).allMatch(o -> o.status() == LoadStatus.SUPPRESSED_BREAKER);
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
   void loadOutcome_batchFailure_carriesFirstFailedCause() {
-    TestSingleFlight sf = directFlight();
-
-    Map<String, LoaderOutcome<String>> outcomes = sf.loadOutcome(List.of("a", "b"), k -> {
-      if (k.equals("a")) {
-        throw new IllegalStateException("boom");
-      }
-      return "v";
-    });
-    assertThat(outcomes.get("a").status()).isEqualTo(LoadStatus.FAILED);
-    assertThat(outcomes.get("a").cause()).hasMessage("boom");
-    assertThat(outcomes.get("b").status()).isEqualTo(LoadStatus.LOADED);
+    SingleFlight sf = directFlight();
+    try {
+      Map<String, LoaderOutcome<String>> outcomes = loadOutcomes(sf, List.of("a", "b"), k -> {
+        if (k.equals("a")) {
+          throw new IllegalStateException("boom");
+        }
+        return "v";
+      });
+      assertThat(outcomes.get("a").status()).isEqualTo(LoadStatus.FAILED);
+      assertThat(outcomes.get("a").cause()).hasMessage("boom");
+      assertThat(outcomes.get("b").status()).isEqualTo(LoadStatus.LOADED);
+    } finally {
+      sf.close();
+    }
   }
 
   @Test
@@ -270,38 +311,34 @@ class SingleFlightOutcomeTest {
     );
     assertThat(LoadStatus.SUPPRESSED_BREAKER.isSuppressed()).isTrue();
     assertThat(LoadStatus.FAILED.isSuppressed()).isFalse();
-    assertThat(suppressedWithCause().status()).isEqualTo(LoadStatus.SUPPRESSED_TIMEOUT);
+    assertThat(LoaderOutcome.suppressed(LoadStatus.SUPPRESSED_TIMEOUT).status()).isEqualTo(
+      LoadStatus.SUPPRESSED_TIMEOUT
+    );
   }
 
-  /**
-   * Duplicate keys in one batch elect exactly once: the reader runs a single
-   * time for the duplicated key, one stamped breaker admission is consumed and
-   * settled, and the key produces a single outcome entry.
-   */
   @Test
   void loadOutcome_duplicateKeys_electExactlyOnce() {
     CircuitBreaker breaker = mock(CircuitBreaker.class);
     when(breaker.tryAcquireStamp()).thenReturn(1L);
-    TestSingleFlight sf = new TestSingleFlight(1000, 10, 5, Runnable::run, registryOf(breaker));
+    SingleFlight sf = new SingleFlight(1000, 10, 5000, Runnable::run, Runnable::run, registryOf(breaker));
+    try {
+      AtomicInteger readerCalls = new AtomicInteger();
+      Map<String, LoaderOutcome<String>> outcomes = loadOutcomes(
+        sf,
+        List.of("dup", "dup", "dup"),
+        k -> "v" + readerCalls.incrementAndGet()
+      );
 
-    AtomicInteger readerCalls = new AtomicInteger();
-    Map<String, LoaderOutcome<String>> outcomes = sf.loadOutcome(
-      List.of("dup", "dup", "dup"),
-      k -> "v" + readerCalls.incrementAndGet()
-    );
-
-    assertThat(outcomes).containsOnlyKeys("dup");
-    assertThat(outcomes.get("dup").status()).isEqualTo(LoadStatus.LOADED);
-    assertThat(outcomes.get("dup").value()).isEqualTo("v1");
-    assertThat(readerCalls.get()).isEqualTo(1);
-    verify(breaker, times(1)).tryAcquireStamp();
-    // The single consumed admission was settled exactly once (leader-only).
-    verify(breaker, times(1)).onSuccess(1L);
-    verify(breaker, never()).onFailure(any(Throwable.class), anyLong());
-    verify(breaker, never()).onAbandoned(anyLong());
-  }
-
-  private static LoaderOutcome<String> suppressedWithCause() {
-    return LoaderOutcome.suppressed(LoadStatus.SUPPRESSED_TIMEOUT);
+      assertThat(outcomes).containsOnlyKeys("dup");
+      assertThat(outcomes.get("dup").status()).isEqualTo(LoadStatus.LOADED);
+      assertThat(outcomes.get("dup").value()).isEqualTo("v1");
+      assertThat(readerCalls).hasValue(1);
+      verify(breaker, times(1)).tryAcquireStamp();
+      verify(breaker, times(1)).onSuccess(1L);
+      verify(breaker, never()).onFailure(any(Throwable.class), anyLong());
+      verify(breaker, never()).onAbandoned(anyLong());
+    } finally {
+      sf.close();
+    }
   }
 }

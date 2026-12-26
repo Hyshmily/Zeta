@@ -18,371 +18,226 @@ package io.github.hyshmily.zeta.worker.config;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
+import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import java.time.Duration;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
-/**
- * Startup validation: every rule that can be checked without traffic fails the context, with all
- * problems reported together.
- */
+/** Unit tests for flattened {@link DetectionSettings} validation, cooling inference, and match grammar. */
+@ZetaUnitTest
 class DetectionSettingsTest {
 
-  private static WorkerProperties.Cool lowQps(int coolQps, Duration lowQpsFor) {
-    WorkerProperties.Cool cool = new WorkerProperties.Cool();
-    cool.setStrategy(CoolStrategy.COOL_FOR_LOW_QPS);
-    cool.setCoolQps(coolQps);
-    cool.setLowQpsFor(lowQpsFor);
-    return cool;
-  }
+  @Test
+  void defaultPropertiesResolveLowQpsDefaultsAndInternalConstants() {
+    WorkerProperties props = new WorkerProperties();
+    DetectionSettings settings = DetectionSettings.of(props);
 
-  private static WorkerProperties base(int hotQps, int coolQps) {
-    WorkerProperties properties = new WorkerProperties();
-    WorkerProperties.Detection detection = properties.getDetection();
-    detection.setEnabled(true);
-    detection.getDefaults().setHotQps(hotQps);
-    detection.getDefaults().setCool(lowQps(coolQps, Duration.ofSeconds(1)));
-    return properties;
-  }
+    assertThat(settings.enabled()).isTrue();
+    assertThat(settings.window().alignedSlices()).isEqualTo(DetectionSettings.INTERNAL_SLICES);
+    assertThat(settings.retentionMs()).isEqualTo(15_000L);
+    assertThat(settings.sweepIntervalMs()).isEqualTo(15_000L);
+    assertThat(settings.maxHotKeys()).isEqualTo(10_000);
+    assertThat(settings.maxHotBroadcastsPerSecond()).isEqualTo(5_000);
+    assertThat(settings.maxCoolBroadcastsPerSecond()).isEqualTo(5_000);
+    assertThat(settings.maxTrackedKeys()).isBetween(10_000L, 1_000_000L);
+    assertThat(settings.coolingThreads()).isBetween(2, 8);
+    assertThat(Integer.bitCount(settings.coolingThreads())).isEqualTo(1);
 
-  /** One complete PREFIX rule on {@code key}, added to the detection block of {@code properties}. */
-  private static void addPrefixRule(WorkerProperties properties, String id, String key) {
-    WorkerProperties.Rule rule = new WorkerProperties.Rule();
-    rule.setId(id);
-    WorkerProperties.Match match = new WorkerProperties.Match();
-    match.setType(MatchType.PREFIX);
-    match.setKey(key);
-    rule.setMatch(match);
-    rule.setHotQps(10);
-    rule.setCool(lowQps(5, Duration.ofSeconds(1)));
-    properties.getDetection().getRules().add(rule);
+    HotKeyRule defaultRule = settings.ruleSet().defaultRule();
+    assertThat(defaultRule.isExpire()).isFalse();
+    assertThat(defaultRule.hotCount()).isEqualTo(settings.window().toWindowCount(1_000));
+    assertThat(defaultRule.coolCount()).isEqualTo(settings.window().toWindowCount(100));
+    assertThat(defaultRule.lowQpsForMs()).isEqualTo(30_000L);
+    assertThat(defaultRule.checkIntervalMs()).isEqualTo(settings.window().windowMs());
   }
 
   @Test
-  void convertsQpsAgainstTheEffectiveWindow() {
-    // 1s / 16 => 62ms slices, a 992ms effective window.
-    DetectionSettings settings = DetectionSettings.of(base(100, 50));
-
-    assertThat(settings.window().windowMs()).isEqualTo(992L);
-    assertThat(settings.ruleSet().defaultRule().hotCount()).as("ceil(100 * 992 / 1000)").isEqualTo(100L);
-    assertThat(settings.ruleSet().defaultRule().coolCount()).as("ceil(50 * 992 / 1000)").isEqualTo(50L);
-    assertThat(settings.ruleSet().defaultRule().matches("any:key"))
-      .as("the default rule is match-all even when called directly")
-      .isTrue();
+  void maxTrackedKeysSupportsAutoExplicitAndUnlimitedModes() {
+    WindowGeometry geometry = WindowGeometry.of(1_000L, 16);
+    assertThat(DetectionSettings.resolveMaxTrackedKeys(-1, geometry)).isZero();
+    assertThat(DetectionSettings.resolveMaxTrackedKeys(42_000, geometry)).isEqualTo(42_000L);
+    assertThat(DetectionSettings.resolveMaxTrackedKeys(0, geometry)).isBetween(10_000L, 1_000_000L);
   }
 
-  /**
-   * The default rule's id keys its binding. A configured rule that reuses it would overwrite that
-   * binding, so unmatched keys would be judged against the configured rule's threshold and policy.
-   */
   @Test
-  void rejectsAConfiguredRuleThatReusesTheDefaultRuleId() {
-    WorkerProperties properties = base(100, 50);
-    WorkerProperties.Rule rule = new WorkerProperties.Rule();
-    rule.setId("defaults");
-    WorkerProperties.Match match = new WorkerProperties.Match();
-    match.setType(MatchType.PREFIX);
-    match.setKey("user:");
-    rule.setMatch(match);
-    rule.setHotQps(10);
-    rule.setCool(lowQps(5, Duration.ofSeconds(1)));
-    properties.getDetection().getRules().add(rule);
+  void parsesUnifiedMatchGrammarAndInfersCoolingModes() {
+    WorkerProperties props = new WorkerProperties();
+    props.getDefaults().setCoolAfter(Duration.ofSeconds(10));
 
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
+    WorkerProperties.RuleSpec regex = new WorkerProperties.RuleSpec();
+    regex.setId("r-regex");
+    regex.setMatch("regex:^sku:[0-9]+$");
+    regex.setHotQps(200);
+
+    WorkerProperties.RuleSpec prefix = new WorkerProperties.RuleSpec();
+    prefix.setId("r-prefix");
+    prefix.setMatch("user:*");
+    prefix.setHotQps(300);
+    prefix.setCoolQps(50);
+    prefix.setCoolFor(Duration.ofSeconds(5));
+
+    WorkerProperties.RuleSpec exact = new WorkerProperties.RuleSpec();
+    exact.setId("r-exact");
+    exact.setMatch("literal:a*b");
+    exact.setHotQps(100);
+    exact.setCoolAfter(Duration.ofSeconds(20));
+
+    props.getRules().add(regex);
+    props.getRules().add(prefix);
+    props.getRules().add(exact);
+
+    DetectionSettings settings = DetectionSettings.of(props);
+    assertThat(settings.ruleSet().defaultRule().isExpire()).isTrue();
+    assertThat(settings.ruleSet().defaultRule().checkIntervalMs()).isEqualTo(10_000L);
+
+    HotKeyRule foundRegex = byId(settings, "r-regex");
+    assertThat(foundRegex.type()).isEqualTo(MatchType.REGEX);
+    assertThat(foundRegex.pattern()).isEqualTo("^sku:[0-9]+$");
+    assertThat(foundRegex.isExpire()).isFalse();
+    assertThat(foundRegex.coolCount()).isEqualTo(settings.window().toWindowCount(20));
+    assertThat(foundRegex.lowQpsForMs()).isEqualTo(30_000L);
+
+    HotKeyRule foundPrefix = byId(settings, "r-prefix");
+    assertThat(foundPrefix.type()).isEqualTo(MatchType.PREFIX);
+    assertThat(foundPrefix.pattern()).isEqualTo("user:");
+    assertThat(foundPrefix.coolCount()).isEqualTo(settings.window().toWindowCount(50));
+    assertThat(foundPrefix.lowQpsForMs()).isEqualTo(5_000L);
+
+    HotKeyRule foundExact = byId(settings, "r-exact");
+    assertThat(foundExact.type()).isEqualTo(MatchType.EXACT);
+    assertThat(foundExact.pattern()).isEqualTo("literal:a*b");
+    assertThat(foundExact.isExpire()).isTrue();
+    assertThat(foundExact.checkIntervalMs()).isEqualTo(20_000L);
+  }
+
+  @Test
+  void rejectsMixedCoolingFieldsMissingHotQpsAndShortWindow() {
+    WorkerProperties mixed = new WorkerProperties();
+    mixed.getDefaults().setCoolAfter(Duration.ofSeconds(5));
+    mixed.getDefaults().setCoolQps(10);
+    assertThatThrownBy(() -> DetectionSettings.of(mixed))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("id 'defaults' is duplicated");
+      .hasMessageContaining("cannot combine cool-after");
+
+    WorkerProperties missingHot = new WorkerProperties();
+    WorkerProperties.RuleSpec badRule = new WorkerProperties.RuleSpec();
+    badRule.setId("no-hot");
+    badRule.setMatch("item:*");
+    missingHot.getRules().add(badRule);
+    assertThatThrownBy(() -> DetectionSettings.of(missingHot))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("hot-qps is required");
+
+    WorkerProperties shortWindow = new WorkerProperties();
+    shortWindow.setWindow(Duration.ofMillis(50));
+    assertThatThrownBy(() -> DetectionSettings.of(shortWindow))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining(">= 100ms");
+
+    WorkerProperties bareWildcard = new WorkerProperties();
+    WorkerProperties.RuleSpec star = new WorkerProperties.RuleSpec();
+    star.setId("star");
+    star.setMatch("*");
+    star.setHotQps(100);
+    bareWildcard.getRules().add(star);
+    assertThatThrownBy(() -> DetectionSettings.of(bareWildcard))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("blank prefix");
   }
 
   @Test
-  void rejectsACollapsedHysteresisBand() {
-    WorkerProperties properties = new WorkerProperties();
-    properties.getDetection().getWindow().setDuration(Duration.ofMillis(100));
-    properties.getDetection().getWindow().setSlices(4);
-    properties.getDetection().getWindow().setRetention(Duration.ofSeconds(1));
-    properties.getDetection().getCooling().setLowQpsCheckInterval(Duration.ofMillis(25));
-    properties.getDetection().getDefaults().setHotQps(20);
-    properties.getDetection().getDefaults().setCool(lowQps(11, Duration.ofMillis(100)));
+  void rejectsInvertedHysteresisBandDuplicateIdsAndInvalidRegex() {
+    WorkerProperties props = new WorkerProperties();
+    props.getDefaults().setHotQps(100);
+    props.getDefaults().setCoolQps(100);
 
-    // ceil(20*100/1000) == 2 and ceil(11*100/1000) == 2: equal counts, empty band.
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
+    WorkerProperties.RuleSpec dup1 = new WorkerProperties.RuleSpec();
+    dup1.setId("dup");
+    dup1.setMatch("a");
+    dup1.setHotQps(100);
+    WorkerProperties.RuleSpec dup2 = new WorkerProperties.RuleSpec();
+    dup2.setId("dup");
+    dup2.setMatch("b");
+    dup2.setHotQps(100);
+    WorkerProperties.RuleSpec badRegex = new WorkerProperties.RuleSpec();
+    badRegex.setId("bad-regex");
+    badRegex.setMatch("regex:[unclosed");
+    badRegex.setHotQps(100);
+    props.getRules().add(dup1);
+    props.getRules().add(dup2);
+    props.getRules().add(badRegex);
+
+    assertThatThrownBy(() -> DetectionSettings.of(props))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("coolCount")
-      .hasMessageContaining("hotCount");
+      .hasMessageContaining("duplicated")
+      .hasMessageContaining("invalid regex");
   }
 
   @Test
-  void rejectsAnIncompleteDefaultsBlock() {
-    WorkerProperties properties = new WorkerProperties();
-    properties.getDetection().setEnabled(true);
-    properties.getDetection().getDefaults().setHotQps(100);
+  void resolvesHotShareWithoutInheritingDefaultShareOntoExplicitRules() {
+    WorkerProperties props = new WorkerProperties();
+    props.getDefaults().setHotQps(100);
+    props.getDefaults().setHotShare(0.25d);
 
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
+    WorkerProperties.RuleSpec shareRule = new WorkerProperties.RuleSpec();
+    shareRule.setId("prefix-share");
+    shareRule.setMatch("item:*");
+    shareRule.setHotQps(200);
+    shareRule.setHotShare(0.10d);
+
+    WorkerProperties.RuleSpec staticRule = new WorkerProperties.RuleSpec();
+    staticRule.setId("prefix-static");
+    staticRule.setMatch("order:*");
+    staticRule.setHotQps(200);
+
+    props.getRules().add(shareRule);
+    props.getRules().add(staticRule);
+
+    DetectionSettings settings = DetectionSettings.of(props);
+    assertThat(settings.ruleSet().defaultRule().hotShare()).isEqualTo(0.25d);
+    assertThat(byId(settings, "prefix-share").hotShare()).isEqualTo(0.10d);
+    assertThat(byId(settings, "prefix-static").hotShare()).isZero();
+    assertThat(byId(settings, "prefix-static").hasShare()).isFalse();
+  }
+
+  @Test
+  void resolveRuleSetValidatesHotShareBoundsAndRejectsExactShare() {
+    WindowGeometry geometry = WindowGeometry.of(1_000L, DetectionSettings.INTERNAL_SLICES);
+    WorkerProperties.RuleDefaults defaults = new WorkerProperties.RuleDefaults();
+    defaults.setHotQps(100);
+
+    for (double badShare : new double[] { 0.0d, -0.1d, 1.01d, Double.NaN, Double.POSITIVE_INFINITY }) {
+      WorkerProperties.RuleSpec invalid = new WorkerProperties.RuleSpec();
+      invalid.setId("bad-share");
+      invalid.setMatch("item:*");
+      invalid.setHotQps(100);
+      invalid.setHotShare(badShare);
+      assertThatThrownBy(() -> DetectionSettings.resolveRuleSet(geometry, defaults, List.of(invalid)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("hot-share must be finite and in (0.0, 1.0]");
+    }
+
+    WorkerProperties.RuleSpec exactShare = new WorkerProperties.RuleSpec();
+    exactShare.setId("exact-share");
+    exactShare.setMatch("sku:42");
+    exactShare.setHotQps(100);
+    exactShare.setHotShare(0.5d);
+    assertThatThrownBy(() -> DetectionSettings.resolveRuleSet(geometry, defaults, List.of(exactShare)))
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("detection.defaults");
+      .hasMessageContaining("not supported on exact rules");
   }
 
-  @Test
-  void disabledDetectionDoesNotRequireDefaults() {
-    WorkerProperties properties = new WorkerProperties();
-    properties.getDetection().setEnabled(false);
-
-    DetectionSettings settings = DetectionSettings.of(properties);
-
-    assertThat(settings.ruleSet().defaultRule().id()).isEqualTo("defaults");
-    assertThat(settings.ruleSet().defaultRule().hotCount()).isEqualTo(1L);
-    assertThat(settings.ruleSet().defaultRule().matches("any")).isTrue();
-  }
-
-  /**
-   * The LOW_QPS re-check interval is not read by COOL_FOR_EXPIRE. A short window must not force the
-   * operator to shrink an unrelated interval just to pass startup validation.
-   */
-  @Test
-  void expireOnlyRulesIgnoreTheLowQpsCheckIntervalBounds() {
-    WorkerProperties properties = new WorkerProperties();
-    WorkerProperties.Detection detection = properties.getDetection();
-    detection.getWindow().setDuration(Duration.ofMillis(500));
-    detection.getWindow().setSlices(16);
-    detection.getWindow().setRetention(Duration.ofSeconds(1));
-    detection.getDefaults().setHotQps(100);
-    WorkerProperties.Cool cool = new WorkerProperties.Cool();
-    cool.setStrategy(CoolStrategy.COOL_FOR_EXPIRE);
-    cool.setCoolAfter(Duration.ofSeconds(1));
-    detection.getDefaults().setCool(cool);
-
-    DetectionSettings settings = DetectionSettings.of(properties);
-
-    assertThat(settings.ruleSet().defaultRule().isExpire()).isTrue();
-  }
-
-  @Test
-  void rejectsACheckIntervalFasterThanOneSlice() {
-    WorkerProperties properties = base(100, 50);
-    properties.getDetection().getCooling().setLowQpsCheckInterval(Duration.ofMillis(1));
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("one slice");
-  }
-
-  /**
-   * A non-positive re-check interval is a configuration error, not a record-constructor exception:
-   * the gate must report it with the other violations instead of letting {@code HotKeyRule}'s own
-   * invariant throw first.
-   */
-  @Test
-  void rejectsANonPositiveCheckIntervalAsAConfigurationError() {
-    WorkerProperties properties = base(100, 50);
-    properties.getDetection().getCooling().setLowQpsCheckInterval(Duration.ZERO);
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("detection.cooling.low-qps-check-interval");
-  }
-
-  /**
-   * A duration near {@link Long#MAX_VALUE} seconds overflows {@link Duration#toMillis()}. The
-   * validator must record it with the other violations instead of letting the arithmetic exception
-   * escape the startup report.
-   */
-  @Test
-  void rejectsADurationTooLargeToConvertToMilliseconds() {
-    WorkerProperties properties = base(100, 50);
-    properties.getDetection().getCooling().setLowQpsCheckInterval(Duration.ofSeconds(Long.MAX_VALUE));
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("detection.cooling.low-qps-check-interval")
-      .hasMessageContaining("maximum supported millisecond value");
-  }
-
-  /**
-   * A zero duration is reported once, by the primitive conversion, not again by the strategy bound
-   * as a misleading "0ms must be >= 1s".
-   */
-  @Test
-  void rejectsAZeroCoolAfterWithoutDuplicatingTheBoundError() {
-    WorkerProperties properties = base(100, 50);
-    WorkerProperties.Cool cool = new WorkerProperties.Cool();
-    cool.setStrategy(CoolStrategy.COOL_FOR_EXPIRE);
-    cool.setCoolAfter(Duration.ZERO);
-    properties.getDetection().getDefaults().setCool(cool);
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("cool.cool-after must be positive")
-      .hasMessageNotContaining("must be >= 1s");
-  }
-
-  /**
-   * A cooling thread count that is not a power of two is aligned up, because masked wheel selection is
-   * what keeps two cooling threads on disjoint registry stripes; the settings report the count that
-   * is actually started.
-   */
-  @Test
-  void alignsTheCoolingThreadCountToAPowerOfTwo() {
-    WorkerProperties properties = base(100, 50);
-    properties.getDetection().getCooling().setThreads(3);
-
-    assertThat(DetectionSettings.of(properties).coolingThreads()).isEqualTo(4);
-  }
-
-  @Test
-  void rejectsANullRulesList() {
-    WorkerProperties properties = base(100, 50);
-    properties.getDetection().setRules(null);
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("detection.rules must not be null");
-  }
-
-  /** Padding must not smuggle a configured rule past the reserved-id check. */
-  @Test
-  void trimsRuleIdsBeforeTheReservedIdCheck() {
-    WorkerProperties properties = base(100, 50);
-    WorkerProperties.Rule rule = new WorkerProperties.Rule();
-    rule.setId(" defaults ");
-    WorkerProperties.Match match = new WorkerProperties.Match();
-    match.setType(MatchType.PREFIX);
-    match.setKey("user:");
-    rule.setMatch(match);
-    rule.setHotQps(10);
-    rule.setCool(lowQps(5, Duration.ofSeconds(1)));
-    properties.getDetection().getRules().add(rule);
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("id 'defaults' is duplicated");
-  }
-
-  @Test
-  void rejectsAnExpireRuleThatAlsoSetsLowQpsFields() {
-    WorkerProperties properties = base(100, 50);
-    WorkerProperties.Rule rule = new WorkerProperties.Rule();
-    rule.setId("bad");
-    WorkerProperties.Match match = new WorkerProperties.Match();
-    match.setType(MatchType.PREFIX);
-    match.setKey("x:");
-    rule.setMatch(match);
-    rule.setHotQps(10);
-    WorkerProperties.Cool cool = new WorkerProperties.Cool();
-    cool.setStrategy(CoolStrategy.COOL_FOR_EXPIRE);
-    cool.setCoolAfter(Duration.ofMinutes(1));
-    cool.setCoolQps(5);
-    rule.setCool(cool);
-    properties.getDetection().getRules().add(rule);
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("no effect");
-  }
-
-  @Test
-  void rejectsAnUncompilableRegexRule() {
-    WorkerProperties properties = base(100, 50);
-    WorkerProperties.Rule rule = new WorkerProperties.Rule();
-    rule.setId("bad-regex");
-    WorkerProperties.Match match = new WorkerProperties.Match();
-    match.setType(MatchType.REGEX);
-    match.setKey("[unclosed");
-    rule.setMatch(match);
-    rule.setHotQps(10);
-    rule.setCool(lowQps(5, Duration.ofSeconds(1)));
-    properties.getDetection().getRules().add(rule);
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("bad-regex");
-  }
-
-  @Test
-  void exactRulesDoNotLowerTheGeneralPromotionFloor() {
-    WorkerProperties properties = base(1_000, 500);
-    WorkerProperties.Rule rule = new WorkerProperties.Rule();
-    rule.setId("special-key");
-    WorkerProperties.Match match = new WorkerProperties.Match();
-    match.setType(MatchType.EXACT);
-    match.setKey("user:42");
-    rule.setMatch(match);
-    rule.setHotQps(10);
-    rule.setCool(lowQps(5, Duration.ofSeconds(1)));
-    properties.getDetection().getRules().add(rule);
-
-    DetectionSettings settings = DetectionSettings.of(properties);
-
-    assertThat(settings.ruleSet().minHotCount())
-      .as("the exact rule is indexed before the floor; the default rule sets the floor")
-      .isEqualTo(settings.ruleSet().defaultRule().hotCount());
-    assertThat(settings.ruleSet().resolve("user:42").id())
-      .as("the exact rule remains the governing rule for its key")
-      .isEqualTo("special-key");
-  }
-
-  /**
-   * {@code users:*} is the form an operator writes for "everything under users:"; the asterisk is the
-   * wildcard, so the stored pattern must be the prefix itself or {@code startsWith} would look for a
-   * literal asterisk and match nothing.
-   */
-  @Test
-  void aTrailingWildcardPrefixIsStoredWithoutTheAsterisk() {
-    WorkerProperties properties = base(100, 50);
-    addPrefixRule(properties, "users", "users:*");
-
-    HotKeyRule resolved = DetectionSettings.of(properties).ruleSet().resolve("users:42");
-
-    assertThat(resolved.id()).isEqualTo("users");
-    assertThat(resolved.pattern()).isEqualTo("users:");
-    assertThat(resolved.matches("users:42")).isTrue();
-    assertThat(resolved.matches("users2:42")).isFalse();
-  }
-
-  /**
-   * A prefix is literal text: an inner or bare {@code '*'} would configure a rule that matches no key
-   * at all, so it is refused at startup with the original pattern in the message instead of becoming
-   * a silent no-op.
-   */
-  @Test
-  void rejectsAPrefixPatternWithAnInnerOrBareWildcard() {
-    WorkerProperties inner = base(100, 50);
-    addPrefixRule(inner, "inner", "users:*:profile");
-    assertThatThrownBy(() -> DetectionSettings.of(inner))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("users:*:profile")
-      .hasMessageContaining("ambiguous match.key");
-
-    WorkerProperties bare = base(100, 50);
-    addPrefixRule(bare, "bare", "*");
-    assertThatThrownBy(() -> DetectionSettings.of(bare))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("ambiguous match.key");
-  }
-
-  @Test
-  void rejectsASweepIntervalThatWouldWalkTheWholeTableEveryMillisecond() {
-    WorkerProperties properties = base(100, 50);
-    properties.getDetection().getCooling().setSweepInterval(Duration.ofMillis(999));
-
-    assertThatThrownBy(() -> DetectionSettings.of(properties))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("sweep-interval");
-  }
-
-  /**
-   * A cool queue smaller than the seat cap must start: a seat is released before its COOL is
-   * queued and can be reused for another lifecycle, so the queue is a burst buffer, not a bound on
-   * the number of demotions that can be outstanding (design decisions: decision delivery).
-   */
-  @Test
-  void aCoolQueueSmallerThanTheSeatCapIsAllowed() {
-    WorkerProperties properties = base(100, 50);
-    properties.getBroadcast().setCoolQueueCapacity(10);
-    properties.getDetection().getLimits().setMaxActiveHotKeys(100);
-
-    DetectionSettings settings = DetectionSettings.of(properties);
-
-    assertThat(settings.maxActiveHotKeys()).isEqualTo(100);
+  private static HotKeyRule byId(DetectionSettings settings, String id) {
+    return settings
+      .ruleSet()
+      .rules()
+      .stream()
+      .filter(r -> id.equals(r.id()))
+      .findFirst()
+      .orElseThrow();
   }
 }

@@ -18,45 +18,73 @@ package io.github.hyshmily.zeta.transport.grpc.app;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.transport.WorkerDiscovery;
+import io.github.hyshmily.zeta.transport.WorkerEndpoint;
+import io.github.hyshmily.zeta.transport.grpc.testkit.WorkerDiscoveryContract;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
-/**
- * The declared address is parsed once at startup, so the host form the channel resolver receives is
- * pinned here: an IPv6 literal keeps its address but loses the URI brackets.
- */
-class FixedWorkerDiscoveryTest {
+/** Unit and contract tests for {@link FixedWorkerDiscovery}. */
+@ZetaUnitTest
+class FixedWorkerDiscoveryTest implements WorkerDiscoveryContract {
 
-  @Test
-  void stripsTheBracketsFromAnIpv6Literal() {
-    FixedWorkerDiscovery discovery = new FixedWorkerDiscovery(List.of(worker("[::1]:9090")));
-
-    assertThat(discovery.resolve()).containsExactly(new WorkerEndpoint("worker-1", "::1", 9090));
+  @Override
+  public WorkerDiscovery validDiscovery() {
+    return new FixedWorkerDiscovery(List.of("127.0.0.1:9090", "[::1]:9091"));
   }
 
   @Test
-  void rejectsAnAddressWithoutAHostOrPort() {
-    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of(worker(":9090"))))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("host:port");
-    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of(worker("worker-1:"))))
-      .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("host:port");
+  void defaultsOmittedPortAndStripsBracketsFromIpv6Literal() {
+    FixedWorkerDiscovery discovery = new FixedWorkerDiscovery(List.of("localhost", "[::1]", "[::1]:9091"));
+
+    assertThat(discovery.isDynamic()).isFalse();
+    assertThat(discovery.resolve()).containsExactly(
+      new WorkerEndpoint("localhost", 9090),
+      new WorkerEndpoint("::1", 9090),
+      new WorkerEndpoint("::1", 9091)
+    );
   }
 
-  /** The port range is the endpoint's contract, and a configured address still reaches it. */
   @Test
-  void rejectsAnAddressWhosePortIsOutOfRange() {
-    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of(worker("127.0.0.1:70000"))))
+  void rejectsAddressWithoutHostOrPortOrBlank() {
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("blank");
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of(":9090")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("host or host:port");
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("worker-1:")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("host or host:port");
+  }
+
+  @Test
+  void rejectsUnbracketedIpv6AndNonNumericOrOutOfRangePort() {
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("::1:9090")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("bracketed");
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("[::1]extra")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("bracketed");
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("127.0.0.1:abc")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("not a number");
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("127.0.0.1:70000")))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("port out of range");
   }
 
-  private static TransportProperties.Worker worker(String address) {
-    TransportProperties.Worker worker = new TransportProperties.Worker();
-    worker.setNodeId("worker-1");
-    worker.setAddress(address);
-    return worker;
+  @Test
+  void rejectsBlankOrDuplicateAddressesIncludingDefaultedPort() {
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of(" ")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("blank");
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("127.0.0.1:9090", "127.0.0.1:9090")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("more than once");
+    assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("localhost", "localhost:9090")))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("more than once");
   }
 }

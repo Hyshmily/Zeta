@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.annotation.support;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.lang.reflect.Method;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,6 +29,7 @@ import org.springframework.core.ParameterNameDiscoverer;
 import org.springframework.expression.EvaluationContext;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 
+@ZetaUnitTest
 @DisplayName("CompiledExpression")
 class CompiledExpressionTest {
 
@@ -42,26 +44,22 @@ class CompiledExpressionTest {
 
   @BeforeEach
   void setUp() throws NoSuchMethodException {
-    method = CompiledExpressionTest.class.getDeclaredMethod("fixture", String.class);
+    method = CompiledExpressionTest.class.getMethod("fixture", String.class);
   }
 
-  @SuppressWarnings("unused")
-  private String fixture(String id) {
+  public String fixture(String id) {
     return id;
   }
 
-  @SuppressWarnings("unused")
-  private String fixtureWithNonCanonicalName(String p01) {
+  public String fixtureWithNonCanonicalName(String p01) {
     return p01;
   }
 
-  @SuppressWarnings("unused")
-  private String fixtureWithResultParameter(String result) {
+  public String fixtureWithResultParameter(String result) {
     return result;
   }
 
-  @SuppressWarnings("unused")
-  private String flagged(String id, boolean flag) {
+  public String flagged(String id, boolean flag) {
     return id;
   }
 
@@ -126,10 +124,28 @@ class CompiledExpressionTest {
       CompiledExpression.of("", parser, SUPPORT.emptyContext(), "key", method, bindings(method), true, true).absent()
     ).isTrue();
     assertThat(
-      CompiledExpression.of("   ", parser, SUPPORT.emptyContext(), "unless", method, bindings(method), true, true).absent()
+      CompiledExpression.of(
+        "   ",
+        parser,
+        SUPPORT.emptyContext(),
+        "unless",
+        method,
+        bindings(method),
+        true,
+        true
+      ).absent()
     ).isTrue();
     assertThat(
-      CompiledExpression.of("\t\n", parser, SUPPORT.emptyContext(), "unless", method, bindings(method), true, true).absent()
+      CompiledExpression.of(
+        "\t\n",
+        parser,
+        SUPPORT.emptyContext(),
+        "unless",
+        method,
+        bindings(method),
+        true,
+        true
+      ).absent()
     ).isTrue();
   }
 
@@ -143,7 +159,8 @@ class CompiledExpressionTest {
       "key",
       method,
       bindings(method),
-      true, true
+      true,
+      true
     );
 
     assertThat(compiled.absent()).isFalse();
@@ -172,7 +189,8 @@ class CompiledExpressionTest {
       "key",
       method,
       bindings(method),
-      true, true
+      true,
+      true
     );
 
     assertThat(compiled.absent()).isFalse();
@@ -251,7 +269,8 @@ class CompiledExpressionTest {
         "key",
         method,
         ParameterBindings.of(method.getDeclaringClass(), method, null),
-        true, true
+        true,
+        true
       )
     )
       .isInstanceOf(IllegalStateException.class)
@@ -266,7 +285,8 @@ class CompiledExpressionTest {
         "key",
         method,
         ParameterBindings.of(method.getDeclaringClass(), method, null),
-        true, true
+        true,
+        true
       ).absent()
     ).isFalse();
     assertThat(
@@ -277,7 +297,8 @@ class CompiledExpressionTest {
         "key",
         method,
         ParameterBindings.of(method.getDeclaringClass(), method, null),
-        true, true
+        true,
+        true
       ).absent()
     ).isFalse();
     assertThat(
@@ -288,7 +309,8 @@ class CompiledExpressionTest {
         "unless",
         method,
         ParameterBindings.of(method.getDeclaringClass(), method, null),
-        true, true
+        true,
+        true
       ).absent()
     ).isFalse();
   }
@@ -317,7 +339,7 @@ class CompiledExpressionTest {
   @Test
   @DisplayName("a parameter named result is legal; #result stays the bound body result")
   void resultNamedParameterIsAllowed() throws NoSuchMethodException {
-    Method withResult = CompiledExpressionTest.class.getDeclaredMethod("fixtureWithResultParameter", String.class);
+    Method withResult = CompiledExpressionTest.class.getMethod("fixtureWithResultParameter", String.class);
 
     assertThat(
       CompiledExpression.of(
@@ -327,7 +349,8 @@ class CompiledExpressionTest {
         "key",
         withResult,
         bindings(withResult),
-        false, true
+        false,
+        true
       ).absent()
     ).isFalse();
     assertThat(
@@ -338,7 +361,8 @@ class CompiledExpressionTest {
         "key",
         withResult,
         bindings(withResult),
-        true, true
+        true,
+        true
       ).absent()
     ).isFalse();
   }
@@ -346,7 +370,7 @@ class CompiledExpressionTest {
   @Test
   @DisplayName("a non-canonical name is legal when a parameter actually has that name")
   void nonCanonicalParameterNameIsAllowed() throws NoSuchMethodException {
-    Method methodWithP01 = CompiledExpressionTest.class.getDeclaredMethod("fixtureWithNonCanonicalName", String.class);
+    Method methodWithP01 = CompiledExpressionTest.class.getMethod("fixtureWithNonCanonicalName", String.class);
 
     assertThat(
       CompiledExpression.of(
@@ -356,7 +380,8 @@ class CompiledExpressionTest {
         "key",
         methodWithP01,
         bindings(methodWithP01),
-        true, true
+        true,
+        true
       ).absent()
     ).isFalse();
   }
@@ -458,14 +483,23 @@ class CompiledExpressionTest {
 
   private Method flaggedMethod() {
     try {
-      return CompiledExpressionTest.class.getDeclaredMethod("flagged", String.class, boolean.class);
+      return CompiledExpressionTest.class.getMethod("flagged", String.class, boolean.class);
     } catch (NoSuchMethodException missing) {
       throw new AssertionError(missing);
     }
   }
 
   private CompiledExpression on(String raw, Method target) {
-    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "condition", target, bindings(target), false, true);
+    return CompiledExpression.of(
+      raw,
+      parser,
+      SUPPORT.emptyContext(),
+      "condition",
+      target,
+      bindings(target),
+      false,
+      true
+    );
   }
 
   private CompiledExpression compiled(String raw) {
@@ -473,6 +507,15 @@ class CompiledExpressionTest {
   }
 
   private CompiledExpression preBody(String raw) {
-    return CompiledExpression.of(raw, parser, SUPPORT.emptyContext(), "cache key", method, bindings(method), false, true);
+    return CompiledExpression.of(
+      raw,
+      parser,
+      SUPPORT.emptyContext(),
+      "cache key",
+      method,
+      bindings(method),
+      false,
+      true
+    );
   }
 }

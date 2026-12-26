@@ -17,361 +17,570 @@ package io.github.hyshmily.zeta.autoconfigure;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.hyshmily.zeta.CacheLoader;
+import io.github.hyshmily.zeta.DefaultZeta;
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.ZetaCacheCustomizer;
+import io.github.hyshmily.zeta.annotation.PlanResolver;
+import io.github.hyshmily.zeta.annotation.ZetaCacheAdvisor;
+import io.github.hyshmily.zeta.annotation.ZetaCacheInterceptor;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.endpoint.ZetaEndpoint;
+import io.github.hyshmily.zeta.heat.HeatDirectory;
+import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
+import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
-import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
-import io.github.hyshmily.zeta.policy.ZetaWarmConfigurer;
+import io.github.hyshmily.zeta.policy.HeatTrigger;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
+import io.github.hyshmily.zeta.policy.ZetaKeyPolicyConfigurer;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
+import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
+import io.github.hyshmily.zeta.sharding.HealthView;
+import io.github.hyshmily.zeta.sync.local.SyncReceiver;
+import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerListener;
+import io.github.hyshmily.zeta.testkit.ZetaFixture;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.util.NodeIdentity;
+import io.github.hyshmily.zeta.util.clock.StampClock;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.binder.MeterBinder;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import org.aopalliance.intercept.MethodInterceptor;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.SmartInitializingSingleton;
+import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.condition.ConditionEvaluationReport;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.assertj.AssertableApplicationContext;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.annotation.Order;
+import org.springframework.core.env.SystemEnvironmentPropertySource;
+import org.springframework.core.task.TaskDecorator;
 
-/**
- * Tests for {@link ZetaAutoConfiguration}.
- */
-@ExtendWith(MockitoExtension.class)
+/** Tests for {@link ZetaAutoConfiguration}, optional auto-configuration conditions, binding, and metadata. */
+@ZetaContractTest
 class ZetaAutoConfigurationTest {
 
-  private final ApplicationContextRunner runner = new ApplicationContextRunner()
-    .withPropertyValues("zeta.local.topK=200")
-    .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class));
+  private static final Class<?>[] ALL_AUTO_CONFIGS = {
+    ZetaRuntimeAutoConfiguration.class,
+    ZetaClusterAutoConfiguration.class,
+    ZetaAutoConfiguration.class,
+    ZetaActuatorAutoConfiguration.class,
+    ZetaSchedulingAutoConfiguration.class,
+    ZetaMicrometerAutoConfiguration.class,
+    ZetaAnnotationAutoConfiguration.class,
+  };
 
-  /**
-   * Verifies that all default beans (TopK, Cache, SingleFlight, EntryLifecycle, Executor, HotKeyCache, HotKey) are created.
-   */
+  private static final String IMPORTS_RESOURCE =
+    "META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports";
+
+  private static final String BPP_WARNING = "is not eligible for getting processed by all BeanPostProcessors";
+
+  private final ApplicationContextRunner runner = new ApplicationContextRunner()
+    .withPropertyValues("zeta.detector.top-k=200")
+    .withConfiguration(AutoConfigurations.of(ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class));
+
   @Test
-  void allBeansAreCreatedByDefault() {
+  void allBeansAreCreatedByDefaultAndConditionReportMatches() {
     runner.run(ctx -> {
       assertThat(ctx).hasSingleBean(HotKeyDetector.class);
-      assertThat(ctx.getBean("hotKeyDetector")).isInstanceOf(HotKeyDetector.class);
-      // Exactly one TopK bean: the sketch. A second TopK bean (for example a
-      // detector) makes every List<TopK> injection decay the same sketch twice.
-      assertThat(ctx.getBeansOfType(TopK.class)).containsOnlyKeys("heavyKeeper");
+      assertThat(ctx.getBeansOfType(TopK.class)).containsOnlyKeys("zetaTopK");
       assertThat(ctx).hasSingleBean(Cache.class);
       assertThat(ctx).hasSingleBean(SingleFlight.class);
       assertThat(ctx).hasSingleBean(EntryLifecycle.class);
       assertThat(ctx).hasSingleBean(BackgroundRefresher.class);
-      assertThat(ctx).hasBean("hotKeyExecutor");
-      assertThat(ctx.getBean("hotKeyExecutor")).isInstanceOf(Executor.class);
+      assertThat(ctx).hasBean("zetaRefreshExecutor");
+      assertThat(ctx).hasBean("zetaLoadExecutor");
+      assertThat(ctx).hasBean("zetaSendExecutor");
       assertThat(ctx).hasSingleBean(HotKeyCache.class);
       assertThat(ctx).hasSingleBean(Zeta.class);
       assertThat(ctx).hasBean("zeta");
       assertThat(ctx).doesNotHaveBean("hotKey");
-      assertThat(ctx).hasBean("warmRegistryFinalizer");
-      assertThat(ctx.getBean("warmRegistryFinalizer")).isInstanceOf(SmartInitializingSingleton.class);
+      assertThat(ctx.getBean("zetaPolicyFinalizer")).isInstanceOf(SmartInitializingSingleton.class);
+
+      ConditionEvaluationReport report = ConditionEvaluationReport.get(ctx.getBeanFactory());
+      assertThat(
+        report.getConditionAndOutcomesBySource().get(ZetaAutoConfiguration.class.getName()).isFullMatch()
+      ).isTrue();
     });
   }
 
-  /**
-   * Verifies that the auto-configuration is skipped when the worker-only mode is enabled.
-   */
   @Test
-  void configIsSkippedWhenWorkerEnabled() {
+  void workerModeSuppressesAllAppSideAutoConfigurationsAndBeans() {
     new ApplicationContextRunner()
-      .withPropertyValues("zeta.worker.enabled=true")
-      .withConfiguration(AutoConfigurations.of(ZetaAutoConfiguration.class))
+      .withPropertyValues(
+        "zeta.worker.enabled=true",
+        "zeta.cluster.enabled=true",
+        "zeta.report.enabled=true",
+        "zeta.sync.enabled=true",
+        "zeta.decision.enabled=true"
+      )
+      .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
       .run(ctx -> {
+        assertThat(ctx).doesNotHaveBean(NodeIdentity.class);
+        assertThat(ctx).doesNotHaveBean(StampClock.class);
+        assertThat(ctx).doesNotHaveBean(HealthView.class);
         assertThat(ctx).doesNotHaveBean(HotKeyDetector.class);
         assertThat(ctx).doesNotHaveBean(HotKeyCache.class);
         assertThat(ctx).doesNotHaveBean(Zeta.class);
-      });
-  }
+        assertThat(ctx).doesNotHaveBean(ConsistentHashRing.class);
+        assertThat(ctx).doesNotHaveBean(SyncReceiver.class);
+        assertThat(ctx).doesNotHaveBean(HeatDirectory.class);
+        assertThat(ctx).doesNotHaveBean(WorkerListener.class);
+        assertThat(ctx).doesNotHaveBean(ZetaEndpoint.class);
+        assertThat(ctx).doesNotHaveBean("zetaCacheMetrics");
+        assertThat(ctx).doesNotHaveBean("zetaCustomMetrics");
+        assertThat(ctx).doesNotHaveBean(ZetaCacheAdvisor.class);
 
-  /**
-   * Verifies that a custom hotKeyDetector bean overrides the default one.
-   */
-  @Test
-  void hotKeyDetectorCanBeOverridden() {
-    new ApplicationContextRunner()
-      .withBean("hotKeyDetector", HotKeyDetector.class, () -> mock(HotKeyDetector.class))
-      .withPropertyValues("zeta.local.topK=200")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
-      .run(ctx -> {
-        assertThat(ctx).hasSingleBean(HotKeyDetector.class);
-        assertThat(ctx.getBean("hotKeyDetector")).isSameAs(ctx.getBean(HotKeyDetector.class));
-      });
-  }
-
-  /**
-   * Verifies that a custom local cache bean overrides the default one.
-   */
-  @Test
-  void hotLocalCacheCanBeOverridden() {
-    new ApplicationContextRunner()
-      .withAllowBeanDefinitionOverriding(true)
-      .withBean("hotLocalCache", Cache.class, () -> mock(Cache.class))
-      .withPropertyValues("zeta.local.topK=200")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
-      .run(ctx -> assertThat(ctx).hasSingleBean(Cache.class));
-  }
-
-  /**
-   * Verifies that a custom SingleFlight bean overrides the default one.
-   */
-  @Test
-  void singleFlightCanBeOverridden() {
-    new ApplicationContextRunner()
-      .withBean(SingleFlight.class, () -> mock(SingleFlight.class))
-      .withPropertyValues("zeta.local.topK=200")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
-      .run(ctx -> assertThat(ctx).hasSingleBean(SingleFlight.class));
-  }
-
-  /**
-   * Verifies that a custom EntryLifecycle bean overrides the default one.
-   */
-  @Test
-  void entryLifecycleCanBeOverridden() {
-    new ApplicationContextRunner()
-      .withBean(EntryLifecycle.class, () -> mock(EntryLifecycle.class))
-      .withPropertyValues("zeta.local.topK=200")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
-      .run(ctx -> assertThat(ctx).hasSingleBean(EntryLifecycle.class));
-  }
-
-  /**
-   * Verifies that a custom Executor bean (named hotKeyExecutor) overrides the default one.
-   */
-  @Test
-  void hotKeyExecutorCanBeOverridden() {
-    new ApplicationContextRunner()
-      .withBean("hotKeyExecutor", Executor.class, () -> mock(Executor.class))
-      .withPropertyValues("zeta.local.topK=200")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
-      .run(ctx -> {
-        assertThat(ctx).hasBean("hotKeyExecutor");
-        assertThat(ctx.getBean("hotKeyExecutor")).isInstanceOf(Executor.class);
+        ConditionEvaluationReport report = ConditionEvaluationReport.get(ctx.getBeanFactory());
+        for (Class<?> config : List.of(
+          ZetaAutoConfiguration.class,
+          ZetaActuatorAutoConfiguration.class,
+          ZetaSchedulingAutoConfiguration.class,
+          ZetaMicrometerAutoConfiguration.class
+        )) {
+          assertThat(report.getConditionAndOutcomesBySource().get(config.getName()).isFullMatch())
+            .as("expected %s to be unmatched in worker mode", config.getSimpleName())
+            .isFalse();
+        }
       });
   }
 
   @Test
-  void callerRunsIsHonoredOnTheHotKeyPoolOnly() {
+  void optionalAutoConfigurationsBackOffWhenOptionalClassesAreMissing() {
     new ApplicationContextRunner()
-      .withPropertyValues("zeta.local.topK=200", "zeta.local.executor-rejection=CALLER_RUNS")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
+      .withClassLoader(new FilteredClassLoader(MeterBinder.class))
+      .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
       .run(ctx -> {
-        assertThat(rejectionHandler(ctx, "hotKeyExecutor")).isInstanceOf(ThreadPoolExecutor.CallerRunsPolicy.class);
-        assertAborts(ctx, "interruptibleLoadExecutor");
+        assertThat(ctx).hasSingleBean(Zeta.class);
+        assertThat(ctx).doesNotHaveBean("zetaCacheMetrics");
+        assertThat(ctx).doesNotHaveBean("zetaCustomMetrics");
+        assertThat(
+          ConditionEvaluationReport.get(ctx.getBeanFactory())
+            .getConditionAndOutcomesBySource()
+            .get(ZetaMicrometerAutoConfiguration.class.getName())
+            .isFullMatch()
+        ).isFalse();
+      });
+
+    new ApplicationContextRunner()
+      .withClassLoader(new FilteredClassLoader(Endpoint.class))
+      .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
+      .run(ctx -> {
+        assertThat(ctx).hasSingleBean(Zeta.class);
+        assertThat(ctx).doesNotHaveBean(ZetaEndpoint.class);
+        assertThat(
+          ConditionEvaluationReport.get(ctx.getBeanFactory())
+            .getConditionAndOutcomesBySource()
+            .get(ZetaActuatorAutoConfiguration.class.getName())
+            .isFullMatch()
+        ).isFalse();
+      });
+
+    new ApplicationContextRunner()
+      .withClassLoader(new FilteredClassLoader(MethodInterceptor.class))
+      .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
+      .run(ctx -> {
+        assertThat(ctx).hasSingleBean(Zeta.class);
+        assertThat(ctx).doesNotHaveBean(PlanResolver.class);
+        assertThat(ctx).doesNotHaveBean(ZetaCacheAdvisor.class);
+        assertThat(ctx).doesNotHaveBean(ZetaCacheInterceptor.class);
+        assertThat(
+          ConditionEvaluationReport.get(ctx.getBeanFactory())
+            .getConditionAndOutcomesBySource()
+            .get(ZetaAnnotationAutoConfiguration.class.getName())
+            .isFullMatch()
+        ).isFalse();
+      });
+  }
+
+  @Test
+  void autoConfigurationImportsContainsEveryExpectedConfiguration() throws IOException, ClassNotFoundException {
+    List<String> expected = List.of(ALL_AUTO_CONFIGS).stream().map(Class::getName).toList();
+    try (InputStream stream = getClass().getClassLoader().getResourceAsStream(IMPORTS_RESOURCE)) {
+      assertThat(stream).isNotNull();
+      String content = new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+      List<String> listed = content
+        .lines()
+        .map(String::trim)
+        .filter(line -> !line.isEmpty() && !line.startsWith("#"))
+        .toList();
+
+      assertThat(listed).containsExactlyInAnyOrderElementsOf(expected);
+      for (String className : listed) {
+        Class<?> type = Class.forName(className);
+        assertThat(type.isAnnotationPresent(AutoConfiguration.class))
+          .as("%s must carry @AutoConfiguration", className)
+          .isTrue();
+      }
+    }
+  }
+
+  @Test
+  void fullAppContextEmitsNoBeanPostProcessorEligibilityWarnings() {
+    Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    root.addAppender(appender);
+    try {
+      new ApplicationContextRunner()
+        .withPropertyValues("zeta.app-name=orders", "zeta.cluster.enabled=true")
+        .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+        .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
+        .run(ctx -> {
+          assertThat(ctx).hasNotFailed();
+          assertThat(ctx).hasSingleBean(Zeta.class);
+          assertThat(ctx).hasSingleBean(ZetaCacheAdvisor.class);
+          assertThat(ctx).hasSingleBean(WorkerListener.class);
+          assertThat(ctx).hasSingleBean(SyncReceiver.class);
+        });
+
+      assertThat(appender.list)
+        .extracting(ILoggingEvent::getFormattedMessage)
+        .noneMatch(message -> message != null && message.contains(BPP_WARNING));
+    } finally {
+      root.detachAppender(appender);
+      appender.stop();
+    }
+  }
+
+  @Test
+  void propertiesBindDefaultsKebabCaseUpperSnakeCaseAndDurations() {
+    Map<String, Object> env = new HashMap<>();
+    env.put("ZETA_APP_NAME", "billing");
+    env.put("ZETA_DETECTOR_TOP_K", "333");
+    env.put("ZETA_CACHE_MAX_SIZE", "4096");
+    env.put("ZETA_TRANSPORT_KEEP_ALIVE_TIME", "15s");
+
+    new ApplicationContextRunner()
+      .withInitializer(ctx -> {
+        var sources = ctx.getEnvironment().getPropertySources();
+        var envSource = new SystemEnvironmentPropertySource(
+          org.springframework.core.env.StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+          env
+        );
+        if (
+          sources.contains(org.springframework.core.env.StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME)
+        ) {
+          sources.replace(
+            org.springframework.core.env.StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+            envSource
+          );
+        } else {
+          sources.addFirst(envSource);
+        }
+        org.springframework.boot.context.properties.source.ConfigurationPropertySources.attach(ctx.getEnvironment());
+      })
+      .withPropertyValues(
+        "zeta.warm.prewarm=local",
+        "zeta.transport.keep-alive-timeout=250ms",
+        "zeta.transport.discovery-refresh=5s",
+        "zeta.transport.max-frame-size=4MB"
+      )
+      .withBean(ZetaKeyPolicyConfigurer.class, () -> registry -> registry.fallbackLoader(key -> "v"))
+      .withUserConfiguration(TransportPropertiesConfig.class)
+      .withConfiguration(AutoConfigurations.of(ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class))
+      .run(ctx -> {
+        assertThat(ctx).hasNotFailed();
+        ZetaDetectorProperties detectorProps = ctx.getBean(ZetaDetectorProperties.class);
+        ZetaCacheProperties cacheProps = ctx.getBean(ZetaCacheProperties.class);
+        ZetaWarmProperties warmProps = ctx.getBean(ZetaWarmProperties.class);
+        TransportProperties transport = ctx.getBean(TransportProperties.class);
+
+        assertThat(ctx.getBean(ZetaAppProperties.class).getAppName()).isEqualTo("billing");
+        assertThat(detectorProps.getTopK()).isEqualTo(333);
+        assertThat(cacheProps.getMaxSize()).isEqualTo(4096);
+        assertThat(warmProps.getPrewarm()).isEqualTo(HeatTrigger.LOCAL);
+        assertThat(transport.getKeepAliveTime()).isEqualTo(Duration.ofSeconds(15));
+        assertThat(transport.getKeepAliveTimeout()).isEqualTo(Duration.ofMillis(250));
+        assertThat(transport.getDiscoveryRefresh()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(transport.maxFrameBytes()).isEqualTo(4 * 1024 * 1024);
+      });
+  }
+
+  @Test
+  void invalidPropertiesAndDurationsFailFastOnStartup() {
+    List<String> invalidProperties = List.of(
+      "zeta.cache.hard-ttl=0ms",
+      "zeta.executors.core-pool-size=16",
+      "zeta.cluster.heartbeat-timeout=0ms",
+      "zeta.circuit-breaker.window=5ms",
+      "zeta.app-name=bad name!",
+      "zeta.transport.keep-alive-time=5s",
+      "zeta.transport.keep-alive-timeout=5ms",
+      "zeta.transport.discovery-refresh=0ms",
+      "zeta.transport.max-frame-size=100B"
+    );
+
+    for (String property : invalidProperties) {
+      String[] extra = property.equals("zeta.executors.core-pool-size=16")
+        ? new String[] { property, "zeta.executors.max-pool-size=8" }
+        : new String[] { property };
+      new ApplicationContextRunner()
+        .withPropertyValues(extra)
+        .withBean(ZetaKeyPolicyConfigurer.class, () -> registry -> registry.fallbackLoader(key -> "v"))
+        .withUserConfiguration(TransportPropertiesConfig.class)
+        .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
+        .run(ctx -> assertThat(ctx.getStartupFailure()).as("expected fail-fast for %s", property).isNotNull());
+    }
+  }
+
+  @Test
+  void additionalConfigurationMetadataIsValidJsonAndAlignedWithGeneratedMetadata() throws IOException {
+    ObjectMapper mapper = new ObjectMapper();
+    JsonNode additional = readJson(mapper, "META-INF/additional-spring-configuration-metadata.json");
+    JsonNode generated = readJson(mapper, "META-INF/spring-configuration-metadata.json");
+
+    Map<String, String> generatedTypes = new HashMap<>();
+    for (JsonNode prop : generated.withArray("properties")) {
+      generatedTypes.put(prop.get("name").asText(), prop.get("type").asText());
+    }
+
+    JsonNode props = additional.withArray("properties");
+    assertThat(props).isNotEmpty();
+    Set<String> seen = new HashSet<>();
+    for (JsonNode prop : props) {
+      String name = prop.path("name").asText();
+      String type = prop.path("type").asText();
+      String description = prop.path("description").asText();
+
+      assertThat(name).isNotBlank();
+      assertThat(type).isNotBlank();
+      assertThat(description).isNotBlank();
+      assertThat(seen.add(name)).as("duplicate metadata entry %s", name).isTrue();
+      assertThat(generatedTypes.get(name)).as("generated metadata type for %s", name).isEqualTo(type);
+    }
+  }
+
+  @Test
+  void spiBeansCanBeOverriddenWithoutMocks() {
+    HeavyKeeper customTopK = new HeavyKeeper(16, 64, 2, 0.92d, 1, 16, 2, true);
+    Cache<String, CacheEntry> customCache = Caffeine.newBuilder().build();
+    Executor customExecutor = Runnable::run;
+    ZetaFixture fixture = ZetaFixture.create();
+    Zeta customZeta = new DefaultZeta(fixture.cache(), null, customExecutor, fixture.policyStore(), null);
+
+    try {
+      new ApplicationContextRunner()
+        .withAllowBeanDefinitionOverriding(true)
+        .withBean("customTopK", TopK.class, () -> customTopK)
+        .withBean("zetaCache", Cache.class, () -> customCache)
+        .withBean("zetaRefreshExecutor", Executor.class, () -> customExecutor)
+        .withBean(Zeta.class, () -> customZeta)
+        .withConfiguration(AutoConfigurations.of(ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class))
+        .run(ctx -> {
+          assertThat(ctx.getBean(TopK.class)).isSameAs(customTopK);
+          assertThat(ctx.getBean("zetaCache")).isSameAs(customCache);
+          assertThat(ctx.getBean("zetaRefreshExecutor")).isSameAs(customExecutor);
+          assertThat(ctx.getBean(Zeta.class)).isSameAs(customZeta);
+        });
+    } finally {
+      fixture.close();
+    }
+  }
+
+  @Test
+  void multipleTaskDecoratorsAndCacheCustomizersComposeInOrder() {
+    List<String> events = java.util.Collections.synchronizedList(new ArrayList<>());
+    CountDownLatch done = new CountDownLatch(1);
+    new ApplicationContextRunner()
+      .withBean(
+        "firstDecorator",
+        TaskDecorator.class,
+        () ->
+          task ->
+            () -> {
+              events.add("dec1");
+              task.run();
+            }
+      )
+      .withBean(
+        "secondDecorator",
+        TaskDecorator.class,
+        () ->
+          task ->
+            () -> {
+              events.add("dec2");
+              task.run();
+            }
+      )
+      .withUserConfiguration(OrderedCustomizerConfig.class)
+      .withBean("orderEvents", List.class, () -> events)
+      .withConfiguration(AutoConfigurations.of(ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class))
+      .run(ctx -> {
+        Executor load = ctx.getBean("zetaLoadExecutor", Executor.class);
+        load.execute(() -> {
+          events.add("body");
+          done.countDown();
+        });
+        assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(events).containsSubsequence("cust1", "cust2");
+        assertThat(events).containsSubsequence("dec2", "dec1", "body");
+      });
+  }
+
+  @Test
+  void poolSizingAndAbortRejectionMatchContract() {
+    runner
+      .withPropertyValues("zeta.executors.core-pool-size=4", "zeta.executors.max-pool-size=12")
+      .run(ctx -> {
+        ThreadPoolExecutor refresh = (ThreadPoolExecutor) ctx.getBean("zetaRefreshExecutor");
+        ThreadPoolExecutor load = (ThreadPoolExecutor) ctx.getBean("zetaLoadExecutor");
+        ThreadPoolExecutor send = (ThreadPoolExecutor) ctx.getBean("zetaSendExecutor");
+
+        assertThat(refresh.getCorePoolSize()).isEqualTo(4);
+        assertThat(refresh.getMaximumPoolSize()).isEqualTo(12);
+        assertThat(load.getCorePoolSize()).isEqualTo(4);
+        assertThat(load.getMaximumPoolSize()).isEqualTo(12);
+        assertThat(send.getCorePoolSize()).isEqualTo(ZetaExecutorProperties.SEND_CORE_POOL_SIZE);
+        assertThat(send.getMaximumPoolSize()).isEqualTo(ZetaExecutorProperties.SEND_MAX_POOL_SIZE);
+        assertAborts(ctx, "zetaRefreshExecutor");
+        assertAborts(ctx, "zetaLoadExecutor");
         assertAborts(ctx, "zetaSendExecutor");
       });
   }
 
   @Test
-  void loadAndSendPoolsCanBeSizedIndependently() {
-    runner
-      .withPropertyValues(
-        "zeta.local.executor-core-pool-size=4",
-        "zeta.local.executor-max-pool-size=12",
-        "zeta.local.load-executor-core-pool-size=2",
-        "zeta.local.load-executor-max-pool-size=6",
-        "zeta.local.send-executor-core-pool-size=1",
-        "zeta.local.send-executor-max-pool-size=3"
-      )
-      .run(ctx -> {
-        ThreadPoolExecutor load = (ThreadPoolExecutor) ctx.getBean("interruptibleLoadExecutor");
-        ThreadPoolExecutor send = (ThreadPoolExecutor) ctx.getBean("zetaSendExecutor");
-
-        assertThat(load.getCorePoolSize()).isEqualTo(2);
-        assertThat(load.getMaximumPoolSize()).isEqualTo(6);
-        assertThat(send.getCorePoolSize()).isEqualTo(1);
-        assertThat(send.getMaximumPoolSize()).isEqualTo(3);
-      });
-  }
-
-  @Test
-  void abortIsTheDefaultOnEveryPool() {
-    runner.run(ctx -> {
-      assertAborts(ctx, "hotKeyExecutor");
-      assertAborts(ctx, "interruptibleLoadExecutor");
-      assertAborts(ctx, "zetaSendExecutor");
-    });
-  }
-
-  private static RejectedExecutionHandler rejectionHandler(AssertableApplicationContext ctx, String bean) {
-    return ((ThreadPoolExecutor) ctx.getBean(bean)).getRejectedExecutionHandler();
-  }
-
-  private static void assertAborts(AssertableApplicationContext ctx, String bean) {
-    RejectedExecutionHandler handler = rejectionHandler(ctx, bean);
-    assertThat(handler).isNotInstanceOf(ThreadPoolExecutor.CallerRunsPolicy.class);
-    ThreadPoolExecutor executor = mock(ThreadPoolExecutor.class);
-    when(executor.getQueue()).thenReturn(new LinkedBlockingQueue<>());
-    assertThatThrownBy(() -> handler.rejectedExecution(() -> {}, executor)).isInstanceOf(
-      RejectedExecutionException.class
-    );
-  }
-
-  /**
-   * Verifies that the HotKey facade bean is created when a HotKeyCache exists.
-   */
-  @Test
-  void hotKeyFallbackIsCreatedWhenHotKeyCacheExists() {
-    runner.run(ctx -> {
-      assertThat(ctx).hasSingleBean(HotKeyCache.class);
-      assertThat(ctx).hasSingleBean(Zeta.class);
-      assertThat(ctx).hasBean("zeta");
-      assertThat(ctx).doesNotHaveBean("hotKey");
-      assertThat(ctx).hasBean("warmRegistryFinalizer");
-      assertThat(ctx.getBean("warmRegistryFinalizer")).isInstanceOf(SmartInitializingSingleton.class);
-    });
-  }
-
-  /**
-   * Verifies that a custom HotKey bean prevents the fallback from being created.
-   */
-  @Test
-  void hotKeyFallbackRespectsConditionalOnMissingBean() {
+  void hotLocalCacheRespectsMaxSizeStatsAndPermanentLogicalExpiry() {
     new ApplicationContextRunner()
-      .withBean(Zeta.class, () -> mock(Zeta.class))
-      .withPropertyValues("zeta.local.topK=200")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
-      .run(ctx -> assertThat(ctx).hasSingleBean(Zeta.class));
-  }
-
-  /**
-   * Verifies that the hotLocalCache respects the cache.max-size property.
-   */
-  @Test
-  void hotLocalCache_shouldRespectMaxSizeProperty() {
-    new ApplicationContextRunner()
-      .withPropertyValues("zeta.local.topK=200", "zeta.local.cache.max-size=500")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
+      .withPropertyValues("zeta.detector.top-k=200", "zeta.cache.max-size=500")
+      .withConfiguration(AutoConfigurations.of(ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class))
       .run(ctx -> {
-        assertThat(ctx).hasSingleBean(Cache.class);
-        Cache<String, CacheEntry> cache = ctx.getBean(Cache.class);
-        // Put more than 500 entries, then cleanUp to force eviction
+        Cache<String, CacheEntry> cache = ctx.getBean("zetaCache", Cache.class);
         for (int i = 0; i < 600; i++) {
           cache.put("k" + i, plainEntry("v" + i));
         }
         cache.cleanUp();
         assertThat(cache.estimatedSize()).isLessThanOrEqualTo(500);
-      });
-  }
 
-  /**
-   * Verifies that the default L1 cache enables Caffeine stats recording, so hit/miss/eviction
-   * counters are populated (prerequisite for {@code Zeta#stats()} and the {@code cache.*} Micrometer
-   * metrics).
-   */
-  @Test
-  void hotLocalCache_shouldEnableStatsRecording() {
-    runner.run(ctx -> {
-      assertThat(ctx).hasSingleBean(Cache.class);
-      Cache<String, CacheEntry> cache = ctx.getBean(Cache.class);
-      cache.put("k", plainEntry("v"));
-      cache.getIfPresent("k");
-      assertThat(cache.stats().hitCount()).isPositive();
-    });
-  }
-
-  /**
-   * Verifies that the L1 cache bean is bounded by the configured max size and
-   * keeps live entries across a cleanup pass.
-   */
-  @Test
-  void hotLocalCache_shouldKeepEntryWithinMaxSize() {
-    new ApplicationContextRunner()
-      .withPropertyValues("zeta.local.topK=200", "zeta.local.cache.max-size=10")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
-      .run(ctx -> {
-        assertThat(ctx).hasSingleBean(Cache.class);
-        Cache<String, CacheEntry> cache = ctx.getBean(Cache.class);
-        // Capacity is entry-count based (maximumSize).
-        cache.put("test", plainEntry("value"));
+        cache.put("live", plainEntry("value"));
+        assertThat(cache.getIfPresent("live")).isNotNull();
         cache.cleanUp();
-        assertThat(cache.estimatedSize()).isOne();
+        assertThat(cache.stats().hitCount()).isPositive();
+        assertThat(cache.getIfPresent("live").value()).isEqualTo("value");
       });
   }
 
-  /**
-   * Verifies that a CacheEntry with Long.MAX_VALUE hardExpireAtMs stays in cache
-   * (pure logical expiry — Caffeine never evicts by time).
-   */
   @Test
-  void localCache_shouldKeepEntryWithMaxValueHardExpire() {
-    new ApplicationContextRunner()
-      .withPropertyValues("zeta.local.topK=200")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
+  void warmConfigurerFallbackLoaderRegistersAndStandaloneCacheLoaderDoesNot() {
+    runner
+      .withUserConfiguration(FallbackLoaderConfiguration.class)
       .run(ctx -> {
-        Cache<String, CacheEntry> cache = ctx.getBean(Cache.class);
-        CacheEntry entry = CacheEntry.create("logical-expiry-value", 1L, Long.MAX_VALUE, Long.MAX_VALUE, 0L, Long.MAX_VALUE);
-        cache.put("logical", entry);
-        cache.cleanUp();
-        assertThat(cache.getIfPresent("logical")).isNotNull();
+        KeyPolicyStore policies = ctx.getBean(KeyPolicyStore.class);
+        assertThat(policies.defaultPolicy().hasLoader()).isTrue();
+        assertThat(policies.resolve("any:42").loader().load("any:42")).isEqualTo("fallback-any:42");
+      });
+
+    runner
+      .withUserConfiguration(StandaloneLoaderConfiguration.class)
+      .run(ctx -> {
+        KeyPolicyStore policies = ctx.getBean(KeyPolicyStore.class);
+        assertThat(policies.defaultPolicy().hasLoader()).isFalse();
+        assertThat(policies.resolve("any:42").loader()).isNull();
       });
   }
 
-  /**
-   * Verifies that a plain NORMAL entry is accepted with logical expiry; the
-   * table holds {@link CacheEntry} values only.
-   */
   @Test
-  void localCache_shouldAcceptNormalEntry() {
+  void heatViewReportsClusterHealthWhenDecisionPlaneIsDisabled() {
     new ApplicationContextRunner()
-      .withPropertyValues("zeta.local.topK=200")
-      .withConfiguration(AutoConfigurations.of(ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class))
+      .withPropertyValues("zeta.cluster.enabled=true", "zeta.decision.enabled=false")
+      .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
       .run(ctx -> {
-        Cache<String, CacheEntry> cache = ctx.getBean(Cache.class);
-        cache.put("plain", plainEntry("plain-string-value"));
-        cache.cleanUp();
-        assertThat(cache.getIfPresent("plain").getValue()).isEqualTo("plain-string-value");
+        assertThat(ctx).hasNotFailed();
+        assertThat(ctx).doesNotHaveBean(HeatDirectory.class);
+        HealthView healthView = ctx.getBean(HealthView.class);
+        HeatView heatView = ctx.getBean(HeatView.class);
+
+        assertThat(heatView.isClusterHealthy()).isFalse();
+        assertThat(heatView.aliveWorkers()).isZero();
+
+        healthView.onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L, null));
+
+        assertThat(heatView.isClusterHealthy()).isTrue();
+        assertThat(heatView.aliveWorkers()).isEqualTo(1);
+        assertThat(heatView.isClusterHot("k")).isFalse();
       });
   }
 
-  /** Minimal NORMAL entry with pure logical expiry (never time-evicted). */
+  private static void assertAborts(AssertableApplicationContext ctx, String bean) {
+    ThreadPoolExecutor pool = (ThreadPoolExecutor) ctx.getBean(bean);
+    RejectedExecutionHandler handler = pool.getRejectedExecutionHandler();
+    assertThat(handler).isNotInstanceOf(ThreadPoolExecutor.CallerRunsPolicy.class);
+    assertThatThrownBy(() -> handler.rejectedExecution(() -> {}, pool)).isInstanceOf(RejectedExecutionException.class);
+  }
+
   private static CacheEntry plainEntry(String value) {
     return CacheEntry.create(value, 0L, Long.MAX_VALUE, Long.MAX_VALUE, 0L, Long.MAX_VALUE);
   }
 
-  @Test
-  void warmConfigurerFallbackLoader_isRegisteredInPolicyRegistry() {
-    runner
-      .withUserConfiguration(FallbackLoaderConfiguration.class)
-      .run(ctx -> {
-        KeyPolicyRegistry policies = ctx.getBean(KeyPolicyRegistry.class);
-        assertThat(policies.defaultPolicy().hasLoader()).isTrue();
-        assertThat(policies.resolve("any:42").loader()).isNotNull();
-        assertThat(policies.resolve("any:42").loader().load("any:42")).isEqualTo("fallback-any:42");
-      });
+  private static JsonNode readJson(ObjectMapper mapper, String resource) throws IOException {
+    try (InputStream stream = ZetaAutoConfigurationTest.class.getClassLoader().getResourceAsStream(resource)) {
+      assertThat(stream).as("missing resource %s", resource).isNotNull();
+      return mapper.readTree(stream);
+    }
   }
 
-  @Test
-  void standaloneCacheLoaderBean_isNotPickedUpAsFallbackLoader() {
-    runner
-      .withUserConfiguration(StandaloneLoaderConfiguration.class)
-      .run(ctx -> {
-        KeyPolicyRegistry policies = ctx.getBean(KeyPolicyRegistry.class);
-        assertThat(policies.defaultPolicy().hasLoader()).isFalse();
-        assertThat(policies.resolve("any:42").loader()).isNull();
-      });
+  @Configuration(proxyBeanMethods = false)
+  @EnableConfigurationProperties({ TransportProperties.class, ZetaAppProperties.class })
+  static class TransportPropertiesConfig {}
+
+  @Configuration(proxyBeanMethods = false)
+  static class OrderedCustomizerConfig {
+
+    @Bean
+    @Order(1)
+    ZetaCacheCustomizer firstCustomizer(List<String> orderEvents) {
+      return builder -> orderEvents.add("cust1");
+    }
+
+    @Bean
+    @Order(2)
+    ZetaCacheCustomizer secondCustomizer(List<String> orderEvents) {
+      return builder -> orderEvents.add("cust2");
+    }
   }
 
   @Configuration(proxyBeanMethods = false)
   static class FallbackLoaderConfiguration {
 
     @Bean
-    ZetaWarmConfigurer fallbackConfigurer() {
+    ZetaKeyPolicyConfigurer fallbackConfigurer() {
       return registry -> registry.fallbackLoader(key -> "fallback-" + key);
     }
   }
@@ -380,7 +589,7 @@ class ZetaAutoConfigurationTest {
   static class StandaloneLoaderConfiguration {
 
     @Bean
-    CacheLoader<String, Object> standaloneLoader() {
+    CacheLoader<Object> standaloneLoader() {
       return key -> "orphan-" + key;
     }
   }

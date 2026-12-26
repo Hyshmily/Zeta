@@ -17,13 +17,36 @@ package io.github.hyshmily.zeta.cache;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
-import static org.mockito.Mockito.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
-import java.util.concurrent.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
@@ -31,19 +54,29 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests for {@link BroadcastBuffer} covering initialization, recording, flushing, scheduling, error
- * handling, and thread safety.
+ * Tests for {@link BroadcastBuffer} covering recording, flushing, cap enforcement, scheduling,
+ * error isolation, send-executor handoff, immediate invalidations, shutdown drain, and concurrency.
  */
+@ZetaContractTest
+@SuppressWarnings({ "FutureReturnValueIgnored" })
 class BroadcastBufferTest {
 
   private ScheduledExecutorService scheduler;
   private CacheSyncPublisher publisher;
-  private BroadcastBuffer buffer;
+
+  private final List<SyncEntry> sentRefreshes = Collections.synchronizedList(new ArrayList<>());
 
   @BeforeEach
   void setUp() {
     scheduler = Executors.newSingleThreadScheduledExecutor();
     publisher = mock(CacheSyncPublisher.class);
+    sentRefreshes.clear();
+    doAnswer(inv -> {
+      sentRefreshes.addAll(inv.getArgument(0));
+      return 0;
+    })
+      .when(publisher)
+      .broadcastRefreshBatch(anyList());
   }
 
   @AfterEach
@@ -51,410 +84,242 @@ class BroadcastBufferTest {
     scheduler.shutdownNow();
   }
 
-  // ── Constructor and basic initialization ──
-
-  /**
-   * Verifies that a BroadcastBuffer can be created with a scheduler and an empty publisher Optional
-   * without throwing.
-   */
-  @Test
-  void constructor_shouldAcceptMinimalParameters() {
-    assertThatCode(() -> new BroadcastBuffer(scheduler, null, 500, null)).doesNotThrowAnyException();
+  private CountDownLatch installCountingPublisher(AtomicInteger sent, int target) {
+    CountDownLatch latch = new CountDownLatch(1);
+    doAnswer(inv -> {
+      List<SyncEntry> batch = inv.getArgument(0);
+      sentRefreshes.addAll(batch);
+      if (sent.addAndGet(batch.size()) >= target) {
+        latch.countDown();
+      }
+      return 0;
+    })
+      .when(publisher)
+      .broadcastRefreshBatch(anyList());
+    return latch;
   }
 
-  /**
-   * Verifies that a BroadcastBuffer can be created with a custom flush delay.
-   */
-  @Test
-  void constructor_shouldAcceptCustomFlushDelay() {
-    assertThatCode(() -> new BroadcastBuffer(scheduler, null, 100L, null)).doesNotThrowAnyException();
+  private List<SyncEntry> captureRefreshes() {
+    verify(publisher, times(1)).broadcastRefreshBatch(anyList());
+    return sentRefreshes;
   }
 
-  // ── record() behavior ──
-
-  /**
-   * Verifies that recording a key populates the internal pending map, observable via flush side
-   * effects.
-   */
-  @Test
-  void record_shouldLazyInitPendingMap() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-    buf.record("key1", 1L, null);
-    buf.flush();
-    verify(publisher).broadcastRefresh("key1", 1L);
+  private List<SyncEntry> captureAllRefreshes() {
+    verify(publisher, org.mockito.Mockito.atLeastOnce()).broadcastRefreshBatch(anyList());
+    return sentRefreshes;
   }
 
-  /**
-   * Verifies that recording the same key twice merges by last-writer-wins — only the latest version
-   * is flushed.
-   */
+  private static ScheduledExecutorService capturingScheduler(List<Runnable> tasks) {
+    ScheduledExecutorService mocked = mock(ScheduledExecutorService.class);
+    @SuppressWarnings("unchecked")
+    ScheduledFuture<Object> armed = mock(ScheduledFuture.class);
+    when(armed.isDone()).thenReturn(false);
+    doAnswer(inv -> {
+      tasks.add(inv.getArgument(0));
+      return armed;
+    })
+      .when(mocked)
+      .schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+    return mocked;
+  }
+
   @Test
-  void record_shouldMergeSameKey_latestWins() {
+  void record_shouldMergeSameKey_andFlushDistinctKeys() {
     BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
     buf.record("key", 1L, null);
     buf.record("key", 5L, null);
+    buf.record("other", 2L, null);
     buf.flush();
-    verify(publisher).broadcastRefresh("key", 5L);
+
+    assertThat(captureRefreshes()).containsExactlyInAnyOrder(new SyncEntry("key", 5L), new SyncEntry("other", 2L));
     verifyNoMoreInteractions(publisher);
   }
 
-  /**
-   * Verifies that recording two different keys results in both being flushed.
-   */
-  @Test
-  void record_differentKeys_shouldBothBeFlushed() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-    buf.record("key1", 1L, null);
-    buf.record("key2", 2L, null);
-    buf.flush();
-    verify(publisher).broadcastRefresh("key1", 1L);
-    verify(publisher).broadcastRefresh("key2", 2L);
-  }
-
-  // ── flush() behavior ──
-
-  /**
-   * Verifies that flush sends all pending entries to the sync publisher.
-   */
-  @Test
-  void flush_shouldSendPendingToPublisher() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-    buf.record("a", 1L, null);
-    buf.record("b", 2L, null);
-    buf.flush();
-    verify(publisher).broadcastRefresh("a", 1L);
-    verify(publisher).broadcastRefresh("b", 2L);
-  }
-
-  /**
-   * Verifies that a send-executor rejection under a chunked snapshot drops only
-   * the rejected chunk: the first chunk's entries still reach the publisher and
-   * {@code saturationDrops} counts only the tail, so one saturated window
-   * strands at most a chunk of broadcasts.
-   */
   @Test
   void flush_chunkedSend_executorRejectsTail_shouldDeliverHeadAndCountDrops() {
     AtomicInteger submissions = new AtomicInteger();
-    Executor failingTailExecutor = task -> {
+    Executor failingTail = task -> {
       if (submissions.incrementAndGet() > 1) {
         throw new RejectedExecutionException("saturated");
       }
       task.run();
     };
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, failingTailExecutor);
+    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, failingTail);
     for (int i = 0; i < 1100; i++) {
       buf.record("k" + i, i, null);
     }
     buf.flush();
-    // Chunk 1 (1024 entries) ran through the executor; chunk 2 (76) was refused.
-    verify(publisher, times(1024)).broadcastRefresh(anyString(), anyLong());
-    assertThat(buf.saturationDrops()).isEqualTo(76);
+
+    assertThat(captureRefreshes()).hasSize(1024);
+    assertThat(buf.saturationDrops()).isEqualTo(76L);
   }
 
-  /**
-   * Verifies that flush does not throw when there is no publisher.
-   */
   @Test
-  void flush_withNoPublisher_shouldNotThrow() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, null, 500, null);
-    buf.record("key", 1L, null);
-    assertThatCode(buf::flush).doesNotThrowAnyException();
-  }
+  void flush_withNoPublisherOrNoRecords_isSafeNoOp() {
+    BroadcastBuffer noPub = new BroadcastBuffer(scheduler, null, 500L, null);
+    noPub.record("key", 1L, null);
+    assertThatCode(noPub::flush).doesNotThrowAnyException();
 
-  /**
-   * Verifies that flush with no records never calls the publisher.
-   */
-  @Test
-  void flush_withNoRecords_shouldNotPublish() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-    buf.flush();
+    BroadcastBuffer empty = new BroadcastBuffer(scheduler, publisher, 5000L, null);
+    empty.flush();
     verifyNoInteractions(publisher);
   }
 
-  // ── Size cap ──
-
-  /**
-   * Installs a counting answer on the publisher that releases the latch once the given number of
-   * broadcasts has been observed.
-   *
-   * @param sent   the counter incremented per broadcast
-   * @param target the add at which the latch is released
-   * @return the latch released when the target add is reached
-   */
-  private CountDownLatch installCountingPublisher(AtomicInteger sent, int target) {
-    CountDownLatch latch = new CountDownLatch(1);
-    doAnswer(inv -> {
-      if (sent.incrementAndGet() == target) {
-        latch.countDown();
-      }
-      return null;
-    })
-      .when(publisher)
-      .broadcastRefresh(anyString(), anyLong());
-    return latch;
-  }
-
-  /**
-   * The cap is a flush trigger, not a drop trigger: the record that fills the buffer expedites the
-   * flush instead of waiting out the debounce, so the next new key is not the one that starts
-   * losing hints.
-   */
   @Test
-  void record_whenReachingTheCap_shouldExpediteTheFlush() throws Exception {
-    AtomicInteger sent = new AtomicInteger(0);
+  void record_whenReachingCap_expeditesFlushAndContinuesBufferingAfterward() throws Exception {
+    AtomicInteger sent = new AtomicInteger();
     CountDownLatch allSent = installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES);
-
-    // Long flush delay: only the cap can make this flush run within the test's budget.
     BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
 
     for (int i = 0; i < BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
       buf.record("key-" + i, i, null);
     }
 
-    boolean flushed = allSent.await(10_000, TimeUnit.MILLISECONDS);
-    org.junit.jupiter.api.Assertions.assertTrue(flushed, "A full buffer should flush immediately");
+    assertThat(allSent.await(10, TimeUnit.SECONDS)).as("full buffer flushes immediately").isTrue();
     assertThat(sent).hasValue(BroadcastBuffer.MAX_PENDING_ENTRIES);
+    assertThat(buf.saturationDrops()).isZero();
+
+    buf.record("post-forced", 1L, null);
+    buf.flush();
+    assertThat(captureAllRefreshes()).contains(new SyncEntry("post-forced", 1L));
     assertThat(buf.saturationDrops()).isZero();
   }
 
-  /**
-   * A record that arrives while the buffer is still full is refused — the map stays bounded — and
-   * the refusal expedites a flush, so the hint is lost to the cap rather than to a full buffer that
-   * never drains.
-   */
   @Test
-  void record_whileTheBufferIsFull_shouldDropTheRecordAndForceFlush() {
-    // A scheduler that never runs the flush, so the buffer stays full for the second record.
+  void record_whileBufferFull_dropsOnlyNewKeysAndMergesExisting() {
     ScheduledExecutorService stalled = mock(ScheduledExecutorService.class);
-    when(publisher.broadcastRefresh(anyString(), anyLong())).thenReturn(true);
     BroadcastBuffer buf = new BroadcastBuffer(stalled, publisher, 5000L, null);
 
     for (int i = 0; i < BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
       buf.record("key-" + i, i, null);
     }
-    verify(publisher, never()).broadcastRefresh(anyString(), anyLong());
+    verify(publisher, never()).broadcastRefreshBatch(anyList());
 
     buf.record("key-cap", 1L, null);
-
     assertThat(buf.saturationDrops()).isEqualTo(1L);
+
+    buf.record("key-0", 2L, null);
+    assertThat(buf.saturationDrops()).isEqualTo(1L);
+
+    sentRefreshes.clear();
     buf.flush();
-    verify(publisher, times(BroadcastBuffer.MAX_PENDING_ENTRIES)).broadcastRefresh(anyString(), anyLong());
+    assertThat(captureAllRefreshes()).hasSize(BroadcastBuffer.MAX_PENDING_ENTRIES);
   }
 
-  /**
-   * Verifies that a forced flush swaps to a fresh map: records made after the forced flush are
-   * buffered normally and delivered by the next explicit flush.
-   */
-  @Test
-  void record_afterForcedFlush_shouldContinueBuffering() throws Exception {
-    AtomicInteger sent = new AtomicInteger(0);
-    installCountingPublisher(sent, BroadcastBuffer.MAX_PENDING_ENTRIES);
-
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-
-    for (int i = 0; i < BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
-      buf.record("key-" + i, i, null);
-    }
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-    while (sent.get() < BroadcastBuffer.MAX_PENDING_ENTRIES && System.nanoTime() < deadline) {
-      Thread.sleep(5L);
-    }
-    assertThat(sent).hasValue(BroadcastBuffer.MAX_PENDING_ENTRIES);
-
-    buf.record("post-forced", 1L, null);
-    buf.flush();
-    verify(publisher).broadcastRefresh("post-forced", 1L);
-    assertThat(buf.saturationDrops()).isZero();
-  }
-
-  // ── Scheduling behavior ──
-
-  /**
-   * Verifies that recording a key schedules a delayed flush that fires automatically after the
-   * configured delay.
-   */
   @Test
   void record_shouldScheduleDelayedFlush() throws Exception {
     CountDownLatch latch = new CountDownLatch(1);
-    CacheSyncPublisher spyPublisher = mock(CacheSyncPublisher.class);
     doAnswer(inv -> {
+      sentRefreshes.addAll(inv.getArgument(0));
       latch.countDown();
-      return null;
+      return 0;
     })
-      .when(spyPublisher)
-      .broadcastRefresh("auto-key", 1L);
+      .when(publisher)
+      .broadcastRefreshBatch(anyList());
 
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, spyPublisher, 100L, null);
+    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 50L, null);
     buf.record("auto-key", 1L, null);
 
-    boolean fired = latch.await(2000, TimeUnit.MILLISECONDS);
-    org.junit.jupiter.api.Assertions.assertTrue(fired, "Scheduled flush should have fired within timeout");
-    verify(spyPublisher).broadcastRefresh("auto-key", 1L);
+    assertThat(latch.await(2, TimeUnit.SECONDS)).as("scheduled flush fires").isTrue();
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("auto-key", 1L));
   }
 
-  /**
-   * Records do not cancel/re-arm the pending flush: a record arriving while a
-   * flush is already scheduled rides the ORIGINAL schedule — the flush swaps
-   * the whole pending map at fire time, so the later record is included in the
-   * same send cycle, and a steady write stream cannot push the flush out by
-   * another full delay per write.
-   */
   @Test
-  void record_whileFlushPending_shouldRideOriginalSchedule() throws Exception {
-    CountDownLatch flushed = new CountDownLatch(1);
-    CacheSyncPublisher spyPublisher = mock(CacheSyncPublisher.class);
-    doAnswer(inv -> {
-      flushed.countDown();
-      return null;
-    })
-      .when(spyPublisher)
-      .broadcastRefresh("second", 2L);
+  void record_whileFlushPending_ridesOriginalSchedule() {
+    List<Runnable> tasks = new ArrayList<>();
+    ScheduledExecutorService manual = capturingScheduler(tasks);
+    BroadcastBuffer buf = new BroadcastBuffer(manual, publisher, 400L, null);
 
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, spyPublisher, 400L, null);
-    long firstRecordAt = System.nanoTime();
     buf.record("first", 1L, null);
-    // Lands while the first record's flush is pending: the flush must NOT be
-    // pushed out to ~second + 400ms.
-    Thread.sleep(250);
     buf.record("second", 2L, null);
 
-    boolean fired = flushed.await(2, TimeUnit.SECONDS);
-    org.junit.jupiter.api.Assertions.assertTrue(fired, "Scheduled flush should have fired within timeout");
-    long elapsedMs = (System.nanoTime() - firstRecordAt) / 1_000_000;
-    org.junit.jupiter.api.Assertions.assertTrue(
-      elapsedMs < 600,
-      "Flush should ride the original schedule, not be rescheduled per record (fired at ~" + elapsedMs + "ms)"
-    );
-    // The later record is delivered by the same flush (map swapped at fire time).
-    verify(spyPublisher).broadcastRefresh("first", 1L);
-    verify(spyPublisher).broadcastRefresh("second", 2L);
+    verify(manual, times(1)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+    assertThat(tasks).hasSize(1);
+    tasks.get(0).run();
+    assertThat(captureRefreshes()).containsExactlyInAnyOrder(new SyncEntry("first", 1L), new SyncEntry("second", 2L));
+    verifyNoMoreInteractions(publisher);
   }
 
-  // ── Error handling ──
-
-  /**
-   * Verifies that when the publisher throws on one key, flush catches the exception, continues
-   * processing remaining keys and counts one failed broadcast.
-   */
   @Test
-  void flush_whenPublisherThrows_shouldNotPropagate() {
-    CacheSyncPublisher throwingPub = mock(CacheSyncPublisher.class);
-    doThrow(new RuntimeException("publisher failure")).when(throwingPub).broadcastRefresh("bad-key", 1L);
-    when(throwingPub.broadcastRefresh("good-key", 2L)).thenReturn(true);
+  void flush_whenPublisherThrowsOrReturnsFailures_isolatesAndCountsFailures() {
+    doThrow(new RuntimeException("publisher failure")).when(publisher).broadcastRefreshBatch(anyList());
 
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, throwingPub, 5000L, null);
-    buf.record("bad-key", 1L, null);
-    buf.record("good-key", 2L, null);
+    BroadcastBuffer throwing = new BroadcastBuffer(scheduler, publisher, 5000L, null);
+    throwing.record("bad-key", 1L, null);
+    throwing.record("good-key", 2L, null);
 
-    assertThatCode(buf::flush).doesNotThrowAnyException();
-    verify(throwingPub).broadcastRefresh("bad-key", 1L);
-    verify(throwingPub).broadcastRefresh("good-key", 2L);
-    assertThat(buf.sendFailures()).isEqualTo(1);
+    assertThatCode(throwing::flush).doesNotThrowAnyException();
+    assertThat(throwing.sendFailures()).isEqualTo(2L);
+
+    CacheSyncPublisher partial = mock(CacheSyncPublisher.class);
+    when(partial.broadcastRefreshBatch(anyList())).thenReturn(2);
+    BroadcastBuffer partialBuf = new BroadcastBuffer(scheduler, partial, 5000L, null);
+    partialBuf.record("k1", 1L, null);
+    partialBuf.record("k2", 2L, null);
+    partialBuf.record("k3", 3L, null);
+    partialBuf.flush();
+    assertThat(partialBuf.sendFailures()).isEqualTo(2L);
   }
 
-  /**
-   * The publisher's silent contract reports broker failures by returning {@code false}. The
-   * buffer must count them: a void broadcast would leave {@code sendFailures} at zero while the
-   * {@code zeta.stall.broadcast_storm.stopped.total} meter missed a broker outage.
-   */
   @Test
-  void flush_whenPublisherReturnsFalse_shouldCountSendFailures() {
-    CacheSyncPublisher failing = mock(CacheSyncPublisher.class);
-    when(failing.broadcastRefresh(anyString(), anyLong())).thenReturn(false);
-
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, failing, 5000L, null);
-    buf.record("a", 1L, null);
-    buf.record("b", 2L, null);
-    buf.flush();
-
-    assertThat(buf.sendFailures()).isEqualTo(2);
-  }
-
-  // ── Send executor isolation (design decisions: buffering and ordering) ──
-
-  /**
-   * Verifies that with a send executor, flush hands the send loop off asynchronously: the
-   * publisher is invoked on the executor thread, never on the calling thread.
-   */
-  @Test
-  void flush_withSendExecutor_shouldSendOnExecutorThread() throws Exception {
+  void flush_withSendExecutor_runsOffCallerThreadAndHandlesRejections() throws Exception {
     ExecutorService sendExecutor = Executors.newSingleThreadExecutor();
     try {
       AtomicReference<String> senderThread = new AtomicReference<>();
       doAnswer(inv -> {
+        sentRefreshes.addAll(inv.getArgument(0));
         senderThread.set(Thread.currentThread().getName());
-        return null;
+        return 0;
       })
         .when(publisher)
-        .broadcastRefresh("key", 1L);
+        .broadcastRefreshBatch(anyList());
 
       BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, sendExecutor);
       buf.record("key", 1L, null);
       buf.flush();
 
       sendExecutor.shutdown();
-      boolean finished = sendExecutor.awaitTermination(2, TimeUnit.SECONDS);
-      org.junit.jupiter.api.Assertions.assertTrue(finished, "Async send should finish within timeout");
-      verify(publisher).broadcastRefresh("key", 1L);
+      assertThat(sendExecutor.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(captureRefreshes()).containsExactly(new SyncEntry("key", 1L));
       assertThat(senderThread.get()).isNotNull().isNotEqualTo(Thread.currentThread().getName());
     } finally {
       sendExecutor.shutdownNow();
     }
   }
 
-  /**
-   * Verifies that a saturated send executor drops the batch without throwing and without
-   * invoking the publisher — the drop is deliberate backpressure (design decisions: sync messages), the next
-   * flush re-sends.
-   */
   @Test
-  void flush_whenSendExecutorRejects_shouldDropBatchWithoutThrowing() {
-    Executor rejecting = mock(Executor.class);
-    doThrow(new RejectedExecutionException("saturated")).when(rejecting).execute(any(Runnable.class));
-
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, rejecting);
-    buf.record("key", 1L, null);
-
-    assertThatCode(buf::flush).doesNotThrowAnyException();
-    verifyNoInteractions(publisher);
-  }
-
-  /**
-   * Verifies that a send executor throwing a non-rejection unchecked exception (caller-supplied
-   * executor SPI, e.g. a shutting-down custom pool) drops the batch without throwing into the
-   * caller: a deferred send is fire-and-forget and must never fail the write path that triggered
-   * it (design decisions: sync messages).
-   */
-  @Test
-  void flush_whenSendExecutorThrowsUnchecked_shouldDropBatchWithoutThrowing() {
-    Executor hostile = task -> {
-      throw new IllegalStateException("custom pool is shutting down");
+  void flush_whenSendExecutorRejectsOrThrowsUnchecked_dropsBatchWithoutThrowing() {
+    Executor rejecting = task -> {
+      throw new RejectedExecutionException("saturated");
     };
+    BroadcastBuffer rejected = new BroadcastBuffer(scheduler, publisher, 5000L, rejecting);
+    rejected.record("key", 1L, null);
+    assertThatCode(rejected::flush).doesNotThrowAnyException();
+    assertThat(rejected.saturationDrops()).isEqualTo(1L);
 
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, hostile);
-    buf.record("key", 1L, null);
-
-    assertThatCode(buf::flush).doesNotThrowAnyException();
-    assertThat(buf.saturationDrops()).isEqualTo(1);
+    Executor hostile = task -> {
+      throw new IllegalStateException("shutting down");
+    };
+    BroadcastBuffer thrown = new BroadcastBuffer(scheduler, publisher, 5000L, hostile);
+    thrown.record("key", 1L, null);
+    assertThatCode(thrown::flush).doesNotThrowAnyException();
+    assertThat(thrown.saturationDrops()).isEqualTo(1L);
     verifyNoInteractions(publisher);
   }
 
-  /**
-   * Verifies that a dropped batch is not replayed: after a saturation drop, the next flush
-   * delivers only its own entries (design decisions: buffering and ordering — loss is tolerated, recovery re-sends fresh state).
-   */
   @Test
-  void flush_whenSendExecutorRejectsOnce_shouldDeliverNextFlush() throws Exception {
-    AtomicInteger attempts = new AtomicInteger(0);
+  void flush_whenSendExecutorRejectsOnce_dropsFailedBatchAndDeliversNext() throws Exception {
+    AtomicInteger attempts = new AtomicInteger();
     ExecutorService sendExecutor = Executors.newSingleThreadExecutor();
     try {
       CountDownLatch sent = new CountDownLatch(1);
       doAnswer(inv -> {
+        sentRefreshes.addAll(inv.getArgument(0));
         sent.countDown();
-        return null;
+        return 0;
       })
         .when(publisher)
-        .broadcastRefresh("key2", 2L);
+        .broadcastRefreshBatch(anyList());
 
       Executor flaky = task -> {
         if (attempts.getAndIncrement() == 0) {
@@ -462,29 +327,22 @@ class BroadcastBufferTest {
         }
         sendExecutor.execute(task);
       };
-
       BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, flaky);
       buf.record("key1", 1L, null);
-      buf.flush(); // dropped
-
+      buf.flush();
       buf.record("key2", 2L, null);
-      buf.flush(); // delivered
+      buf.flush();
 
-      boolean delivered = sent.await(2, TimeUnit.SECONDS);
-      org.junit.jupiter.api.Assertions.assertTrue(delivered, "Next flush should be delivered within timeout");
-      verify(publisher).broadcastRefresh("key2", 2L);
+      assertThat(sent.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(captureRefreshes()).containsExactly(new SyncEntry("key2", 2L));
       verifyNoMoreInteractions(publisher);
     } finally {
       sendExecutor.shutdownNow();
     }
   }
 
-  /**
-   * Verifies that when the scheduler rejects the deferred flush scheduling, record degrades to a
-   * synchronous flush so the pending entry is still delivered.
-   */
   @Test
-  void record_whenScheduleRejected_shouldFlushSynchronously() {
+  void record_whenScheduleRejected_flushesSynchronously() {
     ScheduledExecutorService rejecting = mock(ScheduledExecutorService.class);
     when(rejecting.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenThrow(
       new RejectedExecutionException("saturated")
@@ -493,235 +351,189 @@ class BroadcastBufferTest {
     BroadcastBuffer buf = new BroadcastBuffer(rejecting, publisher, 5000L, null);
     buf.record("key1", 1L, null);
 
-    verify(publisher).broadcastRefresh("key1", 1L);
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("key1", 1L));
   }
 
-  /**
-   * Verifies that crossing the pending cap does not submit one scheduler task per
-   * record: the cap path arms (or re-arms) a single task, so a burst cannot bury
-   * the reporter flush tick or the sketch decay that share the pool.
-   *
-   * <p>Pinned by asserting {@code execute} is never used for the forced flush
-   * and that scheduling stays bounded as the burst continues.
-   */
   @Test
-  void record_whenCapExceeded_shouldNotSubmitOneTaskPerRecord() {
-    ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+  void record_whenCapExceeded_keepsSchedulingBounded() {
+    ScheduledExecutorService mocked = mock(ScheduledExecutorService.class);
     @SuppressWarnings("unchecked")
     ScheduledFuture<Object> armed = mock(ScheduledFuture.class);
-    doReturn(armed).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-    // An armed task that is already due: no re-arm needed, and no new task added.
+    doReturn(armed).when(mocked).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     when(armed.isDone()).thenReturn(false);
     when(armed.getDelay(any(TimeUnit.class))).thenReturn(0L);
 
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-
+    BroadcastBuffer buf = new BroadcastBuffer(mocked, publisher, 5000L, null);
     for (int i = 0; i < BroadcastBuffer.MAX_PENDING_ENTRIES + 50; i++) {
       buf.record("key-" + i, i, null);
     }
 
-    // The forced flush never uses execute(): the deferred task is the only outlet.
-    verify(scheduler, never()).execute(any(Runnable.class));
-    // A burst across the cap must not schedule a task per record: one arm for the
-    // deferral window plus at most one re-arm when the cap is first crossed.
-    verify(scheduler, atMost(3)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+    verify(mocked, never()).execute(any(Runnable.class));
+    verify(mocked, atMost(3)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
   }
 
-  /**
-   * Control for the test above: the deferral path does arm exactly one task, so
-   * the bounded-schedule assertion above is measuring the cap branch and not a
-   * buffer that never schedules anything.
-   */
   @Test
-  void record_firstRecord_shouldArmExactlyOneFlushTask() {
-    ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-    @SuppressWarnings("unchecked")
-    ScheduledFuture<Object> armed = mock(ScheduledFuture.class);
-    doReturn(armed).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-    when(armed.isDone()).thenReturn(false);
-
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-    buf.record("key1", 1L, null);
-
-    verify(scheduler, times(1)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-  }
-
-  /**
-   * Verifies that recording during a flush does not lose data — the concurrent record goes into a
-   * fresh map that will be flushed next time.
-   */
-  @Test
-  void flush_concurrentRecord_shouldNotLoseData() {
-    CacheSyncPublisher spyPub = mock(CacheSyncPublisher.class);
-    AtomicInteger callCount = new AtomicInteger(0);
-
+  void flush_concurrentRecordAndMultiThreadAccess_losesNoDistinctKeys() throws Exception {
+    AtomicInteger flushCount = new AtomicInteger();
     doAnswer(inv -> {
-      callCount.incrementAndGet();
-      return null;
+      List<SyncEntry> batch = inv.getArgument(0);
+      sentRefreshes.addAll(batch);
+      flushCount.addAndGet(batch.size());
+      return 0;
     })
-      .when(spyPub)
-      .broadcastRefresh(anyString(), anyLong());
+      .when(publisher)
+      .broadcastRefreshBatch(anyList());
 
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, spyPub, 5000L, null);
-    buf.record("pre-flush", 1L, null);
+    BroadcastBuffer single = new BroadcastBuffer(scheduler, publisher, 5000L, null);
+    single.record("pre-flush", 1L, null);
+    single.flush();
+    single.record("post-flush", 2L, null);
+    single.flush();
+    assertThat(captureAllRefreshes()).containsExactly(new SyncEntry("pre-flush", 1L), new SyncEntry("post-flush", 2L));
 
-    // flush swaps pending so the old map is iterated; record after swap goes to new map
-    buf.flush();
-    buf.record("post-flush", 2L, null);
-
-    // first flush saw "pre-flush" only
-    verify(spyPub).broadcastRefresh("pre-flush", 1L);
-
-    // second flush should see "post-flush"
-    buf.flush();
-    verify(spyPub).broadcastRefresh("post-flush", 2L);
-  }
-
-  // ── Thread safety ──
-
-  /**
-   * Verifies that concurrent recording and flushing from multiple threads does not cause data loss
-   * or exceptions.
-   */
-  @Test
-  void flush_concurrentAccess_shouldBeThreadSafe() throws Exception {
-    CacheSyncPublisher spyPub = mock(CacheSyncPublisher.class);
-    AtomicInteger flushCount = new AtomicInteger(0);
-    doAnswer(inv -> {
-      flushCount.incrementAndGet();
-      return null;
-    })
-      .when(spyPub)
-      .broadcastRefresh(anyString(), anyLong());
-
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, spyPub, 5000L, null);
-    int threadCount = 4;
-    int recordsPerThread = 100;
-
-    ExecutorService pool = Executors.newFixedThreadPool(threadCount);
-
-    for (int i = 0; i < threadCount; i++) {
-      int threadIdx = i;
-      pool.submit(() -> {
-        for (int j = 0; j < recordsPerThread; j++) {
-          buf.record("key-" + threadIdx + "-" + j, j, null);
-        }
-      });
+    flushCount.set(0);
+    BroadcastBuffer concurrent = new BroadcastBuffer(scheduler, publisher, 5000L, null);
+    int threads = 4;
+    int perThread = 100;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      for (int i = 0; i < threads; i++) {
+        int id = i;
+        pool.submit(() -> {
+          for (int j = 0; j < perThread; j++) {
+            concurrent.record("key-" + id + "-" + j, j, null);
+          }
+        });
+      }
+      pool.shutdown();
+      assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      pool.shutdownNow();
     }
 
-    pool.shutdown();
-    boolean terminated = pool.awaitTermination(5, TimeUnit.SECONDS);
-    org.junit.jupiter.api.Assertions.assertTrue(terminated, "Pool should terminate within timeout");
-
-    // All records are now submitted; a single flush drains everything
-    buf.flush();
-
-    // Every recorded key must have been sent at least once
-    int expectedDistinctKeys = threadCount * recordsPerThread;
-    int actualDistinctKeys = flushCount.get();
-
-    org.junit.jupiter.api.Assertions.assertEquals(
-      expectedDistinctKeys,
-      actualDistinctKeys,
-      "All distinct keys should be published exactly once"
-    );
+    concurrent.flush();
+    assertThat(flushCount).hasValue(threads * perThread);
   }
 
-  // ── Immediate INVALIDATE family ──
-
   @Test
-  void broadcastInvalidate_withPublisher_runsOnTheSendExecutor() throws Exception {
+  void broadcastInvalidateFamily_dispatchesImmediatelyAndFallsBackToCallerOnRejection() throws Exception {
     ExecutorService sendExecutor = Executors.newSingleThreadExecutor();
     try {
-      BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, sendExecutor);
+      BroadcastBuffer asyncBuf = new BroadcastBuffer(scheduler, publisher, 5000L, sendExecutor);
       CountDownLatch latch = new CountDownLatch(1);
       doAnswer(inv -> {
         latch.countDown();
-        return null;
+        return true;
       })
         .when(publisher)
         .broadcastInvalidate("key5", 1L);
 
-      buf.invalidate("key5", 1L);
-
+      asyncBuf.invalidate("key5", 1L);
       assertThat(latch.await(2, TimeUnit.SECONDS)).isTrue();
       verify(publisher).broadcastInvalidate("key5", 1L);
     } finally {
       sendExecutor.shutdownNow();
     }
-  }
 
-  @Test
-  void broadcastInvalidate_withoutExecutor_runsInline() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-    buf.invalidate("key5b", 1L);
+    BroadcastBuffer inlineBuf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
+    inlineBuf.invalidate("key5b", 1L);
     verify(publisher, timeout(1000)).broadcastInvalidate("key5b", 1L);
-  }
 
-  @Test
-  void broadcastInvalidate_withoutPublisher_isNoOp() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, null, 5000L, null);
-    assertThatCode(() -> buf.invalidate("key6", 2L)).doesNotThrowAnyException();
-  }
+    List<SyncEntry> entries = List.of(new SyncEntry("a", 1L), new SyncEntry("b", 2L));
+    inlineBuf.invalidateBatch(entries);
+    verify(publisher).broadcastInvalidateBatch(entries);
+    inlineBuf.invalidateAll(9L);
+    verify(publisher).broadcastInvalidateAll(9L);
 
-  @Test
-  void invalidate_withRejectingExecutor_publishesOnTheCallerThread() {
+    BroadcastBuffer noPub = new BroadcastBuffer(scheduler, null, 5000L, null);
+    assertThatCode(() -> noPub.invalidate("key6", 2L)).doesNotThrowAnyException();
+
     Executor rejecting = command -> {
       throw new RejectedExecutionException("saturated");
     };
     when(publisher.broadcastInvalidate("key7", 3L)).thenReturn(true);
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, rejecting);
-
-    buf.invalidate("key7", 3L);
-
-    // An invalidation is not a refresh hint: losing it would leave peers serving a removed value
-    // until their hard TTL, so the caller's thread pays for the send instead.
+    BroadcastBuffer fallback = new BroadcastBuffer(scheduler, publisher, 5000L, rejecting);
+    fallback.invalidate("key7", 3L);
     verify(publisher).broadcastInvalidate("key7", 3L);
-    assertThat(buf.invalidatesDropped()).isZero();
-  }
+    assertThat(fallback.invalidatesDropped()).isZero();
 
-  @Test
-  void invalidate_whenThePublisherFails_countsTheUndeliveredMessage() {
+    long droppedBefore = inlineBuf.invalidatesDropped();
     when(publisher.broadcastInvalidate("key8", 4L)).thenReturn(false);
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-
-    buf.invalidate("key8", 4L);
-
-    assertThat(buf.invalidatesDropped()).isEqualTo(1L);
-  }
-
-  /**
-   * The entry cap bounds the buffer: past it a record for a new key is dropped and counted instead
-   * of growing the map, while a record for an already buffered key still merges (it adds no entry).
-   */
-  @Test
-  void record_pastTheEntryCap_dropsOnlyNewKeys() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 60_000L, null);
-    for (int i = 0; i <= BroadcastBuffer.MAX_PENDING_ENTRIES; i++) {
-      buf.record("k" + i, 1L, null);
-    }
-    assertThat(buf.saturationDrops()).isEqualTo(1L);
-
-    buf.record("k0", 2L, null); // merges into the existing entry, no new slot
-    assertThat(buf.saturationDrops()).isEqualTo(1L);
+    inlineBuf.invalidate("key8", 4L);
+    assertThat(inlineBuf.invalidatesDropped() - droppedBefore).isEqualTo(1L);
   }
 
   @Test
-  void broadcastInvalidateBatch_sendsOneChunk() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-    List<SyncEntry> entries = List.of(new SyncEntry("a", 1L), new SyncEntry("b", 2L));
-    buf.invalidateBatch(entries);
-    verify(publisher).broadcastInvalidateBatch(entries);
+  void invalidate_asyncMicroBatchesMultipleKeysAndDrainsOnDestroy() {
+    List<Runnable> pending = new ArrayList<>();
+    Executor manual = pending::add;
+    List<SyncEntry> sentInvalidates = new ArrayList<>();
+    doAnswer(inv -> {
+      sentInvalidates.addAll(inv.getArgument(0));
+      return true;
+    })
+      .when(publisher)
+      .broadcastInvalidateBatch(anyList());
+    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, manual);
+
+    buf.invalidate("k1", 1L);
+    buf.invalidate("k1", 3L);
+    buf.invalidate("k2", 2L);
+    assertThat(pending).hasSize(1);
+    pending.remove(0).run();
+
+    verify(publisher).broadcastInvalidateBatch(anyList());
+    assertThat(sentInvalidates).containsExactlyInAnyOrder(new SyncEntry("k1", 3L), new SyncEntry("k2", 2L));
+
+    buf.invalidate("k3", 4L);
+    buf.destroy();
+    verify(publisher).broadcastInvalidate("k3", 4L);
   }
 
   @Test
-  void broadcastInvalidateAll_sendsOneClear() {
-    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, null);
-    buf.invalidateAll(9L);
-    verify(publisher).broadcastInvalidateAll(9L);
+  void invalidate_sustainedRejectionWithConcurrentWritesDrainsIteratively() {
+    int iterations = 1_500;
+    Executor rejecting = command -> {
+      throw new RejectedExecutionException("saturated");
+    };
+    AtomicInteger maxDepth = new AtomicInteger();
+    AtomicInteger published = new AtomicInteger();
+    AtomicReference<BroadcastBuffer> bufferRef = new AtomicReference<>();
+    doAnswer(inv -> {
+      String key = inv.getArgument(0);
+      long version = inv.getArgument(1);
+      int depth = Thread.currentThread().getStackTrace().length;
+      maxDepth.accumulateAndGet(depth, Math::max);
+      int seq = published.incrementAndGet();
+      if (seq < iterations) {
+        // Re-enter via invalidation enqueueing while the rejected drain is active.
+        bufferRef.get().invalidate("k-" + seq, version + 1L);
+      }
+      return true;
+    })
+      .when(publisher)
+      .broadcastInvalidate(any(), anyLong());
+    doAnswer(inv -> {
+      List<SyncEntry> batch = inv.getArgument(0);
+      int depth = Thread.currentThread().getStackTrace().length;
+      maxDepth.accumulateAndGet(depth, Math::max);
+      int seq = published.addAndGet(batch.size());
+      if (seq < iterations) {
+        bufferRef.get().invalidate("k-" + seq, seq + 1L);
+      }
+      return true;
+    })
+      .when(publisher)
+      .broadcastInvalidateBatch(anyList());
+
+    BroadcastBuffer buf = new BroadcastBuffer(scheduler, publisher, 5000L, rejecting);
+    bufferRef.set(buf);
+    buf.invalidate("k-0", 1L);
+
+    assertThat(published.get()).isEqualTo(iterations);
+    assertThat(maxDepth.get()).isLessThan(100);
   }
 
-  /** Shutdown sends the last window inline, so the send executor's own shutdown cannot drop it. */
   @Test
   void destroy_drainsPendingSynchronouslyEvenWithExecutor() {
     Executor neverRuns = command -> {};
@@ -730,6 +542,6 @@ class BroadcastBufferTest {
 
     buf.destroy();
 
-    verify(publisher).broadcastRefresh("key13", 9L);
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("key13", 9L));
   }
 }

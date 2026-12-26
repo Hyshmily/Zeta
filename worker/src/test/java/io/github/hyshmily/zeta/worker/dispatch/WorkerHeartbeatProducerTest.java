@@ -18,17 +18,23 @@ package io.github.hyshmily.zeta.worker.dispatch;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerHeartbeatProducer;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
-import io.github.hyshmily.zeta.worker.transport.RecordingMembershipSink;
+import io.github.hyshmily.zeta.worker.testkit.RecordingMembershipSink;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 /**
  * Heartbeat payload: the Worker incarnation and its tenant. A heartbeat is liveness evidence on its
  * own, so nothing about readiness is computed here.
  */
+@ZetaUnitTest
+@ResourceLock(value = ZetaLocks.TIME_SOURCE, mode = ResourceAccessMode.READ)
 class WorkerHeartbeatProducerTest {
 
   @Test

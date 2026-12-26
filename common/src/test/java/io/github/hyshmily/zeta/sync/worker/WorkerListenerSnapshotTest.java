@@ -17,21 +17,28 @@ package io.github.hyshmily.zeta.sync.worker;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.heat.CoolContext;
+import io.github.hyshmily.zeta.heat.DecisionKind;
+import io.github.hyshmily.zeta.heat.HeatContext;
+import io.github.hyshmily.zeta.heat.HeatContextFactory;
 import io.github.hyshmily.zeta.heat.HeatDirectory;
-import io.github.hyshmily.zeta.heat.HotKeyContext;
-import io.github.hyshmily.zeta.heat.HotKeyContextFactory;
-import io.github.hyshmily.zeta.heat.HotKeyHandler;
-import io.github.hyshmily.zeta.heat.HotKeyListener;
-import io.github.hyshmily.zeta.model.DecisionKind;
+import io.github.hyshmily.zeta.heat.HeatLease;
+import io.github.hyshmily.zeta.heat.HeatListener;
+import io.github.hyshmily.zeta.heat.HeatPolicy;
+import io.github.hyshmily.zeta.heat.HotContext;
+import io.github.hyshmily.zeta.heat.WorkerDecision;
+import io.github.hyshmily.zeta.sync.DecisionProperties;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.sync.Await;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
-import io.github.hyshmily.zeta.util.TimeSource;
 import java.lang.reflect.Proxy;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -43,6 +50,7 @@ import org.junit.jupiter.api.Test;
  * <p>Every grant and every revocation is applied on the ordered per-key dispatcher, so the
  * assertions wait for the dispatcher rather than for the transport call to return.
  */
+@ZetaContractTest
 class WorkerListenerSnapshotTest {
 
   private static final String NODE = "worker-1";
@@ -55,34 +63,51 @@ class WorkerListenerSnapshotTest {
   private final List<String> events = new CopyOnWriteArrayList<>();
 
   private HeatDirectory heat;
-  private HotKeyContextFactory contexts;
-  private HotKeyHandler handler;
+  private HeatContextFactory contexts;
+  private HeatPolicy handler;
   private WorkerListener listener;
 
   @BeforeEach
   void setUp() {
     heat = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
-    handler = new HotKeyHandler() {
+    handler = new HeatPolicy() {
       @Override
-      public void onHot(HotKeyContext context) {
+      public void onHot(HotContext context) {
         events.add("hot:" + context.decision().key());
       }
 
       @Override
-      public void onCool(HotKeyContext context) {
+      public void onCool(CoolContext context) {
         events.add("cool:" + context.decision().key());
       }
     };
-    contexts = (decision, newlyHot, lease, endedLease, endReason, fromSnapshot) ->
-      context(decision, newlyHot, fromSnapshot);
-    listener = newListener(new WorkerListenerProperties());
+    contexts = new HeatContextFactory() {
+      @Override
+      public HotContext hot(
+        WorkerDecision decision,
+        boolean newlyHot,
+        HeatLease lease,
+        HeatLease replacedLease,
+        boolean fromSnapshot
+      ) {
+        return (HotContext) context(HotContext.class, decision, newlyHot, fromSnapshot);
+      }
+
+      @Override
+      public CoolContext cool(
+        WorkerDecision decision,
+        HeatLease endedLease,
+        HeatLease.EndReason endReason,
+        boolean fromSnapshot
+      ) {
+        return (CoolContext) context(CoolContext.class, decision, false, fromSnapshot);
+      }
+    };
+    listener = newListener(new DecisionProperties());
   }
 
   @AfterEach
   void tearDown() {
-    // The clock offsets are JVM-global and absolute: a test that leaves +61 s in place shifts the
-    // monotonic axis under every class that runs later in this fork.
-    TimeSource.setTimeOffsetForTest(0L, 0L);
     listener.destroy();
     scheduler.shutdownNow();
   }
@@ -156,8 +181,8 @@ class WorkerListenerSnapshotTest {
    */
   @Test
   void aQueuedHotIsEndedByTheSnapshotThatDidNotListIt() {
-    WorkerListenerProperties parked = new WorkerListenerProperties();
-    parked.setJitterMs(300);
+    DecisionProperties parked = new DecisionProperties();
+    parked.setJitter(Duration.ofMillis(300));
     listener = newListener(parked);
 
     listener.onFrame(WireCodec.encodeDecision("queued", DecisionKind.HOT, 3L, EPOCH, 1L, NODE, APP));
@@ -178,14 +203,14 @@ class WorkerListenerSnapshotTest {
    * that died mid-walk would pin the keys it had already collected for the life of the process.
    */
   @Test
-  void anAbandonedAssemblyIsDroppedByItsAgeBoundEvenWhenItIsTheOnlyOne() {
+  void anAbandonedAssemblyIsDroppedByItsAgeBoundEvenWhenItIsTheOnlyOne(VirtualClock clock) {
     seededLease("missed-cool");
 
     // A chunk that is not the last one leaves the assembly behind; the link then dies.
     listener.onSnapshot(frame(1L, 0, false, new HotSnapshot.Entry("a", 2L)));
     await(() -> heat.isClusterHot("a"));
 
-    TimeSource.setTimeOffsetForTest(0L, 61_000L);
+    clock.advanceMono(Duration.ofSeconds(61));
 
     // Any later chunk re-runs the sweep, whether or not it belongs to that sequence.
     listener.onSnapshot(frame(2L, 0, false, new HotSnapshot.Entry("b", 2L)));
@@ -219,8 +244,8 @@ class WorkerListenerSnapshotTest {
    */
   @Test
   void aParkedChunkOfAnAbandonedSequenceIsEndedByTheNextCompleteSnapshot() {
-    WorkerListenerProperties parked = new WorkerListenerProperties();
-    parked.setJitterMs(300);
+    DecisionProperties parked = new DecisionProperties();
+    parked.setJitter(Duration.ofMillis(300));
     listener = newListener(parked);
 
     // Sequence #1 is cut off after chunk 0: its grant for "ghost" is parked, not applied.
@@ -245,8 +270,8 @@ class WorkerListenerSnapshotTest {
    */
   @Test
   void aLateFrameOfAnOlderEpochDoesNotHideTheReconciliationOfTheCurrentOne() {
-    WorkerListenerProperties parked = new WorkerListenerProperties();
-    parked.setJitterMs(300);
+    DecisionProperties parked = new DecisionProperties();
+    parked.setJitter(Duration.ofMillis(300));
     listener = newListener(parked);
 
     // The current incarnation's chunk 0 parks "ghost" and records epoch 2.
@@ -261,14 +286,14 @@ class WorkerListenerSnapshotTest {
     await(() -> heat.isClusterHot("fresh"));
   }
 
-  private WorkerListener newListener(WorkerListenerProperties properties) {
+  private WorkerListener newListener(DecisionProperties properties) {
     // A non-empty listener list makes the notification branch run alongside the handler.
     return new WorkerListener(
       properties,
       scheduler,
       heat,
       handler,
-      List.of(new HotKeyListener() {}),
+      List.of(new HeatListener() {}),
       contexts,
       null,
       APP
@@ -303,20 +328,22 @@ class WorkerListenerSnapshotTest {
   }
 
   /** A context stub for the facts this test's handler reads, without a mocking framework. */
-  private static HotKeyContext context(WorkerDecision decision, boolean newlyHot, boolean fromSnapshot) {
-    return (HotKeyContext) Proxy.newProxyInstance(
-      HotKeyContext.class.getClassLoader(),
-      new Class<?>[] { HotKeyContext.class },
-      (proxy, method, args) ->
-        switch (method.getName()) {
-          case "decision" -> decision;
-          case "newlyHot" -> newlyHot;
-          case "fromSnapshot" -> fromSnapshot;
-          case "toString" -> "HotKeyContext[" + decision.key() + "]";
-          case "hashCode" -> System.identityHashCode(proxy);
-          case "equals" -> proxy == args[0];
-          default -> defaultValue(method.getReturnType());
-        }
+  private static HeatContext context(
+    Class<? extends HeatContext> type,
+    WorkerDecision decision,
+    boolean newlyHot,
+    boolean fromSnapshot
+  ) {
+    return (HeatContext) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type }, (proxy, method, args) ->
+      switch (method.getName()) {
+        case "decision" -> decision;
+        case "newlyHot" -> newlyHot;
+        case "fromSnapshot" -> fromSnapshot;
+        case "toString" -> "HeatContext[" + decision.key() + "]";
+        case "hashCode" -> System.identityHashCode(proxy);
+        case "equals" -> proxy == args[0];
+        default -> defaultValue(method.getReturnType());
+      }
     );
   }
 
@@ -352,18 +379,6 @@ class WorkerListenerSnapshotTest {
   }
 
   private static void await(java.util.function.BooleanSupplier condition) {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-    while (System.nanoTime() < deadline) {
-      if (condition.getAsBoolean()) {
-        return;
-      }
-      try {
-        Thread.sleep(5L);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        return;
-      }
-    }
-    throw new AssertionError("condition not met within 3s");
+    Await.until(condition, Duration.ofSeconds(3));
   }
 }

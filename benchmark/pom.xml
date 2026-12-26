@@ -24,7 +24,7 @@
   <properties>
     <jmh.version>1.37</jmh.version>
     <!-- Never published: same convention as the worker module. -->
-    <maven.deploy.skip>true</maven.deploy.skip>
+    <zeta.publish.skip>true</zeta.publish.skip>
     <!-- No tests here; skip Surefire and JaCoCo so `mvn test` / `mvn verify` do not fail on a benchmark-only module. -->
     <jacoco.skip>true</jacoco.skip>
     <skipTests>true</skipTests>
@@ -35,6 +35,20 @@
       <groupId>io.github.hyshmily</groupId>
       <artifactId>zeta</artifactId>
       <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-transport-grpc</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-worker</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.openjdk.jol</groupId>
+      <artifactId>jol-core</artifactId>
     </dependency>
     <dependency>
       <groupId>org.openjdk.jmh</groupId>
@@ -54,14 +68,25 @@
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
-        <artifactId>maven-compiler-plugin</artifactId>
+        <artifactId>maven-dependency-plugin</artifactId>
         <configuration>
-          <!-- Benchmark only runs the JMH metadata generator; the inherited Error Prone / NullAway
-               plugin is not on this module's processor path, so the parent's -Xplugin argument is
-               cleared here rather than pulling the analyzer into a never-published module. -->
-          <compilerArgs combine.self="override">
-            <arg>-XDcompilePolicy=simple</arg>
-          </compilerArgs>
+          <ignoredUnusedDeclaredDependencies>
+            <dep>org.openjdk.jmh:jmh-generator-annprocess</dep>
+          </ignoredUnusedDeclaredDependencies>
+          <ignoredUsedUndeclaredDependencies>
+            <dep>com.github.ben-manes.caffeine:caffeine</dep>
+            <dep>io.micrometer:micrometer-core</dep>
+            <dep>io.grpc:grpc-stub</dep>
+          </ignoredUsedUndeclaredDependencies>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <!-- Benchmark only runs the JMH metadata generator; the inherited Error Prone / NullAway
+             plugin is not on this module's processor path, so the parent's -Xplugin argument is
+             cleared here rather than pulling the analyzer into a never-published module. -->
+        <configuration>
           <annotationProcessorPaths combine.self="override">
             <path>
               <groupId>org.openjdk.jmh</groupId>
@@ -70,11 +95,28 @@
             </path>
           </annotationProcessorPaths>
         </configuration>
+        <executions>
+          <execution>
+            <id>default-compile</id>
+            <configuration>
+              <compilerArgs combine.self="override">
+                <arg>-XDcompilePolicy=simple</arg>
+              </compilerArgs>
+            </configuration>
+          </execution>
+          <execution>
+            <id>default-testCompile</id>
+            <configuration>
+              <compilerArgs combine.self="override">
+                <arg>-XDcompilePolicy=simple</arg>
+              </compilerArgs>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>
-        <version>3.6.0</version>
         <executions>
           <execution>
             <phase>package</phase>
@@ -90,6 +132,9 @@
                   <excludes>
                     <exclude>module-info.class</exclude>
                     <exclude>META-INF/versions/*/module-info.class</exclude>
+                    <exclude>META-INF/*.SF</exclude>
+                    <exclude>META-INF/*.DSA</exclude>
+                    <exclude>META-INF/*.RSA</exclude>
                   </excludes>
                 </filter>
               </filters>
@@ -97,6 +142,7 @@
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                   <mainClass>org.openjdk.jmh.Main</mainClass>
                 </transformer>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer" />
               </transformers>
             </configuration>
           </execution>

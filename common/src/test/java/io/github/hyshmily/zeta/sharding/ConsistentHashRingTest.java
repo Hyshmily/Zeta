@@ -23,6 +23,7 @@ import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -34,6 +35,7 @@ import org.slf4j.LoggerFactory;
  * Tests for {@link ConsistentHashRing}, covering node management, key routing, distribution
  * evenness, virtual node logic, and resilience to node removal.
  */
+@ZetaContractTest
 class ConsistentHashRingTest {
 
   /**
@@ -245,14 +247,20 @@ class ConsistentHashRingTest {
     ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("node-a", "node-b", "node-c"));
 
-    java.util.concurrent.Executors.newFixedThreadPool(10).invokeAll(
-      java.util.Collections.nCopies(20, () -> {
-        for (int i = 0; i < 200; i++) {
-          assertThat(ring.locateNode("concurrent-key-" + i, s -> true)).isIn("node-a", "node-b", "node-c");
-        }
-        return null;
-      })
-    );
+    java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(10);
+    try {
+      pool.invokeAll(
+        java.util.Collections.nCopies(20, () -> {
+          for (int i = 0; i < 200; i++) {
+            assertThat(ring.locateNode("concurrent-key-" + i, s -> true)).isIn("node-a", "node-b", "node-c");
+          }
+          return null;
+        })
+      );
+    } finally {
+      pool.shutdownNow();
+      assertThat(pool.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+    }
   }
 
   /**

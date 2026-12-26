@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker.detection;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -23,7 +24,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.heat.ZetaDecision;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
@@ -34,9 +36,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /** The sweep's relief handoff and the already-hot report fast path. */
+@ZetaUnitTest
 class DetectionPipelineTest {
 
   private SlidingWindowDetector detector;
+  private RuleResolver.View view;
   private RuleResolver rules;
   private HotKeyRegistry registry;
   private DecisionDispatcher dispatcher;
@@ -44,7 +48,9 @@ class DetectionPipelineTest {
   @BeforeEach
   void setUp() {
     detector = mock(SlidingWindowDetector.class);
+    view = mock(RuleResolver.View.class);
     rules = mock(RuleResolver.class);
+    when(rules.current()).thenReturn(view);
     registry = mock(HotKeyRegistry.class);
     dispatcher = mock(DecisionDispatcher.class);
   }
@@ -80,7 +86,17 @@ class DetectionPipelineTest {
     pipeline(120_000L).onReport("hot", 5L, batchSlice);
 
     verify(detector).recordCountAtSlice("hot", 5L, batchSlice);
-    verify(detector, never()).addCountAtSlice(anyString(), anyLong(), anyLong());
+    verify(detector, never()).addCountAtSlice(anyString(), anyLong(), anyLong(), anyBoolean());
+  }
+
+  @Test
+  void anExactRuleBypassesTheAdmissionGate() {
+    when(view.hasExactRule("vip")).thenReturn(true);
+    when(detector.addCountAtSlice("vip", 2L, 7L, true)).thenReturn(2L);
+
+    pipeline(120_000L).onReport("vip", 2L, 7L);
+
+    verify(detector).addCountAtSlice("vip", 2L, 7L, true);
   }
 
   @Test
@@ -95,9 +111,9 @@ class DetectionPipelineTest {
 
   @Test
   void aRefusedPromotionIsNeverHandedToTheDispatcher() {
-    when(detector.addCountAtSlice("k", 2L, 7L)).thenReturn(9L);
+    when(detector.addCountAtSlice("k", 2L, 7L, false)).thenReturn(9L);
     RuleBinding binding = mock(RuleBinding.class);
-    when(rules.resolveIfEligible("k", 9L)).thenReturn(binding);
+    when(view.resolveIfEligible("k", 9L)).thenReturn(binding);
     when(registry.promote("k", binding)).thenReturn(null);
 
     pipeline(120_000L).onReport("k", 2L, 7L);
@@ -106,9 +122,9 @@ class DetectionPipelineTest {
   }
 
   private HE stubPromotion(ZetaDecision decision) {
-    when(detector.addCountAtSlice("k", 2L, 7L)).thenReturn(9L);
+    when(detector.addCountAtSlice("k", 2L, 7L, false)).thenReturn(9L);
     RuleBinding binding = mock(RuleBinding.class);
-    when(rules.resolveIfEligible("k", 9L)).thenReturn(binding);
+    when(view.resolveIfEligible("k", 9L)).thenReturn(binding);
     HE entry = mock(HE.class);
     when(entry.version()).thenReturn(decision.decisionVersion());
     when(registry.promote("k", binding)).thenReturn(entry);

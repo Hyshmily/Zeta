@@ -18,15 +18,17 @@ package io.github.hyshmily.zeta.sync;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.DecisionStamp;
-import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import io.github.hyshmily.zeta.heat.DecisionKind;
+import io.github.hyshmily.zeta.heat.DecisionStamp;
+import io.github.hyshmily.zeta.heat.WorkerDecision;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
 /**
  * The decision model: the lease kind predicates and the flat key's prefix helpers. Wire encoding
  * and decoding are covered by {@code WireCodecTest}.
  */
+@ZetaUnitTest
 class WorkerDecisionTest {
 
   /** The kind is read from the stamp, so the HOT/COOL predicates cannot disagree with it. */
@@ -46,9 +48,9 @@ class WorkerDecisionTest {
   /** The decision carries the business key verbatim: there is nothing to decode. */
   @Test
   void theRecordCarriesTheBusinessKeyUnchanged() {
-    WorkerDecision decision = new WorkerDecision(7L, "users:42", stamp(DecisionKind.HOT));
+    WorkerDecision decision = new WorkerDecision("users:42", stamp(DecisionKind.HOT), 7L);
 
-    assertThat(decision.id()).isEqualTo(7L);
+    assertThat(decision.traceId()).isEqualTo(7L);
     assertThat(decision.key()).isEqualTo("users:42");
     assertThat(decision.stamp().version()).isEqualTo(9L);
     assertThat(decision.stamp().kind()).isEqualTo(DecisionKind.HOT);
@@ -57,7 +59,7 @@ class WorkerDecisionTest {
   /** Reachability is {@code startsWith}, and the caller owns the separator. */
   @Test
   void inPrefixMatchesTheCallersSpellingWithoutInventingABoundary() {
-    WorkerDecision users = new WorkerDecision(1L, "users:42", stamp(DecisionKind.HOT));
+    WorkerDecision users = WorkerDecision.of("users:42", stamp(DecisionKind.HOT));
 
     assertThat(users.inPrefix("users:")).isTrue();
     assertThat(users.inPrefix("users:4")).isTrue();
@@ -65,24 +67,24 @@ class WorkerDecisionTest {
     // A flat key has no segment boundary: "user" collects "users:42" too.
     assertThat(users.inPrefix("user")).isTrue();
     // ... which is why a scheme that must not leak pairs its names with the separator.
-    assertThat(new WorkerDecision(1L, "users_audit:1", stamp(DecisionKind.HOT)).inPrefix("users:")).isFalse();
+    assertThat(WorkerDecision.of("users_audit:1", stamp(DecisionKind.HOT)).inPrefix("users:")).isFalse();
   }
 
   /** A null prefix is a caller error, not a silent "matches nothing"; it is refused like a blank one. */
   @Test
   void inPrefixRejectsAnAbsentPrefix() {
-    WorkerDecision decision = new WorkerDecision(1L, "users:42", stamp(DecisionKind.HOT));
+    WorkerDecision decision = WorkerDecision.of("users:42", stamp(DecisionKind.HOT));
 
     assertThatThrownBy(() -> decision.inPrefix(null)).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
   void stripPrefix_returnsSuffixOnMatchNullOtherwiseAndRejectsInvalidPrefix() {
-    WorkerDecision decision = new WorkerDecision(1L, "users:42", stamp(DecisionKind.HOT));
+    WorkerDecision decision = WorkerDecision.of("users:42", stamp(DecisionKind.HOT));
 
     assertThat(decision.stripPrefix("users:")).isEqualTo("42");
     assertThat(decision.stripPrefix("orders:")).isNull();
-    assertThat(new WorkerDecision(1L, "users_audit:1", stamp(DecisionKind.HOT)).stripPrefix("users:")).isNull();
+    assertThat(WorkerDecision.of("users_audit:1", stamp(DecisionKind.HOT)).stripPrefix("users:")).isNull();
     assertThatThrownBy(() -> decision.stripPrefix(" ")).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> decision.stripPrefix(null)).isInstanceOf(IllegalArgumentException.class);
   }
@@ -90,13 +92,13 @@ class WorkerDecisionTest {
   /** A blank cache key names no valid L1 entry and is refused at construction. */
   @Test
   void constructorRejectsABlankCacheKey() {
-    assertThatThrownBy(() -> new WorkerDecision(1L, "   ", stamp(DecisionKind.HOT))).isInstanceOf(
+    assertThatThrownBy(() -> WorkerDecision.of("   ", stamp(DecisionKind.HOT))).isInstanceOf(
       IllegalArgumentException.class
     );
   }
 
   private static WorkerDecision decision(DecisionKind kind) {
-    return new WorkerDecision(1L, "user:42", stamp(kind));
+    return WorkerDecision.of("user:42", stamp(kind));
   }
 
   private static DecisionStamp stamp(DecisionKind kind) {

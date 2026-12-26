@@ -18,15 +18,16 @@ package io.github.hyshmily.zeta.transport.wire;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.DecisionStamp;
+import io.github.hyshmily.zeta.heat.DecisionKind;
+import io.github.hyshmily.zeta.heat.DecisionStamp;
+import io.github.hyshmily.zeta.heat.WorkerDecision;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
+import io.github.hyshmily.zeta.sync.SyncEvent;
+import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
-import io.github.hyshmily.zeta.sync.local.SyncEvent;
-import io.github.hyshmily.zeta.sync.local.SyncType;
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
-import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.Test;
  * sees the sender before a count can size an allocation, and a frame that contradicts its own
  * declared structure is rejected instead of partially imported.
  */
+@ZetaUnitTest
 class WireCodecTest {
 
   private static final Predicate<String> ACCEPT_ALL = app -> true;
@@ -89,11 +91,10 @@ class WireCodecTest {
   @Test
   void aDecisionRoundTripsItsStampAndTraceId() {
     for (DecisionKind kind : DecisionKind.values()) {
-      WorkerDecision original = new WorkerDecision(3L, "user:42", new DecisionStamp(9L, "worker-1", 17L, kind));
+      WorkerDecision original = new WorkerDecision("user:42", new DecisionStamp(9L, "worker-1", 17L, kind), 3L);
 
       WorkerDecision decoded = WireCodec.decodeDecision(decisionFrame(original, "order"), ACCEPT_ALL);
 
-      assertThat(decoded).isNotNull();
       assertThat(decoded).isEqualTo(original);
       assertThat(decoded.kind()).isEqualTo(kind);
     }
@@ -115,14 +116,14 @@ class WireCodecTest {
 
   @Test
   void aDecisionFromAnotherTenantIsRejected() {
-    WorkerDecision decision = new WorkerDecision(1L, "k", new DecisionStamp(1L, "w", 1L, DecisionKind.HOT));
+    WorkerDecision decision = new WorkerDecision("k", new DecisionStamp(1L, "w", 1L, DecisionKind.HOT), 1L);
 
     assertThat(WireCodec.decodeDecision(decisionFrame(decision, "order"), "other"::equals)).isNull();
   }
 
   @Test
   void aNonPositiveDecisionVersionIsDroppedAtTheBoundary() {
-    WorkerDecision unorderable = new WorkerDecision(1L, "k", new DecisionStamp(0L, "w", 1L, DecisionKind.HOT));
+    WorkerDecision unorderable = new WorkerDecision("k", new DecisionStamp(0L, "w", 1L, DecisionKind.HOT), 1L);
 
     assertThat(WireCodec.decodeDecision(decisionFrame(unorderable, "order"), ACCEPT_ALL)).isNull();
   }
@@ -149,7 +150,7 @@ class WireCodecTest {
   @Test
   void aNullableSenderNameStaysDistinctFromAnEmptyOne() {
     AtomicReference<String> seen = new AtomicReference<>("-");
-    WorkerDecision decision = new WorkerDecision(1L, "k", new DecisionStamp(1L, null, 0L, DecisionKind.HOT));
+    WorkerDecision decision = new WorkerDecision("k", new DecisionStamp(1L, null, 0L, DecisionKind.HOT), 1L);
     Predicate<String> observe = app -> {
       seen.set(app);
       return true;
@@ -224,7 +225,7 @@ class WireCodecTest {
       SyncEvent message = ((WireCodec.SingleSync) decoded).event();
       assertThat(message.type()).isEqualTo(type);
       assertThat(message.version()).isEqualTo(5L);
-      assertThat(message.id()).isEqualTo(11L);
+      assertThat(message.traceId()).isEqualTo(11L);
       assertThat(message.key()).isEqualTo(type == SyncType.INVALIDATE_ALL ? null : key);
     }
   }
@@ -294,6 +295,62 @@ class WireCodecTest {
     }
   }
 
+  @Test
+  void aRefreshBatchDecodesIntoPerKeyRefreshesAndRejectsOtherBatchTypes() {
+    WireFrame frame = WireCodec.encodeSyncBatch(
+      "order",
+      "inst-1",
+      7L,
+      SyncType.REFRESH,
+      12L,
+      List.of(new SyncEntry("a", 7L), new SyncEntry("b", 9L))
+    );
+
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+
+    assertThat(decoded).isInstanceOf(WireCodec.BatchSync.class);
+    WireCodec.BatchSync batch = (WireCodec.BatchSync) decoded;
+    assertThat(batch.maxVersion()).isEqualTo(9L);
+    assertThat(batch.entries()).containsExactly(
+      new SyncEvent("a", SyncType.REFRESH, 7L, 12L),
+      new SyncEvent("b", SyncType.REFRESH, 9L, 12L)
+    );
+    assertThatThrownBy(() ->
+      WireCodec.encodeSyncBatch("order", "inst-1", 7L, SyncType.INVALIDATE_ALL, 12L, List.of(new SyncEntry("a", 1L)))
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      WireCodec.encodeSyncBatch("order", "inst-1", 7L, SyncType.INVALIDATE_PREFIX, 12L, List.of(new SyncEntry("a", 1L)))
+    ).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void frameBatchRoundTripsAndZeroAllocSyncRoutingMatchesExpectedBytes() {
+    WireFrame f1 = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "w-1", 2L, "order"));
+    WireFrame f2 = WireCodec.encodeDecision("k", DecisionKind.HOT, 5L, 2L, 3L, "w-1", "order");
+    WireFrame batch = WireCodec.encodeFrameBatch(new WireFrame[] { f1, f2 }, 2);
+
+    List<WireFrame> unpacked = new java.util.ArrayList<>();
+    WireCodec.decodeFrameBatch(batch, unpacked::add);
+    assertThat(unpacked).containsExactly(f1, f2);
+
+    byte[] tenantBytes = WireCodec.encodedNullableString("order");
+    byte[] peerBytes = WireCodec.encodedNullableString("inst-1");
+    WireFrame sync = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
+    WireFrame foreign = WireCodec.encodeSync("other", "inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
+    WireFrame otherOrigin = WireCodec.encodeSync("order", "inst-9", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
+    ByteWriter nullOriginWriter = new ByteWriter(32);
+    nullOriginWriter.writeByte(WireFrame.TAG_SYNC);
+    nullOriginWriter.writeNullableString("order");
+    nullOriginWriter.writeNullableString(null);
+    WireFrame nullOrigin = new WireFrame(nullOriginWriter.takeBytes());
+
+    assertThat(WireCodec.matchesSyncTenant(sync, tenantBytes)).isTrue();
+    assertThat(WireCodec.matchesSyncTenant(foreign, tenantBytes)).isFalse();
+    assertThat(WireCodec.syncOriginInstance(sync, tenantBytes.length, "inst-1", peerBytes)).isSameAs("inst-1");
+    assertThat(WireCodec.syncOriginInstance(otherOrigin, tenantBytes.length, "inst-1", peerBytes)).isEqualTo("inst-9");
+    assertThat(WireCodec.syncOriginInstance(nullOrigin, tenantBytes.length, "inst-1", peerBytes)).isNull();
+  }
+
   /** Wire operation bytes are explicit and independent of enum declaration order. */
   @Test
   void syncWireCodesAreExplicitAndStable() {
@@ -312,6 +369,11 @@ class WireCodecTest {
     assertThat(
       syncWireCode(WireCodec.encodeSyncBatch("order", "inst-1", 7L, 1L, List.of(new SyncEntry("k", 5L))))
     ).isEqualTo((byte) 5);
+    assertThat(
+      syncWireCode(
+        WireCodec.encodeSyncBatch("order", "inst-1", 7L, SyncType.REFRESH, 1L, List.of(new SyncEntry("k", 5L)))
+      )
+    ).isEqualTo((byte) 6);
   }
 
   private static byte syncWireCode(WireFrame frame) {
@@ -354,7 +416,7 @@ class WireCodecTest {
       stamp.kind(),
       stamp.version(),
       stamp.epoch(),
-      decision.id(),
+      decision.traceId(),
       stamp.nodeId(),
       appName
     );

@@ -23,13 +23,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.github.hyshmily.zeta.CacheLoader;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.annotation.ZetaCacheAdvisor;
 import io.github.hyshmily.zeta.annotation.ZetaCacheInterceptor;
 import io.github.hyshmily.zeta.annotation.ZetaCached;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
+import io.github.hyshmily.zeta.policy.GetPolicy;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 
 @DisplayName("ZetaAnnotationAutoConfiguration")
+@ZetaContractTest
 class ZetaAnnotationAutoConfigurationTest {
 
   private final ApplicationContextRunner runner = new ApplicationContextRunner().withConfiguration(
@@ -147,7 +149,7 @@ class ZetaAnnotationAutoConfigurationTest {
     Zeta zeta = mock(Zeta.class);
     HotKeyCache cache = mock(HotKeyCache.class);
     when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
-      CacheLoader<String, Object> loader = invocation.getArgument(1);
+      CacheLoader<Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
 

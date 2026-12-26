@@ -1,0 +1,6 @@
+# WireCodec golden vector: bad-truncated-header (negative)
+# tag: 3 (TAG_DECISION)
+# payload: truncated mid-header after appName length 0 (null) and kind 1 (HOT)
+# expected: decodeDecision throws IndexOutOfBoundsException
+
+03 00 01

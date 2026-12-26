@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.worker.dispatch.connection;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /** The default epoch file keeps a deployment-supplied worker id a valid file name. */
+@ZetaUnitTest
 class WorkerEpochStoreTest {
 
   @Test
@@ -130,6 +132,17 @@ class WorkerEpochStoreTest {
         "epoch.lock"
       );
     }
+  }
+
+  @Test
+  void workerIdentityTrimsNodeIdAndRejectsInvalidValues() {
+    WorkerIdentity identity = new WorkerIdentity("  worker-1  ", 0L);
+
+    assertThat(identity.nodeId()).isEqualTo("worker-1");
+    assertThat(identity.epoch()).isZero();
+    assertThatThrownBy(() -> new WorkerIdentity(null, 1L)).isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> new WorkerIdentity("   ", 1L)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> new WorkerIdentity("worker-1", -1L)).isInstanceOf(IllegalArgumentException.class);
   }
 
   private static long readEpoch(Path path) throws Exception {

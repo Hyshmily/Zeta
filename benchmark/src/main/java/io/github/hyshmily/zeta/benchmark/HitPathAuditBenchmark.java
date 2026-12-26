@@ -18,17 +18,19 @@ package io.github.hyshmily.zeta.benchmark;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaDetectorProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaLoadProperties;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
+import io.github.hyshmily.zeta.policy.GetPolicy;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -190,26 +192,28 @@ public class HitPathAuditBenchmark {
       return t;
     });
 
-    ZetaProperties props = new ZetaProperties();
-    Cache<String, CacheEntry> caffeine = buildL1Table(props);
+    ZetaCacheProperties cacheProps = new ZetaCacheProperties();
+    ZetaDetectorProperties detectorProps = new ZetaDetectorProperties();
+    ZetaLoadProperties loadProps = new ZetaLoadProperties();
+    Cache<String, CacheEntry> caffeine = buildL1Table(cacheProps);
 
     HeavyKeeper sketch = new HeavyKeeper(
-      props.getTopK(),
-      props.getWidth(),
-      props.getDepth(),
-      props.getDecay(),
-      props.getMinCount(),
-      props.getExpelledQueueCapacity(),
-      props.getSketchWindowCount(),
+      detectorProps.getTopK(),
+      ZetaDetectorProperties.WIDTH,
+      ZetaDetectorProperties.DEPTH,
+      ZetaDetectorProperties.DECAY,
+      detectorProps.getMinCount(),
+      ZetaDetectorProperties.EXPELLED_QUEUE_CAPACITY,
+      ZetaDetectorProperties.SKETCH_WINDOW_COUNT,
       true
     );
     HotKeyDetector detector = new HotKeyDetector(sketch);
-    EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, props);
+    EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, cacheProps);
     BackgroundRefresher refresher = new DefaultBackgroundRefresher(
       caffeine,
-      new BackgroundReloader(refreshPool, refreshPool, props.getRefreshTimeoutMs(), null),
+      new BackgroundReloader(refreshPool, refreshPool, loadProps.refreshTimeoutMillis(), null),
       entryLifecycle,
-      props.effectiveRefreshMaxPools()
+      loadProps.effectiveRefreshConcurrency(2)
     );
     BroadcastBuffer broadcast = new BroadcastBuffer(scheduler, null, 500, null);
     accessCounter = new AccessCounter(detector, null, scheduler, 50L, 500L);
@@ -250,10 +254,9 @@ public class HitPathAuditBenchmark {
    * with {@link HotHitBenchmark}, whose table must stay in the same shape.
    */
   @SuppressWarnings("unchecked")
-  static Cache<String, CacheEntry> buildL1Table(ZetaProperties properties) {
-    var cfg = properties.getCache();
+  static Cache<String, CacheEntry> buildL1Table(ZetaCacheProperties properties) {
     Caffeine<Object, Object> builder = Caffeine.newBuilder();
-    builder.maximumSize(cfg.getMaxSize());
+    builder.maximumSize(properties.getMaxSize());
     builder.recordStats();
     Caffeine<String, CacheEntry> typed = builder.expireAfter(
       new Expiry<String, CacheEntry>() {

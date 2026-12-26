@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.annotation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -25,16 +26,15 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.github.hyshmily.zeta.CacheLoader;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
-import java.lang.reflect.Field;
+import io.github.hyshmily.zeta.policy.GetPolicy;
+import io.github.hyshmily.zeta.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.PutPolicy;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
 import org.junit.jupiter.api.BeforeEach;
@@ -62,6 +62,7 @@ import org.springframework.core.Ordered;
  *       because the read's loader proceeds into it.</li>
  * </ul>
  */
+@ZetaUnitTest
 @DisplayName("ZetaCacheAdvisor")
 class ZetaCacheAdvisorTest {
 
@@ -106,7 +107,7 @@ class ZetaCacheAdvisorTest {
 
   private void readRunsBody() {
     when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
-      CacheLoader<String, Object> loader = invocation.getArgument(1);
+      CacheLoader<Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
   }
@@ -225,7 +226,7 @@ class ZetaCacheAdvisorTest {
     int[] engineDepth = { -1 };
     when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
       engineDepth[0] = depth[0];
-      CacheLoader<String, Object> loader = invocation.getArgument(1);
+      CacheLoader<Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
     proxy(new TransactionalReader(), tx).load("42");
@@ -288,6 +289,10 @@ class ZetaCacheAdvisorTest {
     private String privateRead(String id) {
       return id;
     }
+
+    public String callPrivate(String id) {
+      return privateRead(id);
+    }
   }
 
   @Test
@@ -317,7 +322,9 @@ class ZetaCacheAdvisorTest {
     assertThat(matches(type.getMethod("remove", String.class))).isTrue();
     assertThat(matches(type.getMethod("plain", String.class))).isFalse();
     assertThat(matches(type.getMethod("staticRead", String.class))).isFalse();
-    assertThat(matches(type.getDeclaredMethod("privateRead", String.class))).isFalse();
+    assertThat(proxy(new VerbService()).callPrivate("42")).isEqualTo("42");
+    verify(cache, never()).getIfFresh(anyString(), anyBoolean());
+    verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   static class InvalidVerbService {
@@ -390,22 +397,13 @@ class ZetaCacheAdvisorTest {
     java.lang.reflect.Method declared = DualKeyReader.class.getMethod("load", String.class);
 
     assertThat(matches(implementation)).isTrue();
+    CachePlan implPlan = resolver.lookupPlanForMethod(implementation, DualKeyReaderImpl.class);
+    CachePlan declaredPlan = resolver.lookupPlanForMethod(declared, DualKeyReaderImpl.class);
 
-    Field resolverField = ZetaCacheInterceptor.class.getDeclaredField("resolver");
-    resolverField.setAccessible(true);
-    Object resolver = resolverField.get(interceptor);
-
-    Field classPlans = PlanResolver.class.getDeclaredField("classPlans");
-    classPlans.setAccessible(true);
-    Object table = ((Map<?, ?>) classPlans.get(resolver)).get(DualKeyReaderImpl.class);
-    java.lang.reflect.Method plansAccessor = table.getClass().getDeclaredMethod("plans");
-    plansAccessor.setAccessible(true);
-    Map<?, ?> plans = (Map<?, ?>) plansAccessor.invoke(table);
-
-    assertThat(plans).hasSize(2);
-    assertThat(plans.get(declared))
+    assertThat(implPlan).isNotNull();
+    assertThat(declaredPlan)
       .as("the interface verb reuses the implementation's plan instead of compiling it twice")
-      .isSameAs(plans.get(implementation));
+      .isSameAs(implPlan);
   }
 
   private boolean matches(java.lang.reflect.Method method) {

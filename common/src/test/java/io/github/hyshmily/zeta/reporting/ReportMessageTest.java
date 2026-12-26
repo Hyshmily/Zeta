@@ -18,9 +18,11 @@ package io.github.hyshmily.zeta.reporting;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
 /** Pins the parallel-array contract: {@code size} addresses both arrays and nothing else. */
+@ZetaUnitTest
 class ReportMessageTest {
 
   @Test

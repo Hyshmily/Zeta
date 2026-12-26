@@ -20,48 +20,40 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+@ZetaContractTest
+@SuppressWarnings({ "FutureReturnValueIgnored" })
 class ClusterHealthViewTest {
 
   /** Advance applied by {@link #expire()}; larger than the 5 s window the view is built with. */
-  private static final long EXPIRE_STEP_MS = 6_000L;
+  private static final Duration EXPIRE_STEP = Duration.ofMillis(6_000L);
 
-  private static long monoOffsetMs;
-
+  private VirtualClock clock;
   private HealthView view;
 
   @BeforeEach
-  void setUp() {
+  void setUp(VirtualClock clock) {
+    this.clock = clock;
     view = new ClusterHealth(5000);
-  }
-
-  @AfterEach
-  void resetClock() {
-    monoOffsetMs = 0L;
-    TimeSource.setTimeOffsetForTest(0, 0);
   }
 
   private static WorkerHeartbeatMessage hb(String workerId, long epoch) {
     return new WorkerHeartbeatMessage(0L, workerId, epoch, null);
   }
 
-  /**
-   * Moves the monotonic clock past the view's liveness window, so every Worker recorded before it is
-   * stale. A heartbeat carries no readiness flag: freshness is the only liveness evidence, so a test
-   * that needs a dead Worker moves the clock instead of sending an unready heartbeat.
-   */
-  private static void expire() {
-    monoOffsetMs += EXPIRE_STEP_MS;
-    TimeSource.setTimeOffsetForTest(0, monoOffsetMs);
+  private void expire() {
+    clock.advanceMono(EXPIRE_STEP);
   }
 
   // ── onHeartbeat ──
@@ -232,7 +224,7 @@ class ClusterHealthViewTest {
 
     // w1's heartbeat expires (300ms); the TTL safety net (100ms) forces a
     // recomputation that sees the timeout.
-    Thread.sleep(500);
+    clock.advanceMono(Duration.ofMillis(500L));
     assertThat(fast.isClusterHealthy()).isFalse();
   }
 

@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.sharding;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.sharding.ClusterHealth.WorkerHealthRecord;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
  * window, and the [floor, configured] clamp. The static {@code timeoutMs}
  * stops being a flat threshold and becomes the warm-up window and the ceiling.
  */
+@ZetaUnitTest
 class HealthViewAdaptiveTimeoutTest {
 
   private static WorkerHealthRecord recordAt(long now) {

@@ -1,0 +1,8 @@
+# WireCodec golden vector: heartbeat (positive)
+# format: versionless tagged frame (WireFrame v1 layout)
+# tag: 4 (TAG_HEARTBEAT)
+# payload: appName="order", id=3, epoch=17, workerId="worker-1"
+# expected: WorkerHeartbeatMessage(3, "worker-1", 17, "order")
+
+04 06 6F 72 64 65 72 00 00 00 00 00 00 00 03 00
+00 00 00 00 00 00 11 08 77 6F 72 6B 65 72 2D 31

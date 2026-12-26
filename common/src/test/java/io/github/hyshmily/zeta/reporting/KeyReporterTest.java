@@ -30,8 +30,10 @@ import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.ReportSink;
-import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,14 +42,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+@ZetaContractTest
 class KeyReporterTest {
 
-  private static final long REPORT_INTERVAL_MS = 50;
   private static final int QUEUE_CAPACITY = 1000;
   private static final long AWAIT_TIMEOUT_MS = 5000;
 
@@ -104,25 +105,20 @@ class KeyReporterTest {
     counter.record(key, 1L, Zeta.TagMode.RECORD);
   }
 
-  private void awaitPublish(int minCount) throws InterruptedException {
-    long deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS;
-    while (System.currentTimeMillis() < deadline) {
-      if (testPublisher.publishCount >= minCount) {
-        return;
-      }
-      Thread.sleep(10);
-    }
+  private static final Duration AWAIT_TIMEOUT = Duration.ofMillis(AWAIT_TIMEOUT_MS);
+
+  private void awaitPublish(int minCount) {
+    Await.until(() -> testPublisher.publishCount >= minCount, AWAIT_TIMEOUT);
   }
 
-  private void awaitDropped(long minCount) throws InterruptedException {
-    long deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS;
-    while (System.currentTimeMillis() < deadline) {
-      KeyReporter.DispatcherStats stats = reporter.dispatcherStats();
-      if (stats != null && stats.dropped() >= minCount) {
-        return;
-      }
-      Thread.sleep(10);
-    }
+  private void awaitDropped(long minCount) {
+    Await.until(
+      () -> {
+        KeyReporter.DispatcherStats stats = reporter.dispatcherStats();
+        return stats != null && stats.dropped() >= minCount;
+      },
+      AWAIT_TIMEOUT
+    );
   }
 
   @Test
@@ -189,7 +185,7 @@ class KeyReporterTest {
     int beforeStop = testPublisher.publishCount;
     reporter.stop();
     record(reporterCounter, "key-c");
-    Thread.sleep(REPORT_INTERVAL_MS * 3 + 200);
+    reporterCounter.destroy();
     assertThat(testPublisher.publishCount).isEqualTo(beforeStop);
   }
 
@@ -232,32 +228,28 @@ class KeyReporterTest {
     record(reporterCounter, "key-y");
     // Wait until both keys appear across all messages (eager swap may
     // split keys across multiple batches).
-    long deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS;
-    boolean allSeen = false;
-    while (System.currentTimeMillis() < deadline) {
-      Map<String, Long> merged = mergedCounts();
-      if (merged.containsKey("key-x") && merged.containsKey("key-y")) {
-        allSeen = true;
-        break;
-      }
-      Thread.sleep(10);
-    }
-    assertThat(allSeen).isTrue();
+    Await.until(
+      () -> {
+        Map<String, Long> merged = mergedCounts();
+        return merged.containsKey("key-x") && merged.containsKey("key-y");
+      },
+      AWAIT_TIMEOUT
+    );
   }
 
   @Test
-  void gracefulDegradation_shouldDropRecordsWhenClusterUnhealthy() throws Exception {
+  void gracefulDegradation_shouldDropRecordsWhenClusterUnhealthy() {
     reporter.start();
     record(reporterCounter, "ghost-key");
-    Thread.sleep(REPORT_INTERVAL_MS * 3 + 500);
+    reporterCounter.destroy();
     assertThat(testPublisher.publishCount).isZero();
   }
 
   @Test
-  void flush_shouldNotPublishWhenNoRecords() throws Exception {
+  void flush_shouldNotPublishWhenNoRecords() {
     registerWorker(healthView, "worker-1");
     reporter.start();
-    Thread.sleep(REPORT_INTERVAL_MS * 3 + 200);
+    reporterCounter.destroy();
     assertThat(testPublisher.publishCount).isZero();
   }
 
@@ -279,9 +271,7 @@ class KeyReporterTest {
     registerWorker(healthView, "worker-1");
     reporter.start();
     record(reporterCounter, "");
-    // The WaveCounter drops blank keys at add() (documented: "blank keys
-    // are silently ignored"), so an empty report must never publish.
-    Thread.sleep(REPORT_INTERVAL_MS * 3 + 200);
+    reporterCounter.destroy();
     assertThat(testPublisher.publishCount).isZero();
   }
 
@@ -316,18 +306,7 @@ class KeyReporterTest {
     }
     // Wait until all 100 distinct keys appear across all messages (periodic flush may
     // eager swap may split keys across multiple batches).
-    long deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS;
-    boolean allSeen = false;
-    long total = 0L;
-    while (System.currentTimeMillis() < deadline) {
-      total = totalCounts();
-      if (total >= 100) {
-        allSeen = true;
-        break;
-      }
-      Thread.sleep(10);
-    }
-    assertThat(allSeen).isTrue();
+    Await.until(() -> totalCounts() >= 100, AWAIT_TIMEOUT);
   }
 
   @Test
@@ -407,17 +386,16 @@ class KeyReporterTest {
       // First flush: locateNode throws inside the detached routing task.
       record(failingCounter, "boom-key");
 
-      AtomicLong unroutable = new AtomicLong(-1);
-      long deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS;
-      while (System.currentTimeMillis() < deadline) {
-        unroutable.set(unroutableDropCounter(failing).get());
-        if (unroutable.get() > 0) {
-          break;
-        }
-        Thread.sleep(10);
-      }
-      // The failed batch's key was counted, not silently lost.
-      assertThat(unroutable.get()).isPositive();
+      Await.until(
+        () -> {
+          KeyReporter.RoutingStats stats = failing.routingStats();
+          return stats != null && stats.unroutableKeys() > 0;
+        },
+        AWAIT_TIMEOUT
+      );
+      KeyReporter.RoutingStats stats = failing.routingStats();
+      assertThat(stats).isNotNull();
+      assertThat(stats.unroutableKeys()).isPositive();
       assertThat(testPublisher.publishCount).isZero();
 
       // A later batch routes normally — the flush loop survived the failure.
@@ -429,11 +407,50 @@ class KeyReporterTest {
     }
   }
 
-  /** Reflection accessor for the private unroutable-drop counter. */
-  private static AtomicLong unroutableDropCounter(DefaultKeyReporter reporter) throws Exception {
-    Field f = DefaultKeyReporter.class.getDeclaredField("unroutableDropCounter");
-    f.setAccessible(true);
-    return (AtomicLong) f.get(reporter);
+  @Test
+  void sinkThrowingRuntimeExceptionIncrementsPublishFailedAndConsumerSurvives() {
+    AtomicBoolean failFirst = new AtomicBoolean(true);
+    ReportSink flakySink = (target, message) -> {
+      if (failFirst.getAndSet(false)) {
+        throw new IllegalStateException("sink boom");
+      }
+      return testPublisher.publish(target, message);
+    };
+    DefaultKeyReporter resilient = new DefaultKeyReporter(
+      flakySink,
+      "testApp",
+      QUEUE_CAPACITY,
+      100,
+      1,
+      ring,
+      healthView
+    );
+    AccessCounter counter = new AccessCounter(
+      mock(io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector.class),
+      resilient,
+      scheduler,
+      50L,
+      AccessCounter.DEFAULT_DETECTOR_INTERVAL_MS
+    );
+    counter.afterPropertiesSet();
+    registerWorker(healthView, "worker-1");
+    resilient.start();
+    try {
+      record(counter, "first-key");
+      Await.until(
+        () -> {
+          KeyReporter.DispatcherStats stats = resilient.dispatcherStats();
+          return stats != null && stats.publishFailed() == 1L;
+        },
+        AWAIT_TIMEOUT
+      );
+
+      record(counter, "second-key");
+      awaitPublish(1);
+      assertThat(mergedCounts()).containsKey("second-key");
+    } finally {
+      resilient.stop();
+    }
   }
 
   /** Sums every published count of {@code key} across the batches the sink saw. */

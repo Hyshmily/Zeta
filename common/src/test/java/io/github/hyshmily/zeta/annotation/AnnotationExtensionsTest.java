@@ -30,14 +30,15 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.github.hyshmily.zeta.CacheLoader;
 import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
-import io.github.hyshmily.zeta.exception.ZetaModeException;
+import io.github.hyshmily.zeta.policy.GetPolicy;
+import io.github.hyshmily.zeta.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.PutPolicy;
+import io.github.hyshmily.zeta.testkit.AnnotationHarness;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -48,55 +49,48 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
-import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.core.annotation.AliasFor;
 
-@DisplayName("annotation extensions")
+@ZetaUnitTest
 class AnnotationExtensionsTest {
 
   private Zeta zeta;
   private HotKeyCache cache;
   private PlanResolver resolver;
-  private ZetaCacheInterceptor interceptor;
+  private AnnotationHarness harness;
 
   @BeforeEach
   void setUp() {
     zeta = mock(Zeta.class);
     cache = mock(HotKeyCache.class);
     resolver = new PlanResolver(null);
-    interceptor = new ZetaCacheInterceptor(zeta, cache, resolver);
+    harness = AnnotationHarness.create(zeta, cache, resolver);
     when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
-      CacheLoader<String, Object> loader = invocation.getArgument(1);
+      CacheLoader<Object> loader = invocation.getArgument(1);
       return loader.load(invocation.getArgument(0));
     });
   }
 
-  /** The flat key an attribute such as {@code "'users:' + #id"} produces. */
-  private static String key(String family, Object value) {
-    return family + ":" + value;
-  }
-
-  @SuppressWarnings("unchecked")
   private <T> T proxy(T target) {
-    return proxy(target, interceptor);
+    return harness.proxy(target);
   }
 
-  @SuppressWarnings("unchecked")
-  private <T> T proxy(T target, ZetaCacheInterceptor advice) {
-    ProxyFactory factory = new ProxyFactory(target);
-    ZetaCacheAdvisor advisor = new ZetaCacheAdvisor(resolver);
-    advisor.setAdvice(advice);
-    factory.addAdvisor(advisor);
-    return (T) factory.getProxy();
+  private static Throwable rootCause(Throwable error) {
+    Throwable cause = error;
+    while (cause.getCause() != null) {
+      cause = cause.getCause();
+    }
+    return cause;
   }
 
-  // ---------------------------------------------------------------------
-  // condition
-  // ---------------------------------------------------------------------
+  record Saved(String id, String status) {}
 
   static class ConditionalRead {
 
@@ -110,7 +104,6 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a false read condition bypasses the cache before the null key is resolved")
   void falseReadConditionBypassesBeforeKeyResolution() {
     ConditionalRead target = new ConditionalRead();
     ConditionalRead service = proxy(target);
@@ -120,7 +113,7 @@ class AnnotationExtensionsTest {
     verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
 
     assertThat(service.load("42")).isEqualTo("v-42");
-    verify(cache).get(eq(key("users", "42")), any(CacheLoader.class), any(GetPolicy.class), any());
+    verify(cache).get(eq("users:42"), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
   static class ConditionalWrite {
@@ -132,7 +125,6 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a false write condition runs the body without resolving the key or writing")
   void falseWriteConditionSkipsTheWrite() {
     ConditionalWrite service = proxy(new ConditionalWrite());
 
@@ -140,26 +132,20 @@ class AnnotationExtensionsTest {
     verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
 
     assertThat(service.save("42")).isEqualTo("s-42");
-    verify(zeta).put(eq(key("users", "42")), eq("s-42"), any(PutPolicy.class));
+    verify(zeta).put(eq("users:42"), eq("s-42"), any(PutPolicy.class));
   }
 
   static class BrokenConditionReader {
 
-    final AtomicInteger calls = new AtomicInteger();
-
     @ZetaCached(key = "'users:' + (#p0)", condition = "#p0.charAt(99) == 'x'")
     public String load(String id) {
-      calls.incrementAndGet();
       return "v-" + id;
     }
   }
 
   @Test
-  @DisplayName("a condition evaluation failure is thrown to the caller")
   void brokenConditionIsThrown() {
-    BrokenConditionReader service = proxy(new BrokenConditionReader());
-
-    assertThatThrownBy(() -> service.load("42")).isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(() -> proxy(new BrokenConditionReader()).load("42")).isInstanceOf(RuntimeException.class);
     verify(cache, never()).get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any());
   }
 
@@ -172,14 +158,10 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a constant condition is evaluated without an invocation context")
   void constantConditionUsesTheCache() {
     assertThat(proxy(new ConstantConditionReader()).load("42")).isEqualTo("v-42");
-
-    verify(cache).get(eq(key("users", "42")), any(CacheLoader.class), any(GetPolicy.class), any());
+    verify(cache).get(eq("users:42"), any(CacheLoader.class), any(GetPolicy.class), any());
   }
-
-  record Saved(String id, String status) {}
 
   static class ResultConditionInvalidator {
 
@@ -198,43 +180,13 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("an after-the-body invalidation condition sees the unwrapped result")
   void afterBodyConditionSeesTheResult() {
     proxy(new ResultConditionInvalidator()).rename();
-    verify(zeta).invalidate(eq(key("users", "u1")), any(InvalidatePolicy.class));
+    verify(zeta).invalidate(eq("users:u1"), any(InvalidatePolicy.class));
 
     proxy(new InactiveResultConditionInvalidator()).rename();
     verify(zeta, times(1)).invalidate(anyString(), any(InvalidatePolicy.class));
   }
-
-  static class PreBodyResultConditionInvalidator {
-
-    @ZetaInvalidate(key = "'users:' + (#p0)", condition = "#result != null", beforeInvocation = true)
-    public String rename(String id) {
-      return id;
-    }
-  }
-
-  @Test
-  @DisplayName("a pre-invocation condition cannot read #result")
-  void preBodyConditionRejectsResult() {
-    Throwable thrown = catchThrowable(() -> proxy(new PreBodyResultConditionInvalidator()));
-
-    assertThat(thrown).isNotNull();
-    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("cannot use #result");
-  }
-
-  private static Throwable rootCause(Throwable error) {
-    Throwable cause = error;
-    while (cause.getCause() != null) {
-      cause = cause.getCause();
-    }
-    return cause;
-  }
-
-  // ---------------------------------------------------------------------
-  // Optional
-  // ---------------------------------------------------------------------
 
   static class OptionalReader {
 
@@ -245,27 +197,6 @@ class AnnotationExtensionsTest {
       calls.incrementAndGet();
       return Optional.of("v-" + id);
     }
-  }
-
-  @Test
-  @DisplayName("an Optional read stores the domain value and rewraps it for the caller")
-  void optionalReadStoresDomainValue() {
-    OptionalReader target = new OptionalReader();
-    OptionalReader service = proxy(target);
-    AtomicReference<Object> stored = new AtomicReference<>();
-    AtomicReference<Boolean> cacheable = new AtomicReference<>();
-    when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
-      CacheLoader<String, Object> loader = invocation.getArgument(1);
-      Object value = loader.load(invocation.getArgument(0));
-      stored.set(value);
-      cacheable.set(loader.isCacheable(invocation.getArgument(0), value));
-      return value;
-    });
-
-    assertThat(service.load("42")).contains("v-42");
-    assertThat(target.calls).hasValue(1);
-    assertThat(stored.get()).isEqualTo("v-42");
-    assertThat(cacheable.get()).isTrue();
   }
 
   static class EmptyOptionalReader {
@@ -280,29 +211,31 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("an empty Optional is a null result and is never stored")
-  void emptyOptionalIsNotStored() {
-    EmptyOptionalReader target = new EmptyOptionalReader();
-    EmptyOptionalReader service = proxy(target);
+  void optionalReadUnwrapsStoresAndRewraps() {
+    AtomicReference<Object> stored = new AtomicReference<>();
     AtomicReference<Boolean> cacheable = new AtomicReference<>();
     when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenAnswer(invocation -> {
-      CacheLoader<String, Object> loader = invocation.getArgument(1);
+      CacheLoader<Object> loader = invocation.getArgument(1);
       Object value = loader.load(invocation.getArgument(0));
+      stored.set(value);
       cacheable.set(loader.isCacheable(invocation.getArgument(0), value));
       return value;
     });
 
-    assertThat(service.load("42")).isEmpty();
-    assertThat(service.load("42")).isEmpty();
-    assertThat(target.calls).hasValue(2);
+    OptionalReader presentTarget = new OptionalReader();
+    assertThat(proxy(presentTarget).load("42")).contains("v-42");
+    assertThat(presentTarget.calls).hasValue(1);
+    assertThat(stored.get()).isEqualTo("v-42");
+    assertThat(cacheable.get()).isTrue();
+
+    EmptyOptionalReader emptyTarget = new EmptyOptionalReader();
+    EmptyOptionalReader emptyService = proxy(emptyTarget);
+    assertThat(emptyService.load("42")).isEmpty();
+    assertThat(emptyService.load("42")).isEmpty();
+    assertThat(emptyTarget.calls).hasValue(2);
     assertThat(cacheable.get()).isFalse();
-  }
 
-  @Test
-  @DisplayName("an Optional hit is rewrapped without a second Optional layer")
-  void optionalHitIsRewrapped() {
     when(cache.get(anyString(), any(CacheLoader.class), any(GetPolicy.class), any())).thenReturn("cached-42");
-
     assertThat(proxy(new OptionalReader()).load("42")).contains("cached-42");
   }
 
@@ -323,18 +256,13 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("an Optional write stores the domain value and returns the original wrapper")
   void optionalWriteStoresDomainValue() {
     assertThat(proxy(new OptionalWriter()).save("42")).contains("saved-42");
-    verify(zeta).put(eq(key("users", "42")), eq("saved-42"), any(PutPolicy.class));
+    verify(zeta).put(eq("users:42"), eq("saved-42"), any(PutPolicy.class));
 
     assertThat(proxy(new EmptyOptionalWriter()).save("42")).isEmpty();
     verify(zeta, times(1)).put(anyString(), any(), any(PutPolicy.class));
   }
-
-  // ---------------------------------------------------------------------
-  // repeatable invalidations / eachKey / prefix
-  // ---------------------------------------------------------------------
 
   static class RepeatableInvalidator {
 
@@ -346,12 +274,10 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("repeated invalidations remove every declared key")
   void repeatedInvalidationsRemoveEveryKey() {
     proxy(new RepeatableInvalidator()).update("42");
-
-    verify(zeta).invalidate(eq(key("users", "42")), any(InvalidatePolicy.class));
-    verify(zeta).invalidate(eq(key("emails", "42")), any(InvalidatePolicy.class));
+    verify(zeta).invalidate(eq("users:42"), any(InvalidatePolicy.class));
+    verify(zeta).invalidate(eq("emails:42"), any(InvalidatePolicy.class));
   }
 
   static class DeferredInvalidator {
@@ -363,14 +289,13 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a mode rejection from a deferred invalidation propagates to the caller")
-  void deferredInvalidationModeRejectionPropagates() {
-    doThrow(new ZetaModeException("invalidate", "Worker-only mode", "App-mode cache"))
+  void deferredInvalidationFailureDoesNotFailTheCaller() {
+    doThrow(new IllegalStateException("invalidate failed"))
       .when(zeta)
       .invalidate(anyString(), any(InvalidatePolicy.class));
-    DeferredInvalidator service = proxy(new DeferredInvalidator());
 
-    assertThatThrownBy(() -> service.rename("42")).isInstanceOf(ZetaModeException.class);
+    assertThat(proxy(new DeferredInvalidator()).rename("42")).isEqualTo("42");
+    verify(zeta).invalidate(eq("users:42"), any(InvalidatePolicy.class));
   }
 
   static class MixedStateInvalidator {
@@ -388,26 +313,17 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("repeated invalidations keep each phase state independent")
   void repeatedInvalidationsKeepIndependentPhaseStates() {
     MixedStateInvalidator target = new MixedStateInvalidator();
     List<String> events = new ArrayList<>();
-    doAnswer(invocation -> {
-      events.add(invocation.getArgument(0));
-      return null;
-    })
+    doAnswer(invocation -> events.add(invocation.getArgument(0)))
       .when(zeta)
       .invalidate(anyString(), any(InvalidatePolicy.class));
 
     assertThat(proxy(target).rename("42").status()).isEqualTo("ACTIVE");
     assertThat(target.body).hasValue(1);
-    assertThat(events)
-      .as("the pre-invocation removal runs first, then the body, then the deferred removals")
-      .containsExactly("before:42", "pre:42", "result:u1");
-    verify(zeta).invalidate(eq(key("before", "42")), any(InvalidatePolicy.class));
-    verify(zeta).invalidate(eq(key("pre", "42")), any(InvalidatePolicy.class));
-    verify(zeta).invalidate(eq(key("result", "u1")), any(InvalidatePolicy.class));
-    verify(zeta, never()).invalidate(eq(key("skipped", "42")), any(InvalidatePolicy.class));
+    assertThat(events).containsExactly("before:42", "pre:42", "result:u1");
+    verify(zeta, never()).invalidate(eq("skipped:42"), any(InvalidatePolicy.class));
   }
 
   static class PartiallyResolvableInvalidator {
@@ -422,12 +338,9 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a failing deferred target stops every pre-invocation removal from running")
   void batchValidationPrecedesEveryImmediateRemoval() {
     PartiallyResolvableInvalidator target = new PartiallyResolvableInvalidator();
-    PartiallyResolvableInvalidator service = proxy(target);
-
-    assertThatThrownBy(() -> service.rename("42", null))
+    assertThatThrownBy(() -> proxy(target).rename("42", null))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("resolved to null");
     assertThat(target.body).hasValue(0);
@@ -450,16 +363,13 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a present condition is evaluated after the body, even when it does not read #result")
   void presentConditionIsEvaluatedAfterTheBody() {
     proxy(new PhaseTrackingInvalidator()).rename("42");
-
-    verify(zeta).invalidate(eq(key("users", "42")), any(InvalidatePolicy.class));
+    verify(zeta).invalidate(eq("users:42"), any(InvalidatePolicy.class));
   }
 
   static class NullPostKeyInvalidator {
 
-    /** A bare parameter key keeps a null argument a null key instead of the text "null". */
     @ZetaInvalidate(key = "#p0", condition = "#result != null")
     public Saved rename(String id) {
       return new Saved("u1", "ACTIVE");
@@ -467,10 +377,10 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a key resolved after the body treats a null as a no-op, even without #result")
-  void nullKeyAfterTheBodyIsANoOp() {
-    assertThat(proxy(new NullPostKeyInvalidator()).rename(null).status()).isEqualTo("ACTIVE");
-
+  void nullResultIndependentKeyStillThrowsWhenGatedByAfterBodyCondition() {
+    assertThatThrownBy(() -> proxy(new NullPostKeyInvalidator()).rename(null))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("resolved to null");
     verify(zeta, never()).invalidate(anyString(), any(InvalidatePolicy.class));
   }
 
@@ -492,19 +402,16 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a child invalidation set overrides the parent set instead of merging")
   void childInvalidationSetOverridesParent() {
     proxy(new ChildInvalidator()).update("42");
-
-    verify(zeta).invalidate(eq(key("child", "42")), any(InvalidatePolicy.class));
-    verify(zeta, never()).invalidate(eq(key("parent", "42")), any(InvalidatePolicy.class));
+    verify(zeta).invalidate(eq("child:42"), any(InvalidatePolicy.class));
+    verify(zeta, never()).invalidate(eq("parent:42"), any(InvalidatePolicy.class));
   }
 
   static class BatchInvalidator {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    /** {@code keys} element values are keys as they are: an id list is not a family. */
     @ZetaInvalidate(keys = "#p0")
     public void delete(long[] ids) {
       calls.incrementAndGet();
@@ -512,8 +419,7 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("keys expands a primitive array once per distinct element and skips an empty batch")
-  void keysExpandsPrimitiveArray() {
+  void keysExpandsPrimitiveArrayAndRejectsNullBeforeBody() {
     BatchInvalidator target = new BatchInvalidator();
     BatchInvalidator service = proxy(target);
 
@@ -522,20 +428,11 @@ class AnnotationExtensionsTest {
 
     service.delete(new long[0]);
     verify(zeta, times(1)).invalidateAll(anyList(), any(InvalidatePolicy.class));
-    assertThat(target.calls).hasValue(2);
-  }
-
-  @Test
-  @DisplayName("a null keys collection fails before the body")
-  void nullKeysCollectionFailsBeforeBody() {
-    BatchInvalidator target = new BatchInvalidator();
-    BatchInvalidator service = proxy(target);
 
     assertThatThrownBy(() -> service.delete(null))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("resolved to null");
-    assertThat(target.calls).hasValue(0);
-    verify(zeta, never()).invalidateAll(anyList(), any(InvalidatePolicy.class));
+    assertThat(target.calls).hasValue(2);
   }
 
   static class ConstantBatchInvalidator {
@@ -545,37 +442,29 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a constant keys expression expands without an invocation context")
   void constantKeysExpandsWithoutAContext() {
     proxy(new ConstantBatchInvalidator()).delete();
-
-    verify(zeta).invalidateAll(eq(List.of(key("users", "a"), key("users", "b"))), any(InvalidatePolicy.class));
+    verify(zeta).invalidateAll(eq(List.of("users:a", "users:b")), any(InvalidatePolicy.class));
   }
 
   static class PrefixSweep {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaInvalidate(prefix = "'dict:'")
+    @ZetaInvalidate(clearPrefix = "'dict:'")
     public void reload() {
       calls.incrementAndGet();
     }
   }
 
   @Test
-  @DisplayName("a prefix declaration sweeps the family through clearPrefix instead of removing one key")
   void prefixDeclarationClearsTheFamily() {
     PrefixSweep target = new PrefixSweep();
     proxy(target).reload();
-
     assertThat(target.calls).hasValue(1);
-    verify(zeta).clearPrefix(eq("dict:"), any(InvalidatePolicy.class));
+    verify(zeta).invalidatePrefix(eq("dict:"), any(InvalidatePolicy.class));
     verify(zeta, never()).invalidate(anyString(), any(InvalidatePolicy.class));
   }
-
-  // ---------------------------------------------------------------------
-  // composed annotation
-  // ---------------------------------------------------------------------
 
   @Target(ElementType.METHOD)
   @Retention(RetentionPolicy.RUNTIME)
@@ -589,7 +478,6 @@ class AnnotationExtensionsTest {
   @Retention(RetentionPolicy.RUNTIME)
   @ZetaCached(key = "'users:' + #id")
   @interface KeylessCache {
-    /** Blanking the meta-annotation's key leaves the plan with no expression at all. */
     @AliasFor(annotation = ZetaCached.class, attribute = "key")
     String key() default "";
   }
@@ -607,40 +495,17 @@ class AnnotationExtensionsTest {
     }
   }
 
-  static class KeylessCacheService {
-
-    @KeylessCache
-    public String load(String id) {
-      return "v-" + id;
-    }
-  }
-
   @Test
-  @DisplayName("a composed annotation is discovered and carries the key and static TTL")
-  void composedAnnotationCarriesKeyAndTtl() {
-    ArgumentCaptor<GetPolicy> options = ArgumentCaptor.forClass(GetPolicy.class);
+  void composedAnnotationCarriesKeyTtlAndAliasOverride() {
     ArgumentCaptor<TtlDeclaration> ttl = ArgumentCaptor.forClass(TtlDeclaration.class);
-    proxy(new ComposedConfigService()).load("42");
+    ComposedConfigService service = proxy(new ComposedConfigService());
 
-    verify(cache).get(eq(key("users", "42")), any(CacheLoader.class), options.capture(), ttl.capture());
+    service.load("42");
+    verify(cache).get(eq("users:42"), any(CacheLoader.class), any(GetPolicy.class), ttl.capture());
     assertThat(ttl.getValue().hardTtlMs()).isEqualTo(60_000L);
-  }
 
-  @Test
-  @DisplayName("an @AliasFor key on a composed annotation overrides the meta-annotation's key")
-  void composedAliasOverridesTheKey() {
-    proxy(new ComposedConfigService()).loadFixed("42");
-
+    service.loadFixed("42");
     verify(cache).get(eq("users:fixed"), any(CacheLoader.class), any(GetPolicy.class), any());
-  }
-
-  @Test
-  @DisplayName("a composed annotation that blanks the key fails startup with \"no key expression\"")
-  void composedBlankKeyFailsStartup() {
-    Throwable thrown = catchThrowable(() -> proxy(new KeylessCacheService()));
-
-    assertThat(thrown).isNotNull();
-    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("no key expression");
   }
 
   static class MethodOverrideService {
@@ -652,12 +517,11 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a \"0\" TTL declares no lifetime and defers to the pattern/global default")
   void explicitZeroTtlDefersToTheDefault() {
     ArgumentCaptor<TtlDeclaration> ttl = ArgumentCaptor.forClass(TtlDeclaration.class);
     proxy(new MethodOverrideService()).load("42");
 
-    verify(cache).get(eq(key("method-cache", "42")), any(CacheLoader.class), any(GetPolicy.class), ttl.capture());
+    verify(cache).get(eq("method-cache:42"), any(CacheLoader.class), any(GetPolicy.class), ttl.capture());
     assertThat(ttl.getValue()).isNull();
   }
 
@@ -673,20 +537,40 @@ class AnnotationExtensionsTest {
   static class ConfigViewService implements ConfigChildView {}
 
   @Test
-  @DisplayName("a child interface's own plan table resolves an inherited default method")
-  void childInterfaceTableResolvesInheritedDefaultMethod() {
+  void childInterfaceTableResolvesInheritedDefaultMethod() throws NoSuchMethodException {
     ConfigChildView service = (ConfigChildView) proxy(new ConfigViewService());
-
     assertThat(service.load("42")).isEqualTo("v-42");
-    verify(cache).get(eq(key("view-cache", "42")), any(CacheLoader.class), any(GetPolicy.class), any());
+    verify(cache).get(eq("view-cache:42"), any(CacheLoader.class), any(GetPolicy.class), any());
+
+    Method method = ConfigParentView.class.getMethod("load", String.class);
+    assertThat(resolver.matches(method, ConfigChildView.class)).isTrue();
+  }
+
+  static class ErasableKeysInvalidator {
+
+    @ZetaInvalidate(keys = "#keys")
+    public void delete(Object keys) {}
   }
 
   @Test
-  @DisplayName("a child interface's own plan table resolves an inherited method")
-  void childInterfaceTableUsesItsOwnView() throws NoSuchMethodException {
-    Method method = ConfigParentView.class.getMethod("load", String.class);
+  void keysAcceptsErasableKeyTypes() {
+    assertThat(catchThrowable(() -> proxy(new ErasableKeysInvalidator()))).isNull();
+  }
 
-    assertThat(resolver.matches(method, ConfigChildView.class)).isTrue();
+  static class PreBodyResultConditionInvalidator {
+
+    @ZetaInvalidate(key = "'users:' + (#p0)", condition = "#result != null", beforeInvocation = true)
+    public String rename(String id) {
+      return id;
+    }
+  }
+
+  static class KeylessCacheService {
+
+    @KeylessCache
+    public String load(String id) {
+      return "v-" + id;
+    }
   }
 
   static class BlankConstantKeyService {
@@ -697,39 +581,47 @@ class AnnotationExtensionsTest {
     }
   }
 
-  @Test
-  @DisplayName("a constant key that folds to blank fails startup instead of every call")
-  void blankConstantKeyFailsStartup() {
-    Throwable thrown = catchThrowable(() -> proxy(new BlankConstantKeyService()));
-
-    assertThat(thrown).isNotNull();
-    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("blank string");
-  }
-
   static class KeysAndPrefixInvalidator {
 
-    @ZetaInvalidate(keys = "#ids", prefix = "'users:'")
+    @ZetaInvalidate(keys = "#ids", clearPrefix = "'users:'")
     public void delete(List<String> ids) {}
   }
 
-  static class ErasableKeysInvalidator {
+  static class CachedAndPutService {
 
-    @ZetaInvalidate(keys = "#keys")
-    public void delete(Object keys) {}
+    @ZetaCached(key = "'users:' + #p0")
+    @ZetaPut(key = "'users:' + #p0")
+    public String load(String id) {
+      return id;
+    }
   }
 
-  @Test
-  @DisplayName("keys accepts Object and generic keys whose runtime type can be a collection")
-  void keysAcceptsErasableKeyTypes() {
-    assertThat(catchThrowable(() -> proxy(new ErasableKeysInvalidator()))).isNull();
+  static class BlankPrefixInvalidator {
+
+    @ZetaInvalidate(clearPrefix = "'   '")
+    public void clear() {}
   }
 
-  @Test
-  @DisplayName("keys and prefix on the same @ZetaInvalidate fail startup")
-  void keysAndPrefixTogetherFailStartup() {
-    Throwable thrown = catchThrowable(() -> proxy(new KeysAndPrefixInvalidator()));
+  static Stream<Arguments> rejectedTargets() {
+    return Stream.of(
+      Arguments.of(new PreBodyResultConditionInvalidator(), new String[] { "cannot use #result" }),
+      Arguments.of(new KeylessCacheService(), new String[] { "no key expression" }),
+      Arguments.of(new BlankConstantKeyService(), new String[] { "blank string" }),
+      Arguments.of(new KeysAndPrefixInvalidator(), new String[] { "mutually exclusive" }),
+      Arguments.of(new CachedAndPutService(), new String[] { "mutually exclusive" }),
+      Arguments.of(new BlankPrefixInvalidator(), new String[] { "cache prefix", "blank" })
+    );
+  }
+
+  @ParameterizedTest
+  @MethodSource("rejectedTargets")
+  void invalidAnnotationDeclarationFailsStartup(Object target, String[] fragments) {
+    Throwable thrown = catchThrowable(() -> proxy(target));
     assertThat(thrown).isNotNull();
-    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("mutually exclusive");
+    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class);
+    for (String fragment : fragments) {
+      assertThat(rootCause(thrown).getMessage()).contains(fragment);
+    }
   }
 
   static class BrokenThenGoodInvalidator {
@@ -742,37 +634,10 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("one post-body invalidation failure does not suppress the remaining removals")
   void postBodyInvalidationFailureDoesNotSuppressSiblings() {
-    BrokenThenGoodInvalidator service = proxy(new BrokenThenGoodInvalidator());
-
-    Throwable thrown = catchThrowable(service::delete);
-
-    assertThat(thrown).isNotNull();
-    verify(zeta).invalidate(eq(key("good", "k")), any(InvalidatePolicy.class));
+    assertThat(catchThrowable(proxy(new BrokenThenGoodInvalidator())::delete)).isNotNull();
+    verify(zeta).invalidate(eq("good:k"), any(InvalidatePolicy.class));
   }
-
-  static class CachedAndPutService {
-
-    @ZetaCached(key = "'users:' + #p0")
-    @ZetaPut(key = "'users:' + #p0")
-    public String load(String id) {
-      return id;
-    }
-  }
-
-  @Test
-  @DisplayName("a read and a write verb on one method are still rejected")
-  void readAndWriteVerbsAreMutuallyExclusive() {
-    Throwable thrown = catchThrowable(() -> proxy(new CachedAndPutService()));
-
-    assertThat(thrown).isNotNull();
-    assertThat(rootCause(thrown)).isInstanceOf(IllegalStateException.class).hasMessageContaining("mutually exclusive");
-  }
-
-  // ---------------------------------------------------------------------
-  // failure policy
-  // ---------------------------------------------------------------------
 
   static class PutFailureService {
 
@@ -783,15 +648,9 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a put failure after the body is logged and the value is returned")
   void putFailureDoesNotFailTheCaller() {
     doThrow(new IllegalStateException("cache down")).when(zeta).put(anyString(), any(), any(PutPolicy.class));
-    PutFailureService service = proxy(
-      new PutFailureService(),
-      new ZetaCacheInterceptor(zeta, mock(HotKeyCache.class), resolver)
-    );
-
-    assertThat(service.save("42")).isEqualTo("saved-42");
+    assertThat(proxy(new PutFailureService()).save("42")).isEqualTo("saved-42");
   }
 
   static class PutStoreFailureWithPostInvalidateService {
@@ -804,17 +663,11 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("a propagating store failure still runs post-body invalidations before rethrowing")
-  void storeFailureStillRunsPostBodyInvalidations() {
-    doThrow(new ZetaModeException("put", "Worker-only mode", "App-mode cache"))
-      .when(zeta)
-      .put(anyString(), any(), any(PutPolicy.class));
-    PutStoreFailureWithPostInvalidateService service = proxy(new PutStoreFailureWithPostInvalidateService());
+  void storeFailureStillRunsPostBodyInvalidationsWithoutFailingTheCaller() {
+    doThrow(new IllegalStateException("put failed")).when(zeta).put(anyString(), any(), any(PutPolicy.class));
 
-    assertThatThrownBy(() -> service.save("42"))
-      .isInstanceOf(ZetaModeException.class)
-      .hasMessageContaining("put");
-    verify(zeta).invalidate(eq(key("index", "42")), any(InvalidatePolicy.class));
+    assertThat(proxy(new PutStoreFailureWithPostInvalidateService()).save("42")).isEqualTo("saved-42");
+    verify(zeta).invalidate(eq("index:42"), any(InvalidatePolicy.class));
   }
 
   static class BeforeInvalidateFailureService {
@@ -829,13 +682,11 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("the default policy rethrows a pre-invocation removal failure before the body")
   void preInvocationFailureStopsTheBody() {
     doThrow(new IllegalStateException("cache down")).when(zeta).invalidate(anyString(), any(InvalidatePolicy.class));
     BeforeInvalidateFailureService target = new BeforeInvalidateFailureService();
-    BeforeInvalidateFailureService service = proxy(target);
 
-    assertThatThrownBy(() -> service.rename("42"))
+    assertThatThrownBy(() -> proxy(target).rename("42"))
       .isInstanceOf(IllegalStateException.class)
       .hasMessage("cache down");
     assertThat(target.calls).hasValue(0);
@@ -851,42 +702,25 @@ class AnnotationExtensionsTest {
   }
 
   @Test
-  @DisplayName("put condition skips co-declared invalidations, whereas unless and null return still invalidate")
-  void putConditionGatesAllWhileUnlessAndNullStillInvalidate() {
+  void putConditionGatesOnlyItsStoreWhileUnlessAndNullResultStillInvalidate() {
     PutWithInvalidateGateService service = proxy(new PutWithInvalidateGateService());
 
-    assertThat(service.save(null, "ok")).isEqualTo("ok");
+    assertThatThrownBy(() -> service.save(null, "ok"))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("resolved to null");
     verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
     verify(zeta, never()).invalidate(anyString(), any(InvalidatePolicy.class));
 
     assertThat(service.save("1", "draft")).isEqualTo("draft");
     verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
-    verify(zeta).invalidate(eq(key("list", "1")), any(InvalidatePolicy.class));
+    verify(zeta).invalidate(eq("list:1"), any(InvalidatePolicy.class));
 
     assertThat(service.save("2", null)).isNull();
     verify(zeta, never()).put(anyString(), any(), any(PutPolicy.class));
-    verify(zeta).invalidate(eq(key("list", "2")), any(InvalidatePolicy.class));
+    verify(zeta).invalidate(eq("list:2"), any(InvalidatePolicy.class));
 
     assertThat(service.save("3", "live")).isEqualTo("live");
-    verify(zeta).put(eq(key("users", "3")), eq("live"), any(PutPolicy.class));
-    verify(zeta).invalidate(eq(key("list", "3")), any(InvalidatePolicy.class));
-  }
-
-  static class BlankPrefixInvalidator {
-
-    @ZetaInvalidate(prefix = "'   '")
-    public void clear() {}
-  }
-
-  @Test
-  @DisplayName("a blank prefix diagnostic names cache prefix rather than cache key")
-  void blankPrefixReportsCachePrefixRole() {
-    Throwable thrown = catchThrowable(() -> proxy(new BlankPrefixInvalidator()));
-
-    assertThat(thrown).isNotNull();
-    assertThat(rootCause(thrown))
-      .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("cache prefix")
-      .hasMessageContaining("blank");
+    verify(zeta).put(eq("users:3"), eq("live"), any(PutPolicy.class));
+    verify(zeta).invalidate(eq("list:3"), any(InvalidatePolicy.class));
   }
 }

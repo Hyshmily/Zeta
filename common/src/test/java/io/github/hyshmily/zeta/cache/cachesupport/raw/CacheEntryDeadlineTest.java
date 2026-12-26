@@ -17,28 +17,26 @@ package io.github.hyshmily.zeta.cache.cachesupport.raw;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.util.TimeSource;
-import org.junit.jupiter.api.AfterEach;
+import java.time.Duration;
 import org.junit.jupiter.api.Test;
 
 /**
- * {@link TtlPolicy} deadline arithmetic under negative and near-ceiling monotonic clocks.
+ * {@link TtlPolicy} deadline arithmetic under negative, virtual, and near-ceiling monotonic clocks.
  */
+@ZetaContractTest
 class CacheEntryDeadlineTest {
-
-  @AfterEach
-  void resetClock() {
-    TimeSource.setTimeOffsetForTest(0L, 0L);
-  }
 
   @Test
   void aFiniteTtlUnderANegativeClockStaysFinite() {
-    shiftMonotonicBaseTo(-10_000L);
-    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaProperties());
+    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaCacheProperties());
+    long now = -10_000L;
 
-    CacheEntry entry = CacheEntry.create("v", 1L, 1_000L, ttlPolicy.hardExpireAt(1_000L), 0L, Long.MAX_VALUE);
+    CacheEntry entry = CacheEntry.create("v", 1L, 1_000L, ttlPolicy.hardExpireAt(1_000L, now), 0L, Long.MAX_VALUE);
 
     assertThat(entry.getHardExpireAtMs())
       .as("a negative deadline is a valid instant, not an overflow")
@@ -49,10 +47,10 @@ class CacheEntryDeadlineTest {
 
   @Test
   void aTtlThatWouldOverflowSaturatesAtPermanent() {
-    shiftMonotonicBaseTo(Long.MAX_VALUE - 5_000L);
-    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaProperties());
+    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaCacheProperties());
+    long now = Long.MAX_VALUE - 5_000L;
 
-    CacheEntry entry = CacheEntry.create("v", 1L, 10_000L, ttlPolicy.hardExpireAt(10_000L), 0L, Long.MAX_VALUE);
+    CacheEntry entry = CacheEntry.create("v", 1L, 10_000L, ttlPolicy.hardExpireAt(10_000L, now), 0L, Long.MAX_VALUE);
 
     assertThat(entry.getHardExpireAtMs()).isEqualTo(Long.MAX_VALUE);
     assertThat(entry.getHardTtlMs()).isEqualTo(10_000L);
@@ -60,37 +58,38 @@ class CacheEntryDeadlineTest {
 
   @Test
   void aDisabledSoftWindowStaysClosedOnEveryAxis() {
-    shiftMonotonicBaseTo(-10_000L);
-    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaProperties());
+    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaCacheProperties());
+    long now = -10_000L;
 
-    CacheEntry entry = CacheEntry.create("v", 1L, 1_000L, ttlPolicy.hardExpireAt(1_000L), 0L, ttlPolicy.softExpireAt(0L));
+    CacheEntry entry = CacheEntry.create(
+      "v",
+      1L,
+      1_000L,
+      ttlPolicy.hardExpireAt(1_000L, now),
+      0L,
+      ttlPolicy.softExpireAt(0L, now)
+    );
 
-    assertThat(entry.getSoftExpireAtMs())
-      .as("one sentinel for \"no soft window\", outside the range of any reachable instant")
-      .isEqualTo(Long.MAX_VALUE);
+    assertThat(entry.getSoftExpireAtMs()).isEqualTo(Long.MAX_VALUE);
     assertThat(ttlPolicy.isSoftExpired(entry, Long.MIN_VALUE)).isFalse();
     assertThat(ttlPolicy.isSoftExpired(entry, Long.MAX_VALUE - 1L)).isFalse();
   }
 
   @Test
   void aForcedSoftDeadlineBeforeANegativeClockIsStale() {
-    shiftMonotonicBaseTo(-10_000L);
-    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaProperties());
-    long now = TimeSource.monotonicMillis();
+    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaCacheProperties());
+    long now = -10_000L;
 
-    CacheEntry entry = CacheEntry.create("v", 1L, 60_000L, ttlPolicy.hardExpireAt(60_000L), 5_000L, now - 1L);
+    CacheEntry entry = CacheEntry.create("v", 1L, 60_000L, ttlPolicy.hardExpireAt(60_000L, now), 5_000L, now - 1L);
 
     assertThat(entry.getSoftExpireAtMs()).isNegative();
-    assertThat(ttlPolicy.isSoftExpired(entry, now))
-      .as("closing the window one millisecond before the sample must read as stale")
-      .isTrue();
+    assertThat(ttlPolicy.isSoftExpired(entry, now)).isTrue();
   }
 
   @Test
   void aSoftWindowOnANegativeClockStillCloses() {
-    shiftMonotonicBaseTo(-10_000L);
-    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaProperties());
-    long now = TimeSource.monotonicMillis();
+    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaCacheProperties());
+    long now = -10_000L;
 
     CacheEntry entry = CacheEntry.create(
       "v",
@@ -105,7 +104,28 @@ class CacheEntryDeadlineTest {
     assertThat(ttlPolicy.isSoftExpired(entry, now + 1_001L)).isTrue();
   }
 
-  private static void shiftMonotonicBaseTo(long target) {
-    TimeSource.setTimeOffsetForTest(0L, target - TimeSource.monotonicMillis());
+  @Test
+  void noArgDeadlinesTrackVirtualClockAdvancement(VirtualClock clock) {
+    ZetaCacheProperties properties = new ZetaCacheProperties();
+    properties.setTtlJitter(0.0d);
+    TtlPolicy ttlPolicy = new TtlPolicy(properties);
+
+    CacheEntry entry = CacheEntry.create(
+      "v",
+      1L,
+      5_000L,
+      ttlPolicy.hardExpireAt(5_000L),
+      1_000L,
+      ttlPolicy.softExpireAt(1_000L)
+    );
+    assertThat(ttlPolicy.isSoftExpired(entry, TimeSource.monotonicMillis())).isFalse();
+    assertThat(ttlPolicy.isLogicallyExpired(entry, TimeSource.monotonicMillis())).isFalse();
+
+    clock.advanceMono(Duration.ofMillis(1_000L));
+    assertThat(ttlPolicy.isSoftExpired(entry, TimeSource.monotonicMillis())).isTrue();
+    assertThat(ttlPolicy.isLogicallyExpired(entry, TimeSource.monotonicMillis())).isFalse();
+
+    clock.advanceMono(Duration.ofMillis(4_000L));
+    assertThat(ttlPolicy.isLogicallyExpired(entry, TimeSource.monotonicMillis())).isTrue();
   }
 }

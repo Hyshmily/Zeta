@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.annotation.support;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.io.Serializable;
 import java.lang.reflect.Method;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,6 +29,7 @@ import org.springframework.core.ParameterNameDiscoverer;
 import org.springframework.expression.spel.standard.SpelExpression;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 
+@ZetaUnitTest
 @DisplayName("ZetaEvaluationContext")
 class ZetaEvaluationContextTest {
 
@@ -45,7 +47,7 @@ class ZetaEvaluationContextTest {
 
   @BeforeEach
   void setUp() throws NoSuchMethodException {
-    method = Fixture.class.getDeclaredMethod("find", String.class, int.class);
+    method = Fixture.class.getMethod("find", String.class, int.class);
   }
 
   static class Fixture {
@@ -214,7 +216,7 @@ class ZetaEvaluationContextTest {
   @Test
   @DisplayName("getArgs returns the empty argument array as-is: there is nothing to copy")
   void getArgsReusesTheEmptyArray() throws NoSuchMethodException {
-    Method empty = Fixture.class.getDeclaredMethod("empty");
+    Method empty = Fixture.class.getMethod("empty");
     Object[] noArgs = new Object[0];
     ZetaEvaluationContext context = context(empty, noArgs, support);
 
@@ -237,7 +239,7 @@ class ZetaEvaluationContextTest {
   }
 
   private ZetaEvaluationContext namedContext() throws NoSuchMethodException {
-    Method load = Named.class.getDeclaredMethod("load", String.class);
+    Method load = Named.class.getMethod("load", String.class);
     Named named = new Named();
     return ZetaEvaluationContext.create(
       named,
@@ -262,7 +264,7 @@ class ZetaEvaluationContextTest {
   @Test
   @DisplayName("a vararg parameter binds the remaining arguments as one array")
   void varargsBindAsOneArray() throws NoSuchMethodException {
-    Method join = Fixture.class.getDeclaredMethod("join", String[].class);
+    Method join = Fixture.class.getMethod("join", String[].class);
     ZetaEvaluationContext context = context(join, new Object[] { "a", "b" }, support);
 
     assertThat((Object[]) parser.parseExpression("#ids").getValue(context)).containsExactly("a", "b");
@@ -272,7 +274,7 @@ class ZetaEvaluationContextTest {
   @Test
   @DisplayName("expanded varargs bind as component arrays for zero, one and many values")
   void expandedVarargsBindAsComponentArrays() throws NoSuchMethodException {
-    Method join = Fixture.class.getDeclaredMethod("join", String[].class);
+    Method join = Fixture.class.getMethod("join", String[].class);
     String[] names = parameterNames.getParameterNames(join);
 
     ZetaEvaluationContext none = varargsContext(join, names, new Object[0]);
@@ -289,7 +291,7 @@ class ZetaEvaluationContextTest {
   @Test
   @DisplayName("a generic interface's erased Object[] varargs tail is copied to the declared component type")
   void erasedVarargsAreCopiedToTheComponentType() throws NoSuchMethodException {
-    Method join = Fixture.class.getDeclaredMethod("join", String[].class);
+    Method join = Fixture.class.getMethod("join", String[].class);
     Object[] erased = { new Object[] { "a", "b" } };
     ZetaEvaluationContext context = varargsContext(join, parameterNames.getParameterNames(join), erased);
 
@@ -306,7 +308,7 @@ class ZetaEvaluationContextTest {
   @Test
   @DisplayName("an erased Object[] varargs tail under a Serializable bound resolves to the declared array")
   void serializableBoundArraysAreNormalized() throws NoSuchMethodException {
-    Method echo = Fixture.class.getDeclaredMethod("echo", Serializable[].class);
+    Method echo = Fixture.class.getMethod("echo", Serializable[].class);
     Object[] erased = { new Object[] { "a", "b" } };
 
     ZetaEvaluationContext context = context(echo, erased, support);

@@ -1,0 +1,9 @@
+# WireCodec golden vector: bad-invalid-decision-version (negative)
+# tag: 3 (TAG_DECISION), kind: 1 (HOT)
+# payload: appName="order", version=0 (invalid non-positive), epoch=17, id=3, nodeId="worker-1", cacheKey="user:42"
+# expected: decodeDecision returns null
+
+03 06 6F 72 64 65 72 01 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 11 00 00 00 00 00 00 00 03
+09 77 6F 72 6B 65 72 2D 31 07 75 73 65 72 3A 34
+32

@@ -18,10 +18,12 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /** The flattened cool-down encoding: {@code coolCount == 0} is EXPIRE, positive is LOW_QPS. */
+@ZetaUnitTest
 class HotKeyRuleTest {
 
   /**
@@ -78,5 +80,50 @@ class HotKeyRuleTest {
     assertThatThrownBy(() -> new HotKeyRule("blank", MatchType.PREFIX, "   ", 0, 0, 5, 0L, 0L, 60_000L, null))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("blank pattern");
+  }
+
+  @Test
+  void evaluatesEligibilityAndDerivedCoolShare() {
+    HotKeyRule share = new HotKeyRule("share", MatchType.PREFIX, "k:", 0, 0, 100L, 10L, 5_000L, 1_000L, null, 0.20d);
+    HotKeyRule staticRule = new HotKeyRule("static", MatchType.PREFIX, "k:", 0, 0, 100L, 10L, 5_000L, 1_000L, null);
+    HotKeyRule expireShare = new HotKeyRule("exp", MatchType.PREFIX, "e:", 0, 0, 100L, 0L, 0L, 5_000L, null, 0.20d);
+
+    assertThat(share.hasShare()).isTrue();
+    assertThat(staticRule.hasShare()).isFalse();
+    assertThat(share.coolShare()).isEqualTo(0.02d);
+    assertThat(staticRule.coolShare()).isZero();
+    assertThat(expireShare.coolShare()).isZero();
+
+    assertThat(share.eligible(99L, 100L)).isFalse();
+    assertThat(share.eligible(100L, 500L)).isTrue();
+    assertThat(share.eligible(100L, 501L)).isFalse();
+    assertThat(staticRule.eligible(100L, 1_000_000L)).isTrue();
+
+    assertThat(share.belowCoolBand(9L, 0L)).isTrue();
+    assertThat(share.belowCoolBand(10L, 0L)).isFalse();
+    assertThat(share.belowCoolBand(19L, 1_000L)).isTrue();
+    assertThat(share.belowCoolBand(20L, 1_000L)).isFalse();
+  }
+
+  @Test
+  void normalizesNegativeZeroShareAndValidatesBounds() {
+    HotKeyRule posZero = new HotKeyRule("r", MatchType.PREFIX, "k:", 0, 0, 10L, 2L, 1_000L, 100L, null, 0.0d);
+    HotKeyRule negZero = new HotKeyRule("r", MatchType.PREFIX, "k:", 0, 0, 10L, 2L, 1_000L, 100L, null, -0.0d);
+    HotKeyRule withShare = new HotKeyRule("r", MatchType.PREFIX, "k:", 0, 0, 10L, 2L, 1_000L, 100L, null, 0.1d);
+
+    assertThat(negZero).isEqualTo(posZero).hasSameHashCodeAs(posZero);
+    assertThat(negZero.definition()).isEqualTo(posZero.definition());
+    assertThat(withShare).isNotEqualTo(posZero);
+    assertThat(withShare.definition()).isNotEqualTo(posZero.definition());
+
+    assertThatThrownBy(() -> new HotKeyRule("bad", MatchType.EXACT, "k", 0, 0, 10L, 2L, 1_000L, 100L, null, 0.1d))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("exact");
+    assertThatThrownBy(() -> new HotKeyRule("bad", MatchType.PREFIX, "k:", 0, 0, 10L, 2L, 1_000L, 100L, null, 1.5d))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("hotShare");
+    assertThatThrownBy(() ->
+      new HotKeyRule("bad", MatchType.PREFIX, "k:", 0, 0, 10L, 2L, 1_000L, 100L, null, Double.NaN)
+    ).isInstanceOf(IllegalArgumentException.class);
   }
 }

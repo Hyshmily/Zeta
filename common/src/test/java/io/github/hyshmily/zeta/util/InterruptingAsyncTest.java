@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.util;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -31,8 +32,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
-/** Boundary tests for {@link InterruptingAsync}: a non-positive budget never runs the task, and a
- * timeout never publishes on the shared timer thread. */
+/**
+ * Boundary tests for {@link InterruptingAsync}: a non-positive budget never runs the task, and a
+ * timeout never publishes on the shared timer thread.
+ */
+@ZetaUnitTest
+@SuppressWarnings({ "FutureReturnValueIgnored" })
 class InterruptingAsyncTest {
 
   @Test
@@ -46,7 +51,7 @@ class InterruptingAsyncTest {
           return "v";
         },
         Runnable::run,
-        0,
+        0L,
         TimeUnit.SECONDS
       )
     )
@@ -55,29 +60,24 @@ class InterruptingAsyncTest {
     assertThat(ran).isFalse();
 
     assertThatThrownBy(() ->
-      InterruptingAsync.supplyAsync(() -> "v", Runnable::run, -1, TimeUnit.SECONDS)
+      InterruptingAsync.supplyAsync(() -> "v", Runnable::run, -1L, TimeUnit.SECONDS)
     ).isInstanceOf(IllegalArgumentException.class);
   }
 
-  /**
-   * A timeout fires on the JDK's single, JVM-global delayer thread. Completing the future there runs
-   * every attached callback on it, so one slow settlement froze every other timeout in the process.
-   * The configured completion executor must own that publication instead — and the interrupt must
-   * still reach the wedged worker, which is what releases the pool thread.
-   */
   @Test
   void supplyAsync_shouldPublishATimeoutOnTheCompletionExecutorNotTheTimerThread() throws Exception {
     ExecutorService load = Executors.newSingleThreadExecutor();
     ExecutorService settle = Executors.newSingleThreadExecutor();
+    AtomicReference<String> callbackThread = new AtomicReference<>();
+    CountDownLatch block = new CountDownLatch(1);
     CountDownLatch running = new CountDownLatch(1);
     CountDownLatch settled = new CountDownLatch(1);
-    AtomicReference<String> callbackThread = new AtomicReference<>();
     try {
       CompletableFuture<String> future = InterruptingAsync.supplyAsync(
         () -> {
           running.countDown();
           try {
-            Thread.sleep(20_000L);
+            block.await();
           } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
           }
@@ -88,9 +88,7 @@ class InterruptingAsyncTest {
         TimeUnit.MILLISECONDS,
         settle
       );
-      // Attach the callback before waiting for the task to start: a loaded machine can otherwise
-      // delay this registration past the timeout, and a callback attached to an already-completed
-      // future runs inline on this thread instead of the completion executor under test.
+      // Register before awaiting task start so the callback cannot execute inline on a completed future.
       future.whenComplete((value, failure) -> {
         callbackThread.set(Thread.currentThread().getName());
         settled.countDown();
@@ -99,29 +97,28 @@ class InterruptingAsyncTest {
 
       assertThatThrownBy(future::get).isInstanceOf(ExecutionException.class).hasCauseInstanceOf(TimeoutException.class);
       assertThat(settled.await(5, TimeUnit.SECONDS)).isTrue();
-      // The callback must never run on the JVM-global delayer. The caller-thread case is a test
-      // artefact only: a stop-the-world pause between submitting the task and attaching this
-      // callback lets the future complete first, and attaching to a completed future runs inline.
       assertThat(callbackThread.get()).isNotNull();
       assertThat(callbackThread.get().toLowerCase(Locale.ROOT)).doesNotContain("delayscheduler");
     } finally {
-      load.shutdownNow();
-      settle.shutdownNow();
+      block.countDown();
+      shutdownAndAwait(load);
+      shutdownAndAwait(settle);
     }
   }
 
   @Test
-  void completeExceptionally_shouldOffloadTimeoutAtMostOnce() {
-    CountDownLatch started = new CountDownLatch(1);
-    AtomicBoolean offloaded = new AtomicBoolean();
-    AtomicInteger submissions = new AtomicInteger();
+  void completeExceptionally_shouldOffloadTimeoutAtMostOnce() throws Exception {
     ExecutorService load = Executors.newSingleThreadExecutor();
+    AtomicInteger submissions = new AtomicInteger();
+    AtomicBoolean offloaded = new AtomicBoolean();
+    CountDownLatch block = new CountDownLatch(1);
+    CountDownLatch started = new CountDownLatch(1);
     try {
       CompletableFuture<String> future = InterruptingAsync.supplyAsync(
         () -> {
           started.countDown();
           try {
-            Thread.sleep(20_000L);
+            block.await();
           } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
           }
@@ -140,12 +137,65 @@ class InterruptingAsyncTest {
       assertThat(future.completeExceptionally(new TimeoutException("first"))).isTrue();
       assertThat(future.completeExceptionally(new TimeoutException("second"))).isFalse();
       assertThat(offloaded).isTrue();
-      assertThat(submissions.get()).isEqualTo(1);
+      assertThat(submissions).hasValue(1);
+    } finally {
+      block.countDown();
+      shutdownAndAwait(load);
+    }
+  }
+
+  @Test
+  void completeExceptionally_shouldKeepAbortedTerminalAfterWorkerExitsBeforeOffloadRuns() throws Exception {
+    CountDownLatch block = new CountDownLatch(1);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch taskDone = new CountDownLatch(1);
+    AtomicInteger submissions = new AtomicInteger();
+    ExecutorService load = Executors.newSingleThreadExecutor();
+    try {
+      CompletableFuture<String> future = InterruptingAsync.supplyAsync(
+        () -> {
+          started.countDown();
+          try {
+            block.await();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          return "late";
+        },
+        task ->
+          load.execute(() -> {
+            try {
+              task.run();
+            } finally {
+              taskDone.countDown();
+            }
+          }),
+        10L,
+        TimeUnit.SECONDS,
+        task -> submissions.incrementAndGet()
+      );
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+
+      assertThat(future.completeExceptionally(new TimeoutException("first"))).isTrue();
+      // Let run() finish its finally block while the offloaded completion has not run yet.
+      block.countDown();
+      assertThat(taskDone.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(future.isDone()).isFalse();
+
+      assertThat(future.completeExceptionally(new TimeoutException("second"))).isFalse();
+      assertThat(submissions).hasValue(1);
+    } finally {
+      block.countDown();
+      shutdownAndAwait(load);
+    }
+  }
+
+  private static void shutdownAndAwait(ExecutorService pool) {
+    pool.shutdownNow();
+    try {
+      pool.awaitTermination(5, TimeUnit.SECONDS);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new AssertionError(e);
-    } finally {
-      load.shutdownNow();
     }
   }
 }

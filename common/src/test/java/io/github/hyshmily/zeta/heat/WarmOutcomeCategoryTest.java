@@ -17,12 +17,14 @@ package io.github.hyshmily.zeta.heat;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.HashSet;
 import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /** The outcome vocabulary's two classifications: overlapping predicates and one exclusive category. */
+@ZetaUnitTest
 class WarmOutcomeCategoryTest {
 
   @Test

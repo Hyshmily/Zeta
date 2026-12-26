@@ -16,8 +16,8 @@
 package io.github.hyshmily.zeta.annotation.support;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.io.Serializable;
 import java.lang.reflect.Method;
 import org.jspecify.annotations.Nullable;
@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.core.DefaultParameterNameDiscoverer;
 import org.springframework.core.ParameterNameDiscoverer;
 
+@ZetaUnitTest
 @DisplayName("ParameterBindings")
 class ParameterBindingsTest {
 
@@ -34,7 +35,7 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("a parameter named for its own positional slot is legal")
   void ownPositionalNameIsLegal() throws NoSuchMethodException {
-    Method method = ParameterBindingsTest.class.getDeclaredMethod("ownPosition", String.class);
+    Method method = ParameterBindingsTest.class.getMethod("ownPosition", String.class);
 
     ParameterBindings bindings = ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
 
@@ -45,7 +46,7 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("a parameter named for another positional slot cannot move #pN")
   void positionalAliasWinsOverAParameterName() throws NoSuchMethodException {
-    Method method = ParameterBindingsTest.class.getDeclaredMethod("shadowedPositions", String.class, String.class);
+    Method method = ParameterBindingsTest.class.getMethod("shadowedPositions", String.class, String.class);
 
     ParameterBindings bindings = ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
 
@@ -58,7 +59,7 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("a name that spells an out-of-range positional alias is reserved, not bound")
   void outOfRangePositionalNameIsReserved() throws NoSuchMethodException {
-    Method method = ParameterBindingsTest.class.getDeclaredMethod("conflictingPosition", String.class);
+    Method method = ParameterBindingsTest.class.getMethod("conflictingPosition", String.class);
 
     ParameterBindings bindings = ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
 
@@ -69,7 +70,7 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("reserved context names never enter the slot table")
   void contextNamesAreNotSlots() throws NoSuchMethodException {
-    Method method = ParameterBindingsTest.class.getDeclaredMethod("reservedNames", String.class, String.class);
+    Method method = ParameterBindingsTest.class.getMethod("reservedNames", String.class, String.class);
     Object[] args = { "root-value", "result-value" };
 
     ParameterBindings bindings = ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
@@ -83,7 +84,7 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("a packed nested varargs tail may contain a null row")
   void packedNestedVarargsTailAcceptsANullRow() throws NoSuchMethodException {
-    Method method = ParameterBindingsTest.class.getDeclaredMethod("nestedVarargs", String[][].class);
+    Method method = ParameterBindingsTest.class.getMethod("nestedVarargs", String[][].class);
     Object[] reported = { new Object[] { new String[] { "a" }, null } };
 
     Object[] packed = ParameterBindings.pack(method.getParameterTypes(), method.isVarArgs(), reported);
@@ -96,7 +97,7 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("a single empty row of a nested varargs parameter stays one row")
   void singleEmptyNestedVarargsRowIsPreserved() throws NoSuchMethodException {
-    Method method = ParameterBindingsTest.class.getDeclaredMethod("nestedVarargs", String[][].class);
+    Method method = ParameterBindingsTest.class.getMethod("nestedVarargs", String[][].class);
 
     Object[] packed = ParameterBindings.pack(
       method.getParameterTypes(),
@@ -111,7 +112,7 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("an expanded nested varargs tail is packed row by row")
   void expandedNestedVarargsTailIsPacked() throws NoSuchMethodException {
-    Method method = ParameterBindingsTest.class.getDeclaredMethod("nestedVarargs", String[][].class);
+    Method method = ParameterBindingsTest.class.getMethod("nestedVarargs", String[][].class);
 
     Object[] packed = ParameterBindings.pack(
       method.getParameterTypes(),
@@ -125,7 +126,7 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("an erased packed tail of a primitive-array varargs parameter is adapted row by row")
   void erasedPackedPrimitiveVarargsTailIsAdapted() throws NoSuchMethodException {
-    Method method = ParameterBindingsTest.class.getDeclaredMethod("primitiveNestedVarargs", int[][].class);
+    Method method = ParameterBindingsTest.class.getMethod("primitiveNestedVarargs", int[][].class);
 
     Object[] packed = ParameterBindings.pack(
       method.getParameterTypes(),
@@ -170,14 +171,14 @@ class ParameterBindingsTest {
   @Test
   @DisplayName("a type variable resolved to a scalar is not mistaken for an array-bearing parameter")
   void genericScalarSpecializationIsNotArrayBearing() throws NoSuchMethodException {
-    Method method = GenericParent.class.getDeclaredMethod("find", Object.class);
+    Method method = GenericParent.class.getMethod("find", Object.class);
 
     assertThat(ParameterBindings.of(LongParent.class, method, names(method)).mayContainArray()).isFalse();
     assertThat(ParameterBindings.of(ObjectParent.class, method, names(method)).mayContainArray()).isTrue();
   }
 
   private ParameterBindings bindingsOf(String name) {
-    for (Method method : ParameterBindingsTest.class.getDeclaredMethods()) {
+    for (Method method : ParameterBindingsTest.class.getMethods()) {
       if (method.getName().equals(name)) {
         return ParameterBindings.of(ParameterBindingsTest.class, method, names(method));
       }
@@ -185,46 +186,35 @@ class ParameterBindingsTest {
     throw new AssertionError("no such method: " + name);
   }
 
-  @SuppressWarnings("unused")
-  private String ownPosition(String p0) {
+  public String ownPosition(String p0) {
     return p0;
   }
 
-  @SuppressWarnings("unused")
-  private String conflictingPosition(String p1) {
+  public String conflictingPosition(String p1) {
     return p1;
   }
 
-  @SuppressWarnings("unused")
-  private String shadowedPositions(String p1, String p0) {
+  public String shadowedPositions(String p1, String p0) {
     return p1 + p0;
   }
 
-  @SuppressWarnings("unused")
-  private String reservedNames(String root, String result) {
+  public String reservedNames(String root, String result) {
     return root + result;
   }
 
-  @SuppressWarnings("unused")
-  private void nestedVarargs(String[]... tails) {}
+  public void nestedVarargs(String[]... tails) {}
 
-  @SuppressWarnings("unused")
-  private void primitiveNestedVarargs(int[]... tails) {}
+  public void primitiveNestedVarargs(int[]... tails) {}
 
-  @SuppressWarnings("unused")
-  private void scalarArgs(String id, long version) {}
+  public void scalarArgs(String id, long version) {}
 
-  @SuppressWarnings("unused")
-  private void arrayArg(String[] ids) {}
+  public void arrayArg(String[] ids) {}
 
-  @SuppressWarnings("unused")
-  private void objectArg(Object payload) {}
+  public void objectArg(Object payload) {}
 
-  @SuppressWarnings("unused")
-  private void cloneableArg(Cloneable payload) {}
+  public void cloneableArg(Cloneable payload) {}
 
-  @SuppressWarnings("unused")
-  private void serializableArg(Serializable payload) {}
+  public void serializableArg(Serializable payload) {}
 
   private String@Nullable [] names(Method method) {
     return parameterNames.getParameterNames(method);
