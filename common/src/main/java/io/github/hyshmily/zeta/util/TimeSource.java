@@ -70,9 +70,10 @@ public final class TimeSource {
   /**
    * Sign-encoded cached wall clock and ticker state:
    * <ul>
-   *   <li>{@code > 0} (running): cached wall clock including {@link #wallOffsetMs} (one volatile read).</li>
-   *   <li>{@code <= 0} (stopped): {@code ~rawFloor}, where {@code rawFloor} is the last unshifted
-   *       wall-clock floor; reads fall back to {@code max(rawFloor, System.currentTimeMillis()) + wallOffsetMs}.</li>
+   *   <li>{@code > 0} (running): cached wall clock (one volatile read).</li>
+   *   <li>{@code == 0} (frozen): reads return {@link #frozenWallMs}.</li>
+   *   <li>{@code < 0} (stopped): {@code ~rawFloor}, where {@code rawFloor} is the last
+   *       wall-clock floor; reads fall back to {@code max(rawFloor, System.currentTimeMillis())}.</li>
    * </ul>
    */
   private static volatile long currentMillis = ~System.currentTimeMillis();
@@ -84,11 +85,11 @@ public final class TimeSource {
    */
   private static final AtomicLong lastFallbackNanos = new AtomicLong(BOOT_NANO);
 
-  /** Synthetic wall-clock offset for tests; always {@code 0} in production. */
-  private static volatile long wallOffsetMs = 0L;
+  /** Synthetic frozen wall-clock reading returned while {@link #currentMillis} is {@code 0L}. */
+  private static volatile long frozenWallMs = 0L;
 
-  /** Synthetic monotonic offset for tests; always {@code 0} in production. */
-  private static volatile long monoOffsetMs = 0L;
+  /** Synthetic frozen monotonic reading, or {@link Long#MIN_VALUE} when live. */
+  private static volatile long frozenMonoMs = Long.MIN_VALUE;
 
   /** Currently installed ticker thread, or {@code null} when stopped. */
   private static volatile @Nullable Thread clockThread;
@@ -117,7 +118,12 @@ public final class TimeSource {
    */
   public static long currentTimeMillis() {
     long cached = currentMillis;
-    return cached > 0L ? cached : fallbackCurrentTimeMillis(cached);
+    return cached > 0L ? cached : fallbackOrFrozen(cached);
+  }
+
+  /** Dispatches non-positive {@link #currentMillis} encodings between frozen and stopped fallback. */
+  private static long fallbackOrFrozen(long cached) {
+    return cached == 0L ? frozenWallMs : fallbackCurrentTimeMillis(cached);
   }
 
   /**
@@ -126,7 +132,7 @@ public final class TimeSource {
    * <p>The budget is measured from the shared anchor and applied through
    * {@link #advanceRawFloor}, capping any jump at twice the elapsed time and publishing only via
    * CAS so concurrent callers share one slew ramp without moving the clock backwards (design
-   * decisions: review hardening).
+   * decisions: time source).
    *
    * @param cached the stopped encoding read before this call, {@code ~rawFloor}
    * @return a positive wall-clock reading, never below the previous floor
@@ -140,15 +146,18 @@ public final class TimeSource {
       long rawFloor = ~cached;
       long nextFloor = advanceRawFloor(rawFloor, wallNow, elapsedMs);
       if (nextFloor <= rawFloor) {
-        return Math.max(1L, rawFloor + wallOffsetMs);
+        return Math.max(1L, rawFloor);
       }
       long witness = (long) CURRENT_MILLIS.compareAndExchange(cached, ~nextFloor);
       if (witness == cached) {
         lastFallbackNanos.compareAndSet(prevNanos, nowNanos);
-        return Math.max(1L, nextFloor + wallOffsetMs);
+        return Math.max(1L, nextFloor);
       }
       if (witness > 0L) {
         return witness;
+      }
+      if (witness == 0L) {
+        return frozenWallMs;
       }
       cached = witness;
     }
@@ -162,7 +171,8 @@ public final class TimeSource {
    * @return monotonic timestamp in milliseconds
    */
   public static long monotonicMillis() {
-    return BOOT_WALL_MS + (System.nanoTime() - BOOT_NANO) / NANOS_PER_MILLI + monoOffsetMs;
+    long frozen = frozenMonoMs;
+    return frozen != Long.MIN_VALUE ? frozen : BOOT_WALL_MS + (System.nanoTime() - BOOT_NANO) / NANOS_PER_MILLI;
   }
 
   /**
@@ -172,7 +182,7 @@ public final class TimeSource {
   @SuppressWarnings("java:S1181")
   public static synchronized void start() {
     // clockThread != null also covers the 1s backoff while a dying ticker still owns the slot.
-    if (currentMillis > 0L || clockThread != null) {
+    if (currentMillis >= 0L || clockThread != null) {
       return;
     }
     if (++startAttempts == 1) {
@@ -181,7 +191,7 @@ public final class TimeSource {
       log.info("TimeSource clock-cache thread restarted (attempt #{})", startAttempts);
     }
     try {
-      Thread ticker = new ZetaThreadFactory("TimeSource").newThread(TimeSource::runTicker);
+      Thread ticker = new ZetaThreadFactory("zeta-timesource").newThread(TimeSource::runTicker);
       ticker.setUncaughtExceptionHandler((thread, failure) -> {
         log.error("TimeSource thread terminated unexpectedly, will restart after 1s.", failure);
         restartWithBackoff();
@@ -228,29 +238,63 @@ public final class TimeSource {
   }
 
   /**
-   * Test-only hook applying independent offsets to {@link #currentTimeMillis()} and
-   * {@link #monotonicMillis()} to simulate NTP steps. Reset with {@code (0, 0)}.
+   * Freezes {@link #currentTimeMillis()} and {@link #monotonicMillis()} at the supplied readings.
    *
-   * @param wallOffsetMs synthetic offset applied to the wall clock
-   * @param monoOffsetMs synthetic offset applied to the monotonic clock
+   * <p>Encoding the frozen state as {@code currentMillis == 0L} keeps the running read path a
+   * single volatile load and sign check.
+   *
+   * @param wallMs synthetic wall-clock reading (clamped to {@code >= 1L})
+   * @param monoMs synthetic monotonic reading
    */
-  public static synchronized void setTimeOffsetForTest(long wallOffsetMs, long monoOffsetMs) {
-    TimeSource.monoOffsetMs = monoOffsetMs;
-    long delta = wallOffsetMs - TimeSource.wallOffsetMs;
-    // Publish wallOffsetMs before shifting currentMillis so readers never pair new value + old offset.
-    TimeSource.wallOffsetMs = wallOffsetMs;
-    if (delta == 0L) {
-      return;
-    }
-    for (;;) {
-      long cached = currentMillis;
-      if (cached <= 0L) {
-        break;
+  @Internal
+  public static synchronized void freeze(long wallMs, long monoMs) {
+    // Publish both frozen readings before flipping currentMillis to the 0L sentinel.
+    frozenWallMs = Math.max(1L, wallMs);
+    frozenMonoMs = monoMs;
+    currentMillis = 0L;
+  }
+
+  /**
+   * Clears any active freeze and restores live readings. A lifecycle owner registered while the
+   * clock was frozen starts the ticker here so the owner does not inherit a stopped clock.
+   */
+  @Internal
+  public static synchronized void unfreeze() {
+    long now = Math.max(1L, System.currentTimeMillis());
+    lastFallbackNanos.set(System.nanoTime());
+    frozenMonoMs = Long.MIN_VALUE;
+    if (clockThread != null) {
+      currentMillis = now;
+    } else {
+      currentMillis = ~now;
+      if (lifecycleUsers > 0) {
+        start();
       }
-      // Keep the running sign positive even under a synthetic negative offset.
-      long next = Math.max(1L, cached + delta);
-      if (CURRENT_MILLIS.compareAndSet(cached, next)) {
-        break;
+    }
+  }
+
+  /**
+   * Stops any active ticker thread and resets all clock state to its stopped initial form.
+   */
+  @Internal
+  public static void resetClock() {
+    Thread ticker;
+    synchronized (TimeSource.class) {
+      lifecycleUsers = 0;
+      ticker = clockThread;
+      clockThread = null;
+      frozenWallMs = 0L;
+      frozenMonoMs = Long.MIN_VALUE;
+      currentMillis = ~Math.max(1L, System.currentTimeMillis());
+      lastFallbackNanos.set(System.nanoTime());
+      startAttempts = 0;
+    }
+    if (ticker != null && ticker != Thread.currentThread()) {
+      ticker.interrupt();
+      try {
+        ticker.join(STOP_JOIN_TIMEOUT_MS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
       }
     }
   }
@@ -263,15 +307,23 @@ public final class TimeSource {
     long lastTickNanos = System.nanoTime();
     while (clockThread == Thread.currentThread()) {
       long cached = currentMillis;
-      if (cached <= 0L) {
+      if (cached < 0L) {
         return;
       }
-      lastTickNanos = advanceTick(cached, lastTickNanos);
+      if (cached > 0L) {
+        lastTickNanos = advanceTick(cached, lastTickNanos);
+      } else {
+        lastTickNanos = System.nanoTime();
+      }
       try {
         Thread.sleep(TICK_MS);
       } catch (InterruptedException ignored) {
-        if (currentMillis <= 0L || clockThread != Thread.currentThread()) {
+        if (currentMillis < 0L || clockThread != Thread.currentThread()) {
           return;
+        }
+        if (currentMillis == 0L) {
+          lastTickNanos = System.nanoTime();
+          continue;
         }
         // Unexpected interrupt: fall back during backoff and re-arm this thread in place.
         if (!resumeAfterBackoff()) {
@@ -301,12 +353,10 @@ public final class TimeSource {
     // Preserve sub-millisecond remainder so 5ms ticks do not systematically under-measure elapsed time.
     long nextAnchorNanos = lastTickNanos + elapsedMs * NANOS_PER_MILLI;
 
-    long offset = wallOffsetMs;
-    long cachedWall = cached - offset;
-    long nextFloor = advanceRawFloor(cachedWall, wallNow, elapsedMs);
-    if (nextFloor > cachedWall) {
+    long nextFloor = advanceRawFloor(cached, wallNow, elapsedMs);
+    if (nextFloor > cached) {
       // Keep running sign positive; CAS prevents resurrecting a concurrently stopped clock.
-      CURRENT_MILLIS.compareAndSet(cached, Math.max(1L, nextFloor + offset));
+      CURRENT_MILLIS.compareAndSet(cached, Math.max(1L, nextFloor));
     }
     return nextAnchorNanos;
   }
@@ -422,9 +472,9 @@ public final class TimeSource {
     return true;
   }
 
-  /** Extracts the unshifted monotonic wall-clock floor from either sign encoding of {@code cached}. */
+  /** Extracts the monotonic wall-clock floor from either sign encoding of {@code cached}. */
   private static long rawFloor(long cached) {
-    return cached > 0L ? cached - wallOffsetMs : ~cached;
+    return cached > 0L ? cached : ~cached;
   }
 
   /**
@@ -436,6 +486,9 @@ public final class TimeSource {
    */
   @GuardedBy("TimeSource.class")
   private static void publishRunning() {
+    if (currentMillis == 0L) {
+      return;
+    }
     long nowNanos = System.nanoTime();
     long prevNanos = lastFallbackNanos.getAndSet(nowNanos);
     long elapsedMs = Math.max(0L, (nowNanos - prevNanos) / NANOS_PER_MILLI);
@@ -457,10 +510,10 @@ public final class TimeSource {
     lastFallbackNanos.set(System.nanoTime());
     for (;;) {
       long cached = currentMillis;
-      if (cached < 0L) {
+      if (cached <= 0L) {
         return;
       }
-      if (CURRENT_MILLIS.compareAndSet(cached, ~Math.max(1L, cached - wallOffsetMs))) {
+      if (CURRENT_MILLIS.compareAndSet(cached, ~Math.max(1L, cached))) {
         return;
       }
     }
@@ -474,7 +527,10 @@ public final class TimeSource {
   private static void publishFloorAtLeast(long floor) {
     for (;;) {
       long cached = currentMillis;
-      long target = Math.max(1L, Math.max(rawFloor(cached), floor) + wallOffsetMs);
+      if (cached == 0L) {
+        return;
+      }
+      long target = Math.max(1L, Math.max(rawFloor(cached), floor));
       if (cached == target) {
         return;
       }

@@ -15,7 +15,7 @@
  */
 package io.github.hyshmily.zeta.annotation;
 
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
+import io.github.hyshmily.zeta.policy.StalePolicy;
 import java.lang.annotation.Documented;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
@@ -25,8 +25,8 @@ import java.lang.annotation.Target;
 /**
  * Declares a read-through cache on the annotated method — the declarative form
  * of
- * {@link io.github.hyshmily.zeta.Zeta#get(String, io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader,
- * io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy)}.
+ * {@link io.github.hyshmily.zeta.Zeta#get(String, io.github.hyshmily.zeta.CacheLoader,
+ * io.github.hyshmily.zeta.policy.GetPolicy)}.
  *
  * <p>
  * <b>The method body is the loader.</b> A hit returns the cached value and
@@ -45,7 +45,7 @@ import java.lang.annotation.Target;
  * a plain {@code "users:42"} a legal programmatic key for the same entry.
  *
  * <pre>{@code
- * @ZetaCached(key = "'users:' + #id", warmPattern = "users:*")
+ * @ZetaCached(key = "'users:' + #id", pattern = "users:*")
  * User findUser(Long id) {
  *   return repository.load(id);
  * }
@@ -62,7 +62,7 @@ import java.lang.annotation.Target;
  *   return feed.snapshot(symbol);
  * }
  *
- * @ZetaCached(key = "'home_banner'", warmPattern = "home_banner", hardTtl = "${app.cache.banner-ttl-ms:60000}")
+ * @ZetaCached(key = "'home_banner'", pattern = "home_banner", hardTtl = "${app.cache.banner-ttl-ms:60000}")
  * Optional<Banner> homeBanner() {
  *   return bannerRepository.findCurrent();
  * }
@@ -89,11 +89,16 @@ import java.lang.annotation.Target;
  * so a failing source is not re-run on every stale read.</li>
  * <li>Configuration is validated when the bean is proxied: a blank or absent key expression, a
  * conflicting verb, two views declaring the same read/write verb with different attributes, a
- * {@code void}/{@code Void} return, an unparsable expression, an unknown SpEL
- * variable (when the method's parameter names are discoverable), an
+ * {@code void}/{@code Void} return, an asynchronous or streaming return type
+ * ({@code CompletableFuture}, any {@code Future}, a {@code Stream}/primitive stream, or a reactive
+ * {@code org.reactivestreams.Publisher} such as {@code Mono}/{@code Flux}) — a cached method must
+ * produce its value synchronously so the entry can be stored — an unparsable expression, an
+ * unknown SpEL variable (when the method's parameter names are discoverable), an
  * out-of-range {@code #pN}/{@code #aN}, a digits-only TTL literal outside the
  * {@code long} range, a constant TTL expression that evaluates negative, an invocation-dependent
- * {@code hardTtl}/{@code softTtl} expression on a read, or a pre-body
+ * {@code hardTtl}/{@code softTtl} expression on a read, a {@link #prewarm()} or
+ * {@link #keepWarm()} trigger declared without a non-blank {@link #pattern()} whose key shape
+ * cannot be auto-derived, or a pre-body
  * {@code #result} fails startup, not the first
  * call. Every candidate method of the bean is checked on the first pointcut
  * question, including through a JDK proxy.</li>
@@ -116,11 +121,18 @@ import java.lang.annotation.Target;
  * <p>
  * <b>Warming is declared, never inferred.</b> A key expression has no pattern the layer could
  * derive on its own, so a method that should also be its family's background loader says so
- * explicitly with {@link #warmPattern()}; a method without one takes no part in prewarming or
+ * explicitly with {@link #pattern()}; a method without one takes no part in prewarming or
  * renewal, and its triggers and renewal window belong to
- * {@link io.github.hyshmily.zeta.policy.ZetaWarmConfigurer} and {@code zeta.local.warm.overrides}.
+ * {@link io.github.hyshmily.zeta.policy.ZetaKeyPolicyConfigurer} and {@code zeta.warm.overrides}.
+ * When {@link #pattern()} is declared (or auto-derived for invertible keys), {@link #prewarm()} and
+ * {@link #keepWarm()} may declare that pattern's programmatic triggers directly: a non-{@link WarmTrigger#INHERIT}
+ * value registers the trigger with the pattern's loader (including {@link WarmTrigger#OFF} to disable
+ * warming explicitly, still overridable by {@code zeta.warm.overrides}), while {@link WarmTrigger#INHERIT}
+ * (the default) leaves ownership to {@link io.github.hyshmily.zeta.policy.ZetaKeyPolicyConfigurer},
+ * the YAML overrides, or the global default. A non-{@link WarmTrigger#INHERIT} trigger without a
+ * declared {@link #pattern()} fails startup when the key shape cannot be auto-derived.
  * The annotation's own {@link #hardTtl()}/{@link #softTtl()} are a static lifetime declaration: they
- * apply to the entry a call creates, and when the method declares {@code warmPattern} they are also
+ * apply to the entry a call creates, and when the method declares {@link #pattern()} they are also
  * registered as that pattern's TTL contract so prewarm, refresh and renewal share the same
  * lifetime. Per-invocation TTL belongs to {@link ZetaPut}, not to a read.
  *
@@ -160,12 +172,32 @@ public @interface ZetaCached {
    * identity hash, because {@code [I@1a2b3c} is never a key anyone meant. A blank result, and a
    * {@code null} one, fail the call.
    *
+   * <p>The common shape {@code "'users:' + #id"} is recognized at resolution so it skips building
+   * an evaluation context; when {@code #id} is {@code null} that fast path fails with the same
+   * null-key error instead of concatenating {@code "users:null"} into a real entry that no later
+   * lookup of the missing id could ever invalidate.
+   *
    * <p>A context-free expression is folded to a constant key at resolution; a constant
    * {@code null} or blank key fails startup instead of failing every call.
    *
    * @return the key expression
    */
   String key();
+
+  /**
+   * Literal prefix prepended to the key resolved from {@link #key()}, so a bare id can address one
+   * key family without a SpEL projection: {@code @ZetaCached(key = "#id", keyPrefix = "users:")}
+   * reads {@code users:42}. The text is taken verbatim (no SpEL evaluation; {@code ${...}}
+   * placeholders are resolved like other attributes), and the resulting full key is validated as
+   * usual; a {@code null} key never becomes the bare prefix. Empty means no prefix.
+   *
+   * <p>Symmetric with {@link ZetaInvalidate#keyPrefix()} and {@link ZetaPut#keyPrefix()}. When the
+   * method also declares {@link #pattern()}, the pattern literal must still equal the complete key
+   * prefix so a background load can rebuild the argument from the key.
+   *
+   * @return the literal prefix to prepend, or empty for none
+   */
+  String keyPrefix() default "";
 
   /**
    * SpEL expression deciding whether this call enters the cache at all,
@@ -205,13 +237,13 @@ public @interface ZetaCached {
    * <p><b>Static only.</b> The declaration is resolved once at startup: a value that depends on
    * the invocation (a parameter, {@code #root}, a Spring bean) is rejected when the bean is proxied,
    * because a read never decides an entry's lifetime per call — use {@link ZetaPut} for a dynamic
-   * TTL. A method that declares {@code warmPattern} registers this lifetime as the pattern's TTL
+   * TTL. A method that declares {@link #pattern()} registers this lifetime as the pattern's TTL
    * contract as well, so prewarm, refresh and renewal store under the same window.
    *
    * <p>Accepted forms (surrounding whitespace is trimmed):
    * <ul>
-   * <li>Empty/blank or {@code "0"}: inherits the key's pattern TTL contract, or {@code zeta.local.hard-ttl-ms}
-   * when no pattern declares one.</li>
+   * <li>Empty/blank or {@code "0"}: inherits the key's pattern TTL contract, or
+   * {@code zeta.cache.hard-ttl} when no pattern declares one.</li>
    * <li>Human-readable durations: {@code "500ms"}, {@code "30s"}, {@code "5m"}, {@code "1h"},
    * {@code "7d"} (case-insensitive suffixes {@code ms}, {@code s}, {@code m}, {@code h}, {@code d})
    * and ISO-8601 durations ({@code "PT5M"}, {@code "P7D"} via {@link java.time.Duration#parse}).
@@ -248,9 +280,9 @@ public @interface ZetaCached {
    *
    * <p>Keyword rules specific to {@code softTtl}: {@code "off"} (case-insensitive, {@code softTtl}
    * only) and {@code "-1"} disable the soft window outright (no warming path resurrects it),
-   * {@code ""} or {@code "0"} inherits the key's pattern TTL contract (or
-   * {@code zeta.local.soft-ttl-ms} when none declares one), positive durations extend up to
-   * {@code 2147483647000} ms, and {@code "permanent"} is rejected on {@code softTtl}.
+   * {@code ""} or {@code "0"} inherits the key's pattern TTL contract and stays disabled when the
+   * contract declares no soft window — there is no global soft TTL default, positive durations
+   * extend up to {@code 2147483647000} ms, and {@code "permanent"} is rejected on {@code softTtl}.
    *
    * @return the soft TTL literal, duration, placeholder, or static expression
    */
@@ -288,7 +320,7 @@ public @interface ZetaCached {
    * Every other shape (including bare {@code "*"} or middle wildcards such as
    * {@code "users:*:profile"}) fails startup, because the loader would otherwise invoke the method
    * with a value no caller ever passed — bind complex loaders through
-   * {@link io.github.hyshmily.zeta.policy.ZetaWarmConfigurer} instead.
+   * {@link io.github.hyshmily.zeta.policy.ZetaKeyPolicyConfigurer} instead.
    *
    * <p><b>What the load cannot honor.</b> It runs on the unwrapped target, so transaction or
    * method-security advice on the method is not part of it; the plan therefore refuses a
@@ -301,7 +333,27 @@ public @interface ZetaCached {
    *
    * @return the pattern this method warms, or empty when it warms nothing
    */
-  String warmPattern() default "";
+  String pattern() default "";
+
+  /**
+   * Programmatic prewarm trigger for the pattern this method background-loads.
+   *
+   * <p>{@link WarmTrigger#INHERIT} (the default) leaves the trigger undeclared so ancestor patterns
+   * or global defaults apply; {@link WarmTrigger#OFF} explicitly disables prewarming. When
+   * {@link #pattern()} is omitted and either trigger is not {@link WarmTrigger#INHERIT}, the
+   * pattern is auto-derived for 0-arg constant keys or single invertible scalar arguments.
+   */
+  WarmTrigger prewarm() default WarmTrigger.INHERIT;
+
+  /**
+   * Programmatic keep-warm trigger for the pattern this method background-loads.
+   *
+   * <p>{@link WarmTrigger#INHERIT} (the default) leaves the trigger undeclared so ancestor patterns
+   * or global defaults apply; {@link WarmTrigger#OFF} explicitly disables keep-warm. When
+   * {@link #pattern()} is omitted and either trigger is not {@link WarmTrigger#INHERIT}, the
+   * pattern is auto-derived for 0-arg constant keys or single invertible scalar arguments.
+   */
+  WarmTrigger keepWarm() default WarmTrigger.INHERIT;
 
   /**
    * What to do when the entry is soft-expired (stale). Defaults to

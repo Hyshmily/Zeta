@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.LongAdder;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -62,12 +63,13 @@ import org.jspecify.annotations.Nullable;
  * are empty, and the current ring slot may still hold a write from two windows ago.
  *
  * <p>
- * <b>A single hit is one bit, not one window.</b> With {@link #singleHitGate} configured, a
- * brand-new key whose first report carries exactly one access is recorded in a rotating two-block
- * bit filter instead of the window table; the window is created by the second hit, carrying both
- * accesses. A scanned key space therefore never fills the table, so a real hotspot arriving at the
- * same moment still finds room. Only a report of exactly one access may be absorbed: a batched
- * report of 500 carries 500 accesses and folding it would lose 499 of them.
+ * <b>Cold-key admission costs one 4-bit counter pair, not one window.</b> With
+ * {@link #admissionGate} allocated and {@link #admitThreshold} positive, a brand-new key whose
+ * accumulated hits remain at or below the threshold is absorbed into a rotating two-block table of
+ * single-word 4-bit counter pairs instead of entering the window table. The single report that
+ * pushes the sum past the threshold sets both nibbles to {@code ADMITTED (0xF)} and creates the
+ * window carrying both its own delta and the prior absorbed count exactly once. Reports exceeding
+ * the threshold or matching an effective {@code EXACT} rule bypass the gate directly.
  *
  * <p>
  * {@link #evictStale(long)} must run periodically (the detection sweep) to bound memory.
@@ -123,6 +125,7 @@ public class SlidingWindowDetector {
   private static final int DROPPED = -2;
 
   private final ConcurrentHashMap<String, KeyWindow> windows = new ConcurrentHashMap<>();
+  private final LongAdder staleEvictions = new LongAdder();
 
   /**
    * Round-robin sampler for the admission bound; sampling happens only at the cap and spans
@@ -138,10 +141,19 @@ public class SlidingWindowDetector {
   private final SamplingReclaimer.IdleEvictor<KeyWindow> sampledEvictor = this::evictSampledIfStale;
 
   /**
-   * The two-block filter that absorbs a key's first single-access hit, or {@code null} when the
-   * smallest configured threshold makes a one-hit key promotable on its own.
+   * Maximum absorbed count before admission is required. Keeps {@code 2 * MAX_ADMIT_THRESHOLD} well
+   * below every rule threshold that selects it ({@code minHotCount >= 33}) and leaves {@code 15}
+   * reserved for {@link AdmissionGate#ADMITTED}.
    */
-  private final SlidingWindowDetector.@Nullable Gate singleHitGate;
+  private static final int MAX_ADMIT_THRESHOLD = 8;
+
+  /**
+   * The two-block 4-bit counting filter that absorbs cold keys up to {@link #admitThreshold}, or
+   * {@code null} when constructed with both {@code maxTrackedKeys <= 0} and {@code admitThreshold == 0}.
+   */
+  private final SlidingWindowDetector.@Nullable AdmissionGate admissionGate;
+
+  private volatile int admitThreshold;
 
   private final long timeMillisPerSlice;
 
@@ -211,122 +223,140 @@ public class SlidingWindowDetector {
   }
 
   /**
-   * A two-block rotating Bloom filter that absorbs the first hit of a key seen once.
+   * A two-block rotating 4-bit counting admission gate in the 16 KiB–2 MiB total budget.
    *
-   * <p>A scanned or crawled key space reports millions of distinct keys once each. Every one of them
-   * would otherwise become a {@link KeyWindow}, and at the table's cap the reclaimer cannot reclaim
-   * any of them: they are all inside the summation window, so a real hotspot arriving at the same
-   * moment finds the table full and its report is refused. The door filter makes the first hit of a
-   * key cost one bit instead of a window, so the tracker only ever hears about keys that came back.
+   * <p>Each 64-bit word packs 16 four-bit nibbles: {@code 0..14} hold absorbed counts and {@code 15}
+   * ({@link #ADMITTED}) is the absorbing admission sentinel. A key hashes to one word and two
+   * distinct nibbles within that word, so conservative increment and admission claim execute as one
+   * atomic CAS with no cross-word race. At most one writer wins the transition to {@link #ADMITTED}
+   * and carries {@code priorAbsorbed} into the window table; subsequent writers observe
+   * {@link #ADMITTED} and admit only their own delta.
    *
-   * <p>Two fixed blocks rotate by the window length: a key counts as seen when either the current or
-   * the previous block holds all of its bits, so the effective memory is between one and two
-   * windows. The block that rotates in is cleared in place — no allocation on the rotation path, so a
-   * 1 s window never hands the collector a pair of humongous arrays.
-   *
-   * <p><b>One probe is one word.</b> A key's three bits sit in the same 64-bit word, so recording
-   * them and asking whether they were already there is one atomic read-modify-write: the word it
-   * returns is both the answer and the evidence that a concurrent report of the same key completed
-   * the probe, so two concurrent first hits can never both absorb the key. Two words would make that
-   * pair of operations interleavable: each thread would see its own bit set and the other's missing,
-   * both would absorb, and the window the key earns later would start one count short.
-   *
-   * <p>False positives only weaken the filter (a first hit enters the table, which is exactly the
-   * behaviour without a filter); they never drop traffic, because a report that is not admitted is
-   * still counted through the caller's own floor.
+   * <p>Two fixed blocks rotate by the window length in place without allocation. {@link #clearedFor}
+   * only moves forward, so a delayed batch predating a rotation returns {@code 0} (admit without
+   * carry) instead of clearing a newer window's block.
    */
-  private static final class Gate {
+  private static final class AdmissionGate {
 
-    /** Minimum bits per block (64 Kbit = 8 KiB) for small key caps. */
-    private static final int MIN_BLOCK_BITS = 1 << 16;
+    /** Minimum bytes per block (8 KiB = 1,024 words = 16,384 nibbles) for small key caps. */
+    private static final int MIN_BLOCK_BYTES = 1 << 13;
 
-    /** Maximum bits per block (8 Mbit = 1 MiB) for large or unlimited key caps. */
-    private static final int MAX_BLOCK_BITS = 1 << 23;
+    /** Maximum bytes per block (1 MiB = 131,072 words = 2,097,152 nibbles) for large or unlimited caps. */
+    private static final int MAX_BLOCK_BYTES = 1 << 20;
+
+    /** Maximum absorbed count stored in one nibble before {@link #ADMITTED}. */
+    private static final int MAX_ABSORBED = 14;
+
+    /** Sentinel marking a nibble pair already claimed for window creation in the current block. */
+    private static final int ADMITTED = 0xF;
 
     /** Element access for {@link #blocks}; one handle instead of one array wrapper per block. */
     private static final VarHandle WORDS = MethodHandles.arrayElementVarHandle(long[].class);
 
-    /** Sentinel for "this block still holds the rotation two or more windows back". */
+    /** Sentinel for a block that still holds a rotation two or more windows back. */
     private static final long UNCLEARED = Long.MIN_VALUE;
 
     /** The window index each block was last cleared for; the volatile write publishes the clear. */
     private final AtomicLongArray clearedFor = new AtomicLongArray(new long[] { UNCLEARED, UNCLEARED });
 
-    private final long[][] blocks;
-
-    private final int wordMask;
-
     private final Object[] rotationLocks = { new Object(), new Object() };
+
+    private final long[][] blocks;
 
     /** {@code log2} of the rotation unit: the window length in slices is a power of two. */
     private final int windowShift;
+
+    private final int wordMask;
 
     /**
      * @param windowSlices   the rotation unit in slices: a power of two, at least one
      * @param maxTrackedKeys soft admission cap ({@code <= 0} = unlimited), used to scale block size
      */
-    private Gate(int windowSlices, long maxTrackedKeys) {
-      int blockWords = blockBitsFor(maxTrackedKeys) >>> 6;
+    private AdmissionGate(int windowSlices, long maxTrackedKeys) {
+      int blockWords = blockWordsFor(maxTrackedKeys);
       this.blocks = new long[][] { new long[blockWords], new long[blockWords] };
       this.wordMask = blockWords - 1;
       this.windowShift = Integer.numberOfTrailingZeros(windowSlices);
     }
 
-    private static int blockBitsFor(long maxTrackedKeys) {
-      if (maxTrackedKeys <= 0L || maxTrackedKeys >= (MAX_BLOCK_BITS >>> 3)) {
-        return MAX_BLOCK_BITS;
+    private static int blockWordsFor(long maxTrackedKeys) {
+      if (maxTrackedKeys <= 0L || maxTrackedKeys >= MAX_BLOCK_BYTES) {
+        return MAX_BLOCK_BYTES >>> 3;
       }
-      int target = Math.max(MIN_BLOCK_BITS, (int) (maxTrackedKeys << 3));
-      return 1 << (Integer.SIZE - Integer.numberOfLeadingZeros(target - 1));
+      int target = Math.max(MIN_BLOCK_BYTES, (int) maxTrackedKeys);
+      int bytes = 1 << (Integer.SIZE - Integer.numberOfLeadingZeros(target - 1));
+      return bytes >>> 3;
     }
 
     /**
-     * Records one single-access hit and reports whether the key was already seen inside the filter's
-     * memory.
+     * Records {@code delta} ({@code 1 <= delta <= threshold}) against the key's two nibbles in one
+     * word of the current block, consulting the predecessor block when it still holds
+     * {@code window - 1}.
      *
-     * <p>The previous block is probed only while it still holds this window's predecessor, and only
-     * by reading it: a slot cleared for an older window answers for the wrong window, and clearing
-     * one that is merely idle for the first time would cost a 1 MiB {@code fill} under its rotation
-     * lock to read an all-zero word. A key already seen there is not written into the current block
-     * either: it becomes a window on this hit, so the filter's only job for it is done.
-     *
-     * <p>The hit is recorded in the block of its own window only while that slot has not rotated
-     * past it: a batch whose sample predates a boundary the table has already left behind writes
-     * nothing (see {@link #block(int, long)}).
-     *
-     * @param key      the cache key
-     * @param nowSlice the hit's absolute slice number
-     * @return {@code true} when the key's bits were already set in the current or the previous
-     *         block, including by a concurrent report of the same key
+     * @param key       the cache key
+     * @param delta     the positive count to record, at most {@code threshold}
+     * @param nowSlice  the hit's absolute slice number
+     * @param threshold the positive absorption ceiling ({@code 1..MAX_ADMIT_THRESHOLD})
+     * @return a negative value {@code -nextTotal} when absorbed without creating a window, or a
+     *         non-negative {@code priorAbsorbed} ({@code 0} when already claimed or stale) when the
+     *         caller must admit {@code delta + priorAbsorbed}
      */
-    boolean seen(String key, long nowSlice) {
+    int record(String key, int delta, long nowSlice, int threshold) {
       long hash = Hashes.mix64(key);
       long window = nowSlice >> windowShift;
       int word = (int) hash & wordMask;
-      long mask = (1L << (hash >>> 17)) | (1L << (hash >>> 23)) | (1L << (hash >>> 29));
+      int n1 = (int) (hash >>> 17) & 0xF;
+      int n2 = (n1 + 1 + ((((int) (hash >>> 21) & 0xF) * 15) >>> 4)) & 0xF;
+      int s1 = n1 << 2;
+      int s2 = n2 << 2;
+      int prevMin = 0;
       int prevSlot = (int) ((window - 1L) & 1L);
-      if (clearedFor.get(prevSlot) == window - 1L && ((long) WORDS.getOpaque(blocks[prevSlot], word) & mask) == mask) {
-        return true;
+      if (clearedFor.get(prevSlot) == window - 1L) {
+        long prevWord = (long) WORDS.getOpaque(blocks[prevSlot], word);
+        int p1 = (int) ((prevWord >>> s1) & 0xFL);
+        int p2 = (int) ((prevWord >>> s2) & 0xFL);
+        prevMin = Math.min(p1, p2);
       }
 
       long[] current = block((int) (window & 1L), window);
-      // The read-modify-write returns the word as this call found it: a set bit there means another
-      // report of the key set it first, which is the same linearization point the caller needs.
-      return current != null && (((long) WORDS.getAndBitwiseOr(current, word, mask)) & mask) == mask;
+      if (current == null) {
+        return 0;
+      }
+
+      int prevAbsorbed = prevMin == ADMITTED ? 0 : prevMin;
+      long clearMask = ~((0xFL << s1) | (0xFL << s2));
+      long admittedMask = ((long) ADMITTED << s1) | ((long) ADMITTED << s2);
+      for (;;) {
+        long curWord = (long) WORDS.getOpaque(current, word);
+        int c1 = (int) ((curWord >>> s1) & 0xFL);
+        int c2 = (int) ((curWord >>> s2) & 0xFL);
+        int currMin = Math.min(c1, c2);
+        if (currMin == ADMITTED) {
+          return 0;
+        }
+        int priorAbsorbed = Math.min(threshold, prevAbsorbed + currMin);
+        int nextTotal = priorAbsorbed + delta;
+        if (nextTotal <= threshold) {
+          int target = Math.min(MAX_ABSORBED, currMin + delta);
+          long next1 = Math.max(c1, target);
+          long next2 = Math.max(c2, target);
+          long nextWord = (curWord & clearMask) | (next1 << s1) | (next2 << s2);
+          if (WORDS.compareAndSet(current, word, curWord, nextWord)) {
+            return -nextTotal;
+          }
+        } else {
+          long nextWord = curWord | admittedMask;
+          if (WORDS.compareAndSet(current, word, curWord, nextWord)) {
+            return priorAbsorbed;
+          }
+        }
+      }
     }
 
     /**
-     * The block that owns {@code window}, cleared in place the first time this window uses it.
-     *
-     * <p>{@link #clearedFor} only ever moves forward. A slot whose marker is already past
-     * {@code window} has been taken over by a newer window, so a batch sampled before that boundary
-     * gets {@code null} and neither reads nor clears it; clearing anyway would erase the bits the
-     * newer window just recorded and roll the marker back, and the two rotations would then wipe each
-     * other's block on every boundary.
-     *
-     * <p>The returned array is the slot, not a private copy: a rotation that wins the slot immediately
-     * afterwards shares it, so a write from the older window can only add a stale bit. That direction
-     * is a false positive — a key considered seen, hence promoted with a window — never a lost access.
+     * Returns the block for {@code window}, cleared in place on first use for that rotation.
+     * {@link #clearedFor} only advances forward; a batch whose window is older than the slot's
+     * marker gets {@code null} and neither reads nor clears the newer block.
      *
      * @param index  the block slot, {@code window & 1}
      * @param window the rotation index the block must hold
@@ -357,31 +387,79 @@ public class SlidingWindowDetector {
   }
 
   /**
-   * Constructs a detector without the single-hit gate.
+   * Computes the safe absorption threshold for a rule set's smallest promotable count.
+   *
+   * <p>Returns {@code 0} when {@code minHotCount <= 2} (so a two-hit key is never hidden), and
+   * otherwise scales {@code (minHotCount - 1) / 4} into {@code [1, MAX_ADMIT_THRESHOLD]}. Even with
+   * full hash collision across both blocks, {@code priorAbsorbed + delta <= 2 * threshold <
+   * minHotCount}, so collision noise cannot trigger a false promotion.
+   *
+   * @param minHotCount smallest promotable access count across active rules
+   * @return absorption threshold in {@code [0, MAX_ADMIT_THRESHOLD]}
+   */
+  public static int admitThresholdFor(long minHotCount) {
+    if (minHotCount <= 2L) {
+      return 0;
+    }
+    long scaled = (minHotCount - 1L) / 4L;
+    return Math.min(MAX_ADMIT_THRESHOLD, Math.max(1, (int) Math.min(Integer.MAX_VALUE, scaled)));
+  }
+
+  private static int clampThreshold(int threshold) {
+    return Math.max(0, Math.min(MAX_ADMIT_THRESHOLD, threshold));
+  }
+
+  /**
+   * Constructs a detector with admission threshold {@code 0}.
    *
    * @param geometry       the aligned window (slice count, slice length, effective length)
    * @param maxTrackedKeys soft admission cap on tracked keys ({@code <= 0} = unlimited)
    */
   public SlidingWindowDetector(WindowGeometry geometry, long maxTrackedKeys) {
-    this(geometry, maxTrackedKeys, false);
+    this(geometry, maxTrackedKeys, 0);
   }
 
   /**
-   * Constructs a detector over an already-aligned window geometry.
+   * Constructs a detector over an already-aligned window geometry with a 4-bit counting admission
+   * threshold. Allocates {@link #admissionGate} whenever {@code maxTrackedKeys > 0 || admitThreshold > 0}
+   * so dynamic rule reloads can arm or disarm the gate on bounded detectors without restart.
    *
    * @param geometry       the aligned window (slice count, slice length, effective length)
    * @param maxTrackedKeys soft admission cap on tracked keys ({@code <= 0} = unlimited)
-   * @param absorbSingleHits whether a brand-new key's first one-access report may be folded into the
-   *                         single-hit gate instead of creating a window; only sound when no rule can
-   *                         promote a key from a single access
+   * @param admitThreshold initial absorption ceiling, clamped to {@code [0, MAX_ADMIT_THRESHOLD]}
    */
-  public SlidingWindowDetector(WindowGeometry geometry, long maxTrackedKeys, boolean absorbSingleHits) {
+  public SlidingWindowDetector(WindowGeometry geometry, long maxTrackedKeys, int admitThreshold) {
+    int clamped = clampThreshold(admitThreshold);
     this.windowSize = geometry.alignedSlices();
     this.timeMillisPerSlice = geometry.sliceMs();
     this.sliceShift = Long.bitCount(timeMillisPerSlice) == 1 ? Long.numberOfTrailingZeros(timeMillisPerSlice) : -1;
     this.lengthMask = (geometry.alignedSlices() << 1) - 1;
-    this.singleHitGate = absorbSingleHits ? new Gate(this.windowSize, maxTrackedKeys) : null;
+    this.admissionGate = (maxTrackedKeys > 0L || clamped > 0)
+      ? new AdmissionGate(this.windowSize, maxTrackedKeys)
+      : null;
+    this.admitThreshold = this.admissionGate != null ? clamped : 0;
     this.reclaimer = new SamplingReclaimer<>(windows, EVICTION_SAMPLE, maxTrackedKeys);
+  }
+
+  /**
+   * Updates the 4-bit admission gate threshold, clamped to {@code [0, MAX_ADMIT_THRESHOLD]}.
+   * Non-zero values take effect only when {@link #admissionGate} was allocated at construction;
+   * {@code 0} always disables absorption immediately.
+   *
+   * @param threshold new absorption threshold
+   */
+  public void setAdmitThreshold(int threshold) {
+    this.admitThreshold = admissionGate != null ? clampThreshold(threshold) : 0;
+  }
+
+  /**
+   * Registers an edge-triggered callback invoked outside the reclaimer lock when the cap relief
+   * signal transitions from {@code false} to {@code true}.
+   *
+   * @param onRelief callback to schedule a prompt relief sweep, or {@code null} to disable
+   */
+  public void setOnRelief(@Nullable Runnable onRelief) {
+    reclaimer.setOnRelief(onRelief);
   }
 
   /**
@@ -403,18 +481,25 @@ public class SlidingWindowDetector {
   }
 
   /**
+   * @return cumulative windows reclaimed by periodic stale/idle sweeps
+   */
+  public long staleEvictions() {
+    return staleEvictions.sum();
+  }
+
+  /**
    * Records an access count for the given key at the caller's slice and returns the sum of the
    * current sliding window.
    *
    * <p>
-   * A first access creates the window through the admission gate, or — when the single-hit gate is
-   * armed, the caller needs a promotion decision, and this report carries exactly one access — marks
-   * one bit and returns that access. The slice-gated fast path skips the last-slice CAS when the
-   * key's slice is not behind the caller's sample; eviction thresholds are minutes against a slice
-   * of tens of milliseconds, so a window old enough for the evictor always takes the
-   * slice-refreshing slow path. A first access returns the count that created the window; an
-   * existing window walks the ring because concurrent adders share it, so a cached sum would go
-   * stale.
+   * A first access enters the 4-bit {@link AdmissionGate} when armed on the promotion path and
+   * {@code delta <= admitThreshold}; once the accumulated count exceeds the threshold, the winning
+   * transition installs a window carrying {@code delta + priorAbsorbed}. The slice-gated fast path
+   * skips the last-slice CAS when the key's slice is not behind the caller's sample; eviction
+   * thresholds are minutes against a slice of tens of milliseconds, so a window old enough for the
+   * evictor always takes the slice-refreshing slow path. A first access returns the count that
+   * created the window; an existing window walks the ring because concurrent adders share it, so a
+   * cached sum would go stale.
    *
    * <p>
    * A brand-new key at the cap asks the reclaimer for one bounded reclaim pass and is dropped
@@ -430,7 +515,21 @@ public class SlidingWindowDetector {
    * @throws NullPointerException if {@code key} is {@code null}
    */
   public long addCountAtSlice(String key, long count, long nowSlice) {
-    return recordCount(count, key, nowSlice, true);
+    return recordCount(count, key, nowSlice, true, false);
+  }
+
+  /**
+   * Records an access count at the caller's slice and optionally bypasses the 4-bit admission gate
+   * (used for keys matched by an effective {@code EXACT} rule).
+   *
+   * @param key        the cache key; must not be {@code null}
+   * @param count      the positive number of accesses to record
+   * @param nowSlice   the batch's absolute slice number, from {@link #sliceIndex(long)}
+   * @param bypassGate {@code true} to create a window immediately even when {@code count <= admitThreshold}
+   * @return the sum of the last {@link #windowSize} slices after adding {@code count}
+   */
+  public long addCountAtSlice(String key, long count, long nowSlice, boolean bypassGate) {
+    return recordCount(count, key, nowSlice, true, bypassGate);
   }
 
   /**
@@ -450,7 +549,7 @@ public class SlidingWindowDetector {
    * @throws NullPointerException if {@code key} is {@code null}
    */
   public void recordCountAtSlice(String key, long count, long nowSlice) {
-    recordCount(count, key, nowSlice, false);
+    recordCount(count, key, nowSlice, false, false);
   }
 
   /**
@@ -469,42 +568,43 @@ public class SlidingWindowDetector {
    * whole window is dropped by the span test, while one still inside the span keeps its honest slice
    * tag.
    *
-   * @param count    the reported access count, positive; a value above {@link Integer#MAX_VALUE}
-   *                 saturates to it
-   * @param key      the cache key
-   * @param nowSlice the caller's absolute slice number
-   * @param needSum  whether the caller needs the sliding-window sum
+   * @param count      the reported access count, positive; a value above {@link Integer#MAX_VALUE}
+   *                   saturates to it
+   * @param key        the cache key
+   * @param nowSlice   the caller's absolute slice number
+   * @param needSum    whether the caller needs the sliding-window sum
+   * @param bypassGate whether to skip the 4-bit admission gate when creating a window
    * @return the sum over the last {@code windowSize} slices, or {@code 0} when the admission was
    *         refused or {@code needSum} is {@code false}
    */
-  private long recordCount(long count, String key, long nowSlice, boolean needSum) {
+  private long recordCount(long count, String key, long nowSlice, boolean needSum, boolean bypassGate) {
     // A slot holds a 32-bit saturating count, so the batch's long count is clamped once here and
     // every add below takes the int.
     int delta = (int) Math.min(count, Integer.MAX_VALUE);
     KeyWindow window = windows.get(key);
     if (window == null) {
-      Gate gate = singleHitGate;
-      // Only the promotion path is gated. A record-only report comes from an already-hot key, and
-      // absorbing its access would leave the cool-down window empty for a key that is still being
-      // read: the next LOW_QPS check would read zero and cool it into an immediate re-promotion.
-      if (gate != null && needSum && delta == 1) {
-        if (!gate.seen(key, nowSlice)) {
-          // The first hit of a key seen once: one bit now, a window only if it comes back.
-          return 1L;
+      int threshold = admitThreshold;
+      AdmissionGate gate = admissionGate;
+      // Only the promotion path is gated, and only for deltas within the threshold: already-hot
+      // reports feed LOW_QPS cool-down, exact-rule keys bypass absorption, and large deltas enter
+      // directly so collision noise never inflates them.
+      if (needSum && !bypassGate && threshold > 0 && gate != null && delta <= threshold) {
+        int outcome = gate.record(key, delta, nowSlice, threshold);
+        if (outcome < 0) {
+          return -outcome;
         }
-        // The gate holds an earlier access of this key. Only the thread that CREATES the window may
-        // carry it: the others add their own access alone, or every one of them would replay the
-        // same absorbed hit into the shared window.
-        return admitAndRecord(2, delta, key, nowSlice, needSum);
+        // Only the winning transition to ADMITTED carries priorAbsorbed (outcome > 0); concurrent
+        // callers observing ADMITTED receive 0.
+        return admitAndRecord(delta + outcome, key, nowSlice, needSum);
       }
-      return admitAndRecord(delta, delta, key, nowSlice, needSum);
+      return admitAndRecord(delta, key, nowSlice, needSum);
     }
     long lastSlice = window.lastSlice;
     if (lastSlice < nowSlice && lastSlice != KeyWindow.EVICTED) {
       lastSlice = advance(window, nowSlice);
     }
     if (lastSlice == KeyWindow.EVICTED) {
-      return admitAndRecord(delta, delta, key, nowSlice, needSum);
+      return admitAndRecord(delta, key, nowSlice, needSum);
     }
     return addToExisting(delta, nowSlice, lastSlice, needSum, window);
   }
@@ -690,18 +790,17 @@ public class SlidingWindowDetector {
   }
 
   /**
-   * Installs a window whose single slot is {@code initialDelta}, or advances the window a concurrent
-   * admission published first.
+   * Installs a window whose single slot starts with {@code delta}, or advances the window a
+   * concurrent admission published first.
    *
-   * <p>The admission gate runs before the mapping is touched, because the sampling pass an at-cap
-   * admission triggers removes a different key and must not run inside a mapping replacement. The
-   * order stays reclaimer → slice CAS → bin lock, with no object monitor. A fresh window is
-   * installed already carrying {@code initialDelta}, so the call returns it directly; a live window
-   * found by a lost race receives only this caller's own {@code delta}. The two differ for a key
-   * whose single-hit gate absorbed an earlier access: that access belongs in the window exactly
-   * once, and handing {@code initialDelta} to every concurrent report would replay it per loser.
-   * The advance that found the live window is the value handed on instead of a second read of the
-   * window's last write.
+   * <p>The reclaimer cap check runs before the mapping is touched, because the sampling pass an
+   * at-cap admission triggers removes a different key and must not run inside a mapping
+   * replacement. The order stays reclaimer → slice CAS → bin lock, with no object monitor. A fresh
+   * window carries {@code delta} (including any prior count returned once by {@link AdmissionGate}
+   * on the winning transition to {@code ADMITTED}); a lost race adds that same {@code delta} to the
+   * live window published first, preserving the absorbed count exactly once without replaying it.
+   * The advance that found the live window is handed on instead of a second read of the window's
+   * last write.
    *
    * <p>An empty bin takes {@link ConcurrentHashMap#putIfAbsent}'s lock-free CAS path, so the common
    * first touch allocates neither the map's reservation node nor a capturing lambda, and neither
@@ -713,16 +812,15 @@ public class SlidingWindowDetector {
    * already-hot report has a registry seat and must be recorded even at the cap, or the cool-down
    * reads zero for a key that is still being served.
    *
-   * @param initialDelta the count a freshly created window starts with, which includes an access the
-   *                     single-hit gate already absorbed
-   * @param delta    the count this call adds to a window another thread published first
+   * @param delta    the count to install in a fresh window or add on a lost race, including any
+   *                 {@link AdmissionGate} prior count carried by the winning transition
    * @param key      the key being admitted
    * @param nowSlice the caller's absolute slice number
    * @param needSum  whether to return the sliding-window sum
    * @return the sliding-window sum, or {@code 0} when the cap refused the admission or
    *         {@code needSum} is {@code false}
    */
-  private long admitAndRecord(int initialDelta, int delta, String key, long nowSlice, boolean needSum) {
+  private long admitAndRecord(int delta, String key, long nowSlice, boolean needSum) {
     // An already-hot report carries its own seat: its window feeds the LOW_QPS cool-down, and a
     // refused window reads as silence and cools a key that is still being served. The hot set is
     // capped by the registry's seats, so admitting these windows cannot grow the table without
@@ -733,13 +831,13 @@ public class SlidingWindowDetector {
       return 0L;
     }
 
-    KeyWindow fresh = new KeyWindow(nowSlice, initialDelta);
+    KeyWindow fresh = new KeyWindow(nowSlice, delta);
     for (;;) {
       KeyWindow existing = windows.putIfAbsent(key, fresh);
       if (existing == null) {
-        // The fresh window was installed with `initialDelta` in its single slot; linearizable at
+        // The fresh window was installed with `delta` in its single slot; linearizable at
         // publication.
-        return needSum ? initialDelta : 0L;
+        return needSum ? delta : 0L;
       }
 
       long lastSlice = advance(existing, nowSlice);
@@ -750,7 +848,7 @@ public class SlidingWindowDetector {
       if (windows.replace(key, existing, fresh)) {
         // The evictor tombstoned this mapping and is about to remove it; installing the fresh window
         // keeps the key live.
-        return needSum ? initialDelta : 0L;
+        return needSum ? delta : 0L;
       }
     }
   }
@@ -1055,7 +1153,11 @@ public class SlidingWindowDetector {
     // The walk is weakly consistent and removes entries through the map, which the tombstone CAS
     // below still guards against a concurrent add refreshing the slice.
     try {
-      windows.forEach((key, window) -> removeIfStale(key, nowSlice, staleSlices, window));
+      windows.forEach((key, window) -> {
+        if (removeIfStale(key, nowSlice, staleSlices, window)) {
+          staleEvictions.increment();
+        }
+      });
     } finally {
       // Drop the hand after the walk, not before: a sample that starts during the sweep can
       // otherwise park a fresh iterator on a table sized for the burst the sweep just drained.

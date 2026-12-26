@@ -26,7 +26,8 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * The one path every background reload goes through: the soft refresh, the hard renewal, the
- * keep-warm renewal and a peer {@code REFRESH} all ask this object to run {@link CacheLoader#reload}
+ * keep-warm renewal and a peer {@code REFRESH} all ask this object to run
+ * {@link io.github.hyshmily.zeta.CacheLoader#reload}
  * off the caller's stack.
  *
  * <p><b>Why one path.</b> The three guarantees a background reload needs are only sound together:

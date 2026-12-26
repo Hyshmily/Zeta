@@ -19,14 +19,25 @@
     <license>
       <name>Apache License, Version 2.0</name>
       <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+      <distribution>repo</distribution>
     </license>
   </licenses>
+
+  <issueManagement>
+    <system>GitHub Issues</system>
+    <url>https://github.com/Hyshmily/Zeta/issues</url>
+  </issueManagement>
+
+  <ciManagement>
+    <system>GitHub Actions</system>
+    <url>https://github.com/Hyshmily/Zeta/actions</url>
+  </ciManagement>
 
   <developers>
     <developer>
       <id>hyshmily</id>
       <name>hyshmily</name>
-      <url>https://github.com/hyshmily</url>
+      <url>https://github.com/Hyshmily</url>
     </developer>
   </developers>
 
@@ -38,33 +49,100 @@
   </scm>
 
   <modules>
+    <module>testing/testkit</module>
     <module>common</module>
     <module>transport-grpc</module>
     <module>worker</module>
+    <module>testing/integration-tests</module>
+    <module>testing/coverage-report</module>
     <module>benchmark</module>
   </modules>
 
   <properties>
     <java.version>17</java.version>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <project.build.outputTimestamp>2026-12-26T00:00:00Z</project.build.outputTimestamp>
     <spring-boot.version>3.5.16</spring-boot.version>
     <tomcat.version>10.1.56</tomcat.version>
     <jacoco.version>0.8.16</jacoco.version>
     <error-prone.version>2.53.0</error-prone.version>
     <nullaway.version>0.14.4</nullaway.version>
     <nullaway.severity>ERROR</nullaway.severity>
+    <junit-jupiter.version>5.14.5</junit-jupiter.version>
+    <slf4j.version>2.0.19</slf4j.version>
+    <gson.version>2.14.0</gson.version>
+    <grpc.version>1.85.1</grpc.version>
+    <archunit.version>1.5.1</archunit.version>
+    <jqwik.version>1.9.3</jqwik.version>
+    <jspecify.version>1.0.0</jspecify.version>
+    <surefire.version>3.7.0</surefire.version>
+    <enforcer.version>3.7.0</enforcer.version>
+    <dependency-plugin.version>3.11.0</dependency-plugin.version>
+    <flatten.version>1.10.1</flatten.version>
+    <shade.version>3.6.0</shade.version>
+    <pitest.version>1.31.0</pitest.version>
+    <pitest-junit5.version>1.2.3</pitest-junit5.version>
+    <jazzer.version>0.30.0</jazzer.version>
+    <jcstress.version>0.16</jcstress.version>
+    <lincheck.version>4.0</lincheck.version>
+    <jol.version>0.17</jol.version>
+    <!-- Empty default ensures @{argLine} never passes literally when JaCoCo is skipped. -->
+    <argLine />
+    <zeta.extraArgLine />
+    <zeta.publish.skip>false</zeta.publish.skip>
+    <zeta.delombok.skip>${zeta.publish.skip}</zeta.delombok.skip>
+    <zeta.testjar.skip>false</zeta.testjar.skip>
+    <zeta.parallel.classes>concurrent</zeta.parallel.classes>
+    <!-- Surefire/Failsafe forked JVM; override with -Dzeta.test.jvm=... to exercise JDK 17 at runtime. -->
+    <zeta.test.jvm>${java.home}/bin/java</zeta.test.jvm>
+    <zeta.pit.threads>4</zeta.pit.threads>
+    <zeta.pit.mutationThreshold>78</zeta.pit.mutationThreshold>
+    <maven.deploy.skip>${zeta.publish.skip}</maven.deploy.skip>
     <!--
-      JUnit tags excluded from surefire runs (CI and local `mvn test`):
-      `flaky` = known-unreliable tests, `performance` = timing-sensitive / benchmark-style tests.
-      Override locally to re-enable, e.g. `mvn test -Dzeta.surefire.excludedGroups=flaky`.
-      Note: surefire's own `-DexcludedGroups` user property cannot override the value wired into
-      the plugin configuration, which is why this indirection exists.
+      JUnit tags excluded from Surefire and Failsafe runs:
+      `grpc-loopback` = real-socket gRPC loopback tests (`-Pgrpc-loopback`),
+      `concurrency` = stress / contention tests (`-Pconcurrency`),
+      `quarantined` = temporarily disabled tests with a 14-day SLA (`@Quarantined`).
+      Override locally with `-Dzeta.surefire.excludedGroups=...` because Surefire's own
+      `-DexcludedGroups` user property cannot override the plugin configuration.
     -->
-    <zeta.surefire.excludedGroups>flaky,performance</zeta.surefire.excludedGroups>
+    <zeta.surefire.excludedGroups>grpc-loopback,concurrency,quarantined</zeta.surefire.excludedGroups>
+    <zeta.surefire.groups />
+    <zeta.failsafe.excludedGroups>grpc-loopback,quarantined</zeta.failsafe.excludedGroups>
+    <zeta.failsafe.groups />
   </properties>
 
   <dependencyManagement>
     <dependencies>
+      <!-- Imported before spring-boot-dependencies so JUnit Jupiter 5.14.5 / Platform 1.14.5 wins
+           (ArchUnit 1.5.1 requires Platform 1.14.4+). -->
+      <dependency>
+        <groupId>org.junit</groupId>
+        <artifactId>junit-bom</artifactId>
+        <version>${junit-jupiter.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.slf4j</groupId>
+        <artifactId>slf4j-api</artifactId>
+        <version>${slf4j.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.google.code.gson</groupId>
+        <artifactId>gson</artifactId>
+        <version>${gson.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.jspecify</groupId>
+        <artifactId>jspecify</artifactId>
+        <version>${jspecify.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.google.errorprone</groupId>
+        <artifactId>error_prone_annotations</artifactId>
+        <version>${error-prone.version}</version>
+      </dependency>
       <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-dependencies</artifactId>
@@ -72,113 +150,577 @@
         <type>pom</type>
         <scope>import</scope>
       </dependency>
+      <dependency>
+        <groupId>io.grpc</groupId>
+        <artifactId>grpc-api</artifactId>
+        <version>${grpc.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.grpc</groupId>
+        <artifactId>grpc-stub</artifactId>
+        <version>${grpc.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.grpc</groupId>
+        <artifactId>grpc-netty-shaded</artifactId>
+        <version>${grpc.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.grpc</groupId>
+        <artifactId>grpc-inprocess</artifactId>
+        <version>${grpc.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.tngtech.archunit</groupId>
+        <artifactId>archunit-junit5</artifactId>
+        <version>${archunit.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>net.jqwik</groupId>
+        <artifactId>jqwik</artifactId>
+        <version>${jqwik.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.code-intelligence</groupId>
+        <artifactId>jazzer-junit</artifactId>
+        <version>${jazzer.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.openjdk.jcstress</groupId>
+        <artifactId>jcstress-core</artifactId>
+        <version>${jcstress.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.jetbrains.lincheck</groupId>
+        <artifactId>lincheck</artifactId>
+        <version>${lincheck.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.openjdk.jol</groupId>
+        <artifactId>jol-core</artifactId>
+        <version>${jol.version}</version>
+      </dependency>
     </dependencies>
   </dependencyManagement>
 
   <build>
+    <pluginManagement>
+      <plugins>
+        <!-- Pinned explicitly so maven-enforcer's requirePluginVersions has no lifecycle defaults. -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-clean-plugin</artifactId>
+          <version>3.5.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-install-plugin</artifactId>
+          <version>3.1.4</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-site-plugin</artifactId>
+          <version>3.12.1</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-resources-plugin</artifactId>
+          <version>3.4.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-compiler-plugin</artifactId>
+          <version>3.16.0</version>
+          <configuration>
+            <parameters>true</parameters>
+            <showWarnings>true</showWarnings>
+            <release>${java.version}</release>
+            <annotationProcessorPaths>
+              <path>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-configuration-processor</artifactId>
+              </path>
+              <path>
+                <groupId>org.projectlombok</groupId>
+                <artifactId>lombok</artifactId>
+              </path>
+              <path>
+                <groupId>com.google.errorprone</groupId>
+                <artifactId>error_prone_core</artifactId>
+                <version>${error-prone.version}</version>
+              </path>
+              <path>
+                <groupId>com.uber.nullaway</groupId>
+                <artifactId>nullaway</artifactId>
+                <version>${nullaway.version}</version>
+              </path>
+            </annotationProcessorPaths>
+          </configuration>
+          <executions>
+            <!--
+              Main sources: curated high-signal Error Prone allowlist (Error Prone is
+              otherwise disabled globally to avoid fighting Google-style opinions) plus
+              NullAway with JSpecify type-use / array / generic nullness checking.
+            -->
+            <execution>
+              <id>default-compile</id>
+              <configuration>
+                <compilerArgs>
+                  <arg>-XDcompilePolicy=simple</arg>
+                  <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
+                  <arg>--should-stop=ifError=FLOW</arg>
+                  <arg>
+                    -Xplugin:ErrorProne -XepDisableAllChecks -Xep:GuardedBy:ERROR
+                    -Xep:FutureReturnValueIgnored:ERROR -Xep:LockNotBeforeTry:ERROR
+                    -Xep:WaitNotInLoop:ERROR -Xep:SynchronizeOnNonFinalField:ERROR
+                    -Xep:DoubleCheckedLocking:ERROR -Xep:ThreadPriorityCheck:ERROR
+                    -Xep:ThreadJoinLoop:ERROR -Xep:EqualsHashCode:ERROR -Xep:EqualsIncompatibleType:ERROR
+                    -Xep:CollectionIncompatibleType:ERROR -Xep:ModifyCollectionInEnhancedForLoop:ERROR
+                    -Xep:ReturnValueIgnored:ERROR -Xep:OperatorPrecedence:ERROR -Xep:BadShiftAmount:ERROR
+                    -Xep:ArrayEquals:ERROR -Xep:IdentityBinaryExpression:ERROR -Xep:SelfAssignment:ERROR
+                    -Xep:SelfComparison:ERROR -Xep:SelfEquals:ERROR -Xep:FallThrough:ERROR
+                    -Xep:DeadException:ERROR -Xep:InfiniteRecursion:ERROR -Xep:FormatString:ERROR
+                    -Xep:ShortCircuitBoolean:ERROR -Xep:MissingOverride:ERROR -Xep:UnusedVariable:ERROR
+                    -Xep:NullAway:${nullaway.severity}
+                    -XepOpt:NullAway:AnnotatedPackages=io.github.hyshmily
+                    -XepOpt:NullAway:JSpecifyMode=true -XepOpt:NullAway:CheckOptionalEmptiness=true
+                    -XepOpt:NullAway:TreatGeneratedAsUnannotated=true
+                    -XepOpt:NullAway:AcknowledgeRestrictiveAnnotations=true
+                  </arg>
+                </compilerArgs>
+              </configuration>
+            </execution>
+            <!--
+              Test sources: keep every bug-pattern / concurrency check but turn NullAway
+              off so deliberate null-argument boundary tests stay compilable.
+            -->
+            <execution>
+              <id>default-testCompile</id>
+              <configuration>
+                <compilerArgs>
+                  <arg>-XDcompilePolicy=simple</arg>
+                  <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
+                  <arg>--should-stop=ifError=FLOW</arg>
+                  <arg>
+                    -Xplugin:ErrorProne -XepDisableAllChecks -Xep:GuardedBy:ERROR
+                    -Xep:FutureReturnValueIgnored:ERROR -Xep:LockNotBeforeTry:ERROR
+                    -Xep:WaitNotInLoop:ERROR -Xep:SynchronizeOnNonFinalField:ERROR
+                    -Xep:DoubleCheckedLocking:ERROR -Xep:ThreadPriorityCheck:ERROR
+                    -Xep:ThreadJoinLoop:ERROR -Xep:EqualsHashCode:ERROR -Xep:EqualsIncompatibleType:ERROR
+                    -Xep:CollectionIncompatibleType:ERROR -Xep:ModifyCollectionInEnhancedForLoop:ERROR
+                    -Xep:ReturnValueIgnored:ERROR -Xep:OperatorPrecedence:ERROR -Xep:BadShiftAmount:ERROR
+                    -Xep:ArrayEquals:ERROR -Xep:IdentityBinaryExpression:ERROR -Xep:SelfAssignment:ERROR
+                    -Xep:SelfComparison:ERROR -Xep:SelfEquals:ERROR -Xep:FallThrough:ERROR
+                    -Xep:DeadException:ERROR -Xep:InfiniteRecursion:ERROR -Xep:FormatString:ERROR
+                    -Xep:ShortCircuitBoolean:ERROR -Xep:MissingOverride:ERROR -Xep:NullAway:OFF
+                    -XepOpt:NullAway:AnnotatedPackages=io.github.hyshmily
+                  </arg>
+                </compilerArgs>
+              </configuration>
+            </execution>
+          </executions>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-jar-plugin</artifactId>
+          <version>3.4.2</version>
+          <configuration>
+            <excludes>
+              <exclude>**/junit-platform.properties</exclude>
+            </excludes>
+          </configuration>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-deploy-plugin</artifactId>
+          <version>3.1.4</version>
+          <configuration>
+            <skip>${zeta.publish.skip}</skip>
+          </configuration>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-source-plugin</artifactId>
+          <version>3.4.0</version>
+          <configuration>
+            <skipSource>${zeta.publish.skip}</skipSource>
+          </configuration>
+          <executions>
+            <execution>
+              <id>attach-sources</id>
+              <goals>
+                <goal>jar</goal>
+              </goals>
+            </execution>
+          </executions>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-javadoc-plugin</artifactId>
+          <version>3.12.0</version>
+          <configuration>
+            <skip>${zeta.publish.skip}</skip>
+            <encoding>${project.build.sourceEncoding}</encoding>
+            <doclint>all,-missing</doclint>
+            <failOnError>true</failOnError>
+            <failOnWarnings>false</failOnWarnings>
+            <sourcepath>${project.build.directory}/delombok</sourcepath>
+          </configuration>
+          <executions>
+            <execution>
+              <id>attach-javadocs</id>
+              <goals>
+                <goal>jar</goal>
+              </goals>
+            </execution>
+          </executions>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-antrun-plugin</artifactId>
+          <version>3.2.0</version>
+          <configuration>
+            <skip>${zeta.delombok.skip}</skip>
+          </configuration>
+          <executions>
+            <execution>
+              <id>delombok</id>
+              <phase>generate-sources</phase>
+              <goals>
+                <goal>run</goal>
+              </goals>
+              <configuration>
+                <target>
+                  <pathconvert
+                    property="delombok.classpath"
+                    refid="maven.compile.classpath"
+                    pathsep="${path.separator}"
+                  />
+                  <java classname="lombok.launch.Main" fork="true" failonerror="true">
+                    <arg value="delombok" />
+                    <arg value="-n" />
+                    <arg value="--encoding=UTF-8" />
+                    <arg value="--classpath=${delombok.classpath}" />
+                    <arg value="--sourcepath=${project.basedir}/src/main/java" />
+                    <arg value="-d" />
+                    <arg value="${project.build.directory}/delombok" />
+                    <arg value="${project.basedir}/src/main/java" />
+                    <classpath>
+                      <path refid="maven.compile.classpath" />
+                    </classpath>
+                  </java>
+                </target>
+              </configuration>
+            </execution>
+          </executions>
+        </plugin>
+        <plugin>
+          <groupId>org.codehaus.mojo</groupId>
+          <artifactId>flatten-maven-plugin</artifactId>
+          <version>${flatten.version}</version>
+          <configuration>
+            <flattenMode>oss</flattenMode>
+            <outputDirectory>${project.build.directory}</outputDirectory>
+            <flattenedPomFilename>.flattened-pom.xml</flattenedPomFilename>
+            <updatePomFile>true</updatePomFile>
+          </configuration>
+          <executions>
+            <execution>
+              <id>flatten</id>
+              <phase>process-resources</phase>
+              <goals>
+                <goal>flatten</goal>
+              </goals>
+            </execution>
+            <execution>
+              <id>flatten-clean</id>
+              <phase>clean</phase>
+              <goals>
+                <goal>clean</goal>
+              </goals>
+            </execution>
+          </executions>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-surefire-plugin</artifactId>
+          <version>${surefire.version}</version>
+          <configuration>
+            <argLine>
+              @{argLine} ${zeta.extraArgLine} -Duser.timezone=UTC -Duser.language=en -Duser.country=US -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError "-XX:HeapDumpPath=${project.build.directory}/heapdump.hprof"
+            </argLine>
+            <jvm>${zeta.test.jvm}</jvm>
+            <forkCount>1</forkCount>
+            <forkedProcessTimeoutInSeconds>180</forkedProcessTimeoutInSeconds>
+            <groups>${zeta.surefire.groups}</groups>
+            <excludedGroups>${zeta.surefire.excludedGroups}</excludedGroups>
+            <systemPropertyVariables>
+              <maven.multiModuleProjectDirectory>
+                ${maven.multiModuleProjectDirectory}
+              </maven.multiModuleProjectDirectory>
+            </systemPropertyVariables>
+            <properties>
+              <configurationParameters>
+                junit.jupiter.execution.parallel.enabled=true
+                junit.jupiter.execution.parallel.mode.default=same_thread
+                junit.jupiter.execution.parallel.mode.classes.default=${zeta.parallel.classes}
+                junit.jupiter.execution.parallel.config.strategy=dynamic
+                junit.jupiter.execution.parallel.config.dynamic.factor=0.5
+                junit.jupiter.execution.parallel.config.dynamic.max-pool-size=4
+                junit.jupiter.testclass.order.default=org.junit.jupiter.api.ClassOrderer$ClassName
+                junit.jupiter.execution.timeout.default=30s
+                junit.jupiter.execution.timeout.thread.mode.default=same_thread
+                junit.jupiter.execution.timeout.threaddump.enabled=true
+                junit.jupiter.displayname.generator.default=org.junit.jupiter.api.DisplayNameGenerator$ReplaceUnderscores
+                jqwik.database=target/jqwik-database
+                jqwik.failures.report=failure
+              </configurationParameters>
+            </properties>
+          </configuration>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-failsafe-plugin</artifactId>
+          <version>${surefire.version}</version>
+          <configuration>
+            <argLine>
+              @{argLine} ${zeta.extraArgLine} -Duser.timezone=UTC -Duser.language=en -Duser.country=US -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError "-XX:HeapDumpPath=${project.build.directory}/heapdump.hprof"
+            </argLine>
+            <jvm>${zeta.test.jvm}</jvm>
+            <forkCount>1</forkCount>
+            <forkedProcessTimeoutInSeconds>180</forkedProcessTimeoutInSeconds>
+            <groups>${zeta.failsafe.groups}</groups>
+            <excludedGroups>${zeta.failsafe.excludedGroups}</excludedGroups>
+            <systemPropertyVariables>
+              <maven.multiModuleProjectDirectory>
+                ${maven.multiModuleProjectDirectory}
+              </maven.multiModuleProjectDirectory>
+            </systemPropertyVariables>
+            <properties>
+              <configurationParameters>
+                junit.jupiter.execution.parallel.enabled=true
+                junit.jupiter.execution.parallel.mode.default=same_thread
+                junit.jupiter.execution.parallel.mode.classes.default=${zeta.parallel.classes}
+                junit.jupiter.execution.parallel.config.strategy=dynamic
+                junit.jupiter.execution.parallel.config.dynamic.factor=0.5
+                junit.jupiter.execution.parallel.config.dynamic.max-pool-size=4
+                junit.jupiter.testclass.order.default=org.junit.jupiter.api.ClassOrderer$ClassName
+                junit.jupiter.execution.timeout.default=30s
+                junit.jupiter.execution.timeout.thread.mode.default=same_thread
+                junit.jupiter.execution.timeout.threaddump.enabled=true
+                junit.jupiter.displayname.generator.default=org.junit.jupiter.api.DisplayNameGenerator$ReplaceUnderscores
+                jqwik.database=target/jqwik-database
+                jqwik.failures.report=failure
+              </configurationParameters>
+            </properties>
+          </configuration>
+          <executions>
+            <execution>
+              <goals>
+                <goal>integration-test</goal>
+                <goal>verify</goal>
+              </goals>
+            </execution>
+          </executions>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-enforcer-plugin</artifactId>
+          <version>${enforcer.version}</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-dependency-plugin</artifactId>
+          <version>${dependency-plugin.version}</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-shade-plugin</artifactId>
+          <version>${shade.version}</version>
+        </plugin>
+        <!--
+          Shared PIT configuration. Disabled by default so PIT only runs in modules whose
+          `mutation` profile flips `<skip>false</skip>` and names its target classes.
+          `targetTests` is a package glob (PIT filters tests through its coverage map), so a
+          renamed or new test class can never silently fall out of the mutation run.
+        -->
+        <plugin>
+          <groupId>org.pitest</groupId>
+          <artifactId>pitest-maven</artifactId>
+          <version>${pitest.version}</version>
+          <dependencies>
+            <dependency>
+              <groupId>org.pitest</groupId>
+              <artifactId>pitest-junit5-plugin</artifactId>
+              <version>${pitest-junit5.version}</version>
+            </dependency>
+          </dependencies>
+          <configuration>
+            <skip>true</skip>
+            <parseSurefireArgLine>false</parseSurefireArgLine>
+            <threads>${zeta.pit.threads}</threads>
+            <mutationUnitSize>25</mutationUnitSize>
+            <timeoutConstant>3000</timeoutConstant>
+            <timestampedReports>false</timestampedReports>
+            <mutationThreshold>${zeta.pit.mutationThreshold}</mutationThreshold>
+            <jvmArgs>
+              <value>-Xmx512m</value>
+              <value>-Duser.timezone=UTC</value>
+              <value>-Duser.language=en</value>
+              <value>-Duser.country=US</value>
+              <value>-Dfile.encoding=UTF-8</value>
+            </jvmArgs>
+            <failWhenNoMutations>false</failWhenNoMutations>
+            <outputFormats>
+              <outputFormat>HTML</outputFormat>
+              <outputFormat>CSV</outputFormat>
+            </outputFormats>
+            <excludedGroups>
+              <param>quarantined</param>
+              <param>concurrency</param>
+              <param>grpc-loopback</param>
+            </excludedGroups>
+            <targetTests>
+              <param>io.github.hyshmily.zeta.*</param>
+            </targetTests>
+          </configuration>
+        </plugin>
+        <plugin>
+          <groupId>org.jacoco</groupId>
+          <artifactId>jacoco-maven-plugin</artifactId>
+          <version>${jacoco.version}</version>
+          <executions>
+            <execution>
+              <id>prepare-agent</id>
+              <goals>
+                <goal>prepare-agent</goal>
+              </goals>
+            </execution>
+            <execution>
+              <id>report</id>
+              <phase>verify</phase>
+              <goals>
+                <goal>report</goal>
+              </goals>
+            </execution>
+            <execution>
+              <id>check</id>
+              <goals>
+                <goal>check</goal>
+              </goals>
+              <configuration>
+                <rules>
+                  <rule>
+                    <element>BUNDLE</element>
+                    <limits>
+                      <limit>
+                        <counter>LINE</counter>
+                        <value>COVEREDRATIO</value>
+                        <!--
+                          Regression floor sitting a few points under the weakest module's measured
+                          ratio (common ~88% line, transport-grpc ~89%, worker ~91%): a 50% floor
+                          let a multi-point slide land without failing the build. The aggregate
+                          (including integration-test coverage) is enforced separately by the
+                          aggregate coverage report via scripts/ci_summary.py enforce-aggregate mode.
+                        -->
+                        <minimum>0.85</minimum>
+                      </limit>
+                      <limit>
+                        <counter>BRANCH</counter>
+                        <value>COVEREDRATIO</value>
+                        <minimum>0.73</minimum>
+                      </limit>
+                    </limits>
+                  </rule>
+                </rules>
+                <excludes>
+                  <!-- Compile-time constants only; no executable lines. -->
+                  <exclude>io/github/hyshmily/zeta/constants/**</exclude>
+                </excludes>
+              </configuration>
+            </execution>
+          </executions>
+        </plugin>
+      </plugins>
+    </pluginManagement>
+
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
-        <version>3.16.0</version>
-        <configuration>
-          <parameters>true</parameters>
-          <showWarnings>true</showWarnings>
-          <release>${java.version}</release>
-          <compilerArgs>
-            <arg>-XDcompilePolicy=simple</arg>
-            <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
-            <arg>--should-stop=ifError=FLOW</arg>
-            <arg>
-              -Xplugin:ErrorProne -XepDisableAllChecks -XepExcludedPaths:.*/src/test/.* -Xep:NullAway:${nullaway.severity} -XepOpt:NullAway:AnnotatedPackages=io.github.hyshmily
-            </arg>
-          </compilerArgs>
-          <annotationProcessorPaths>
-            <path>
-              <groupId>org.springframework.boot</groupId>
-              <artifactId>spring-boot-configuration-processor</artifactId>
-            </path>
-            <path>
-              <groupId>org.projectlombok</groupId>
-              <artifactId>lombok</artifactId>
-            </path>
-            <path>
-              <groupId>com.google.errorprone</groupId>
-              <artifactId>error_prone_core</artifactId>
-              <version>${error-prone.version}</version>
-            </path>
-            <path>
-              <groupId>com.uber.nullaway</groupId>
-              <artifactId>nullaway</artifactId>
-              <version>${nullaway.version}</version>
-            </path>
-          </annotationProcessorPaths>
-        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-enforcer-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>enforce-build-environment</id>
+            <goals>
+              <goal>enforce</goal>
+            </goals>
+            <configuration>
+              <rules>
+                <requireMavenVersion>
+                  <version>[3.9.0,)</version>
+                </requireMavenVersion>
+                <requireJavaVersion>
+                  <!-- 21.0.8+ is required for -XDaddTypeAnnotationsToSymbol=true (JSpecify bytecode). -->
+                  <version>[21.0.8,)</version>
+                </requireJavaVersion>
+                <banDuplicatePomDependencyVersions />
+                <requireUpperBoundDeps />
+                <requirePluginVersions />
+                <bannedDependencies>
+                  <excludes>
+                    <exclude>net.jqwik:jqwik:[1.10.0,)</exclude>
+                    <exclude>org.jetbrains.kotlinx:lincheck</exclude>
+                    <!-- Legacy JSR-305 annotations are banned in Zeta sources via ArchUnit
+                         (ZetaArchitectureRules.noLegacyJsr305Annotations); JSpecify is the only
+                         contract. jsr305 remains allowed solely as grpc-api's transitive @ThreadSafe
+                         compile dependency so downlevel gRPC versions compile cleanly. -->
+                    <exclude>javax.annotation:javax.annotation-api</exclude>
+                  </excludes>
+                </bannedDependencies>
+              </rules>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>analyze-dependencies</id>
+            <phase>verify</phase>
+            <goals>
+              <goal>analyze-only</goal>
+            </goals>
+            <configuration>
+              <failOnWarning>true</failOnWarning>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
-        <version>3.5.3</version>
-        <configuration>
-          <argLine>@{argLine}</argLine>
-          <excludedGroups>${zeta.surefire.excludedGroups}</excludedGroups>
-        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
       </plugin>
       <plugin>
         <groupId>org.jacoco</groupId>
         <artifactId>jacoco-maven-plugin</artifactId>
-        <version>${jacoco.version}</version>
-        <executions>
-          <execution>
-            <id>prepare-agent</id>
-            <goals>
-              <goal>prepare-agent</goal>
-            </goals>
-          </execution>
-          <execution>
-            <id>report</id>
-            <phase>verify</phase>
-            <goals>
-              <goal>report</goal>
-            </goals>
-          </execution>
-          <execution>
-            <id>check</id>
-            <goals>
-              <goal>check</goal>
-            </goals>
-            <configuration>
-              <rules>
-                <rule>
-                  <element>BUNDLE</element>
-                  <limits>
-                    <limit>
-                      <counter>LINE</counter>
-                      <value>COVEREDRATIO</value>
-                      <!--
-                        A regression floor just under the weakest module's measured ratio
-                        (transport-grpc ~79% line), not the aggregate: a 50% floor let a
-                        multi-point slide land without failing the build.
-                      -->
-                      <minimum>0.75</minimum>
-                    </limit>
-                    <limit>
-                      <counter>BRANCH</counter>
-                      <value>COVEREDRATIO</value>
-                      <minimum>0.60</minimum>
-                    </limit>
-                  </limits>
-                </rule>
-              </rules>
-              <excludes>
-                <exclude>io/github/hyshmily/zeta/autoconfigure/**</exclude>
-                <exclude>io/github/hyshmily/zeta/constants/**</exclude>
-                <exclude>io/github/hyshmily/zeta/exception/**</exclude>
-                <exclude>io/github/hyshmily/zeta/model/**</exclude>
-              </excludes>
-            </configuration>
-          </execution>
-        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-deploy-plugin</artifactId>
       </plugin>
     </plugins>
   </build>
@@ -190,74 +732,26 @@
     -->
     <profile>
       <id>artifacts</id>
+      <properties>
+        <zeta.testjar.skip>true</zeta.testjar.skip>
+      </properties>
       <build>
         <plugins>
           <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-source-plugin</artifactId>
-            <version>3.4.0</version>
-            <executions>
-              <execution>
-                <id>attach-sources</id>
-                <goals>
-                  <goal>jar</goal>
-                </goals>
-              </execution>
-            </executions>
-          </plugin>
-          <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-javadoc-plugin</artifactId>
-            <version>3.12.0</version>
-            <executions>
-              <execution>
-                <id>attach-javadocs</id>
-                <goals>
-                  <goal>jar</goal>
-                </goals>
-              </execution>
-            </executions>
-            <configuration>
-              <encoding>${project.build.sourceEncoding}</encoding>
-              <doclint>none</doclint>
-              <sourcepath>${project.build.directory}/delombok</sourcepath>
-            </configuration>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>flatten-maven-plugin</artifactId>
           </plugin>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-antrun-plugin</artifactId>
-            <version>3.2.0</version>
-            <executions>
-              <execution>
-                <id>delombok</id>
-                <phase>generate-sources</phase>
-                <goals>
-                  <goal>run</goal>
-                </goals>
-                <configuration>
-                  <target>
-                    <pathconvert
-                      property="delombok.classpath"
-                      refid="maven.compile.classpath"
-                      pathsep="${path.separator}"
-                    />
-                    <java classname="lombok.launch.Main" fork="true" failonerror="true">
-                      <arg value="delombok" />
-                      <arg value="-n" />
-                      <arg value="--encoding=UTF-8" />
-                      <arg value="--classpath=${delombok.classpath}" />
-                      <arg value="--sourcepath=${project.basedir}/src/main/java" />
-                      <arg value="-d" />
-                      <arg value="${project.build.directory}/delombok" />
-                      <arg value="${project.basedir}/src/main/java" />
-                      <classpath>
-                        <path refid="maven.compile.classpath" />
-                      </classpath>
-                    </java>
-                  </target>
-                </configuration>
-              </execution>
-            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
           </plugin>
         </plugins>
       </build>
@@ -275,98 +769,26 @@
     <!-- Maven Central releases pass `-P release -pl .,common,transport-grpc` to exclude worker/benchmark. -->
     <profile>
       <id>release</id>
+      <properties>
+        <zeta.testjar.skip>true</zeta.testjar.skip>
+      </properties>
       <build>
         <plugins>
           <plugin>
             <groupId>org.codehaus.mojo</groupId>
             <artifactId>flatten-maven-plugin</artifactId>
-            <version>1.10.0</version>
-            <configuration>
-              <flattenMode>oss</flattenMode>
-            </configuration>
-            <executions>
-              <execution>
-                <id>flatten</id>
-                <phase>process-resources</phase>
-                <goals>
-                  <goal>flatten</goal>
-                </goals>
-              </execution>
-              <execution>
-                <id>flatten-clean</id>
-                <phase>clean</phase>
-                <goals>
-                  <goal>clean</goal>
-                </goals>
-              </execution>
-            </executions>
           </plugin>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-antrun-plugin</artifactId>
-            <version>3.2.0</version>
-            <executions>
-              <execution>
-                <id>delombok</id>
-                <phase>generate-sources</phase>
-                <goals>
-                  <goal>run</goal>
-                </goals>
-                <configuration>
-                  <target>
-                    <pathconvert
-                      property="delombok.classpath"
-                      refid="maven.compile.classpath"
-                      pathsep="${path.separator}"
-                    />
-                    <java classname="lombok.launch.Main" fork="true" failonerror="true">
-                      <arg value="delombok" />
-                      <arg value="-n" />
-                      <arg value="--encoding=UTF-8" />
-                      <arg value="--classpath=${delombok.classpath}" />
-                      <arg value="--sourcepath=${project.basedir}/src/main/java" />
-                      <arg value="-d" />
-                      <arg value="${project.build.directory}/delombok" />
-                      <arg value="${project.basedir}/src/main/java" />
-                      <classpath>
-                        <path refid="maven.compile.classpath" />
-                      </classpath>
-                    </java>
-                  </target>
-                </configuration>
-              </execution>
-            </executions>
           </plugin>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-source-plugin</artifactId>
-            <version>3.4.0</version>
-            <executions>
-              <execution>
-                <id>attach-sources</id>
-                <goals>
-                  <goal>jar</goal>
-                </goals>
-              </execution>
-            </executions>
           </plugin>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-javadoc-plugin</artifactId>
-            <version>3.12.0</version>
-            <executions>
-              <execution>
-                <id>attach-javadocs</id>
-                <goals>
-                  <goal>jar</goal>
-                </goals>
-              </execution>
-            </executions>
-            <configuration>
-              <encoding>${project.build.sourceEncoding}</encoding>
-              <doclint>none</doclint>
-              <sourcepath>${project.build.directory}/delombok</sourcepath>
-            </configuration>
           </plugin>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
@@ -394,6 +816,56 @@
           </plugin>
         </plugins>
       </build>
+    </profile>
+    <profile>
+      <id>skip-delombok-without-sources</id>
+      <activation>
+        <file>
+          <missing>src/main/java</missing>
+        </file>
+      </activation>
+      <properties>
+        <zeta.delombok.skip>true</zeta.delombok.skip>
+      </properties>
+    </profile>
+    <profile>
+      <id>grpc-loopback</id>
+      <properties>
+        <zeta.failsafe.groups>grpc-loopback</zeta.failsafe.groups>
+        <zeta.failsafe.excludedGroups>quarantined</zeta.failsafe.excludedGroups>
+        <zeta.extraArgLine>
+          -Dio.netty.leakDetection.level=PARANOID -Dio.netty.leakDetection.targetRecords=16 -Dio.grpc.netty.shaded.io.netty.leakDetection.level=PARANOID -Dio.grpc.netty.shaded.io.netty.leakDetection.targetRecords=16
+        </zeta.extraArgLine>
+      </properties>
+    </profile>
+    <profile>
+      <id>concurrency</id>
+      <modules>
+        <module>testing/concurrency-verify</module>
+      </modules>
+      <properties>
+        <jacoco.skip>true</jacoco.skip>
+        <zeta.surefire.groups>concurrency</zeta.surefire.groups>
+        <zeta.surefire.excludedGroups>quarantined</zeta.surefire.excludedGroups>
+      </properties>
+    </profile>
+    <!--
+      Enables the shared pitest-maven configuration in pluginManagement; only modules that
+      declare targetClasses in their own `mutation` profile flip `<skip>false</skip>`.
+    -->
+    <profile>
+      <id>mutation</id>
+      <properties>
+        <jacoco.skip>true</jacoco.skip>
+      </properties>
+    </profile>
+    <profile>
+      <id>fuzz</id>
+      <properties>
+        <jacoco.skip>true</jacoco.skip>
+        <zeta.surefire.groups>fuzz</zeta.surefire.groups>
+        <zeta.surefire.excludedGroups>quarantined</zeta.surefire.excludedGroups>
+      </properties>
     </profile>
   </profiles>
 </project>

@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
 import javax.security.auth.Destroyable;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -619,7 +620,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * Writer registry for hot local maps, so the deliverer can add residual
    * data of dead writers (detected via {@link Thread#isAlive()}).
    */
-  private final ConcurrentHashMap<Thread, Ceils> hotRegistry = new ConcurrentHashMap<>();
+  final ConcurrentHashMap<Thread, Ceils> hotRegistry = new ConcurrentHashMap<>();
 
   /**
    * Ceils recycling pool: a dead writer's fully drained map is reset and returned here
@@ -627,7 +628,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * ~12.8 KB map that dies with its thread. Only the deliverer pushes (dead writers'
    * maps), any writer claims, and the size is capped at {@link #CEIL_POOL_CAP}.
    */
-  private final ConcurrentLinkedQueue<Ceils> ceilPool = new ConcurrentLinkedQueue<>();
+  final ConcurrentLinkedQueue<Ceils> ceilPool = new ConcurrentLinkedQueue<>();
 
   /**
    * Adaptive promotion floor: probes up through bounded raise-walks when the hot set
@@ -635,7 +636,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * blocked, and retreats or audits back down. Written only by the deliverer, so no
    * synchronization. design decisions: counting engine.
    */
-  private final MoonsTidalForce moonsTidalForce = new MoonsTidalForce();
+  final MoonsTidalForce moonsTidalForce = new MoonsTidalForce();
 
   /**
    * Serializes a whole tide body against {@link #destroy()}. The single-shot chain arms the next
@@ -665,7 +666,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * {@link ConcurrentHashMap#size()} walks every counter cell, which a per-request thread churn
    * would pay on every claim. Approximate at the cap — the check precedes the registration.
    */
-  private final AtomicInteger hotWriterCount = new AtomicInteger();
+  final AtomicInteger hotWriterCount = new AtomicInteger();
 
   /** Size guard for {@link #ceilPool} (single pusher, so the add is exact). */
   private final AtomicInteger ceilPoolSize = new AtomicInteger();
@@ -711,6 +712,9 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    */
   private final SnapshotCollector collector = new SnapshotCollector();
 
+  /** Cached tide callback so each {@link #scheduleTide(long)} arm allocates no method-reference wrapper. */
+  private final Runnable tideTask = this::tide;
+
   /**
    * Holder for the single pending one-shot tide. The gate serializes the arm in
    * {@link #scheduleTide(long)} against the cancel in {@link #destroy()}; a racy double-arm
@@ -724,7 +728,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * stretch ladder. Written only by the deliverer thread, so no
    * synchronization.
    */
-  private final TidePacer pacer = new TidePacer();
+  final TidePacer pacer = new TidePacer();
 
   /**
    * Receives every delivered snapshot; invoked on the deliverer thread, or on the caller's thread
@@ -734,6 +738,9 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
 
   /** Whether this counter created the scheduler and therefore shuts it down in {@link #destroy()}. */
   private final boolean ownsScheduler;
+
+  /** Monotonic nanosecond clock for the snapshot quiescence window and default quickselect seed. */
+  private final LongSupplier nanoSource;
 
   /** The single pending one-shot tide. */
   @GuardedBy("tideScheduleGate")
@@ -752,7 +759,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * Whether {@link #afterPropertiesSet()} started the self-rescheduling delivery
    * chain.
    */
-  private volatile boolean deliveryStarted;
+  volatile boolean deliveryStarted;
 
   /**
    * Whether an external controller (the reporter's feed loop, apply mode) owns
@@ -795,7 +802,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * same pivot sequence: a seed derived only from the input size is reproducible, and an adversarial
    * key distribution can then be built to hit the partition's quadratic case on every tide.
    */
-  private int selectPrngState = (int) (System.nanoTime() ^ System.identityHashCode(this)) | 1;
+  private int selectPrngState;
 
   /**
    * Compact value buffer for the boundary selection (deliverer-only, reused like
@@ -811,7 +818,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * qualifying count directly ({@code n - lt}; design decisions: counting engine). Grown on demand
    * and shrunk with the other scan arrays.
    */
-  private long[] selectValues = new long[SCAN_ARRAY_INITIAL_CAPACITY];
+  long[] selectValues = new long[SCAN_ARRAY_INITIAL_CAPACITY];
 
   /**
    * Promotion candidate index list, reused across tides instead of allocated
@@ -836,7 +843,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * {@link #shrinkScanArrays(int)} after a cardinality spike (the lifecycle
    * the other views share).
    */
-  private int[] candidateIdx = new int[SCAN_ARRAY_INITIAL_CAPACITY];
+  int[] candidateIdx = new int[SCAN_ARRAY_INITIAL_CAPACITY];
 
   /**
    * Kth-shortcut candidate list (design decisions: counting engine, deliverer-only, reused like
@@ -851,7 +858,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * for the incumbent split and the promotion pass (see {@code PromotionPass#aboveKthView}), so it
    * must keep its snapshot order: selection runs on a compact copy in {@link #selectValues}.
    */
-  private int[] aboveKthIdx = new int[SCAN_ARRAY_INITIAL_CAPACITY];
+  int[] aboveKthIdx = new int[SCAN_ARRAY_INITIAL_CAPACITY];
 
   /**
    * Incumbent/newcomer split for the renewal-first promotion pass (deliverer-only, reused like
@@ -867,7 +874,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * in reverse, so both sides keep their snapshot order and the capacity break stays deterministic.
    * The indices reference the delivered snapshot — no extra key retention beyond the tide.
    */
-  private int[] splitIdx = new int[SCAN_ARRAY_INITIAL_CAPACITY];
+  int[] splitIdx = new int[SCAN_ARRAY_INITIAL_CAPACITY];
 
   /**
    * The split's avalanched hashes, parallel to {@link #splitIdx} (deliverer-only). The split is the
@@ -875,7 +882,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * lets the promotion pass re-read it instead of avalanching the same key twice on an overflow
    * tide — the only reason the pass ever needed a whole-snapshot hash array.
    */
-  private int[] splitHashes = new int[SCAN_ARRAY_INITIAL_CAPACITY];
+  int[] splitHashes = new int[SCAN_ARRAY_INITIAL_CAPACITY];
 
   /**
    * Tides until the next beacon decay sweep (design decisions: counting engine): the sweep clock
@@ -907,7 +914,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * method's Javadoc). Deliverer-only; retained across tides like the
    * governor floor (an adaptive reference, never correctness).
    */
-  private long lastKth = -1;
+  long lastKth = -1;
 
   /**
    * Receives one tide snapshot. The snapshot carries the measured window it accumulated over
@@ -925,11 +932,29 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   }
 
   public WaveCounter(BatchConsumer batchConsumer) {
-    this(batchConsumer, DEFAULT_MAX_OPCOUNT, DEFAULT_DELIVER_INTERVAL_MS, DEFAULT_HOT_LIMIT, true, null, 0);
+    this(
+      batchConsumer,
+      DEFAULT_MAX_OPCOUNT,
+      DEFAULT_DELIVER_INTERVAL_MS,
+      DEFAULT_HOT_LIMIT,
+      true,
+      null,
+      0,
+      System::nanoTime
+    );
   }
 
   public WaveCounter(BatchConsumer batchConsumer, ScheduledExecutorService scheduler) {
-    this(batchConsumer, DEFAULT_MAX_OPCOUNT, DEFAULT_DELIVER_INTERVAL_MS, DEFAULT_HOT_LIMIT, false, scheduler, 0);
+    this(
+      batchConsumer,
+      DEFAULT_MAX_OPCOUNT,
+      DEFAULT_DELIVER_INTERVAL_MS,
+      DEFAULT_HOT_LIMIT,
+      false,
+      scheduler,
+      0,
+      System::nanoTime
+    );
   }
 
   /**
@@ -951,7 +976,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * <p>
    * The capacity is wired as a <em>soft</em> cap on the cold-path
    * reservoir: once the shared table reaches it (plus a 10% overshoot
-   * headroom, see {@link #capacityLimit}), <b>new cold</b> keys are dropped
+   * headroom, see {@code capacityLimit}), <b>new cold</b> keys are dropped
    * — their counts are lost for this cycle — while already-tracked keys
    * keep counting. The cap is approximate (racy size check) — it bounds
    * memory, not exactness.
@@ -969,11 +994,39 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     ScheduledExecutorService scheduler,
     long deliverIntervalMs
   ) {
-    this(batchConsumer, DEFAULT_MAX_OPCOUNT, deliverIntervalMs, DEFAULT_HOT_LIMIT, false, scheduler, capacity);
+    this(batchConsumer, capacity, scheduler, deliverIntervalMs, System::nanoTime);
+  }
+
+  /**
+   * Constructor variant driven by an explicit monotonic nanosecond {@code nanoSource}.
+   *
+   * @param batchConsumer     downstream consumer of merged snapshots
+   * @param capacity          soft cap on distinct keys in the shared table per delivery cycle
+   * @param scheduler         scheduler for the periodic flusher (not shut down by this instance)
+   * @param deliverIntervalMs base delivery cadence of the tide loop
+   * @param nanoSource        monotonic nanosecond clock source
+   */
+  public WaveCounter(
+    BatchConsumer batchConsumer,
+    int capacity,
+    ScheduledExecutorService scheduler,
+    long deliverIntervalMs,
+    LongSupplier nanoSource
+  ) {
+    this(
+      batchConsumer,
+      DEFAULT_MAX_OPCOUNT,
+      deliverIntervalMs,
+      DEFAULT_HOT_LIMIT,
+      false,
+      scheduler,
+      capacity,
+      nanoSource
+    );
   }
 
   @SuppressWarnings("java:S107")
-  // 7 constructor params: batch geometry + delivery + lifecycle, all required
+  // 8 constructor params: batch geometry + delivery + lifecycle + clock, all required
   private WaveCounter(
     BatchConsumer batchConsumer,
     int opMaxCount,
@@ -981,7 +1034,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     int hotLimit,
     boolean ownsScheduler,
     @Nullable ScheduledExecutorService scheduler,
-    int capacity
+    int capacity,
+    LongSupplier nanoSource
   ) {
     super(
       hotLimit,
@@ -1014,6 +1068,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // (see the field doc).
     this.deliverIntervalMs = Math.max(EARLY_TIDE_MIN_INTERVAL_MS, deliverIntervalMs);
     this.ownsScheduler = ownsScheduler;
+    this.nanoSource = Objects.requireNonNull(nanoSource, "nanoSource");
+    this.selectPrngState = (int) (this.nanoSource.getAsLong() ^ System.identityHashCode(this)) | 1;
     // Note: a null external scheduler is allowed at construction (a counter
     // that never starts delivery legitimately uses this shape) — the
     // lifecycle contract is enforced in afterPropertiesSet(), which is the
@@ -1295,7 +1351,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @return the writer's local map, or {@code null} if the registry is at
    *         its cap (the caller then takes the cold path)
    */
-  private @Nullable Ceils acquireLocal() {
+  @Nullable
+  Ceils acquireLocal() {
     // A virtual thread is refused before the registry is touched: it would claim a map, count into
     // it a handful of times and die, and the map plus its Thread key would stay resident until the
     // next tide. The cold path it falls back to is exact for its traffic.
@@ -1348,7 +1405,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @return the avalanched hash
    */
   @SuppressWarnings("java:S3398")
-  private static int mixHash(int h) {
+  static int mixHash(int h) {
     h ^= h >>> 17;
     h *= 0xed5ad4bb;
     h ^= h >>> 11;
@@ -1365,7 +1422,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @param x the avalanched key hash ({@code mixHash(key.hashCode())})
    * @return the second independent hash for the trace room
    */
-  private static int rehash(int x) {
+  static int rehash(int x) {
     x *= 0x31848bab;
     x ^= x >>> 14;
     return x;
@@ -1530,7 +1587,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @return {@code true} if the key became newly active (add room
    *         evidence 0 → 2)
    */
-  private boolean promoteToBeacon(int h) {
+  boolean promoteToBeacon(int h) {
     int bit1 = h & beaconMask;
     int bit2 = rehash(h) & beaconMask;
     int idx1 = bit1 >>> 4;
@@ -1609,7 +1666,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @return the number of rooms with a live bit1-role evidence (>= 1)
    *         after decay
    */
-  private int decayCounts(PromotionPass pass) {
+  int decayCounts(PromotionPass pass) {
     int preActive = 0;
     int postActive = 0;
     for (int i = 0; i < beacon.length; i++) {
@@ -1644,7 +1701,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    *
    * @return the number of rooms with a live bit1-role evidence, undecayed
    */
-  private int countActive() {
+  int countActive() {
     int active = 0;
     for (long word : beacon) {
       active += Long.bitCount((word | (word >>> 1)) & ACTIVE_LANE_MASK);
@@ -1797,21 +1854,35 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @return the snapshot and its measured window; the snapshot is empty when the
    *         old table held no counts (an idle window)
    */
-  private TideSnapshot tideWatcher() {
-    // (pre-allocate): size the fresh table from the outgoing cycle's estimate and allocate it
-    // before the swap. A high-cardinality burst therefore never blocks a discharging writer on a
-    // large map allocation; the new reservoir owns its estimate, which starts at zero. The mode
-    // travels with the table, so a bounded counter never publishes an unbounded cycle.
+  @GuardedBy("tideExecutionLock")
+  private TideSnapshot tideWatcher(boolean forceRotate) {
     Reservoir current = reservoir;
-    int nextCapacity = (int) Math.min(current.approxSize(), MAX_RESERVOIR_PREALLOC);
-    Reservoir next = new Reservoir(nextCapacity > 16 ? nextCapacity : 0, current.bounded());
-
     // (measure-window): the delta is the exact accumulation window of the snapshot being rotated
     // out — not the delay the loop slept (pressure and the empty ladder change that) and not the
     // previous cadence decision.
     long now = TimeSource.monotonicMillis();
     long windowMs = lastSnapshotAtMs == 0L ? deliverIntervalMs : Math.max(1L, now - lastSnapshotAtMs);
     lastSnapshotAtMs = now;
+
+    // An idle live reservoir stays active instead of rotating into a fresh ConcurrentHashMap. Any
+    // writer arriving after this check lands in the live current reservoir and is collected on the
+    // next tide; destroy() passes forceRotate=true so teardown always drains and quiesces.
+    if (
+      !forceRotate &&
+      !((boolean) SHUTDOWN.getVolatile(this)) &&
+      current.map.isEmpty() &&
+      !current.isColdWriteSeen() &&
+      !current.hasInFlight()
+    ) {
+      return TideSnapshot.empty(windowMs);
+    }
+
+    // (pre-allocate): size the fresh table from the outgoing cycle's estimate and allocate it
+    // before the swap. A high-cardinality burst therefore never blocks a discharging writer on a
+    // large map allocation; the new reservoir owns its estimate, which starts at zero. The mode
+    // travels with the table, so a bounded counter never publishes an unbounded cycle.
+    int nextCapacity = (int) Math.min(current.approxSize(), MAX_RESERVOIR_PREALLOC);
+    Reservoir next = new Reservoir(nextCapacity > 16 ? nextCapacity : 0, current.bounded());
 
     // (rotate-table): the fresh table is live; the retired reservoir accepts no new reservation.
     reservoir = next;
@@ -1825,7 +1896,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       if (--spin >= 0) {
         Thread.onSpinWait();
       } else {
-        Thread.yield();
+        LockSupport.parkNanos(1_000L);
       }
     }
 
@@ -1835,11 +1906,11 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // released). The window precedes the emptiness check so a writer that recovers during it can
     // still land in the snapshot.
     if (current.isColdWriteSeen()) {
-      // (time source): this window deliberately stays on System.nanoTime() — the 1ms bound is
-      // precision-critical (monotonicMillis' ms quantization would widen it to 1-2ms and make
-      // `remaining >> 1` degenerate into parkNanos(0)); it is a pure park, not a testable surface.
-      long qDeadline = System.nanoTime() + SNAPSHOT_QUIESCENCE_NANOS;
-      long t = System.nanoTime();
+      // (time source): uses the nanosecond monotonic source because the 1ms bound needs
+      // nanosecond precision; millisecond quantization would widen it to 1-2ms and make
+      // `remaining >> 1` degenerate into parkNanos(0).
+      long qDeadline = nanoSource.getAsLong() + SNAPSHOT_QUIESCENCE_NANOS;
+      long t = nanoSource.getAsLong();
       while (t < qDeadline) {
         long remaining = qDeadline - t;
         if (remaining > 100_000) {
@@ -1848,7 +1919,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         } else {
           Thread.onSpinWait();
         }
-        t = System.nanoTime();
+        t = nanoSource.getAsLong();
       }
     }
 
@@ -1964,24 +2035,19 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
   }
 
   /**
-   * Leading isolation for a {@link Reservoir}: the 4B hole after the object header must hold a
-   * pad, and the table reference must start a full line-pair into the object so it can never share
-   * a line with the allocation that precedes it.
+   * Leading isolation for a {@link Reservoir}: {@link #p00} consumes the 4B hole after the 12B
+   * header, and {@code p01..p15} place {@link ReservoirTable#map} a full line-pair into the object
+   * so it does not share a cache line with the preceding allocation.
    *
    * <p>
-   * <b>Why a superclass.</b> HotSpot lays one class out in width groups (8-byte primitives, then
-   * 4-byte, then the oops), so padding declared in the SAME class as the field it protects is
-   * re-grouped away: a run of {@code long} pads and the sampled {@code long} estimate are placed
-   * side by side regardless of source order (measured: the estimate at 144 and {@code map} at 152
-   * — one 64B line). Across an inheritance boundary the superclass's fields are laid out first, so
-   * a pad in a parent does push the child's field down.
+   * <b>Why a superclass.</b> HotSpot lays out one class in width groups (8-byte primitives, then
+   * 4-byte, then oops), so padding declared in the same class as the field it protects is
+   * re-grouped away. Across an inheritance boundary the superclass fields are laid out first, so
+   * pads in a parent push child fields down.
    *
    * <p>
-   * <b>Why the {@code int}.</b> JDK 15+ fills the empty slots a superclass leaves, so a leading pad
-   * made only of {@code long}s gets its header hole backfilled with a subclass {@code int} — the
-   * object's first 4 bytes then belong to a live field and the previous allocation's tail shares
-   * its line (measured on {@code Ceils}: {@code lastSlot} landed at offset 12). Declaring the
-   * {@code int} here consumes that hole instead.
+   * <b>Why the {@code int}.</b> JDK 15+ backfills empty slots left by a superclass; without
+   * {@link #p00}, a subclass field takes offset 12 and shares the previous allocation's line.
    */
   abstract static class ReservoirPad0 {
 
@@ -1989,7 +2055,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     @SuppressWarnings("unused")
     int p00;
 
-    /** 120B of the leading line-pair: with {@link #p00} the table reference lands at 140. */
+    /** 120B of the leading line-pair: with {@link #p00} the table reference lands at offset 136 (compressed oops) or 144 (uncompressed). */
     @SuppressWarnings("unused")
     long p01, p02, p03, p04, p05, p06, p07, p08;
 
@@ -2003,10 +2069,6 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    */
   abstract static class ReservoirTable extends ReservoirPad0 {
 
-    /** Fills the 4B tail hole of this block; a subclass field would otherwise take it (measured). */
-    @SuppressWarnings("unused")
-    int m00;
-
     /** The shared accumulation map for one delivery cycle. */
     final ConcurrentHashMap<String, ColdAdder> map;
 
@@ -2018,8 +2080,17 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     }
   }
 
-  /** 128B between the read-only table reference and the cycle's mutable words. */
+  /**
+   * 128B between the read-only table reference and the cycle's mutable words. {@link #t00} fills
+   * {@link ReservoirTable}'s 4B tail gap under compressed oops so no {@link ReservoirCycle} field
+   * can backfill ahead of {@code t01..t16}; under uncompressed oops {@link ReservoirTable} has no
+   * gap and {@link #t00} sits after {@code t01..t16}, leaving the full 128B pad between
+   * {@link ReservoirTable#map} and {@link ReservoirCycle}.
+   */
   abstract static class ReservoirTablePad extends ReservoirTable {
+
+    @SuppressWarnings("unused")
+    int t00;
 
     @SuppressWarnings("unused")
     long t01, t02, t03, t04, t05, t06, t07, t08;
@@ -2028,7 +2099,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     long t09, t10, t11, t12, t13, t14, t15, t16;
 
     /**
-     * @param map     the cycle's table
+     * @param map the cycle's table
      */
     ReservoirTablePad(ConcurrentHashMap<String, ColdAdder> map) {
       super(map);
@@ -2084,11 +2155,10 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * both at zero without touching the counter's own cache lines.
    *
    * <p>
-   * The field blocks live across four parents (see {@link ReservoirPad0},
-   * {@link ReservoirTable} and {@link ReservoirCycle}) because HotSpot's per-class width grouping
-   * would otherwise put the sampled estimate next to the table reference; measured, this layout
-   * puts {@code map} at 140 and {@code state}/{@code approximateSize} at 280/272 — 132 bytes and
-   * two 64B lines apart, and in different 128B lines as well.
+   * The field blocks live across four parents (see {@link ReservoirPad0}, {@link ReservoirTable},
+   * {@link ReservoirTablePad} and {@link ReservoirCycle}) so HotSpot lays out the 128B pad between
+   * the read-only {@code map} reference and {@link ReservoirCycle}'s mutable words in both
+   * compressed and uncompressed oops modes.
    */
   static final class Reservoir extends ReservoirCycle {
 
@@ -2289,17 +2359,32 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     return coldCapacityDrops.sum();
   }
 
+  /** Returns the current base delivery cadence in milliseconds. */
+  long deliverIntervalMs() {
+    return deliverIntervalMs;
+  }
+
+  /** Cancels any pending scheduled tide without changing lifecycle state. */
+  void clearPendingTide() {
+    synchronized (tideScheduleGate) {
+      if (pendingTide != null) {
+        pendingTide.cancel(false);
+        pendingTide = null;
+      }
+    }
+  }
+
   /**
    * Periodic delivery. Phases: drain every registered writer's hot map (live writers
    * non-blocking, dead writers lock-free), reap dead writers, rotate and settle the shared table
-   * including the cold-write quiescence window ({@link #tideWatcher()}), then deliver the snapshot
+   * including the cold-write quiescence window ({@link #tideWatcher(boolean)}), then deliver the snapshot
    * before the O(n) promotion pass so promotion never adds to consumer latency.
    *
    * <p>A failure anywhere — including an {@link Error} from the consumer — is logged
    * and the chain re-arms in a {@code finally}, so a throwing consumer cannot kill
    * delivery.
    */
-  private void tide() {
+  void tide() {
     tideExecutionLock.lock();
     try {
       if ((boolean) SHUTDOWN.getVolatile(this)) {
@@ -2318,8 +2403,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         // mid-claim is tried non-blockingly — if the lock is held, this
         // writer's residual is SKIPPED for this cycle (it is delivered by
         // the writer's own batch discharge or the next tide's tryDrainInto;
-        // never lost, measured 0 loss across 10 deliver-racing stress
-        // rounds). A dead writer is drained lock-free (it can never write
+        // never lost). A dead writer is drained lock-free (it can never write
         // again — see drainDead). The reservoir is read once: the tide
         // holds {@code tideExecutionLock}, the only lock under which the
         // reservoir reference is replaced, so it cannot change mid-loop.
@@ -2373,7 +2457,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
           }
         }
 
-        TideSnapshot snapshot = tideWatcher();
+        TideSnapshot snapshot = tideWatcher(false);
         if (snapshot.isEmpty()) {
           // An empty window is a zero-arrival observation for consumers that
           // drive a cadence controller, but it is not a promotion input: no
@@ -2586,7 +2670,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * {@code String} dereferences instead of 100k, plus the 400KB hash array.
    */
   @SuppressWarnings("all")
-  private void sweepHistogram(TideSnapshot snapshot, PromotionPass pass, long windowMs) {
+  void sweepHistogram(TideSnapshot snapshot, PromotionPass pass, long windowMs) {
     int distinctKeys = snapshot.size();
     long[] counts = snapshot.counts();
     Arrays.fill(histogram, 0);
@@ -2668,7 +2752,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * bucket and computes {@code above} (the keys in higher buckets), the
    * remaining-slot basis of the selection.
    */
-  private void estimateBoundary(PromotionPass pass) {
+  void estimateBoundary(PromotionPass pass) {
     long accumulated = 0;
     long above = 0;
     for (int i = HISTOGRAM_BUCKETS - 1; i >= 0 && accumulated < hotLimit; i--) {
@@ -2697,7 +2781,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @param snapshot the tide's delivered counts and keys
    * @param windowMs the measured window, for the shortcut seed
    */
-  private void selectBoundary(PromotionPass pass, TideSnapshot snapshot, long windowMs) {
+  void selectBoundary(PromotionPass pass, TideSnapshot snapshot, long windowMs) {
     long[] counts = snapshot.counts();
     int b = pass.boundaryBucket;
     if (b < 0) {
@@ -3254,7 +3338,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    *
    * @param delayMs requested delay until the next tide (clamped up)
    */
-  private void scheduleTide(long delayMs) {
+  void scheduleTide(long delayMs) {
     if ((boolean) SHUTDOWN.getVolatile(this)) {
       return;
     }
@@ -3272,7 +3356,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
           scheduler,
           "delivery is armed only after afterPropertiesSet()"
         );
-        pendingTide = executor.schedule(this::tide, effectiveDelay, TimeUnit.MILLISECONDS);
+        pendingTide = executor.schedule(tideTask, effectiveDelay, TimeUnit.MILLISECONDS);
       } catch (Exception e) {
         // Scheduling failed (e.g. the executor is shutting down): report once, not per request.
         pendingTide = null;
@@ -3434,7 +3518,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
           // would only write a map that becomes garbage immediately.
         }
       }
-      TideSnapshot snapshot = tideWatcher();
+      TideSnapshot snapshot = tideWatcher(true);
       try {
         // Shutdown delivers only real counts: an empty final window carries no data,
         // and a consumer must not see a synthetic batch on close.
@@ -3467,14 +3551,12 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    *
    * <p>
    * The {@code int} is not decoration: JDK 15+ reuses the empty slots a superclass leaves, so a
-   * leading pad made only of {@code long}s had its 4B header hole backfilled with a subclass field
-   * — measured on this hierarchy, {@code lastSlot} landed at offset 12, i.e. the object's first
-   * 4 bytes were a live writer field sharing a line with the previous allocation, exactly what the
-   * pad exists to prevent. Declaring the {@code int} here consumes the hole (verified: the first
-   * long now starts at 16 and {@code lastSlot} moved to 136).
+   * leading pad made only of {@code long}s would let a subclass field backfill its 4B header hole.
+   * Declaring the {@code int} here consumes the hole, keeping the first {@code long} at offset 16
+   * and preventing a writer field from sharing the previous allocation's cache line.
    */
   @SuppressWarnings("unused")
-  private abstract static class CeilsPad0 {
+  abstract static class CeilsPad0 {
 
     /** Consumes the 4B hole after the 12B header, which a subclass field would otherwise fill. */
     int p00;
@@ -3485,15 +3567,18 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
 
   /**
    * Writer-owned zone: the only fields a counting thread writes on the add path. Its own class
-   * block, so the pad classes can separate it from the publish and deliverer zones.
+   * block, so the pad classes separate it from the object header and the deliverer zone. Four
+   * {@code int} fields keep the class body an exact 8B multiple in both compressed and uncompressed
+   * oops modes, eliminating interior and tail gaps that a {@link Ceils} field could backfill ahead
+   * of {@link CeilsPad1}.
    */
-  private abstract static class CeilsWriterFields extends CeilsPad0 {
+  abstract static class CeilsWriterFields extends CeilsPad0 {
 
     /** Occupancy bitmap: bit {@code i} set = slot {@code i} claimed. */
     final long[] occupied = new long[LOCAL_CAPACITY >>> 6];
 
     /** Keys by slot; written only by the owner, cleared in bulk by {@link Ceils#tryReset()}. */
-    final String[] keys = new String[LOCAL_CAPACITY];
+    final @Nullable String[] keys = new String[LOCAL_CAPACITY];
 
     /** Per-slot counts: a plain read-modify-write on the owner's add path. */
     final long[] counts = new long[LOCAL_CAPACITY];
@@ -3515,15 +3600,18 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
 
     /** Number of claimed slots, at most {@code opMaxCount} until the deliverer reclaims the set. */
     int size;
+
+    /** Rounds the four {@code int} fields to 16B so no subclass field backfills this block. */
+    @SuppressWarnings("unused")
+    int w00;
   }
 
   /**
-   * Cache-line isolation: 128 bytes between the writer zone and the deliverer's
-   * {@code resetRequested}/{@code lock}/{@code drained} zone, which sits at the start of
-   * {@link Ceils}.
+   * Cache-line isolation: 128 bytes between the 8B-aligned writer zone and the deliverer's
+   * {@code resetRequested}/{@code lock}/{@code drained} zone in {@link Ceils}.
    */
   @SuppressWarnings("unused")
-  private abstract static class CeilsPad1 extends CeilsWriterFields {
+  abstract static class CeilsPad1 extends CeilsWriterFields {
 
     long q01, q02, q03, q04, q05, q06, q07, q08;
     long q09, q10, q11, q12, q13, q14, q15, q16;
@@ -3564,7 +3652,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * retired counter's entry is expunged like any other stale
    * {@code ThreadLocal} value.
    */
-  private static final class Ceils extends CeilsPad1 {
+  static final class Ceils extends CeilsPad1 {
 
     private static final VarHandle COUNTS = MethodHandles.arrayElementVarHandle(long[].class);
     private static final VarHandle OCCUPIED = MethodHandles.arrayElementVarHandle(long[].class);
@@ -3586,6 +3674,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * the probe would never run for a writer whose traffic stayed on the two cached keys, and that
      * writer's dead slots would never be released.
      */
+    @SuppressWarnings("unused")
     private boolean resetRequested;
 
     /** @return {@code true} when the deliverer asked this map to be reclaimed */
@@ -3809,7 +3898,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
             int i = (w << 6) + Long.numberOfTrailingZeros(bits);
             long diff = counts[i] - drained[i];
             if (diff != 0L) {
-              owner.mergeHotKey(res, table, keys[i], diff, tags[i]);
+              owner.mergeHotKey(res, table, Objects.requireNonNull(keys[i]), diff, tags[i]);
             }
             keys[i] = null;
             tags[i] = 0;
@@ -3916,7 +4005,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
               res.markColdWrite();
               markedQuiescence = true;
             }
-            owner.mergeHotKey(res, table, keys[i], diff, tags[i]);
+            owner.mergeHotKey(res, table, Objects.requireNonNull(keys[i]), diff, tags[i]);
             drained[i] = cur;
             touched++;
           } else if (checkStaleness && !owner.isBeaconMember(tags[i], 1)) {
@@ -3980,10 +4069,10 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * consecutive one stretches the next cadence, capped at
    * {@link #EMPTY_TIDE_STRETCH_CAP_MULTIPLE}x the base.
    */
-  private static final class TidePacer {
+  static final class TidePacer {
 
-    private double smoothed = -1;
-    private int emptyStreak;
+    double smoothed = -1;
+    int emptyStreak;
 
     /**
      * Fold this tide's raw backlog into the smoothed reference and return
@@ -4059,7 +4148,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    *                     wall-clock debounce interval for the regime switches;
    *                     volume is already normalized to counts/sec when folded
    */
-  private record TideReading(
+  record TideReading(
     double renewal,
     int remain,
     int hotLimit,
@@ -4148,7 +4237,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * decay, computeReading) instead of nine positional primitives — each phase fills the fields the
    * next phase reads. {@link #reset(int)} establishes the invariants a fresh pass would have.
    */
-  private static final class PromotionPass {
+  static final class PromotionPass {
 
     /**
      * The promotion floor of this pass, captured once (the governor only moves it
@@ -4256,7 +4345,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * <p>Written only by the deliverer; all references (anchor, renewal EMA, ladder) are per-instance
    * state. design decisions: counting engine.
    */
-  private static final class MoonsTidalForce {
+  static final class MoonsTidalForce {
 
     /**
      * Window the governor's numbers are expressed in, in milliseconds: {@code positions.floor} and
@@ -4350,7 +4439,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     private static final int TIDAL_BACKOFF_INITIAL = 4;
 
     /** No retreat in progress. */
-    private static final int RETREAT_STAGE_STOPPED = -1;
+    static final int RETREAT_STAGE_STOPPED = -1;
 
     /**
      * Consecutive crash endings at which a crash stops being priced as exogenous (Caffeine's
@@ -4431,19 +4520,19 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     private static final int RELEASE_UNDO_RAISE_COVER = BEACON_MEMORY_TIDES + RETURN_BUDGET;
 
     /** Position-domain state (floor, retreat target, anchors). */
-    private final Positions positions = new Positions(PROMOTION_FLOOR);
+    final Positions positions = new Positions(PROMOTION_FLOOR);
 
     /** Regime-switch debounce accumulators (wall-clock ms). */
     private final Regime debounce = new Regime();
 
     /** The raise and release retry ledgers. */
-    private final Ladder ladder = new Ladder();
+    final Ladder ladder = new Ladder();
 
     /** Smoothed-renewal EMA pair (mean + deviation). */
-    private final Rates rates = new Rates();
+    final Rates rates = new Rates();
 
     /** Retreat-probe and persistence state. */
-    private final State state = new State();
+    final State state = new State();
 
     /**
      * The window the current tide was measured over, in milliseconds; sampled once per
@@ -4459,7 +4548,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     private double lastRenewal = Double.NaN;
 
     /** A walk in flight ({@code up} = raise), or {@code null} when parked. */
-    private @Nullable Walk walk;
+    @Nullable
+    Walk walk;
 
     /**
      * EWMA of the per-tide snapshot volume in counts per second, folded by
@@ -5208,7 +5298,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * @param snapshotSum the tide's total add
      * @param windowMs    the tide's measured accumulation window (positive)
      */
-    private void onVolume(long snapshotSum, long windowMs) {
+    void onVolume(long snapshotSum, long windowMs) {
       double rate = (snapshotSum * 1000.0) / Math.max(1L, windowMs);
       volumeRate = (volumeRate == 0.0) ? rate : volumeRate + VOLUME_ALPHA * (rate - volumeRate);
     }
@@ -5247,12 +5337,12 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * {@link #AUDIT_WAIT} healthy tides, stretched to {@link #AUDIT_WAIT_MAX} after a completed
      * FAILED release at the deepest ladder rung.
      */
-    private int auditWait() {
+    int auditWait() {
       return ladder.deepFail ? AUDIT_WAIT_MAX : AUDIT_WAIT;
     }
 
     /** Position-domain state: the adaptive floor, the retreat target and the veto anchor. */
-    private static final class Positions {
+    static final class Positions {
 
       /** Veto anchor renewal: the renewal reference frozen at the anchor position. */
       double anchorD_Renewal;
@@ -5274,7 +5364,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     }
 
     /** Retreat-probe and persistence state. */
-    private static final class State {
+    static final class State {
 
       int retreatStage = RETREAT_STAGE_STOPPED;
       double retreatStartRenewal;
@@ -5306,7 +5396,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     }
 
     /** The smoothed-renewal EMA pair: mean and mean absolute deviation, folded together. */
-    private static final class Rates {
+    static final class Rates {
 
       double smoothedRenewal = Double.NaN;
       double renewalDeviation = DEVIATION_SEED;
@@ -5331,14 +5421,14 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * completed FAILED experiment always doubles, a CONFIRMED walk rewards it back to rung 1, and
      * the backoff served by {@code left} gates re-arms.
      */
-    private static final class Ladder {
+    static final class Ladder {
 
       private enum Direction {
         RAISE,
         RELEASE,
       }
 
-      private static final class Ledger {
+      static final class Ledger {
 
         int left;
         int rung = 1;
@@ -5401,7 +5491,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * frozen at the arm, so every verdict and every stride is judged against the experiment's own
      * starting point rather than a reference that the workload can move under it.
      */
-    private static final class Walk {
+    static final class Walk {
 
       final double baseSmoothed;
       final double frozenMargin;

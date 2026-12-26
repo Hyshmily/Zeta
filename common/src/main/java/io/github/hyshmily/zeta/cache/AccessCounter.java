@@ -51,8 +51,8 @@ import org.springframework.beans.factory.InitializingBean;
  * </pre>
  *
  * <p>Sharing one reservoir guarantees both pipelines observe consistent volumes under one capacity
- * bound. The reporter leg tracks its configured cadence (tuned by its feedback loop), while the
- * detector leg merges tides in a bounded accumulator flushed at {@code detectorIntervalMs}.
+ * bound. The reporter leg tracks its fixed configured cadence, while the detector leg merges tides
+ * in a bounded accumulator flushed at {@code detectorIntervalMs}.
  *
  * <p><b>Tag-mode routing.</b> {@link Zeta.TagMode#RECORD} feeds the shared {@link WaveCounter};
  * {@link Zeta.TagMode#DETECT_ONLY} updates the sketch directly via

@@ -51,8 +51,14 @@ public record WireFrame(byte[] bytes) {
    */
   public static final byte TAG_HOT_SNAPSHOT = 5;
 
+  /**
+   * Tag of a Worker-to-App bundle carrying multiple non-batch frames encoded by
+   * {@link WireCodec#encodeFrameBatch}.
+   */
+  public static final byte TAG_BATCH = 6;
+
   /** One past the highest tag; the size a tag-indexed handler table needs. */
-  public static final int TAG_COUNT = 6;
+  public static final int TAG_COUNT = 7;
 
   /**
    * Strongly typed plane tags carried as the first byte of every {@link WireFrame}.
@@ -62,7 +68,8 @@ public record WireFrame(byte[] bytes) {
     SYNC(TAG_SYNC),
     DECISION(TAG_DECISION),
     HEARTBEAT(TAG_HEARTBEAT),
-    HOT_SNAPSHOT(TAG_HOT_SNAPSHOT);
+    HOT_SNAPSHOT(TAG_HOT_SNAPSHOT),
+    BATCH(TAG_BATCH);
 
     private final byte code;
 

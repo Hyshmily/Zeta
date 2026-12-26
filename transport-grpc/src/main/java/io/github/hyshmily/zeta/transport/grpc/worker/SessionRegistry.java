@@ -17,16 +17,26 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.wire.ByteWriter;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import io.github.hyshmily.zeta.util.Hashes;
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.TimeSource;
 import io.grpc.stub.ServerCallStreamObserver;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
@@ -65,21 +75,90 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public final class SessionRegistry {
 
+  private static final long SHARD_SYNC_BYTE_CAPACITY = 16L * 1024L * 1024L;
+  private static final int SHARD_CONTROL_CAPACITY = 4_096;
   private static final Session[] EMPTY = new Session[0];
+  private static final int EXACT_EXCLUDE_THRESHOLD = 4;
+  private static final int SHARD_SYNC_CAPACITY = 4_096;
+  private static final int SHARD_BATCHES_PER_TURN = 8;
+  private static final int FANOUT_BATCH_FRAMES = 32;
+  private static final int MAX_FANOUT_SHARDS = 64;
 
   private final ReentrantLock registryLock = new ReentrantLock();
 
   @GuardedBy("registryLock")
   private final Map<String, Session> sessions = new HashMap<>();
 
+  private final AtomicInteger liveCount = new AtomicInteger();
   private final AtomicLong dropped = new AtomicLong();
   private final AtomicLong opened = new AtomicLong();
+  private final FanoutShard@Nullable [] shards;
+  private final int maxBatchBytes;
+  private final int shardMask;
 
-  /** The live sessions as of the last change; replaced, never mutated, so a broadcast is lock-free. */
+  /** The live sessions as of the last change in inline mode; replaced, never mutated. */
   private volatile Session[] snapshot = EMPTY;
+
+  /** Executor draining fan-out shards when sharded mode is active. */
+  private volatile @Nullable Executor fanoutExecutor;
 
   /** Set by {@link #closeAll()}; a session that arrives afterwards is completed instead of indexed. */
   private volatile boolean registryClosed;
+
+  /** Creates a registry in direct inline mode (no fan-out shards). */
+  public SessionRegistry() {
+    this.shards = null;
+    this.shardMask = 0;
+    this.maxBatchBytes = 0;
+  }
+
+  /**
+   * Creates a registry in sharded asynchronous fan-out mode without an executor attached yet.
+   * Call {@link #attachFanoutExecutor(Executor)} before broadcasting; until then shard drains run
+   * inline.
+   *
+   * @param fanoutShards  requested shard count, rounded up to a power of two capped at 64
+   * @param maxBatchBytes encoded byte ceiling for bundled {@link WireFrame#TAG_BATCH} frames
+   */
+  public SessionRegistry(int fanoutShards, int maxBatchBytes) {
+    if (fanoutShards <= 0) {
+      throw new IllegalArgumentException("fanoutShards must be positive");
+    }
+    if (maxBatchBytes <= 0) {
+      throw new IllegalArgumentException("maxBatchBytes must be positive");
+    }
+    int count = 1;
+    while (count < fanoutShards && count < MAX_FANOUT_SHARDS) {
+      count <<= 1;
+    }
+    this.shardMask = count - 1;
+    this.maxBatchBytes = maxBatchBytes;
+    this.shards = new FanoutShard[count];
+    for (int i = 0; i < count; i++) {
+      this.shards[i] = new FanoutShard();
+    }
+  }
+
+  /**
+   * Creates a registry in sharded asynchronous fan-out mode backed by {@code fanoutExecutor}.
+   *
+   * @param fanoutShards   requested shard count, rounded up to a power of two capped at 64
+   * @param maxBatchBytes  encoded byte ceiling for bundled {@link WireFrame#TAG_BATCH} frames
+   * @param fanoutExecutor executor running shard drain passes
+   */
+  public SessionRegistry(int fanoutShards, int maxBatchBytes, Executor fanoutExecutor) {
+    this(fanoutShards, maxBatchBytes);
+    attachFanoutExecutor(fanoutExecutor);
+  }
+
+  /**
+   * Attaches the executor that drains fan-out shards.
+   *
+   * @param executor executor used by sharded fan-out drains, never {@code null}
+   */
+  public void attachFanoutExecutor(Executor executor) {
+    this.fanoutExecutor = Objects.requireNonNull(executor, "executor must not be null");
+  }
 
   /**
    * Registers a new downlink session, displacing any predecessor of the same instance.
@@ -110,6 +189,51 @@ public final class SessionRegistry {
     int byteCapacity,
     Executor drainExecutor
   ) {
+    Session session = register(instanceId, observer, greeting, capacity, byteCapacity, drainExecutor, null);
+    return Objects.requireNonNull(session);
+  }
+
+  /**
+   * Registers a new downlink session only when the registry is open and {@code accepting} holds.
+   *
+   * <p>When refused before registration (and before a concurrent cancel already claimed
+   * completion), {@code observer} is left untouched so the caller can reject the RPC with its own
+   * status instead of completing it with {@code OK}.
+   *
+   * @param instanceId    this App instance's validated id
+   * @param observer      the downlink response stream
+   * @param greeting      the frame this peer must receive first, or {@code null} for none
+   * @param capacity      the per-session outbound frame capacity
+   * @param byteCapacity  the per-session outbound payload-byte capacity
+   * @param drainExecutor runs the drain of a session with a backlog; must not be {@code null}
+   * @param accepting     admission predicate checked under the registry lock alongside close state
+   * @return the registered (or concurrently cancelled) session, or {@code null} when refused
+   */
+  @Nullable
+  Session openIfAccepting(
+    String instanceId,
+    ServerCallStreamObserver<WireFrame> observer,
+    @Nullable WireFrame greeting,
+    int capacity,
+    int byteCapacity,
+    Executor drainExecutor,
+    BooleanSupplier accepting
+  ) {
+    return register(instanceId, observer, greeting, capacity, byteCapacity, drainExecutor, accepting);
+  }
+
+  private @Nullable Session register(
+    String instanceId,
+    ServerCallStreamObserver<WireFrame> observer,
+    @Nullable WireFrame greeting,
+    int capacity,
+    int byteCapacity,
+    Executor drainExecutor,
+    @Nullable BooleanSupplier accepting
+  ) {
+    if (accepting != null && (registryClosed || !accepting.getAsBoolean())) {
+      return null;
+    }
     Session session = new Session(
       instanceId,
       observer,
@@ -120,23 +244,44 @@ public final class SessionRegistry {
       this::onClosed
     );
     Session displaced = null;
+    boolean refused = false;
     registryLock.lock();
     try {
-      if (!registryClosed) {
+      if (accepting != null && (registryClosed || !accepting.getAsBoolean())) {
+        synchronized (session) {
+          // Suppress a late cancel handler from calling onCompleted before the caller calls onError.
+          refused = session.suppressCloseLocked();
+        }
+      } else if (!registryClosed) {
         synchronized (session) {
           if (!session.isClosed()) {
             // Counted inside the monitor that publishes the session: the close hook runs outside
             // this lock, so counting after it would let an immediate cancel increment closed while
             // this path skipped opened.
             session.registered = true;
-            displaced = sessions.put(session.instanceId(), session);
+            if (shards == null) {
+              displaced = sessions.put(session.instanceId(), session);
+              if (displaced == null) {
+                liveCount.incrementAndGet();
+              }
+              publishLocked();
+            } else {
+              FanoutShard shard = shardFor(session.instanceId());
+              displaced = shard.members.put(session.instanceId(), session);
+              if (displaced == null) {
+                liveCount.incrementAndGet();
+              }
+              shard.publishLocked();
+            }
             opened.incrementAndGet();
-            publishLocked();
           }
         }
       }
     } finally {
       registryLock.unlock();
+    }
+    if (refused) {
+      return null;
     }
     // A displaced stream is completed outside every lock: its cancel callback re-enters the
     // registry, and a callback run under the lock would be a lock-order inversion.
@@ -169,16 +314,55 @@ public final class SessionRegistry {
    * @return the number of sessions that accepted it
    */
   public int broadcast(WireFrame frame, @Nullable String excludeInstanceId) {
+    if (shards == null) {
+      int accepted = 0;
+      int missed = 0;
+      for (Session session : snapshot) {
+        if (excludeInstanceId != null && excludeInstanceId.equals(session.instanceId())) {
+          continue;
+        }
+        if (session.offer(frame)) {
+          accepted++;
+        } else {
+          missed++;
+        }
+      }
+      if (missed > 0) {
+        dropped.addAndGet(missed);
+      }
+      return accepted;
+    }
+    if (liveCount.get() == 0) {
+      return 0;
+    }
+    FanoutShard excludedShard = excludeInstanceId == null ? null : shardFor(excludeInstanceId);
+    boolean isSync = frame.tag() == WireFrame.TAG_SYNC;
     int accepted = 0;
     int missed = 0;
-    for (Session session : snapshot) {
-      if (excludeInstanceId != null && excludeInstanceId.equals(session.instanceId())) {
+    for (FanoutShard shard : shards) {
+      Session[] members = shard.sessions;
+      int recipients = members.length;
+      if (recipients == 0) {
         continue;
       }
-      if (session.offer(frame)) {
-        accepted++;
+      if (shard == excludedShard && excludeInstanceId != null) {
+        for (Session member : members) {
+          if (excludeInstanceId.equals(member.instanceId())) {
+            recipients--;
+            break;
+          }
+        }
+        if (recipients == 0) {
+          continue;
+        }
+      }
+      boolean queued = isSync
+        ? shard.enqueueSync(frame, excludeInstanceId)
+        : shard.enqueueControl(frame, null, excludeInstanceId);
+      if (queued) {
+        accepted += recipients;
       } else {
-        missed++;
+        missed += recipients;
       }
     }
     if (missed > 0) {
@@ -189,13 +373,25 @@ public final class SessionRegistry {
 
   /**
    * Returns a single-session {@link FrameSender} whose drops are charged to {@link #dropped()}.
+   * In sharded mode frames enter that session's shard control queue to preserve FIFO order against
+   * live decisions and heartbeats.
    *
    * @param session the target downlink session
    * @return sender targeting {@code session}
    */
   public FrameSender senderFor(Session session) {
+    if (shards == null) {
+      return frame -> {
+        if (session.offer(frame)) {
+          return 1;
+        }
+        dropped.incrementAndGet();
+        return 0;
+      };
+    }
+    FanoutShard shard = shardFor(session.instanceId());
     return frame -> {
-      if (session.offer(frame)) {
+      if (shard.enqueueControl(frame, session, null)) {
         return 1;
       }
       dropped.incrementAndGet();
@@ -205,10 +401,10 @@ public final class SessionRegistry {
 
   /** Returns the live session count. */
   public int size() {
-    return snapshot.length;
+    return liveCount.get();
   }
 
-  /** Returns the cumulative frames dropped because a session queue was full or closed. */
+  /** Returns the cumulative frames dropped because a session or shard queue was full or closed. */
   public long dropped() {
     return dropped.get();
   }
@@ -219,19 +415,66 @@ public final class SessionRegistry {
   }
 
   /**
+   * Waits up to {@code timeoutMillis} for already-queued fan-out shard frames to drain into
+   * sessions before shutdown completes streams. No-op in inline mode.
+   *
+   * @param timeoutMillis maximum wait time in milliseconds across all shards
+   */
+  public void drainPending(long timeoutMillis) {
+    if (shards == null || timeoutMillis <= 0L) {
+      return;
+    }
+    long deadline = TimeSource.monotonicMillis() + timeoutMillis;
+    boolean interrupted = false;
+    for (FanoutShard shard : shards) {
+      synchronized (shard) {
+        while (!shard.closed && (shard.draining || !shard.controlQueue.isEmpty() || !shard.syncQueue.isEmpty())) {
+          long remainingMillis = deadline - TimeSource.monotonicMillis();
+          if (remainingMillis <= 0L) {
+            break;
+          }
+          try {
+            shard.wait(remainingMillis);
+          } catch (InterruptedException e) {
+            interrupted = true;
+            break;
+          }
+        }
+      }
+      if (interrupted || TimeSource.monotonicMillis() >= deadline) {
+        break;
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
    * Refuses further sessions and completes every registered one.
    *
    * <p>The index is emptied under the lock before any stream is completed, so a session that opens
    * while the sweep runs finds {@code registryClosed} and completes itself.
    */
   public void closeAll() {
-    Session[] live;
+    List<Session> live;
     registryLock.lock();
     try {
       registryClosed = true;
-      live = snapshot;
-      sessions.clear();
-      snapshot = EMPTY;
+      liveCount.set(0);
+      if (shards == null) {
+        live = Arrays.asList(snapshot);
+        sessions.clear();
+        snapshot = EMPTY;
+      } else {
+        live = new ArrayList<>();
+        for (FanoutShard shard : shards) {
+          live.addAll(shard.members.values());
+          shard.members.clear();
+          shard.sessions = EMPTY;
+          shard.closeQueue();
+        }
+      }
     } finally {
       registryLock.unlock();
     }
@@ -247,9 +490,18 @@ public final class SessionRegistry {
   private void onClosed(Session session) {
     registryLock.lock();
     try {
-      // Session inherits Object.equals (reference identity), so remove(k, v) is identity-checked.
-      if (sessions.remove(session.instanceId(), session)) {
-        publishLocked();
+      if (shards == null) {
+        // Session inherits Object.equals (reference identity), so remove(k, v) is identity-checked.
+        if (sessions.remove(session.instanceId(), session)) {
+          liveCount.decrementAndGet();
+          publishLocked();
+        }
+      } else {
+        FanoutShard shard = shardFor(session.instanceId());
+        if (shard.members.remove(session.instanceId(), session)) {
+          liveCount.decrementAndGet();
+          shard.publishLocked();
+        }
       }
     } finally {
       registryLock.unlock();
@@ -257,8 +509,334 @@ public final class SessionRegistry {
   }
 
   /** Replaces the broadcast array with the current index; one allocation per open or close. */
+  @GuardedBy("registryLock")
   private void publishLocked() {
     snapshot = sessions.values().toArray(Session[]::new);
+  }
+
+  private FanoutShard shardFor(String instanceId) {
+    return Objects.requireNonNull(shards)[(int) (Hashes.mix64(instanceId) & shardMask)];
+  }
+
+  private record PendingFrame(WireFrame frame, @Nullable Session target, @Nullable String excludeInstanceId) {}
+
+  private record PendingSync(WireFrame frame, @Nullable String excludeInstanceId) {}
+
+  /**
+   * Bounded fan-out shard with strict control-before-sync priority and a single drainer token that
+   * bundles consecutive broadcast frames into {@link WireFrame#TAG_BATCH} once per shard.
+   */
+  private final class FanoutShard {
+
+    // Guarded by the enclosing registryLock; @GuardedBy cannot name the outer lock from here.
+    private final Map<String, Session> members = new HashMap<>();
+
+    private final WireFrame[] batchBuffer = new WireFrame[FANOUT_BATCH_FRAMES];
+    private final @Nullable String[] excludeBuffer = new String[FANOUT_BATCH_FRAMES];
+    private final Runnable drainTask = this::drain;
+
+    @GuardedBy("this")
+    private final ArrayDeque<PendingFrame> controlQueue = new ArrayDeque<>();
+
+    @GuardedBy("this")
+    private final ArrayDeque<PendingSync> syncQueue = new ArrayDeque<>();
+
+    private volatile Session[] sessions = EMPTY;
+
+    @GuardedBy("this")
+    private long syncQueuedBytes;
+
+    @GuardedBy("this")
+    private boolean draining;
+
+    @GuardedBy("this")
+    private boolean closed;
+
+    // Guarded by the enclosing registryLock; @GuardedBy cannot name the outer lock from here.
+    private void publishLocked() {
+      sessions = members.values().toArray(Session[]::new);
+    }
+
+    private boolean enqueueControl(WireFrame frame, @Nullable Session target, @Nullable String excludeInstanceId) {
+      boolean schedule;
+      synchronized (this) {
+        if (closed || controlQueue.size() >= SHARD_CONTROL_CAPACITY) {
+          return false;
+        }
+        controlQueue.addLast(new PendingFrame(frame, target, excludeInstanceId));
+        schedule = !draining;
+        if (schedule) {
+          draining = true;
+        }
+      }
+      if (schedule) {
+        scheduleDrain();
+      }
+      return true;
+    }
+
+    private boolean enqueueSync(WireFrame frame, @Nullable String excludeInstanceId) {
+      int size = frame.size();
+      boolean schedule;
+      synchronized (this) {
+        if (closed || syncQueue.size() >= SHARD_SYNC_CAPACITY || size > SHARD_SYNC_BYTE_CAPACITY - syncQueuedBytes) {
+          return false;
+        }
+        syncQueue.addLast(new PendingSync(frame, excludeInstanceId));
+        syncQueuedBytes += size;
+        schedule = !draining;
+        if (schedule) {
+          draining = true;
+        }
+      }
+      if (schedule) {
+        scheduleDrain();
+      }
+      return true;
+    }
+
+    private void closeQueue() {
+      synchronized (this) {
+        closed = true;
+        controlQueue.clear();
+        syncQueue.clear();
+        syncQueuedBytes = 0L;
+        notifyAll();
+      }
+    }
+
+    private void scheduleDrain() {
+      Executor executor = fanoutExecutor;
+      if (executor != null) {
+        try {
+          executor.execute(drainTask);
+          return;
+        } catch (RejectedExecutionException e) {
+          // Drain inline so queued frames are not stranded with draining == true.
+        }
+      }
+      drainLoop(false);
+    }
+
+    private void drain() {
+      drainLoop(true);
+    }
+
+    private void drainLoop(boolean yieldToExecutor) {
+      for (;;) {
+        boolean completedNormally = false;
+        boolean reschedule = false;
+        try {
+          int rounds = 0;
+          while (!yieldToExecutor || rounds < SHARD_BATCHES_PER_TURN) {
+            if (drainOneBatch() == 0) {
+              break;
+            }
+            rounds++;
+          }
+          completedNormally = true;
+        } finally {
+          synchronized (this) {
+            if (completedNormally && !closed && (!controlQueue.isEmpty() || !syncQueue.isEmpty())) {
+              reschedule = true;
+            } else {
+              draining = false;
+              notifyAll();
+            }
+          }
+        }
+        if (!reschedule) {
+          return;
+        }
+        if (yieldToExecutor) {
+          scheduleDrain();
+          return;
+        }
+      }
+    }
+
+    private int drainOneBatch() {
+      int count = 0;
+      boolean sync = false;
+      boolean sameExclude = true;
+      PendingFrame directControl = null;
+      synchronized (this) {
+        if (closed) {
+          return 0;
+        }
+        PendingFrame head = controlQueue.peekFirst();
+        if (head != null) {
+          if (head.target() != null || head.excludeInstanceId() != null) {
+            controlQueue.removeFirst();
+            directControl = head;
+          } else {
+            long batchBytes = 2L;
+            while (count < FANOUT_BATCH_FRAMES) {
+              PendingFrame next = controlQueue.peekFirst();
+              if (next == null || next.target() != null || next.excludeInstanceId() != null) {
+                break;
+              }
+              WireFrame frame = next.frame();
+              if (count > 0 && frame.tag() == WireFrame.TAG_BATCH) {
+                break;
+              }
+              int size = frame.size();
+              long cost = ByteWriter.varIntSize(size) + (long) size;
+              if (count > 0 && batchBytes + cost > maxBatchBytes) {
+                break;
+              }
+              controlQueue.removeFirst();
+              batchBuffer[count++] = frame;
+              batchBytes += cost;
+              if (frame.tag() == WireFrame.TAG_BATCH) {
+                break;
+              }
+            }
+          }
+        } else {
+          PendingSync firstSync = syncQueue.peekFirst();
+          if (firstSync == null) {
+            return 0;
+          }
+          sync = true;
+          long batchBytes = 2L;
+          String firstExclude = firstSync.excludeInstanceId();
+          while (count < FANOUT_BATCH_FRAMES) {
+            PendingSync next = syncQueue.peekFirst();
+            if (next == null) {
+              break;
+            }
+            WireFrame frame = next.frame();
+            if (count > 0 && frame.tag() == WireFrame.TAG_BATCH) {
+              break;
+            }
+            int size = frame.size();
+            long cost = ByteWriter.varIntSize(size) + (long) size;
+            if (count > 0 && batchBytes + cost > maxBatchBytes) {
+              break;
+            }
+            syncQueue.removeFirst();
+            syncQueuedBytes -= size;
+            batchBuffer[count] = frame;
+            excludeBuffer[count] = next.excludeInstanceId();
+            if (count > 0 && sameExclude && !Objects.equals(firstExclude, next.excludeInstanceId())) {
+              sameExclude = false;
+            }
+            count++;
+            batchBytes += cost;
+            if (frame.tag() == WireFrame.TAG_BATCH) {
+              break;
+            }
+          }
+        }
+      }
+
+      if (directControl != null) {
+        deliverDirectControl(directControl);
+        return 1;
+      }
+      Session[] members = sessions;
+      try {
+        if (members.length == 0) {
+          return 1;
+        }
+        if (!sync) {
+          deliverControlBatch(members, count);
+        } else {
+          deliverSyncBatch(members, count, sameExclude);
+        }
+      } finally {
+        Arrays.fill(batchBuffer, 0, count, null);
+        if (sync) {
+          Arrays.fill(excludeBuffer, 0, count, null);
+        }
+      }
+      return 1;
+    }
+
+    private void deliverDirectControl(PendingFrame item) {
+      Session target = item.target();
+      if (target != null) {
+        if (!target.offer(item.frame(), false)) {
+          dropped.incrementAndGet();
+        }
+        return;
+      }
+      String exclude = item.excludeInstanceId();
+      WireFrame frame = item.frame();
+      int missed = 0;
+      for (Session member : sessions) {
+        if (exclude != null && exclude.equals(member.instanceId())) {
+          continue;
+        }
+        if (!member.offer(frame, false)) {
+          missed++;
+        }
+      }
+      if (missed > 0) {
+        dropped.addAndGet(missed);
+      }
+    }
+
+    private void deliverControlBatch(Session[] members, int count) {
+      WireFrame out = count == 1 ? batchBuffer[0] : WireCodec.encodeFrameBatch(batchBuffer, count);
+      int missed = 0;
+      for (Session member : members) {
+        if (!member.offer(out, false)) {
+          missed += count;
+        }
+      }
+      if (missed > 0) {
+        dropped.addAndGet(missed);
+      }
+    }
+
+    private void deliverSyncBatch(Session[] members, int count, boolean sameExclude) {
+      if (count == 1) {
+        offerSync(members, batchBuffer[0], excludeBuffer[0], 1);
+        return;
+      }
+      if (sameExclude) {
+        offerSync(members, WireCodec.encodeFrameBatch(batchBuffer, count), excludeBuffer[0], count);
+        return;
+      }
+      if (members.length > EXACT_EXCLUDE_THRESHOLD) {
+        // App decodeSync filters self-origin echoes, so large shards avoid per-frame fan-out.
+        offerSync(members, WireCodec.encodeFrameBatch(batchBuffer, count), null, count);
+        return;
+      }
+      int missed = 0;
+      for (int i = 0; i < count; i++) {
+        WireFrame frame = batchBuffer[i];
+        String exclude = excludeBuffer[i];
+        for (Session member : members) {
+          if (exclude != null && exclude.equals(member.instanceId())) {
+            continue;
+          }
+          if (!member.offer(frame, true)) {
+            missed++;
+          }
+        }
+      }
+      if (missed > 0) {
+        dropped.addAndGet(missed);
+      }
+    }
+
+    private void offerSync(Session[] members, WireFrame frame, @Nullable String exclude, int weight) {
+      int missed = 0;
+      for (Session member : members) {
+        if (exclude != null && exclude.equals(member.instanceId())) {
+          continue;
+        }
+        if (!member.offer(frame, true)) {
+          missed += weight;
+        }
+      }
+      if (missed > 0) {
+        dropped.addAndGet(missed);
+      }
+    }
   }
 
   /**
@@ -356,6 +934,19 @@ public final class SessionRegistry {
      * @return {@code true} when the frame was written or queued, {@code false} when it was dropped
      */
     boolean offer(WireFrame frame) {
+      return offer(frame, frame.tag() == WireFrame.TAG_SYNC);
+    }
+
+    /**
+     * Appends one frame to the control or sync queue and, when the session was idle and ready,
+     * writes it on the caller's thread. Passing {@code sync} explicitly lets a bundled
+     * {@link WireFrame#TAG_BATCH} of sync frames stay inside the sync queue and byte budget.
+     *
+     * @param frame the frame to deliver
+     * @param sync  {@code true} to route into the byte-bounded sync queue
+     * @return {@code true} when the frame was written or queued, {@code false} when it was dropped
+     */
+    boolean offer(WireFrame frame, boolean sync) {
       boolean idle;
       synchronized (this) {
         if (closed) {
@@ -364,7 +955,7 @@ public final class SessionRegistry {
         boolean ready = observer.isReady();
         idle = ready && !draining && !hasPendingLocked();
         if (!idle) {
-          if (!enqueueLocked(frame)) {
+          if (!enqueueLocked(frame, sync)) {
             return false;
           }
           if (draining || !ready) {
@@ -436,10 +1027,7 @@ public final class SessionRegistry {
           finishClose();
           return;
         }
-        if (next == null) {
-          return;
-        }
-        if (!write(next)) {
+        if (!write(Objects.requireNonNull(next))) {
           closeAndReleaseToken();
           return;
         }
@@ -524,8 +1112,9 @@ public final class SessionRegistry {
       }
     }
 
-    private boolean enqueueLocked(WireFrame frame) {
-      if (frame.tag() != WireFrame.TAG_SYNC) {
+    @GuardedBy("this")
+    private boolean enqueueLocked(WireFrame frame, boolean sync) {
+      if (!sync) {
         if (controlPending.size() >= capacity) {
           return false;
         }
@@ -541,6 +1130,7 @@ public final class SessionRegistry {
       return true;
     }
 
+    @GuardedBy("this")
     private @Nullable WireFrame pollLocked() {
       WireFrame next = controlPending.pollFirst();
       if (next == null) {
@@ -552,11 +1142,24 @@ public final class SessionRegistry {
       return next;
     }
 
+    @GuardedBy("this")
     private boolean hasPendingLocked() {
       return !controlPending.isEmpty() || !syncPending.isEmpty();
     }
 
+    /** Claims terminal completion without invoking {@code onCompleted}, if not already claimed. */
+    @GuardedBy("this")
+    private boolean suppressCloseLocked() {
+      if (finished) {
+        return false;
+      }
+      closeLocked();
+      finished = true;
+      return true;
+    }
+
     /** Claims the right to run {@link #finishClose()} exactly once. */
+    @GuardedBy("this")
     private boolean claimFinishLocked() {
       if (finished) {
         return false;
@@ -565,6 +1168,7 @@ public final class SessionRegistry {
       return true;
     }
 
+    @GuardedBy("this")
     private boolean closeLocked() {
       if (closed) {
         return false;

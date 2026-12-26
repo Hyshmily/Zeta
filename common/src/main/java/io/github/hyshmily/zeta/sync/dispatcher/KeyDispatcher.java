@@ -15,15 +15,19 @@
  */
 package io.github.hyshmily.zeta.sync.dispatcher;
 
-import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
+import io.github.hyshmily.zeta.ZetaErrorListener;
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.executor.TaskErrors;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.random.RandomGenerator;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -59,12 +63,14 @@ public class KeyDispatcher<T> implements AutoCloseable {
   /** Striped pending-weight counter for the soft global memory budget. */
   private final LongAdder globalPendingUnits = new LongAdder();
 
+  private final @Nullable ZetaErrorListener errorListener;
   private final ScheduledExecutorService executor;
   private final Consumer<List<T>> consumer;
   private final long maxGlobalPendingUnits;
   private final int maxTasksPerCycle;
   private final int maxQueuePerKey;
   private final long jitterMs;
+  private final Supplier<RandomGenerator> randomSource;
   private final String name;
 
   private volatile boolean closed;
@@ -94,7 +100,9 @@ public class KeyDispatcher<T> implements AutoCloseable {
       DEFAULT_MAX_QUEUE_PER_KEY,
       DEFAULT_MAX_TASKS_PER_CYCLE,
       maxGlobalPendingUnits,
-      jitterMs
+      jitterMs,
+      ThreadLocalRandom::current,
+      null
     );
   }
 
@@ -120,9 +128,88 @@ public class KeyDispatcher<T> implements AutoCloseable {
     long maxGlobalPendingUnits,
     long jitterMs
   ) {
+    this(
+      executor,
+      name,
+      consumer,
+      maxQueuePerKey,
+      maxTasksPerCycle,
+      maxGlobalPendingUnits,
+      jitterMs,
+      ThreadLocalRandom::current,
+      null
+    );
+  }
+
+  /**
+   * Creates a dispatcher with explicit limits and an injectable random source for start jitter.
+   */
+  public KeyDispatcher(
+    ScheduledExecutorService executor,
+    String name,
+    Consumer<List<T>> consumer,
+    int maxQueuePerKey,
+    int maxTasksPerCycle,
+    long maxGlobalPendingUnits,
+    long jitterMs,
+    Supplier<RandomGenerator> randomSource
+  ) {
+    this(
+      executor,
+      name,
+      consumer,
+      maxQueuePerKey,
+      maxTasksPerCycle,
+      maxGlobalPendingUnits,
+      jitterMs,
+      randomSource,
+      null
+    );
+  }
+
+  /**
+   * Creates a dispatcher with explicit limits and an optional {@link ZetaErrorListener}.
+   */
+  public KeyDispatcher(
+    ScheduledExecutorService executor,
+    String name,
+    Consumer<List<T>> consumer,
+    long maxGlobalPendingUnits,
+    long jitterMs,
+    @Nullable ZetaErrorListener errorListener
+  ) {
+    this(
+      executor,
+      name,
+      consumer,
+      DEFAULT_MAX_QUEUE_PER_KEY,
+      DEFAULT_MAX_TASKS_PER_CYCLE,
+      maxGlobalPendingUnits,
+      jitterMs,
+      ThreadLocalRandom::current,
+      errorListener
+    );
+  }
+
+  /**
+   * Creates a dispatcher with explicit limits and an optional {@link ZetaErrorListener}.
+   */
+  private KeyDispatcher(
+    ScheduledExecutorService executor,
+    String name,
+    Consumer<List<T>> consumer,
+    int maxQueuePerKey,
+    int maxTasksPerCycle,
+    long maxGlobalPendingUnits,
+    long jitterMs,
+    Supplier<RandomGenerator> randomSource,
+    @Nullable ZetaErrorListener errorListener
+  ) {
     this.name = name;
     this.executor = executor;
     this.consumer = consumer;
+    this.randomSource = Objects.requireNonNull(randomSource, "randomSource");
+    this.errorListener = errorListener;
     if (maxQueuePerKey < 1) {
       throw new IllegalArgumentException("maxQueuePerKey must be >= 1, got " + maxQueuePerKey);
     }
@@ -204,6 +291,25 @@ public class KeyDispatcher<T> implements AutoCloseable {
    */
   public void forEachActiveKey(Consumer<Object> action) {
     queues.keySet().forEach(action);
+  }
+
+  /** Returns whether {@link #close()} has been called. */
+  boolean isClosed() {
+    return closed;
+  }
+
+  /** Returns the number of pending tasks across all active keys (including pre-granted first tasks). */
+  int queueCount() {
+    int total = 0;
+    for (KeyWorker worker : queues.values()) {
+      total += worker.pendingCount();
+    }
+    return total;
+  }
+
+  /** Returns the current global pending-weight total. */
+  long globalPendingUnits() {
+    return globalPendingUnits.sum();
   }
 
   /**
@@ -314,7 +420,7 @@ public class KeyDispatcher<T> implements AutoCloseable {
       return false;
     }
     if (jitter && jitterMs > 0L) {
-      long delayMs = ThreadLocalRandom.current().nextLong(jitterMs);
+      long delayMs = randomSource.get().nextLong(jitterMs);
       if (delayMs > 0L) {
         try {
           ScheduledFuture<?> future = executor.schedule(worker, delayMs, TimeUnit.MILLISECONDS);
@@ -357,7 +463,7 @@ public class KeyDispatcher<T> implements AutoCloseable {
 
   /**
    * Executes one pre-granted batch for {@code worker}, handles failures via
-   * {@link ZetaExceptionHandler}, releases batch weight, and atomically either schedules the next
+   * {@link ZetaErrorListener}, releases batch weight, and atomically either schedules the next
    * cycle or retires the worker.
    *
    * <p>The first cycle runs only for the thread that wins {@link KeyWorker#claimFirst()}: a
@@ -399,7 +505,7 @@ public class KeyDispatcher<T> implements AutoCloseable {
       consumer.accept(tasks);
     } catch (Throwable t) {
       restoreInterrupt(t);
-      ZetaExceptionHandler.handleException("[" + name + "] Batch execution failed for key " + worker.key, t);
+      TaskErrors.report(errorListener, "[" + name + "] Batch execution failed for key " + worker.key, t);
       if (t instanceof Error error) {
         retire(worker);
         throw error;

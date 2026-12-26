@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.protocol;
 
+import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
 import io.grpc.Context;
@@ -51,11 +52,11 @@ import java.util.Objects;
 public final class TransportMethods {
 
   /**
-   * Fully-qualified gRPC service name. The {@code v7} segment isolates callers using the metadata
-   * handshake on both streams from peers on older contracts with {@code UNIMPLEMENTED}; both ends
-   * of a deployment must carry the same service name.
+   * Fully-qualified gRPC service name. The {@code v8} segment isolates callers using frame and
+   * refresh batching plus the metadata handshake on both streams from peers on older contracts with
+   * {@code UNIMPLEMENTED}; both ends of a deployment must carry the same service name.
    */
-  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v7.Transport";
+  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v8.Transport";
 
   /** UTF-8 transport for the handshake metadata: a binary header carries the string as raw bytes. */
   private static final Metadata.BinaryMarshaller<String> UTF8 = new Metadata.BinaryMarshaller<>() {
@@ -69,6 +70,12 @@ public final class TransportMethods {
       return new String(serialized, StandardCharsets.UTF_8);
     }
   };
+
+  /** Optional shared bearer token header sent when {@code zeta.transport.auth-tokens} is configured. */
+  public static final Metadata.Key<String> AUTH_TOKEN = Metadata.Key.of(
+    TransportProperties.AUTH_HEADER,
+    Metadata.ASCII_STRING_MARSHALLER
+  );
 
   /** The sender's {@code zeta.app-name}, as call metadata. */
   public static final Metadata.Key<String> APP_NAME = Metadata.Key.of("x-zeta-app-name-bin", UTF8);

@@ -16,20 +16,28 @@
 package io.github.hyshmily.zeta.endpoint;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
+import io.github.hyshmily.zeta.EntryView;
 import io.github.hyshmily.zeta.cache.AccessCounter;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
+import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
+import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.heat.HeatDirectory;
+import io.github.hyshmily.zeta.heat.HeatLease;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
+import io.github.hyshmily.zeta.policy.KeyPolicyView;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
-import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
+import io.github.hyshmily.zeta.scheduler.KeepWarm;
+import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
+import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.util.clock.StampClock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -41,256 +49,221 @@ import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
 
 /**
- * Actuator {@code /actuator/hotkey} endpoint that exposes runtime diagnostics.
- *
- * <p>The response includes the local TopK ranking, L1 cache size, SingleFlight
- * in-flight size, reporter queue state, refresh-pool availability, version-clock skew,
- * identity, and cluster-health/isolation counters. Each section is produced only
- * when the corresponding service is available in the current deployment mode.
- *
- * <p>Runs on the management plane (port and exposure configured via {@code management.*}; access
- * control configured via Spring Security), unlike a plain MVC controller.
- *
- * <p><b>Key names.</b> Business keys are returned verbatim by default. Set
- * {@code zeta.monitor.redact-keys=true} to render them through {@link KeyRedactor} as process-local
- * tokens instead — for a management plane that must not carry the keys themselves. Access control
- * via Spring Security ({@code SecurityFilterChain} with {@code EndpointRequest.to("hotkey")}) or a
- * separate management port ({@code management.server.port}) still governs the topology and traffic
- * figures.
+ * Unified Actuator {@code /actuator/zeta} endpoint providing runtime summary and per-key
+ * diagnostics without ever exposing cached values.
  */
 @Internal
 @Builder
-@Endpoint(id = "hotkey")
+@Endpoint(id = "zeta")
 public class ZetaEndpoint {
 
-  private static final int DEFAULT_LIMIT = 100;
+  private static final int DEFAULT_TOP_KEYS = 100;
 
-  private static final int MAX_TOP_K_LIMIT = 1_000;
-
-  /** App-side TopK detector (HeavyKeeper) for local hot-key frequency tracking. */
-  @Nullable
-  private final TopK hotKeyDetector;
-
-  /** Node-local data-version stamp clock (skew observability). */
-  @Nullable
-  private final StampClock stampClock;
-
-  /** Cluster health view (may be {@code null} in Worker-only mode). */
-  @Nullable
-  private final HealthView healthView;
-
-  /** This context's deployment identity. */
-  private final NodeIdentity identity;
-
-  /** SingleFlight deduplication guard for concurrent source loads. */
-  @Nullable
-  private final SingleFlight singleFlight;
-
-  /**
-   * Shared read-path access counter (design decisions: access counting); {@code null} when absent.
-   * Its pending-key figure is reported as {@code reportPendingKeys}; without it the reporter's
-   * own count is the fallback.
-   */
-  @Nullable
-  private final AccessCounter accessCounter;
-
-  /** App-to-Worker report router and publisher. */
-  @Nullable
-  private final KeyReporter hotKeyReporter;
-
-  /**
-   * Decision-plane listener supplying appName-isolation counters for the "worker" section;
-   * {@code null} when Worker mode is off.
-   */
-  @Nullable
-  private final WorkerListener workerListener;
-
-  /**
-   * Sync-plane listener supplying appName-isolation counters for the "sync" section;
-   * {@code null} when the sync plane is absent.
-   */
-  @Nullable
-  private final CacheSyncListener syncListener;
-
-  /** Background soft-expire refresh executor (limiter observability). */
-  @Nullable
-  private final BackgroundRefresher backgroundRefresher;
-
-  /** L1 Caffeine cache instance. */
-  @Nullable
-  private final Cache<String, CacheEntry> caffeineCache;
-
-  /** Renders business keys for this response under the configured exposure policy. */
   @Builder.Default
-  private final KeyRedactor keyRedactor = KeyRedactor.of(true);
+  private final String appName = "default";
+
+  private final NodeIdentity identity;
+  private final @Nullable KeepWarm keepWarm;
+  private final @Nullable TtlPolicy ttlPolicy;
+  private final @Nullable TopK hotKeyDetector;
+  private final @Nullable HealthView healthView;
+  private final @Nullable ConsistentHashRing ring;
+  private final @Nullable SyncReceiver syncReceiver;
+  private final @Nullable AccessCounter accessCounter;
+  private final @Nullable KeyPolicyStore policyStore;
+  private final @Nullable KeyReporter hotKeyReporter;
+  private final @Nullable HeatDirectory heatDirectory;
+  private final @Nullable WorkerListener workerListener;
+  private final @Nullable Cache<String, CacheEntry> caffeineCache;
+  private final @Nullable CircuitBreakerRegistry circuitBreakers;
+
+  @Builder.Default
+  private final KeyRedactor keyRedactor = KeyRedactor.of(false);
 
   /**
-   * Collect all diagnostic metrics into a three-section response map:
-   * <ul>
-   *   <li><b>local</b> — app-side detection, cache, reporting, refresh-pool availability, version
-   *   <li><b>worker</b> — worker-side health and foreign-app isolation
-   *   <li><b>sync</b> — appName-isolation counters, node-id collisions
-   * </ul>
+   * Returns summary diagnostics when {@code key} is omitted, or per-key diagnostics when supplied.
    *
-   * @param limit maximum TopK entries per section; {@code null} (absent query
-   *              parameter) means the default of 100, values above 1000 are capped
-   * @return a {@link LinkedHashMap} with identity fields and sectioned metrics
-   * @throws InvalidEndpointRequestException when {@code limit} is below 1
+   * @throws InvalidEndpointRequestException when {@code key} is present but blank
    */
   @ReadOperation
-  public Map<String, Object> hotKeyInfo(@org.springframework.lang.Nullable Integer limit) {
-    if (limit != null && limit < 1) {
-      throw new InvalidEndpointRequestException(
-        "limit must be >= 1",
-        "The 'limit' parameter must be a positive integer"
-      );
+  public Map<String, Object> info(@org.springframework.lang.Nullable String key) {
+    if (key != null) {
+      if (key.isBlank()) {
+        throw new InvalidEndpointRequestException(
+          "key must not be blank",
+          "The 'key' parameter must be non-blank when provided"
+        );
+      }
+      return keyInfo(key);
     }
-    int topLimit = limit == null ? DEFAULT_LIMIT : Math.min(limit, MAX_TOP_K_LIMIT);
+    return summary();
+  }
+
+  private Map<String, Object> summary() {
     Map<String, Object> info = new LinkedHashMap<>();
-
+    info.put("appName", appName);
     info.put("instanceId", identity.instanceId());
-    // The node id can change at runtime (collision self-heal), so the endpoint reports the current
-    // one instead of whatever the configuration resolved at startup.
     info.put("nodeId", identity.nodeId());
-    info.put("jvmId", NodeIdentity.getJvmId());
-
-    putIfNotEmpty(info, "local", buildLocalSection(topLimit));
-    putIfNotEmpty(info, "worker", buildWorkerSection());
-    putIfNotEmpty(info, "sync", buildSyncSection());
+    info.put("local", buildLocal());
+    info.put("report", buildReport());
+    info.put("cluster", buildCluster());
     return info;
   }
 
-  /** Adds a section only when the current deployment produced at least one field for it. */
-  private static void putIfNotEmpty(Map<String, Object> info, String name, Map<String, Object> section) {
-    if (!section.isEmpty()) {
-      info.put(name, section);
-    }
-  }
-
-  /**
-   * Append a listener's foreign-application isolation counters (design decisions: sync messages) to its section.
-   *
-   * @param section        the endpoint section to append to
-   * @param drops          cumulative messages dropped for a foreign application name
-   * @param lastForeignApp the most recently seen foreign app name, or {@code null}
-   */
-  private static void putForeignAppStats(Map<String, Object> section, long drops, @Nullable String lastForeignApp) {
-    section.put("foreignAppDrops", drops);
-    if (lastForeignApp != null) {
-      section.put("lastForeignApp", lastForeignApp);
-    }
-  }
-
-  /**
-   * Build the "local" section. The bar for a field is the facade's: it must answer one
-   * question an operator can act on. Configuration echoes (TTL values, queue capacities,
-   * sketch parameters), derived values ({@code capacity - size}) and internals (the expelled
-   * queue's contents, the send-dedup window) fail that bar — they are reconstructible from
-   * configuration and the reported values, or already readable elsewhere, and they bury the
-   * handful of numbers that move.
-   *
-   * @param limit maximum TopK entries to include
-   * @return a map of local diagnostic metrics (never {@code null})
-   */
-  private Map<String, Object> buildLocalSection(int limit) {
+  private Map<String, Object> buildLocal() {
     Map<String, Object> local = new LinkedHashMap<>();
-
-    if (hotKeyDetector != null) {
-      // The detector already owns the bounded, sorted snapshot; doing list()
-      // plus a manual subList would sort the whole membership and copy it twice.
-      local.put("topK", toTopKEntries(hotKeyDetector.listTopN(limit)));
-      local.put("totalRequests", hotKeyDetector.total());
-    }
-
     if (caffeineCache != null) {
+      CacheStats stats = caffeineCache.stats();
       local.put("cacheSize", caffeineCache.estimatedSize());
+      local.put("cacheHits", stats.hitCount());
+      local.put("cacheMisses", stats.missCount());
+      local.put("cacheHitRate", stats.hitRate());
     }
-
-    if (singleFlight != null) {
-      local.put("inFlightSize", singleFlight.estimatedInFlightSize());
+    if (hotKeyDetector != null) {
+      local.put("topKSize", hotKeyDetector.estimatedSize());
+      local.put("topKCount", hotKeyDetector.total());
+      local.put("topKeys", toTopKeyEntries(hotKeyDetector.listTopN(DEFAULT_TOP_KEYS)));
     }
-
-    if (hotKeyReporter != null) {
-      // Depth against drops: is the reporter behind (depth rising) or already losing work
-      // (full rising)? The expiry causes stay as their own meters
-      // (zeta.reporter.queue.expired.*); their sum is a derived count this endpoint does not repeat.
-      KeyReporter.DispatcherStats stats = hotKeyReporter.dispatcherStats();
-      if (stats != null) {
-        local.put("reportQueueDepth", stats.depth());
-        local.put("reportQueueFullCount", stats.dropped());
-        local.put("reportPublishFailedCount", stats.publishFailed());
-      }
+    if (policyStore != null) {
+      local.put("policyRules", policyStore.declaredPatternCount());
     }
-
-    if (accessCounter != null) {
-      // Pending keys come from the shared access counter (design decisions: access counting).
-      local.put("reportPendingKeys", accessCounter.pendingKeyCount());
+    if (keepWarm != null) {
+      local.put("keepWarmArmed", keepWarm.armedCount());
     }
-
-    if (backgroundRefresher != null) {
-      local.put("refreshPoolAvailable", backgroundRefresher.availablePermits());
+    if (circuitBreakers != null) {
+      local.put("circuitBreakerOpenShards", circuitBreakers.openShardCount());
     }
-
-    if (stampClock != null) {
-      local.put("versionClockSkewMillis", stampClock.skewMillis());
-    }
-
     return local;
   }
 
-  /**
-   * Build the "sync" section of the actuator response containing appName-isolation
-   * counters and node-id collisions.
-   *
-   * @return a map of sync diagnostic metrics (never {@code null}; empty when the
-   *         sync plane is absent)
-   */
-  private Map<String, Object> buildSyncSection() {
-    if (syncListener == null) {
-      return Map.of();
+  private Map<String, Object> buildReport() {
+    Map<String, Object> report = new LinkedHashMap<>();
+    report.put("enabled", hotKeyReporter != null);
+    if (hotKeyReporter != null) {
+      KeyReporter.DispatcherStats stats = hotKeyReporter.dispatcherStats();
+      if (stats != null) {
+        report.put("queueDepth", stats.depth());
+        report.put("dropped", stats.dropped());
+        report.put("publishFailed", stats.publishFailed());
+      }
     }
-    Map<String, Object> sync = new LinkedHashMap<>();
-    putForeignAppStats(sync, syncListener.foreignAppDrops(), syncListener.lastForeignApp());
-    sync.put("dispatchRejections", syncListener.syncDispatchRejections());
-    sync.put("nodeIdCollisions", syncListener.nodeIdCollisions());
-    return sync;
+    if (accessCounter != null) {
+      report.put("pendingKeys", accessCounter.pendingKeyCount());
+    }
+    return report;
   }
 
-  /**
-   * Build the "worker" section of the actuator response containing worker-side
-   * diagnostics (cluster health, foreign-application isolation).
-   *
-   * @return a map of worker diagnostic metrics (never {@code null})
-   */
-  private Map<String, Object> buildWorkerSection() {
-    Map<String, Object> worker = new LinkedHashMap<>();
-
-    if (healthView != null) {
-      worker.put("health", healthView.isClusterHealthy() ? "healthy" : "unhealthy");
-      // Heartbeat freshness in elapsed-monotonic form (the raw timestamp is a
-      // monotonic-clock value, meaningless outside this process); -1 = no
-      // heartbeat ever received. Gives the HealthView#getLastAnyHeartbeatTime
-      // signal an observation surface for debugging Reporter routing dropouts.
-      long last = healthView.getLastAnyHeartbeatTime();
-      worker.put("msSinceLastAnyHeartbeat", last == 0 ? -1 : TimeSource.monotonicMillis() - last);
+  private Map<String, Object> buildCluster() {
+    Map<String, Object> cluster = new LinkedHashMap<>();
+    HealthView hv = healthView;
+    if (hv != null) {
+      cluster.put("health", hv.isClusterHealthy() ? "healthy" : "unhealthy");
+      cluster.put("aliveWorkers", hv.aliveWorkerCount());
+      long last = hv.getLastAnyHeartbeatTime();
+      cluster.put("msSinceLastAnyHeartbeat", last == 0L ? -1L : TimeSource.monotonicMillis() - last);
     }
-
+    ConsistentHashRing activeRing = reconciledRing();
+    if (activeRing != null) {
+      cluster.put("ringNodes", activeRing.getNodes().stream().sorted().toList());
+    }
+    if (heatDirectory != null) {
+      cluster.put("leases", heatDirectory.leaseCount());
+    }
+    long foreignDrops = 0L;
+    if (syncReceiver != null) {
+      foreignDrops += syncReceiver.foreignAppDrops();
+    }
     if (workerListener != null) {
-      putForeignAppStats(worker, workerListener.foreignAppDrops(), workerListener.lastForeignApp());
-      worker.put("coolDispatchRejections", workerListener.coolDispatchRejections());
+      foreignDrops += workerListener.foreignAppDrops();
+      cluster.put("coolDispatchRejections", workerListener.coolDispatchRejections());
     }
-
-    return worker;
+    cluster.put("foreignAppDrops", foreignDrops);
+    return cluster;
   }
 
-  /**
-   * Convert a list of TopK {@link Item} records into a list of key-count maps
-   * suitable for JSON serialisation in the actuator response.
-   *
-   * @param items the TopK items to convert
-   * @return a list of maps, each containing {@code "key"} and {@code "count"}
-   */
-  private List<Map<String, Object>> toTopKEntries(List<Item> items) {
+  private Map<String, Object> keyInfo(String key) {
+    Map<String, Object> result = new LinkedHashMap<>();
+    result.put("key", keyRedactor.redact(key));
+    long now = TimeSource.monotonicMillis();
+    CacheEntry entry = caffeineCache == null ? null : caffeineCache.policy().getIfPresentQuietly(key);
+    EntryView view =
+      entry == null
+        ? null
+        : (ttlPolicy != null
+            ? ttlPolicy.view(entry, now)
+            : new EntryView(
+                entry.value(),
+                entry.dataVersion(),
+                entry.getSoftExpireAtMs(),
+                entry.getHardExpireAtMs(),
+                entry.getSoftExpireAtMs() != Long.MAX_VALUE && entry.getSoftExpireAtMs() <= now,
+                entry.getHardExpireAtMs() != Long.MAX_VALUE && now >= entry.getHardExpireAtMs()
+              ));
+    boolean resident = EntryView.isLive(view);
+    result.put("resident", resident);
+    result.put("fresh", view != null && view.isFresh());
+    result.put("stale", view != null && view.isStale());
+    result.put("remainingHardMs", view == null ? null : millisOrNull(view.remainingHard()));
+    result.put("remainingSoftMs", view == null ? null : millisOrNull(view.remainingSoft()));
+    result.put("dataVersion", view == null ? null : view.dataVersion());
+    result.put("localHot", hotKeyDetector != null && hotKeyDetector.contains(key));
+    HeatLease lease = heatDirectory == null ? null : heatDirectory.leaseOf(key);
+    result.put("clusterHot", lease != null);
+    result.put("clusterLease", formatLease(lease));
+    result.put("keepWarmArmed", keepWarm != null && keepWarm.isArmed(key));
+    result.put("policy", formatPolicy(key));
+    result.put("ringOwner", locateOwner(key));
+    return result;
+  }
+
+  private @Nullable Map<String, Object> formatLease(@Nullable HeatLease lease) {
+    if (lease == null) {
+      return null;
+    }
+    Map<String, Object> info = new LinkedHashMap<>();
+    info.put("nodeId", lease.stamp().nodeId());
+    info.put("epoch", lease.stamp().epoch());
+    info.put("version", lease.stamp().version());
+    return info;
+  }
+
+  private @Nullable Map<String, Object> formatPolicy(String key) {
+    if (policyStore == null) {
+      return null;
+    }
+    KeyPolicyView view = policyStore.view(key);
+    Map<String, Object> info = new LinkedHashMap<>();
+    info.put("matchedPattern", view.matchedPattern());
+    info.put("prewarm", view.prewarm().name());
+    info.put("keepWarm", view.keepWarm().name());
+    info.put("hasLoader", view.hasLoader());
+    return info;
+  }
+
+  private @Nullable String locateOwner(String key) {
+    ConsistentHashRing activeRing = reconciledRing();
+    if (activeRing == null) {
+      return null;
+    }
+    return healthView != null ? activeRing.locateNode(key, healthView) : activeRing.locateNode(key);
+  }
+
+  private @Nullable ConsistentHashRing reconciledRing() {
+    ConsistentHashRing activeRing = ring;
+    if (activeRing == null) {
+      return null;
+    }
+    if (healthView != null) {
+      activeRing.rebuildIfPossible(healthView);
+    }
+    return activeRing;
+  }
+
+  private static @Nullable Long millisOrNull(@Nullable Duration duration) {
+    return duration == null ? null : duration.toMillis();
+  }
+
+  private List<Map<String, Object>> toTopKeyEntries(List<Item> items) {
     List<Map<String, Object>> entries = new ArrayList<>(items.size());
     for (Item item : items) {
       Map<String, Object> entry = new LinkedHashMap<>(4);

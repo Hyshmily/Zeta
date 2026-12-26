@@ -54,6 +54,12 @@ public record TransportTuning(
   private static final long PERMIT_DENOMINATOR = 4L;
 
   /**
+   * Ceiling on the Worker's keep-alive permit interval so a peer running the minimum 10 s
+   * keep-alive is never rejected with {@code GOAWAY too_many_pings} during rolling upgrades.
+   */
+  private static final long MAX_PERMIT_KEEP_ALIVE_MS = 7_500L;
+
+  /**
    * Validates the record's invariants for direct constructions, mirroring the property bounds so a
    * hand-built tuning cannot configure a server grpc-netty clamps differently from what it says.
    *
@@ -98,16 +104,17 @@ public record TransportTuning(
    * @return the resolved tuning
    */
   public static TransportTuning of(TransportProperties properties) {
-    long keepAlive = properties.getKeepAliveTime().toMillis();
+    long keepAlive = properties.keepAliveTimeMillis();
+    long derivedPermit = Math.max(0L, keepAlive - Math.max(1L, keepAlive / PERMIT_DENOMINATOR));
     return new TransportTuning(
-      properties.getMaxInboundMessageBytes(),
-      properties.getOutboundQueue(),
-      properties.getOutboundQueueBytes(),
-      properties.getFlowControlWindow(),
+      properties.maxFrameBytes(),
+      TransportProperties.DEFAULT_OUTBOUND_QUEUE,
+      TransportProperties.DEFAULT_OUTBOUND_QUEUE_BYTES,
+      TransportProperties.DEFAULT_FLOW_CONTROL_WINDOW,
       keepAlive,
-      properties.getKeepAliveTimeout().toMillis(),
-      properties.isKeepAliveWithoutCalls(),
-      Math.max(0L, keepAlive - Math.max(1L, keepAlive / PERMIT_DENOMINATOR))
+      properties.keepAliveTimeoutMillis(),
+      true,
+      Math.min(MAX_PERMIT_KEEP_ALIVE_MS, derivedPermit)
     );
   }
 }

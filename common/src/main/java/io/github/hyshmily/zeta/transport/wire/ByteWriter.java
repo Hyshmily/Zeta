@@ -61,6 +61,21 @@ public final class ByteWriter {
   }
 
   /**
+   * Copies raw bytes verbatim into the buffer.
+   *
+   * @param value the bytes to append, never {@code null}
+   */
+  public void writeBytes(byte[] value) {
+    int len = value.length;
+    if (len == 0) {
+      return;
+    }
+    ensure(len);
+    System.arraycopy(value, 0, buffer, position, len);
+    position += len;
+  }
+
+  /**
    * Writes one eight-byte big-endian long.
    *
    * @param value the value
@@ -156,17 +171,21 @@ public final class ByteWriter {
   }
 
   /**
-   * Writes one string with a length bias, copying ASCII straight out of the {@link String} so a
-   * cache key needs no intermediate array.
+   * Writes one string with a length bias, copying ASCII straight out of the {@link String} when the
+   * biased length fits in a one- or two-byte varint so cache keys avoid intermediate arrays.
    *
    * @param value      the text
    * @param lengthBias {@code 0} for a plain string, {@code 1} for the nullable encoding
    */
   private void writeStringBytes(String value, int lengthBias) {
     int length = value.length();
-    if (length + lengthBias < 0x80) {
-      ensure(1 + length);
-      int lenPos = position++;
+    if (length < 0x4000 - lengthBias) {
+      int biased = length + lengthBias;
+      boolean oneByteLen = biased < 0x80;
+      int lenBytes = oneByteLen ? 1 : 2;
+      ensure(lenBytes + length);
+      int lenPos = position;
+      position += lenBytes;
       for (int i = 0; i < length; i++) {
         char c = value.charAt(i);
         if (c >= 0x80) {
@@ -176,7 +195,12 @@ public final class ByteWriter {
         }
         buffer[position++] = (byte) c;
       }
-      buffer[lenPos] = (byte) (length + lengthBias);
+      if (oneByteLen) {
+        buffer[lenPos] = (byte) biased;
+      } else {
+        buffer[lenPos] = (byte) ((biased & 0x7F) | 0x80);
+        buffer[lenPos + 1] = (byte) (biased >>> 7);
+      }
       return;
     }
     writeUtf8(value, lengthBias);

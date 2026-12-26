@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.transport.grpc.app;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
-import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -30,7 +29,7 @@ import java.util.function.Supplier;
  * already reaches every peer. Crossing all {@code W} Workers delivered the same message {@code W}
  * times to every App and multiplied parsing and dispatch work by {@code W}; only a partial topology
  * (a peer connected to a Worker this instance cannot reach) needs more than one target, which is why
- * {@code zeta.transport.sync-targets} can be raised above one.
+ * the {@code targets} constructor parameter can be raised above one.
  *
  * <p>Partial delivery is success: a peer that missed the message converges through its hard TTL, and
  * the receiver's per-key version guard makes a duplicate delivery harmless.
@@ -49,7 +48,7 @@ public final class GrpcSyncSink implements SyncSink {
    * @param targets    how many connections one frame is offered to, at least one
    */
   public GrpcSyncSink(Supplier<GrpcTransport[]> transports, int targets) {
-    this.transports = Objects.requireNonNull(transports, "transports must not be null");
+    this.transports = transports;
     this.targets = Math.max(1, targets);
   }
 

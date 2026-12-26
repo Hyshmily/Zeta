@@ -58,6 +58,14 @@ public interface HealthView {
   Set<String> getAliveWorkerIds();
 
   /**
+   * Returns the number of Workers currently considered alive without materializing a set when the
+   * implementation can count its records directly.
+   */
+  default int aliveWorkerCount() {
+    return getAliveWorkerIds().size();
+  }
+
+  /**
    * Whether the alive set is exactly {@code expected} — the comparison-only form of
    * {@code getAliveWorkerIds().equals(expected)}, for callers that reconcile against a set they
    * already hold and would otherwise allocate a fresh set per probe.
@@ -94,7 +102,7 @@ public interface HealthView {
    *
    * @param workerId the Worker node ID
    * @param now      the monotonic instant to judge against
-   * @return {@code true} if the Worker is alive as of {@code now}
+   * @return {@code true} if the Worker's heartbeat is fresh as of {@code now}
    */
   default boolean isAlive(String workerId, long now) {
     return isAlive(workerId);
@@ -159,8 +167,6 @@ public interface HealthView {
    */
   default long aliveEpochOf(String workerId, long now) {
     long epoch = epochOf(workerId);
-    return epoch != UNKNOWN_EPOCH && isCurrentIncarnation(workerId, epoch, now)
-        ? epoch
-        : UNKNOWN_EPOCH;
+    return epoch != UNKNOWN_EPOCH && isCurrentIncarnation(workerId, epoch, now) ? epoch : UNKNOWN_EPOCH;
   }
 }

@@ -15,6 +15,9 @@
  */
 package io.github.hyshmily.zeta.sync.local;
 
+import io.github.hyshmily.zeta.sync.SyncEvent;
+import io.github.hyshmily.zeta.sync.SyncListener;
+import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,8 +33,8 @@ import org.jspecify.annotations.Nullable;
  * a different key set.
  *
  * <p>{@link Value#covered()} lists every single-key event the winner superseded — REFRESH and
- * INVALIDATE; the framework reports each through {@link SyncHook#onSkipped} with
- * {@link SyncHook.SkipReason#COVERED_BY_NEWER_EVENT}, so every event still receives one terminal
+ * INVALIDATE; the framework reports each through {@link SyncListener#onSkipped} with
+ * {@link SyncListener.SkipReason#SUPERSEDED}, so every event still receives one terminal
  * callback. {@link Value#coveredInvalidate()} is the highest-version INVALIDATE the winner covered:
  * a value fallback that has to evict still hard-removes a cluster-hot entry, because the covered
  * removal already condemned that value, and a winning value event the policy refuses still leaves

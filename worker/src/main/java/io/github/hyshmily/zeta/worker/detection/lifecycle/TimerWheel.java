@@ -214,6 +214,7 @@ final class TimerWheel {
     }
   }
 
+  @GuardedBy("lock")
   private void linkScheduled(HE entry) {
     if (entry.nextCheckAt <= clockMs) {
       // Due already: the owner's next drain evaluates it without waiting for a tick.
@@ -234,6 +235,7 @@ final class TimerWheel {
    * Wakes the owner at most once between two waits. Called under {@link #lock} by every path that
    * makes work available before the current sleep target.
    */
+  @GuardedBy("lock")
   private void wakeIfAsleep() {
     if (wakeAtMs != Long.MIN_VALUE) {
       wakeup.release();
@@ -309,6 +311,7 @@ final class TimerWheel {
    * the next {@link #pollDetached()} reaches both in one traversal. The {@code pending} list is
    * locked; the owner's batch is only ever touched by the advancing thread.
    */
+  @GuardedBy("lock")
   private void splicePending() {
     if (pending.wheelNext == pending) {
       return;
@@ -332,6 +335,7 @@ final class TimerWheel {
    * @param delta         the number of ticks crossed
    * @param previousTicks the tick index the previous advance stopped in
    */
+  @GuardedBy("lock")
   private void cascade(int level, long delta, long previousTicks) {
     HE[] buckets = wheel[level];
     int mask = buckets.length - 1;
@@ -389,6 +393,7 @@ final class TimerWheel {
    * @param timeMs the deadline
    * @return the bucket packed as {@code (level << 6) | slot}; every level has at most 64 slots
    */
+  @GuardedBy("lock")
   private int bucketIndex(long timeMs) {
     long xor = timeMs ^ clockMs;
     for (int level = 0; level < BUCKETS.length - 1; level++) {
@@ -400,6 +405,7 @@ final class TimerWheel {
   }
 
   /** Links a node into the bucket named by {@link #bucketIndex(long)} and marks the slot. */
+  @GuardedBy("lock")
   private void linkBucket(int bucket, HE node) {
     int level = bucket >>> 6;
     int slot = bucket & 63;

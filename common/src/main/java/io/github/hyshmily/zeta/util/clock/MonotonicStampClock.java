@@ -38,7 +38,7 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <h2>Bit layout — the shared stamp layout</h2>
  * <pre>
- *   0 | 41 bits ms since EPOCH | 2 bits datacenter | 8 bits worker | 12 bits sequence
+ *   0 | 41 bits ms since EPOCH | 10 bits nodeId | 12 bits sequence
  * </pre>
  *
  * <ul>
@@ -147,14 +147,28 @@ public class MonotonicStampClock implements StampClock {
     // physicalClock() starts the TimeSource ticker, and the ticker must not
     // be started as a side effect of arguments that are about to be rejected
     // (a constructor that throws must not leak a background daemon).
+    this.nodeBase = nodeBaseOf(nodeId, maxForwardDriftMs);
+    this.epochMillis = physicalClock();
+    this.maxForwardDriftMs = maxForwardDriftMs;
+  }
+
+  /**
+   * Package-private constructor injecting the physical wall-clock supplier without starting
+   * {@link TimeSource}.
+   */
+  MonotonicStampClock(long nodeId, long maxForwardDriftMs, LongSupplier epochMillis) {
+    this.nodeBase = nodeBaseOf(nodeId, maxForwardDriftMs);
+    this.epochMillis = epochMillis;
+    this.maxForwardDriftMs = maxForwardDriftMs;
+  }
+
+  /** Validates constructor bounds and returns the shifted node base. */
+  private static long nodeBaseOf(long nodeId, long maxForwardDriftMs) {
     requireNodeId(nodeId);
     if (maxForwardDriftMs < 0L) {
       throw new IllegalArgumentException("maxForwardDriftMs must be >= 0, got " + maxForwardDriftMs);
     }
-
-    this.nodeBase = nodeId << NODE_SHIFT;
-    this.epochMillis = physicalClock();
-    this.maxForwardDriftMs = maxForwardDriftMs;
+    return nodeId << NODE_SHIFT;
   }
 
   /**

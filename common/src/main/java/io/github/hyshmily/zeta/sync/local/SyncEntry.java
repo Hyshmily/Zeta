@@ -18,21 +18,21 @@ package io.github.hyshmily.zeta.sync.local;
 import io.github.hyshmily.zeta.util.Internal;
 
 /**
- * One key/version pair carried inside a batched sync invalidation frame encoded by
+ * One key/version pair carried inside a batched sync frame encoded by
  * {@link io.github.hyshmily.zeta.transport.wire.WireCodec#encodeSyncBatch}.
  *
- * <p>A batch frame is the only wire shape that is not a {@link SyncEvent}: it carries entries that
- * the decoder expands into per-key {@link SyncType#INVALIDATE} events, so the pair travels on its
+ * <p>A batch frame expands into per-key {@link io.github.hyshmily.zeta.sync.SyncType#INVALIDATE} or
+ * {@link io.github.hyshmily.zeta.sync.SyncType#REFRESH} events on decode, so the pair travels on its
  * own and never reaches a policy or a hook.
  *
- * @param key     the cache key to invalidate
- * @param version the positive invalidation data stamp
+ * @param key     the cache key
+ * @param version the positive data stamp
  */
 @Internal
 public record SyncEntry(String key, long version) {
-  /** Maximum entries accepted in one decoded batch invalidation frame. */
+  /** Maximum entries accepted in one decoded sync batch frame. */
   public static final int MAX_BATCH_ENTRIES = 1000;
 
-  /** Target byte ceiling per emitted batch invalidation frame. */
+  /** Target byte ceiling per emitted sync batch frame. */
   public static final int MAX_BATCH_BYTES = 128 * 1024;
 }

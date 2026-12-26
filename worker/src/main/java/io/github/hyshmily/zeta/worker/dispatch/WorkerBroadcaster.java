@@ -15,7 +15,7 @@
  */
 package io.github.hyshmily.zeta.worker.dispatch;
 
-import io.github.hyshmily.zeta.model.DecisionKind;
+import io.github.hyshmily.zeta.heat.DecisionKind;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -45,7 +45,7 @@ import org.jspecify.annotations.Nullable;
  * suppressed because the last wire state is COOL, since an App may have promoted locally after it. A
  * send failure keeps the last confirmed version and wire type but clears the confirmation and
  * debounce anchor. A record whose last wire state is COOL is retained for twice
- * {@code broadcast.max-decision-age-ms}; a HOT record is retained for as long as it remains the
+ * {@code maxDecisionAgeMs}; a HOT record is retained for as long as it remains the
  * last confirmed wire state, with a size cap as the backstop for a COOL that never reached the
  * funnel (queue saturation).
  *

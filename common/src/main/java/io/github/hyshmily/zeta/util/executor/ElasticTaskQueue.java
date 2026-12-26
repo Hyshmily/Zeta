@@ -20,7 +20,6 @@ import java.util.Objects;
 import java.util.concurrent.LinkedTransferQueue;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
-import org.springframework.util.Assert;
 
 /**
  * A {@link LinkedTransferQueue} whose {@link #offer(Runnable)} method cooperates with
@@ -77,10 +76,11 @@ public class ElasticTaskQueue extends LinkedTransferQueue<Runnable> {
    * @throws IllegalStateException if the queue is already attached to an executor
    */
   public synchronized void attach(ElasticThreadPool executor) {
-    Assert.state(
-      this.executor == null,
-      "ElasticTaskQueue is already attached to " + this.executor + "; queues are single-use"
-    );
+    if (this.executor != null) {
+      throw new IllegalStateException(
+        "ElasticTaskQueue is already attached to " + this.executor + "; queues are single-use"
+      );
+    }
     this.executor = executor;
   }
 

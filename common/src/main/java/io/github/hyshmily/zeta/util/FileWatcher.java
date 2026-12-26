@@ -1,0 +1,347 @@
+/*
+ * Copyright 2026 Hyshmily. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.hyshmily.zeta.util;
+
+import static java.nio.file.StandardWatchEventKinds.ENTRY_CREATE;
+import static java.nio.file.StandardWatchEventKinds.ENTRY_DELETE;
+import static java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY;
+
+import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.ClosedWatchServiceException;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.WatchKey;
+import java.nio.file.WatchService;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Watches a group of files for combined content changes via their logical parent directories.
+ *
+ * <p>Every directory event recomputes a length-delimited SHA-256 fingerprint across all target
+ * files (following symlinks on read) so atomic rename and Kubernetes ConfigMap/Secret {@code ..data}
+ * symlink swaps trigger reloads without pinning to a timestamped directory. Missing or unreadable
+ * files preserve the last delivered fingerprint until every target file exists and is readable.
+ *
+ * <p>Call {@link #start()} to launch the daemon watcher thread; {@link #close()} is idempotent and
+ * safe whether started or not.
+ */
+@Internal
+@Slf4j
+public final class FileWatcher implements AutoCloseable {
+
+  /** Default event coalescing window in milliseconds. */
+  public static final long DEFAULT_DEBOUNCE_MS = 200L;
+
+  /** Default fallback polling interval in milliseconds when no filesystem event arrives. */
+  public static final long DEFAULT_FALLBACK_POLL_MS = 5_000L;
+
+  private static final long CLOSE_JOIN_TIMEOUT_MS = 2_000L;
+
+  private final String name;
+  private final long debounceMs;
+  private final List<Path> files;
+  private final Runnable onChange;
+  private final long fallbackPollMs;
+  private final Set<Path> parentDirs;
+  private final WatchService watchService;
+  private final Map<Path, WatchKey> registeredKeys = new HashMap<>();
+
+  private @Nullable Thread thread;
+  private byte@Nullable [] lastFingerprint;
+
+  private volatile boolean closed;
+
+  /**
+   * Creates a watcher using {@link #DEFAULT_DEBOUNCE_MS} and {@link #DEFAULT_FALLBACK_POLL_MS}.
+   *
+   * @param name     suffix for the daemon thread name ({@code zeta-file-watch-<name>-N})
+   * @param files    non-empty list of files to watch together
+   * @param onChange callback invoked when the combined content fingerprint changes
+   * @throws IOException if the underlying {@link WatchService} cannot be opened
+   */
+  public FileWatcher(String name, List<Path> files, Runnable onChange) throws IOException {
+    this(name, files, onChange, DEFAULT_DEBOUNCE_MS, DEFAULT_FALLBACK_POLL_MS);
+  }
+
+  /**
+   * Creates a watcher with explicit debounce and fallback polling intervals.
+   *
+   * @param name           suffix for the daemon thread name ({@code zeta-file-watch-<name>-N})
+   * @param files          non-empty list of files to watch together
+   * @param onChange       callback invoked when the combined content fingerprint changes
+   * @param debounceMs     coalescing window in milliseconds ({@code >= 0})
+   * @param fallbackPollMs maximum idle wait between fingerprint checks in milliseconds ({@code >= 1})
+   * @throws IOException if the underlying {@link WatchService} cannot be opened
+   */
+  public FileWatcher(String name, List<Path> files, Runnable onChange, long debounceMs, long fallbackPollMs)
+    throws IOException {
+    if (name == null || name.isBlank()) {
+      throw new IllegalArgumentException("name must not be blank");
+    }
+    if (files == null || files.isEmpty()) {
+      throw new IllegalArgumentException("files must not be empty");
+    }
+    if (onChange == null) {
+      throw new IllegalArgumentException("onChange must not be null");
+    }
+    if (debounceMs < 0L) {
+      throw new IllegalArgumentException("debounceMs must be >= 0");
+    }
+    if (fallbackPollMs < 1L) {
+      throw new IllegalArgumentException("fallbackPollMs must be >= 1");
+    }
+
+    LinkedHashSet<Path> normalizedFiles = new LinkedHashSet<>(files.size());
+    LinkedHashSet<Path> parents = new LinkedHashSet<>();
+    for (Path file : files) {
+      if (file == null) {
+        throw new IllegalArgumentException("files must not contain null entries");
+      }
+      Path normalized = file.toAbsolutePath().normalize();
+      normalizedFiles.add(normalized);
+      Path parent = normalized.getParent();
+      if (parent != null) {
+        parents.add(parent);
+      }
+    }
+
+    this.name = name;
+    this.files = List.copyOf(normalizedFiles);
+    this.parentDirs = Set.copyOf(parents);
+    this.onChange = onChange;
+    this.debounceMs = debounceMs;
+    this.fallbackPollMs = fallbackPollMs;
+    this.watchService = FileSystems.getDefault().newWatchService();
+    try {
+      ensureDirectoriesRegistered();
+      this.lastFingerprint = computeFingerprint();
+    } catch (RuntimeException e) {
+      closeWatchServiceQuietly();
+      throw e;
+    }
+  }
+
+  /**
+   * Starts the background daemon thread if it has not been started or closed yet. Idempotent.
+   */
+  public synchronized void start() {
+    if (closed || thread != null) {
+      return;
+    }
+    Thread watcher = new ZetaThreadFactory("zeta-file-watch-" + name).newThread(this::runLoop);
+    this.thread = watcher;
+    watcher.start();
+  }
+
+  /** Stops the watcher thread and closes the {@link WatchService}. Idempotent. */
+  @Override
+  public void close() {
+    Thread watcher;
+    synchronized (this) {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      watcher = thread;
+    }
+    closeWatchServiceQuietly();
+    if (watcher != null && watcher != Thread.currentThread()) {
+      watcher.interrupt();
+      try {
+        watcher.join(CLOSE_JOIN_TIMEOUT_MS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  private void runLoop() {
+    try {
+      while (!closed) {
+        WatchKey key;
+        try {
+          key = watchService.poll(fallbackPollMs, TimeUnit.MILLISECONDS);
+        } catch (ClosedWatchServiceException e) {
+          return;
+        } catch (InterruptedException e) {
+          if (closed) {
+            return;
+          }
+          continue;
+        }
+        if (closed) {
+          return;
+        }
+        if (key != null) {
+          handleKey(key);
+          if (!drainDebounceWindow()) {
+            return;
+          }
+        }
+        ensureDirectoriesRegistered();
+        checkForChanges();
+      }
+    } finally {
+      closeWatchServiceQuietly();
+    }
+  }
+
+  private boolean drainDebounceWindow() {
+    if (debounceMs == 0L) {
+      drainImmediateEvents();
+      return !closed;
+    }
+    long deadline = TimeSource.monotonicMillis() + debounceMs;
+    while (!closed) {
+      long remaining = deadline - TimeSource.monotonicMillis();
+      if (remaining <= 0L) {
+        return true;
+      }
+      WatchKey next;
+      try {
+        next = watchService.poll(remaining, TimeUnit.MILLISECONDS);
+      } catch (ClosedWatchServiceException e) {
+        return false;
+      } catch (InterruptedException e) {
+        if (closed) {
+          return false;
+        }
+        continue;
+      }
+      if (closed) {
+        return false;
+      }
+      if (next == null) {
+        return true;
+      }
+      handleKey(next);
+    }
+    return false;
+  }
+
+  private void drainImmediateEvents() {
+    while (!closed) {
+      WatchKey next;
+      try {
+        next = watchService.poll();
+      } catch (ClosedWatchServiceException e) {
+        return;
+      }
+      if (next == null) {
+        return;
+      }
+      handleKey(next);
+    }
+  }
+
+  private void handleKey(WatchKey key) {
+    key.pollEvents();
+    if (!key.reset()) {
+      registeredKeys.values().removeIf(existing -> existing == key);
+    }
+  }
+
+  private void ensureDirectoriesRegistered() {
+    for (Path dir : parentDirs) {
+      WatchKey existing = registeredKeys.get(dir);
+      if (existing != null && existing.isValid()) {
+        continue;
+      }
+      registeredKeys.remove(dir);
+      if (!Files.isDirectory(dir)) {
+        continue;
+      }
+      try {
+        WatchKey key = dir.register(watchService, ENTRY_CREATE, ENTRY_MODIFY, ENTRY_DELETE);
+        registeredKeys.put(dir, key);
+      } catch (ClosedWatchServiceException e) {
+        return;
+      } catch (IOException e) {
+        log.warn("FileWatcher '{}' failed to register directory {}", name, dir, e);
+      }
+    }
+  }
+
+  private void checkForChanges() {
+    byte@Nullable [] current = computeFingerprint();
+    if (current == null || Arrays.equals(current, lastFingerprint)) {
+      return;
+    }
+    lastFingerprint = current;
+    try {
+      onChange.run();
+    } catch (RuntimeException e) {
+      log.warn("FileWatcher '{}' onChange callback failed", name, e);
+    }
+  }
+
+  private byte@Nullable [] computeFingerprint() {
+    MessageDigest digest = sha256();
+    for (Path file : files) {
+      if (!Files.isRegularFile(file)) {
+        return null;
+      }
+      byte[] content;
+      try {
+        content = Files.readAllBytes(file);
+      } catch (IOException e) {
+        return null;
+      }
+      byte[] pathBytes = file.toString().getBytes(StandardCharsets.UTF_8);
+      updateInt(digest, pathBytes.length);
+      digest.update(pathBytes);
+      updateInt(digest, content.length);
+      digest.update(content);
+    }
+    return digest.digest();
+  }
+
+  private void closeWatchServiceQuietly() {
+    try {
+      watchService.close();
+    } catch (IOException e) {
+      log.debug("FileWatcher '{}' failed to close WatchService", name, e);
+    }
+  }
+
+  private static MessageDigest sha256() {
+    try {
+      return MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 MessageDigest unavailable", e);
+    }
+  }
+
+  private static void updateInt(MessageDigest digest, int value) {
+    digest.update((byte) (value >>> 24));
+    digest.update((byte) (value >>> 16));
+    digest.update((byte) (value >>> 8));
+    digest.update((byte) value);
+  }
+}

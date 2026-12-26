@@ -15,9 +15,7 @@
  */
 package io.github.hyshmily.zeta.worker.config;
 
-import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
-import io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
@@ -34,304 +32,316 @@ import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The detection configuration, validated once and resolved into the objects the runtime uses.
+ * Validated detection configuration resolved once at startup into runtime geometry, rule snapshot,
+ * capacity limits, and internal scheduler parameters.
  *
- * <p>Everything that can be checked without traffic is checked here, in one pass, so a
- * misconfiguration fails startup with every problem listed instead of surfacing as a key that
- * never cools. Thresholds are converted from QPS to window counts against the <b>effective</b>
- * window ({@link WindowGeometry#windowMs()}), never the configured duration: {@code 1000ms / 16}
- * is a 992ms window, and converting against 1000 would make every rule 0.8% stricter than its
- * author intended.
+ * <p>Thresholds are converted from QPS to window counts against the effective aligned window
+ * ({@link WindowGeometry#windowMs()}). Cooling mode is inferred from the rule block: setting
+ * {@code cool-after} selects fixed-expire cooling and cannot be combined with {@code cool-qps} or
+ * {@code cool-for}; otherwise low-QPS cooling is selected.
  *
- * @param enabled             whether the pipeline evaluates reports at all
- * @param window              the aligned geometry every rule is converted against
- * @param ruleSet             the resolved, ordered rule snapshot
- * @param retentionMs         idle-window reclamation threshold
- * @param sweepIntervalMs     timer-repair cadence
- * @param coolingThreads      number of striped cool-down wheels (one advancing thread each)
- * @param maxActiveHotKeys    HOT seats
- * @param maxHotBroadcastsPerSecond  HOT send budget
- * @param maxCoolBroadcastsPerSecond COOL send budget
+ * @param enabled                   whether the pipeline evaluates reports
+ * @param window                    aligned window geometry shared by all rules
+ * @param ruleSet                   immutable ordered rule snapshot
+ * @param maxTrackedKeys            resolved sliding-window cap ({@code 0} means unlimited)
+ * @param retentionMs               idle-window reclamation threshold
+ * @param sweepIntervalMs           periodic window-reclamation and timer-repair cadence
+ * @param coolingThreads            number of striped cool-down wheels (power of two)
+ * @param maxHotKeys                HOT seat capacity
+ * @param maxHotBroadcastsPerSecond HOT lane sustained send rate
+ * @param maxCoolBroadcastsPerSecond COOL lane sustained send rate
  */
 @Slf4j
 public record DetectionSettings(
   boolean enabled,
   WindowGeometry window,
   RuleSet ruleSet,
+  long maxTrackedKeys,
   long retentionMs,
   long sweepIntervalMs,
   int coolingThreads,
-  int maxActiveHotKeys,
+  int maxHotKeys,
   int maxHotBroadcastsPerSecond,
   int maxCoolBroadcastsPerSecond
 ) {
-  /** The reserved id of the default rule; a configured rule may not reuse it. */
+  /** Internal slice count every window shares. */
+  public static final int INTERNAL_SLICES = 16;
+
+  /** Floor for idle-window reclamation threshold. */
+  public static final long MIN_RETENTION_MS = 15_000L;
+
+  /** Fixed repair-sweep cadence. */
+  public static final long SWEEP_INTERVAL_MS = 15_000L;
+
+  /** Default minimum auto-sized tracked-key cap. */
+  static final long AUTO_MIN_TRACKED_KEYS = 10_000L;
+
+  /** Default maximum auto-sized tracked-key cap. */
+  static final long AUTO_MAX_TRACKED_KEYS = 1_000_000L;
+
+  /** Internal broadcast burst limits and queue residency ceiling. */
+  public static final int HOT_BURST = 8;
+  public static final int COOL_BURST = 32;
+  public static final int MIN_QUEUE_CAPACITY = 10_000;
+  public static final long MAX_DECISION_AGE_MS = 30_000L;
+
   private static final String DEFAULT_RULE_ID = "defaults";
+  private static final String REGEX_PREFIX = "regex:";
+  private static final long MIN_COOL_AFTER_MS = 1_000L;
 
   /**
-   * Placeholder default used when detection is disabled and no default rule resolved. A disabled
-   * pipeline never resolves a rule, but the resolver and the endpoint still need a well-formed
-   * snapshot: the match-all pattern makes a direct {@code matches} call true, and the threshold is
-   * a real one rather than {@link Long#MAX_VALUE}, which the endpoint would render as an absurd
-   * effective QPS.
-   */
-  private static final HotKeyRule DISABLED_DEFAULT_RULE = new HotKeyRule(
-    DEFAULT_RULE_ID,
-    MatchType.REGEX,
-    ".*",
-    Integer.MIN_VALUE,
-    -1,
-    1L,
-    0L,
-    0L,
-    60_000L,
-    null
-  );
-
-  /**
-   * Validates the whole detection block and resolves it.
+   * Validates {@code properties} in one pass and resolves all derived settings.
    *
-   * @param properties the worker configuration
-   * @return the resolved settings
-   * @throws IllegalStateException listing every violation found
+   * @param properties bound Worker configuration
+   * @return resolved detection settings
+   * @throws IllegalStateException listing every validation violation
    */
   public static DetectionSettings of(WorkerProperties properties) {
     return new Validator(properties).validate();
   }
 
   /**
-   * One startup pass over the detection block. The validator owns the error sink and the two
-   * derived values every rule conversion needs, so neither has to travel through the whole call
-   * chain.
+   * Validates and resolves a rule set against {@code window}. Shared by startup validation and
+   * runtime rule reloads so both enforce one boundary contract.
+   *
+   * @param window   aligned window geometry shared by all rules
+   * @param defaults default rule specification
+   * @param rules    ordered explicit rule specifications
+   * @return immutable resolved rule set
+   * @throws IllegalStateException listing every validation violation
    */
+  public static RuleSet resolveRuleSet(
+    WindowGeometry window,
+    WorkerProperties.RuleDefaults defaults,
+    List<WorkerProperties.RuleSpec> rules
+  ) {
+    return new Validator(window).validateRules(defaults, rules);
+  }
+
+  /**
+   * Resolves the sliding-window admission cap: {@code -1} disables it ({@code 0L} internally),
+   * positive values apply verbatim, and {@code 0} auto-sizes from 30% of max heap clamped to
+   * {@code [10_000, 1_000_000]}.
+   */
+  static long resolveMaxTrackedKeys(int configured, WindowGeometry window) {
+    if (configured < 0) {
+      return 0L;
+    }
+    if (configured > 0) {
+      return configured;
+    }
+    long maxHeap = Runtime.getRuntime().maxMemory();
+    long bytesPerKey = estimatedBytesPerKey(window);
+    long auto = (long) ((maxHeap * 0.30d) / bytesPerKey);
+    return Math.max(AUTO_MIN_TRACKED_KEYS, Math.min(AUTO_MAX_TRACKED_KEYS, auto));
+  }
+
+  private static long estimatedBytesPerKey(WindowGeometry window) {
+    return 2L * window.alignedSlices() * Long.BYTES + 96L;
+  }
+
+  /** Computes the power-of-two wheel count clamped to {@code [2, 8]} from available processors. */
+  static int autoCoolingThreads() {
+    int target = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
+    return CoolingWheels.alignPowerOfTwo(target);
+  }
+
+  /** Parses the unified {@code match} grammar into matcher type and normalized pattern. */
+  record ParsedMatch(MatchType type, String pattern) {}
+
   private static final class Validator {
 
     private final List<String> errors = new ArrayList<>();
-    private final WorkerProperties.Detection detection;
-    private final WorkerProperties properties;
+    private final @Nullable WorkerProperties properties;
     private @Nullable WindowGeometry window;
     private long checkIntervalMs;
 
     private Validator(WorkerProperties properties) {
       this.properties = properties;
-      this.detection = properties.getDetection();
+    }
+
+    private Validator(WindowGeometry window) {
+      this.properties = null;
+      this.window = window;
+      this.checkIntervalMs = window.windowMs();
     }
 
     private DetectionSettings validate() {
-      WorkerProperties.Window windowConfig = detection.getWindow();
-      window = resolveGeometry(windowConfig);
-      WorkerProperties.Cooling cooling = detection.getCooling();
-      WorkerProperties.Limits limits = detection.getLimits();
-      List<WorkerProperties.Rule> configuredRules = detection.getRules();
-      if (configuredRules == null) {
-        errors.add("detection.rules must not be null; use an empty list");
-        configuredRules = List.of();
+      WorkerProperties props = Objects.requireNonNull(properties);
+      if (props.getMaxTrackedKeys() < -1) {
+        errors.add("max-tracked-keys must be >= -1");
       }
-      // cooling.threads (1..128) and every limit (>= 1) are the bean-validation constraints on
-      // WorkerProperties, so binding rejects them before this class reads the value.
-      int coolingThreads = CoolingWheels.alignPowerOfTwo(cooling.getThreads());
-      if (coolingThreads != cooling.getThreads()) {
-        log.warn(
-          "detection.cooling.threads ({}) is aligned up to {} wheels: a power-of-two wheel count keeps every cooling " +
-            "thread on its own hash stripes instead of sharing registry locks with another wheel",
-          cooling.getThreads(),
-          coolingThreads
-        );
+      if (props.getMaxHotKeys() < 1) {
+        errors.add("max-hot-keys must be >= 1");
       }
-      boolean lowQps = usesLowQps(configuredRules);
-      // The re-check period only governs LOW_QPS rules. An EXPIRE-only configuration must not be
-      // forced to shrink it to fit a short window the rule never reads.
-      checkIntervalMs = lowQps
-        ? millis(cooling.getLowQpsCheckInterval(), "detection.cooling.low-qps-check-interval")
-        : 0L;
-      long sweepIntervalMs = millis(cooling.getSweepInterval(), "detection.cooling.sweep-interval");
-      if (sweepIntervalMs > 0 && sweepIntervalMs < 1_000L) {
-        errors.add("detection.cooling.sweep-interval (" + sweepIntervalMs + "ms) must be >= 1000ms");
+      WorkerProperties.BroadcastRate rate = props.getBroadcastRate();
+      if (rate.getHot() < 1) {
+        errors.add("broadcast-rate.hot must be >= 1");
+      }
+      if (rate.getCool() < 1) {
+        errors.add("broadcast-rate.cool must be >= 1");
       }
 
-      long retentionMs = millis(windowConfig.getRetention(), "detection.window.retention");
+      window = resolveGeometry(props.getWindow());
+      List<WorkerProperties.RuleSpec> configuredRules = props.getRules();
+      if (configuredRules == null) {
+        errors.add("rules must not be null; use an empty list");
+        configuredRules = List.of();
+      }
+
+      long retentionMs = MIN_RETENTION_MS;
       RuleSet ruleSet = null;
       if (window != null) {
-        validateWindowBounds(retentionMs, lowQps);
-        ruleSet = resolveRuleSet(configuredRules);
+        retentionMs = Math.max(MIN_RETENTION_MS, window.windowMs());
+        checkIntervalMs = window.windowMs();
+        ruleSet = resolveRuleSet(props.getDefaults(), configuredRules);
       }
 
       if (!errors.isEmpty()) {
-        throw new IllegalStateException(
-          "Invalid zeta.worker.detection configuration:\n  - " + String.join("\n  - ", errors)
-        );
+        throw invalidConfiguration();
       }
 
+      WindowGeometry resolvedWindow = Objects.requireNonNull(window);
+      RuleSet resolvedRules = Objects.requireNonNull(ruleSet);
+      long maxTrackedKeys = resolveMaxTrackedKeys(props.getMaxTrackedKeys(), resolvedWindow);
+      int coolingThreads = autoCoolingThreads();
+
       DetectionSettings settings = new DetectionSettings(
-        detection.isEnabled(),
-        Objects.requireNonNull(window, "window is present when the error list is empty"),
-        Objects.requireNonNull(ruleSet, "rule set is resolved when the window is present"),
+        props.isDetectionEnabled(),
+        resolvedWindow,
+        resolvedRules,
+        maxTrackedKeys,
         retentionMs,
-        sweepIntervalMs,
+        SWEEP_INTERVAL_MS,
         coolingThreads,
-        limits.getMaxActiveHotKeys(),
-        limits.getMaxHotBroadcastsPerSecond(),
-        limits.getMaxCoolBroadcastsPerSecond()
+        props.getMaxHotKeys(),
+        rate.getHot(),
+        rate.getCool()
       );
-      settings.warn(properties.getMaxTrackedKeys());
+      settings.warn();
       return settings;
     }
 
-    /**
-     * Returns the resolved geometry. Every caller runs after {@code validate()} recorded a missing
-     * window as an error, so reaching one of them with a null geometry is a bug in this class.
-     */
+    private RuleSet validateRules(
+      WorkerProperties.RuleDefaults defaults,
+      List<WorkerProperties.RuleSpec> configuredRules
+    ) {
+      List<WorkerProperties.RuleSpec> rules = configuredRules;
+      if (rules == null) {
+        errors.add("rules must not be null; use an empty list");
+        rules = List.of();
+      }
+      RuleSet resolved = resolveRuleSet(defaults, rules);
+      if (!errors.isEmpty() || resolved == null) {
+        throw invalidConfiguration();
+      }
+      return resolved;
+    }
+
+    private IllegalStateException invalidConfiguration() {
+      return new IllegalStateException("Invalid zeta.worker configuration:\n  - " + String.join("\n  - ", errors));
+    }
+
     private WindowGeometry window() {
-      return Objects.requireNonNull(window, "the window geometry is resolved before any bound is checked");
+      return Objects.requireNonNull(window);
     }
 
-    private void validateWindowBounds(long retentionMs, boolean lowQps) {
-      if (retentionMs > 0 && retentionMs < window().windowMs()) {
-        errors.add(
-          "detection.window.retention (" +
-            retentionMs +
-            "ms) must be >= detection.window.duration (" +
-            window().windowMs() +
-            "ms)"
-        );
-      }
-      if (!lowQps) {
-        return;
-      }
-      // The upper bound is the CONFIGURED duration, not the effective window: `1s` against a
-      // 992ms window is a rounding artifact of the slice alignment, not a slower re-check.
-      if (checkIntervalMs > window().configuredMs()) {
-        errors.add(
-          "detection.cooling.low-qps-check-interval (" +
-            checkIntervalMs +
-            "ms) must be <= window.duration (" +
-            window().configuredMs() +
-            "ms)"
-        );
-      }
-      if (checkIntervalMs > 0 && checkIntervalMs < window().sliceMs()) {
-        errors.add(
-          "detection.cooling.low-qps-check-interval (" +
-            checkIntervalMs +
-            "ms) must be >= one slice (" +
-            window().sliceMs() +
-            "ms)"
-        );
-      }
-    }
-
-    /**
-     * Whether any rule would actually read the global LOW_QPS re-check interval.
-     */
-    private boolean usesLowQps(List<WorkerProperties.Rule> configuredRules) {
-      WorkerProperties.Defaults defaults = detection.getDefaults();
-      if (isLowQps(defaults.getCool())) {
-        return true;
-      }
-      for (WorkerProperties.Rule rule : configuredRules) {
-        if (rule != null && isLowQps(rule.getCool())) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    /** Whether this cool block would read the LOW_QPS re-check interval; a missing block reads none. */
-    private static boolean isLowQps(WorkerProperties.@Nullable Cool cool) {
-      return cool != null && cool.getStrategy() == CoolStrategy.COOL_FOR_LOW_QPS;
-    }
-
-    @Nullable
-    private WindowGeometry resolveGeometry(WorkerProperties.Window windowConfig) {
-      long durationMs = millis(windowConfig.getDuration(), "detection.window.duration");
+    private @Nullable WindowGeometry resolveGeometry(@Nullable Duration duration) {
+      long durationMs = millis(duration, "window");
       if (durationMs <= 0L) {
-        // millis() already recorded the missing/zero/overflow error; the geometry bound check
-        // would add a misleading "0ms must be >= slices" line on top of it.
+        return null;
+      }
+      if (durationMs < WorkerProperties.MIN_INTERVAL_MS) {
+        errors.add("window (" + durationMs + "ms) must be >= " + WorkerProperties.MIN_INTERVAL_MS + "ms");
         return null;
       }
       try {
-        WindowGeometry geometry = WindowGeometry.of(durationMs, windowConfig.getSlices());
+        WindowGeometry geometry = WindowGeometry.of(durationMs, INTERNAL_SLICES);
         if (!geometry.exact()) {
           log.warn(
-            "detection.window.duration ({}ms) is not evenly divisible by the aligned slice count ({}); " +
-              "the effective window is {}ms with {}ms slices, and every threshold is converted against {}ms",
+            "zeta.worker.window ({}ms) is not evenly divisible by {} slices; effective window is {}ms ({}ms/slice)",
             durationMs,
             geometry.alignedSlices(),
             geometry.windowMs(),
-            geometry.sliceMs(),
-            geometry.windowMs()
+            geometry.sliceMs()
           );
         }
         return geometry;
       } catch (IllegalArgumentException e) {
-        errors.add("detection.window: " + e.getMessage());
+        errors.add("window: " + e.getMessage());
         return null;
       }
     }
 
-    @Nullable
-    private RuleSet resolveRuleSet(List<WorkerProperties.Rule> configuredRules) {
-      HotKeyRule defaultRule = resolveDefaultRule();
+    private @Nullable RuleSet resolveRuleSet(
+      WorkerProperties.@Nullable RuleDefaults defaults,
+      List<WorkerProperties.RuleSpec> configuredRules
+    ) {
+      HotKeyRule defaultRule = resolveDefaultRule(defaults);
       List<HotKeyRule> rules = resolveConfiguredRules(configuredRules);
-      if (!errors.isEmpty()) {
+      if (!errors.isEmpty() || defaultRule == null) {
         return null;
       }
-      return RuleSet.of(rules, defaultRule != null ? defaultRule : DISABLED_DEFAULT_RULE);
+      return RuleSet.of(rules, defaultRule);
     }
 
-    @Nullable
-    private HotKeyRule resolveDefaultRule() {
-      WorkerProperties.Defaults defaults = detection.getDefaults();
-      Integer hotQps = defaults.getHotQps();
-      WorkerProperties.Cool cool = defaults.getCool();
-      if (hotQps == null || cool == null) {
-        if (detection.isEnabled()) {
-          errors.add("detection.defaults is required in full (hot-qps + cool) when detection is enabled");
-        }
+    private @Nullable HotKeyRule resolveDefaultRule(WorkerProperties.@Nullable RuleDefaults defaults) {
+      if (defaults == null) {
+        errors.add("defaults must not be null");
         return null;
       }
-      return resolveRule(DEFAULT_RULE_ID, MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, hotQps, cool);
+      int hotQps = defaults.getHotQps() != null ? defaults.getHotQps() : WorkerProperties.DEFAULT_HOT_QPS;
+      return resolveRule(
+        DEFAULT_RULE_ID,
+        MatchType.REGEX,
+        ".*",
+        Integer.MIN_VALUE,
+        -1,
+        hotQps,
+        defaults.getHotShare(),
+        defaults.getCoolQps(),
+        defaults.getCoolFor(),
+        defaults.getCoolAfter()
+      );
     }
 
-    private List<HotKeyRule> resolveConfiguredRules(List<WorkerProperties.Rule> configured) {
+    private List<HotKeyRule> resolveConfiguredRules(List<WorkerProperties.RuleSpec> configured) {
       List<HotKeyRule> rules = new ArrayList<>();
       Set<String> ids = new HashSet<>();
-      // The default rule's binding is keyed by this id; a configured rule that reuses it would
-      // overwrite the default's counters and make unmatched keys resolve against the wrong rule.
       ids.add(DEFAULT_RULE_ID);
       for (int i = 0; i < configured.size(); i++) {
-        WorkerProperties.Rule rule = configured.get(i);
-        if (rule == null) {
-          errors.add("detection.rules[" + i + "] must not be null");
+        WorkerProperties.RuleSpec spec = configured.get(i);
+        if (spec == null) {
+          errors.add("rules[" + i + "] must not be null");
           continue;
         }
-        // Trim before the reserved-id comparison: " defaults " is the default rule's id with
-        // padding, not a different rule, and an untrimmed metric tag would split the series.
-        String rawId = rule.getId();
+        String rawId = spec.getId();
         String id = rawId == null || rawId.isBlank() ? "rule-" + (i + 1) : rawId.trim();
         if (!ids.add(id)) {
-          // The first definition owns the id; keeping the duplicate would make RuleSet.of throw a
-          // bare IllegalArgumentException before the validator can report its collected errors.
-          errors.add("detection.rules[" + i + "].id '" + id + "' is duplicated");
+          errors.add("rules[" + i + "].id '" + id + "' is duplicated");
           continue;
         }
-        WorkerProperties.Match match = rule.getMatch();
-        MatchType type = match == null ? null : match.getType();
-        if (match == null || type == null) {
-          errors.add("detection.rules[" + i + "].match.type is required");
+        ParsedMatch parsed = parseMatch(id, spec.getMatch());
+        if (parsed == null) {
           continue;
         }
-        Integer hotQps = rule.getHotQps();
-        WorkerProperties.Cool cool = rule.getCool();
-        if (hotQps == null || cool == null) {
-          errors.add("detection.rules[" + i + "] (" + id + ") is incomplete: hot-qps + cool are required");
+        Integer hotQps = spec.getHotQps();
+        if (hotQps == null) {
+          errors.add("rule '" + id + "'.hot-qps is required");
           continue;
         }
-        String pattern = normalizeMatchKey(id, type, match.getKey());
-        if (pattern == null) {
-          continue;
-        }
-        HotKeyRule resolved = resolveRule(id, type, pattern, rule.getPriority(), i, hotQps, cool);
+        HotKeyRule resolved = resolveRule(
+          id,
+          parsed.type(),
+          parsed.pattern(),
+          spec.getPriority(),
+          i,
+          hotQps,
+          spec.getHotShare(),
+          spec.getCoolQps(),
+          spec.getCoolFor(),
+          spec.getCoolAfter()
+        );
         if (resolved != null) {
           rules.add(resolved);
         }
@@ -340,94 +350,68 @@ public record DetectionSettings(
     }
 
     /**
-     * Validates and normalizes {@code match.key}, applying the trailing-wildcard sugar:
-     * {@code PREFIX} with {@code users:*} configures the prefix {@code users:}, because that is the
-     * form an operator writes and the only form a text prefix can honour.
-     *
-     * <p>A {@code PREFIX} pattern may carry no other {@code '*'}: prefix matching is a literal
-     * {@code startsWith}, so {@code users:*:profile} would silently match no key at all. It is
-     * refused here, at startup, instead of becoming a rule that never fires. {@code EXACT} and
-     * {@code REGEX} patterns are untouched — a business key may contain {@code '*'}, and a regex
-     * owns its own syntax.
-     *
-     * @param id   the rule id, for error messages
-     * @param type the rule's match type (never {@code null})
-     * @param key  the configured {@code match.key}, possibly {@code null}
-     * @return the normalized non-blank pattern, or {@code null} when an error was appended
+     * Unified {@code match} grammar: {@code regex:<pattern>} selects regex, {@code <prefix>*} with
+     * a single trailing {@code *} selects prefix, and anything else selects exact match.
      */
-    @Nullable
-    private String normalizeMatchKey(String id, MatchType type, @Nullable String key) {
-      if (key == null || key.isBlank()) {
-        errors.add("rule '" + id + "' has a blank match.key");
+    private @Nullable ParsedMatch parseMatch(String id, @Nullable String rawMatch) {
+      if (rawMatch == null || rawMatch.isBlank()) {
+        errors.add("rule '" + id + "' has a blank match");
         return null;
       }
-      if (type != MatchType.PREFIX || key.indexOf('*') < 0) {
-        return key;
+      if (rawMatch.startsWith(REGEX_PREFIX)) {
+        String pattern = rawMatch.substring(REGEX_PREFIX.length());
+        if (pattern.isBlank()) {
+          errors.add("rule '" + id + "' has a blank regex match");
+          return null;
+        }
+        return new ParsedMatch(MatchType.REGEX, pattern);
       }
-      // One trailing '*' and nothing else: the bare '*' leaves no prefix to match on, and an inner
-      // '*' has no meaning in a startsWith test.
-      if (key.length() == 1 || key.indexOf('*') != key.length() - 1) {
-        errors.add(
-          "rule '" +
-            id +
-            "' has an ambiguous match.key '" +
-            CacheKeysPolicy.formatForLog(key) +
-            "': a PREFIX rule accepts one trailing '*' and no other, so write 'users:*' or 'users:'"
-        );
-        return null;
+      if (rawMatch.endsWith("*") && rawMatch.indexOf('*') == rawMatch.length() - 1) {
+        String prefix = rawMatch.substring(0, rawMatch.length() - 1);
+        if (prefix.isBlank()) {
+          errors.add("rule '" + id + "' has a blank prefix match '*'");
+          return null;
+        }
+        return new ParsedMatch(MatchType.PREFIX, prefix);
       }
-      String prefix = key.substring(0, key.length() - 1);
-      if (prefix.isBlank()) {
-        errors.add("rule '" + id + "' has a blank match.key");
-        return null;
-      }
-      return prefix;
+      return new ParsedMatch(MatchType.EXACT, rawMatch);
     }
 
-    /**
-     * Resolves one rule, appending every problem it has.
-     *
-     * <p>The callers have already validated {@code pattern}, {@code hotQps} and {@code cool}; the
-     * default rule's pattern is match-all so a direct {@code matches} call has the same meaning as
-     * the rule set's fallback. The rule set returns it directly when no other rule matched, so the
-     * report path never consults that matcher.
-     */
-    @Nullable
-    private HotKeyRule resolveRule(
+    private @Nullable HotKeyRule resolveRule(
       String id,
       MatchType type,
       String pattern,
       int priority,
       int order,
       int hotQps,
-      WorkerProperties.Cool cool
+      @Nullable Double rawHotShare,
+      @Nullable Integer coolQps,
+      @Nullable Duration coolFor,
+      @Nullable Duration coolAfter
     ) {
       if (hotQps < 1) {
         errors.add("rule '" + id + "'.hot-qps must be >= 1");
         return null;
       }
-
-      // hotQps >= 1 and windowMs >= 1 guarantee toWindowCount(hotQps) >= 1.
-      long hotCount = window().toWindowCount(hotQps);
-
-      CoolParameters params = resolveCoolParameters(id, cool, hotCount);
-      if (params == null) {
+      double hotShare = resolveHotShare(id, type, rawHotShare);
+      if (hotShare < 0.0d) {
         return null;
       }
-
+      long hotCount = window().toWindowCount(hotQps);
+      CoolParameters cool = resolveCool(id, hotQps, hotCount, coolQps, coolFor, coolAfter);
+      if (cool == null) {
+        return null;
+      }
       long effectiveHotQps = window().toEffectiveQps(hotCount);
       if (effectiveHotQps < 10) {
         log.warn(
-          "rule '{}' promotes at {} accesses per {}ms window (~{} qps): at that rate a single burst is " +
-            "indistinguishable from Poisson noise and the rule will flap near its threshold",
+          "rule '{}' promotes at {} accesses per {}ms window (~{} qps): single bursts may flap near threshold",
           id,
           hotCount,
           window().windowMs(),
           effectiveHotQps
         );
       }
-      // Compile here, not in HotKeyRule's constructor: a bad expression is a configuration error that
-      // belongs in this error list with the other violations, not an exception used as control flow.
       Pattern regex = null;
       if (type == MatchType.REGEX) {
         try {
@@ -444,269 +428,163 @@ public record DetectionSettings(
         priority,
         order,
         hotCount,
-        params.coolCount(),
-        params.lowQpsForMs(),
-        params.checkIntervalMs(),
-        regex
+        cool.coolCount(),
+        cool.lowQpsForMs(),
+        cool.checkIntervalMs(),
+        regex,
+        hotShare
       );
     }
 
-    /**
-     * Resolves one rule's cool-down block into the three primitive parameters the runtime rule
-     * stores.
-     *
-     * <p>Each strategy is checked against the fields it uses: EXPIRE rejects
-     * {@code cool-qps}/{@code low-qps-for}, LOW_QPS rejects {@code cool-after} and requires a
-     * non-empty hysteresis band plus a positive global re-check interval. The encoding is the
-     * runtime contract: {@code coolCount == 0} means EXPIRE and stores the lifetime in
-     * {@code checkIntervalMs}; a positive {@code coolCount} means LOW_QPS and stores the dwell in
-     * {@code lowQpsForMs}. Returning {@code null} means at least one error was appended.
-     *
-     * @param id       the rule id, for error messages
-     * @param cool     the configured cool block (never {@code null})
-     * @param hotCount the rule's already-converted promotion threshold
-     * @return the validated parameters, or {@code null} when the block is invalid
-     */
-    @Nullable
-    private CoolParameters resolveCoolParameters(String id, WorkerProperties.Cool cool, long hotCount) {
-      CoolStrategy strategy = cool.getStrategy();
-      if (strategy == null) {
-        errors.add("rule '" + id + "'.cool.strategy is required");
-        return null;
+    private double resolveHotShare(String id, MatchType type, @Nullable Double rawShare) {
+      if (rawShare == null) {
+        return 0.0d;
       }
-      return switch (strategy) {
-        case COOL_FOR_EXPIRE -> resolveExpire(id, cool);
-        case COOL_FOR_LOW_QPS -> resolveLowQps(id, cool, hotCount);
-      };
+      double share = rawShare;
+      if (!Double.isFinite(share) || share <= 0.0d || share > 1.0d) {
+        errors.add("rule '" + id + "'.hot-share must be finite and in (0.0, 1.0]");
+        return -1.0d;
+      }
+      if (type == MatchType.EXACT) {
+        errors.add("rule '" + id + "'.hot-share is not supported on exact rules");
+        return -1.0d;
+      }
+      return share;
     }
 
-    /** Validates the fixed-lifetime strategy: it owns {@code cool-after} and no low-QPS fields. */
-    @Nullable
-    private CoolParameters resolveExpire(String id, WorkerProperties.Cool cool) {
-      if (cool.getCoolQps() != null || cool.getLowQpsFor() != null) {
-        errors.add("rule '" + id + "' uses COOL_FOR_EXPIRE but sets cool-qps/low-qps-for; those fields have no effect");
+    private @Nullable CoolParameters resolveCool(
+      String id,
+      int hotQps,
+      long hotCount,
+      @Nullable Integer coolQps,
+      @Nullable Duration coolFor,
+      @Nullable Duration coolAfter
+    ) {
+      if (coolAfter != null && (coolQps != null || coolFor != null)) {
+        errors.add("rule '" + id + "' cannot combine cool-after with cool-qps or cool-for");
         return null;
       }
-
-      long coolAfterMs = millis(cool.getCoolAfter(), "rule '" + id + "'.cool.cool-after");
-      if (coolAfterMs <= 0L) {
-        // millis() already recorded the missing/zero/overflow error; the bound check below would
-        // add a misleading "0ms must be >= 1s" line on top of it.
+      if (coolAfter != null) {
+        long coolAfterMs = millis(coolAfter, "rule '" + id + "'.cool-after");
+        if (coolAfterMs <= 0L) {
+          return null;
+        }
+        if (coolAfterMs < MIN_COOL_AFTER_MS) {
+          errors.add("rule '" + id + "'.cool-after must be >= 1s");
+          return null;
+        }
+        return new CoolParameters(0L, 0L, coolAfterMs);
+      }
+      int resolvedCoolQps = coolQps != null ? coolQps : Math.max(1, hotQps / 10);
+      if (resolvedCoolQps < 1) {
+        errors.add("rule '" + id + "'.cool-qps must be >= 1");
         return null;
       }
-      if (coolAfterMs < 1_000L) {
-        errors.add("rule '" + id + "'.cool.cool-after must be >= 1s");
-        return null;
-      }
-
-      return new CoolParameters(0L, 0L, coolAfterMs);
-    }
-
-    /** Validates the low-QPS strategy: it owns {@code cool-qps}/{@code low-qps-for} and needs a non-empty band. */
-    @Nullable
-    private CoolParameters resolveLowQps(String id, WorkerProperties.Cool cool, long hotCount) {
-      if (cool.getCoolAfter() != null) {
-        errors.add("rule '" + id + "' uses COOL_FOR_LOW_QPS but sets cool-after; that field has no effect");
-        return null;
-      }
-
-      Integer coolQps = cool.getCoolQps();
-      if (coolQps == null || coolQps < 1) {
-        errors.add("rule '" + id + "'.cool.cool-qps must be >= 1");
-        return null;
-      }
-
-      long lowQpsForMs = millis(cool.getLowQpsFor(), "rule '" + id + "'.cool.low-qps-for");
+      Duration resolvedCoolFor = coolFor != null ? coolFor : WorkerProperties.DEFAULT_COOL_FOR;
+      long lowQpsForMs = millis(resolvedCoolFor, "rule '" + id + "'.cool-for");
       if (lowQpsForMs <= 0L) {
-        // millis() already recorded the violation; do not follow it with a window-bound error.
         return null;
       }
       if (lowQpsForMs < window().windowMs()) {
         errors.add(
           "rule '" +
             id +
-            "'.cool.low-qps-for (" +
+            "'.cool-for (" +
             lowQpsForMs +
-            "ms) must be >= the effective window (" +
+            "ms) must be >= effective window (" +
             window().windowMs() +
             "ms)"
         );
         return null;
       }
-
-      // coolQps >= 1 and windowMs >= 1 guarantee toWindowCount(coolQps) >= 1.
-      long coolCount = window().toWindowCount(coolQps);
-
+      long coolCount = window().toWindowCount(resolvedCoolQps);
       if (coolCount >= hotCount) {
-        errors.add(
-          "rule '" +
-            id +
-            "': coolCount (" +
-            coolCount +
-            ") must be < hotCount (" +
-            hotCount +
-            "); with equal counts the hysteresis band is empty and one window flip cools the key"
-        );
+        errors.add("rule '" + id + "': coolCount (" + coolCount + ") must be < hotCount (" + hotCount + ")");
         return null;
       }
-
-      if (checkIntervalMs < 1L) {
-        // millis() already recorded the violation. Refusing to build here keeps the record's own
-        // invariant from preempting the aggregated startup report with an IllegalArgumentException.
-        return null;
-      }
-
       return new CoolParameters(coolCount, lowQpsForMs, checkIntervalMs);
     }
 
-    /**
-     * Converts a configured duration to milliseconds, recording a missing, non-positive or
-     * unrepresentably large value in {@link #errors}. The raw conversion is returned even when it is
-     * invalid (0 for a missing or overflowing value), so a caller must treat any appended error as
-     * fatal.
-     *
-     * @param value the configured duration, possibly {@code null}
-     * @param name  the property path used in the error message
-     * @return the duration in milliseconds, or 0 when the value is missing or overflows
-     */
     private long millis(@Nullable Duration value, String name) {
       if (value == null) {
         errors.add(name + " is required");
         return 0L;
       }
-
       try {
         long ms = value.toMillis();
-        if (ms <= 0) {
+        if (ms <= 0L) {
           errors.add(name + " must be positive");
         }
         return ms;
       } catch (ArithmeticException e) {
-        // A Duration near Long.MAX_VALUE seconds cannot be represented in milliseconds. Catch it
-        // here so the validator still reports every violation in one startup error instead of
-        // letting the arithmetic exception escape the aggregation.
         errors.add(name + " exceeds the maximum supported millisecond value");
         return 0L;
       }
     }
 
-    /**
-     * The three primitive cool-down parameters a resolved rule carries. The strategy is encoded by
-     * {@code coolCount == 0} (EXPIRE) versus {@code coolCount > 0} (LOW_QPS).
-     */
     private record CoolParameters(long coolCount, long lowQpsForMs, long checkIntervalMs) {}
   }
 
-  /**
-   * Startup self-checks on the resolved settings. Called only after the validation gate, so the
-   * conversions below can assume a positive check interval.
-   *
-   * @param maxTrackedKeys the configured window-table cap ({@code 0} disables the memory check)
-   */
-  private void warn(long maxTrackedKeys) {
+  private void warn() {
     if (!enabled) {
       return;
     }
-
-    if (maxTrackedKeys > 0 && maxActiveHotKeys > maxTrackedKeys) {
+    if (maxTrackedKeys > 0L && maxHotKeys > maxTrackedKeys) {
       log.warn(
-        "detection.limits.max-active-hot-keys ({}) exceeds max-tracked-keys ({}); the seat cap can never bind",
-        maxActiveHotKeys,
+        "zeta.worker.max-hot-keys ({}) exceeds max-tracked-keys ({}); the seat cap can never bind",
+        maxHotKeys,
         maxTrackedKeys
       );
     }
-    warnTrackedKeyMemory(maxTrackedKeys);
-    if (window.alignedSlices() < 4) {
-      log.warn(
-        "detection.window.slices rounds to {} slice(s): the detector sums windowSize + 1 slices, so " +
-          "the effective span is up to {}ms (the configured window is {}ms); use at least 4 slices",
-        window.alignedSlices(),
-        window.windowMs() + window.sliceMs(),
-        window.windowMs()
-      );
+    if (maxTrackedKeys > 0L) {
+      long maxHeap = Runtime.getRuntime().maxMemory();
+      long bytesPerKey = estimatedBytesPerKey(window);
+      long estimatedBytes =
+        maxTrackedKeys > Long.MAX_VALUE / bytesPerKey ? Long.MAX_VALUE : maxTrackedKeys * bytesPerKey;
+      if (estimatedBytes > maxHeap / 2L) {
+        log.warn(
+          "max-tracked-keys ({}) projects ~{} MiB for the window table alone, over half of {} MiB max heap",
+          maxTrackedKeys,
+          estimatedBytes / (1024L * 1024L),
+          maxHeap / (1024L * 1024L)
+        );
+      }
     }
     long checksPerSecond = 0L;
     long refreshPerLanePerSecond = 0L;
     for (HotKeyRule rule : ruleSet.allRules()) {
-      long ruleRate = (maxActiveHotKeys * 1_000L) / rule.checkIntervalMs();
+      long ruleRate = (maxHotKeys * 1_000L) / rule.checkIntervalMs();
       if (rule.isExpire()) {
-        // max-active-hot-keys is shared by every rule, so the worst-case refresh rate is the
-        // fastest EXPIRE rule's per-key rate, not the sum across rules. Each refresh emits one HOT
-        // and one COOL, which spend separate lane budgets.
         refreshPerLanePerSecond = Math.max(refreshPerLanePerSecond, ruleRate);
       } else {
         checksPerSecond = Math.max(checksPerSecond, ruleRate);
-        // Compare the window counts in double: coolQps * 10 overflows long for a saturated
-        // conversion, and going back through toEffectiveQps would add a second rounding step.
         if ((double) rule.coolCount() > (double) rule.hotCount() * 0.9d) {
-          long coolQps = window.toEffectiveQps(rule.coolCount());
-          long hotQps = window.toEffectiveQps(rule.hotCount());
           log.warn(
             "rule '{}': cool-qps (~{} qps) is within 10% of hot-qps (~{} qps); the hysteresis band is very narrow",
             rule.id(),
-            coolQps,
-            hotQps
+            window.toEffectiveQps(rule.coolCount()),
+            window.toEffectiveQps(rule.hotCount())
           );
         }
       }
     }
-    // A wheel thread inserts and fires in O(1) and allocates nothing; per-check cost is the registry
-    // evaluation plus the wheel link. 200k checks/s on one wheel still spends only a few percent of
-    // a core, so crossing the budget means the deployment is far beyond the design point.
     long checksPerWheel = 200_000L;
     if (checksPerSecond > checksPerWheel * coolingThreads) {
       log.warn(
-        "max-active-hot-keys / low-qps-check-interval projects ~{}/s of checks, above {} checks/s ({} per wheel, " +
-          "{} configured); add wheels (detection.cooling.threads) before the per-check evaluation dominates a " +
-          "core, and expect the sweep to re-link checks that fall behind",
+        "max-hot-keys / window projects ~{}/s of cooling checks, above {} checks/s across {} wheels",
         checksPerSecond,
         checksPerWheel * coolingThreads,
-        checksPerWheel,
         coolingThreads
       );
     }
     long narrowestLaneBudget = Math.min(maxHotBroadcastsPerSecond, maxCoolBroadcastsPerSecond);
     if (refreshPerLanePerSecond > narrowestLaneBudget) {
       log.warn(
-        "COOL_FOR_EXPIRE rules can emit ~{}/s on each decision lane (one HOT and one COOL per refresh), " +
-          "above the narrowest lane budget ({} HOT/s, {} COOL/s); still-hot keys will queue and be dropped",
+        "Fixed-expire rules can emit ~{}/s per decision lane, above the narrowest budget ({} HOT/s, {} COOL/s)",
         refreshPerLanePerSecond,
         maxHotBroadcastsPerSecond,
         maxCoolBroadcastsPerSecond
       );
     }
-  }
-
-  /**
-   * Warns when the configured key cap projects a window table larger than half the heap.
-   *
-   * <p>The estimate is the worst case, one ring per tracked key: two {@code long} slots per slice,
-   * plus the window object, a concurrent-map node and the key string. A key that only ever appears in
-   * one slice carries a single count instead of the ring, so the real table is smaller — but the bound
-   * has to hold for the flood that makes every key span slices. It is deliberately coarse; it catches
-   * the common failure of keeping the 1M default on a sub-gigabyte container.
-   *
-   * @param maxTrackedKeys the configured cap ({@code 0} disables the check)
-   */
-  private void warnTrackedKeyMemory(long maxTrackedKeys) {
-    if (maxTrackedKeys <= 0) {
-      return;
-    }
-    long maxHeap = Runtime.getRuntime().maxMemory();
-    long bytesPerKey = 2L * window.alignedSlices() * Long.BYTES + 96L;
-    long estimatedBytes = maxTrackedKeys > Long.MAX_VALUE / bytesPerKey ? Long.MAX_VALUE : maxTrackedKeys * bytesPerKey;
-    if (estimatedBytes <= maxHeap / 2) {
-      return;
-    }
-    log.warn(
-      "max-tracked-keys ({}) at a {}ms/{} slices window projects ~{} MiB for the window table alone, " +
-        "over half of the {} MiB max heap; lower the cap or raise -Xmx before the table drives the JVM " +
-        "into GC death",
-      maxTrackedKeys,
-      window.windowMs(),
-      window.alignedSlices(),
-      estimatedBytes / (1024L * 1024L),
-      maxHeap / (1024L * 1024L)
-    );
   }
 }

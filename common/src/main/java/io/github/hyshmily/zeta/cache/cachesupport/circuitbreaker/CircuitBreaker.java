@@ -17,28 +17,26 @@ package io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker;
 
 import static io.github.hyshmily.zeta.util.TimeSource.monotonicMillis;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCircuitBreakerProperties;
 import io.github.hyshmily.zeta.util.Internal;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
-import org.springframework.util.ClassUtils;
 
 /**
  * Sliding-window circuit breaker with type-filtered failure classification and asymmetric half-open
  * probe throttling.
  *
  * <p><b>State machine.</b> Transitions follow {@code CLOSED -> OPEN} on failure rate,
- * {@code OPEN -> HALF_OPEN} after {@code singleTestIntervalMs}, and {@code HALF_OPEN -> CLOSED}
+ * {@code OPEN -> HALF_OPEN} after {@code openDuration}, and {@code HALF_OPEN -> CLOSED}
  * after consecutive probe successes (any probe failure reopens). All mutable state — breaker state,
  * episode generation, live probe slots, consecutive successes, last-activity timestamp, probe
  * credit, and closed-window floor — lives in one immutable {@link Epoch} swapped via a single CAS,
  * guaranteeing consistent snapshots and single-winner transitions. A wedged {@code HALF_OPEN}
- * episode whose probes stop settling is force-retired after {@code singleTestIntervalMs}.
+ * episode whose probes stop settling is force-retired after {@code openDuration}.
  *
  * <p><b>Clock-driven ring window.</b> Each bucket packs {@code [24-bit window | 20-bit failures |
  * 20-bit successes]} into a single {@code long} and rotates lazily with traffic rather than a
@@ -127,9 +125,7 @@ public class CircuitBreaker {
   private static final double PROBE_RECOVER_RATIO = 1.1;
   private static final double PROBE_CREDIT_BASELINE = 1.0;
 
-  private static final Class<?>[] EMPTY_CLASSES = new Class<?>[0];
-
-  private final ZetaProperties.CircuitBreaker config;
+  private final ZetaCircuitBreakerProperties config;
 
   /** Atomic state-machine snapshot; instances are never recycled so CAS identity stays unique. */
   private final AtomicReference<Epoch> epoch;
@@ -161,7 +157,7 @@ public class CircuitBreaker {
    *               live on every decision so runtime toggles take effect immediately
    * @throws IllegalArgumentException if the window parameters violate the 24-bit ring invariants
    */
-  public CircuitBreaker(ZetaProperties.CircuitBreaker config) {
+  public CircuitBreaker(ZetaCircuitBreakerProperties config) {
     this(config, new Spec(config));
   }
 
@@ -175,7 +171,7 @@ public class CircuitBreaker {
    * @param config circuit breaker configuration, read live on every decision
    * @param spec   window geometry and resolved exception filters shared by every shard
    */
-  CircuitBreaker(ZetaProperties.CircuitBreaker config, Spec spec) {
+  CircuitBreaker(ZetaCircuitBreakerProperties config, Spec spec) {
     this.config = config;
     this.bucketSize = spec.bucketSize;
     this.slideMs = spec.slideMs;
@@ -210,12 +206,13 @@ public class CircuitBreaker {
     final Class<?>[] excludeClasses;
     final Class<?>@Nullable [] includeClasses;
 
-    Spec(ZetaProperties.CircuitBreaker config) {
-      validateConfig(config);
-      this.bucketSize = config.getWindowBuckets();
-      this.slideMs = config.getWindowTimeMs() / bucketSize;
+    Spec(ZetaCircuitBreakerProperties config) {
+      long windowMs = config.windowMillis();
+      ZetaCircuitBreakerProperties.validateWindow(windowMs);
+      this.bucketSize = ZetaCircuitBreakerProperties.WINDOW_BUCKETS;
+      this.slideMs = windowMs / bucketSize;
       this.halfRingMs = HALF_WINDOW_RANGE * slideMs;
-      this.excludeClasses = resolveClasses(config.getExcludeExceptions());
+      this.excludeClasses = ZetaCircuitBreakerProperties.resolveThrowableClasses(config.getExcludeExceptions());
       this.includeClasses = resolveIncludeClasses(config.getIncludeExceptions());
     }
   }
@@ -224,9 +221,9 @@ public class CircuitBreaker {
    * Attempts to admit a single request and returns its explicit settlement stamp.
    *
    * <p>{@code CLOSED} admits unconditionally; {@code OPEN} admits only after
-   * {@code singleTestIntervalMs} elapses (transitioning to {@code HALF_OPEN}); {@code HALF_OPEN}
+   * {@code openDuration} elapses (transitioning to {@code HALF_OPEN}); {@code HALF_OPEN}
    * admits probes up to the credit-scaled quota and force-retires wedged episodes idle for
-   * {@code singleTestIntervalMs}.
+   * {@code openDuration}.
    *
    * @return {@link #STAMP_REJECTED} when denied, {@link #STAMP_DISABLED} while the breaker is off,
    *         or the admitting episode's generation — bare for a {@code CLOSED} call, with
@@ -335,7 +332,7 @@ public class CircuitBreaker {
 
   /**
    * Attempts to transition from {@code OPEN} or a wedged {@code HALF_OPEN} episode into a fresh
-   * {@code HALF_OPEN} episode owning one probe slot once {@code singleTestIntervalMs} has elapsed.
+   * {@code HALF_OPEN} episode owning one probe slot once {@code openDuration} has elapsed.
    *
    * @param current the observed epoch snapshot
    * @param now     the current monotonic timestamp in milliseconds
@@ -345,7 +342,7 @@ public class CircuitBreaker {
    *         not elapsed, or {@link #CAS_RETRY} if another thread updated the epoch concurrently
    */
   private long tryStartHalfOpen(Epoch current, long now, boolean reset) {
-    long intervalMs = config.getSingleTestIntervalMs();
+    long intervalMs = config.openDurationMillis();
     if (now - current.lastActivityMs < intervalMs) {
       return STAMP_REJECTED;
     }
@@ -353,12 +350,10 @@ public class CircuitBreaker {
     if (!epoch.compareAndSet(current, next)) {
       return CAS_RETRY;
     }
-    if (config.isLogEnabled()) {
-      if (reset) {
-        log.info("CB HALF_OPEN episode reset (no probe activity within {} ms)", intervalMs);
-      } else {
-        log.info("CB HALF_OPEN probe");
-      }
+    if (reset) {
+      log.info("CB HALF_OPEN episode reset (no probe activity within {} ms)", intervalMs);
+    } else {
+      log.info("CB HALF_OPEN probe");
     }
     return probeStamp(next.generation);
   }
@@ -416,7 +411,7 @@ public class CircuitBreaker {
    * @param success    {@code true} if the probe succeeded, {@code false} if it failed
    */
   private void probe(long generation, boolean success) {
-    int threshold = config.getConsecutiveSuccessThreshold();
+    int threshold = ZetaCircuitBreakerProperties.CONSECUTIVE_SUCCESS_THRESHOLD;
     for (;;) {
       Epoch current = currentEpoch();
       if (current.state != CircuitBreakerState.HALF_OPEN || current.generation != generation || current.inflight <= 0) {
@@ -427,9 +422,7 @@ public class CircuitBreaker {
       int nextSuccesses = current.consecutiveSuccesses + 1;
       if (success && nextSuccesses >= threshold) {
         if (epoch.compareAndSet(current, current.closed(true, rawSlice(now), now))) {
-          if (config.isLogEnabled()) {
-            log.info("CB CLOSED after {} consecutive successes", nextSuccesses);
-          }
+          log.info("CB CLOSED after {} consecutive successes", nextSuccesses);
           return;
         }
         continue;
@@ -439,7 +432,7 @@ public class CircuitBreaker {
       if (!epoch.compareAndSet(current, settled)) {
         continue;
       }
-      if (!success && config.isLogEnabled()) {
+      if (!success) {
         log.info("CB HALF_OPEN -> OPEN (probe failed, probeCredit={})", settled.probeCredit);
       }
       return;
@@ -562,7 +555,7 @@ public class CircuitBreaker {
     long volume = totalSuccess + totalFail;
     // A zero-volume window has no rate: (double) 0 / 0 is NaN, which compares false against
     // <= failThreshold (design decisions: load protection).
-    if (volume == 0L || volume < config.getRequestVolumeThreshold()) {
+    if (volume == 0L || volume < config.getMinRequests()) {
       return;
     }
     double rate = (double) totalFail / volume;
@@ -570,7 +563,7 @@ public class CircuitBreaker {
       return;
     }
 
-    if (epoch.compareAndSet(current, current.opened(now)) && config.isLogEnabled()) {
+    if (epoch.compareAndSet(current, current.opened(now))) {
       log.info("CB OPEN (failRate={}, total={})", rate, volume);
     }
   }
@@ -594,7 +587,7 @@ public class CircuitBreaker {
    * @return the maximum concurrent probes allowed for this episode
    */
   private int effectiveMaxProbes(Epoch current) {
-    return Math.max(1, (int) (config.getHalfOpenMaxProbes() * current.probeCredit));
+    return Math.max(1, (int) (ZetaCircuitBreakerProperties.HALF_OPEN_MAX_PROBES * current.probeCredit));
   }
 
   /**
@@ -677,71 +670,10 @@ public class CircuitBreaker {
     return ((window - floor) & WINDOW_MASK) > HALF_WINDOW_RANGE;
   }
 
-  /**
-   * Validates the arithmetic invariants of the circuit breaker window at construction time: the
-   * bucket count bounds the integer division that derives the bucket width, {@code window-time-ms}
-   * must be at least {@code window-buckets} so each bucket is at least 1ms wide, and the 24-bit
-   * window range bounds the millisecond-per-bucket scaling.
-   *
-   * @param config the configuration to validate
-   * @throws IllegalArgumentException if any invariant is violated
-   */
-  private static void validateConfig(ZetaProperties.CircuitBreaker config) {
-    int buckets = config.getWindowBuckets();
-    long windowTimeMs = config.getWindowTimeMs();
-    if (buckets <= 0) {
-      throw new IllegalArgumentException("window-buckets (" + buckets + ") must be > 0");
-    }
-    if (buckets > HALF_WINDOW_RANGE) {
-      throw new IllegalArgumentException("window-buckets (" + buckets + ") must be <= " + HALF_WINDOW_RANGE);
-    }
-    if (windowTimeMs < buckets) {
-      throw new IllegalArgumentException(
-        "window-time-ms (" + windowTimeMs + ") must be >= window-buckets (" + buckets + ")"
-      );
-    }
-    if (windowTimeMs > Long.MAX_VALUE / HALF_WINDOW_RANGE) {
-      throw new IllegalArgumentException("window-time-ms (" + windowTimeMs + ") is too large for the 24-bit window");
-    }
-  }
-
-  /**
-   * Resolves configured exception class names once at construction using Spring's context
-   * classloader resolution, logging and skipping any unloadable class names.
-   *
-   * @param classNames the configured fully qualified exception class names
-   * @return a flat array of resolved {@link Class} instances
-   */
-  private static Class<?>[] resolveClasses(@Nullable List<String> classNames) {
-    if (classNames == null || classNames.isEmpty()) {
-      return EMPTY_CLASSES;
-    }
-    List<Class<?>> resolved = new ArrayList<>(classNames.size());
-    for (String name : classNames) {
-      if (name == null || name.isBlank()) {
-        continue;
-      }
-      try {
-        resolved.add(ClassUtils.forName(name, null));
-      } catch (ClassNotFoundException | LinkageError ignored) {
-        log.warn("Exception class not loadable: {}", name);
-      }
-    }
-    return resolved.toArray(EMPTY_CLASSES);
-  }
-
-  /**
-   * Resolves the include whitelist, keeping "no whitelist configured" distinct from "whitelist
-   * configured but nothing loadable". Both resolve to zero classes, but only the first admits every
-   * exception as a failure; the second admits none, so a misspelled name or an absent optional
-   * driver narrows the breaker instead of silently turning every business exception into a trip.
-   *
-   * @param classNames the configured fully qualified exception class names
-   * @return the resolved classes, an empty array for a configured list that resolved nothing, or
-   *         {@code null} when no list is configured
-   */
   private static Class<?>@Nullable [] resolveIncludeClasses(@Nullable List<String> classNames) {
-    return classNames == null || classNames.isEmpty() ? null : resolveClasses(classNames);
+    return classNames == null || classNames.isEmpty()
+      ? null
+      : ZetaCircuitBreakerProperties.resolveThrowableClasses(classNames);
   }
 
   /**

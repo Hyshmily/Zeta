@@ -15,14 +15,25 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.app;
 
-import io.github.hyshmily.zeta.util.CollectionSizing;
+import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.transport.WorkerDiscovery;
+import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.util.Internal;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.Hashtable;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import javax.naming.Context;
@@ -36,29 +47,30 @@ import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Worker discovery through a Kubernetes headless Service: each ready pod has an SRV record whose
- * target is its stable DNS name, and the first label of that name is the node id.
+ * Worker discovery from DNS: parses {@code dns://<service>[?port=<portName>]}, expands unqualified
+ * service names using {@code /etc/resolv.conf} {@code search} domains when present, queries SRV
+ * records first, and falls back to A/AAAA lookup on {@link TransportProperties#DEFAULT_PORT} when
+ * SRV records are absent.
  *
- * <p>The record shape is why this works without a registry. A StatefulSet's pod
- * {@code zeta-worker-0} behind the headless Service {@code zeta-worker} publishes
- * {@code _stream._tcp.zeta-worker.&lt;ns&gt;.svc.cluster.local. SRV 0 100 9090
- * zeta-worker-0.zeta-worker.&lt;ns&gt;.svc.cluster.local.} — the target answers "which pod", the
- * port answers "which port", and the convention that a Worker's {@code zeta.worker.node-id} equals
- * its pod name answers "which node id". Discovery therefore needs no API server access and no
- * extra dependency, only the cluster's DNS.
- *
- * <p>A resolution failure returns an empty list rather than throwing: the caller keeps the live
- * streams, so a DNS blip cannot close half the topology. The same applies to an empty answer, which
- * is what a cold start or a scaled-to-zero Service looks like.
+ * <p>Each Worker's node id arrives on the connection's greeting heartbeat, so discovery needs no API
+ * server access or registry. A resolution failure returns an empty list rather than throwing so the
+ * caller keeps live streams untouched during transient DNS outages.
  */
 @Internal
 @Slf4j
 public final class DnsWorkerDiscovery implements WorkerDiscovery {
 
-  /** SRV rdata is whitespace-separated; the pattern is compiled once, not per record. */
-  private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+  /** Default SRV port name when {@code ?port=} is omitted from a {@code dns://} URI. */
+  public static final String DEFAULT_PORT_NAME = "stream";
 
-  /** The bounded JNDI environment: a broken resolver must not hold a refresh thread for its default. */
+  /** Prefix identifying DNS discovery in {@code zeta.workers}. */
+  static final String URI_SCHEME = "dns://";
+
+  private static final Path RESOLV_CONF = Path.of("/etc/resolv.conf");
+  private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+  private static final String[] SRV = { "SRV" };
+
+  /** Bounded JNDI environment so a broken resolver cannot block refresh threads indefinitely. */
   private static final Map<String, String> JNDI_ENV = Map.of(
     Context.INITIAL_CONTEXT_FACTORY,
     "com.sun.jndi.dns.DnsContextFactory",
@@ -70,85 +82,246 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     "2"
   );
 
-  private static final String[] SRV = { "SRV" };
-
   private final AtomicBoolean failureLogged = new AtomicBoolean();
-
+  private final AddressLookup addressLookup;
+  private final List<String> candidates;
   private final String portName;
   private final String service;
   private final Lookup lookup;
 
   /**
-   * Creates the default discovery, which queries DNS through JNDI.
+   * Parses {@code dns://<service>[?port=<portName>]} using JNDI SRV lookup, system A/AAAA fallback,
+   * and {@code /etc/resolv.conf} search-domain expansion.
    *
-   * @param service  the headless Service, e.g. {@code zeta-worker.order.svc.cluster.local}
-   * @param portName the Service port name whose SRV records to read, e.g. {@code stream}
+   * @param uri the discovery URI
+   * @return the configured discovery
+   * @throws IllegalArgumentException when the URI is malformed or carries unsupported parameters
    */
-  public DnsWorkerDiscovery(String service, String portName) {
-    this(service, portName, DnsWorkerDiscovery::jndiLookup);
+  public static DnsWorkerDiscovery fromUri(String uri) {
+    String trimmed = uri == null ? "" : uri.trim();
+    URI parsed;
+    try {
+      parsed = URI.create(trimmed);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Invalid dns:// Worker URI: " + uri, e);
+    }
+    if (!"dns".equalsIgnoreCase(parsed.getScheme()) || !trimmed.regionMatches(true, 0, URI_SCHEME, 0, 6)) {
+      throw new IllegalArgumentException("Worker DNS URI must start with dns://, got: " + uri);
+    }
+    if (parsed.getUserInfo() != null) {
+      throw new IllegalArgumentException("Worker DNS URI must not contain user info, got: " + uri);
+    }
+    if (parsed.getFragment() != null) {
+      throw new IllegalArgumentException("Worker DNS URI must not contain a fragment, got: " + uri);
+    }
+    String host = parsed.getHost();
+    if (host == null || host.isBlank()) {
+      throw new IllegalArgumentException("Worker DNS URI must specify a service name, got: " + uri);
+    }
+    if (parsed.getPort() != -1) {
+      throw new IllegalArgumentException("Worker DNS URI must not specify a numeric port, got: " + uri);
+    }
+    String path = parsed.getRawPath();
+    if (path != null && !path.isEmpty() && !"/".equals(path)) {
+      throw new IllegalArgumentException("Worker DNS URI must not contain a path, got: " + uri);
+    }
+    String portName = parsePortQuery(parsed.getRawQuery(), uri);
+    return new DnsWorkerDiscovery(host, portName);
   }
 
   /**
-   * Creates a discovery over an injected lookup, which is how the parsing is tested without a
-   * cluster.
+   * Creates the default discovery using JNDI SRV lookup, A/AAAA fallback, and
+   * {@code /etc/resolv.conf} search domains.
    *
-   * @param service  the headless Service name
+   * @param service  the Service name, e.g. {@code zeta-worker} or {@code zeta-worker.order.svc.cluster.local}
+   * @param portName the Service port name whose SRV records to read, e.g. {@code stream}
+   */
+  public DnsWorkerDiscovery(String service, String portName) {
+    this(
+      service,
+      portName,
+      DnsWorkerDiscovery::jndiLookup,
+      DnsWorkerDiscovery::inetAddressLookup,
+      readSearchDomains(RESOLV_CONF)
+    );
+  }
+
+  /**
+   * Creates a discovery over an injected SRV lookup (no A/AAAA fallback or search expansion).
+   *
+   * @param service  the Service name
    * @param portName the Service port name
    * @param lookup   returns the raw SRV records of a query name
    */
   DnsWorkerDiscovery(String service, String portName, Lookup lookup) {
+    this(service, portName, lookup, name -> List.of(), List.of());
+  }
+
+  /**
+   * Creates a discovery over injected SRV lookup, A/AAAA fallback, and search domains.
+   *
+   * @param service       the Service name
+   * @param portName      the Service port name
+   * @param lookup        returns the raw SRV records of a query name
+   * @param addressLookup returns resolved IPv4/IPv6 addresses when SRV records are absent
+   * @param searchDomains search suffixes from {@code /etc/resolv.conf}
+   */
+  DnsWorkerDiscovery(
+    String service,
+    String portName,
+    Lookup lookup,
+    AddressLookup addressLookup,
+    List<String> searchDomains
+  ) {
     if (service == null || service.isBlank()) {
       throw new IllegalArgumentException("service must not be blank");
     }
     if (portName == null || portName.isBlank()) {
       throw new IllegalArgumentException("portName must not be blank");
     }
-    this.service = stripTrailingDot(service.trim());
+    String trimmedService = service.trim();
+    boolean rooted = trimmedService.endsWith(".");
+    this.service = stripTrailingDot(trimmedService);
     this.portName = portName.trim();
     this.lookup = lookup;
+    this.addressLookup = addressLookup;
+    this.candidates = buildCandidates(this.service, rooted, searchDomains);
   }
 
   @Override
   public List<WorkerEndpoint> resolve() {
-    List<String> records;
+    Set<WorkerEndpoint> unique = new TreeSet<>(
+      Comparator.comparing(WorkerEndpoint::host).thenComparingInt(WorkerEndpoint::port)
+    );
     try {
-      records = lookup.lookup("_" + portName + "._tcp." + service);
+      for (String candidate : candidates) {
+        List<String> records = lookup.lookup("_" + portName + "._tcp." + candidate);
+        for (String record : records) {
+          WorkerEndpoint endpoint = parseSrv(record);
+          if (endpoint != null) {
+            unique.add(endpoint);
+          }
+        }
+
+        if (!unique.isEmpty()) {
+          failureLogged.set(false);
+          return List.copyOf(unique);
+        }
+      }
+
+      for (String candidate : candidates) {
+        List<String> addresses = addressLookup.lookup(candidate);
+        for (String address : addresses) {
+          if (address != null && !address.isBlank()) {
+            unique.add(new WorkerEndpoint(address.trim(), TransportProperties.DEFAULT_PORT));
+          }
+        }
+
+        if (!unique.isEmpty()) {
+          failureLogged.set(false);
+          return List.copyOf(unique);
+        }
+      }
     } catch (RuntimeException e) {
-      // One WARN per outage: the cold-start retry runs every second, and a resolver that stays down
-      // would otherwise write the same stack trace on every attempt.
+      // One WARN per outage: cold-start retry runs every second, so repeated failures log at DEBUG.
       if (failureLogged.compareAndSet(false, true)) {
-        log.warn("Worker SRV lookup for {} failed; keeping the live streams", service, e);
+        log.warn("Worker DNS lookup for {} failed; keeping the live streams", service, e);
       } else {
-        log.debug("Worker SRV lookup for {} still failing", service, e);
+        log.debug("Worker DNS lookup for {} still failing", service, e);
       }
       return List.of();
     }
     failureLogged.set(false);
-    if (records.isEmpty()) {
-      log.debug("No SRV records for {} yet", service);
-      return List.of();
-    }
-
-    // One endpoint per node id: a repeated SRV target is the same pod announced twice, not two pods.
-    Map<String, WorkerEndpoint> byNodeId = new HashMap<>(CollectionSizing.capacity(records.size()));
-    for (String record : records) {
-      WorkerEndpoint endpoint = parse(record);
-      if (endpoint != null) {
-        byNodeId.putIfAbsent(endpoint.nodeId(), endpoint);
-      }
-    }
-    List<WorkerEndpoint> endpoints = new ArrayList<>(byNodeId.values());
-    endpoints.sort(Comparator.comparing(WorkerEndpoint::nodeId));
-    return endpoints;
+    log.debug("No SRV or A/AAAA records for {} yet", service);
+    return List.of();
   }
 
   /**
-   * Parses one SRV record, {@code priority weight port target}.
-   *
-   * @param record the raw rdata
-   * @return the endpoint, or {@code null} when the record is malformed (skipped, not fatal)
+   * Reads {@code search} and {@code domain} entries from a {@code resolv.conf} file, returning an
+   * empty list when the file is absent or unreadable.
    */
-  private static @Nullable WorkerEndpoint parse(String record) {
+  static List<String> readSearchDomains(Path resolvConf) {
+    if (!Files.isRegularFile(resolvConf)) {
+      return List.of();
+    }
+
+    Set<String> domains = new LinkedHashSet<>();
+    try {
+      for (String rawLine : Files.readAllLines(resolvConf, StandardCharsets.UTF_8)) {
+        String line = stripComment(rawLine).trim();
+        if (line.isEmpty()) {
+          continue;
+        }
+
+        String[] parts = WHITESPACE.split(line);
+        if (parts.length < 2) {
+          continue;
+        }
+
+        if ("search".equals(parts[0]) || "domain".equals(parts[0])) {
+          for (int i = 1; i < parts.length; i++) {
+            String domain = stripTrailingDot(parts[i].trim());
+            if (!domain.isEmpty()) {
+              domains.add(domain);
+            }
+          }
+        }
+      }
+    } catch (IOException | SecurityException e) {
+      log.debug("Unable to read DNS search domains from {}", resolvConf, e);
+      return List.of();
+    }
+    return List.copyOf(domains);
+  }
+
+  private static List<String> buildCandidates(String service, boolean rooted, List<String> searchDomains) {
+    if (rooted || service.indexOf('.') >= 0 || searchDomains.isEmpty()) {
+      return List.of(service);
+    }
+
+    Set<String> ordered = new LinkedHashSet<>(searchDomains.size() + 1);
+    for (String domain : searchDomains) {
+      String cleaned = stripTrailingDot(domain.trim());
+      if (!cleaned.isEmpty()) {
+        ordered.add(service + "." + cleaned);
+      }
+    }
+
+    ordered.add(service);
+    return List.copyOf(ordered);
+  }
+
+  private static String parsePortQuery(@Nullable String rawQuery, String uri) {
+    if (rawQuery == null || rawQuery.isEmpty()) {
+      return DEFAULT_PORT_NAME;
+    }
+
+    String portName = null;
+    for (String param : rawQuery.split("&")) {
+      if (param.isEmpty()) {
+        continue;
+      }
+
+      int eq = param.indexOf('=');
+      if (eq <= 0 || eq == param.length() - 1) {
+        throw new IllegalArgumentException("Invalid query parameter in Worker DNS URI: " + uri);
+      }
+
+      String key = param.substring(0, eq);
+      String value = param.substring(eq + 1);
+      if (!"port".equals(key) || value.isBlank()) {
+        throw new IllegalArgumentException("Worker DNS URI only supports non-blank ?port=<portName>, got: " + uri);
+      }
+
+      if (portName != null) {
+        throw new IllegalArgumentException("Duplicate port parameter in Worker DNS URI: " + uri);
+      }
+      portName = value.trim();
+    }
+    return portName == null ? DEFAULT_PORT_NAME : portName;
+  }
+
+  private static @Nullable WorkerEndpoint parseSrv(String record) {
     String[] parts = WHITESPACE.split(record.trim());
     if (parts.length != 4) {
       log.debug("Skipping malformed SRV record: {}", record);
@@ -156,36 +329,39 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     }
 
     String target = stripTrailingDot(parts[3]);
-    int nodeSeparator = target.indexOf('.');
-    if (nodeSeparator <= 0) {
-      // A bare host has no first label to use as the node id.
-      log.debug("Skipping SRV target without a node label: {}", target);
+    if (target.isBlank()) {
+      log.debug("Skipping SRV record with a blank target: {}", record);
       return null;
     }
+
     try {
-      return new WorkerEndpoint(target.substring(0, nodeSeparator), target, Integer.parseInt(parts[2]));
+      return new WorkerEndpoint(target, Integer.parseInt(parts[2]));
     } catch (RuntimeException e) {
       log.debug("Skipping unusable SRV record: {}", record, e);
       return null;
     }
   }
 
+  private static String stripComment(String line) {
+    int hash = line.indexOf('#');
+    int semi = line.indexOf(';');
+    int cut = hash < 0 ? semi : (semi < 0 ? hash : Math.min(hash, semi));
+    return cut < 0 ? line : line.substring(0, cut);
+  }
+
   private static String stripTrailingDot(String value) {
     return value.endsWith(".") ? value.substring(0, value.length() - 1) : value;
   }
 
-  /**
-   * The raw SRV rdata of one query name.
-   */
+  /** Raw SRV rdata lookup for one query name. */
   @FunctionalInterface
   interface Lookup {
-    /**
-     * Queries the SRV records.
-     *
-     * @param name the query name, e.g. {@code _stream._tcp.zeta-worker.order.svc.cluster.local}
-     * @return the raw records, never {@code null}; an empty list when the name has none
-     * @throws RuntimeException when the lookup cannot be performed at all
-     */
+    List<String> lookup(String name);
+  }
+
+  /** A/AAAA fallback lookup for one service name. */
+  @FunctionalInterface
+  interface AddressLookup {
     List<String> lookup(String name);
   }
 
@@ -219,6 +395,19 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
           // A lookup already produced its answer; a failed close leaks nothing but a socket.
         }
       }
+    }
+  }
+
+  private static List<String> inetAddressLookup(String name) {
+    try {
+      InetAddress[] addresses = InetAddress.getAllByName(name);
+      List<String> hosts = new ArrayList<>(addresses.length);
+      for (InetAddress address : addresses) {
+        hosts.add(address.getHostAddress());
+      }
+      return hosts;
+    } catch (UnknownHostException e) {
+      return List.of();
     }
   }
 }

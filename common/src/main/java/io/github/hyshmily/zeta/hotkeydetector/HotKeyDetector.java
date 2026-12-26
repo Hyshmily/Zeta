@@ -19,6 +19,7 @@ import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.invalidCacheKey;
 
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.AddResult;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
+import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -28,34 +29,35 @@ import org.jspecify.annotations.Nullable;
  * The inbound edge of the local sketch: the only place that turns read-path
  * traffic into sketch writes.
  *
- * <p>It does <b>not</b> implement {@code TopK}: query-side callers (actuator,
- * Micrometer, the facade's ranking) inject the
- * {@link io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK} bean and talk
- * to the {@link HeavyKeeper} bean directly, while this class owns the write
- * edge and the lenient membership probe below (design decisions: access
- * counting):
+ * <p>It does <b>not</b> implement {@link TopK}: query-side callers (actuator,
+ * Micrometer, the facade's ranking) inject the {@link TopK} bean and talk to
+ * it directly, while this class owns the write edge and the lenient membership
+ * probe below (design decisions: access counting):
  *
  * <ul>
  *   <li>{@link #addDirect} — one synchronous single-key write
  *       ({@code DETECT_ONLY} tag mode).</li>
  *   <li>{@link #ingest} — the batched flush the shared {@code AccessCounter}
- *       tide drives every {@code detect-interval-ms}.</li>
+ *       tide drives every {@code zeta.detector.interval}.</li>
  *   <li>{@link #contains} — the lenient membership probe the read path and
  *       local promotion use; an invalid key answers {@code false} instead of
  *       reaching the strict sketch kernel.</li>
  * </ul>
  *
- * <p>The admission sink is forwarded from the sketch so the cache layer can
- * learn about newly admitted keys without depending on {@link HeavyKeeper}.
- * The sink runs on the admitting thread after the sketch's admission lock is
- * released and must not block.
+ * <p>The detector depends on the {@link TopK} contract rather than the concrete
+ * {@link HeavyKeeper}, so a deployment that registers its own {@code TopK} bean
+ * keeps working: the default {@code zetaTopK} bean steps aside and this class
+ * addresses whatever sketch the context provides. The admission sink is
+ * forwarded from the sketch so the cache layer can learn about newly admitted
+ * keys without depending on {@link HeavyKeeper}. The sink runs on the admitting
+ * thread after the sketch's admission lock is released and must not block.
  *
  * <p>Thread-safe: every method delegates to the thread-safe sketch.
  */
 @Internal
 public class HotKeyDetector {
 
-  private final HeavyKeeper heavyKeeper;
+  private final TopK topK;
 
   /**
    * Receives keys that newly enter the TopK set. Registered by the cache layer;
@@ -66,11 +68,11 @@ public class HotKeyDetector {
   /**
    * Creates the detector over the given sketch.
    *
-   * @param heavyKeeper the underlying sketch-based TopK implementation
+   * @param topK the underlying sketch-based TopK implementation (never {@code null})
    */
-  public HotKeyDetector(HeavyKeeper heavyKeeper) {
-    this.heavyKeeper = heavyKeeper;
-    heavyKeeper.setAdmissionListener(this::publishAdmitted);
+  public HotKeyDetector(TopK topK) {
+    this.topK = topK;
+    topK.setAdmissionListener(this::publishAdmitted);
   }
 
   /**
@@ -102,7 +104,7 @@ public class HotKeyDetector {
     if (invalidCacheKey(key)) {
       return AddResult.cold();
     }
-    return heavyKeeper.addDirect(key, increment);
+    return topK.addDirect(key, increment);
   }
 
   /**
@@ -116,7 +118,7 @@ public class HotKeyDetector {
    * @param keyCounts the batch's snapshot (never mutated, may be empty)
    */
   public void ingest(Map<String, Long> keyCounts) {
-    heavyKeeper.ingestBatch(keyCounts);
+    topK.ingestBatch(keyCounts);
   }
 
   /**
@@ -131,7 +133,7 @@ public class HotKeyDetector {
    * @param size   the number of valid entries
    */
   public void ingest(String[] keys, long[] counts, int size) {
-    heavyKeeper.ingestBatch(keys, counts, size);
+    topK.ingestBatch(keys, counts, size);
   }
 
   /**
@@ -141,6 +143,6 @@ public class HotKeyDetector {
    * @return {@code true} if the key is present in the current TopK ranking
    */
   public boolean contains(String key) {
-    return !invalidCacheKey(key) && heavyKeeper.contains(key);
+    return !invalidCacheKey(key) && topK.contains(key);
   }
 }

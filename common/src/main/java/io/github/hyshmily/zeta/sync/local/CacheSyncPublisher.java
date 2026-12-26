@@ -17,6 +17,8 @@ package io.github.hyshmily.zeta.sync.local;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.hyshmily.zeta.sync.SyncEvent;
+import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.transport.wire.ByteWriter;
@@ -29,7 +31,6 @@ import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import org.jspecify.annotations.Nullable;
 
@@ -42,7 +43,7 @@ import org.jspecify.annotations.Nullable;
  * one per-key deduplication cache over the monotonic {@code dataVersion} space, where strictly
  * newer versions win and an equal-version INVALIDATE outranks a REFRESH.
  *
- * @see CacheSyncListener
+ * @see SyncReceiver
  * @see SyncEvent
  */
 @Internal
@@ -86,8 +87,8 @@ public class CacheSyncPublisher {
       ByteWriter.utf8Length(identity.instanceId());
     this.batchPayloadBudget = Math.max(0L, SyncEntry.MAX_BATCH_BYTES - headerBytes);
     this.recentBroadcasts = Caffeine.newBuilder()
-      .expireAfterWrite(properties.getDedupWindowSeconds(), TimeUnit.SECONDS)
-      .maximumSize(properties.getDedupMaxSize())
+      .expireAfterWrite(CacheSyncProperties.DEDUP_WINDOW_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+      .maximumSize(CacheSyncProperties.DEDUP_MAX_SIZE)
       .build();
   }
 
@@ -131,9 +132,9 @@ public class CacheSyncPublisher {
     boolean published = true;
     List<SyncEntry> chunk = new ArrayList<>(Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES));
     for (SyncEntry entry : entries) {
-      long cost = ByteWriter.utf8Length(entry.key()) + 13L;
-      if (!chunk.isEmpty() && (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES || chunkBytes + cost > batchPayloadBudget)) {
-        published &= publishBatchChunk(chunk);
+      long cost = entryCost(entry);
+      if (chunkFull(chunk, chunkBytes, cost)) {
+        published &= publishBatchChunk(SyncType.INVALIDATE, chunk);
         // Safe to reuse: publishBatchChunk encodes and sends synchronously without retaining chunk.
         chunk.clear();
         chunkBytes = 0L;
@@ -141,8 +142,54 @@ public class CacheSyncPublisher {
       chunk.add(entry);
       chunkBytes += cost;
     }
-    published &= publishBatchChunk(chunk);
+    published &= publishBatchChunk(SyncType.INVALIDATE, chunk);
     return published;
+  }
+
+  /**
+   * Broadcasts multi-key REFRESH hints, deduplicating each entry through the shared per-key claim
+   * window and splitting chunks at both {@link SyncEntry#MAX_BATCH_ENTRIES} and
+   * {@link SyncEntry#MAX_BATCH_BYTES}.
+   *
+   * <p>A chunk of one entry uses the single-key REFRESH encoding; larger chunks use the batched
+   * REFRESH encoding. When a chunk fails to publish or throws, only claims installed by this call
+   * for that chunk are released.
+   *
+   * @param entries validated key/version pairs to refresh; empty is a no-op
+   * @return number of undelivered entries ({@code 0} when every entry published or was suppressed)
+   */
+  public int broadcastRefreshBatch(List<SyncEntry> entries) {
+    if (entries.isEmpty()) {
+      return 0;
+    }
+    int failed = 0;
+    long chunkBytes = 0L;
+    List<SyncEntry> chunk = null;
+    List<BroadcastClaim> claims = null;
+    for (SyncEntry entry : entries) {
+      BroadcastClaim claim = claim(entry.key(), entry.version(), SyncType.REFRESH);
+      if (claim == null) {
+        continue;
+      }
+      long cost = entryCost(entry);
+      if (chunk == null || claims == null) {
+        int initial = Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES);
+        chunk = new ArrayList<>(initial);
+        claims = new ArrayList<>(initial);
+      } else if (chunkFull(chunk, chunkBytes, cost)) {
+        failed += publishRefreshChunk(chunk, claims);
+        chunk.clear();
+        claims.clear();
+        chunkBytes = 0L;
+      }
+      chunk.add(entry);
+      claims.add(claim);
+      chunkBytes += cost;
+    }
+    if (chunk != null && claims != null && !chunk.isEmpty()) {
+      failed += publishRefreshChunk(chunk, claims);
+    }
+    return failed;
   }
 
   /**
@@ -174,22 +221,50 @@ public class CacheSyncPublisher {
     return sendFailureCounter.sum();
   }
 
+  private static long entryCost(SyncEntry entry) {
+    return ByteWriter.utf8Length(entry.key()) + 13L;
+  }
+
+  private boolean chunkFull(List<SyncEntry> chunk, long chunkBytes, long cost) {
+    return !chunk.isEmpty() && (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES || chunkBytes + cost > batchPayloadBudget);
+  }
+
+  private int publishRefreshChunk(List<SyncEntry> chunk, List<BroadcastClaim> claims) {
+    int count = chunk.size();
+    boolean sent = false;
+    try {
+      sent =
+        count == 1
+          ? publishSync(SyncType.REFRESH, chunk.get(0).key(), chunk.get(0).version())
+          : publishBatchChunk(SyncType.REFRESH, chunk);
+      return sent ? 0 : count;
+    } finally {
+      if (!sent) {
+        ConcurrentMap<String, BroadcastClaim> map = recentBroadcasts.asMap();
+        for (int i = 0; i < count; i++) {
+          map.remove(chunk.get(i).key(), claims.get(i));
+        }
+      }
+    }
+  }
+
   /**
    * Encodes and publishes one bounded batch chunk.
    *
    * <p>The binary encoder always produces a well-formed frame for a non-null chunk; an allocation
-   * failure here is an OOM, never a frame that should be silently re-sent as 1000 individual
-   * invalidations.
+   * failure here is an OOM, never a frame that should be silently re-sent as individual messages.
    *
-   * @param chunk non-empty chunk of at most {@link SyncEntry#MAX_BATCH_ENTRIES} valid entries
+   * @param batchType either {@link SyncType#INVALIDATE} or {@link SyncType#REFRESH}
+   * @param chunk     non-empty chunk of at most {@link SyncEntry#MAX_BATCH_ENTRIES} valid entries
    * @return {@code true} when the frame reached a Worker
    */
-  private boolean publishBatchChunk(List<SyncEntry> chunk) {
+  private boolean publishBatchChunk(SyncType batchType, List<SyncEntry> chunk) {
     return publishFrame(
       WireCodec.encodeSyncBatch(
         appName,
         identity.instanceId(),
         identity.nodeId(),
+        batchType,
         TimeSource.currentTimeMillis(),
         chunk
       )

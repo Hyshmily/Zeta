@@ -15,9 +15,10 @@
  */
 package io.github.hyshmily.zeta.annotation;
 
-import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
+import io.github.hyshmily.zeta.policy.PutPolicy;
 import java.lang.annotation.Documented;
 import java.lang.annotation.ElementType;
+import java.lang.annotation.Repeatable;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
@@ -32,6 +33,15 @@ import java.lang.annotation.Target;
  * rejected when the bean is proxied because it can never produce a value; a
  * non-void method returning {@code null} writes nothing — {@code null} is never
  * cached.
+ *
+ * <p>
+ * <b>Repeatable: several writes per method.</b> A method may carry more than one
+ * {@code @ZetaPut} (Java wraps them in {@link ZetaPuts}) — for example a primary-key entry plus
+ * one secondary-index entry per call. Every declaration is its own write with its own key,
+ * condition, unless, TTLs, sync/immediate flags, and the writes execute in declaration order.
+ * One declaration's {@code condition} being {@code false} skips only that write; the body still
+ * runs once and the remaining writes and co-declared {@link ZetaInvalidate} declarations are
+ * unaffected.
  *
  * <p>
  * <b>The key is a caller-written string.</b> There is no namespace and no implicit default key, so
@@ -50,12 +60,19 @@ import java.lang.annotation.Target;
  * <p>
  * {@link #sync()} selects whether the write is announced to peer instances.
  * The value stays on the writing node; peers drop their copy and reload it
- * through their own loader on the next read. The default is {@code false}:
- * local-only, the same default {@code PutPolicy.defaults()} carries, so moving a
- * declaration from the annotation to {@code zeta.put(k, v, PutPolicy.defaults())}
- * cannot silently start broadcasting to the cluster. Set it to {@code true} when
- * peers must stop serving the old value; a local-only entry stays stale on peers
- * until its hard TTL expires.
+ * through their own loader on the next read. The default is {@code true}:
+ * cluster-synced, the same default {@code PutPolicy.defaults()} carries — in
+ * standalone mode ({@code zeta.sync.enabled=false}) sync is a zero-cost no-op,
+ * while in a cluster a forgotten sync would let peers serve the old value for
+ * up to the entry's hard TTL. Set it to {@code false} (matching
+ * {@code PutPolicy.localOnly()}) only when a local-only entry is intended; a
+ * local-only entry stays stale on peers until its hard TTL expires.
+ *
+ * <p>
+ * {@link #immediate()} mirrors {@code PutPolicy.withImmediate(true)} (and
+ * {@link io.github.hyshmily.zeta.policy.InvalidatePolicy#immediate()}): {@code false} (default) lets the facade defer the write
+ * to after-commit when the transaction advice sits outside this cache advice, while {@code true}
+ * bypasses that deferral so the write lands before the transaction commits.
  *
  * <p>
  * Only a normal return is written — a body that throws writes nothing. The
@@ -66,16 +83,18 @@ import java.lang.annotation.Target;
  * rolled-back write is never cached.
  *
  * <p>
- * <b>Removals may ride along.</b> The write and any number of {@link ZetaInvalidate} declarations
- * belong to one method: "write the primary entry, and drop the index and list entries that now
- * describe a stale set" is one business action. Each co-declared removal keeps its own target,
- * {@code condition}, {@code scope}, and {@code beforeInvocation} phase: pre-invocation removals run
- * before the body (after validating any result-independent write key), and post-invocation removals
- * run after the write. {@link #condition()} gates the whole invocation (a {@code false} result skips
- * both the write and all co-declared removals), whereas a {@code null} return, an empty
- * {@code Optional}, a {@code null} {@code #result}-derived key, or an {@link #unless()} veto skips
- * the write only — post-invocation removals still run because the body already committed. A
- * {@code @ZetaCached} view is still exclusive with them — see {@link ZetaCached}.
+ * <b>Removals may ride along.</b> The write(s) and any number of {@link ZetaInvalidate}
+ * declarations belong to one method: "write the primary entry, and drop the index and list entries
+ * that now describe a stale set" is one business action. Each co-declared removal keeps its own
+ * target, {@code condition}, {@code scope}, and {@code beforeInvocation} phase: pre-invocation
+ * removals run before the body (after validating any result-independent write key), and
+ * post-invocation removals run after the writes. Each {@link #condition()} gates <b>only its own
+ * write</b> — a {@code false} result skips that write alone and never suppresses a co-declared
+ * {@code @ZetaInvalidate}, whose own {@code condition} is the only guard that can skip it.
+ * Conversely a {@code null} return, an empty {@code Optional}, a {@code null}
+ * {@code #result}-derived key, or an {@link #unless()} veto skips only that write — post-invocation
+ * removals still run because the body already committed. A {@code @ZetaCached} view is still
+ * exclusive with them — see {@link ZetaCached}.
  *
  * <p>
  * A method returning {@code Optional<T>} writes the unwrapped {@code T}; an empty
@@ -88,7 +107,8 @@ import java.lang.annotation.Target;
  * }
  *
  * @ZetaPut(key = "'users:' + #result.id", unless = "#result.status != 'ACTIVE'")
- * @ZetaInvalidate(prefix = "'users:list:'")
+ * @ZetaPut(key = "'users:email:' + #result.email")
+ * @ZetaInvalidate(clearPrefix = "'users:list:'")
  * User create(User user) {
  *   return repository.insert(user);
  * }
@@ -97,6 +117,7 @@ import java.lang.annotation.Target;
 @Target({ ElementType.METHOD, ElementType.ANNOTATION_TYPE })
 @Retention(RetentionPolicy.RUNTIME)
 @Documented
+@Repeatable(ZetaPuts.class)
 public @interface ZetaPut {
   /**
    * SpEL expression resolving the cache key, evaluated once per call. The
@@ -108,18 +129,34 @@ public @interface ZetaPut {
    * <p>Mandatory for the same reason as {@link ZetaCached#key()}: with no namespace and no
    * canonical argument encoding there is nothing an absent expression could mean. The result is
    * the key text — a non-{@code String} scalar is converted, a container is rejected, and a blank
-   * result fails the call.
+   * result fails the call. The common {@code "'users:' + #id"} shape fails with the null-key error
+   * when {@code #id} is {@code null} instead of concatenating {@code "users:null"}.
    *
    * @return the key expression
    */
   String key();
 
   /**
-   * SpEL expression deciding whether this call performs any cache work, evaluated before the key,
-   * before any co-declared {@link ZetaInvalidate}, and before the body. A {@code false} result runs
-   * the body directly, skipping both the write and any co-declared invalidations; it is the
-   * supported way to skip caching for a nullable key argument without making the key expression
-   * accept a null argument.
+   * Literal prefix prepended to the key resolved from {@link #key()}, so a bare id can address one
+   * key family without a SpEL projection: {@code @ZetaPut(key = "#user.id", keyPrefix = "users:")}
+   * writes {@code users:42}. The text is taken verbatim (no SpEL evaluation; {@code ${...}}
+   * placeholders are resolved like other attributes), and the resulting full key is validated as
+   * usual; a {@code null} key never becomes the bare prefix. Empty means no prefix.
+   *
+   * <p>Symmetric with {@link ZetaCached#keyPrefix()} and {@link ZetaInvalidate#keyPrefix()}.
+   *
+   * @return the literal prefix to prepend, or empty for none
+   */
+  String keyPrefix() default "";
+
+  /**
+   * SpEL expression deciding whether this write performs its cache work, evaluated before the key,
+   * before the body, and independently of every other write or co-declared
+   * {@link ZetaInvalidate} on the method. A {@code false} result runs the body directly for this
+   * write: it skips <b>only this</b> write's key resolution and put, while other
+   * {@code @ZetaPut} declarations and co-declared {@code @ZetaInvalidate} declarations still run
+   * according to their own conditions. It is the supported way to skip caching for a nullable key
+   * argument without making the key expression accept a null argument.
    *
    * <p>
    * {@code #result} is not available: use {@link #unless()} for a result-based
@@ -151,7 +188,8 @@ public @interface ZetaPut {
    *
    * <p>Accepted forms (surrounding whitespace is trimmed):
    * <ul>
-   * <li>Empty/blank or {@code "0"}: inherits {@code zeta.local.hard-ttl-ms}.</li>
+   * <li>Empty/blank or {@code "0"}: inherits the key's pattern {@code Ttl} contract, then
+   * {@code zeta.cache.hard-ttl} when no pattern declares one.</li>
    * <li>Human-readable durations: {@code "500ms"}, {@code "30s"}, {@code "5m"}, {@code "1h"},
    * {@code "7d"} (case-insensitive suffixes {@code ms}, {@code s}, {@code m}, {@code h}, {@code d})
    * and ISO-8601 durations ({@code "PT5M"}, {@code "P7D"} via {@link java.time.Duration#parse}).
@@ -188,25 +226,40 @@ public @interface ZetaPut {
    * or a duration/keyword {@link String}.
    *
    * <p>Keyword rules specific to {@code softTtl}: {@code "off"} (case-insensitive, {@code softTtl}
-   * only) and {@code "-1"} disable the soft window outright, {@code ""} or {@code "0"} inherits
-   * {@code zeta.local.soft-ttl-ms}, positive durations extend up to {@code 2147483647000} ms, and
-   * {@code "permanent"} is rejected on {@code softTtl}.
+   * only) and {@code "-1"} disable the soft window outright, {@code ""} or {@code "0"} inherits the
+   * key's pattern {@code Ttl} contract and stays disabled when the contract declares no soft
+   * window — there is no global soft TTL default, positive durations extend up to
+   * {@code 2147483647000} ms, and {@code "permanent"} is rejected on {@code softTtl}.
    *
    * @return the soft TTL literal, duration, placeholder, or expression
    */
   String softTtl() default "";
 
   /**
-   * Whether this write is announced to peer instances. {@code true} writes the
+   * Whether this write is announced to peer instances. {@code true} (default) writes the
    * value locally and tells every peer to <b>drop</b> its copy at this write's
    * version; the value never travels, so each peer reloads the key through its
-   * own loader on the next read. {@code false} (default) leaves peers on their
+   * own loader on the next read. {@code false} leaves peers on their
    * own copy until their hard TTL expires.
    *
-   * <p>The default matches {@code PutPolicy.defaults()}, which is local-only: one spelling of
-   * "neither side said anything" instead of two that disagree.
+   * <p>The default matches {@code PutPolicy.defaults()}, which is cluster-synced: one spelling of
+   * "neither side said anything" instead of two that disagree. In standalone mode
+   * ({@code zeta.sync.enabled=false}) sync is a no-op, so the default costs nothing there.
    *
    * @return whether peers are told to invalidate the key
    */
-  boolean sync() default false;
+  boolean sync() default true;
+
+  /**
+   * Whether this write bypasses active-transaction {@code afterCommit} deferral, matching
+   * {@code PutPolicy.withImmediate(true)}.
+   *
+   * <p>{@code false} (default) lets the facade defer the write to after-commit when a transaction
+   * is active and the transaction advice sits outside the cache advice, so a rollback never leaves
+   * a cached value behind. {@code true} writes immediately even inside an active transaction; use
+   * it only when the caller deliberately wants the write visible before commit.
+   *
+   * @return {@code true} to bypass active-transaction deferral
+   */
+  boolean immediate() default false;
 }

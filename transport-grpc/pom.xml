@@ -19,10 +19,6 @@
   <name>Zeta gRPC Transport</name>
   <description>Bidirectional streaming transport for Zeta app reports and Worker decisions</description>
 
-  <properties>
-    <grpc.version>1.85.1</grpc.version>
-  </properties>
-
   <dependencies>
     <dependency>
       <groupId>io.github.hyshmily</groupId>
@@ -33,17 +29,14 @@
     <dependency>
       <groupId>io.grpc</groupId>
       <artifactId>grpc-api</artifactId>
-      <version>${grpc.version}</version>
     </dependency>
     <dependency>
       <groupId>io.grpc</groupId>
       <artifactId>grpc-stub</artifactId>
-      <version>${grpc.version}</version>
     </dependency>
     <dependency>
       <groupId>io.grpc</groupId>
       <artifactId>grpc-netty-shaded</artifactId>
-      <version>${grpc.version}</version>
     </dependency>
 
     <dependency>
@@ -55,27 +48,134 @@
       <groupId>org.slf4j</groupId>
       <artifactId>slf4j-api</artifactId>
     </dependency>
-
     <dependency>
-      <groupId>org.junit.jupiter</groupId>
-      <artifactId>junit-jupiter</artifactId>
-      <scope>test</scope>
+      <groupId>org.jspecify</groupId>
+      <artifactId>jspecify</artifactId>
     </dependency>
+    <dependency>
+      <groupId>com.google.errorprone</groupId>
+      <artifactId>error_prone_annotations</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-autoconfigure</artifactId>
+    </dependency>
+
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-test</artifactId>
       <scope>test</scope>
     </dependency>
     <dependency>
-      <groupId>org.assertj</groupId>
-      <artifactId>assertj-core</artifactId>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta</artifactId>
+      <version>${project.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-testkit</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.tngtech.archunit</groupId>
+      <artifactId>archunit-junit5</artifactId>
       <scope>test</scope>
     </dependency>
     <dependency>
       <groupId>io.grpc</groupId>
       <artifactId>grpc-inprocess</artifactId>
-      <version>${grpc.version}</version>
       <scope>test</scope>
     </dependency>
   </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <configuration>
+          <ignoredUnusedDeclaredDependencies>
+            <dep>org.springframework.boot:spring-boot-starter-test</dep>
+            <dep>com.tngtech.archunit:archunit-junit5</dep>
+            <dep>org.projectlombok:lombok</dep>
+          </ignoredUnusedDeclaredDependencies>
+          <ignoredUsedUndeclaredDependencies>
+            <dep>ch.qos.logback:logback-core</dep>
+            <dep>ch.qos.logback:logback-classic</dep>
+            <dep>org.assertj:assertj-core</dep>
+            <dep>org.mockito:mockito-core</dep>
+            <dep>org.junit.jupiter:junit-jupiter-params</dep>
+            <dep>org.springframework:spring-beans</dep>
+            <dep>org.springframework:spring-core</dep>
+            <dep>org.springframework:spring-context</dep>
+            <dep>org.springframework.boot:spring-boot-test</dep>
+            <dep>org.springframework.boot:spring-boot</dep>
+            <dep>org.junit.jupiter:junit-jupiter-api</dep>
+            <dep>jakarta.validation:jakarta.validation-api</dep>
+            <dep>com.tngtech.archunit:archunit</dep>
+            <dep>org.junit.platform:junit-platform-commons</dep>
+            <dep>org.mockito:mockito-junit-jupiter</dep>
+            <dep>org.springframework.boot:spring-boot-test-autoconfigure</dep>
+          </ignoredUsedUndeclaredDependencies>
+          <ignoredNonTestScopedDependencies>
+            <dep>ch.qos.logback:logback-core</dep>
+            <dep>ch.qos.logback:logback-classic</dep>
+            <dep>jakarta.validation:jakarta.validation-api</dep>
+          </ignoredNonTestScopedDependencies>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>test-jar</id>
+            <phase>test-compile</phase>
+            <goals>
+              <goal>test-jar</goal>
+            </goals>
+            <configuration>
+              <skip>${zeta.testjar.skip}</skip>
+              <includes>
+                <include>**/testkit/**</include>
+                <include>**/TransportTestAccess.*</include>
+                <include>**/GrpcWorkerServerTestAccess.*</include>
+              </includes>
+              <excludes>
+                <exclude>**/junit-platform.properties</exclude>
+              </excludes>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+
+  <profiles>
+    <profile>
+      <id>mutation</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.pitest</groupId>
+            <artifactId>pitest-maven</artifactId>
+            <configuration>
+              <skip>false</skip>
+              <targetClasses>
+                <param>io.github.hyshmily.zeta.transport.grpc.worker.SessionRegistry</param>
+                <param>
+                  io.github.hyshmily.zeta.transport.grpc.app.ZetaGrpcTransportAutoConfiguration$DownlinkDispatcher
+                </param>
+                <param>io.github.hyshmily.zeta.transport.grpc.app.GrpcTransport</param>
+              </targetClasses>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

@@ -23,6 +23,7 @@ import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
@@ -86,13 +87,25 @@ public class BroadcastBuffer implements DisposableBean {
   /** Cumulative INVALIDATE-family messages that never reached the publisher. */
   private final AtomicLong invalidatesDropped = new AtomicLong();
 
+  /** Guards the {@link #pendingInvalidates} map reference swap during opportunistic batching. */
+  private final ReentrantReadWriteLock invalidateSwapLock = new ReentrantReadWriteLock();
+
+  /** Single-drainer claim for {@link #pendingInvalidates}. */
+  private final AtomicBoolean invalidateDraining = new AtomicBoolean();
+
+  /** Approximate entry count of {@link #pendingInvalidates} to avoid map size scans. */
+  private final AtomicLong pendingInvalidateSize = new AtomicLong();
+
+  /** Cached drain task avoiding one lambda allocation per kicked batch. */
+  private final Runnable invalidateDrainTask = this::drainInvalidates;
+
   /** Approximate entry count of {@link #pending} to avoid {@code ConcurrentHashMap.size()} scans. */
   private final AtomicLong pendingSizeApprox = new AtomicLong();
 
   /** Serializes flush scheduling and cancellation. */
   private final Object scheduleLock = new Object();
 
-  /** Published under {@link #swapLock}'s write lock during {@link #destroy()} to halt new records. */
+  /** Published under {@link #swapLock} and {@link #invalidateSwapLock} write locks during {@link #destroy()}. */
   private volatile boolean closed;
 
   /** Armed deferred flush future, or {@code null} when idle; mutated only under {@link #scheduleLock}. */
@@ -100,6 +113,9 @@ public class BroadcastBuffer implements DisposableBean {
 
   @GuardedBy("swapLock")
   private ConcurrentHashMap<String, Long> pending = new ConcurrentHashMap<>();
+
+  @GuardedBy("invalidateSwapLock")
+  private ConcurrentHashMap<String, Long> pendingInvalidates = new ConcurrentHashMap<>();
 
   /**
    * Creates a {@link BroadcastBuffer}.
@@ -175,8 +191,9 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Cancels any buffered REFRESH for {@code key} at or below {@code version} and broadcasts a
-   * single-key INVALIDATE message immediately.
+   * Cancels any buffered REFRESH for {@code key} at or below {@code version} and dispatches a
+   * single-key INVALIDATE message, micro-batching concurrent async calls into batched frames when
+   * {@link #sendExecutor} is configured.
    *
    * @param key     the affected business key
    * @param version the invalidation's data version stamp
@@ -187,7 +204,24 @@ public class BroadcastBuffer implements DisposableBean {
       return;
     }
     cancel(key, version);
-    sendInvalidate("INVALIDATE", () -> pub.broadcastInvalidate(key, version));
+    Executor executor = sendExecutor;
+    if (executor == null) {
+      publishInvalidate("INVALIDATE", () -> pub.broadcastInvalidate(key, version));
+      return;
+    }
+    boolean buffered;
+    invalidateSwapLock.readLock().lock();
+    try {
+      buffered = !closed && mergeInto(pendingInvalidates, pendingInvalidateSize, key, version, false);
+    } finally {
+      invalidateSwapLock.readLock().unlock();
+    }
+    if (!buffered) {
+      // Cap exceeded or closing: publish inline so no invalidation is dropped.
+      publishInvalidate("INVALIDATE", () -> pub.broadcastInvalidate(key, version));
+      return;
+    }
+    kickInvalidateDrain(executor);
   }
 
   /**
@@ -249,11 +283,12 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Marks the buffer closed atomically with the final map swap and drains any remaining pending
-   * records synchronously on the closing thread.
+   * Marks the buffer closed atomically with the final map swaps and drains pending INVALIDATE and
+   * REFRESH records synchronously on the closing thread.
    */
   @Override
   public void destroy() {
+    drainPendingInvalidates(true);
     drain(false, true);
   }
 
@@ -449,35 +484,148 @@ public class BroadcastBuffer implements DisposableBean {
     }
   }
 
+  private void kickInvalidateDrain(Executor executor) {
+    if (!invalidateDraining.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      executor.execute(invalidateDrainTask);
+    } catch (RuntimeException e) {
+      log.debug("Send executor rejected INVALIDATE drain, publishing on caller thread: {}", e.toString());
+      drainInvalidatesLoop(true);
+    }
+  }
+
+  private void drainInvalidates() {
+    drainInvalidatesLoop(false);
+  }
+
   /**
-   * Merges a single {@code (key, version)} record into {@link #pending} under the bin lock and
-   * updates the approximate entry-count counter.
+   * Drains pending invalidations; switches to an iterative inline loop after executor rejection
+   * instead of recursing through {@link #kickInvalidateDrain}.
+   */
+  private void drainInvalidatesLoop(boolean inlineOnly) {
+    boolean inline = inlineOnly;
+    for (;;) {
+      try {
+        drainPendingInvalidates(false);
+      } finally {
+        invalidateDraining.set(false);
+      }
+      if (pendingInvalidateSize.get() <= 0L || closed) {
+        return;
+      }
+      Executor executor = sendExecutor;
+      if (executor == null || !invalidateDraining.compareAndSet(false, true)) {
+        return;
+      }
+      if (inline) {
+        continue;
+      }
+      try {
+        executor.execute(invalidateDrainTask);
+        return;
+      } catch (RuntimeException e) {
+        log.debug("Send executor rejected INVALIDATE drain, publishing on caller thread: {}", e.toString());
+        inline = true;
+      }
+    }
+  }
+
+  private void drainPendingInvalidates(boolean close) {
+    ConcurrentHashMap<String, Long> toFlush;
+    invalidateSwapLock.writeLock().lock();
+    try {
+      if (close) {
+        closed = true;
+      }
+      pendingInvalidateSize.set(0L);
+      if (pendingInvalidates.isEmpty()) {
+        return;
+      }
+      toFlush = pendingInvalidates;
+      pendingInvalidates = new ConcurrentHashMap<>();
+    } finally {
+      invalidateSwapLock.writeLock().unlock();
+    }
+    CacheSyncPublisher pub = publisher;
+    if (pub == null) {
+      return;
+    }
+    int remaining = toFlush.size();
+    if (remaining == 1) {
+      Map.Entry<String, Long> only = toFlush.entrySet().iterator().next();
+      publishInvalidate("INVALIDATE", () -> pub.broadcastInvalidate(only.getKey(), only.getValue()));
+      return;
+    }
+    List<SyncEntry> chunk = new ArrayList<>(Math.min(remaining, SyncEntry.MAX_BATCH_ENTRIES));
+    for (Map.Entry<String, Long> entry : toFlush.entrySet()) {
+      chunk.add(new SyncEntry(entry.getKey(), entry.getValue()));
+      if (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES) {
+        sendInvalidateChunk(pub, chunk);
+        chunk.clear();
+      }
+    }
+    if (!chunk.isEmpty()) {
+      sendInvalidateChunk(pub, chunk);
+    }
+  }
+
+  private void sendInvalidateChunk(CacheSyncPublisher pub, List<SyncEntry> chunk) {
+    if (chunk.size() == 1) {
+      SyncEntry only = chunk.get(0);
+      publishInvalidate("INVALIDATE", () -> pub.broadcastInvalidate(only.key(), only.version()));
+    } else {
+      publishInvalidate("INVALIDATE_BATCH", () -> pub.broadcastInvalidateBatch(chunk));
+    }
+  }
+
+  private boolean mergeInto(String key, long version) {
+    return mergeInto(pending, pendingSizeApprox, key, version, true);
+  }
+
+  /**
+   * Merges a single {@code (key, version)} record into {@code map} under the bin lock and updates
+   * {@code sizeApprox}.
    *
    * <p>The entry cap bounds the map, not just the flush cadence: a record for a key that is not yet
-   * buffered is dropped and counted in {@link #saturationDropCounter} once the buffer is full, so a
-   * flush that cannot keep up costs refresh hints instead of heap. A record for an already buffered
-   * key still merges — it adds no entry.
+   * buffered is refused once the cap is reached (and counted in {@link #saturationDropCounter} when
+   * {@code countDrops} is set). A record for an already buffered key still merges — it adds no
+   * entry.
    *
-   * @param key     the business key
-   * @param version the data version stamp
-   * @return {@code true} when the record is buffered, {@code false} when the entry cap dropped it
+   * @param map        target buffer map guarded by its swap read lock
+   * @param sizeApprox approximate entry counter paired with {@code map}
+   * @param key        the business key
+   * @param version    the data version stamp
+   * @param countDrops whether cap refusals increment {@link #saturationDropCounter}
+   * @return {@code true} when the record is buffered, {@code false} when the entry cap refused it
    */
-  private boolean mergeInto(String key, long version) {
-    Long existing = pending.get(key);
+  private boolean mergeInto(
+    ConcurrentHashMap<String, Long> map,
+    AtomicLong sizeApprox,
+    String key,
+    long version,
+    boolean countDrops
+  ) {
+    Long existing = map.get(key);
     if (existing != null && existing >= version) {
       return true;
     }
-    if (existing == null && pendingSizeApprox.get() >= MAX_PENDING_ENTRIES) {
-      saturationDropCounter.incrementAndGet();
+    if (existing == null && sizeApprox.get() >= MAX_PENDING_ENTRIES) {
+      if (countDrops) {
+        saturationDropCounter.incrementAndGet();
+      }
       return false;
     }
     return (
-      pending.compute(key, (k, old) -> {
+      map.compute(key, (k, old) -> {
         if (old == null) {
-          if (pendingSizeApprox.incrementAndGet() > MAX_PENDING_ENTRIES) {
+          if (sizeApprox.incrementAndGet() > MAX_PENDING_ENTRIES) {
             // Concurrent inserts in other bins can overshoot the cap by one each; undo this one.
-            pendingSizeApprox.decrementAndGet();
-            saturationDropCounter.incrementAndGet();
+            sizeApprox.decrementAndGet();
+            if (countDrops) {
+              saturationDropCounter.incrementAndGet();
+            }
             return null;
           }
           return version;
@@ -614,68 +762,60 @@ public class BroadcastBuffer implements DisposableBean {
   }
 
   /**
-   * Sends every entry of an already-detached snapshot map on the calling thread.
-   *
-   * <p>The swapped map is quiescent — no record can reach it and the buffer has already replaced it
-   * — so it is walked directly instead of being copied into a list first: the copy doubled the peak
-   * memory of a synchronous drain for a list that was only iterated once and dropped.
+   * Sends every entry of an already-detached snapshot map on the calling thread in bounded refresh
+   * batches.
    *
    * @param toFlush the quiescent swapped map, owned by this call
    */
   private void sendMap(Map<String, Long> toFlush) {
     CacheSyncPublisher pub = publisher;
-    if (pub == null) {
+    if (pub == null || toFlush.isEmpty()) {
       return;
     }
-    RefreshBatch batch = new RefreshBatch(pub);
+    int total = toFlush.size();
+    int remaining = total;
+    long failed = 0L;
+    RuntimeException firstError = null;
+    List<SyncEntry> chunk = new ArrayList<>(Math.min(total, SyncEntry.MAX_BATCH_ENTRIES));
     for (Map.Entry<String, Long> entry : toFlush.entrySet()) {
-      batch.send(entry.getKey(), entry.getValue());
+      chunk.add(new SyncEntry(entry.getKey(), entry.getValue()));
+      remaining--;
+      if (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES || remaining == 0) {
+        try {
+          failed += pub.broadcastRefreshBatch(chunk);
+        } catch (RuntimeException e) {
+          failed += chunk.size();
+          if (firstError == null) {
+            firstError = e;
+          }
+        }
+        chunk.clear();
+      }
     }
-    reportSendFailures(batch.failed, toFlush.size(), batch.firstError);
+    reportSendFailures(failed, total, firstError);
   }
 
   /**
-   * Sends every item in {@code toFlush} to {@link #publisher}, continuing past individual errors
-   * and aggregating failures into one warning per chunk.
+   * Sends every item in {@code toFlush} to {@link #publisher} via {@code broadcastRefreshBatch}
+   * and aggregates failures into one warning per chunk.
    *
    * @param toFlush the detached items to broadcast
    */
   private void send(Collection<SyncEntry> toFlush) {
     CacheSyncPublisher pub = publisher;
-    if (pub == null) {
+    if (pub == null || toFlush.isEmpty()) {
       return;
     }
-    RefreshBatch batch = new RefreshBatch(pub);
-    for (SyncEntry item : toFlush) {
-      batch.send(item.key(), item.version());
-    }
-    reportSendFailures(batch.failed, toFlush.size(), batch.firstError);
-  }
-
-  private static final class RefreshBatch {
-
-    private final CacheSyncPublisher pub;
+    List<SyncEntry> entries = toFlush instanceof List<SyncEntry> list ? list : new ArrayList<>(toFlush);
     long failed;
-
-    @Nullable
-    RuntimeException firstError;
-
-    RefreshBatch(CacheSyncPublisher pub) {
-      this.pub = pub;
+    RuntimeException firstError = null;
+    try {
+      failed = pub.broadcastRefreshBatch(entries);
+    } catch (RuntimeException e) {
+      failed = entries.size();
+      firstError = e;
     }
-
-    void send(String key, long version) {
-      try {
-        if (!pub.broadcastRefresh(key, version)) {
-          failed++;
-        }
-      } catch (RuntimeException e) {
-        failed++;
-        if (firstError == null) {
-          firstError = e;
-        }
-      }
-    }
+    reportSendFailures(failed, entries.size(), firstError);
   }
 
   /**

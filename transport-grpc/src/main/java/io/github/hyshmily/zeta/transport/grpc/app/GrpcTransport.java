@@ -16,6 +16,8 @@
 package io.github.hyshmily.zeta.transport.grpc.app;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.transport.grpc.ReloadableTls;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -28,6 +30,8 @@ import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientCalls;
 import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -88,8 +92,10 @@ public final class GrpcTransport implements AutoCloseable {
   private final AtomicInteger attempt = new AtomicInteger();
   private final ScheduledExecutorService reconnector;
   private final Object uplinkLock = new Object();
+  private final @Nullable ReloadableTls ownedTls;
   private final Consumer<WireFrame> listener;
   private final boolean ownsReconnector;
+  private final boolean ownsChannel;
   /** The peer's inbound frame limit: a larger frame is refused here instead of resetting the stream. */
   private final int maxFrameBytes;
   private final Channel channel;
@@ -119,16 +125,21 @@ public final class GrpcTransport implements AutoCloseable {
    * @param listener           receives every downlink frame
    * @param sharedReconnector  the links' shared reconnect scheduler, or {@code null} to own one
    * @param maxFrameBytes      the largest frame the peer accepts on the uplink
+   * @param ownsChannel        whether this transport shuts the channel down on close
    */
-  GrpcTransport(
+  private GrpcTransport(
     Channel channel,
     Consumer<WireFrame> listener,
     @Nullable ScheduledExecutorService sharedReconnector,
-    int maxFrameBytes
+    int maxFrameBytes,
+    boolean ownsChannel,
+    @Nullable ReloadableTls ownedTls
   ) {
     this.channel = channel;
     this.listener = listener;
+    this.ownsChannel = ownsChannel;
     this.maxFrameBytes = maxFrameBytes;
+    this.ownedTls = ownedTls;
     if (sharedReconnector != null) {
       this.reconnector = sharedReconnector;
       this.ownsReconnector = false;
@@ -136,6 +147,25 @@ public final class GrpcTransport implements AutoCloseable {
       this.reconnector = Executors.newSingleThreadScheduledExecutor(new ZetaThreadFactory("zeta-transport-reconnect"));
       this.ownsReconnector = true;
     }
+  }
+
+  /**
+   * Opens both streams over a caller-owned {@link ManagedChannel}. Closing the transport cancels its
+   * streams and stops any owned reconnector without shutting down {@code channel}.
+   *
+   * @param channel       the caller-owned channel to the Worker
+   * @param listener      receives every downlink frame
+   * @param reconnector   the links' shared reconnect scheduler, or {@code null} to own one
+   * @param maxFrameBytes the largest frame the peer accepts on the uplink
+   * @return an opened transport over {@code channel}
+   */
+  static GrpcTransport forChannel(
+    ManagedChannel channel,
+    Consumer<WireFrame> listener,
+    @Nullable ScheduledExecutorService reconnector,
+    int maxFrameBytes
+  ) {
+    return openTransport(channel, listener, reconnector, maxFrameBytes, false, null);
   }
 
   /**
@@ -166,30 +196,190 @@ public final class GrpcTransport implements AutoCloseable {
     @Nullable ScheduledExecutorService reconnector,
     @Nullable Executor callExecutor
   ) {
+    return connect(
+      host,
+      port,
+      appName,
+      instanceId,
+      listener,
+      tuning,
+      reconnector,
+      callExecutor,
+      () -> null,
+      (TransportProperties.Tls) null
+    );
+  }
+
+  /**
+   * Opens a channel (plaintext or TLS/mTLS) to a Worker with dynamic shared-token auth and starts
+   * both streams.
+   *
+   * @param host              the Worker host
+   * @param port              the Worker stream port
+   * @param appName           the tenant key sent in call metadata
+   * @param instanceId        this App instance's stable id sent in call metadata
+   * @param listener          receives every downlink frame
+   * @param tuning            the resolved stream tuning
+   * @param reconnector       the links' shared scheduler, or {@code null} to own one
+   * @param callExecutor      the links' bounded callback executor, or {@code null} for gRPC's default
+   * @param authTokenSupplier supplies the current bearer token on each new call/reconnect
+   * @param tls               optional TLS/mTLS configuration; plaintext when {@code null} or disabled
+   * @return a connected transport
+   */
+  public static GrpcTransport connect(
+    String host,
+    int port,
+    String appName,
+    String instanceId,
+    Consumer<WireFrame> listener,
+    TransportTuning tuning,
+    @Nullable ScheduledExecutorService reconnector,
+    @Nullable Executor callExecutor,
+    Supplier<@Nullable String> authTokenSupplier,
+    TransportProperties.@Nullable Tls tls
+  ) {
+    ReloadableTls ownedTls = tls != null && tls.isEnabled() ? ReloadableTls.forClient(tls, null) : null;
+    try {
+      return connectInternal(
+        host,
+        port,
+        appName,
+        instanceId,
+        listener,
+        tuning,
+        reconnector,
+        callExecutor,
+        authTokenSupplier,
+        ownedTls,
+        ownedTls
+      );
+    } catch (RuntimeException | Error e) {
+      if (ownedTls != null) {
+        ownedTls.close();
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Opens a channel sharing a caller-owned {@link ReloadableTls} instance (so all Worker channels
+   * share one watcher or SSL bundle listener).
+   */
+  static GrpcTransport connect(
+    String host,
+    int port,
+    String appName,
+    String instanceId,
+    Consumer<WireFrame> listener,
+    TransportTuning tuning,
+    @Nullable ScheduledExecutorService reconnector,
+    @Nullable Executor callExecutor,
+    Supplier<@Nullable String> authTokenSupplier,
+    @Nullable ReloadableTls sharedTls
+  ) {
+    return connectInternal(
+      host,
+      port,
+      appName,
+      instanceId,
+      listener,
+      tuning,
+      reconnector,
+      callExecutor,
+      authTokenSupplier,
+      sharedTls,
+      null
+    );
+  }
+
+  private static GrpcTransport connectInternal(
+    String host,
+    int port,
+    String appName,
+    String instanceId,
+    Consumer<WireFrame> listener,
+    TransportTuning tuning,
+    @Nullable ScheduledExecutorService reconnector,
+    @Nullable Executor callExecutor,
+    Supplier<@Nullable String> authTokenSupplier,
+    @Nullable ReloadableTls tls,
+    @Nullable ReloadableTls ownedTls
+  ) {
     NettyChannelBuilder builder = NettyChannelBuilder.forAddress(host, port)
-      .usePlaintext()
-      .withOption(ChannelOption.CONNECT_TIMEOUT_MILLIS, CONNECT_TIMEOUT_MS)
       .maxInboundMessageSize(tuning.maxInboundMessageBytes())
-      .flowControlWindow(tuning.flowControlWindowBytes())
       .keepAliveTime(tuning.keepAliveMillis(), TimeUnit.MILLISECONDS)
       .keepAliveTimeout(tuning.keepAliveTimeoutMillis(), TimeUnit.MILLISECONDS)
       .keepAliveWithoutCalls(tuning.keepAliveWithoutCalls())
+      .withOption(ChannelOption.CONNECT_TIMEOUT_MILLIS, CONNECT_TIMEOUT_MS)
+      .flowControlWindow(tuning.flowControlWindowBytes())
       // Names this instance on every call; TenantGate validates both streams on it in startCall.
-      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(appName, instanceId)));
+      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(appName, instanceId)))
+      .intercept(authInterceptor(authTokenSupplier));
+    if (tls != null) {
+      builder.sslContext(tls.sslContext());
+    } else {
+      builder.usePlaintext();
+    }
+
     if (callExecutor != null) {
       // One bounded executor serves every link: gRPC's default is a shared unbounded cached pool,
       // which turns a decision/sync burst into one thread per callback.
       builder.executor(callExecutor);
     }
-    ManagedChannel channel = builder.build();
-    GrpcTransport transport = new GrpcTransport(channel, listener, reconnector, tuning.maxInboundMessageBytes());
+
+    return openTransport(builder.build(), listener, reconnector, tuning.maxInboundMessageBytes(), true, ownedTls);
+  }
+
+  private static ClientInterceptor authInterceptor(Supplier<@Nullable String> authTokenSupplier) {
+    return new ClientInterceptor() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+        MethodDescriptor<ReqT, RespT> method,
+        CallOptions callOptions,
+        Channel next
+      ) {
+        ClientCall<ReqT, RespT> delegate = next.newCall(method, callOptions);
+        return new ForwardingClientCall.SimpleForwardingClientCall<>(delegate) {
+          @Override
+          public void start(Listener<RespT> responseListener, Metadata headers) {
+            String token = authTokenSupplier.get();
+            if (token != null && !token.isBlank()) {
+              headers.put(TransportMethods.AUTH_TOKEN, token.trim());
+            }
+            super.start(responseListener, headers);
+          }
+        };
+      }
+    };
+  }
+
+  private static GrpcTransport openTransport(
+    ManagedChannel channel,
+    Consumer<WireFrame> listener,
+    @Nullable ScheduledExecutorService reconnector,
+    int maxFrameBytes,
+    boolean ownsChannel,
+    @Nullable ReloadableTls ownedTls
+  ) {
+    GrpcTransport transport = new GrpcTransport(channel, listener, reconnector, maxFrameBytes, ownsChannel, ownedTls);
     try {
+      if (ownedTls != null) {
+        ownedTls.start();
+      }
       transport.open();
+    } catch (IOException e) {
+      transport.beginClose();
+      if (ownsChannel) {
+        channel.shutdownNow();
+      }
+      throw new UncheckedIOException("Failed to start client TLS reload watcher", e);
     } catch (RuntimeException | Error e) {
       // Release everything this transport owns before the exception leaves: a reconnector created
-      // for this link is its own thread, and the channel must not outlive a failed first open.
+      // for this link is its own thread, and an owned channel must not outlive a failed first open.
       transport.beginClose();
-      channel.shutdownNow();
+      if (ownsChannel) {
+        channel.shutdownNow();
+      }
       throw e;
     }
     return transport;
@@ -270,7 +460,7 @@ public final class GrpcTransport implements AutoCloseable {
    *         closed flow-control window, or a frame over the peer's inbound limit)
    */
   public boolean send(WireFrame frame) {
-    return isReady() && sendFrame(frame);
+    return sendFrame(frame);
   }
 
   /**
@@ -286,7 +476,7 @@ public final class GrpcTransport implements AutoCloseable {
 
   private boolean sendFrame(WireFrame frame) {
     if (frame.size() > maxFrameBytes) {
-      // Both ends read the same max-inbound-message-bytes. A larger frame makes the peer reset this
+      // Both ends read the same max-frame-size. A larger frame makes the peer reset this
       // stream with RESOURCE_EXHAUSTED, and a failed half cancels its sibling on this side, so one
       // oversized report would take the downlink — decisions, heartbeats and sync — with it, and a
       // burst that keeps producing one would rebuild and lose the pair on every attempt. The client
@@ -294,7 +484,7 @@ public final class GrpcTransport implements AutoCloseable {
       // same stream failure.
       if (oversizedLogged.compareAndSet(false, true)) {
         log.warn(
-          "Refusing uplink frames over {} bytes (first: {} bytes); raise zeta.transport.max-inbound-message-bytes",
+          "Refusing uplink frames over {} bytes (first: {} bytes); raise zeta.transport.max-frame-size",
           maxFrameBytes,
           frame.size()
         );
@@ -328,10 +518,7 @@ public final class GrpcTransport implements AutoCloseable {
    * report a Worker that is still unreachable as connected.
    */
   public boolean isConnected() {
-    if (closed || uplink == null) {
-      return false;
-    }
-    return isChannelReady();
+    return !closed && uplink != null && isChannelReady();
   }
 
   /**
@@ -409,8 +596,11 @@ public final class GrpcTransport implements AutoCloseable {
     } else {
       cancelQuietly(uplinkToCancel);
     }
-    if (channel instanceof ManagedChannel managed) {
+    if (ownsChannel && channel instanceof ManagedChannel managed) {
       managed.shutdown();
+    }
+    if (ownedTls != null) {
+      ownedTls.close();
     }
   }
 
@@ -425,7 +615,7 @@ public final class GrpcTransport implements AutoCloseable {
    * @return {@code true} when the wait was interrupted
    */
   boolean awaitClose(long deadlineNanos) {
-    if (!(channel instanceof ManagedChannel managed)) {
+    if (!ownsChannel || !(channel instanceof ManagedChannel managed)) {
       return false;
     }
 
@@ -525,7 +715,7 @@ public final class GrpcTransport implements AutoCloseable {
    * caller. Called from {@code GrpcAppLinks.refresh()} on the shared scheduler.
    */
   void forceClose() {
-    if (channel instanceof ManagedChannel managed && !managed.isTerminated()) {
+    if (ownsChannel && channel instanceof ManagedChannel managed && !managed.isTerminated()) {
       managed.shutdownNow();
     }
   }
@@ -596,16 +786,15 @@ public final class GrpcTransport implements AutoCloseable {
    * Logs a stream failure at the level its verdict deserves.
    *
    * <p>A refused tenant, a peer on another wire contract and a reset caused by a mismatched
-   * {@code max-inbound-message-bytes} repeat on every reconnect, so they are the failures an
+   * {@code max-frame-size} repeat on every reconnect, so they are the failures an
    * operator has to act on; a peer going away or this side closing is chatter.
    */
   private static void logStreamClosed(String plane, Throwable failure) {
     Status.Code code = Status.fromThrowable(failure).getCode();
-    boolean persistent =
-      code == Status.Code.PERMISSION_DENIED ||
-      code == Status.Code.INVALID_ARGUMENT ||
-      code == Status.Code.UNIMPLEMENTED ||
-      code == Status.Code.RESOURCE_EXHAUSTED;
+    boolean persistent = switch (code) {
+      case PERMISSION_DENIED, UNAUTHENTICATED, INVALID_ARGUMENT, UNIMPLEMENTED, RESOURCE_EXHAUSTED -> true;
+      default -> false;
+    };
     if (persistent) {
       log.warn("{} rejected by Worker ({}): {}", plane, code, failure.getMessage());
     } else {

@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.hotkeydetector.heavykeeper;
 
+import io.github.hyshmily.zeta.util.Internal;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -32,6 +33,7 @@ import org.jspecify.annotations.Nullable;
  *                    {@link #cold()} result, so callers must not treat the
  *                    cold result's key as a real key
  */
+@Internal
 public record AddResult(@Nullable String expelledKey, boolean isHotKey, String currentKey) {
   private static final AddResult COLD = new AddResult(null, false, "");
 

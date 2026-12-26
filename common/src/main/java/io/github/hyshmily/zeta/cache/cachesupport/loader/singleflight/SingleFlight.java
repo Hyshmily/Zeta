@@ -84,7 +84,7 @@ import org.jspecify.annotations.Nullable;
  *       exception the JDK swallows, which would leave the tail flights unsettled.</li>
  * </ol>
  *
- * <p>The table is a deduplication window, not a cache: {@code maxSize} and {@code ttlSec} bound only
+ * <p>The table is a deduplication window, not a cache: {@code maxSize} and the in-flight TTL bound only
  * entries that are still in flight. {@link #invalidatePrefix(String)} extends the kill to one key
  * prefix, so a read that starts after a scoped clear cannot join a load that began before it. The
  * class is not final and its public methods are overridable, so a test double can replace it.
@@ -122,8 +122,8 @@ public class SingleFlight {
 
   private final int inFlightMaxSize;
 
-  /** Per-reader execution timeout budget in seconds (queue wait time is excluded). */
-  private final int timeoutSeconds;
+  /** Per-reader execution timeout budget in milliseconds (queue wait time is excluded). */
+  private final long timeoutMillis;
 
   private final Executor executor;
 
@@ -147,12 +147,16 @@ public class SingleFlight {
   private final AtomicBoolean closed = new AtomicBoolean();
 
   /**
-   * Creates a load coordinator.
+   * Creates a load coordinator with millisecond-granularity retention and timeout budgets. The
+   * auto-configuration derives {@code ttlMillis} from {@code zeta.load.timeout} and feeds
+   * {@code timeoutMillis} from {@code zeta.load.timeout}, both {@link java.time.Duration}s, so a
+   * sub-second load budget (for example {@code 500ms}) is representable.
    *
    * @param maxSize            maximum number of concurrent deduplication keys tracked
-   * @param ttlSec             retention bound for an unsettled flight in seconds (raised to at least
-   *                           {@code timeoutSeconds + 1} so active leaders are not evicted prematurely)
-   * @param timeoutSeconds     per-reader execution budget in seconds
+   * @param ttlMillis          retention bound for an unsettled flight in milliseconds (raised to at
+   *                           least {@code timeoutMillis + 1000} so active leaders are not evicted
+   *                           prematurely)
+   * @param timeoutMillis      per-reader execution budget in milliseconds
    * @param executor           executor running non-caller-affine readers
    * @param settlementExecutor where a timed-out leader publishes its settlement; must not be
    *                           {@code executor}, or a pool wedged in the timed-out loads cannot run
@@ -161,8 +165,8 @@ public class SingleFlight {
    */
   public SingleFlight(
     int maxSize,
-    int ttlSec,
-    int timeoutSeconds,
+    long ttlMillis,
+    long timeoutMillis,
     Executor executor,
     Executor settlementExecutor,
     CircuitBreakerRegistry breakerRegistry
@@ -171,11 +175,11 @@ public class SingleFlight {
     this.settlementExecutor = settlementExecutor;
     this.breakerRegistry = breakerRegistry;
     this.inFlightMaxSize = maxSize;
-    this.timeoutSeconds = timeoutSeconds;
+    this.timeoutMillis = timeoutMillis;
     this.highInFlightThreshold = Math.max(1L, (long) (maxSize * HIGH_IN_FLIGHT_RATIO));
     this.inFlightLoads = Caffeine.newBuilder()
       .maximumSize(maxSize)
-      .expireAfterWrite(Math.max(ttlSec, timeoutSeconds + 1), TimeUnit.SECONDS)
+      .expireAfterWrite(Math.max(ttlMillis, timeoutMillis + 1_000L), TimeUnit.MILLISECONDS)
       .evictionListener((@Nullable String key, @Nullable InFlight flight, RemovalCause cause) -> detach(flight))
       .build();
   }
@@ -215,7 +219,7 @@ public class SingleFlight {
       return;
     }
     if (detachedActive.add(tracked)) {
-      tracked.whenComplete((ignored, failure) -> detachedActive.remove(tracked));
+      var unused = tracked.whenComplete((ignored, failure) -> detachedActive.remove(tracked));
     }
     if (closed.get()) {
       // Every step is idempotent: close() may already have processed this flight from either
@@ -423,12 +427,12 @@ public class SingleFlight {
    * elected but not yet running has no running thread, so a reader that reads it would join a
    * flight the same thread is about to run and deadlock.
    *
-   * @param cacheKeys    the business keys to load; duplicates collapse to their first occurrence
+   * @param cacheKeys    the distinct business keys to load (deduplicated at the facade boundary)
    * @param batchReader  the source call, invoked once per shard with an unmodifiable key set
    * @param callerRuns   {@code true} to execute each shard's source call on the calling thread
    * @param leaderCommit per-key commit of a loaded value, run before that key's flight completes
    * @param <T>          the value type
-   * @return map from each distinct key to its {@link LoaderOutcome}, preserving first-seen order
+   * @return map from each key to its {@link LoaderOutcome}, preserving input order
    */
   public <T> Map<String, LoaderOutcome<T>> loadBatch(
     List<String> cacheKeys,
@@ -440,38 +444,11 @@ public class SingleFlight {
   }
 
   /**
-   * Non-blocking form of {@link #loadBatch(List, Function, boolean, BiConsumer)}: groups distinct
-   * keys by circuit-breaker shard, elects one {@link InFlight} per key, dispatches one async source
-   * call per shard on {@link #executor}, and returns one {@link CompletableFuture} per key
-   * preserving first-seen order.
-   *
-   * <p>Reuses every batch invariant of {@link #loadBatch}: concurrent {@link #load} and
-   * {@link #loadBatch} calls coalesce in both directions, and each returned future completes with a
-   * classified {@link LoaderOutcome} (never exceptionally for reader failures).
-   *
-   * @param cacheKeys    the business keys to load; duplicates collapse to their first occurrence
-   * @param batchReader  the source call, invoked once per shard with an unmodifiable key set
-   * @param leaderCommit per-key commit of a loaded value, run before that key's flight completes
-   * @param <T>          the value type
-   * @return map from each distinct key to its async {@link LoaderOutcome}, preserving first-seen
-   *         order
-   */
-  public <T> Map<String, CompletableFuture<LoaderOutcome<T>>> loadBatchAsync(
-    List<String> cacheKeys,
-    Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
-    BiConsumer<String, ? super T> leaderCommit
-  ) {
-    return executeBatch(cacheKeys, batchReader, false, leaderCommit, this::settleAsync);
-  }
-
-  /**
    * Non-blocking entry point for one shard whose keys the caller has already grouped and
    * deduplicated through {@link #shardOf(String)}.
    *
-   * <p>{@link #loadBatchAsync} re-derives the grouping: it collapses duplicates and hashes every key
-   * through the breaker registry's prefix table a second time, which for a reconnect prewarm of a
-   * few thousand keys is a duplicate set and a second pattern scan for an answer the caller already
-   * holds. The caller that resolved the shard is the authority on it.
+   * <p>Skips per-key deduplication and breaker-prefix hashing so a caller that already resolved
+   * the shard does not pay for either a second time.
    *
    * @param shard             the breaker shard every key belongs to
    * @param distinctShardKeys the distinct keys of this shard, in the caller's order
@@ -507,14 +484,13 @@ public class SingleFlight {
     BiConsumer<String, ? super T> leaderCommit,
     BiFunction<String, InFlight, R> finisher
   ) {
-    List<String> distinct = distinctKeys(cacheKeys);
-    Map<String, R> results = new LinkedHashMap<>(CollectionSizing.capacity(distinct.size()));
-    if (distinct.isEmpty()) {
+    Map<String, R> results = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
+    if (cacheKeys.isEmpty()) {
       return results;
     }
 
-    Map<String, InFlight> flights = dispatchAllShards(distinct, batchReader, callerRuns, leaderCommit);
-    for (String key : distinct) {
+    Map<String, InFlight> flights = dispatchAllShards(cacheKeys, batchReader, callerRuns, leaderCommit);
+    for (String key : cacheKeys) {
       results.put(key, finisher.apply(key, Objects.requireNonNull(flights.get(key), key)));
     }
     return results;
@@ -530,22 +506,21 @@ public class SingleFlight {
    * remaining shards still run, while an {@code Error} settles its shard's breaker and is rethrown
    * so the caller stops issuing source calls after a fatal condition.
    *
-   * @param cacheKeys   the business keys to load; duplicates collapse to their first occurrence
+   * @param cacheKeys   the distinct business keys to load (deduplicated at the facade boundary)
    * @param batchReader the source call, invoked once per shard with an unmodifiable key set
    * @param <T>         the value type
-   * @return map from each distinct key to its {@link LoaderOutcome}, preserving first-seen order
+   * @return map from each key to its {@link LoaderOutcome}, preserving input order
    */
   public <T> Map<String, LoaderOutcome<T>> loadBatchIsolated(
     List<String> cacheKeys,
     Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader
   ) {
-    List<String> distinct = distinctKeys(cacheKeys);
-    Map<String, LoaderOutcome<T>> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(distinct.size()));
-    if (distinct.isEmpty()) {
+    Map<String, LoaderOutcome<T>> outcomes = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
+    if (cacheKeys.isEmpty()) {
       return outcomes;
     }
     CircuitBreakerRegistry.forEachShard(
-      distinct,
+      cacheKeys,
       breakerRegistry::shardOf,
       (shard, shardKeys) -> settleIsolatedShard(shard, shardKeys, batchReader, outcomes),
       null
@@ -621,8 +596,14 @@ public class SingleFlight {
       return;
     }
     RejectedExecutionException closedError = new RejectedExecutionException("SingleFlight closed");
+    // Settle every waiter before cancelling any task: cancelling a running leader can free the
+    // executor to start a queued follower whose flight is not yet settled, letting it commit a
+    // value after close() already promised suppression.
     for (InFlight flight : stranded) {
-      failForClose(flight, closedError, true);
+      settleForClose(flight, closedError, true);
+    }
+    for (InFlight flight : stranded) {
+      cancelForClose(flight);
     }
   }
 
@@ -714,7 +695,7 @@ public class SingleFlight {
         flight.isDone() ? null : executeLeaderTask(flight, reader)
       );
       flight.attachTask(submitted);
-      submitted.whenComplete((result, error) -> finishFlight(key, flight, (T) result, error, commit));
+      var unused = submitted.whenComplete((result, error) -> finishFlight(key, flight, (T) result, error, commit));
     } catch (RuntimeException | Error e) {
       abortLeaderElection(key, flight, e);
       if (e instanceof RejectedExecutionException) {
@@ -748,8 +729,8 @@ public class SingleFlight {
       CompletableFuture<Object> submitted = InterruptingAsync.supplyAsync(
         reader,
         executor,
-        timeoutSeconds,
-        TimeUnit.SECONDS,
+        timeoutMillis,
+        TimeUnit.MILLISECONDS,
         settlementExecutor
       );
       flight.claimPending();
@@ -973,6 +954,12 @@ public class SingleFlight {
   }
 
   private void failForClose(InFlight flight, RejectedExecutionException cause, boolean removeFromTable) {
+    settleForClose(flight, cause, removeFromTable);
+    cancelForClose(flight);
+  }
+
+  /** Releases waiters and settles the breaker without cancelling the executor task. */
+  private void settleForClose(InFlight flight, RejectedExecutionException cause, boolean removeFromTable) {
     BatchExecution batch = flight.batch;
     if (batch != null) {
       if (!flight.isDone()) {
@@ -990,13 +977,21 @@ public class SingleFlight {
           }
           batch.token.complete(null);
         }
-        batch.token.cancelTask();
       }
       return;
     }
     releasePending(flight);
     abandonFlight(flight, cause);
-    flight.cancelTask();
+  }
+
+  /** Cancels the executor task belonging to a flight or its batch coordinator token. */
+  private static void cancelForClose(InFlight flight) {
+    BatchExecution batch = flight.batch;
+    if (batch != null) {
+      batch.token.cancelTask();
+    } else {
+      flight.cancelTask();
+    }
   }
 
   /**
@@ -1212,7 +1207,9 @@ public class SingleFlight {
       // Recorded before the settlement hook, so abandonBatch can cancel a source call already
       // queued for the executor.
       batch.token.attachTask(submitted);
-      submitted.whenComplete((result, error) -> finishBatch(batch, (Map<String, T>) result, error, leaderCommit));
+      var unused = submitted.whenComplete((result, error) ->
+        finishBatch(batch, (Map<String, T>) result, error, leaderCommit)
+      );
     } catch (RuntimeException | Error e) {
       abandonBatch(batch, e);
       if (e instanceof RejectedExecutionException) {
@@ -1467,9 +1464,7 @@ public class SingleFlight {
     boolean settled = false;
     try {
       Set<String> requested =
-        keys.size() == 1
-          ? Collections.singleton(keys.iterator().next())
-          : Collections.unmodifiableSet(new LinkedHashSet<>(keys));
+        keys.size() == 1 ? Set.of(keys.iterator().next()) : Collections.unmodifiableSet(new LinkedHashSet<>(keys));
       // Snapshot before settling the breaker: a custom map whose get() throws is a source failure,
       // matching executeBatchTask.
       Map<String, T> loaded = snapshotBatchResult(requested, batchReader.apply(requested));
@@ -1514,25 +1509,6 @@ public class SingleFlight {
       }
     }
     return snapshot;
-  }
-
-  /**
-   * Collapses duplicate keys into their first occurrence, preserving order.
-   *
-   * @param cacheKeys the caller's keys
-   * @return the distinct keys in first-seen order
-   */
-  private static List<String> distinctKeys(List<String> cacheKeys) {
-    int size = cacheKeys.size();
-    if (size <= 1) {
-      return cacheKeys;
-    }
-    if (size == 2) {
-      return cacheKeys.get(0).equals(cacheKeys.get(1)) ? List.of(cacheKeys.get(0)) : cacheKeys;
-    }
-    Set<String> seen = new LinkedHashSet<>(CollectionSizing.capacity(size));
-    seen.addAll(cacheKeys);
-    return seen.size() == size ? cacheKeys : List.copyOf(seen);
   }
 
   /**

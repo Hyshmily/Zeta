@@ -15,7 +15,7 @@
  */
 package io.github.hyshmily.zeta.util.executor;
 
-import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
+import io.github.hyshmily.zeta.ZetaErrorListener;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.List;
 import java.util.Objects;
@@ -23,6 +23,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Getter;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 /**
  * A {@link ThreadPoolExecutor} with Tomcat-style execution ordering: core → max → queue → reject,
@@ -76,13 +77,20 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
   private static final StackWalker STACK_WALKER = StackWalker.getInstance();
 
   private final AtomicInteger submittedTasksCount = new AtomicInteger(0);
+  private final @Nullable ZetaErrorListener errorListener;
+
+  /**
+   * Optional task decorator applied on the submitting thread before a task is queued, so caller
+   * context (MDC, security, tenant) captured by the decorator travels to the worker thread.
+   */
+  private volatile @Nullable TaskDecorator taskDecorator;
 
   /** Configured queue capacity, the fixed half of {@link #maxSubmittedTaskCount}. */
   private final int queueCapacity;
 
   /**
    * The user-supplied rejection handler (unwrapped). The pool itself always runs
-   * {@code InternalForceQueueHandler}, which resolves the offer → addWorker race via
+   * {@link ForceQueueRejection}, which resolves the offer → addWorker race via
    * {@code queue.force} and delegates here only on genuine overload or shutdown.
    * Volatile: replaceable at runtime via {@link #setRejectedExecutionHandler}.
    */
@@ -119,7 +127,31 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
     ThreadFactory threadFactory,
     RejectedExecutionHandler handler
   ) {
-    super(coreThreads, maxThreads, keepAliveTime, unit, new ElasticTaskQueue(), threadFactory, handler);
+    this(coreThreads, maxThreads, keepAliveTime, unit, queueCapacity, threadFactory, handler, null);
+  }
+
+  /**
+   * Creates a new {@code ElasticThreadPool} reporting uncaught task failures to {@code errorListener}.
+   */
+  public ElasticThreadPool(
+    int coreThreads,
+    int maxThreads,
+    long keepAliveTime,
+    TimeUnit unit,
+    int queueCapacity,
+    ThreadFactory threadFactory,
+    RejectedExecutionHandler handler,
+    @Nullable ZetaErrorListener errorListener
+  ) {
+    super(
+      requireCorePoolSize(coreThreads),
+      maxThreads,
+      keepAliveTime,
+      unit,
+      new ElasticTaskQueue(),
+      threadFactory,
+      handler
+    );
     // Reject a negative capacity here, at the constructor boundary that owns the parameter: the
     // value is final thereafter, so re-validating it on every setMaximumPoolSize call would be a
     // check that can never fire.
@@ -129,11 +161,12 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
     ((ElasticTaskQueue) getQueue()).attach(this);
     this.userHandler = handler;
     this.queueCapacity = queueCapacity;
+    this.errorListener = errorListener;
     this.maxSubmittedTaskCount = computeMaxSubmitted(queueCapacity, maxThreads);
     // Install the force-first handler only after the counter and handler fields are
     // initialized. The executor is not yet published, so no task can be rejected
     // before this line runs.
-    super.setRejectedExecutionHandler(new InternalForceQueueHandler());
+    super.setRejectedExecutionHandler(new ForceQueueRejection());
   }
 
   /**
@@ -147,18 +180,36 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
    */
   @Override
   public void setCorePoolSize(int corePoolSize) {
+    super.setCorePoolSize(requireCorePoolSize(corePoolSize));
+  }
+
+  private static int requireCorePoolSize(int corePoolSize) {
     if (corePoolSize < 1) {
       throw new IllegalArgumentException("corePoolSize must be >= 1, but got: " + corePoolSize);
     }
-    super.setCorePoolSize(corePoolSize);
+    return corePoolSize;
+  }
+
+  /**
+   * Installs a Spring {@link TaskDecorator} applied at submission on the calling thread. Must be
+   * set before the pool is published; {@code null} clears it.
+   *
+   * @param taskDecorator the decorator, or {@code null} for none
+   */
+  public void setTaskDecorator(@Nullable TaskDecorator taskDecorator) {
+    this.taskDecorator = taskDecorator;
   }
 
   @Override
   public void execute(@NonNull Runnable command) {
     Objects.requireNonNull(command, "command must not be null");
+    TaskDecorator decorator = taskDecorator;
+    Runnable submitted = decorator == null ? command : decorator.decorate(command);
     if (submittedTasksCount.incrementAndGet() > maxSubmittedTaskCount) {
       submittedTasksCount.decrementAndGet();
-      userHandler.rejectedExecution(command, this);
+      // Pass the undecorated command when running on the caller thread to avoid applying a
+      // captured worker-thread context decorator onto the submitting thread.
+      userHandler.rejectedExecution(userHandler instanceof CallerRunsPolicy ? command : submitted, this);
       return;
     }
     // A rejection the internal force-first handler resolved has already compensated or queued the
@@ -168,7 +219,7 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
     // the throwing case and never double-counts.
     boolean completed = false;
     try {
-      super.execute(command);
+      super.execute(submitted);
       completed = true;
     } finally {
       if (!completed) {
@@ -275,10 +326,8 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
   protected void afterExecute(@NonNull Runnable task, Throwable failure) {
     submittedTasksCount.decrementAndGet();
     if (failure != null) {
-      // Report task failures through the injectable exception-handler chain (WARN log by
-      // default). The throwable is reported, then dropped; retiring a worker thread that
-      // escaped a task remains the ThreadPoolExecutor's own responsibility.
-      ZetaExceptionHandler.handleException("ElasticThreadPool task failed", failure);
+      // Report task failures through the injected error listener (WARN log when absent).
+      TaskErrors.report(errorListener, "ElasticThreadPool task failed", failure);
     }
   }
 
@@ -394,7 +443,7 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
    * sees the over-cap pre-check rejection in {@link #execute(Runnable)}, which calls the
    * user handler directly after rolling the increment back.
    */
-  private final class InternalForceQueueHandler implements RejectedExecutionHandler {
+  private final class ForceQueueRejection implements RejectedExecutionHandler {
 
     @Override
     public void rejectedExecution(Runnable task, ThreadPoolExecutor pool) {

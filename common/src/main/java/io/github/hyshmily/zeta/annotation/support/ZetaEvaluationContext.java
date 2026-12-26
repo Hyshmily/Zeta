@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.annotation.support;
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.Objects;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.BeanFactory;
@@ -59,7 +60,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
   private static final TypeDescriptor ROOT_TYPE = TypeDescriptor.valueOf(Root.class);
   private static final Object NO_RESULT = new Object();
 
-  private final Object[] args;
+  private final @Nullable Object[] args;
   private final TypedValue rootValue;
   private final ExpressionSupport support;
   private final @Nullable ParameterBindings bindings;
@@ -77,7 +78,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
    * @param bindings  the plan's parameter slot table, or {@code null} for a result-only context
    */
   private ZetaEvaluationContext(
-    Object[] args,
+    @Nullable Object[] args,
     TypedValue rootValue,
     @Nullable Object result,
     ExpressionSupport support,
@@ -106,7 +107,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
     @Nullable Object target,
     Class<?> targetClass,
     Method method,
-    Object[] args,
+    @Nullable Object[] args,
     ParameterBindings bindings,
     ExpressionSupport support,
     boolean needsRoot
@@ -302,7 +303,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
      * written by the same developer who writes the method body, so restricting the expression
      * language protects nothing. The external-input boundary is the annotation attribute itself —
      * {@code ${...}} placeholders resolve to plain text (TTL literals, keywords such as
-     * {@code permanent}/{@code off}, duration strings, or {@code warmPattern} text) and never
+     * {@code permanent}/{@code off}, duration strings, or {@code pattern} text) and never
      * reach SpEL.
      *
      * @param beanFactory the bean factory backing {@code @beanName} references, or {@code null}
@@ -344,7 +345,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
      * @return a default {@link ExpressionSupport} instance
      */
     public static ExpressionSupport defaults() {
-      return new ExpressionSupport(null, ClassUtils.getDefaultClassLoader());
+      return new ExpressionSupport(null, Objects.requireNonNull(ClassUtils.getDefaultClassLoader(), "class loader"));
     }
   }
 
@@ -424,7 +425,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
   public static final class Root {
 
     private final Method method;
-    private final Object[] args;
+    private final @Nullable Object[] args;
     private final Class<?> targetClass;
     private final @Nullable Object target;
 
@@ -436,7 +437,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
      * @param method      the invoked method
      * @param args        the invocation argument array
      */
-    private Root(@Nullable Object target, Class<?> targetClass, Method method, Object[] args) {
+    private Root(@Nullable Object target, Class<?> targetClass, Method method, @Nullable Object[] args) {
       this.target = target;
       this.targetClass = targetClass;
       this.method = method;
@@ -477,7 +478,7 @@ public final class ZetaEvaluationContext implements EvaluationContext {
      *
      * @return a copy of the invocation arguments
      */
-    public Object[] getArgs() {
+    public @Nullable Object[] getArgs() {
       return args.length == 0 ? args : args.clone();
     }
 

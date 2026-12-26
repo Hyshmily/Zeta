@@ -16,10 +16,10 @@
 package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.heat.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
-import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
+import io.github.hyshmily.zeta.worker.detection.DecisionSink;
 import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
 import java.util.List;
@@ -33,8 +33,8 @@ import org.springframework.context.SmartLifecycle;
  *
  * <p>The schedule's operations are O(1) and allocation-free: a key's check is its
  * {@link HE} node, so a re-arm moves that node and a cool-down unlinks it. A
- * {@link TimerWheel} is advanced by a single owner, so {@code detection.cooling.threads} splits the
- * key space into independent wheels instead of sizing a pool of pollers
+ * {@link TimerWheel} is advanced by a single owner; {@code DetectionSettings} auto-sizes the
+ * wheel count from available CPU cores to split the key space into independent wheels
  * (design decisions: worker cooling).
  *
  * <p>The owners start in {@link #start()} and stop exactly once in {@link #shutdown()}, so the
@@ -44,7 +44,7 @@ import org.springframework.context.SmartLifecycle;
 @Slf4j
 public class CoolingScheduler implements SmartLifecycle {
 
-  private final DecisionDispatcher dispatcher;
+  private final DecisionSink dispatcher;
   private final HotKeyRegistry registry;
   private final CoolingWheels wheels;
 
@@ -65,7 +65,7 @@ public class CoolingScheduler implements SmartLifecycle {
    * @param registry   the HOT set the checks drive
    * @param dispatcher the single submission point for the resulting COOL decisions
    */
-  public CoolingScheduler(CoolingWheels wheels, HotKeyRegistry registry, DecisionDispatcher dispatcher) {
+  public CoolingScheduler(CoolingWheels wheels, HotKeyRegistry registry, DecisionSink dispatcher) {
     this.wheels = wheels;
     this.registry = registry;
     this.dispatcher = dispatcher;
@@ -178,7 +178,7 @@ public class CoolingScheduler implements SmartLifecycle {
    *
    * <p>The stop is recorded even when no thread was ever started: a {@code @PreDestroy} that runs
    * before {@link #start()} — a context that failed while initializing — must leave this scheduler
-   * permanently stopped, exactly as {@link DecisionDispatcher#shutdown()} does, instead of leaving a
+   * permanently stopped, exactly as {@code DecisionDispatcher.shutdown()} does, instead of leaving a
    * silent restart available. The thread list is cleared with the snapshot, so the finished threads
    * are not retained for the life of the process.
    */
@@ -196,9 +196,7 @@ public class CoolingScheduler implements SmartLifecycle {
     }
 
     wheels.signalAll();
-    for (Thread thread : toJoin) {
-      thread.interrupt();
-    }
+    toJoin.forEach(Thread::interrupt);
 
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1L);
     boolean interrupted = false;

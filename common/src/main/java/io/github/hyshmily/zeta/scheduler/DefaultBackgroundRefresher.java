@@ -16,23 +16,23 @@
 package io.github.hyshmily.zeta.scheduler;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import io.github.hyshmily.zeta.ZetaErrorListener;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
-import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
+import io.github.hyshmily.zeta.util.executor.TaskErrors;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -81,7 +81,6 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
 
   private static final int STATE_HARD = FLAG_HARD;
   private static final int STATE_SOFT = FLAG_FROM_SOFT;
-  private static final int STATE_UPGRADED_HARD = FLAG_FROM_SOFT | FLAG_HARD;
 
   private static final CompletableFuture<RenewOutcome> LIMITER_SKIPPED = CompletableFuture.completedFuture(
     RenewOutcome.Skipped.LIMITER
@@ -108,6 +107,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
   private final BackgroundReloader reloader;
   private final EntryLifecycle entryLifecycle;
   private final Cache<String, CacheEntry> cache;
+  private final @Nullable ZetaErrorListener errorListener;
   private final ConcurrentHashMap<String, RefreshTicket> refreshes = new ConcurrentHashMap<>();
 
   /**
@@ -124,9 +124,23 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     EntryLifecycle entryLifecycle,
     int refreshMaxPools
   ) {
+    this(caffeineCache, reloader, entryLifecycle, refreshMaxPools, null);
+  }
+
+  /**
+   * Creates a background refresher reporting settlement failures to {@code errorListener}.
+   */
+  public DefaultBackgroundRefresher(
+    Cache<String, CacheEntry> caffeineCache,
+    BackgroundReloader reloader,
+    EntryLifecycle entryLifecycle,
+    int refreshMaxPools,
+    @Nullable ZetaErrorListener errorListener
+  ) {
     this.cache = caffeineCache;
     this.reloader = reloader;
     this.entryLifecycle = entryLifecycle;
+    this.errorListener = errorListener;
     this.ttlPolicy = entryLifecycle.ttlPolicy();
     this.limiter = new Semaphore(refreshMaxPools);
   }
@@ -436,7 +450,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     AtomicBoolean batchPermit = Objects.requireNonNull(permitHeld);
     Set<String> requested = Collections.unmodifiableSet(reserved.keySet());
     try {
-      reloader
+      var unused = reloader
         .reloadShard(shard, () -> batchReader.apply(requested))
         .whenComplete((loaded, failure) -> settleShard(shard, reserved, batchPermit, loaded, failure));
     } catch (Throwable t) {
@@ -496,7 +510,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
             outcome = ticket.settleValue(value);
           }
         } catch (Throwable t) {
-          ZetaExceptionHandler.handleException("background refresh settlement failed: key=" + ticket.key, t);
+          TaskErrors.report(errorListener, "background refresh settlement failed: key=" + ticket.key, t);
           outcome = new RenewOutcome.Failed(t);
         }
         ticketList[count] = ticket;
@@ -504,7 +518,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
         count++;
       }
     } catch (Throwable fatal) {
-      ZetaExceptionHandler.handleException("background batch refresh settlement failed: shard=" + shard, fatal);
+      TaskErrors.report(errorListener, "background batch refresh settlement failed: shard=" + shard, fatal);
       abort = fatal;
     } finally {
       for (RefreshTicket ticket : tickets.values()) {
@@ -520,7 +534,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     if (abort != null) {
       RenewOutcome fallback = new RenewOutcome.Failed(abort);
       for (RefreshTicket ticket : tickets.values()) {
-        ticket.completeIfPending(fallback);
+        ticket.complete(fallback);
       }
     }
   }
@@ -539,7 +553,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     releaseBatchPermit(permitHeld);
     if (tickets != null) {
       for (RefreshTicket ticket : tickets.values()) {
-        ticket.completeIfPending(outcome);
+        ticket.complete(outcome);
       }
     }
   }
@@ -621,7 +635,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
    */
   private void dispatchTicket(String cacheKey, RefreshTicket ticket, Supplier<VersionedValue> reader, boolean hard) {
     try {
-      reloader.reload(cacheKey, reader).whenComplete(ticket);
+      var unused = reloader.reload(cacheKey, reader).whenComplete(ticket);
     } catch (Throwable t) {
       // Retire before releasing the permit so the next acquirer cannot adopt this failed ticket.
       ticket.retire();
@@ -740,21 +754,25 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     }
 
     /**
-     * Publishes the terminal {@link RenewOutcome} and completes any attached waiter future.
+     * Publishes the first terminal {@link RenewOutcome} atomically and completes any attached
+     * waiter future. Subsequent calls are no-ops so a racing fallback cannot overwrite a settled
+     * outcome.
      *
      * @param outcome the terminal settlement outcome
      */
     @SuppressWarnings("unchecked")
     private void complete(RenewOutcome outcome) {
-      Object previous = TICKET_COMPLETION.getAndSet(this, outcome);
-      if (previous instanceof CompletableFuture<?> future) {
-        ((CompletableFuture<RenewOutcome>) future).complete(outcome);
-      }
-    }
-
-    private void completeIfPending(RenewOutcome outcome) {
-      if (!(TICKET_COMPLETION.getVolatile(this) instanceof RenewOutcome)) {
-        complete(outcome);
+      for (;;) {
+        Object current = TICKET_COMPLETION.getVolatile(this);
+        if (current instanceof RenewOutcome) {
+          return;
+        }
+        if (TICKET_COMPLETION.compareAndSet(this, current, outcome)) {
+          if (current instanceof CompletableFuture<?> future) {
+            ((CompletableFuture<RenewOutcome>) future).complete(outcome);
+          }
+          return;
+        }
       }
     }
 
@@ -777,7 +795,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           outcome = settleValue(loaded);
         }
       } catch (Throwable t) {
-        ZetaExceptionHandler.handleException("background refresh settlement failed: key=" + key, t);
+        TaskErrors.report(errorListener, "background refresh settlement failed: key=" + key, t);
         outcome = new RenewOutcome.Failed(t);
       } finally {
         // Retire and release before completing so chained callbacks observe a clean reservation slot.
@@ -936,7 +954,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
               return null;
             }
           } else {
-            if (entry.getDataVersion() > snapshot.getDataVersion()) {
+            if (entry.dataVersion() > snapshot.dataVersion()) {
               outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
               return entry;
             }
@@ -951,7 +969,7 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           long nextSoft = ttlPolicy.softExpireAt(base.getSoftTtlMs(), now);
           CacheEntry updated = base.withRefreshed(
             loaded.value(),
-            Math.max(base.getDataVersion(), loaded.dataVersion()),
+            Math.max(base.dataVersion(), loaded.dataVersion()),
             nextHard,
             nextSoft
           );
@@ -993,9 +1011,8 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
           closed[0] = true;
           long softTtlMs = entry.getSoftTtlMs();
           long hardExpireAtMs = entry.getHardExpireAtMs();
-          long nextSoft = hardExpireAtMs == Long.MAX_VALUE && softTtlMs > 0L
-            ? ttlPolicy.softExpireAt(softTtlMs)
-            : hardExpireAtMs;
+          long nextSoft =
+            hardExpireAtMs == Long.MAX_VALUE && softTtlMs > 0L ? ttlPolicy.softExpireAt(softTtlMs) : hardExpireAtMs;
           return entry.withSoftExpireAt(nextSoft);
         });
       if (closed[0]) {

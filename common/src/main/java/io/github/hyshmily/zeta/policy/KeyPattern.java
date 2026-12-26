@@ -16,7 +16,9 @@
 package io.github.hyshmily.zeta.policy;
 
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
+import io.github.hyshmily.zeta.util.Internal;
 import java.util.Objects;
+import org.jspecify.annotations.Nullable;
 
 /**
  * One key pattern: a business key matched exactly, or a business-key prefix written with a trailing
@@ -24,9 +26,10 @@ import java.util.Objects;
  *
  * <p><b>Two shapes, one syntax.</b> {@code "users:*"} means {@code key.startsWith("users:")}, and
  * {@code "home_banner"} means {@code key.equals("home_banner")}. The trailing-star form exists so a
- * YAML override ({@code zeta.local.warm.overrides}) and a programmatic registration
- * ({@link WarmRegistry#pattern(String, java.util.function.Consumer)}) spell one rule the same way, and so a reader can tell
- * "this rule covers a family" from "this rule covers one key" without consulting the matcher.
+ * YAML override ({@code zeta.warm.overrides}) and a programmatic registration
+ * ({@link KeyPolicyRegistry#pattern(String, java.util.function.Consumer)}) spell one rule the same
+ * way, and so a reader can tell "this rule covers a family" from "this rule covers one key" without
+ * consulting the matcher.
  *
  * <p><b>Three refusals, all at parse time.</b> A middle wildcard ({@code "users:*:profile"}) and a
  * bare {@code "*"} are rejected: neither has a meaning this library implements, and a caller who
@@ -53,33 +56,27 @@ import java.util.Objects;
  * KeyPattern.parse("*");                // throws IllegalArgumentException
  * KeyPattern.parse("users:*:profile");  // throws IllegalArgumentException
  * }</pre>
- *
- * @param raw     the pattern exactly as the operator or configurer wrote it ({@code "users:*"})
- * @param literal the text matched against the key ({@code "users:"}, or the whole key for an exact
- *                pattern)
- * @param prefix  {@code true} for a trailing-star pattern, {@code false} for an exact one
  */
-public record KeyPattern(String raw, String literal, boolean prefix) {
-  /**
-   * Validates the structural invariant between {@code raw}, {@code literal}, and {@code prefix} so
-   * direct record construction cannot bypass {@link #parse(String)}.
-   */
-  public KeyPattern {
-    if (CacheKeysPolicy.invalidCacheKey(raw) || CacheKeysPolicy.invalidCacheKey(literal)) {
-      throw new IllegalArgumentException("key pattern must not be null or blank");
-    }
-    boolean matchesShape = prefix
-      ? raw.length() == literal.length() + 1 && raw.endsWith("*") && raw.startsWith(literal)
-      : raw.equals(literal);
-    if (!matchesShape || literal.indexOf('*') >= 0) {
-      throw new IllegalArgumentException(
-        "invalid key pattern '" + CacheKeysPolicy.formatForLog(raw) + "'; use KeyPattern.parse(String)"
-      );
-    }
+@Internal
+public final class KeyPattern {
+
+  /** {@code true} for a trailing-star pattern, {@code false} for an exact one. */
+  private final boolean prefix;
+
+  /** The text matched against the key ({@code "users:"}, or the whole key for an exact pattern). */
+  private final String literal;
+
+  /** The pattern exactly as the operator or configurer wrote it ({@code "users:*"}). */
+  private final String raw;
+
+  private KeyPattern(String raw, String literal, boolean prefix) {
+    this.raw = raw;
+    this.literal = literal;
+    this.prefix = prefix;
   }
 
   /**
-   * Parses one pattern.
+   * Parses one pattern: {@code "users:*"} for a prefix family, or an exact business key.
    *
    * @param pattern the configured pattern ({@code "users:*"} or an exact key)
    * @return the parsed pattern
@@ -102,7 +99,7 @@ public record KeyPattern(String raw, String literal, boolean prefix) {
     }
     if (star == 0) {
       throw new IllegalArgumentException(
-        "bare wildcard \"*\" is not allowed; configure global defaults under zeta.local.* instead"
+        "bare wildcard \"*\" is not allowed; configure global defaults under zeta.* instead"
       );
     }
     String literal = pattern.substring(0, star);
@@ -110,6 +107,35 @@ public record KeyPattern(String raw, String literal, boolean prefix) {
       throw new IllegalArgumentException("key pattern prefix must not be blank");
     }
     return new KeyPattern(pattern, literal, true);
+  }
+
+  /**
+   * Returns the pattern exactly as written: {@code "users:*"} for a prefix family, or the exact
+   * key. This is the spelling used in logs, error messages and YAML override names.
+   *
+   * @return the raw pattern text
+   */
+  public String raw() {
+    return raw;
+  }
+
+  /**
+   * Returns the literal matched against the key: {@code "users:"} for the prefix pattern
+   * {@code "users:*"}, or the whole key for an exact pattern.
+   *
+   * @return the matched literal
+   */
+  public String literal() {
+    return literal;
+  }
+
+  /**
+   * Returns whether this pattern is a trailing-{@code '*'} prefix family rather than an exact key.
+   *
+   * @return {@code true} for a prefix pattern, {@code false} for an exact pattern
+   */
+  public boolean isPrefix() {
+    return prefix;
   }
 
   /**
@@ -135,7 +161,10 @@ public record KeyPattern(String raw, String literal, boolean prefix) {
   }
 
   /**
-   * Tests one key against this pattern.
+   * Tests one key against this pattern: a prefix pattern answers {@code key.startsWith(literal)},
+   * an exact pattern answers {@code key.equals(literal)}. The match is plain text with no
+   * delimiter awareness, so {@code "users:*"} matches both {@code "users:42"} and
+   * {@code "users:vip:1"}.
    *
    * @param key the business key (never {@code null})
    * @return whether this pattern selects the key
@@ -144,6 +173,24 @@ public record KeyPattern(String raw, String literal, boolean prefix) {
   public boolean matches(String key) {
     Objects.requireNonNull(key, "key");
     return prefix ? key.startsWith(literal) : key.equals(literal);
+  }
+
+  /**
+   * Two patterns are equal when their raw spelling and shape both match. An exact key
+   * ({@code "users:"}) and a prefix family ({@code "users:*"}) have different shapes and spellings
+   * and are therefore not equal.
+   *
+   * @param other the object to compare with
+   * @return whether {@code other} is an equal pattern
+   */
+  @Override
+  public boolean equals(@Nullable Object other) {
+    return other instanceof KeyPattern pattern && prefix == pattern.prefix && raw.equals(pattern.raw);
+  }
+
+  @Override
+  public int hashCode() {
+    return 31 * raw.hashCode() + Boolean.hashCode(prefix);
   }
 
   @Override

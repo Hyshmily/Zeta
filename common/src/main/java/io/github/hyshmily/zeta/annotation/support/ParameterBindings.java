@@ -45,7 +45,7 @@ import org.springframework.core.ResolvableType;
 public final class ParameterBindings {
 
   /** The shared zero-argument array used where an invocation has no arguments. */
-  public static final Object[] EMPTY_ARGS = new Object[0];
+  public static final @Nullable Object[] EMPTY_ARGS = new @Nullable Object[0];
 
   private static final ParameterBindings EMPTY = new ParameterBindings(0, false, false, Map.of(), null);
 
@@ -170,7 +170,7 @@ public final class ParameterBindings {
    * @param args     the invocation arguments
    * @return the resolved argument value, or {@code null} if unbound or absent
    */
-  public @Nullable Object resolve(String variable, Object[] args) {
+  public @Nullable Object resolve(String variable, @Nullable Object[] args) {
     int slot = slotOf(variable);
     if (slot < 0) {
       return null;
@@ -193,7 +193,7 @@ public final class ParameterBindings {
    * @param args    the invocation arguments as reported by the proxy
    * @return {@code args} unchanged when already packed, otherwise a packed copy
    */
-  public static Object[] pack(Class<?>[] types, boolean varArgs, Object[] args) {
+  public static @Nullable Object[] pack(Class<?>[] types, boolean varArgs, @Nullable Object[] args) {
     int count = types.length;
     if (count == 0) {
       return args.length == 0 ? args : EMPTY_ARGS;
@@ -203,6 +203,7 @@ public final class ParameterBindings {
       if (args.length == count) {
         return adaptFixed(count, args, types);
       }
+      @Nullable
       Object[] packed = Arrays.copyOf(args, count);
       adaptInPlace(Math.min(count, args.length), packed, types);
       return packed;
@@ -214,6 +215,7 @@ public final class ParameterBindings {
       return adaptFixed(last, args, types);
     }
 
+    @Nullable
     Object[] packed = Arrays.copyOf(args, count);
     adaptInPlace(Math.min(last, args.length), packed, types);
     packed[last] = varargsTail(arrayType, count, args, last);
@@ -240,7 +242,8 @@ public final class ParameterBindings {
       if (!componentType.isArray()) {
         return copyReferenceArray(erased, expectedType);
       }
-      Object[] adapted = (Object[]) Array.newInstance(componentType, erased.length);
+      @Nullable
+      Object[] adapted = (@Nullable Object[]) Array.newInstance(componentType, erased.length);
       for (int i = 0; i < erased.length; i++) {
         adapted[i] = adaptArgument(componentType, erased[i]);
       }
@@ -264,7 +267,7 @@ public final class ParameterBindings {
    * @param args the invocation arguments; must not be {@code null}
    * @return {@code args} unchanged when no array element is present, otherwise a defensive snapshot
    */
-  public static Object[] snapshot(Object[] args) {
+  public static @Nullable Object[] snapshot(@Nullable Object[] args) {
     boolean arrayPresent = false;
     boolean nested = false;
     for (Object argument : args) {
@@ -284,6 +287,7 @@ public final class ParameterBindings {
 
     // Flat arrays need neither the identity map nor a recursive walk.
     IdentityHashMap<Object, Object> seen = nested ? new IdentityHashMap<>() : null;
+    @Nullable
     Object[] copy = args.clone();
     for (int i = 0; i < args.length; i++) {
       Object argument = args[i];
@@ -350,7 +354,7 @@ public final class ParameterBindings {
    * @param index          the zero-based index of the varargs tail parameter
    * @return the packed tail array, or {@code null} when an explicit {@code null} tail was supplied
    */
-  static @Nullable Object varargsTail(Class<?> arrayType, int parameterCount, Object[] args, int index) {
+  static @Nullable Object varargsTail(Class<?> arrayType, int parameterCount, @Nullable Object[] args, int index) {
     Class<?> componentType = arrayType.getComponentType();
     if (args.length == parameterCount) {
       Object tail = args[index];
@@ -397,9 +401,11 @@ public final class ParameterBindings {
   /**
    * Lazily copies {@code args} only if at least one fixed parameter requires array adaptation.
    */
-  private static Object[] adaptFixed(int count, Object[] args, Class<?>[] types) {
+  private static @Nullable Object[] adaptFixed(int count, @Nullable Object[] args, Class<?>[] types) {
+    @Nullable
     Object[] packed = null;
     for (int i = 0; i < count; i++) {
+      @Nullable
       Object adapted = adaptArgument(types[i], args[i]);
       if (adapted != args[i]) {
         if (packed == null) {
@@ -414,7 +420,7 @@ public final class ParameterBindings {
   /**
    * Adapts the leading {@code count} entries of a freshly allocated argument array in place.
    */
-  private static void adaptInPlace(int count, Object[] target, Class<?>[] types) {
+  private static void adaptInPlace(int count, @Nullable Object[] target, Class<?>[] types) {
     for (int i = 0; i < count; i++) {
       target[i] = adaptArgument(types[i], target[i]);
     }
@@ -424,7 +430,7 @@ public final class ParameterBindings {
    * Copies an erased {@code Object[]} into a newly allocated array of the specified reference array
    * type.
    */
-  private static Object[] copyReferenceArray(Object[] erased, Class<?> expectedType) {
+  private static @Nullable Object[] copyReferenceArray(@Nullable Object[] erased, Class<?> expectedType) {
     return Arrays.copyOf(erased, erased.length, (Class<? extends Object[]>) expectedType);
   }
 

@@ -15,8 +15,12 @@
  */
 package io.github.hyshmily.zeta.hotkeydetector.heavykeeper;
 
+import io.github.hyshmily.zeta.util.Internal;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
+import java.util.function.Consumer;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Top‑K hot key detection interface.
@@ -34,6 +38,7 @@ import java.util.concurrent.BlockingQueue;
  *
  * <p>Implementations are expected to be thread-safe.
  */
+@Internal
 public interface TopK {
   /**
    * Record one or more accesses for the given key.
@@ -97,8 +102,8 @@ public interface TopK {
    * converges on a weighted recent-traffic figure (roughly the last
    * {@code windowCount × decayInterval} of activity) and moves <em>down</em> as
    * traffic subsides. It is still an aggregate "how much traffic is this
-   * instance seeing" signal, which is how the {@code zeta.topk.total} gauge and
-   * the actuator's {@code totalRequests} use it — but it must not be read as a
+   * instance seeing" signal, which is how the {@code zeta.local.topk.total} gauge and
+   * the actuator's {@code topKCount} use it — but it must not be read as a
    * cumulative request count, and it is not used in any hot-key threshold or
    * ratio.
    *
@@ -113,4 +118,48 @@ public interface TopK {
    * @return {@code true} if the key is present in the current TopK ranking
    */
   boolean contains(String key);
+
+  /**
+   * Ingest one flushed counting batch as a key-to-increment map. Implementations that batch
+   * sketch updates override this; the default is a no-op so a custom {@link TopK} never breaks
+   * startup when {@code HotKeyDetector} forwards a tide batch to it.
+   *
+   * @param keyCounts the batch's snapshot (never mutated, may be empty)
+   */
+  default void ingestBatch(@Nullable Map<String, Long> keyCounts) {
+    if (keyCounts == null || keyCounts.isEmpty()) {
+      return;
+    }
+    keyCounts.forEach((key, count) -> {
+      if (key != null && count != null && count > 0L) {
+        addDirect(key, count);
+      }
+    });
+  }
+
+  /**
+   * Ingest one flushed counting batch in structure-of-arrays form. The arrays are borrowed over
+   * {@code [0, size)} and must not be mutated or retained.
+   *
+   * @param keys   the batch's keys, valid over {@code [0, size)}
+   * @param counts the parallel counts, valid over {@code [0, size)}
+   * @param size   the number of valid entries
+   */
+  default void ingestBatch(String[] keys, long[] counts, int size) {
+    for (int i = 0; i < size; i++) {
+      long count = counts[i];
+      if (count > 0L) {
+        addDirect(keys[i], count);
+      }
+    }
+  }
+
+  /**
+   * Register a best-effort listener notified when a key newly enters the TopK set. The listener
+   * runs on the admitting thread outside any sketch lock and must not block. The default ignores
+   * the registration so a custom {@link TopK} without an admission signal never breaks startup.
+   *
+   * @param listener the admission listener, or {@code null} to detach
+   */
+  default void setAdmissionListener(@Nullable Consumer<String> listener) {}
 }

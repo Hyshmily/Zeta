@@ -16,16 +16,21 @@
 package io.github.hyshmily.zeta.worker.dispatch;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.heat.DecisionKind;
+import io.github.hyshmily.zeta.heat.ZetaDecision;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
+import io.github.hyshmily.zeta.worker.detection.DecisionSink;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import jakarta.annotation.PreDestroy;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,6 +38,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.context.SmartLifecycle;
@@ -54,7 +61,7 @@ import org.springframework.context.SmartLifecycle;
  * is dropped before the offer when a newer decision is already pending, and before the funnel when its
  * registry promotion is gone; a duplicate at the same version is elided in memory without taking a
  * queue slot. An older COOL is always retained as the fallback demotion and is suppressed only by
- * the broadcaster's accepted record. A decision older than {@code max-decision-age-ms} is dropped at
+ * the broadcaster's accepted record. A decision older than {@code maxDecisionAgeMs} is dropped at
  * the funnel after the in-memory state machine proves it would otherwise be sent.
  *
  * <p>
@@ -75,7 +82,7 @@ import org.springframework.context.SmartLifecycle;
  */
 @Slf4j
 @Internal
-public class DecisionDispatcher implements SmartLifecycle {
+public class DecisionDispatcher implements SmartLifecycle, DecisionSink {
 
   /**
    * Retry pace after a failed send; the transport, not a token bucket, is the reason to pause.
@@ -131,11 +138,8 @@ public class DecisionDispatcher implements SmartLifecycle {
   /** A connect-time snapshot was queued, which the parked drain saw as an empty snapshot queue. */
   private static final int WAKE_SNAPSHOT = 1 << 3;
 
-  /**
-   * Snapshot publications one round may run. Each walks the whole HOT set, so a burst of reconnects
-   * must not hold the decision lanes behind a long series of walks.
-   */
-  private static final int SNAPSHOT_BUDGET = 2;
+  /** Maximum targets coalesced into one shared connect-time snapshot walk per drain round. */
+  private static final int SNAPSHOT_BATCH_LIMIT = 64;
 
   private static final VarHandle WAKE_MASK;
 
@@ -189,7 +193,7 @@ public class DecisionDispatcher implements SmartLifecycle {
    * The hand-off facts live in one {@code volatile int} updated through {@link #STATE}. The yield
    * mark and the head hint are private to the drain and the submitting thread respectively.
    */
-  private static final class Pending implements BooleanSupplier {
+  static final class Pending implements BooleanSupplier {
 
     private volatile int state = UNQUEUED;
     private static final VarHandle STATE;
@@ -295,9 +299,9 @@ public class DecisionDispatcher implements SmartLifecycle {
    * {@link ArrayBlockingQueue} lock acquisition instead of a {@code peek} followed by a
    * {@code poll}. The producers never touch the slot.
    */
-  private static final class Lane {
+  static final class Lane {
 
-    private final ArrayBlockingQueue<Pending> queue;
+    final ArrayBlockingQueue<Pending> queue;
     private final double maxTokens;
     private final int burst;
     private final int rate;
@@ -309,10 +313,14 @@ public class DecisionDispatcher implements SmartLifecycle {
      * The head the drain already removed from the queue, held until this thread settles or sends it.
      * Written only by the drain thread; {@code volatile} so the depth gauges can count it.
      */
-    private volatile @Nullable Pending peeked;
+    volatile @Nullable Pending peeked;
 
-    private Lane(int capacity, int rate, int burst) {
-      this.queue = new ArrayBlockingQueue<>(capacity);
+    Lane(int capacity, int rate, int burst) {
+      this(new ArrayBlockingQueue<>(capacity), rate, burst);
+    }
+
+    Lane(ArrayBlockingQueue<Pending> queue, int rate, int burst) {
+      this.queue = queue;
       this.maxTokens = Math.max(rate, burst);
       this.burst = burst;
       this.rate = rate;
@@ -371,7 +379,7 @@ public class DecisionDispatcher implements SmartLifecycle {
      * @return nanoseconds to the earlier of the two events, or {@link Long#MAX_VALUE} when the lane
      *         cannot act on its own
      */
-    private long nanosToNextEvent(@Nullable Pending head, long nowMs) {
+    long nanosToNextEvent(@Nullable Pending head, long nowMs) {
       if (head == null) {
         return Long.MAX_VALUE;
       }
@@ -408,11 +416,11 @@ public class DecisionDispatcher implements SmartLifecycle {
    */
   private final ConcurrentHashMap<String, Pending> queued = new ConcurrentHashMap<>();
 
-  /**
-   * Connect-time snapshot publications waiting for the drain thread. Unbounded in theory, but only
-   * one entry per session open, and each entry is a reference to a per-session sink.
-   */
-  private final Queue<Runnable> snapshots = new ConcurrentLinkedQueue<>();
+  /** Targets queued via {@link #submitSnapshot(FrameSender)} for shared snapshot encoding. */
+  private final Queue<FrameSender> snapshotTargets = new ConcurrentLinkedQueue<>();
+
+  /** Batch publisher invoked on the drain thread with up to {@value #SNAPSHOT_BATCH_LIMIT} targets. */
+  private volatile @Nullable Consumer<List<FrameSender>> snapshotBatchPublisher;
 
   /**
    * Parks the drain while it has nothing it can do, and is released only by a submission whose fact
@@ -426,12 +434,13 @@ public class DecisionDispatcher implements SmartLifecycle {
    * Written immediately before the drain waits and cleared on wake, so an active drain and a failure
    * backoff keep it at {@code 0} and a submission costs one volatile read, not a semaphore operation.
    */
-  private volatile int wakeMask;
+  volatile int wakeMask;
 
   /** The one drain thread, created by {@link #start()} and cleared by {@link #shutdown()}. */
   @GuardedBy("this")
   private @Nullable Thread drainThread;
 
+  private final LongSupplier nanoSource;
   private final long maxAgeMs;
   private final Lane coolLane;
   private final Lane hotLane;
@@ -440,7 +449,7 @@ public class DecisionDispatcher implements SmartLifecycle {
    * Set by {@link #start()}, cleared by {@link #shutdown()} or by the drain's own exit; new
    * submissions are dropped and counted while it is false.
    */
-  private volatile boolean running;
+  volatile boolean running;
 
   /** Whether {@link #shutdown()} already ran; guards the single stop against {@code stop()} + {@code @PreDestroy}. */
   @GuardedBy("this")
@@ -481,13 +490,66 @@ public class DecisionDispatcher implements SmartLifecycle {
     Rollback rollback,
     Probe probe
   ) {
+    this(
+      hotCapacity,
+      coolCapacity,
+      hotRate,
+      coolRate,
+      hotBurst,
+      coolBurst,
+      maxAgeMs,
+      broadcaster,
+      metrics,
+      rollback,
+      probe,
+      System::nanoTime
+    );
+  }
+
+  DecisionDispatcher(
+    int hotCapacity,
+    int coolCapacity,
+    int hotRate,
+    int coolRate,
+    int hotBurst,
+    int coolBurst,
+    long maxAgeMs,
+    WorkerBroadcaster broadcaster,
+    WorkerDetectionMetrics metrics,
+    Rollback rollback,
+    Probe probe,
+    LongSupplier nanoSource
+  ) {
+    this(
+      new Lane(hotCapacity, hotRate, hotBurst),
+      new Lane(coolCapacity, coolRate, coolBurst),
+      maxAgeMs,
+      broadcaster,
+      metrics,
+      rollback,
+      probe,
+      nanoSource
+    );
+  }
+
+  DecisionDispatcher(
+    Lane hotLane,
+    Lane coolLane,
+    long maxAgeMs,
+    WorkerBroadcaster broadcaster,
+    WorkerDetectionMetrics metrics,
+    Rollback rollback,
+    Probe probe,
+    LongSupplier nanoSource
+  ) {
     this.broadcaster = broadcaster;
     this.metrics = metrics;
     this.rollback = rollback;
     this.probe = probe;
     this.maxAgeMs = maxAgeMs;
-    this.hotLane = new Lane(hotCapacity, hotRate, hotBurst);
-    this.coolLane = new Lane(coolCapacity, coolRate, coolBurst);
+    this.hotLane = hotLane;
+    this.coolLane = coolLane;
+    this.nanoSource = nanoSource;
   }
 
   /**
@@ -497,6 +559,7 @@ public class DecisionDispatcher implements SmartLifecycle {
    * @param promoted the promotion to deliver; carries the positive decision version the registry
    *                 allocated under the key's stripe lock
    */
+  @Override
   public void submit(HE promoted) {
     submit(promoted.key(), DecisionKind.HOT, promoted.version());
   }
@@ -507,6 +570,7 @@ public class DecisionDispatcher implements SmartLifecycle {
    * @param decision the HOT or COOL decision; its caller guarantees the positive causal version the
    *                 registry allocated under the key's lock
    */
+  @Override
   public void submit(ZetaDecision decision) {
     submit(decision.cacheKey(), decision.kind(), decision.decisionVersion());
   }
@@ -555,19 +619,31 @@ public class DecisionDispatcher implements SmartLifecycle {
   }
 
   /**
-   * Queues one connect-time snapshot to be sampled and sent on the drain thread.
+   * Configures the shared snapshot publisher invoked with batches of targets submitted via
+   * {@link #submitSnapshot(FrameSender)}.
    *
-   * <p>A snapshot is not rate-limited: a session cannot interpret a single decision without the
-   * state it connects to, so it does not spend a token. It is still serialized with the decision
-   * lanes, which is what makes its fence exact.
-   *
-   * @param publish the publication to run on the drain thread; it captures the target session
+   * @param publisher consumer walking the HOT set once per batch, never {@code null}
    */
-  public void submitSnapshot(Runnable publish) {
+  public void setSnapshotPublisher(Consumer<List<FrameSender>> publisher) {
+    this.snapshotBatchPublisher = Objects.requireNonNull(publisher, "publisher must not be null");
+  }
+
+  /**
+   * Queues one session target to receive a shared connect-time snapshot encoded once per batch on
+   * the drain thread.
+   *
+   * @param target the target session sender
+   * @throws IllegalStateException when {@link #setSnapshotPublisher(Consumer)} was not called
+   */
+  public void submitSnapshot(FrameSender target) {
+    Objects.requireNonNull(target, "target must not be null");
+    if (snapshotBatchPublisher == null) {
+      throw new IllegalStateException("snapshot publisher must be configured before submitSnapshot(FrameSender)");
+    }
     if (!running) {
       return;
     }
-    snapshots.add(publish);
+    snapshotTargets.add(target);
     signalIfNeeded(WAKE_SNAPSHOT);
   }
 
@@ -650,24 +726,29 @@ public class DecisionDispatcher implements SmartLifecycle {
     return current;
   }
 
+  /** Initializes the refill clock and seeds both buckets with their cold-start budget. */
+  void initDrain() {
+    lastRefillNanos = nanoSource.getAsLong();
+    // Start with the budget a steady-state bucket would hold after one second, so the decisions
+    // submitted at startup are not held for a full refill period at a low configured rate; the
+    // sustained rate still governs every later round.
+    hotLane.tokens = Math.min(hotLane.rate, hotLane.burst);
+    coolLane.tokens = Math.min(coolLane.rate, coolLane.burst);
+  }
+
   /**
    * The single delivery loop: refill both buckets, drain COOL before HOT, and block on the submission
    * semaphore when both queues are empty. A failed send backs off instead of spinning, and shutdown
    * breaks the loop only after the current round so the final drain owns the remainder.
    */
   private void drainLoop() {
-    lastRefillNanos = System.nanoTime();
-    // Start with the budget a steady-state bucket would hold after one second, so the decisions
-    // submitted at startup are not held for a full refill period at a low configured rate; the
-    // sustained rate still governs every later round.
-    hotLane.tokens = Math.min(hotLane.rate, hotLane.burst);
-    coolLane.tokens = Math.min(coolLane.rate, coolLane.burst);
+    initDrain();
     try {
       // The shutdown drain covers the decision lanes only: a snapshot still queued when shutdown
       // begins belongs to a session that is about to close, and publishing it is pure waste.
       while (running || !lanesEmpty()) {
         try {
-          boolean progressed = drainRound();
+          boolean progressed = drainOnce();
           if (sendFailed) {
             // Keep the transport-failure retry pace; a failed decision never consumes a token. The
             // wait is on the submission semaphore, so shutdown ends it at once instead of after the
@@ -714,7 +795,7 @@ public class DecisionDispatcher implements SmartLifecycle {
    *
    * @return whether this round ended the residency of any item, including a published snapshot
    */
-  private boolean drainRound() {
+  boolean drainOnce() {
     refill();
     sendFailed = false;
     // Snapshots are published only while the dispatcher is live: one queued by a session that opened
@@ -727,24 +808,39 @@ public class DecisionDispatcher implements SmartLifecycle {
   }
 
   /**
-   * Publishes up to {@link #SNAPSHOT_BUDGET} queued snapshots. A failing publication is logged and
-   * dropped: the session still receives every decision from here on, it just starts from an empty
-   * lease table, which is the state it would have had without the snapshot.
+   * Publishes up to {@link #SNAPSHOT_BATCH_LIMIT} queued snapshot targets in one shared walk. A
+   * failing publication is logged and dropped: the sessions still receive every decision from here
+   * on, starting from an empty lease table.
    *
-   * @return the publications this round ran
+   * @return the number of targets drained this round
    */
   private int publishSnapshots() {
+    Consumer<List<FrameSender>> batchPublisher = snapshotBatchPublisher;
+    if (batchPublisher == null) {
+      return 0;
+    }
+    List<FrameSender> batch = null;
     int published = 0;
-    Runnable task;
-    while (published < SNAPSHOT_BUDGET && (task = snapshots.poll()) != null) {
-      try {
-        task.run();
-      } catch (RuntimeException e) {
-        log.warn("Connect-time hot snapshot failed; the session keeps the decisions that follow", e);
+    FrameSender target;
+    while (published < SNAPSHOT_BATCH_LIMIT && (target = snapshotTargets.poll()) != null) {
+      if (batch == null) {
+        batch = new ArrayList<>(16);
       }
+      batch.add(target);
       published++;
     }
+    if (batch != null) {
+      try {
+        batchPublisher.accept(batch);
+      } catch (RuntimeException e) {
+        log.warn("Connect-time hot snapshot batch failed; sessions keep the decisions that follow", e);
+      }
+    }
     return published;
+  }
+
+  private boolean hasSnapshots() {
+    return !snapshotTargets.isEmpty();
   }
 
   /**
@@ -759,13 +855,13 @@ public class DecisionDispatcher implements SmartLifecycle {
    * @return {@code false} when shutdown was observed and the loop must stop
    * @throws InterruptedException when the drain thread is interrupted
    */
-  private boolean awaitWork() throws InterruptedException {
+  boolean awaitWork() throws InterruptedException {
     Pending hotHead = hotLane.peeked;
     Pending coolHead = coolLane.peeked;
     if ((hotHead == null && hotLane.peek() != null) || (coolHead == null && coolLane.peek() != null)) {
       return true;
     }
-    if (running && !snapshots.isEmpty()) {
+    if (running && hasSnapshots()) {
       return true;
     }
     // Clear a permit released by a wake this round already consumed as work. Shutdown clears the flag
@@ -781,10 +877,7 @@ public class DecisionDispatcher implements SmartLifecycle {
     Pending coolAfter = coolHead != null ? coolHead : coolLane.peek();
     try {
       if (
-        hotAfter != hotHead ||
-        coolAfter != coolHead ||
-        !snapshots.isEmpty() ||
-        (hotHead != null && supersededHot(hotHead))
+        hotAfter != hotHead || coolAfter != coolHead || hasSnapshots() || (hotHead != null && supersededHot(hotHead))
       ) {
         return true;
       }
@@ -1128,7 +1221,7 @@ public class DecisionDispatcher implements SmartLifecycle {
     if (!running) {
       return;
     }
-    long now = System.nanoTime();
+    long now = nanoSource.getAsLong();
     double elapsedSeconds = (now - lastRefillNanos) / 1_000_000_000.0d;
     if (elapsedSeconds <= 0) {
       return;
@@ -1145,7 +1238,7 @@ public class DecisionDispatcher implements SmartLifecycle {
    * a session the shutdown is about to complete, so it is dropped rather than published.
    */
   private void drainRemaining() {
-    snapshots.clear();
+    snapshotTargets.clear();
     drainLaneRemaining(coolLane);
     drainLaneRemaining(hotLane);
   }
@@ -1183,6 +1276,16 @@ public class DecisionDispatcher implements SmartLifecycle {
     } finally {
       forget(pending);
     }
+  }
+
+  /** @return the HOT decision lane */
+  Lane hotLane() {
+    return hotLane;
+  }
+
+  /** @return the current park wake mask */
+  int wakeMask() {
+    return wakeMask;
   }
 
   /** @return pending HOT decisions */

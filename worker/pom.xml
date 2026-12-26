@@ -21,7 +21,7 @@
 
   <properties>
     <!-- The Worker is shipped as a container, not published to Maven Central. -->
-    <maven.deploy.skip>true</maven.deploy.skip>
+    <zeta.publish.skip>true</zeta.publish.skip>
   </properties>
 
   <dependencies>
@@ -42,8 +42,7 @@
       <groupId>com.github.ben-manes.caffeine</groupId>
       <artifactId>caffeine</artifactId>
     </dependency>
-    <!-- The Worker image ships /actuator/prometheus without a rebuild: the registry is the only
-         missing piece, and the shipped exposure list still leaves it off until an operator opts in. -->
+    <!-- Exposes /actuator/prometheus alongside health in application.yml without requiring a rebuild. -->
     <dependency>
       <groupId>io.micrometer</groupId>
       <artifactId>micrometer-registry-prometheus</artifactId>
@@ -60,10 +59,32 @@
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-actuator</artifactId>
     </dependency>
+    <!-- Declared explicitly: WorkerAutoConfiguration uses @ConditionalOnAvailableEndpoint directly. -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-actuator-autoconfigure</artifactId>
+    </dependency>
     <dependency>
       <groupId>org.projectlombok</groupId>
       <artifactId>lombok</artifactId>
       <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>org.jspecify</groupId>
+      <artifactId>jspecify</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.google.errorprone</groupId>
+      <artifactId>error_prone_annotations</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-core</artifactId>
     </dependency>
 
     <dependency>
@@ -71,16 +92,83 @@
       <artifactId>spring-boot-starter-test</artifactId>
       <scope>test</scope>
     </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-testkit</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.tngtech.archunit</groupId>
+      <artifactId>archunit-junit5</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>net.jqwik</groupId>
+      <artifactId>jqwik</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
     <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <configuration>
+          <ignoredUnusedDeclaredDependencies>
+            <dep>io.micrometer:micrometer-registry-prometheus</dep>
+            <dep>org.springframework.boot:spring-boot-starter-validation</dep>
+            <dep>org.springframework.boot:spring-boot-starter-web</dep>
+            <dep>org.springframework.boot:spring-boot-starter-actuator</dep>
+            <dep>org.springframework.boot:spring-boot-starter-test</dep>
+            <dep>com.tngtech.archunit:archunit-junit5</dep>
+            <dep>net.jqwik:jqwik</dep>
+            <dep>org.projectlombok:lombok</dep>
+          </ignoredUnusedDeclaredDependencies>
+          <ignoredUsedUndeclaredDependencies>
+            <dep>org.assertj:assertj-core</dep>
+            <dep>org.mockito:mockito-junit-jupiter</dep>
+            <dep>org.mockito:mockito-core</dep>
+            <dep>org.springframework:spring-beans</dep>
+            <dep>net.jqwik:jqwik-api</dep>
+            <dep>org.springframework.boot:spring-boot-autoconfigure</dep>
+            <dep>org.springframework:spring-context</dep>
+            <dep>org.springframework:spring-core</dep>
+            <dep>org.springframework.boot:spring-boot-test</dep>
+            <dep>io.grpc:grpc-netty-shaded</dep>
+            <dep>org.springframework.boot:spring-boot</dep>
+            <dep>org.junit.jupiter:junit-jupiter-api</dep>
+            <dep>jakarta.annotation:jakarta.annotation-api</dep>
+            <dep>io.grpc:grpc-stub</dep>
+            <dep>org.springframework.boot:spring-boot-actuator</dep>
+            <dep>com.tngtech.archunit:archunit</dep>
+            <dep>jakarta.validation:jakarta.validation-api</dep>
+            <dep>io.grpc:grpc-api</dep>
+            <dep>org.junit.jupiter:junit-jupiter-params</dep>
+            <dep>org.springframework.boot:spring-boot-test-autoconfigure</dep>
+            <dep>com.fasterxml.jackson.core:jackson-annotations</dep>
+            <dep>com.fasterxml.jackson.core:jackson-databind</dep>
+            <dep>ch.qos.logback:logback-classic</dep>
+            <dep>ch.qos.logback:logback-core</dep>
+          </ignoredUsedUndeclaredDependencies>
+          <ignoredNonTestScopedDependencies>
+            <dep>io.grpc:grpc-netty-shaded</dep>
+            <dep>io.grpc:grpc-stub</dep>
+            <dep>io.grpc:grpc-api</dep>
+            <dep>com.fasterxml.jackson.core:jackson-databind</dep>
+            <dep>ch.qos.logback:logback-classic</dep>
+            <dep>ch.qos.logback:logback-core</dep>
+          </ignoredNonTestScopedDependencies>
+        </configuration>
+      </plugin>
       <plugin>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-maven-plugin</artifactId>
         <version>${spring-boot.version}</version>
         <configuration>
           <mainClass>io.github.hyshmily.zeta.worker.WorkerApplication</mainClass>
+          <classifier>exec</classifier>
         </configuration>
         <executions>
           <execution>
@@ -92,4 +180,29 @@
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <profile>
+      <id>mutation</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.pitest</groupId>
+            <artifactId>pitest-maven</artifactId>
+            <configuration>
+              <skip>false</skip>
+              <targetClasses>
+                <param>io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector</param>
+                <param>io.github.hyshmily.zeta.worker.detection.rule.RuleResolver</param>
+                <param>io.github.hyshmily.zeta.worker.detection.rule.RuleSet</param>
+                <param>io.github.hyshmily.zeta.worker.detection.lifecycle.TimerWheel</param>
+                <param>io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry</param>
+                <param>io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher</param>
+              </targetClasses>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

@@ -15,11 +15,11 @@
  */
 package io.github.hyshmily.zeta.worker.config;
 
-import io.github.hyshmily.zeta.worker.detection.rule.CoolStrategy;
-import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,274 +29,201 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
 /**
- * Configuration for the standalone HotKey Worker server.
+ * Configuration for the standalone HotKey Worker server under {@code zeta.worker}.
  *
- * <p>Prefix: {@code zeta.worker}.
- *
- * <p>The detection half is one {@code detection} block: one shared window, one required default
- * rule, an ordered rule list, the cool-down scheduler's cadences, and the per-Worker capacity and
- * broadcast-rate limits. Thresholds are expressed in <b>QPS</b> and converted to window counts
- * once at startup, so changing the window changes every rule's meaning in one place.
- *
- * <p>Fields that participate in "this must be configured" are boxed ({@link Integer},
- * {@link Duration}) rather than primitives with defaults: a default value cannot be told apart
- * from an omitted one, so the startup validator could not enforce completeness.
+ * <p>All time-based knobs are {@link Duration} values. Rule thresholds are declared in QPS and
+ * converted once at startup against the effective sliding window; cooling mode is inferred from
+ * whether {@code cool-after} (fixed-expire) or {@code cool-qps}/{@code cool-for} (low-QPS) is set.
  */
 @Data
 @Validated
 @ConfigurationProperties(prefix = "zeta.worker")
 public class WorkerProperties {
 
-  /** Whether this process is a Worker. */
+  /** Default promotion threshold for {@link RuleDefaults} when {@code hot-qps} is omitted. */
+  public static final int DEFAULT_HOT_QPS = 1_000;
+
+  /** Default low-QPS dwell duration when {@code cool-for} is omitted. */
+  public static final Duration DEFAULT_COOL_FOR = Duration.ofSeconds(30);
+
+  /** Default sliding-window duration. */
+  public static final Duration DEFAULT_WINDOW = Duration.ofSeconds(1);
+
+  /** Default heartbeat cadence. */
+  public static final Duration DEFAULT_HEARTBEAT_INTERVAL = Duration.ofSeconds(1);
+
+  /** Minimum supported window and heartbeat interval in milliseconds. */
+  public static final long MIN_INTERVAL_MS = 100L;
+
+  /** Whether this process runs as a standalone Worker. */
   private boolean enabled = false;
 
   /**
-   * Soft admission cap on the number of <b>distinct keys</b> the window table tracks at once. A
-   * key already tracked keeps counting; a brand-new key at the cap first reclaims an idle window
-   * and is refused while the table stays full. {@code 0} disables the cap.
+   * Explicit Worker node id stamped on decisions and heartbeats and used in the default epoch file
+   * name. When blank, {@code INSTANCE_ID} and then non-ephemeral {@code HOSTNAME} are tried before
+   * generating a random id.
    */
-  @Min(0)
-  private long maxTrackedKeys = 1_000_000L;
-
-  /**
-   * Explicit Worker node id: the identity stamped on decisions and heartbeats, matched by the App's
-   * {@code workers[].node-id}, and the default epoch file name. When blank, {@code INSTANCE_ID} is
-   * tried; when both are blank an id is generated per start, so epoch persistence resets. Set this
-   * (or {@code INSTANCE_ID}) in every deployment that restarts.
-   */
+  @NotNull
   private String nodeId = "";
 
   /**
-   * Epoch file for restart detection. Must survive restarts: the Worker increments the stored
-   * value on every start, and Apps use the epoch to accept decisions from a newer incarnation.
-   * Empty means {@code ${java.io.tmpdir}/zeta-epoch-<workerId>} (with filesystem-significant
-   * characters in the id replaced by {@code _}), which a container restart wipes.
+   * File path persisting the Worker epoch across restarts. Empty defaults to
+   * {@code ${java.io.tmpdir}/zeta-epoch-<workerId>}.
    */
+  @NotNull
   private String epochFile = "";
 
   /**
-   * The nested blocks are {@code final} with a live instance: a configuration that writes an empty
-   * block ({@code zeta.worker.broadcast:}) binds it to nothing, and every reader of the block would
-   * then dereference {@code null} while the beans are being created. A final field cannot be
-   * rebound to {@code null}, so the loader has a nest to bind into and the readers never check.
+   * Path to a reloadable YAML rules file. Blank falls back to
+   * {@code spring.config.additional-location}.
    */
-  @Valid
-  private final Broadcast broadcast = new Broadcast();
-
-  @Valid
-  private final ReportConsumer reportConsumer = new ReportConsumer();
-
-  @Valid
-  private final Heartbeat heartbeat = new Heartbeat();
-
-  @Valid
-  private final Detection detection = new Detection();
+  @NotNull
+  private String rulesFile = "";
 
   /**
-   * Decision delivery: two bounded queues drained by one thread under token buckets
-   * (design decisions: decision delivery).
+   * Soft admission cap on distinct keys in the sliding-window table: {@code 0} auto-sizes from 30%
+   * of max heap clamped to {@code [10_000, 1_000_000]}, {@code > 0} sets an explicit cap, and
+   * {@code -1} disables the cap.
    */
-  @Data
-  public static class Broadcast {
+  @Min(-1)
+  private int maxTrackedKeys = 0;
 
-    /** Pending HOT decisions. Full means the HOT is dropped and its promotion rolled back. */
+  /** Maximum number of keys holding a HOT seat concurrently. */
+  @Min(1)
+  private int maxHotKeys = 10_000;
+
+  /** When {@code false}, reports are dropped and counted without evaluating the detection pipeline. */
+  private boolean detectionEnabled = true;
+
+  /** Sliding-window duration shared by all detection rules; must be {@code >= 100ms}. */
+  @NotNull
+  private Duration window = DEFAULT_WINDOW;
+
+  /** Interval between Worker heartbeats; must be {@code >= 100ms}. */
+  @NotNull
+  private Duration heartbeatInterval = DEFAULT_HEARTBEAT_INTERVAL;
+
+  /** Delay before shutting down Worker ingest so load balancers can drain traffic; must be {@code >= 0}. */
+  @NotNull
+  private Duration shutdownDrainDelay = Duration.ZERO;
+
+  /** Sustained per-lane decision broadcast rates in decisions per second. */
+  @Valid
+  @NotNull
+  private final BroadcastRate broadcastRate = new BroadcastRate();
+
+  /** Default rule applied to keys unmatched by {@link #rules}. */
+  @Valid
+  @NotNull
+  private final RuleDefaults defaults = new RuleDefaults();
+
+  /** Ordered detection rules; precedence is computed once at startup. */
+  @Valid
+  @NotNull
+  private List<RuleSpec> rules = new ArrayList<>();
+
+  /** Validates {@link #window} is at least {@link #MIN_INTERVAL_MS}. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.worker.window must be >= 100ms")
+  public boolean isWindowValid() {
+    return isAtLeast(window, MIN_INTERVAL_MS);
+  }
+
+  /** Validates {@link #heartbeatInterval} is at least {@link #MIN_INTERVAL_MS}. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.worker.heartbeat-interval must be >= 100ms")
+  public boolean isHeartbeatIntervalValid() {
+    return isAtLeast(heartbeatInterval, MIN_INTERVAL_MS);
+  }
+
+  /** Validates {@link #shutdownDrainDelay} is non-negative and fits in milliseconds. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.worker.shutdown-drain-delay must be >= 0")
+  public boolean isShutdownDrainDelayValid() {
+    return shutdownDrainDelay != null && !shutdownDrainDelay.isNegative() && isAtLeast(shutdownDrainDelay, 0L);
+  }
+
+  /** Returns {@link #heartbeatInterval} in milliseconds. */
+  public long heartbeatIntervalMillis() {
+    return heartbeatInterval != null ? heartbeatInterval.toMillis() : DEFAULT_HEARTBEAT_INTERVAL.toMillis();
+  }
+
+  /** Returns {@link #shutdownDrainDelay} in milliseconds. */
+  public long shutdownDrainDelayMillis() {
+    return shutdownDrainDelay != null ? shutdownDrainDelay.toMillis() : 0L;
+  }
+
+  private static boolean isAtLeast(@Nullable Duration duration, long minMs) {
+    if (duration == null) {
+      return false;
+    }
+    try {
+      return duration.toMillis() >= minMs;
+    } catch (ArithmeticException e) {
+      return false;
+    }
+  }
+
+  /** Sustained broadcast rate limits for the HOT and COOL decision lanes. */
+  @Data
+  public static class BroadcastRate {
+
+    /** Sustained HOT decisions sent per second. */
     @Min(1)
-    private int hotQueueCapacity = 10_000;
+    private int hot = 5_000;
 
-    /**
-     * Pending COOL decisions before drop-on-saturation. A COOL is emitted after its seat is
-     * released and the same key can cool again before the first COOL drains, so this is a burst
-     * buffer, not a per-seat guarantee; a dropped COOL converges through the App's hard TTL.
-     */
+    /** Sustained COOL decisions sent per second. */
     @Min(1)
-    private int coolQueueCapacity = 10_000;
-
-    /** Most COOL decisions sent in one drain round, before yielding to HOT. */
-    @Min(1)
-    private int coolBurst = 32;
-
-    /** Most HOT decisions sent in one drain round; COOL is capped first, so every round reaches HOT too. */
-    @Min(1)
-    private int hotBurst = 8;
-
-    /**
-     * Maximum time a decision may wait in its queue before the drain drops it as expired. The
-     * broadcaster retains a COOL-state accepted record for twice this value and a hot record until a
-     * COOL is accepted, so the decision age is the only ordering bound an operator has to reason
-     * about for COOL-state keys.
-     */
-    @Min(1)
-    @Max(3_600_000L)
-    private long maxDecisionAgeMs = 30_000L;
-  }
-
-  /** Bounds for the report ingest path. */
-  @Data
-  public static class ReportConsumer {
-
-    /**
-     * Optional consumer-side staleness filter (ms). {@code 0} disables it; the stream has no
-     * queue TTL, so enabling this opts into a cross-host wall-clock comparison that would silently
-     * blind an App whose clock lags.
-     */
-    @Min(0)
-    private long stalenessThresholdMs = 0L;
-  }
-
-  /** Worker-to-Worker heartbeat. */
-  @Data
-  public static class Heartbeat {
-
-    @Min(100)
-    private int pingIntervalMs = 1_000;
-  }
-
-  /** The detection plane. */
-  @Data
-  public static class Detection {
-
-    /**
-     * {@code false} keeps the listener but skips every evaluation, counting the dropped reports.
-     * Removing the listener instead would let the report queue back up.
-     */
-    private boolean enabled = true;
-
-    @Valid
-    private final Window window = new Window();
-
-    /** Rule used for keys nothing else matches. Required in full when detection is enabled. */
-    @Valid
-    private final Defaults defaults = new Defaults();
-
-    /** Rules in configuration order; precedence is computed at startup. */
-    @Valid
-    private List<Rule> rules = new ArrayList<>();
-
-    @Valid
-    private final Cooling cooling = new Cooling();
-
-    @Valid
-    private final Limits limits = new Limits();
-  }
-
-  /** The one sliding window every rule shares. */
-  @Data
-  public static class Window {
-
-    /** Configured window length; the effective length is {@code alignedSlices * sliceMs}. */
-    private Duration duration = Duration.ofSeconds(1);
-
-    /** Slice count; rounded up to a power of two. */
-    @Min(1)
-    private int slices = 16;
-
-    /**
-     * Idle-window reclamation threshold. Memory only: an idle window sums to zero anyway. Keep it
-     * close to the sweep interval — a window that has summed to zero for a whole window length is
-     * already dead weight, and a minute of retention costs an idle tracked key its full ring.
-     */
-    private Duration retention = Duration.ofSeconds(15);
-  }
-
-  /** The mandatory fallback rule. */
-  @Data
-  public static class Defaults {
-
-    // Binding fills these; validation rejects a missing value, so they are null only before binding.
-    private @Nullable Integer hotQps;
-
-    @Valid
-    private @Nullable Cool cool;
-  }
-
-  /** One rule. Every rule is complete; nothing is inherited from {@link Defaults}. */
-  @Data
-  public static class Rule {
-
-    private @Nullable String id;
-
-    @Valid
-    private @Nullable Match match;
-
-    /** Higher wins; the only knob an operator needs to override type specificity. */
-    private int priority;
-
-    private @Nullable Integer hotQps;
-
-    @Valid
-    private @Nullable Cool cool;
-  }
-
-  /** How a rule selects keys. */
-  @Data
-  public static class Match {
-
-    /** {@code EXACT}, {@code PREFIX} or {@code REGEX}; required. */
-    private @Nullable MatchType type;
-
-    /**
-     * Exact business key, key prefix, or regex source. A {@code PREFIX} rule may end with a single
-     * {@code '*'} — {@code users:*} configures the prefix {@code users:} — and no other {@code '*'}
-     * is accepted, because prefix matching is a literal {@code startsWith}.
-     */
-    private @Nullable String key;
+    private int cool = 5_000;
   }
 
   /**
-   * Cool-down parameters.
-   *
-   * <p>The fields used depend on {@link #strategy}: {@code COOL_FOR_LOW_QPS} uses
-   * {@code coolQps} + {@code lowQpsFor}, {@code COOL_FOR_EXPIRE} uses {@code coolAfter}. Setting
-   * a field the selected strategy does not read is a startup failure, not a silent no-op.
+   * Default detection rule. Omitting {@code hot-qps} defaults to {@link #DEFAULT_HOT_QPS};
+   * omitting {@code cool-after} selects low-QPS cooling with {@code cool-qps = max(1, hotQps / 10)}
+   * and {@code cool-for = 30s}. Setting {@code cool-after} selects fixed-expire cooling and may not
+   * be combined with {@code cool-qps} or {@code cool-for}. {@code hot-share} optionally adds a
+   * relative traffic share in {@code (0.0, 1.0]} with {@code hot-qps} as its absolute floor.
    */
   @Data
-  public static class Cool {
+  public static class RuleDefaults {
 
-    private @Nullable CoolStrategy strategy;
+    private @Nullable Integer hotQps;
+
+    /** Relative traffic share in {@code (0.0, 1.0]} requiring {@code hot-qps} floor; null disables share mode. */
+    private @Nullable Double hotShare;
 
     private @Nullable Integer coolQps;
 
-    private @Nullable Duration lowQpsFor;
+    private @Nullable Duration coolFor;
 
     private @Nullable Duration coolAfter;
   }
 
-  /** Cool-down scheduler cadences. */
+  /**
+   * One explicit detection rule. {@code match} uses the unified grammar: {@code regex:<pattern>}
+   * for regex, {@code <prefix>*} (single trailing {@code *}) for prefix, and anything else for
+   * exact match. {@code hot-qps} is required; cooling mode follows the same inference as
+   * {@link RuleDefaults}. {@code hot-share} applies only to the rule that declares it.
+   */
   @Data
-  public static class Cooling {
+  public static class RuleSpec {
 
-    /**
-     * LOW_QPS re-check period. Upper bound is the window length (a slower re-check cannot see the
-     * window it is judging); lower bound is one slice — it sets the per-key check rate
-     * {@code max-active-hot-keys / interval}. Read only when at least one rule selects
-     * {@code COOL_FOR_LOW_QPS}; an EXPIRE-only configuration ignores it.
-     */
-    private Duration lowQpsCheckInterval = Duration.ofSeconds(1);
+    private @Nullable String id;
 
-    /** Period of the timer-repair scan; a lost check is late by at most this interval plus the repair grace. */
-    private Duration sweepInterval = Duration.ofSeconds(15);
+    private @Nullable String match;
 
-    /**
-     * Number of striped cool-down wheels, one advancing thread each. The wheel's links and clock
-     * are single-owner, so a key space split across wheels is what parallelizes the checks.
-     */
-    @Min(1)
-    @Max(128)
-    private int threads = 2;
-  }
+    /** Higher value wins ahead of match specificity. */
+    private int priority;
 
-  /** Per-Worker capacity and broadcast budget. */
-  @Data
-  public static class Limits {
+    private @Nullable Integer hotQps;
 
-    /** HOT seats. A promotion takes one before the entry becomes visible; a cool-down returns it after the removal. */
-    @Min(1)
-    private int maxActiveHotKeys = 10_000;
+    /** Relative traffic share in {@code (0.0, 1.0]} requiring {@code hot-qps} floor; null disables share mode. */
+    private @Nullable Double hotShare;
 
-    @Min(1)
-    private int maxHotBroadcastsPerSecond = 500;
+    private @Nullable Integer coolQps;
 
-    @Min(1)
-    private int maxCoolBroadcastsPerSecond = 500;
+    private @Nullable Duration coolFor;
+
+    private @Nullable Duration coolAfter;
   }
 }
