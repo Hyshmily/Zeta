@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Zeta 2.0.0 is currently under development.** The `master` branch contains unreleased, unstable changes and is not recommended for production use. Please use the latest stable release until 2.0.0 is officially released.
+
 <p align="center">
   <a href="https://central.sonatype.com/artifact/io.github.hyshmily/zeta"><img src="https://img.shields.io/maven-central/v/io.github.hyshmily/zeta?color=blue" alt="Maven Central"></a>
   <a href="https://jitpack.io/#Hyshmily/Zeta"><img src="https://jitpack.io/v/Hyshmily/Zeta.svg" alt="JitPack"></a>
