@@ -351,12 +351,7 @@ public interface CacheLoader<V> {
    */
   static <V> CacheLoader<V> supplying(Supplier<? extends @Nullable V> supplier) {
     Objects.requireNonNull(supplier, "supplier");
-    return new CacheLoader<>() {
-      @Override
-      public @Nullable V load(String key) {
-        return supplier.get();
-      }
-    };
+    return key -> supplier.get();
   }
 
   /**

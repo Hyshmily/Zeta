@@ -450,7 +450,9 @@ consumer-thread fallback. The refresh slot keeps one active load per key and one
 replacement: equal/lower versions are reported as covered, a parked higher version runs after the
 active one, and the version/tombstone guards are re-checked before the write. A superseded task does
 **not** evict on the spot: its covered stamp is merged into the slot (`activeCovered` for the active
-task, `nextCovered` for the parked one) and handed to whichever task settles last, which reports the
+task — an `AtomicLong` updated via `accumulateAndGet(coveredVersion, Math::max)` so monotonic
+raises remain atomic while settling tasks read it lock-free — and `nextCovered` for the parked one)
+and handed to whichever task settles last, which reports the
 highest stamp it satisfied — the write version, the evicted version, or zero when a replacement is
 parked. Evicting at supersede time removed the live resident before its replacement had loaded, so
 the replacement saw an absent key: a prewarm-gated pattern refused the cold load
@@ -1132,7 +1134,9 @@ failure; their volume counter stays in the publisher. Owner: `CacheSyncPublisher
 
 **A refused send chunk strands only itself.** `BroadcastBuffer.submitSendChunks` splits the swapped
 snapshot into independent `ArrayList` chunks of at most `SEND_CHUNK_SIZE` entries and submits each
-chunk separately; when the send executor rejects a submission, `submitSendChunk` drops that chunk,
+chunk separately (returning immediately when `remaining == 0` instead of replacing `chunk` with an
+immutable `List.of()`); `swapBuffer` shares the lock-and-swap sequence between the `REFRESH` and
+`INVALIDATE` maps. When the send executor rejects a submission, `submitSendChunk` drops that chunk,
 adds its size to `saturationDrops`, and every other chunk still ships. Submitting the whole snapshot
 as one task made a single rejection — a saturated pool, a shutdown race, or a custom executor
 throwing on submission — strand every pending INVALIDATE/REFRESH of the flush, up to

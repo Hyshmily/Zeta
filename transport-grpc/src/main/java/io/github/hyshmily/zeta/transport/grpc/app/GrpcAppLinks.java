@@ -237,36 +237,32 @@ public final class GrpcAppLinks implements AutoCloseable {
     this.onNodeRemoved = onNodeRemoved;
     this.ownedTls =
       transportFactory == null && tls != null && tls.isEnabled() ? ReloadableTls.forClient(tls, sslBundles) : null;
-    ScheduledExecutorService resolvedScheduler;
-    if (scheduler != null) {
-      resolvedScheduler = scheduler;
-      this.ownsScheduler = false;
-    } else {
-      // Two threads when DNS discovery is enabled: a JNDI lookup can block for seconds, and a single
-      // thread would freeze every Worker's reconnect timer for that long. A static list needs one.
-      ScheduledThreadPoolExecutor scheduled = new ScheduledThreadPoolExecutor(
-        refreshMillis > 0L ? 2 : 1,
-        new ZetaThreadFactory("zeta-transport-scheduler")
-      );
-      scheduled.setRemoveOnCancelPolicy(true);
-      resolvedScheduler = scheduled;
-      this.ownsScheduler = true;
-    }
-    ExecutorService resolvedCallExecutor;
-    if (callExecutor != null) {
-      resolvedCallExecutor = callExecutor;
-      this.ownsCallExecutor = false;
-    } else {
-      resolvedCallExecutor = Executors.newFixedThreadPool(
-        Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors())),
-        new ZetaThreadFactory("zeta-grpc-app")
-      );
-      this.ownsCallExecutor = true;
+    this.ownsScheduler = scheduler == null;
+    this.ownsCallExecutor = callExecutor == null;
+    ScheduledExecutorService resolvedScheduler = null;
+    try {
+      resolvedScheduler = scheduler != null ? scheduler : createScheduler(refreshMillis);
+      this.scheduler = resolvedScheduler;
+      this.callExecutor =
+        callExecutor != null
+          ? callExecutor
+          : Executors.newFixedThreadPool(
+              Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors())),
+              new ZetaThreadFactory("zeta-grpc-app")
+            );
+    } catch (Throwable e) {
+      if (this.ownsScheduler && resolvedScheduler != null) {
+        resolvedScheduler.shutdownNow();
+      }
+      if (this.ownedTls != null) {
+        this.ownedTls.close();
+      }
+      throw e;
     }
     String resolvedInstanceId = identity.instanceId();
     ReloadableTls sharedTls = this.ownedTls;
-    this.scheduler = resolvedScheduler;
-    this.callExecutor = resolvedCallExecutor;
+    ScheduledExecutorService linkScheduler = this.scheduler;
+    ExecutorService linkCallExecutor = this.callExecutor;
     this.transportFactory =
       transportFactory != null
         ? transportFactory
@@ -278,11 +274,22 @@ public final class GrpcAppLinks implements AutoCloseable {
               resolvedInstanceId,
               listener,
               tuning,
-              resolvedScheduler,
-              resolvedCallExecutor,
+              linkScheduler,
+              linkCallExecutor,
               authTokenSupplier,
               sharedTls
             );
+  }
+
+  private static ScheduledExecutorService createScheduler(long refreshMillis) {
+    // Two threads when DNS discovery is enabled: a JNDI lookup can block for seconds, and a single
+    // thread would freeze every Worker's reconnect timer for that long. A static list needs one.
+    ScheduledThreadPoolExecutor scheduled = new ScheduledThreadPoolExecutor(
+      refreshMillis > 0L ? 2 : 1,
+      new ZetaThreadFactory("zeta-transport-scheduler")
+    );
+    scheduled.setRemoveOnCancelPolicy(true);
+    return scheduled;
   }
 
   /**
@@ -781,7 +788,7 @@ public final class GrpcAppLinks implements AutoCloseable {
     retired.forEach(GrpcTransport::forceClose);
     refreshLock.lock();
     try {
-      retiring.removeAll(retired);
+      retired.forEach(retiring::remove);
     } finally {
       refreshLock.unlock();
     }

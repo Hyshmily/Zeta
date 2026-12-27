@@ -99,7 +99,6 @@ public final class LogHygieneExtension implements BeforeEachCallback, AfterEachC
 
     @Override
     protected void append(ILoggingEvent event) {
-      @Nullable
       Level level = event.getLevel();
       if (level == null || !level.isGreaterOrEqual(Level.WARN)) {
         return;

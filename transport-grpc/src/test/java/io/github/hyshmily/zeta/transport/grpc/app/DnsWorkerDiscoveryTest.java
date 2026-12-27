@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -43,7 +44,7 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
 
   @Override
   public WorkerDiscovery validDiscovery() {
-    return new DnsWorkerDiscovery("zeta-worker.order.svc.cluster.local.", "stream", name ->
+    return new DnsWorkerDiscovery("zeta-worker.order.svc.cluster.local.", name ->
       List.of(
         "0 100 9090 zeta-worker-1.zeta-worker.order.svc.cluster.local.",
         "0 100 9090 zeta-worker-0.zeta-worker.order.svc.cluster.local."
@@ -54,7 +55,7 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
   @Override
   public Optional<WorkerDiscovery> failingDiscovery() {
     return Optional.of(
-      new DnsWorkerDiscovery("zeta-worker", "stream", name -> {
+      new DnsWorkerDiscovery("zeta-worker", name -> {
         throw new IllegalStateException("nameserver unreachable");
       })
     );
@@ -68,7 +69,7 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
       "0 100 9090 zeta-worker-0.zeta-worker.order.svc.cluster.local."
     );
 
-    DnsWorkerDiscovery discovery = new DnsWorkerDiscovery("zeta-worker.order.svc.cluster.local.", "stream", lookup);
+    DnsWorkerDiscovery discovery = new DnsWorkerDiscovery("zeta-worker.order.svc.cluster.local.", lookup);
     List<WorkerEndpoint> endpoints = discovery.resolve();
 
     assertThat(discovery.isDynamic()).isTrue();
@@ -87,7 +88,7 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
       "0 50 9090 zeta-worker-0.zeta-worker.order.svc.cluster.local."
     );
 
-    assertThat(new DnsWorkerDiscovery("zeta-worker", "stream", lookup).resolve()).hasSize(1);
+    assertThat(new DnsWorkerDiscovery("zeta-worker", lookup).resolve()).hasSize(1);
   }
 
   @Test
@@ -100,7 +101,7 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
       "0 100 9090 zeta-worker-0.zeta-worker.order.svc.cluster.local."
     );
 
-    List<WorkerEndpoint> endpoints = new DnsWorkerDiscovery("zeta-worker", "stream", lookup).resolve();
+    List<WorkerEndpoint> endpoints = new DnsWorkerDiscovery("zeta-worker", lookup).resolve();
 
     assertThat(endpoints).hasSize(1);
     assertThat(endpoints.get(0).host()).isEqualTo("zeta-worker-0.zeta-worker.order.svc.cluster.local");
@@ -109,7 +110,7 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
   @Test
   void failingLookupLogsWarnOncePerOutageAndResetsOnRecovery() {
     boolean[] fail = { true };
-    DnsWorkerDiscovery discovery = new DnsWorkerDiscovery("zeta-worker", "stream", name -> {
+    DnsWorkerDiscovery discovery = new DnsWorkerDiscovery("zeta-worker", name -> {
       if (fail[0]) {
         throw new IllegalStateException("nameserver unreachable");
       }
@@ -140,7 +141,7 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
   @Test
   void anEmptyAnswerAfterAFailureResetsTheOutageFlag() {
     int[] mode = { 0 };
-    DnsWorkerDiscovery discovery = new DnsWorkerDiscovery("zeta-worker", "stream", name ->
+    DnsWorkerDiscovery discovery = new DnsWorkerDiscovery("zeta-worker", name ->
       switch (mode[0]) {
         case 0 -> throw new IllegalStateException("nameserver unreachable");
         case 1 -> List.of();
@@ -171,7 +172,7 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
 
   @Test
   void emptyAnswerIsEmptyList() {
-    assertThat(new DnsWorkerDiscovery("zeta-worker", "stream", name -> List.of()).resolve()).isEmpty();
+    assertThat(new DnsWorkerDiscovery("zeta-worker", name -> List.of()).resolve()).isEmpty();
   }
 
   @Test
@@ -188,7 +189,9 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
   void parsesDnsUriAndRejectsInvalidForms() {
     assertThat(DnsWorkerDiscovery.fromUri("dns://zeta-worker")).isNotNull();
     assertThat(DnsWorkerDiscovery.fromUri("dns://zeta-worker.order.svc.cluster.local?port=grpc")).isNotNull();
+    assertThat(DnsWorkerDiscovery.fromUri("dns://zeta-worker?port=grpc&")).isNotNull();
 
+    assertThatThrownBy(() -> DnsWorkerDiscovery.fromUri("dns://[invalid")).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> DnsWorkerDiscovery.fromUri("http://zeta-worker")).isInstanceOf(
       IllegalArgumentException.class
     );
@@ -200,6 +203,15 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
       IllegalArgumentException.class
     );
     assertThatThrownBy(() -> DnsWorkerDiscovery.fromUri("dns://zeta-worker?foo=bar")).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> DnsWorkerDiscovery.fromUri("dns://zeta-worker?port")).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> DnsWorkerDiscovery.fromUri("dns://zeta-worker?port=")).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> DnsWorkerDiscovery.fromUri("dns://zeta-worker?port=a&port=b")).isInstanceOf(
       IllegalArgumentException.class
     );
     assertThatThrownBy(() -> DnsWorkerDiscovery.fromUri("dns://user@zeta-worker")).isInstanceOf(
@@ -214,11 +226,13 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
   void readsSearchDomainsFromResolvConfAndHandlesMissingFile(@TempDir Path dir) throws Exception {
     Path missing = dir.resolve("missing-resolv.conf");
     assertThat(DnsWorkerDiscovery.readSearchDomains(missing)).isEmpty();
+    assertThat(DnsWorkerDiscovery.readSearchDomains(dir)).isEmpty();
 
     Path resolv = dir.resolve("resolv.conf");
     Files.writeString(
       resolv,
-      "# comment\nsearch order.svc.cluster.local. svc.cluster.local\nnameserver 10.0.0.10\ndomain cluster.local\n",
+      "# comment\n; semicolon comment\n\nsearch\nsearch order.svc.cluster.local. svc.cluster.local\n" +
+        "nameserver 10.0.0.10\ndomain cluster.local\n",
       StandardCharsets.UTF_8
     );
     assertThat(DnsWorkerDiscovery.readSearchDomains(resolv)).containsExactly(
@@ -255,7 +269,10 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
       "zeta-worker",
       "stream",
       name -> List.of(),
-      name -> name.equals("zeta-worker.order.svc.cluster.local") ? List.of("10.0.0.2", "10.0.0.1") : List.of(),
+      name ->
+        name.equals("zeta-worker.order.svc.cluster.local")
+          ? Arrays.asList("10.0.0.2", " ", null, "10.0.0.1")
+          : List.of(),
       List.of("order.svc.cluster.local")
     );
     assertThat(fallback.resolve()).containsExactly(

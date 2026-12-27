@@ -23,6 +23,7 @@ import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -229,6 +230,154 @@ class DetectionSettingsTest {
     assertThatThrownBy(() -> DetectionSettings.resolveRuleSet(geometry, defaults, List.of(exactShare)))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("not supported on exact rules");
+  }
+
+  @Test
+  void mergesTenantOverridesForCoolingModesAndRejectsInvalidTenantKeys() {
+    WorkerProperties base = new WorkerProperties();
+    base.getDefaults().setHotQps(200);
+    base.getDefaults().setCoolAfter(Duration.ofSeconds(15));
+
+    WorkerProperties.TenantSpec inheritAll = new WorkerProperties.TenantSpec();
+    DetectionSettings inherited = DetectionSettings.ofTenant("orders", base, inheritAll);
+    assertThat(inherited.ruleSet().defaultRule().isExpire()).isTrue();
+    assertThat(inherited.ruleSet().defaultRule().checkIntervalMs()).isEqualTo(15_000L);
+
+    // Overriding coolQps against an expire-mode base switches to low-QPS mode without inheriting coolAfter.
+    WorkerProperties.TenantSpec switchToLowQps = new WorkerProperties.TenantSpec();
+    WorkerProperties.RuleDefaults lowQpsDefaults = new WorkerProperties.RuleDefaults();
+    lowQpsDefaults.setCoolQps(20);
+    lowQpsDefaults.setCoolFor(Duration.ofSeconds(4));
+    switchToLowQps.setDefaults(lowQpsDefaults);
+    DetectionSettings lowQps = DetectionSettings.ofTenant("cart_1", base, switchToLowQps);
+    assertThat(lowQps.ruleSet().defaultRule().isExpire()).isFalse();
+    assertThat(lowQps.ruleSet().defaultRule().lowQpsForMs()).isEqualTo(4_000L);
+
+    // Overriding only coolAfter keeps coolAfter mode.
+    WorkerProperties.TenantSpec overrideExpire = new WorkerProperties.TenantSpec();
+    WorkerProperties.RuleDefaults expireDefaults = new WorkerProperties.RuleDefaults();
+    expireDefaults.setCoolAfter(Duration.ofSeconds(8));
+    overrideExpire.setDefaults(expireDefaults);
+    DetectionSettings expired = DetectionSettings.ofTenant("pay-1", base, overrideExpire);
+    assertThat(expired.ruleSet().defaultRule().isExpire()).isTrue();
+    assertThat(expired.ruleSet().defaultRule().checkIntervalMs()).isEqualTo(8_000L);
+
+    // Overriding hotQps alone keeps the base cooling mode verbatim.
+    WorkerProperties.TenantSpec hotOnly = new WorkerProperties.TenantSpec();
+    WorkerProperties.RuleDefaults hotOnlyDefaults = new WorkerProperties.RuleDefaults();
+    hotOnlyDefaults.setHotQps(500);
+    hotOnly.setDefaults(hotOnlyDefaults);
+    DetectionSettings hotChanged = DetectionSettings.ofTenant("billing", base, hotOnly);
+    assertThat(hotChanged.ruleSet().defaultRule().isExpire()).isTrue();
+    assertThat(hotChanged.ruleSet().defaultRule().hotCount()).isEqualTo(hotChanged.window().toWindowCount(500));
+
+    assertThatThrownBy(() -> DetectionSettings.ofTenant("bad tenant!", base, inheritAll))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("zeta.worker.tenants key");
+  }
+
+  @Test
+  void rejectsInvalidTopLevelBoundsDurationsRulesAndSurgeRatios() {
+    WorkerProperties invalid = new WorkerProperties();
+    invalid.setMaxTrackedKeys(-2);
+    invalid.setMaxHotKeys(0);
+    invalid.getBroadcastRate().setHot(0);
+    invalid.getBroadcastRate().setCool(0);
+    invalid.setWindow(Duration.ZERO);
+    invalid.setRules(null);
+    assertThatThrownBy(() -> DetectionSettings.of(invalid))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("max-tracked-keys")
+      .hasMessageContaining("max-hot-keys")
+      .hasMessageContaining("broadcast-rate.hot")
+      .hasMessageContaining("broadcast-rate.cool")
+      .hasMessageContaining("window must be positive")
+      .hasMessageContaining("rules must not be null");
+
+    WorkerProperties badRules = new WorkerProperties();
+    badRules.setWindow(Duration.ofSeconds(Long.MAX_VALUE));
+    assertThatThrownBy(() -> DetectionSettings.of(badRules))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("maximum supported millisecond value");
+
+    WindowGeometry geometry = WindowGeometry.of(1_000L, DetectionSettings.INTERNAL_SLICES);
+    WorkerProperties.RuleDefaults badDefaults = new WorkerProperties.RuleDefaults();
+    badDefaults.setHotQps(0);
+    WorkerProperties.RuleSpec blankMatch = new WorkerProperties.RuleSpec();
+    blankMatch.setMatch(" ");
+    blankMatch.setHotQps(100);
+    WorkerProperties.RuleSpec blankRegex = new WorkerProperties.RuleSpec();
+    blankRegex.setMatch("regex:  ");
+    blankRegex.setHotQps(100);
+    WorkerProperties.RuleSpec badSurge = new WorkerProperties.RuleSpec();
+    badSurge.setMatch("surge:*");
+    badSurge.setHotQps(100);
+    badSurge.setSurgeRatio(1.0d);
+    WorkerProperties.RuleSpec shortCoolAfter = new WorkerProperties.RuleSpec();
+    shortCoolAfter.setMatch("exp:*");
+    shortCoolAfter.setHotQps(100);
+    shortCoolAfter.setCoolAfter(Duration.ofMillis(500));
+    WorkerProperties.RuleSpec badCoolFor = new WorkerProperties.RuleSpec();
+    badCoolFor.setMatch("cf:*");
+    badCoolFor.setHotQps(100);
+    badCoolFor.setCoolQps(0);
+    badCoolFor.setCoolFor(Duration.ofMillis(100));
+    List<WorkerProperties.RuleSpec> specs = new ArrayList<>();
+    specs.add(null);
+    specs.add(blankMatch);
+    specs.add(blankRegex);
+    specs.add(badSurge);
+    specs.add(shortCoolAfter);
+    specs.add(badCoolFor);
+
+    assertThatThrownBy(() -> DetectionSettings.resolveRuleSet(geometry, badDefaults, specs))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("hot-qps must be >= 1")
+      .hasMessageContaining("rules[0] must not be null")
+      .hasMessageContaining("blank match")
+      .hasMessageContaining("blank regex match")
+      .hasMessageContaining("surge-ratio must be finite and > 1.0")
+      .hasMessageContaining("cool-after must be >= 1s")
+      .hasMessageContaining("cool-qps must be >= 1");
+
+    WorkerProperties.RuleDefaults okDefaults = new WorkerProperties.RuleDefaults();
+    okDefaults.setHotQps(100);
+    WorkerProperties.RuleSpec shortFor = new WorkerProperties.RuleSpec();
+    shortFor.setId("short-for");
+    shortFor.setMatch("sf:*");
+    shortFor.setHotQps(100);
+    shortFor.setCoolQps(10);
+    shortFor.setCoolFor(Duration.ofMillis(500));
+    assertThatThrownBy(() -> DetectionSettings.resolveRuleSet(geometry, okDefaults, List.of(shortFor)))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("cool-for");
+    assertThatThrownBy(() -> DetectionSettings.resolveRuleSet(geometry, null, List.of()))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("defaults must not be null");
+  }
+
+  @Test
+  void acceptsValidSurgeRatioAndWarnsOnRiskyCapacityConfigurations() {
+    WorkerProperties props = new WorkerProperties();
+    props.setWindow(Duration.ofMillis(1_003));
+    props.setMaxTrackedKeys(10);
+    props.setMaxHotKeys(5_000_000);
+    props.getBroadcastRate().setHot(10);
+    props.getBroadcastRate().setCool(10);
+    props.getDefaults().setHotQps(5);
+    props.getDefaults().setCoolQps(1);
+    props.getDefaults().setSurgeRatio(2.5d);
+
+    WorkerProperties.RuleSpec expire = new WorkerProperties.RuleSpec();
+    expire.setId("expire-heavy");
+    expire.setMatch("exp:*");
+    expire.setHotQps(100);
+    expire.setCoolAfter(Duration.ofSeconds(1));
+    props.getRules().add(expire);
+
+    DetectionSettings settings = DetectionSettings.of(props);
+    assertThat(settings.ruleSet().defaultRule().surgeRatio()).isEqualTo(2.5d);
+    assertThat(byId(settings, "expire-heavy").isExpire()).isTrue();
   }
 
   private static HotKeyRule byId(DetectionSettings settings, String id) {

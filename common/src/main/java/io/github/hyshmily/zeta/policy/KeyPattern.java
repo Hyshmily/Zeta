@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.policy;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.Objects;
+import lombok.Getter;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -60,7 +61,14 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public final class KeyPattern {
 
-  /** {@code true} for a trailing-star pattern, {@code false} for an exact one. */
+  /**
+   * {@code true} for a trailing-star pattern, {@code false} for an exact one.
+   * -- GETTER --
+   * Returns whether this pattern is a trailing-{@code '*'} prefix family rather than an exact key.
+   *
+   * @return {@code true} for a prefix pattern, {@code false} for an exact pattern
+   */
+  @Getter
   private final boolean prefix;
 
   /** The text matched against the key ({@code "users:"}, or the whole key for an exact pattern). */
@@ -127,15 +135,6 @@ public final class KeyPattern {
    */
   public String literal() {
     return literal;
-  }
-
-  /**
-   * Returns whether this pattern is a trailing-{@code '*'} prefix family rather than an exact key.
-   *
-   * @return {@code true} for a prefix pattern, {@code false} for an exact pattern
-   */
-  public boolean isPrefix() {
-    return prefix;
   }
 
   /**

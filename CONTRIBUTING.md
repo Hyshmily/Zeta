@@ -14,17 +14,19 @@ Thank you for contributing to Zeta. By participating in this project, you agree 
 
 ## Repository Layout
 
-| Path                         | Purpose                                                                                     |
-| ---------------------------- | ------------------------------------------------------------------------------------------- |
-| `common`                     | Core App L1 cache, HeavyKeeper detector, annotations, Spring Boot starter (`zeta`)          |
-| `transport-grpc`             | Bidirectional gRPC HTTP/2 stream transport and Worker discovery (`zeta-transport-grpc`)     |
-| `worker`                     | Standalone Worker cluster server, Dockerfile, Compose, and Kubernetes manifests             |
-| `testing/testkit`            | Deterministic test utilities (`VirtualClock`, `RaceGate`, `RecordingExecutor`, `Await`)     |
-| `testing/integration-tests`  | Cross-module integration verification                                                       |
-| `testing/concurrency-verify` | Lincheck 4.0 linearizability and JCStress 0.16 memory-model suite (`-Pconcurrency`)         |
-| `testing/coverage-report`    | Aggregated JaCoCo coverage report (`testing/coverage-report/target/site/jacoco-aggregate/`) |
-| `benchmark`                  | JMH microbenchmarks and JOL object-layout audit harness                                     |
-| `docs/`                      | Bilingual configuration, monitoring, deployment, testing, and design documentation          |
+| Path                         | Purpose                                                                                       |
+| ---------------------------- | --------------------------------------------------------------------------------------------- |
+| `common`                     | Core App L1 cache, HeavyKeeper detector, annotations, Spring Boot starter (`zeta`)            |
+| `transport-grpc`             | Bidirectional gRPC HTTP/2 stream transport and Worker discovery (`zeta-transport-grpc`)       |
+| `worker`                     | Standalone Worker cluster server, Dockerfile, Compose, and Kubernetes manifests               |
+| `testing/testkit`            | Deterministic test utilities (`VirtualClock`, `RaceGate`, `RecordingExecutor`, `Await`)       |
+| `testing/integration-tests`  | Cross-module integration verification                                                         |
+| `testing/concurrency-verify` | Lincheck 4.0 linearizability and JCStress 0.16 memory-model suite (`-Pconcurrency`)           |
+| `testing/coverage-report`    | Aggregated JaCoCo coverage report (`testing/coverage-report/target/site/jacoco-aggregate/`)   |
+| `benchmark`                  | JMH microbenchmarks, JOL object-layout audit, and 9-scenario offline `DetectionAccuracyAudit` |
+| `deploy/`                    | Helm chart (`deploy/helm/zeta-worker/`) and Prometheus/Grafana observability manifests        |
+| `scripts/`                   | Stdlib-only Python harness scripts and repository-contract tests                              |
+| `docs/`                      | Bilingual configuration, monitoring, deployment, testing, and design documentation            |
 
 ## Build and Verification
 

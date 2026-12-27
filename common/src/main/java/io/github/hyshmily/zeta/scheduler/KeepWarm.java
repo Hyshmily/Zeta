@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.scheduler;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Policy;
 import io.github.hyshmily.zeta.CacheLoader;
 import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
@@ -127,14 +128,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver {
     this.stampClock = stampClock;
     this.ttlPolicy = ttlPolicy;
     this.config = properties;
-    this.maxTasks = (int) Math.max(
-      1L,
-      cache
-        .policy()
-        .eviction()
-        .map(e -> e.getMaximum())
-        .orElse(100_000L)
-    );
+    this.maxTasks = (int) Math.max(1L, cache.policy().eviction().map(Policy.Eviction::getMaximum).orElse(100_000L));
     if (scheduler instanceof ScheduledThreadPoolExecutor stpe) {
       // A write, a peer REFRESH, a soft refresh or an invalidation replaces the task; without this the
       // cancelled future, its task and its key stay in the delay queue until the original deadline.
@@ -815,12 +809,7 @@ public final class KeepWarm implements WarmScheduler, ReadObserver {
     }
     long minWindow = ZetaWarmProperties.KEEP_WARM_MIN_WINDOW_MS;
     long target;
-    if (
-      entry.getSoftTtlMs() >= minWindow &&
-      softDeadline != Long.MAX_VALUE &&
-      softDeadline < hardDeadline &&
-      softDeadline > nowMono
-    ) {
+    if (entry.getSoftTtlMs() >= minWindow && softDeadline < hardDeadline && softDeadline > nowMono) {
       target = softDeadline;
     } else if (entry.getHardTtlMs() >= minWindow && hardDeadline != Long.MAX_VALUE) {
       target = hardDeadline;

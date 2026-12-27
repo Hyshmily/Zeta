@@ -6,7 +6,7 @@ from __future__ import annotations
 import pathlib
 import struct
 import sys
-import xml.etree.ElementTree as ET
+from xml.etree import ElementTree
 import zipfile
 
 import harness
@@ -49,7 +49,7 @@ def published_jars(root: pathlib.Path, version: str, errors: list[str]) -> dict[
     for module in PUBLISHED_MODULES:
         try:
             jars[root / module / "target"] = f"{harness.pom_artifact_id(root / module / 'pom.xml')}-{version}"
-        except (OSError, ET.ParseError, ValueError) as exc:
+        except (OSError, ElementTree.ParseError, ValueError) as exc:
             errors.append(f"Cannot read artifactId for {module}: {exc}")
     return jars
 
@@ -103,32 +103,38 @@ def check_no_junit_properties(root: pathlib.Path, modules: list[str], errors: li
                     errors.append(f"junit-platform.properties leaked into {rel_posix(jar, root)}: {name}")
 
 
+def check_flattened_pom(pom: pathlib.Path, root: pathlib.Path, errors: list[str]) -> None:
+    rel = rel_posix(pom, root)
+    if not pom.is_file():
+        errors.append(f"Missing flattened POM: {rel}")
+        return
+    try:
+        project = ElementTree.parse(pom).getroot()
+    except (ElementTree.ParseError, OSError) as exc:
+        errors.append(f"Unreadable flattened POM {rel}: {exc}")
+        return
+    if harness.find_all(project, ".//modules"):
+        errors.append(f"<modules> leaked into {rel}")
+    for artifact_id in harness.find_texts(project, ".//artifactId"):
+        if artifact_id in INTERNAL_ARTIFACTS:
+            errors.append(f"Internal module artifact {artifact_id} leaked into {rel}")
+    if "test" in harness.find_texts(project, ".//scope"):
+        errors.append(f"test-scoped dependency leaked into {rel}")
+    profiles = harness.find_texts(project, ".//profile/id")
+    if profiles:
+        errors.append(f"Profile(s) leaked into {rel}: {', '.join(profiles)}")
+    elif harness.find_all(project, ".//profiles"):
+        errors.append(f"<profiles> leaked into {rel}")
+    for elem in project.iter():
+        text = (elem.text or "").strip()
+        if "${" in text:
+            errors.append(f"Unresolved property expression in {rel}: {text}")
+
+
 def check_flattened_poms(root: pathlib.Path, errors: list[str]) -> None:
     targets = [root / "target", *(root / module / "target" for module in PUBLISHED_MODULES)]
-    for pom in (target / ".flattened-pom.xml" for target in targets):
-        rel = rel_posix(pom, root)
-        if not pom.is_file():
-            errors.append(f"Missing flattened POM: {rel}")
-            continue
-        try:
-            project = ET.parse(pom).getroot()
-        except (ET.ParseError, OSError) as exc:
-            errors.append(f"Unreadable flattened POM {rel}: {exc}")
-            continue
-        if harness.find_all(project, ".//modules"):
-            errors.append(f"<modules> leaked into {rel}")
-        for artifact_id in harness.find_texts(project, ".//artifactId"):
-            if artifact_id in INTERNAL_ARTIFACTS:
-                errors.append(f"Internal module artifact {artifact_id} leaked into {rel}")
-        if "test" in harness.find_texts(project, ".//scope"):
-            errors.append(f"test-scoped dependency leaked into {rel}")
-        if profiles := harness.find_texts(project, ".//profile/id"):
-            errors.append(f"Profile(s) leaked into {rel}: {', '.join(profiles)}")
-        elif harness.find_all(project, ".//profiles"):
-            errors.append(f"<profiles> leaked into {rel}")
-        for elem in project.iter():
-            if "${" in (text := (elem.text or "").strip()):
-                errors.append(f"Unresolved property expression in {rel}: {text}")
+    for target in targets:
+        check_flattened_pom(target / ".flattened-pom.xml", root, errors)
 
 
 def check_java17_bytecode(root: pathlib.Path, jars: dict[pathlib.Path, str], errors: list[str]) -> None:
@@ -162,7 +168,7 @@ def verify(root: pathlib.Path) -> list[str]:
     try:
         version = harness.pom_version(root / "pom.xml")
         modules = harness.reactor_modules(root)
-    except (OSError, ET.ParseError, ValueError) as exc:
+    except (OSError, ElementTree.ParseError, ValueError) as exc:
         return [f"Cannot read root pom.xml: {exc}"]
     errors: list[str] = []
     jars = published_jars(root, version, errors)

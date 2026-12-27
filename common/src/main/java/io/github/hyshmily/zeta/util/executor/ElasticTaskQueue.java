@@ -54,7 +54,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Unlike a standard {@link java.util.concurrent.LinkedBlockingQueue}, this queue has no
  * capacity limit — the upper bound on in-flight tasks is enforced by
- * {@link ElasticThreadPool#maxSubmittedTaskCount}.
+ * {@link ElasticThreadPool#getMaxSubmittedTaskCount()}.
  */
 @Internal
 public class ElasticTaskQueue extends LinkedTransferQueue<Runnable> {

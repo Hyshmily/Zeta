@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.policy;
 
 import java.util.Objects;
+import lombok.Getter;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -95,7 +96,13 @@ public final class InvalidatePolicy {
   /**
    * Whether the removal bypasses the active-transaction after-commit deferral and executes on the
    * calling thread.
+   * -- GETTER --
+   * Returns whether the invalidation bypasses the active-transaction after-commit deferral and
+   * executes on the calling thread.
+   *
+   * @return whether transaction deferral is bypassed
    */
+  @Getter
   private final boolean immediate;
 
   /** Where the invalidation applies; never {@code null}. */
@@ -173,16 +180,6 @@ public final class InvalidatePolicy {
    */
   public Scope scope() {
     return scope;
-  }
-
-  /**
-   * Returns whether the invalidation bypasses the active-transaction after-commit deferral and
-   * executes on the calling thread.
-   *
-   * @return whether transaction deferral is bypassed
-   */
-  public boolean isImmediate() {
-    return immediate;
   }
 
   /**

@@ -275,14 +275,16 @@ public class DefaultZeta implements Zeta {
 
     // Resolve every key before loading any key: all-or-nothing wiring validation, and identical
     // BatchCacheLoader instances are grouped by identity so one batch call serves their keys.
-    Map<BatchCacheLoader<Object>, List<String>> batchGroups = new IdentityHashMap<>();
-    List<BatchGroup> batchOrder = new ArrayList<>();
+    BatchBuckets batches = null;
     Map<String, CacheLoader<Object>> singleLoaders = null;
     for (String key : keys) {
       ResolvedKeyPolicy resolved = policies.resolve(key);
       BatchCacheLoader<Object> batch = resolved.batchLoader();
       if (batch != null) {
-        addToBatchGroup(batchGroups, batchOrder, batch, key);
+        if (batches == null) {
+          batches = new BatchBuckets();
+        }
+        batches.add(batch, key);
       } else {
         CacheLoader<Object> single = requireBackgroundLoader(key, resolved);
         if (singleLoaders == null) {
@@ -292,19 +294,21 @@ public class DefaultZeta implements Zeta {
       }
     }
 
-    if (batchOrder.size() == 1 && singleLoaders == null) {
-      BatchGroup only = batchOrder.get(0);
+    if (batches != null && batches.order.size() == 1 && singleLoaders == null) {
+      BatchGroup only = batches.order.get(0);
       return castMap(hotKeyCache.getAll(only.keys(), only.loader(), opts), type);
     }
 
     Map<String, V> loaded = new HashMap<>(CollectionSizing.capacity(keys.size()));
     BatchFailures failures = null;
-    for (BatchGroup group : batchOrder) {
-      try {
-        Map<String, Object> values = hotKeyCache.getAll(group.keys(), group.loader(), opts);
-        values.forEach((k, v) -> loaded.put(k, type.cast(v)));
-      } catch (Throwable failure) {
-        failures = recordFailure(failures, failure);
+    if (batches != null) {
+      for (BatchGroup group : batches.order) {
+        try {
+          Map<String, Object> values = hotKeyCache.getAll(group.keys(), group.loader(), opts);
+          values.forEach((k, v) -> loaded.put(k, type.cast(v)));
+        } catch (Throwable failure) {
+          failures = recordFailure(failures, failure);
+        }
       }
     }
 
@@ -472,25 +476,28 @@ public class DefaultZeta implements Zeta {
     // wiring error, and half-submitting the batch would leave the caller unable to tell which keys
     // were refreshed. Identical BatchCacheLoader instances are grouped by identity into one batch
     // task; single-loader keys get one task each.
-    Map<BatchCacheLoader<Object>, List<String>> batchGroups = new IdentityHashMap<>();
-    List<BatchGroup> batchOrder = new ArrayList<>();
-    Map<String, Ttl> batchTtls = new HashMap<>();
+    BatchBuckets batches = null;
     List<Runnable> tasks = new ArrayList<>();
     for (String key : keys) {
       ResolvedKeyPolicy resolved = policies.resolve(key);
       BatchCacheLoader<Object> batch = resolved.batchLoader();
       Ttl contract = resolved.ttl();
       if (batch != null) {
-        addToBatchGroup(batchGroups, batchOrder, batch, key);
-        batchTtls.put(key, contract);
+        if (batches == null) {
+          batches = new BatchBuckets();
+        }
+        batches.add(batch, key, contract);
       } else {
         CacheLoader<Object> loader = requireBackgroundLoader(key, resolved);
         tasks.add(() -> hotKeyCache.refresh(key, loader, opts, contract));
       }
     }
 
-    for (BatchGroup group : batchOrder) {
-      tasks.add(() -> hotKeyCache.refreshAll(group.keys(), group.loader(), opts, batchTtls::get));
+    if (batches != null) {
+      Map<String, Ttl> resolvedBatchTtls = Objects.requireNonNull(batches.ttls);
+      for (BatchGroup group : batches.order) {
+        tasks.add(() -> hotKeyCache.refreshAll(group.keys(), group.loader(), opts, resolvedBatchTtls::get));
+      }
     }
     refreshBatch(tasks, opts);
   }
@@ -618,7 +625,7 @@ public class DefaultZeta implements Zeta {
         throw new ClassCastException("Cannot cast " + value.getClass().getName() + " to " + type.getName());
       }
     }
-    return (Map<String, V>) (Map<String, ?>) raw;
+    return (Map<String, V>) (Object) raw;
   }
 
   @Override
@@ -732,13 +739,14 @@ public class DefaultZeta implements Zeta {
     @Override
     public void forgetDedup(String... cacheKeys) {
       Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+      if (cacheKeys.length == 0) {
+        return;
+      }
       String[] keys = cacheKeys.clone();
       for (String cacheKey : keys) {
         requireValidKey(cacheKey);
       }
-      if (keys.length > 0) {
-        hotKeyCache.forgetDedup(keys);
-      }
+      hotKeyCache.forgetDedup(keys);
     }
   }
 
@@ -853,16 +861,7 @@ public class DefaultZeta implements Zeta {
   }
 
   /** Proactive async warming, renewal, and warming-policy view over the engine and policy store. */
-  private static final class WarmView implements Zeta.Warm {
-
-    private final KeyPolicyStore policies;
-    private final HotKeyCache cache;
-
-    private WarmView(HotKeyCache cache, KeyPolicyStore policies) {
-      this.policies = policies;
-      this.cache = cache;
-    }
-
+  private record WarmView(HotKeyCache cache, KeyPolicyStore policies) implements Zeta.Warm {
     @Override
     public CompletionStage<WarmOutcome> prewarm(String cacheKey) {
       requireValidKey(cacheKey);
@@ -971,13 +970,15 @@ public class DefaultZeta implements Zeta {
       BiFunction<List<String>, BatchCacheLoader<Object>, CompletionStage<Map<String, WarmOutcome>>> batchRunner,
       Function<String, CompletionStage<WarmOutcome>> singleRunner
     ) {
-      Map<BatchCacheLoader<Object>, List<String>> batchGroups = new IdentityHashMap<>();
-      List<BatchGroup> batchOrder = new ArrayList<>();
+      BatchBuckets batches = null;
       List<String> singles = null;
       for (String key : keys) {
         BatchCacheLoader<Object> batch = policies.resolve(key).batchLoader();
         if (batch != null) {
-          addToBatchGroup(batchGroups, batchOrder, batch, key);
+          if (batches == null) {
+            batches = new BatchBuckets();
+          }
+          batches.add(batch, key);
         } else {
           if (singles == null) {
             singles = new ArrayList<>();
@@ -986,17 +987,19 @@ public class DefaultZeta implements Zeta {
         }
       }
 
-      if (batchOrder.size() == 1 && singles == null) {
-        BatchGroup only = batchOrder.get(0);
+      if (batches != null && batches.order.size() == 1 && singles == null) {
+        BatchGroup only = batches.order.get(0);
         return batchRunner.apply(only.keys(), only.loader());
       }
 
       List<CompletableFuture<Map<String, WarmOutcome>>> stages = new ArrayList<>(
-        batchOrder.size() + (singles == null ? 0 : singles.size())
+        (batches == null ? 0 : batches.order.size()) + (singles == null ? 0 : singles.size())
       );
 
-      for (BatchGroup group : batchOrder) {
-        stages.add(batchRunner.apply(group.keys(), group.loader()).toCompletableFuture());
+      if (batches != null) {
+        for (BatchGroup group : batches.order) {
+          stages.add(batchRunner.apply(group.keys(), group.loader()).toCompletableFuture());
+        }
       }
 
       if (singles != null) {
@@ -1063,19 +1066,29 @@ public class DefaultZeta implements Zeta {
     }
   }
 
-  private static void addToBatchGroup(
-    Map<BatchCacheLoader<Object>, List<String>> batchGroups,
-    List<BatchGroup> batchOrder,
-    BatchCacheLoader<Object> batch,
-    String key
-  ) {
-    List<String> group = batchGroups.get(batch);
-    if (group == null) {
-      group = new ArrayList<>();
-      batchGroups.put(batch, group);
-      batchOrder.add(new BatchGroup(batch, group));
+  private static final class BatchBuckets {
+
+    private final Map<BatchCacheLoader<Object>, List<String>> groups = new IdentityHashMap<>();
+    private final List<BatchGroup> order = new ArrayList<>();
+    private @Nullable Map<String, Ttl> ttls;
+
+    private void add(BatchCacheLoader<Object> batch, String key) {
+      List<String> group = groups.get(batch);
+      if (group == null) {
+        group = new ArrayList<>();
+        groups.put(batch, group);
+        order.add(new BatchGroup(batch, group));
+      }
+      group.add(key);
     }
-    group.add(key);
+
+    private void add(BatchCacheLoader<Object> batch, String key, Ttl ttl) {
+      add(batch, key);
+      if (ttls == null) {
+        ttls = new HashMap<>();
+      }
+      ttls.put(key, ttl);
+    }
   }
 
   private record BatchGroup(BatchCacheLoader<Object> loader, List<String> keys) {}

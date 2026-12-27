@@ -41,14 +41,14 @@ management:
 
 ### 端点总览
 
-| 端点路径                      | 方法   | 所属进程 | 核心用途                                                                                                                                        | 关联配置                                       |
-| ----------------------------- | ------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `/actuator/zeta`              | `GET`  | App      | 本地缓存命中统计、Top-K 排行、上报队列、集群健康、哈希环与同步状态                                                                              | [CONFIG §8](CONFIG.zh.md#8-决策监听同步与诊断) |
-| `/actuator/zeta?key=…`        | `GET`  | App      | 单 Key 哈希环路由归属与本地诊断视图（空白 `key` 返回 HTTP `400`）                                                                               | [CONFIG §8](CONFIG.zh.md#8-决策监听同步与诊断) |
-| `/actuator/zeta`              | `GET`  | Worker   | Worker 身份、会话数、检测窗口、`rulesHash`、重载次数/文件路径、名额、`windowTotal` 与规则统计（多租户模式无 `?app=` 时返回 `tenants` 汇总信封） | [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)  |
-| `/actuator/zeta?app=…&key=…`  | `GET`  | Worker   | 单 Key 滑动窗口状态（多租户模式用 `app` 选择租户；`Long.MAX_VALUE` 序列化为 `null`；空白 `key` 返回 HTTP `400`）                                | [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)  |
-| `/actuator/zeta?candidates=N` | `GET`  | Worker   | 可选 `approachingHot` 预览（`N` 取值 `[1, 200]`；遵守 `zeta.monitor.redact-keys` 脱敏；多租户模式须附带 `?app=`）                               | [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)  |
-| `/actuator/zeta`              | `POST` | Worker   | 从规则文件同步热更新规则与 auth-tokens（多租户模式可选 `app`；`auth-tokens` 非空时校验令牌）                                                    | [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)  |
+| 端点路径                      | 方法   | 所属进程 | 核心用途                                                                                                                                                             | 关联配置                                       |
+| ----------------------------- | ------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `/actuator/zeta`              | `GET`  | App      | 本地缓存命中统计、Top-K 排行、上报队列、集群健康、哈希环与同步状态                                                                                                   | [CONFIG §8](CONFIG.zh.md#8-决策监听同步与诊断) |
+| `/actuator/zeta?key=…`        | `GET`  | App      | 单 Key 哈希环路由归属与本地诊断视图（空白 `key` 返回 HTTP `400`）                                                                                                    | [CONFIG §8](CONFIG.zh.md#8-决策监听同步与诊断) |
+| `/actuator/zeta`              | `GET`  | Worker   | Worker 身份、会话数、检测窗口、`rulesHash`、重载次数/文件路径、名额、`windowTotal` 与规则统计（多租户模式无 `?app=` 时返回 `tenants` 汇总信封）                      | [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)  |
+| `/actuator/zeta?app=…&key=…`  | `GET`  | Worker   | 单 Key 滑动窗口状态（多租户模式用 `app` 选择租户；`nextCheckInMs` 在 `Long.MAX_VALUE` 时为 `null`，未处于热态时计时与版本字段为 `null`；空白 `key` 返回 HTTP `400`） | [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)  |
+| `/actuator/zeta?candidates=N` | `GET`  | Worker   | 可选 `approachingHot` 预览（`N` 取值 `[1, 200]`；遵守 `zeta.monitor.redact-keys` 脱敏；多租户模式须附带 `?app=`）                                                    | [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)  |
+| `/actuator/zeta`              | `POST` | Worker   | 从规则文件同步热更新规则与 auth-tokens（多租户模式可选 `app`；`auth-tokens` 非空时校验令牌）                                                                         | [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)  |
 
 ---
 
@@ -190,19 +190,19 @@ curl -s -X POST -H "Content-Type: application/json" \
 
 </details>
 
-| 字段                      | 诊断意义                                                                                                                                                       |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `identity`                | Worker `nodeId`、当前单调 `epoch` 与 `appName`（多租户汇总信封未传 `?app=` 时顶层 `identity` 省略 `appName`，各租户摘要位于 `tenants.<app>` 下）。             |
-| `sessions`                | 活跃下行 App 会话数、累计建立会话数与丢弃帧数。                                                                                                                |
-| `detection.rulesHash`     | 规则指纹；热更新或 ConfigMap 滚动后用于核对各副本是否一致。                                                                                                    |
-| `detection.rulesReloads`  | 启动以来因规则指纹变化而生效的热更新累计次数。                                                                                                                 |
-| `detection.rulesFile`     | 当前监听的 YAML 规则文件路径；未配置时为 `null`。                                                                                                              |
-| `hot.active` / `rejected` | 当前活跃 `HOT` 名额数与满员拒绝数（`zeta.worker.max-hot-keys`）。                                                                                              |
-| `detector.*`              | 当前滑动窗口数、容量拒绝数、容量驱逐数（`zeta.worker.max-tracked-keys`）与租户级活跃窗口访问总量（`windowTotal`）。                                            |
-| `rules[]`                 | 按规则统计的 `effectiveHotQps`、可选 `hotShare`、可选 `surgeRatio`、`windowTotal`（仅 `hot-share` 规则填充）、`matches`、`promotions`、`aborts` 与 `cools`。   |
-| `?candidates=<N>`         | 可选预览（范围 `1..200`，越界返回 HTTP `400`），返回按 `windowSum / hotCount` 排序的非热 Key 列表 `approachingHot`，遵守 `zeta.monitor.redact-keys` 脱敏。     |
-| `?key=`                   | 单 Key 窗口和、热态、命中规则与时间字段（`Long.MAX_VALUE` 序列化为 `null`）；遵守脱敏配置；多租户模式须附带 `?app=<tenant>`。                                  |
-| `POST /actuator/zeta`     | 执行 `RuleReloader.reload()` 并返回 `{appName, reloaded, rulesHash, rulesCount, reloads}`；常量时间校验 `auth-tokens`，未配置/未授权/缺 `app`/非法返回 `400`。 |
+| 字段                      | 诊断意义                                                                                                                                                                                                                                                                                             |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `identity`                | Worker `nodeId`、当前单调 `epoch` 与 `appName`（多租户汇总信封未传 `?app=` 时顶层 `identity` 省略 `appName`，各租户摘要位于 `tenants.<app>` 下）。                                                                                                                                                   |
+| `sessions`                | 活跃下行 App 会话数、累计建立会话数与丢弃帧数。                                                                                                                                                                                                                                                      |
+| `detection.rulesHash`     | 规则指纹；热更新或 ConfigMap 滚动后用于核对各副本是否一致。                                                                                                                                                                                                                                          |
+| `detection.rulesReloads`  | 启动以来因规则指纹变化而生效的热更新累计次数。                                                                                                                                                                                                                                                       |
+| `detection.rulesFile`     | 当前监听的 YAML 规则文件路径；未配置时为 `null`。                                                                                                                                                                                                                                                    |
+| `hot.active` / `rejected` | 当前活跃 `HOT` 名额数与满员拒绝数（`zeta.worker.max-hot-keys`）。                                                                                                                                                                                                                                    |
+| `detector.*`              | 当前滑动窗口数、容量拒绝数、容量驱逐数（`zeta.worker.max-tracked-keys`）与租户级活跃窗口访问总量（`windowTotal`）。                                                                                                                                                                                  |
+| `rules[]`                 | 按规则统计的 `effectiveHotQps`、可选 `hotShare`、可选 `surgeRatio`、`windowTotal`（仅 `hot-share` 规则填充）、`matches`、`promotions`、`aborts` 与 `cools`。                                                                                                                                         |
+| `?candidates=<N>`         | 可选预览（范围 `1..200`，越界返回 HTTP `400`），返回按 `windowSum / hotCount` 排序的非热 Key 列表 `approachingHot`（`{key, rule, windowSum, hotCount, ratio}`），遵守 `zeta.monitor.redact-keys` 脱敏。                                                                                              |
+| `?key=`                   | 返回 `key`、`hot`、`rule`、`windowSum`、`promotedForMs`、`belowForMs`、`nextCheckInMs` 与 `promotedVersion`（非热态时计时/版本字段为 `null`，未低于冷却带时 `belowForMs` 为 `null`，`nextCheckAt == Long.MAX_VALUE` 时 `nextCheckInMs` 为 `null`）；遵守脱敏配置；多租户模式须附带 `?app=<tenant>`。 |
+| `POST /actuator/zeta`     | 执行 `RuleReloader.reload()` 并返回 `{appName, reloaded, rulesHash, rulesCount, reloads}`；常量时间校验 `auth-tokens`，未配置/未授权/缺 `app`/非法返回 `400`。                                                                                                                                       |
 
 ---
 
@@ -255,7 +255,7 @@ curl -s -X POST -H "Content-Type: application/json" \
 | `zeta.worker.hot.capacity.rejected`      | FunctionCounter | `app=<tenant>`                                                                                      | promotions | 因达到 `zeta.worker.max-hot-keys` 被拒的晋升次数。                                                         |
 | `zeta.worker.hot.aborted`                | FunctionCounter | `app=<tenant>`                                                                                      | promotions | `HOT` 决策未送达并已归还名额的晋升次数。                                                                   |
 | `zeta.worker.cooling.scheduled`          | Gauge           | `app=<tenant>`                                                                                      | checks     | 当前挂在时间轮中的冷却检查数。                                                                             |
-| `zeta.worker.cooling.lateness`           | Timer           | `app=<tenant>`                                                                                      | —          | 到期冷却检查的处理延迟（按毫秒记录）。                                                                     |
+| `zeta.worker.cooling.lateness`           | Timer           | `app=<tenant>`                                                                                      | —          | 到期冷却检查的处理延迟（按毫秒记录；Prometheus 导出为 `_seconds_*`）。                                     |
 | `zeta.worker.cooling.recheck`            | FunctionCounter | `app=<tenant>`                                                                                      | checks     | `LOW_QPS` 复查时窗口仍高于冷却阈值的次数。                                                                 |
 | `zeta.worker.cooling.reason`             | FunctionCounter | `app=<tenant>`, `reason=low_qps\|expire`                                                            | cools      | 按触发原因划分的冷却次数（`low_qps` 驻留或固定 `expire`）。                                                |
 | `zeta.worker.rule.matched`               | FunctionCounter | `app=<tenant>`, `rule=<id>`                                                                         | reports    | 达到规则晋升阈值的上报次数。                                                                               |
@@ -263,7 +263,7 @@ curl -s -X POST -H "Content-Type: application/json" \
 | `zeta.worker.rule.cooled`                | FunctionCounter | `app=<tenant>`, `rule=<id>`                                                                         | cools      | 归属该规则的累计冷却次数。                                                                                 |
 | `zeta.worker.rule.aborts`                | FunctionCounter | `app=<tenant>`, `rule=<id>`                                                                         | aborts     | 因无 App 收到 `HOT` 决策而撤销并归还名额的次数。                                                           |
 | `zeta.worker.rule.window.total`          | Gauge           | `app=<tenant>`, `rule=<id>`                                                                         | reports    | 当前活跃滑动窗口内 `hot-share` 规则的匹配流量总量（Prometheus：`zeta_worker_rule_window_total_reports`）。 |
-| `zeta.worker.report.eval`                | Timer           | `app=<tenant>`                                                                                      | —          | 单批上报评估耗时（不含传输排队等待，按纳秒记录）。                                                         |
+| `zeta.worker.report.eval`                | Timer           | `app=<tenant>`                                                                                      | —          | 单批上报评估耗时（不含传输排队等待，按纳秒记录；Prometheus 导出为 `_seconds_*`）。                         |
 | `zeta.worker.sessions.active`            | Gauge           | `app=<tenant>`                                                                                      | sessions   | 当前连接到该 Worker 的活跃下行 App gRPC 会话数。                                                           |
 | `zeta.worker.sessions.opened`            | FunctionCounter | `app=<tenant>`                                                                                      | sessions   | Worker 启动以来建立的下行会话总数。                                                                        |
 | `zeta.worker.sessions.dropped`           | FunctionCounter | `app=<tenant>`                                                                                      | frames     | 因会话出站控制队列或同步队列满/关闭丢弃的帧数。                                                            |

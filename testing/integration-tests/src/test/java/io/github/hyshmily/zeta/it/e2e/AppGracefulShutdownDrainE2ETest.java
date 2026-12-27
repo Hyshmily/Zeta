@@ -35,6 +35,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.SmartLifecycle;
@@ -70,7 +71,7 @@ class AppGracefulShutdownDrainE2ETest {
   static class WebDrainProbeConfig {
 
     @Bean
-    SmartLifecycle webDrainProbe(Zeta zeta) {
+    SmartLifecycle webDrainProbe(ObjectProvider<Zeta> zeta) {
       return new SmartLifecycle() {
         private volatile boolean running;
 
@@ -82,7 +83,7 @@ class AppGracefulShutdownDrainE2ETest {
         @Override
         public void stop() {
           running = false;
-          zeta.invalidate("order:42");
+          zeta.getObject().invalidate("order:42");
         }
 
         @Override

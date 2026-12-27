@@ -163,17 +163,7 @@ public class ZetaWorkerEndpoint {
     if (!tenant.authVerifier().test(token)) {
       throw new InvalidEndpointRequestException("unauthorized", "valid auth token required");
     }
-    RuleReloader reloader = tenant.reloader();
-    if (reloader == null || reloader.sourcePath() == null) {
-      throw new InvalidEndpointRequestException("not-configured", "no reloadable rules file is configured");
-    }
-    RuleReloader.ReloadResult result;
-    try {
-      result = reloader.reload();
-    } catch (RuntimeException e) {
-      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-      throw new InvalidEndpointRequestException("reload failed: " + detail, detail, e);
-    }
+    RuleReloader.ReloadResult result = executeReload(tenant);
     Map<String, Object> response = new LinkedHashMap<>();
     response.put("appName", tenant.appName());
     response.put("reloaded", result.reloaded());
@@ -181,6 +171,19 @@ public class ZetaWorkerEndpoint {
     response.put("rulesCount", result.rulesCount());
     response.put("reloads", result.reloads());
     return response;
+  }
+
+  private static RuleReloader.ReloadResult executeReload(TenantView tenant) {
+    RuleReloader reloader = tenant.reloader();
+    if (reloader == null || reloader.sourcePath() == null) {
+      throw new InvalidEndpointRequestException("not-configured", "no reloadable rules file is configured");
+    }
+    try {
+      return reloader.reload();
+    } catch (RuntimeException e) {
+      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+      throw new InvalidEndpointRequestException("reload failed: " + detail, detail, e);
+    }
   }
 
   private TenantView resolveTenant(@Nullable String app) {

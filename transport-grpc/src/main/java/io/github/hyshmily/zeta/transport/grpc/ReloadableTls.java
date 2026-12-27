@@ -36,6 +36,7 @@ import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.net.ssl.KeyManager;
@@ -138,7 +139,7 @@ public final class ReloadableTls implements AutoCloseable {
         "zeta.transport.tls.bundle cannot be combined with cert-chain, private-key, or trust-cert"
       );
     }
-    if ((rawCert != null) != (rawKey != null)) {
+    if ((rawCert == null) != (rawKey == null)) {
       throw new IllegalArgumentException(
         "zeta.transport.tls.cert-chain and zeta.transport.tls.private-key must both be set"
       );
@@ -228,9 +229,14 @@ public final class ReloadableTls implements AutoCloseable {
       }
       if (!watchedFiles.isEmpty()) {
         FileWatcher created = new FileWatcher("tls-" + role, watchedFiles, this::reloadPem);
+        try {
+          created.start();
+        } catch (RuntimeException | Error e) {
+          created.close();
+          throw e;
+        }
         this.watcher = created;
         this.started = true;
-        created.start();
         return;
       }
       started = true;
@@ -293,11 +299,11 @@ public final class ReloadableTls implements AutoCloseable {
         log.warn("Reloaded {} TLS credentials omitted trust material; retaining previous credentials", role);
         return;
       }
-      if (keyManager != null && nextKm != null) {
-        keyManager.update(nextKm);
+      if (keyManager != null) {
+        keyManager.update(Objects.requireNonNull(nextKm));
       }
-      if (trustManager != null && nextTm != null) {
-        trustManager.update(nextTm);
+      if (trustManager != null) {
+        trustManager.update(Objects.requireNonNull(nextTm));
       }
       log.info("Reloaded {} TLS credentials", role);
     } finally {

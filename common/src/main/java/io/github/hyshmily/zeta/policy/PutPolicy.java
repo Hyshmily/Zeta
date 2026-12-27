@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.util.Internal;
 import java.time.Duration;
 import java.util.Objects;
+import lombok.Getter;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -101,7 +102,15 @@ public final class PutPolicy {
   /** Singleton: inherit pattern/global TTL, local-only, immediate. */
   private static final PutPolicy LOCAL_IMMEDIATE = new PutPolicy(0L, 0L, false, true);
 
-  /** Whether this write bypasses active-transaction {@code afterCommit} deferral. */
+  /**
+   * Whether this write bypasses active-transaction {@code afterCommit} deferral.
+   * -- GETTER --
+   * Returns whether this write bypasses active-transaction {@code afterCommit} deferral and executes
+   * on the calling thread.
+   *
+   * @return whether transaction deferral is bypassed
+   */
+  @Getter
   private final boolean immediate;
 
   /** Hard TTL override in milliseconds ({@code 0} = inherit, {@link Long#MAX_VALUE} = permanent). */
@@ -110,7 +119,14 @@ public final class PutPolicy {
   /** Soft TTL override in milliseconds ({@code 0} = inherit, {@code -1} = disabled). */
   private final long softTtlMs;
 
-  /** Whether peers are told to invalidate this key. */
+  /**
+   * Whether peers are told to invalidate this key.
+   * -- GETTER --
+   * Returns whether peers are told to invalidate this key (fire-and-forget, value-less).
+   *
+   * @return whether cluster sync is enabled
+   */
+  @Getter
   private final boolean sync;
 
   private PutPolicy(long hardTtlMs, long softTtlMs, boolean sync, boolean immediate) {
@@ -239,25 +255,6 @@ public final class PutPolicy {
    */
   public long softTtlMs() {
     return softTtlMs;
-  }
-
-  /**
-   * Returns whether peers are told to invalidate this key (fire-and-forget, value-less).
-   *
-   * @return whether cluster sync is enabled
-   */
-  public boolean isSync() {
-    return sync;
-  }
-
-  /**
-   * Returns whether this write bypasses active-transaction {@code afterCommit} deferral and executes
-   * on the calling thread.
-   *
-   * @return whether transaction deferral is bypassed
-   */
-  public boolean isImmediate() {
-    return immediate;
   }
 
   /**

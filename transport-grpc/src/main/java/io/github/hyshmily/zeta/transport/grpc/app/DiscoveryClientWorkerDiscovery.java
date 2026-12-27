@@ -55,6 +55,10 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
   /** Prefix identifying Spring Cloud discovery URIs in {@code zeta.workers}. */
   static final String URI_SCHEME = "discovery://";
 
+  private static final Comparator<WorkerEndpoint> ENDPOINT_ORDER = Comparator.comparing(
+    WorkerEndpoint::host
+  ).thenComparingInt(WorkerEndpoint::port);
+
   private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
   private final AtomicBoolean badPortWarned = new AtomicBoolean();
   private final AtomicBoolean failureLogged = new AtomicBoolean();
@@ -134,9 +138,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
 
   @Override
   public List<WorkerEndpoint> resolve() {
-    Set<WorkerEndpoint> unique = new TreeSet<>(
-      Comparator.comparing(WorkerEndpoint::host).thenComparingInt(WorkerEndpoint::port)
-    );
+    Set<WorkerEndpoint> unique = new TreeSet<>(ENDPOINT_ORDER);
     boolean sawBadPort = false;
     try {
       List<ServiceInstance> instances = client.getInstances(serviceId);
@@ -171,11 +173,6 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
       badPortWarned.set(false);
     }
     return List.copyOf(unique);
-  }
-
-  @Override
-  public boolean isDynamic() {
-    return true;
   }
 
   @Override
@@ -239,7 +236,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
       return new QueryOptions(DEFAULT_PORT_META, DEFAULT_PORT);
     }
     String portMetaKey = null;
-    Integer defaultPort = null;
+    int defaultPort = -1;
     for (String param : rawQuery.split("&")) {
       if (param.isEmpty()) {
         continue;
@@ -261,7 +258,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
           portMetaKey = value.trim();
         }
         case "default-port" -> {
-          if (defaultPort != null) {
+          if (defaultPort != -1) {
             throw new IllegalArgumentException("Duplicate default-port parameter in Worker discovery URI: " + uri);
           }
           defaultPort = parsePortValue(value.trim(), uri);
@@ -273,7 +270,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
     }
     return new QueryOptions(
       portMetaKey == null ? DEFAULT_PORT_META : portMetaKey,
-      defaultPort == null ? DEFAULT_PORT : defaultPort
+      defaultPort == -1 ? DEFAULT_PORT : defaultPort
     );
   }
 

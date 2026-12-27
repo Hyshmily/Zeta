@@ -134,10 +134,7 @@ class ZetaAutoConfigurationTest {
       assertThat(ctx).doesNotHaveBean("hotKey");
       assertThat(ctx.getBean("zetaPolicyFinalizer")).isInstanceOf(SmartInitializingSingleton.class);
 
-      ConditionEvaluationReport report = ConditionEvaluationReport.get(ctx.getBeanFactory());
-      assertThat(
-        report.getConditionAndOutcomesBySource().get(ZetaAutoConfiguration.class.getName()).isFullMatch()
-      ).isTrue();
+      assertThat(isFullMatch(ctx, ZetaAutoConfiguration.class)).isTrue();
     });
   }
 
@@ -168,14 +165,13 @@ class ZetaAutoConfigurationTest {
         assertThat(ctx).doesNotHaveBean("zetaCustomMetrics");
         assertThat(ctx).doesNotHaveBean(ZetaCacheAdvisor.class);
 
-        ConditionEvaluationReport report = ConditionEvaluationReport.get(ctx.getBeanFactory());
         for (Class<?> config : List.of(
           ZetaAutoConfiguration.class,
           ZetaActuatorAutoConfiguration.class,
           ZetaSchedulingAutoConfiguration.class,
           ZetaMicrometerAutoConfiguration.class
         )) {
-          assertThat(report.getConditionAndOutcomesBySource().get(config.getName()).isFullMatch())
+          assertThat(isFullMatch(ctx, config))
             .as("expected %s to be unmatched in worker mode", config.getSimpleName())
             .isFalse();
         }
@@ -191,12 +187,7 @@ class ZetaAutoConfigurationTest {
         assertThat(ctx).hasSingleBean(Zeta.class);
         assertThat(ctx).doesNotHaveBean("zetaCacheMetrics");
         assertThat(ctx).doesNotHaveBean("zetaCustomMetrics");
-        assertThat(
-          ConditionEvaluationReport.get(ctx.getBeanFactory())
-            .getConditionAndOutcomesBySource()
-            .get(ZetaMicrometerAutoConfiguration.class.getName())
-            .isFullMatch()
-        ).isFalse();
+        assertThat(isFullMatch(ctx, ZetaMicrometerAutoConfiguration.class)).isFalse();
       });
 
     new ApplicationContextRunner()
@@ -205,12 +196,7 @@ class ZetaAutoConfigurationTest {
       .run(ctx -> {
         assertThat(ctx).hasSingleBean(Zeta.class);
         assertThat(ctx).doesNotHaveBean(ZetaEndpoint.class);
-        assertThat(
-          ConditionEvaluationReport.get(ctx.getBeanFactory())
-            .getConditionAndOutcomesBySource()
-            .get(ZetaActuatorAutoConfiguration.class.getName())
-            .isFullMatch()
-        ).isFalse();
+        assertThat(isFullMatch(ctx, ZetaActuatorAutoConfiguration.class)).isFalse();
       });
 
     new ApplicationContextRunner()
@@ -221,12 +207,7 @@ class ZetaAutoConfigurationTest {
         assertThat(ctx).doesNotHaveBean(PlanResolver.class);
         assertThat(ctx).doesNotHaveBean(ZetaCacheAdvisor.class);
         assertThat(ctx).doesNotHaveBean(ZetaCacheInterceptor.class);
-        assertThat(
-          ConditionEvaluationReport.get(ctx.getBeanFactory())
-            .getConditionAndOutcomesBySource()
-            .get(ZetaAnnotationAutoConfiguration.class.getName())
-            .isFullMatch()
-        ).isFalse();
+        assertThat(isFullMatch(ctx, ZetaAnnotationAutoConfiguration.class)).isFalse();
       });
   }
 
@@ -381,10 +362,14 @@ class ZetaAutoConfigurationTest {
       String description = prop.path("description").asText();
 
       assertThat(name).isNotBlank();
-      assertThat(type).isNotBlank();
       assertThat(description).isNotBlank();
       assertThat(seen.add(name)).as("duplicate metadata entry %s", name).isTrue();
-      assertThat(generatedTypes.get(name)).as("generated metadata type for %s", name).isEqualTo(type);
+      if (prop.has("type")) {
+        assertThat(type).isNotBlank();
+        assertThat(generatedTypes.get(name)).as("generated metadata type for %s", name).isEqualTo(type);
+      } else {
+        assertThat(generatedTypes.get(name)).as("generated metadata type for %s", name).isNotBlank();
+      }
     }
   }
 
@@ -540,6 +525,13 @@ class ZetaAutoConfigurationTest {
         assertThat(heatView.aliveWorkers()).isEqualTo(1);
         assertThat(heatView.isClusterHot("k")).isFalse();
       });
+  }
+
+  private static boolean isFullMatch(AssertableApplicationContext ctx, Class<?> config) {
+    return ConditionEvaluationReport.get(ctx.getBeanFactory())
+      .getConditionAndOutcomesBySource()
+      .get(config.getName())
+      .isFullMatch();
   }
 
   private static void assertAborts(AssertableApplicationContext ctx, String bean) {

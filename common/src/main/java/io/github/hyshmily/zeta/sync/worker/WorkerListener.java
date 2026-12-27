@@ -688,7 +688,6 @@ public class WorkerListener {
     long[] previous = { -1L };
     seenEpochs.compute(workerId, (id, existing) -> {
       if (existing == null) {
-        previous[0] = -1L;
         return epoch;
       }
       previous[0] = existing;

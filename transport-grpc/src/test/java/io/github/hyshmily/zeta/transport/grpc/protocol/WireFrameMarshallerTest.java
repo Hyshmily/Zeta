@@ -121,7 +121,7 @@ class WireFrameMarshallerTest {
         return -1;
       }
       remaining--;
-      return WireFrame.TAG_REPORT;
+      return WireFrame.TAG_REPORT & 0xFF;
     }
 
     @Override

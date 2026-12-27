@@ -321,7 +321,7 @@ public interface KeyPolicyRegistry {
      */
     <ID> KeyRegistration suffixLoader(
       Function<String, ? extends @Nullable ID> parser,
-      Function<ID, @Nullable ?> loader
+      Function<ID, ? extends @Nullable Object> loader
     );
 
     /**

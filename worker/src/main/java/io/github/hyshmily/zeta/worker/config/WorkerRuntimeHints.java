@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.config;
 
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
+import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.springframework.aot.hint.MemberCategory;
 import org.springframework.aot.hint.RuntimeHints;
@@ -45,7 +46,7 @@ public final class WorkerRuntimeHints implements RuntimeHintsRegistrar {
   };
 
   @Override
-  public void registerHints(RuntimeHints hints, @Nullable ClassLoader classLoader) {
+  public void registerHints(@NonNull RuntimeHints hints, @Nullable ClassLoader classLoader) {
     for (Class<?> type : REFLECTION_TYPES) {
       hints.reflection().registerType(type, REFLECTION_CATEGORIES);
     }

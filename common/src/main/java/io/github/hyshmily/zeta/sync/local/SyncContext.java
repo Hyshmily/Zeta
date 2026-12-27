@@ -55,6 +55,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -390,11 +391,10 @@ public class SyncContext {
     if (version > slot.activeVersion && (parked == null || version > parked.version())) {
       return false;
     }
-    boolean[] folded = { false };
+    boolean[] folded = new boolean[1];
     inFlightRefreshes.computeIfPresent(key, (k, existing) -> {
-      folded[0] = false;
       if (version <= existing.activeVersion) {
-        existing.activeCovered = Math.max(existing.activeCovered, coveredVersion);
+        existing.raiseActiveCovered(coveredVersion);
         folded[0] = true;
       } else {
         RefreshTask currentNext = existing.next;
@@ -449,7 +449,7 @@ public class SyncContext {
         () -> task.policy().settle(context(event, resolvedView), value),
         () -> {
           if (!isSuperseded(slot, version)) {
-            long covered = slot.activeCovered;
+            long covered = slot.activeCovered.get();
             applyCoveredInvalidateFallback(key, covered);
             rejectedCovered[0] = covered;
           }
@@ -498,7 +498,7 @@ public class SyncContext {
    * @return the highest covered stamp this settle satisfied
    */
   private long settleStaleValue(SyncEvent event, String key, long version, SkipReason reason, RefreshSlot slot) {
-    long covered = slot.activeCovered;
+    long covered = slot.activeCovered.get();
     if (reason != SkipReason.INVALIDATION_TOMBSTONE && covered <= version) {
       fireOnSkipped(event, reason);
       return version;
@@ -524,7 +524,7 @@ public class SyncContext {
       fireOnSkipped(event, reason);
       return 0L;
     }
-    long covered = slot.activeCovered;
+    long covered = slot.activeCovered.get();
     rejectValue(event, key, reason, covered);
     return covered;
   }
@@ -545,7 +545,7 @@ public class SyncContext {
       fireOnSkipped(task.event(), SkipReason.SUPERSEDED);
       return 0L;
     }
-    return degradeToInvalidate(task.event(), task.key(), task.version(), reason, slot.activeCovered == 0L);
+    return degradeToInvalidate(task.event(), task.key(), task.version(), reason, slot.activeCovered.get() == 0L);
   }
 
   /**
@@ -561,11 +561,9 @@ public class SyncContext {
    */
   @SuppressWarnings("NullAway") // compute() passes nullable existing; array element captures nullable superseded task
   private void scheduleAsyncRefresh(RefreshTask task) {
-    boolean[] shouldSubmit = { false };
+    boolean[] shouldSubmit = new boolean[1];
     RefreshTask[] superseded = new RefreshTask[1];
     RefreshSlot slot = inFlightRefreshes.compute(task.key(), (key, existing) -> {
-      superseded[0] = null;
-      shouldSubmit[0] = false;
       if (existing == null) {
         shouldSubmit[0] = true;
         return new RefreshSlot(task.version(), task.coveredVersion());
@@ -574,7 +572,7 @@ public class SyncContext {
       if (task.version() <= existing.activeVersion) {
         // Same or older version: its removal still has to land, so merge it into the slot.
         superseded[0] = task;
-        existing.activeCovered = Math.max(existing.activeCovered, task.coveredVersion());
+        existing.raiseActiveCovered(task.coveredVersion());
       } else if (parked == null) {
         existing.next = task;
         existing.nextCovered = task.coveredVersion();
@@ -672,7 +670,7 @@ public class SyncContext {
             satisfiedUpTo = 0L;
           } else {
             log.warn("Async refresh failed: key={}", task.key(), e);
-            satisfiedUpTo = degradeToInvalidate(task, DegradeReason.FAILED, slot.activeCovered == 0L);
+            satisfiedUpTo = degradeToInvalidate(task, DegradeReason.FAILED, slot.activeCovered.get() == 0L);
           }
         }
         // The task above is settled either way: clearing the cursor before the poll keeps the
@@ -835,7 +833,7 @@ public class SyncContext {
       CacheEntry resident = liveResident(existing);
       // A value event is idempotent at an equal stamp: the resident already carries that version,
       // so a redelivered REFRESH must not re-fetch the source or restart the entry's TTLs.
-      if (resident != null && VersionGuard.shouldSkipValueWrite(resident, version)) {
+      if (VersionGuard.shouldSkipValueWrite(resident, version)) {
         result[0] = new WriteResult.Refused(SkipReason.VERSION_STALE);
         return existing;
       }
@@ -933,9 +931,8 @@ public class SyncContext {
     cache
       .asMap()
       .compute(key, (k, existing) -> {
-        outcome[0] = EVICT_HARD;
         CacheEntry resident = liveResident(existing, now);
-        if (resident != null && VersionGuard.shouldSkipRemoval(resident, version)) {
+        if (VersionGuard.shouldSkipRemoval(resident, version)) {
           outcome[0] = EVICT_STALE;
           return existing;
         }
@@ -1205,16 +1202,15 @@ public class SyncContext {
 
       // Lock-free pre-filter: skip bin locks for live residents already newer than the clear.
       CacheEntry resident = liveResident(entry.getValue(), now);
-      if (resident != null && VersionGuard.shouldSkipRemoval(resident, stamp)) {
+      if (VersionGuard.shouldSkipRemoval(resident, stamp)) {
         continue;
       }
+      // Reset before each lookup: outcome is reused across iterations and absent keys skip computeIfPresent.
       outcome[0] = SWEEP_KEPT;
       // Pre-clear flights were already invalidated above; watermarks block stale fills.
       cache
         .asMap()
         .computeIfPresent(key, (k, existing) -> {
-          // Reset on every attempt: a contended bin can re-run this function against a different image.
-          outcome[0] = SWEEP_KEPT;
           boolean live = liveResident(existing, now) != null;
           if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
             return existing;
@@ -1456,7 +1452,9 @@ public class SyncContext {
       effective[i] = resolveEffectiveVersion(peers[i]);
       restamped |= effective[i] != peers[i];
     }
-    return restamped ? new ClearStamps(Arrays.copyOf(peers, distinct), effective) : null;
+    return restamped
+      ? new ClearStamps(distinct == peers.length ? peers : Arrays.copyOf(peers, distinct), effective)
+      : null;
   }
 
   /**
@@ -1478,30 +1476,34 @@ public class SyncContext {
       accepted.values().removeIf(stamp -> stamp <= fullStamp);
     }
     if (accepted.size() > 1) {
-      List<String> redundant = null;
-      for (Map.Entry<String, Long> inner : accepted.entrySet()) {
-        for (Map.Entry<String, Long> outer : accepted.entrySet()) {
-          if (
-            outer != inner &&
-            outer.getKey().length() < inner.getKey().length() &&
-            outer.getValue() >= inner.getValue() &&
-            inner.getKey().startsWith(outer.getKey())
-          ) {
-            if (redundant == null) {
-              redundant = new ArrayList<>(2);
-            }
-            redundant.add(inner.getKey());
-            break;
+      removeSubsumedPrefixes(accepted);
+    }
+    return accepted.isEmpty() ? Map.of() : accepted;
+  }
+
+  private static void removeSubsumedPrefixes(Map<String, Long> accepted) {
+    List<String> redundant = null;
+    for (Map.Entry<String, Long> inner : accepted.entrySet()) {
+      for (Map.Entry<String, Long> outer : accepted.entrySet()) {
+        if (
+          outer != inner &&
+          outer.getKey().length() < inner.getKey().length() &&
+          outer.getValue() >= inner.getValue() &&
+          inner.getKey().startsWith(outer.getKey())
+        ) {
+          if (redundant == null) {
+            redundant = new ArrayList<>(2);
           }
-        }
-      }
-      if (redundant != null) {
-        for (String prefix : redundant) {
-          accepted.remove(prefix);
+          redundant.add(inner.getKey());
+          break;
         }
       }
     }
-    return accepted.isEmpty() ? Map.of() : accepted;
+    if (redundant != null) {
+      for (String prefix : redundant) {
+        accepted.remove(prefix);
+      }
+    }
   }
 
   /**
@@ -1811,10 +1813,10 @@ public class SyncContext {
     SlotDrain[] result = { EMPTY_DRAIN };
     inFlightRefreshes.computeIfPresent(key, (k, existing) -> {
       if (existing != slot) {
-        result[0] = EMPTY_DRAIN;
         return existing;
       }
-      long remaining = existing.activeCovered > satisfiedUpTo ? existing.activeCovered : 0L;
+      long active = existing.activeCovered.get();
+      long remaining = active > satisfiedUpTo ? active : 0L;
       RefreshTask next = existing.next;
       if (next == null) {
         result[0] = remaining == 0L ? EMPTY_DRAIN : new SlotDrain(null, remaining);
@@ -1822,7 +1824,7 @@ public class SyncContext {
       }
       long nextActiveCovered = Math.max(existing.nextCovered, remaining);
       existing.activeVersion = next.version();
-      existing.activeCovered = nextActiveCovered;
+      existing.activeCovered.set(nextActiveCovered);
       existing.next = null;
       existing.nextCovered = 0L;
       result[0] = new SlotDrain(next, nextActiveCovered);
@@ -1841,10 +1843,9 @@ public class SyncContext {
     SlotDrain[] result = { EMPTY_DRAIN };
     inFlightRefreshes.computeIfPresent(key, (k, existing) -> {
       if (existing != slot) {
-        result[0] = EMPTY_DRAIN;
         return existing;
       }
-      long covered = Math.max(existing.activeCovered, existing.nextCovered);
+      long covered = Math.max(existing.activeCovered.get(), existing.nextCovered);
       result[0] = existing.next == null && covered == 0L ? EMPTY_DRAIN : new SlotDrain(existing.next, covered);
       existing.next = null;
       existing.nextCovered = 0L;
@@ -2048,17 +2049,17 @@ public class SyncContext {
    * Per-key coalescing slot: the executing task's version and outstanding covered stamp, plus at
    * most one newest replacement.
    *
-   * <p>Every field is written under the {@code inFlightRefreshes} per-key bin lock (inside the
-   * {@code compute} of {@link #scheduleAsyncRefresh}, {@link #pollNextRefresh} and
-   * {@link #releaseSlotOnRejection}). {@link #activeCovered} is additionally {@code volatile}
-   * because a settling task reads it without the lock. {@link #nextCovered} stays plain: it is
-   * only ever read under that lock.
+   * <p>Every field except {@link #activeCovered} is written only under the {@code inFlightRefreshes}
+   * per-key bin lock (inside the {@code compute} of {@link #scheduleAsyncRefresh},
+   * {@link #pollNextRefresh} and {@link #releaseSlotOnRejection}). {@link #activeCovered} is an
+   * {@link AtomicLong} so monotonic raises stay atomic and settling tasks can read it lock-free.
+   * {@link #nextCovered} stays plain: it is only ever read under that lock.
    */
   private static final class RefreshSlot {
 
     long nextCovered;
     volatile long activeVersion;
-    volatile long activeCovered;
+    final AtomicLong activeCovered;
     volatile @Nullable RefreshTask next;
 
     /**
@@ -2068,7 +2069,11 @@ public class SyncContext {
      */
     private RefreshSlot(long activeVersion, long activeCovered) {
       this.activeVersion = activeVersion;
-      this.activeCovered = activeCovered;
+      this.activeCovered = new AtomicLong(activeCovered);
+    }
+
+    private void raiseActiveCovered(long coveredVersion) {
+      activeCovered.accumulateAndGet(coveredVersion, Math::max);
     }
   }
 

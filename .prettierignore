@@ -9,9 +9,7 @@ scripts/**
 deploy/helm/zeta-worker/templates/**
 
 # Build, coverage, and verification outputs
-target/**
 **/target/**
-testing/coverage-report/target/**
 results/**
 jcstress-results-*.bin.gz
 node_modules/**

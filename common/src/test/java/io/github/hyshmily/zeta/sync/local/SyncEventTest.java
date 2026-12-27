@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sync.SyncEvent;
+import io.github.hyshmily.zeta.sync.SyncPolicy;
 import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.DisplayName;

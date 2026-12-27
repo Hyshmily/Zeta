@@ -117,7 +117,10 @@ blocked in the drain made context close join the same 6-second bound twice (12 s
 
 **The admission bound is one locked pass.** `SamplingReclaimer.tryAdmit` owns the cap, the
 rejected/evicted counters, the relief signal, the saturation window and the Clock-style sweep
-hand. The cap is compared against the window map's own size
+hand. `capacityEvictions` is `@GuardedBy("lock")` and updated with `VarHandle.setRelease` / read
+lock-free with `VarHandle.getAcquire` rather than a non-atomic `volatile` increment
+(`x = x + reclaimed`), satisfying static concurrency checks while avoiding a `LongAdder`
+allocation or atomic RMW inside the lock where writes never contend. The cap is compared against the window map's own size
 (`ConcurrentHashMap.mappingCount()`): a second counter has to be kept in step with every creation,
 eviction and lost creation race, and a drift in either direction is a table that refuses keys while
 it is below its cap or grows past it. Below the cap the size comparison is the whole check. At the
@@ -583,7 +586,12 @@ keys that sit steadily above a low threshold even when they never spiked. Option
 `zeta.worker.defaults.surge-ratio` and `zeta.worker.rules[].surge-ratio` (finite `> 1.0`, paired with
 `hot-qps` as absolute floor) gate promotion on `windowSum >= baseline * surgeRatio`, backed by a
 bounded Caffeine cache of per-key EWMA baselines (`alpha = 0.25`, decayed across idle gaps up to
-`MAX_DECAY_STEPS = 64`). Rules without `surge-ratio` allocate no tracker.
+`MAX_DECAY_STEPS = 64` using a precomputed 64-entry `DECAY_POWERS` table instead of per-call
+`Math.pow`). `BaselineSlot` holds `long currentSum` and encodes uninitialized window-0 state with
+`ewmaBaseline = Double.POSITIVE_INFINITY` (dropping the separate `boolean initialized` field so the
+slot drops from a 32 B aligned payload to 24 B, and indexing directly with
+`nowSlice >> windowShift` since `alignedSlices` is always a power of two). Rules without
+`surge-ratio` allocate no tracker.
 
 _Concrete bug caught by `scripts/run_accuracy_audit.py`:_ when an uninitialized window-0 slot
 returned baseline `0.0`, `windowSum >= 0.0 * surgeRatio` held immediately on every steady 80 QPS key
@@ -890,7 +898,11 @@ with it. Owner: `HE`, `TimerWheel`.
 
 **The wheel state is written under the wheel lock, except the registry's hand-off.** `schedule`,
 `reschedule` and `deschedule` move the node and set its state under the wheel lock; `advance`
-marks a due node `DETACHED` while it moves it to the pending list. `pollDetached` only unlinks the
+marks a due node `DETACHED` while it moves it to the pending list. `scheduledCount` is
+`@GuardedBy("lock")`, updated under the lock via `VarHandle.setRelease` and read lock-free via
+`VarHandle.getAcquire` instead of a non-atomic `volatile` read-modify-write, preventing
+lost-update findings under static analysis without adding an `AtomicInteger` or extra RMW inside
+the lock. `pollDetached` only unlinks the
 node from the owner's private batch and leaves it `DETACHED`; `HotKeyRegistry.evaluate` clears it
 to `UNSCHEDULED` under the key's stripe lock before it evaluates or re-arms the entry. The field is
 `volatile` so that one-way transition is published to a concurrent `reschedule`/`deschedule` that

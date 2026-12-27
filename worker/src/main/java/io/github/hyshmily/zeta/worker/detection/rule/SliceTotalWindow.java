@@ -60,7 +60,6 @@ public final class SliceTotalWindow {
    * @param nowSlice absolute slice index
    * @param delta    positive access count to add
    */
-  @SuppressWarnings("deprecation") // Thread.getId() keeps Java 17 compatibility.
   public void record(long nowSlice, long delta) {
     int add = (int) Math.min(delta, Integer.MAX_VALUE);
     long[] slots = stripes[(int) Thread.currentThread().getId() & STRIPE_MASK];

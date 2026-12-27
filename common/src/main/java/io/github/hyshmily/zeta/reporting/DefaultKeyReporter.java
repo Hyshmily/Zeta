@@ -383,18 +383,18 @@ public class DefaultKeyReporter implements KeyReporter {
         }
         String fallback = ring.locateNode(key, admitted);
         if (fallback == null) {
-          noteUnroutable(key, 1, "locateNode returned null");
+          noteUnroutable(key, "locateNode returned null");
           return null;
         }
         ShardBucket fallbackBucket = buckets.get(fallback);
         if (fallbackBucket == null) {
           // A custom ring can name a node this flush did not admit into the prebuilt table. Dropping
           // silently would leave RoutingStats claiming the key was routed.
-          noteUnroutable(key, 1, "locateNode returned unadmitted node: " + fallback);
+          noteUnroutable(key, "locateNode returned unadmitted node: " + fallback);
         }
         return fallbackBucket;
       } catch (RuntimeException e) {
-        noteUnroutable(key, 1, "locateNode failed: " + e.getMessage());
+        noteUnroutable(key, "locateNode failed: " + e.getMessage());
         return null;
       }
     }
@@ -609,11 +609,10 @@ public class DefaultKeyReporter implements KeyReporter {
    * Increments {@link #unroutableDropCounter} and logs the unroutable key or target at DEBUG level.
    *
    * @param key    the key or target identifier
-   * @param count  number of keys dropped
    * @param reason diagnostic reason
    */
-  private void noteUnroutable(String key, int count, String reason) {
-    long total = unroutableDropCounter.addAndGet(count);
+  private void noteUnroutable(String key, String reason) {
+    long total = unroutableDropCounter.incrementAndGet();
     log.debug("{} for key={}, cumulativeUnroutable={}", reason, key, total);
   }
 

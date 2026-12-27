@@ -10,7 +10,7 @@ import pathlib
 import re
 import subprocess
 import unittest
-import xml.etree.ElementTree as ET
+from xml.etree import ElementTree
 
 import harness
 import verify_release
@@ -68,7 +68,7 @@ METER_HELPER_RE = re.compile(
     r'\b(gauge|gaugeDouble|counter)\(\s*registry\s*,\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,\s*"[^"]*"\s*,\s*"([^"]+)"'
 )
 REGISTER_COUNTER_RE = re.compile(
-    r'\bregisterCounter\(\s*\w+\s*,\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,[^;]*?,\s*"([^"]+)"\s*,\s*"[^"]*"\s*\)'
+    r'\bregisterCounter\(\s*(?:\w+\s*,\s*){1,2}(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,[^;]*?,\s*"([^"]+)"\s*,\s*"[^"]*"\s*\)'
 )
 RULE_COUNTER_RE = re.compile(
     r'\bruleCounter\(\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,\s*[^,]+,\s*[^,]+,\s*"([^"]+)"'
@@ -91,8 +91,8 @@ def read(rel: str) -> str:
 
 
 @functools.cache
-def root_pom() -> ET.Element:
-    return ET.parse(REPO_ROOT / "pom.xml").getroot()
+def root_pom() -> ElementTree.Element:
+    return ElementTree.parse(REPO_ROOT / "pom.xml").getroot()
 
 
 def parse_wire_frame_tags() -> set[int]:
@@ -118,7 +118,10 @@ def parse_hex_bytes(text: str, name: str) -> bytes:
 
 def pom_profiles() -> set[str]:
     """Profile ids declared by the root POM and every reactor module POM."""
-    poms = [root_pom(), *(ET.parse(REPO_ROOT / module / "pom.xml").getroot() for module in harness.reactor_modules())]
+    poms = [
+        root_pom(),
+        *(ElementTree.parse(REPO_ROOT / module / "pom.xml").getroot() for module in harness.reactor_modules()),
+    ]
     return {profile for pom in poms for profile in harness.find_texts(pom, "profiles/profile/id")}
 
 
@@ -157,7 +160,8 @@ def parse_workflow_jobs(text: str) -> dict[str, str]:
             continue
         if line and not line[0].isspace() and not line.startswith("#"):
             break
-        if match := re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line):
+        match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if match:
             current = match.group(1)
             jobs[current] = []
         elif current is not None:
@@ -292,7 +296,12 @@ def markdown_files() -> list[pathlib.Path]:
 
 
 def heading_signature(text: str) -> list[int]:
-    return [len(m.group(1)) for line in strip_fenced_code(text) if (m := MD_HEADING_RE.match(line))]
+    levels: list[int] = []
+    for line in strip_fenced_code(text):
+        match = MD_HEADING_RE.match(line)
+        if match:
+            levels.append(len(match.group(1)))
+    return levels
 
 
 def table_backtick_first_col(text: str) -> set[str]:
@@ -322,36 +331,49 @@ def prometheus_metric_names(name: str, meter_type: str, base_unit: str | None) -
     return {base}
 
 
-def registered_prometheus_metrics() -> set[str]:
-    """Scan main Java sources in common/ and worker/ for registered Micrometer meters."""
+def _load_meter_sources() -> tuple[list[str], dict[str, str]]:
     sources: list[str] = []
     constants: dict[str, str] = {}
     for rel_dir in METER_SCAN_DIRS:
         for java_file in sorted((REPO_ROOT / rel_dir).rglob("*.java")):
             text = java_file.read_text(encoding="utf-8")
             sources.append(text)
-            for const_name, metric_name in METER_CONST_RE.findall(text):
-                constants[const_name] = metric_name
+            for defined_const, metric_name in METER_CONST_RE.findall(text):
+                constants[defined_const] = metric_name
+    return sources, constants
 
-    def resolve(literal: str, const_name: str) -> str | None:
-        return literal if literal else constants.get(const_name)
 
+def _resolve_metric_name(raw_literal: str, symbol: str, constants: dict[str, str]) -> str | None:
+    return raw_literal if raw_literal else constants.get(symbol)
+
+
+def _extract_source_metrics(text: str, constants: dict[str, str]) -> set[str]:
+    metrics: set[str] = set()
+    for meter_type, literal, const_name, body in METER_BUILDER_RE.findall(text):
+        name = _resolve_metric_name(literal, const_name, constants)
+        if name:
+            unit_match = BASE_UNIT_RE.search(body)
+            unit = unit_match.group(1) if unit_match else None
+            metrics.update(prometheus_metric_names(name, meter_type, unit))
+    for helper, literal, const_name, unit in METER_HELPER_RE.findall(text):
+        name = _resolve_metric_name(literal, const_name, constants)
+        if name:
+            meter_type = "FunctionCounter" if helper == "counter" else "Gauge"
+            metrics.update(prometheus_metric_names(name, meter_type, unit))
+    for pattern in (REGISTER_COUNTER_RE, RULE_COUNTER_RE):
+        for literal, const_name, unit in pattern.findall(text):
+            name = _resolve_metric_name(literal, const_name, constants)
+            if name:
+                metrics.update(prometheus_metric_names(name, "FunctionCounter", unit))
+    return metrics
+
+
+def registered_prometheus_metrics() -> set[str]:
+    """Scan main Java sources in common/ and worker/ for registered Micrometer meters."""
+    sources, constants = _load_meter_sources()
     metrics: set[str] = set()
     for text in sources:
-        for meter_type, literal, const_name, body in METER_BUILDER_RE.findall(text):
-            if name := resolve(literal, const_name):
-                unit_match = BASE_UNIT_RE.search(body)
-                metrics.update(prometheus_metric_names(name, meter_type, unit_match.group(1) if unit_match else None))
-        for helper, literal, const_name, unit in METER_HELPER_RE.findall(text):
-            if name := resolve(literal, const_name):
-                meter_type = "FunctionCounter" if helper == "counter" else "Gauge"
-                metrics.update(prometheus_metric_names(name, meter_type, unit))
-        for literal, const_name, unit in REGISTER_COUNTER_RE.findall(text):
-            if name := resolve(literal, const_name):
-                metrics.update(prometheus_metric_names(name, "FunctionCounter", unit))
-        for literal, const_name, unit in RULE_COUNTER_RE.findall(text):
-            if name := resolve(literal, const_name):
-                metrics.update(prometheus_metric_names(name, "FunctionCounter", unit))
+        metrics.update(_extract_source_metrics(text, constants))
     return metrics
 
 
@@ -381,32 +403,166 @@ def extract_alert_exprs(text: str) -> list[str]:
     return exprs
 
 
+def _append_str(queries: list[str], value: object) -> None:
+    if isinstance(value, str):
+        queries.append(value)
+
+
+def _collect_panel_queries(items: list[object], queries: list[str]) -> None:
+    for panel in items:
+        if not isinstance(panel, dict):
+            continue
+        for target in panel.get("targets", []):
+            if isinstance(target, dict):
+                _append_str(queries, target.get("expr"))
+        nested = panel.get("panels")
+        if isinstance(nested, list):
+            _collect_panel_queries(nested, queries)
+
+
+def _collect_templating_queries(templating: object, queries: list[str]) -> None:
+    if not isinstance(templating, dict):
+        return
+    variables = templating.get("list")
+    if not isinstance(variables, list):
+        return
+    for var in variables:
+        if not isinstance(var, dict):
+            continue
+        query = var.get("query")
+        if isinstance(query, dict):
+            _append_str(queries, query.get("query"))
+        else:
+            _append_str(queries, query)
+
+
 def extract_dashboard_queries(dashboard: dict[str, object]) -> list[str]:
     queries: list[str] = []
-
-    def walk_panels(panels: list[object]) -> None:
-        for panel in panels:
-            if not isinstance(panel, dict):
-                continue
-            for target in panel.get("targets", []):
-                if isinstance(target, dict) and isinstance(expr := target.get("expr"), str):
-                    queries.append(expr)
-            if isinstance(nested := panel.get("panels"), list):
-                walk_panels(nested)
-
-    if isinstance(panels := dashboard.get("panels"), list):
-        walk_panels(panels)
-    templating = dashboard.get("templating")
-    if isinstance(templating, dict) and isinstance(variables := templating.get("list"), list):
-        for var in variables:
-            if not isinstance(var, dict):
-                continue
-            query = var.get("query")
-            if isinstance(query, str):
-                queries.append(query)
-            elif isinstance(query, dict) and isinstance(inner := query.get("query"), str):
-                queries.append(inner)
+    panels = dashboard.get("panels")
+    if isinstance(panels, list):
+        _collect_panel_queries(panels, queries)
+    _collect_templating_queries(dashboard.get("templating"), queries)
     return queries
+
+
+def _strip_yaml_comment(value: str) -> str:
+    stripped = value.strip()
+    if stripped.startswith(("'", '"')):
+        return stripped
+    return stripped.split(" #", 1)[0].strip()
+
+
+def _yaml_lookup(lines: list[str], path: tuple[str, ...]) -> tuple[str | None, list[str]]:
+    """Return ``(inline_value, child_lines)`` for a dotted YAML mapping ``path``."""
+    scope = lines
+    for idx, key in enumerate(path):
+        key_re = re.compile(rf"^(\s*){re.escape(key)}:\s*(.*)$")
+        found_at: int | None = None
+        key_indent = 0
+        inline = ""
+        scope_indent: int | None = None
+        for pos, line in enumerate(scope):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if scope_indent is None:
+                scope_indent = indent
+            if indent != scope_indent:
+                continue
+            match = key_re.match(line)
+            if match:
+                found_at = pos
+                key_indent = len(match.group(1))
+                inline = _strip_yaml_comment(match.group(2))
+                break
+        if found_at is None:
+            return None, []
+        children: list[str] = []
+        for line in scope[found_at + 1 :]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                children.append(line)
+                continue
+            if len(line) - len(line.lstrip(" ")) <= key_indent:
+                break
+            children.append(line)
+        if idx == len(path) - 1:
+            return inline, children
+        scope = children
+    return None, []
+
+
+def _parse_yaml_list(inline: str | None, children: list[str]) -> list[str] | None:
+    """Return items when the YAML value is a flow ``[...]`` or block ``- item`` list, else None."""
+    if inline:
+        if not (inline.startswith("[") and inline.endswith("]")):
+            return None
+        inner = inline[1:-1].strip()
+        return [item.strip().strip("'\"") for item in inner.split(",") if item.strip()] if inner else []
+    items: list[str] = []
+    for line in children:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not stripped.startswith("- "):
+            return None
+        items.append(_strip_yaml_comment(stripped[2:]).strip("'\""))
+    return items if items else None
+
+
+def _parse_alert_rules(text: str) -> list[dict[str, str]]:
+    """Parse minimal fields from PrometheusRule ``- alert:`` blocks."""
+    lines = text.splitlines()
+    rules: list[dict[str, str]] = []
+    alert_re = re.compile(r"^(\s*)-\s+alert:\s*(.*)$")
+    idx = 0
+    while idx < len(lines):
+        match = alert_re.match(lines[idx])
+        if not match:
+            idx += 1
+            continue
+        base_indent = len(match.group(1))
+        name = _strip_yaml_comment(match.group(2)).strip("'\"")
+        block: list[str] = [f"{' ' * (base_indent + 2)}alert: {name}"]
+        idx += 1
+        while idx < len(lines):
+            line = lines[idx]
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and len(line) - len(line.lstrip(" ")) <= base_indent:
+                break
+            block.append(line)
+            idx += 1
+        expr_inline, expr_children = _yaml_lookup(block, ("expr",))
+        expr_value = (
+            "\n".join(expr_children).strip()
+            if expr_inline in BLOCK_SCALARS
+            else (expr_inline or "").strip("'\"")
+        )
+        rules.append(
+            {
+                "alert": name,
+                "expr": expr_value,
+                "for": (_yaml_lookup(block, ("for",))[0] or "").strip("'\""),
+                "severity": (_yaml_lookup(block, ("labels", "severity"))[0] or "").strip("'\""),
+                "summary": (_yaml_lookup(block, ("annotations", "summary"))[0] or "").strip("'\""),
+                "description": (_yaml_lookup(block, ("annotations", "description"))[0] or "").strip("'\""),
+            }
+        )
+    return rules
+
+
+def known_zeta_env_patterns() -> tuple[set[str], list[re.Pattern[str]]]:
+    """Derive valid ``ZETA_*`` environment variable names from module configuration metadata."""
+    exact: set[str] = set()
+    indexed: list[re.Pattern[str]] = []
+    for module in METADATA_MODULES:
+        for entry in json.loads(read(f"{module}/{METADATA}")).get("properties", []):
+            env_name = entry["name"].upper().replace(".", "_").replace("-", "_")
+            exact.add(env_name)
+            if str(entry.get("type", "")).startswith("java.util.List"):
+                indexed.append(re.compile(rf"^{re.escape(env_name)}_\d+$"))
+    return exact, indexed
 
 
 class RepoContractsTest(unittest.TestCase):
@@ -431,14 +587,17 @@ class RepoContractsTest(unittest.TestCase):
             self.assertTrue(props, f"Empty properties list in {path}")
             for entry in props:
                 name = entry.get("name")
-                for key in ("name", "type", "description"):
+                for key in ("name", "description"):
                     value = entry.get(key)
                     self.assertTrue(isinstance(value, str) and value.strip(), f"Blank {key} for {name} in {path}")
+                if "type" in entry:
+                    value = entry["type"]
+                    self.assertTrue(isinstance(value, str) and value.strip(), f"Blank type for {name} in {path}")
                 self.assertNotIn(name, owners, f"Duplicate property {name} in {path} and {owners.get(name)}")
                 owners[name] = path
 
     def test_worker_packaging_and_kubernetes_contracts(self) -> None:
-        worker_pom = ET.parse(REPO_ROOT / "worker" / "pom.xml").getroot()
+        worker_pom = ElementTree.parse(REPO_ROOT / "worker" / "pom.xml").getroot()
         self.assertIn("exec", harness.find_texts(worker_pom, ".//classifier"))
 
         jar = worker_smoke.EXEC_JAR_TEMPLATE.format
@@ -706,7 +865,7 @@ class RepoContractsTest(unittest.TestCase):
             self.assertIn(f"zeta-worker-{version}-exec.jar", text, f"{readme} exec-jar version drift")
 
         for module in harness.reactor_modules():
-            pom = ET.parse(REPO_ROOT / module / "pom.xml").getroot()
+            pom = ElementTree.parse(REPO_ROOT / module / "pom.xml").getroot()
             parent_version = harness.find_text(pom, "parent/version")
             self.assertEqual(parent_version, version, f"{module}/pom.xml parent version drift")
 
@@ -747,7 +906,9 @@ class RepoContractsTest(unittest.TestCase):
                 cleaned = INLINE_CODE_RE.sub("", line)
                 for raw_target in MD_LINK_RE.findall(cleaned):
                     target = raw_target.strip()
-                    if not target or target.startswith(("http://", "https://", "mailto:")):
+                    if not target or target.startswith("mailto:") or (
+                        "://" in target and target.split("://", 1)[0] in {"http", "https"}
+                    ):
                         continue
                     path_part, _, frag = target.partition("#")
                     dest = md if not path_part else (md.parent / path_part).resolve()
@@ -855,6 +1016,78 @@ class RepoContractsTest(unittest.TestCase):
         self.assertTrue(referenced, "No zeta_* metric identifiers extracted from observability pack")
         unknown = sorted({f"{src}: {metric}" for src, metric in referenced if metric not in registered})
         self.assertEqual(unknown, [], "Unknown Prometheus metrics in observability pack:\n" + "\n".join(unknown))
+
+    def test_changelog_contains_current_version(self) -> None:
+        version = harness.pom_version(REPO_ROOT / "pom.xml")
+        changelog = read("CHANGELOG.md")
+        self.assertRegex(
+            changelog,
+            rf"(?m)^## \[{re.escape(version)}\](?:\s|$)",
+            f"CHANGELOG.md missing heading for version {version}",
+        )
+
+    def test_worker_application_yml_probes_and_exposure(self) -> None:
+        lines = read("worker/src/main/resources/application.yml").splitlines()
+        exposure_inline, exposure_children = _yaml_lookup(
+            lines, ("management", "endpoints", "web", "exposure", "include")
+        )
+        self.assertIsNotNone(exposure_inline, "application.yml missing management.endpoints.web.exposure.include")
+        exposure_list = _parse_yaml_list(exposure_inline, exposure_children)
+        if exposure_list is not None:
+            exposed = set(exposure_list)
+        else:
+            exposed = {item.strip().strip("'\"") for item in (exposure_inline or "").split(",") if item.strip()}
+        self.assertTrue(
+            {"health", "prometheus"}.issubset(exposed),
+            f"management.endpoints.web.exposure.include must expose health and prometheus, got {sorted(exposed)}",
+        )
+
+        probes_enabled, _ = _yaml_lookup(lines, ("management", "endpoint", "health", "probes", "enabled"))
+        self.assertEqual(
+            (probes_enabled or "").lower(),
+            "true",
+            "management.endpoint.health.probes.enabled must be true",
+        )
+
+        for group, required_indicator in (("liveness", "livenessState"), ("readiness", "readinessState")):
+            with self.subTest(group=group):
+                inline, children = _yaml_lookup(lines, ("management", "endpoint", "health", "group", group, "include"))
+                items = _parse_yaml_list(inline, children)
+                self.assertIsNotNone(
+                    items,
+                    f"management.endpoint.health.group.{group}.include must be a YAML list",
+                )
+                assert items is not None
+                self.assertIn(required_indicator, items)
+
+    def test_prometheus_alerts_structure(self) -> None:
+        rules = _parse_alert_rules(read(OBSERVABILITY_ALERTS))
+        self.assertTrue(rules, f"No alert rules parsed from {OBSERVABILITY_ALERTS}")
+        seen_names: set[str] = set()
+        for rule in rules:
+            name = rule["alert"]
+            with self.subTest(alert=name):
+                for field_name in ("alert", "expr", "for", "severity", "summary", "description"):
+                    self.assertTrue(
+                        rule[field_name].strip(),
+                        f"Alert {name!r} missing non-empty {field_name}",
+                    )
+                self.assertNotIn(name, seen_names, f"Duplicate alert name: {name}")
+                seen_names.add(name)
+
+    def test_helm_statefulset_env_names_valid(self) -> None:
+        statefulset = (HELM_CHART_DIR / "templates/statefulset.yaml").read_text(encoding="utf-8")
+        env_names = re.findall(r"""(?m)^\s*-\s+name:\s*['"]?(ZETA_[A-Z0-9_]+)['"]?\s*$""", statefulset)
+        self.assertTrue(env_names, "No ZETA_* env vars parsed from Helm statefulset.yaml")
+        exact, indexed = known_zeta_env_patterns()
+        invalid = sorted(
+            {
+                name
+                for name in env_names
+                if name not in exact and not any(pattern.match(name) for pattern in indexed)
+            }
+        )
+        self.assertEqual(invalid, [], "Unknown ZETA_* env vars in Helm statefulset.yaml: " + ", ".join(invalid))
 
     def test_tracked_text_files_obey_gitattributes_lf(self) -> None:
         gitattributes = read(".gitattributes")

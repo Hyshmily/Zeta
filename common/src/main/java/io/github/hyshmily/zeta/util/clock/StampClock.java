@@ -99,7 +99,7 @@ public interface StampClock {
   /**
    * Atomically reserve a contiguous range of {@code count} stamps and return the base
    * stamp: the caller owns exactly {@code [base, base + count - 1]} and may assign them
-   * in any order. One CAS — no concurrent {@link #nextStamp()} or {@link #nextStamps(int)}
+   * in any order. One CAS — no concurrent {@link #nextStamp()} or {@code nextStamps(int)}
    * call can land inside the reserved block, so a concurrent single write is ordered
    * against the whole batch at once: its stamp is either older than every batch stamp or
    * newer than every batch stamp, never interleaved. That is what lets a batched

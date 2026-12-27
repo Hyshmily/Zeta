@@ -50,7 +50,7 @@ Override JVM options via `JAVA_OPTS` (for example `-e JAVA_OPTS="-XX:MaxRAMPerce
 
 ### Docker Compose
 
-`worker/docker-compose.yml` pulls `ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}` and sets `hostname: worker-1` / `worker-2` with separate epoch volumes:
+`worker/docker-compose.yml` pulls `ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}`, sets `hostname: worker-1` / `worker-2` with separate epoch volumes, and applies container hardening defaults (`stop_grace_period: 30s`, `read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`):
 
 ```bash
 # Single Worker (localhost:9090)
@@ -111,7 +111,7 @@ zeta:
 
 For cross-namespace access, use `dns://zeta-worker.orders.svc.cluster.local?port=stream` and widen the `NetworkPolicy` `ingress.from` selector accordingly. Apps running on Spring Cloud (with optional `org.springframework.cloud:spring-cloud-commons` and a `DiscoveryClient` bean) can point `zeta.workers` at `discovery://<serviceId>[?port-meta=zeta.grpc.port&default-port=9090]` and register Worker instances with `zeta.grpc.port: "9090"` metadata (pushes react to `HeartbeatEvent` / `InstanceRegisteredEvent`). Apps using another registry (for example EndpointSlice watches, Nacos, or Consul) can register a `@Bean WorkerDiscovery` implementing `resolve()`, `isDynamic()`, and optional push `subscribe(Runnable)`; registering the bean automatically activates cluster mode without setting `zeta.workers` (unless `zeta.cluster.enabled=false`).
 
-A Helm chart matching these PSS `restricted` defaults lives at `deploy/helm/zeta-worker/` (supporting `tenants`, `rules`, `auth.existingSecret`, `tls`, `pdb`, `networkPolicy`, and optional Prometheus Operator `serviceMonitor`), alongside ready-to-import Prometheus alert rules and Grafana dashboards under `deploy/observability/` (`prometheus-alerts.yaml`, `grafana-dashboard.json`):
+A Helm chart matching these PSS `restricted` defaults lives at `deploy/helm/zeta-worker/` (supporting `tenants`, `rules` as map or list, `auth.existingSecret`, `auth.secondarySecretKey` for dual-active token rotation, `tls` with `trustCertKey` for mTLS CA roots or `bundle` for a Spring Boot SSL bundle mutually exclusive with PEM files, `podAnnotations`, `nodeSelector`, `tolerations`, `terminationGracePeriodSeconds`, `preStopSleepSeconds`, `pdb`, `networkPolicy` including `appNamespaceSelector`, and optional Prometheus Operator `serviceMonitor`), alongside ready-to-import Prometheus alert rules and Grafana dashboards under `deploy/observability/` (`prometheus-alerts.yaml`, `grafana-dashboard.json`). The StatefulSet template intentionally omits `checksum/config` so `WorkerConfigReloader` hot-reloads ConfigMap updates without pod restarts:
 
 ```bash
 helm install zeta-worker deploy/helm/zeta-worker -n orders --set appName=order-service
@@ -229,6 +229,7 @@ kubectl -n orders edit configmap zeta-worker-config
 You can also trigger an immediate synchronous reload (when `zeta` is exposed on Actuator):
 
 ```bash
+# Trigger an immediate synchronous reload (add "app":"<tenant>" in multi-tenant mode)
 kubectl -n orders exec zeta-worker-0 -- \
   curl -fsS -X POST -H "Content-Type: application/json" \
   -d '{"token":"<active-auth-token>"}' http://localhost:8080/actuator/zeta | jq
@@ -278,4 +279,4 @@ Expected output:
 - **Scale-down and PVCs**: `whenScaled: Retain` keeps orphaned epoch PVCs so re-scaling preserves monotonicity. Delete old PVCs only after confirming permanent decommissioning.
 - **Heap sizing**: `zeta.worker.max-tracked-keys: 0` (default) auto-sizes the window cap to 30% of max heap clamped to `[10_000, 1_000_000]`. Watch `zeta.worker.window.evictions{reason="capacity"}` and `zeta.worker.hot.capacity.rejected` in Prometheus before adjusting memory limits or `max-tracked-keys`.
 - **Keep-alive**: Workers automatically allow `permitKeepAlive = min(7.5s, 3/4 * keepAlive)`. Apps and Workers do not need identical `keep-alive-time` values to avoid `GOAWAY too_many_pings`.
-- **Release artifact verification**: When downloading archives from GitHub Releases, verify checksums against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`).
+- **Release artifact verification**: Release archives (`zeta-worker-v2.0.0.{zip,tar.gz}`) bundle `deploy/` (Helm chart and observability pack) alongside `worker/` and `docs/`. When downloading archives from GitHub Releases, verify checksums against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`).

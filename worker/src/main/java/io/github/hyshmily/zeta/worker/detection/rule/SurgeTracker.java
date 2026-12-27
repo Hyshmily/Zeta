@@ -34,14 +34,20 @@ final class SurgeTracker {
   private static final int MAX_DECAY_STEPS = 64;
   private static final double ALPHA = 0.25d;
   private static final double DECAY = 1.0d - ALPHA;
+  private static final double[] DECAY_POWERS = new double[MAX_DECAY_STEPS];
+
+  static {
+    DECAY_POWERS[0] = 1.0d;
+    for (int i = 1; i < MAX_DECAY_STEPS; i++) {
+      DECAY_POWERS[i] = DECAY_POWERS[i - 1] * DECAY;
+    }
+  }
 
   private final Cache<String, BaselineSlot> slots;
-  private final int alignedSlices;
   private final int windowShift;
 
   SurgeTracker(WindowGeometry window, long maxEntries) {
-    this.alignedSlices = window.alignedSlices();
-    this.windowShift = Integer.bitCount(alignedSlices) == 1 ? Integer.numberOfTrailingZeros(alignedSlices) : -1;
+    this.windowShift = Integer.numberOfTrailingZeros(window.alignedSlices());
     this.slots = Caffeine.newBuilder().maximumSize(Math.max(1L, maxEntries)).build();
   }
 
@@ -62,21 +68,18 @@ final class SurgeTracker {
    *         prior completed-window EWMA baseline ({@code >= 0.0})
    */
   double record(String key, long nowSlice, long count) {
-    long windowIdx = windowIndex(nowSlice);
+    long windowIdx = nowSlice >> windowShift;
     BaselineSlot slot = slots.get(key, ignored -> new BaselineSlot(windowIdx));
     synchronized (slot) {
       if (windowIdx > slot.windowIdx) {
-        if (!slot.initialized) {
-          slot.ewmaBaseline = slot.currentSum;
-          slot.initialized = true;
-        } else {
-          slot.ewmaBaseline = ALPHA * slot.currentSum + DECAY * slot.ewmaBaseline;
-        }
+        slot.ewmaBaseline = !Double.isFinite(slot.ewmaBaseline)
+          ? slot.currentSum
+          : ALPHA * slot.currentSum + DECAY * slot.ewmaBaseline;
         long gap = windowIdx - slot.windowIdx - 1L;
         if (gap >= MAX_DECAY_STEPS) {
           slot.ewmaBaseline = 0.0d;
         } else if (gap > 0L) {
-          slot.ewmaBaseline *= Math.pow(DECAY, gap);
+          slot.ewmaBaseline *= DECAY_POWERS[(int) gap];
         }
         slot.windowIdx = windowIdx;
         slot.currentSum = count;
@@ -85,12 +88,8 @@ final class SurgeTracker {
       if (windowIdx == slot.windowIdx) {
         slot.currentSum += count;
       }
-      return slot.initialized ? slot.ewmaBaseline : Double.POSITIVE_INFINITY;
+      return slot.ewmaBaseline;
     }
-  }
-
-  private long windowIndex(long nowSlice) {
-    return windowShift >= 0 ? nowSlice >> windowShift : Math.floorDiv(nowSlice, alignedSlices);
   }
 
   private static final class BaselineSlot {
@@ -99,13 +98,10 @@ final class SurgeTracker {
     long windowIdx;
 
     @GuardedBy("this")
-    double currentSum;
+    long currentSum;
 
     @GuardedBy("this")
-    double ewmaBaseline;
-
-    @GuardedBy("this")
-    boolean initialized;
+    double ewmaBaseline = Double.POSITIVE_INFINITY;
 
     BaselineSlot(long windowIdx) {
       this.windowIdx = windowIdx;

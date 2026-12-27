@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.heat.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import io.github.hyshmily.zeta.worker.detection.DecisionSink;
+import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
 import java.util.List;
@@ -135,7 +136,8 @@ public class CoolingScheduler implements SmartLifecycle {
   private void evaluate(TimerWheel wheel, HE entry) {
     // Route via the binding's owning tenant target when attached; fall back to the standalone
     // constructor pair otherwise. No extra field is placed on HE.
-    CoolingTarget target = entry.binding().coolingTarget();
+    RuleBinding binding = entry.binding();
+    CoolingTarget target = binding != null ? binding.coolingTarget() : null;
     HotKeyRegistry activeRegistry = target != null ? target.registry() : registry;
     DecisionSink activeDispatcher = target != null ? target.dispatcher() : dispatcher;
     if (activeRegistry == null || activeDispatcher == null) {

@@ -165,7 +165,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     this.lastDetectorFlushMs = TimeSource.monotonicMillis();
     this.detectorIntervalMs = Math.max(1L, detectorIntervalMs);
     long tideBaseMs = reporter != null ? Math.max(1L, reportIntervalMs) : this.detectorIntervalMs;
-    this.detectorAccumulator = new DetectorAccumulator(ACCUMULATOR_INITIAL_CAPACITY);
+    this.detectorAccumulator = new DetectorAccumulator();
     this.counter = new WaveCounter(this::onTide, MAX_BUFFER_SIZE, scheduler, tideBaseMs);
   }
 
@@ -425,7 +425,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     if (drained.isEmpty()) {
       return TideSnapshot.empty(1L);
     }
-    int capacity = Math.max(1, drained.size());
+    int capacity = drained.size();
     localOnlyReads = new ConcurrentHashMap<>(Math.min(maxAccumulatedKeys, Math.max(16, capacity)));
     String[] keys = new String[capacity];
     long[] counts = new long[capacity];
@@ -483,7 +483,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     }
     ingestSafely(batch.keys(), batch.counts(), size);
     if (batch.keys().length > ACCUMULATOR_SHRINK_THRESHOLD) {
-      detectorAccumulator = new DetectorAccumulator(ACCUMULATOR_INITIAL_CAPACITY);
+      detectorAccumulator = new DetectorAccumulator();
     } else {
       batch.clear();
     }
@@ -597,11 +597,10 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     private int mask;
     private int size;
 
-    DetectorAccumulator(int capacity) {
-      int dense = Math.max(16, capacity);
-      this.keys = new String[dense];
-      this.counts = new long[dense];
-      rehash(dense);
+    DetectorAccumulator() {
+      this.keys = new String[ACCUMULATOR_INITIAL_CAPACITY];
+      this.counts = new long[ACCUMULATOR_INITIAL_CAPACITY];
+      rehash(ACCUMULATOR_INITIAL_CAPACITY);
     }
 
     /**

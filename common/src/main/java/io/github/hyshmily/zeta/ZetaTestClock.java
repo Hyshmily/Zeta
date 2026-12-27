@@ -16,11 +16,11 @@
 package io.github.hyshmily.zeta;
 
 import com.github.benmanes.caffeine.cache.Ticker;
-import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -42,19 +42,15 @@ public final class ZetaTestClock implements AutoCloseable, Ticker {
 
   private final ReentrantLock lock = new ReentrantLock();
 
-  @GuardedBy("lock")
-  private long wallMillis;
-
-  @GuardedBy("lock")
-  private long monoMillis;
-
-  private volatile long publishedMonoMillis;
+  // Written as a pair under lock; AtomicLong for lock-free reads.
+  private final AtomicLong wallMillis;
+  private final AtomicLong monoMillis;
 
   private ZetaTestClock(long wallMillis, long monoMillis) {
-    this.wallMillis = Math.max(1L, wallMillis);
-    this.monoMillis = monoMillis;
-    this.publishedMonoMillis = monoMillis;
-    TimeSource.freeze(this.wallMillis, this.monoMillis);
+    long wall = Math.max(1L, wallMillis);
+    this.wallMillis = new AtomicLong(wall);
+    this.monoMillis = new AtomicLong(monoMillis);
+    TimeSource.freeze(wall, monoMillis);
   }
 
   /** Creates and installs a clock frozen at default synthetic wall and monotonic instants. */
@@ -99,10 +95,11 @@ public final class ZetaTestClock implements AutoCloseable, Ticker {
     }
     lock.lock();
     try {
-      wallMillis = saturatingAdd(wallMillis, millis);
-      monoMillis = saturatingAdd(monoMillis, millis);
-      publishedMonoMillis = monoMillis;
-      TimeSource.freeze(wallMillis, monoMillis);
+      long nextWall = saturatingAdd(wallMillis.get(), millis);
+      long nextMono = saturatingAdd(monoMillis.get(), millis);
+      wallMillis.set(nextWall);
+      monoMillis.set(nextMono);
+      TimeSource.freeze(nextWall, nextMono);
     } finally {
       lock.unlock();
     }
@@ -111,22 +108,17 @@ public final class ZetaTestClock implements AutoCloseable, Ticker {
 
   /** Returns the current frozen wall-clock reading in milliseconds. */
   public long wallMillis() {
-    lock.lock();
-    try {
-      return wallMillis;
-    } finally {
-      lock.unlock();
-    }
+    return wallMillis.get();
   }
 
   /** Returns the current frozen monotonic reading in milliseconds. */
   public long monoMillis() {
-    return publishedMonoMillis;
+    return monoMillis.get();
   }
 
   @Override
   public long read() {
-    return TimeUnit.MILLISECONDS.toNanos(publishedMonoMillis);
+    return TimeUnit.MILLISECONDS.toNanos(monoMillis.get());
   }
 
   /** Returns a {@link ZetaCacheCustomizer} attaching this clock as Caffeine's {@link Ticker}. */

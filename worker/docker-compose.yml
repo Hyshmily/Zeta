@@ -7,6 +7,15 @@ name: zeta-worker
 x-worker: &worker
   image: ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}
   restart: unless-stopped
+  # Spring lifecycle shutdown phase is 15s; Docker's 10s default kills the Worker mid-drain.
+  stop_grace_period: 30s
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
   environment:
     ZETA_APP_NAME: ${ZETA_APP_NAME:-default}
   logging:

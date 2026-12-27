@@ -248,34 +248,26 @@ public final class SessionRegistry {
     registryLock.lock();
     try {
       if (accepting != null && (registryClosed || !accepting.getAsBoolean())) {
-        synchronized (session) {
-          // Suppress a late cancel handler from calling onCompleted before the caller calls onError.
-          refused = session.suppressCloseLocked();
-        }
-      } else if (!registryClosed) {
-        synchronized (session) {
-          if (!session.isClosed()) {
-            // Counted inside the monitor that publishes the session: the close hook runs outside
-            // this lock, so counting after it would let an immediate cancel increment closed while
-            // this path skipped opened.
-            session.registered = true;
-            if (shards == null) {
-              displaced = sessions.put(session.instanceId(), session);
-              if (displaced == null) {
-                liveCount.incrementAndGet();
-              }
-              publishLocked();
-            } else {
-              FanoutShard shard = shardFor(session.instanceId());
-              displaced = shard.members.put(session.instanceId(), session);
-              if (displaced == null) {
-                liveCount.incrementAndGet();
-              }
-              shard.publishLocked();
-            }
-            opened.incrementAndGet();
+        // Suppress a late cancel handler from calling onCompleted before the caller calls onError.
+        refused = session.suppressClose();
+      } else if (!registryClosed && session.markRegistered()) {
+        // registryLock stays held through publication and opened++, so a concurrent cancel that
+        // observes registered=true blocks in onClosed() until this insertion completes.
+        if (shards == null) {
+          displaced = sessions.put(session.instanceId(), session);
+          if (displaced == null) {
+            liveCount.incrementAndGet();
           }
+          publishLocked();
+        } else {
+          FanoutShard shard = shardFor(session.instanceId());
+          displaced = shard.members.put(session.instanceId(), session);
+          if (displaced == null) {
+            liveCount.incrementAndGet();
+          }
+          shard.publishLocked();
         }
+        opened.incrementAndGet();
       }
     } finally {
       registryLock.unlock();
@@ -427,20 +419,7 @@ public final class SessionRegistry {
     long deadline = TimeSource.monotonicMillis() + timeoutMillis;
     boolean interrupted = false;
     for (FanoutShard shard : shards) {
-      synchronized (shard) {
-        while (!shard.closed && (shard.draining || !shard.controlQueue.isEmpty() || !shard.syncQueue.isEmpty())) {
-          long remainingMillis = deadline - TimeSource.monotonicMillis();
-          if (remainingMillis <= 0L) {
-            break;
-          }
-          try {
-            shard.wait(remainingMillis);
-          } catch (InterruptedException e) {
-            interrupted = true;
-            break;
-          }
-        }
-      }
+      interrupted = shard.awaitPending(deadline);
       if (interrupted || TimeSource.monotonicMillis() >= deadline) {
         break;
       }
@@ -595,6 +574,21 @@ public final class SessionRegistry {
       return true;
     }
 
+    private synchronized boolean awaitPending(long deadline) {
+      while (!closed && (draining || !controlQueue.isEmpty() || !syncQueue.isEmpty())) {
+        long remainingMillis = deadline - TimeSource.monotonicMillis();
+        if (remainingMillis <= 0L) {
+          return false;
+        }
+        try {
+          wait(remainingMillis);
+        } catch (InterruptedException e) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     private void closeQueue() {
       synchronized (this) {
         closed = true;
@@ -677,17 +671,13 @@ public final class SessionRegistry {
                 break;
               }
               WireFrame frame = next.frame();
-              if (count > 0 && frame.tag() == WireFrame.TAG_BATCH) {
-                break;
-              }
-              int size = frame.size();
-              long cost = ByteWriter.varIntSize(size) + (long) size;
-              if (count > 0 && batchBytes + cost > maxBatchBytes) {
+              long nextBytes = nextBatchBytes(frame, count, batchBytes);
+              if (nextBytes < 0L) {
                 break;
               }
               controlQueue.removeFirst();
               batchBuffer[count++] = frame;
-              batchBytes += cost;
+              batchBytes = nextBytes;
               if (frame.tag() == WireFrame.TAG_BATCH) {
                 break;
               }
@@ -707,23 +697,19 @@ public final class SessionRegistry {
               break;
             }
             WireFrame frame = next.frame();
-            if (count > 0 && frame.tag() == WireFrame.TAG_BATCH) {
-              break;
-            }
-            int size = frame.size();
-            long cost = ByteWriter.varIntSize(size) + (long) size;
-            if (count > 0 && batchBytes + cost > maxBatchBytes) {
+            long nextBytes = nextBatchBytes(frame, count, batchBytes);
+            if (nextBytes < 0L) {
               break;
             }
             syncQueue.removeFirst();
-            syncQueuedBytes -= size;
+            syncQueuedBytes -= frame.size();
             batchBuffer[count] = frame;
             excludeBuffer[count] = next.excludeInstanceId();
             if (count > 0 && sameExclude && !Objects.equals(firstExclude, next.excludeInstanceId())) {
               sameExclude = false;
             }
             count++;
-            batchBytes += cost;
+            batchBytes = nextBytes;
             if (frame.tag() == WireFrame.TAG_BATCH) {
               break;
             }
@@ -752,6 +738,15 @@ public final class SessionRegistry {
         }
       }
       return 1;
+    }
+
+    private long nextBatchBytes(WireFrame frame, int count, long batchBytes) {
+      if (count > 0 && frame.tag() == WireFrame.TAG_BATCH) {
+        return -1L;
+      }
+      int size = frame.size();
+      long cost = ByteWriter.varIntSize(size) + (long) size;
+      return count > 0 && batchBytes + cost > maxBatchBytes ? -1L : batchBytes + cost;
     }
 
     private void deliverDirectControl(PendingFrame item) {
@@ -1147,9 +1142,21 @@ public final class SessionRegistry {
       return !controlPending.isEmpty() || !syncPending.isEmpty();
     }
 
+    /**
+     * Marks this session registered inside its monitor when still open. Callers hold
+     * {@code registryLock} through publication so a concurrent cancel's {@code onClosed} waits
+     * until registration completes.
+     */
+    synchronized boolean markRegistered() {
+      if (closed) {
+        return false;
+      }
+      registered = true;
+      return true;
+    }
+
     /** Claims terminal completion without invoking {@code onCompleted}, if not already claimed. */
-    @GuardedBy("this")
-    private boolean suppressCloseLocked() {
+    synchronized boolean suppressClose() {
       if (finished) {
         return false;
       }

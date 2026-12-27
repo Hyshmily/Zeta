@@ -103,8 +103,9 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * drain blocks on the peer's flow control, so it must not run on the pool that dispatches inbound
    * frames, and it needs only as many threads as there are sessions that can be behind at once.
    */
-  private static final int MAX_FANOUT_BATCH_BYTES = 64 * 1024;
+  private static final long POOL_SHUTDOWN_TIMEOUT_SECONDS = 2L;
   private static final long FANOUT_DRAIN_TIMEOUT_MS = 1_000L;
+  private static final int MAX_FANOUT_BATCH_BYTES = 64 * 1024;
   private static final int DRAIN_THREADS_MAX = 16;
   private static final int MAX_FANOUT_SHARDS = 16;
   private static final int DRAIN_THREADS_MIN = 2;
@@ -558,16 +559,18 @@ public final class GrpcWorkerServer implements AutoCloseable {
       // callback; a Worker with hundreds of App sessions would pay the context switches, not the
       // detection work.
       int threads = Math.max(4, Runtime.getRuntime().availableProcessors() * 2);
+      ExecutorService existingCalls = callExecutor;
       ExecutorService calls =
-        callExecutor != null
-          ? callExecutor
+        existingCalls != null
+          ? existingCalls
           : Executors.newFixedThreadPool(threads, new ZetaThreadFactory("zeta-grpc-worker"));
       // A session's backlog drain blocks on that peer's flow control, so it uses its own pool
       // instead of occupying callback threads needed by other sessions' reports (design decisions:
       // transport).
+      ExecutorService existingDrains = drainExecutor;
       ExecutorService drains =
-        drainExecutor != null
-          ? drainExecutor
+        existingDrains != null
+          ? existingDrains
           : Executors.newFixedThreadPool(
               Math.min(DRAIN_THREADS_MAX, Math.max(DRAIN_THREADS_MIN, threads / 2)),
               new ZetaThreadFactory("zeta-grpc-drain")
@@ -773,12 +776,12 @@ public final class GrpcWorkerServer implements AutoCloseable {
       }
     }
 
-    interrupted |= shutdown(fanout, 2);
+    interrupted |= shutdown(fanout);
     if (ownsCallExecutor) {
-      interrupted |= shutdown(calls, 2);
+      interrupted |= shutdown(calls);
     }
     if (ownsDrainExecutor) {
-      interrupted |= shutdown(drains, 2);
+      interrupted |= shutdown(drains);
     }
     if (reloadableTls != null) {
       reloadableTls.close();
@@ -812,7 +815,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       uplinks.clear();
     }
     for (UplinkCall handle : live) {
-      handle.fail(SHUTTING_DOWN);
+      handle.fail();
     }
   }
 
@@ -821,13 +824,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
    *
    * @return {@code true} when the wait was interrupted
    */
-  private static boolean shutdown(@Nullable ExecutorService executor, long timeoutSeconds) {
+  private static boolean shutdown(@Nullable ExecutorService executor) {
     if (executor == null) {
       return false;
     }
     executor.shutdown();
     try {
-      if (!executor.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
+      if (!executor.awaitTermination(POOL_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
         executor.shutdownNow();
       }
     } catch (InterruptedException e) {
@@ -912,7 +915,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       public void onError(Throwable t) {
         handle.markFinished();
         deregister(handle);
-        logStreamClosed("Uplink", t);
+        logUplinkClosed(t);
       }
 
       @Override
@@ -934,13 +937,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
     }
   }
 
-  /** Logs a stream failure: a verdict the peer will repeat is a warning, the rest is chatter. */
-  private static void logStreamClosed(String plane, Throwable failure) {
+  /** Logs an uplink failure: a verdict the peer will repeat is a warning, the rest is chatter. */
+  private static void logUplinkClosed(Throwable failure) {
     Status.Code code = Status.fromThrowable(failure).getCode();
     if (code == Status.Code.RESOURCE_EXHAUSTED) {
-      log.warn("{} reset by its peer ({}): {}", plane, code, failure.getMessage());
+      log.warn("Uplink reset by its peer ({}): {}", code, failure.getMessage());
     } else {
-      log.debug("{} closed", plane, failure);
+      log.debug("Uplink closed", failure);
     }
   }
 
@@ -1075,13 +1078,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
       }
     }
 
-    synchronized void fail(Status status) {
+    synchronized void fail() {
       if (finished) {
         return;
       }
       finished = true;
       try {
-        call.onError(status.asRuntimeException());
+        call.onError(SHUTTING_DOWN.asRuntimeException());
       } catch (RuntimeException ignored) {
         // Already completed, or cancelled by its peer.
       }
@@ -1115,14 +1118,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
    * <p>Gating {@code startCall} prevents a rejected peer from entering {@link #UPLINK_PREFETCH},
    * opening a downlink session, or deframing a single message before seeing its refusal status.
    */
-  private static final class TenantGate implements ServerInterceptor {
-
-    private final Map<String, TenantEndpoint> tenants;
-
-    private TenantGate(Map<String, TenantEndpoint> tenants) {
-      this.tenants = tenants;
-    }
-
+  private record TenantGate(Map<String, TenantEndpoint> tenants) implements ServerInterceptor {
     @Override
     public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
       ServerCall<ReqT, RespT> call,

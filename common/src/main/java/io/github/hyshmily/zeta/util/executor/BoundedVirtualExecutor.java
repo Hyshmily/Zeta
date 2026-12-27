@@ -245,40 +245,29 @@ public final class BoundedVirtualExecutor implements ZetaExecutor {
    */
   private void startWorker(Runnable initial, boolean propagateFirstFailure) {
     Runnable current = initial;
-    boolean firstAttempt = true;
+    boolean propagate = propagateFirstFailure;
     while (current != null) {
-      Thread thread;
+      Thread thread = null;
+      String phase = "creation";
       try {
         Runnable taskToRun = current;
         thread = threadFactory.newThread(() -> runTask(taskToRun));
-      } catch (RuntimeException | Error failure) {
-        Runnable next = releaseSlot(null);
-        if (firstAttempt && propagateFirstFailure) {
-          reportIfNotNull(next, failure);
-          throw failure;
+        lock.lock();
+        try {
+          activeThreads.add(thread);
+        } finally {
+          lock.unlock();
         }
-        TaskErrors.report(errorListener, "BoundedVirtualExecutor thread creation failed", failure);
-        current = next;
-        firstAttempt = false;
-        continue;
-      }
-      lock.lock();
-      try {
-        activeThreads.add(thread);
-      } finally {
-        lock.unlock();
-      }
-      try {
+        phase = "start";
         thread.start();
       } catch (RuntimeException | Error failure) {
         Runnable next = releaseSlot(thread);
-        if (firstAttempt && propagateFirstFailure) {
+        if (propagate) {
           reportIfNotNull(next, failure);
           throw failure;
         }
-        TaskErrors.report(errorListener, "BoundedVirtualExecutor thread start failed", failure);
+        TaskErrors.report(errorListener, "BoundedVirtualExecutor thread " + phase + " failed", failure);
         current = next;
-        firstAttempt = false;
         continue;
       }
       // Re-check forceStopped after start() because interrupting a NEW thread is a no-op.
@@ -297,13 +286,9 @@ public final class BoundedVirtualExecutor implements ZetaExecutor {
   }
 
   private void runTask(Runnable task) {
-    Throwable failure = null;
     try {
       task.run();
-    } catch (Throwable t) {
-      failure = t;
-    }
-    if (failure != null) {
+    } catch (Throwable failure) {
       TaskErrors.report(errorListener, "BoundedVirtualExecutor task failed", failure);
     }
     Runnable next = releaseSlot(Thread.currentThread());

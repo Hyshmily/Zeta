@@ -57,7 +57,6 @@ public final class GlobalUncaughtExceptionListener implements LauncherSessionLis
       if (activeSessions == 0 || --activeSessions > 0) {
         return;
       }
-      @Nullable
       UncaughtExceptionHandler restore = previousHandler;
       previousHandler = null;
       Thread.setDefaultUncaughtExceptionHandler(restore);

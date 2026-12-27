@@ -147,14 +147,14 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
   }
 
   /**
-   * Creates a discovery over an injected SRV lookup (no A/AAAA fallback or search expansion).
+   * Creates a discovery over an injected SRV lookup using {@value #DEFAULT_PORT_NAME} (no A/AAAA
+   * fallback or search expansion).
    *
-   * @param service  the Service name
-   * @param portName the Service port name
-   * @param lookup   returns the raw SRV records of a query name
+   * @param service the Service name
+   * @param lookup  returns the raw SRV records of a query name
    */
-  DnsWorkerDiscovery(String service, String portName, Lookup lookup) {
-    this(service, portName, lookup, name -> List.of(), List.of());
+  DnsWorkerDiscovery(String service, Lookup lookup) {
+    this(service, DEFAULT_PORT_NAME, lookup, name -> List.of(), List.of());
   }
 
   /**

@@ -63,6 +63,7 @@ import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import jakarta.annotation.PostConstruct;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
@@ -163,7 +164,6 @@ public class ZetaAutoConfiguration {
 
   /** Shared buffered access counter feeding both the local detector and Worker reporter. */
   @Bean
-  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public AccessCounter zetaAccessCounter(
     HotKeyDetector detector,
     ObjectProvider<KeyReporter> hotKeyReporterProvider,
@@ -251,7 +251,7 @@ public class ZetaAutoConfiguration {
   /** Dedicated bounded pool for {@code Zeta.refreshAll} fan-out. */
   @Bean(name = "zetaRefreshExecutor", destroyMethod = "shutdownNow")
   @ConditionalOnMissingBean(name = "zetaRefreshExecutor")
-  public Executor zetaRefreshExecutor(
+  public ZetaExecutor zetaRefreshExecutor(
     ZetaExecutorProperties properties,
     ObjectProvider<ZetaErrorListener> errorListeners,
     ObjectProvider<TaskDecorator> taskDecoratorProvider
@@ -269,7 +269,7 @@ public class ZetaAutoConfiguration {
   /** Dedicated interruptible pool reserved for {@code InterruptingAsync} loads. */
   @Bean(name = "zetaLoadExecutor", destroyMethod = "shutdownNow")
   @ConditionalOnMissingBean(name = "zetaLoadExecutor")
-  public Executor zetaLoadExecutor(
+  public ZetaExecutor zetaLoadExecutor(
     ZetaExecutorProperties properties,
     ObjectProvider<ZetaErrorListener> errorListeners,
     ObjectProvider<TaskDecorator> taskDecoratorProvider
@@ -287,7 +287,7 @@ public class ZetaAutoConfiguration {
   /** Two-thread pool settling timed-out background reloads off the global timer thread. */
   @Bean(name = "zetaReloadSettlementExecutor", destroyMethod = "shutdown")
   @ConditionalOnMissingBean(name = "zetaReloadSettlementExecutor")
-  public Executor zetaReloadSettlementExecutor() {
+  public ExecutorService zetaReloadSettlementExecutor() {
     return Executors.newFixedThreadPool(2, new ZetaThreadFactory(PREFIX_RELOAD_SETTLE));
   }
 
@@ -310,7 +310,7 @@ public class ZetaAutoConfiguration {
   /** Bounded pool running peer REFRESH task bodies. */
   @Bean(name = "zetaPeerRefreshExecutor", destroyMethod = "shutdownNow")
   @ConditionalOnMissingBean(name = "zetaPeerRefreshExecutor")
-  public Executor zetaPeerRefreshExecutor(
+  public ZetaExecutor zetaPeerRefreshExecutor(
     ZetaExecutorProperties properties,
     ZetaLoadProperties loadProperties,
     ObjectProvider<ZetaErrorListener> errorListeners,
@@ -330,7 +330,7 @@ public class ZetaAutoConfiguration {
   /** Fixed bounded pool handing buffered peer broadcasts to the sync sink. */
   @Bean(name = "zetaSendExecutor", destroyMethod = "shutdownGracefully")
   @ConditionalOnMissingBean(name = "zetaSendExecutor")
-  public Executor zetaSendExecutor(
+  public ZetaExecutor zetaSendExecutor(
     ObjectProvider<CacheSyncPublisher> syncPublisherProvider,
     ObjectProvider<ZetaErrorListener> errorListeners,
     ObjectProvider<TaskDecorator> taskDecoratorProvider
@@ -348,7 +348,6 @@ public class ZetaAutoConfiguration {
 
   /** Outbound sync-plane buffer merging deferred REFRESH and immediate INVALIDATE messages. */
   @Bean
-  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public BroadcastBuffer zetaBroadcastBuffer(
     @Qualifier("zetaScheduler") ScheduledExecutorService scheduler,
     @Qualifier("zetaSendExecutor") Executor sendExecutor,
@@ -375,7 +374,6 @@ public class ZetaAutoConfiguration {
 
   /** Core L1 cache engine. */
   @Bean
-  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public HotKeyCache zetaCacheEngine(
     @Qualifier("zetaCache") Cache<String, CacheEntry> cache,
     SingleFlight singleFlight,
@@ -401,7 +399,6 @@ public class ZetaAutoConfiguration {
   /** Public {@link Zeta} facade SPI bean. */
   @Bean
   @ConditionalOnMissingBean
-  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public Zeta zeta(
     HotKeyCache hotKeyCache,
     ObjectProvider<TopK> appTopKProvider,
@@ -420,7 +417,6 @@ public class ZetaAutoConfiguration {
 
   /** Local hard-renewal scheduler. */
   @Bean
-  @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
   public KeepWarm zetaKeepWarm(
     @Qualifier("zetaCache") Cache<String, CacheEntry> cache,
     HotKeyCache hotKeyCache,

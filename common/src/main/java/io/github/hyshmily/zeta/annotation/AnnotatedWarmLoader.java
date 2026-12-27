@@ -208,7 +208,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
    *
    * <p>{@link WarmTrigger#INHERIT} leaves the trigger unregistered so it falls through to
    * {@code ZetaKeyPolicyConfigurer}, {@code zeta.warm.overrides}, or the global default, whereas
-   * {@link WarmTrigger#OFF} explicitly registers {@link HeatTrigger#OFF}. A declared TTL side is
+   * {@link WarmTrigger#OFF} explicitly registers {@link io.github.hyshmily.zeta.policy.HeatTrigger#OFF}. A declared TTL side is
    * registered alone (never forcing the undeclared side), so an annotation that sets only
    * {@code hardTtl} still inherits the soft window from a wider pattern or the global default.
    *
@@ -565,7 +565,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     @Override
     public @Nullable Object load(String key) {
       @Nullable
-      Object@Nullable [] args = argsOf(key);
+      Object[] args = argsOf(key);
       if (args == null) {
         return null;
       }

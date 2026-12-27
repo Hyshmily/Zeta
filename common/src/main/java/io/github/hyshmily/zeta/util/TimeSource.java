@@ -391,22 +391,21 @@ public final class TimeSource {
    */
   @SuppressWarnings("java:S2142")
   private static void restartWithBackoff() {
-    if (!markStopped()) {
-      return;
-    }
-    // Clear any residual interrupt flag from the uncaught failure so the backoff sleep actually runs.
-    if (Thread.interrupted()) {
-      log.debug("Cleared residual interrupt flag before TimeSource restart backoff");
-    }
-    try {
-      Thread.sleep(RESTART_BACKOFF_MS);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    }
-    synchronized (TimeSource.class) {
-      if (clockThread == Thread.currentThread()) {
-        clockThread = null;
-        start();
+    if (markStopped()) {
+      // Clear any residual interrupt flag from the uncaught failure so the backoff sleep actually runs.
+      if (Thread.interrupted()) {
+        log.debug("Cleared residual interrupt flag before TimeSource restart backoff");
+      }
+      try {
+        Thread.sleep(RESTART_BACKOFF_MS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      synchronized (TimeSource.class) {
+        if (clockThread == Thread.currentThread()) {
+          clockThread = null;
+          start();
+        }
       }
     }
   }
@@ -418,22 +417,22 @@ public final class TimeSource {
    * @return {@code true} if resumed; {@code false} if stopped or superseded during backoff
    */
   private static boolean resumeAfterBackoff() {
-    if (!markStopped()) {
-      return false;
-    }
-    try {
-      Thread.sleep(RESTART_BACKOFF_MS);
-    } catch (InterruptedException ignored) {
-      // stopTicker() interrupts to cut backoff short; ownership check below decides exit.
-    }
-    synchronized (TimeSource.class) {
-      if (clockThread != Thread.currentThread()) {
-        return false;
+    if (markStopped()) {
+      try {
+        Thread.sleep(RESTART_BACKOFF_MS);
+      } catch (InterruptedException ignored) {
+        // stopTicker() interrupts to cut backoff short; ownership check below decides exit.
       }
-      publishRunning();
-      log.info("TimeSource clock-cache thread resumed after an unexpected interrupt");
-      return true;
+      synchronized (TimeSource.class) {
+        if (clockThread != Thread.currentThread()) {
+          return false;
+        }
+        publishRunning();
+        log.info("TimeSource clock-cache thread resumed after an unexpected interrupt");
+        return true;
+      }
     }
+    return false;
   }
 
   /**
@@ -513,7 +512,7 @@ public final class TimeSource {
       if (cached <= 0L) {
         return;
       }
-      if (CURRENT_MILLIS.compareAndSet(cached, ~Math.max(1L, cached))) {
+      if (CURRENT_MILLIS.compareAndSet(cached, ~cached)) {
         return;
       }
     }

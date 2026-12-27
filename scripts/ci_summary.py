@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import pathlib
 import sys
-import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, fields
+from xml.etree import ElementTree
 
 import harness
 
@@ -22,7 +22,7 @@ TEST_COUNTS = ("tests", "failures", "errors", "skipped")
 TEST_REPORTS = ("target/surefire-reports/TEST-*.xml", "target/failsafe-reports/TEST-*.xml")
 
 
-@dataclasses.dataclass
+@dataclass
 class ModuleSummary:
     tests: int = 0
     errors: int = 0
@@ -34,7 +34,7 @@ class ModuleSummary:
     branch_covered: int = 0
 
     def add(self, other: ModuleSummary) -> None:
-        for field in dataclasses.fields(self):
+        for field in fields(self):
             setattr(self, field.name, getattr(self, field.name) + getattr(other, field.name))
 
     @property
@@ -58,10 +58,10 @@ def parse_int(value: str | None) -> int:
         return 0
 
 
-def read_report(path: pathlib.Path, kind: str) -> ET.Element | None:
+def read_report(path: pathlib.Path, kind: str) -> ElementTree.Element | None:
     try:
-        return ET.parse(path).getroot()
-    except (ET.ParseError, OSError) as exc:
+        return ElementTree.parse(path).getroot()
+    except (ElementTree.ParseError, OSError) as exc:
         print(f"WARN: skipping unreadable {kind} {path}: {exc}", file=sys.stderr)
         return None
 
@@ -71,30 +71,32 @@ def module_reports(
     modules: Iterable[str],
     patterns: Iterable[str],
     kind: str,
-) -> Iterator[tuple[str, ET.Element]]:
+) -> Iterator[tuple[str, ElementTree.Element]]:
     for module in modules:
         for pattern in patterns:
             for path in sorted((root / module).glob(pattern)):
-                if (report := read_report(path, kind)) is not None:
+                report = read_report(path, kind)
+                if report is not None:
                     yield module, report
 
 
-def jacoco_summary(report: ET.Element) -> ModuleSummary:
+def jacoco_summary(report: ElementTree.Element) -> ModuleSummary:
     """Read the report-level LINE and BRANCH counters; nested package/class counters are ignored."""
-    counts: dict[str, int] = {}
+    counters: dict[str, int] = {}
     for counter in report.findall("counter"):
-        if kind := JACOCO_COUNTERS.get(counter.get("type", "")):
-            counts[f"{kind}_missed"] = parse_int(counter.get("missed"))
-            counts[f"{kind}_covered"] = parse_int(counter.get("covered"))
-    return ModuleSummary(**counts)
+        kind = JACOCO_COUNTERS.get(counter.get("type", ""))
+        if kind:
+            counters[f"{kind}_missed"] = parse_int(counter.get("missed"))
+            counters[f"{kind}_covered"] = parse_int(counter.get("covered"))
+    return ModuleSummary(**counters)
 
 
 def collect_modules(root: pathlib.Path) -> dict[str, ModuleSummary]:
     modules: dict[str, ModuleSummary] = {}
     reactor = harness.reactor_modules(root)
     for module, suite in module_reports(root, reactor, TEST_REPORTS, "test report"):
-        counts = {name: parse_int(suite.get(name)) for name in TEST_COUNTS}
-        modules.setdefault(module, ModuleSummary()).add(ModuleSummary(**counts))
+        suite_counts = {name: parse_int(suite.get(name)) for name in TEST_COUNTS}
+        modules.setdefault(module, ModuleSummary()).add(ModuleSummary(**suite_counts))
     for module, report in module_reports(root, reactor, JACOCO_REPORTS, "JaCoCo report"):
         modules.setdefault(module, ModuleSummary()).add(jacoco_summary(report))
     return modules
@@ -103,7 +105,10 @@ def collect_modules(root: pathlib.Path) -> dict[str, ModuleSummary]:
 def collect_aggregate(root: pathlib.Path) -> ModuleSummary | None:
     """Return the aggregate JaCoCo counters, or None when the report is missing, unreadable or empty."""
     path = root / AGGREGATE_REPORT
-    if not path.is_file() or (report := read_report(path, "aggregate JaCoCo report")) is None:
+    if not path.is_file():
+        return None
+    report = read_report(path, "aggregate JaCoCo report")
+    if report is None:
         return None
     summary = jacoco_summary(report)
     return None if summary.line is None and summary.branch is None else summary

@@ -86,7 +86,12 @@ public final class TenantRuntimes implements AutoCloseable {
         throw new IllegalStateException("zeta.worker.tenants." + tenant + " must not be null");
       }
       List<String> tokens =
-        spec.getAuthTokens() != null ? validateAuthTokens(tenant, spec.getAuthTokens()) : inheritedTokens;
+        spec.getAuthTokens() != null
+          ? TransportProperties.requireNormalizedAuthTokens(
+              "zeta.worker.tenants." + tenant + ".auth-tokens",
+              spec.getAuthTokens()
+            )
+          : inheritedTokens;
       tokensByTenant.put(tenant, tokens);
     }
     return Collections.unmodifiableMap(tokensByTenant);
@@ -155,17 +160,6 @@ public final class TenantRuntimes implements AutoCloseable {
   private static @Nullable Path resolveTenantRulesPath(WorkerProperties.TenantSpec spec) {
     String explicit = spec.getRulesFile();
     return explicit == null || explicit.isBlank() ? null : Path.of(explicit.trim()).toAbsolutePath().normalize();
-  }
-
-  private static List<String> validateAuthTokens(String tenant, List<String> tokens) {
-    TransportProperties probe = new TransportProperties();
-    probe.setAuthTokens(tokens);
-    if (!probe.isAuthTokensValid()) {
-      throw new IllegalStateException(
-        "zeta.worker.tenants." + tenant + ".auth-tokens must not be null or contain blank entries"
-      );
-    }
-    return probe.normalizedAuthTokens();
   }
 
   private static void closeQuietly(TenantRuntime runtime) {

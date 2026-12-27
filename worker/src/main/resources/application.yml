@@ -20,9 +20,9 @@ management:
         enabled: true
       group:
         liveness:
-          include: livenessState,ping
+          include: [livenessState, ping]
         readiness:
-          include: readinessState
+          include: [readinessState]
 
 zeta:
   worker:

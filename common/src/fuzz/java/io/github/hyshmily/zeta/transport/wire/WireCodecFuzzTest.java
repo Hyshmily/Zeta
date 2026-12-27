@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.transport.wire;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.code_intelligence.jazzer.api.FuzzedDataProvider;
@@ -34,6 +33,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Tag;
 
@@ -85,7 +85,7 @@ class WireCodecFuzzTest {
     tryDecodeSync(frame);
     tryDecodeFrameBatch(frame);
     tryPeekSyncRoute(frame);
-    tryPredicateShortCircuits(raw);
+    tryPredicateShortCircuits(frame);
   }
 
   private static void assertDecisionKind(@Nullable DecisionKind kind, byte code) {
@@ -107,7 +107,7 @@ class WireCodecFuzzTest {
         assertThat(report.keys()).hasSize(report.size());
         assertThat(report.counts()).hasSize(report.size());
         ReportMessage decodedAgain = WireCodec.decodeReport(WireCodec.encodeReport(report), ACCEPT_REPORT);
-        assertThat(decodedAgain).isEqualTo(report);
+        assertReportEquals(decodedAgain, report);
       }
       assertThat(WireCodec.decodeReport(frame, REJECT_REPORT)).isNull();
     } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {}
@@ -255,16 +255,30 @@ class WireCodecFuzzTest {
    * {@code null} without touching malformed trailing entries, and trailing bytes must not be
    * reported as entry-decode failures once the tenant rejects the frame.
    */
-  private static void tryPredicateShortCircuits(byte[] raw) {
+  private static void tryPredicateShortCircuits(WireFrame frame) {
+    assertRejectsCleanly(() -> WireCodec.decodeReport(frame, REJECT_REPORT));
+    assertRejectsCleanly(() -> WireCodec.decodeDecision(frame, REJECT_ALL));
+    assertRejectsCleanly(() -> WireCodec.decodeHotSnapshot(frame, REJECT_ALL));
+  }
+
+  private static void assertRejectsCleanly(Supplier<@Nullable Object> decode) {
     try {
-      WireFrame frame = new WireFrame(raw);
-      assertThatCode(() -> WireCodec.decodeReport(frame, REJECT_REPORT)).doesNotThrowAnyException();
-      assertThatCode(() -> WireCodec.decodeDecision(frame, REJECT_ALL)).doesNotThrowAnyException();
-      assertThatCode(() -> WireCodec.decodeHotSnapshot(frame, REJECT_ALL)).doesNotThrowAnyException();
-    } catch (IllegalArgumentException ignored) {
-      // Not a structurally valid frame: header validation ran first and rejected it, which is the
-      // documented boundary behavior.
+      assertThat(decode.get()).isNull();
+    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {
+      // Header validation or truncation rejected the frame before the predicate ran.
     }
+  }
+
+  private static void assertReportEquals(@Nullable ReportMessage actual, ReportMessage expected) {
+    assertThat(actual).isNotNull();
+    ReportMessage nonNull = Objects.requireNonNull(actual);
+    assertThat(nonNull.id()).isEqualTo(expected.id());
+    assertThat(nonNull.size()).isEqualTo(expected.size());
+    assertThat(nonNull.appName()).isEqualTo(expected.appName());
+    assertThat(nonNull.timestamp()).isEqualTo(expected.timestamp());
+    assertThat(nonNull.targetEpoch()).isEqualTo(expected.targetEpoch());
+    assertThat(nonNull.keys()).containsExactly(expected.keys());
+    assertThat(nonNull.counts()).containsExactly(expected.counts());
   }
 
   private static void fuzzRoundTrips(Cursor cursor) {
@@ -293,16 +307,7 @@ class WireCodecFuzzTest {
 
     WireFrame encoded = WireCodec.encodeReport(original);
     ReportMessage decoded = WireCodec.decodeReport(encoded, ACCEPT_REPORT);
-
-    assertThat(decoded).isNotNull();
-    ReportMessage nonNull = Objects.requireNonNull(decoded);
-    assertThat(nonNull.id()).isEqualTo(id);
-    assertThat(nonNull.size()).isEqualTo(size);
-    assertThat(nonNull.appName()).isEqualTo(appName);
-    assertThat(nonNull.timestamp()).isEqualTo(timestamp);
-    assertThat(nonNull.targetEpoch()).isEqualTo(targetEpoch);
-    assertThat(nonNull.keys()).containsExactly(keys);
-    assertThat(nonNull.counts()).containsExactly(counts);
+    assertReportEquals(decoded, original);
 
     // The tenant gate short-circuits before entry decoding even when trailing bytes are malformed.
     byte[] trailing = new byte[encoded.bytes().length + 1];

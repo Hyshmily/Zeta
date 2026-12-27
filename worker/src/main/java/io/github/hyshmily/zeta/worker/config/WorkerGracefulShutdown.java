@@ -72,7 +72,10 @@ public final class WorkerGracefulShutdown implements SmartLifecycle {
 
   private static void awaitDrain(long delayMs) {
     try {
-      new CountDownLatch(1).await(delayMs, TimeUnit.MILLISECONDS);
+      boolean releasedEarly = new CountDownLatch(1).await(delayMs, TimeUnit.MILLISECONDS);
+      if (releasedEarly) {
+        log.debug("Graceful shutdown drain wait was released early");
+      }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }

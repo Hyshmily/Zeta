@@ -18,13 +18,17 @@ spec:
     metadata:
       labels:
         {{- include "zeta-worker.labels" . | nindent 8 }}
+      # checksum/config is intentionally omitted so WorkerConfigReloader hot-reloads ConfigMap changes without pod restarts.
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: /actuator/prometheus
         prometheus.io/port: "8080"
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 45
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- if .Values.podSecurityContext }}
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
@@ -36,6 +40,14 @@ spec:
         seccompProfile:
           type: RuntimeDefault
         {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -64,10 +76,12 @@ spec:
               containerPort: 9090
             - name: management
               containerPort: 8080
+          {{- if gt (int .Values.preStopSleepSeconds) 0 }}
           lifecycle:
             preStop:
               exec:
-                command: ["sh", "-c", "sleep 5"]
+                command: ["sh", "-c", "sleep {{ .Values.preStopSleepSeconds }}"]
+          {{- end }}
           env:
             - name: ZETA_APP_NAME
               value: {{ .Values.appName | quote }}
@@ -79,17 +93,31 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret }}
                   key: {{ .Values.auth.secretKey }}
+            {{- if .Values.auth.secondarySecretKey }}
+            - name: ZETA_TRANSPORT_AUTH_TOKENS_1
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.secondarySecretKey }}
+            {{- end }}
             {{- end }}
             {{- if .Values.tls.enabled }}
             - name: ZETA_TRANSPORT_TLS_ENABLED
               value: "true"
             - name: ZETA_TRANSPORT_TLS_RELOAD
               value: {{ .Values.tls.reload | quote }}
-            {{- if .Values.tls.existingSecret }}
+            {{- if .Values.tls.bundle }}
+            - name: ZETA_TRANSPORT_TLS_BUNDLE
+              value: {{ .Values.tls.bundle | quote }}
+            {{- else if .Values.tls.existingSecret }}
             - name: ZETA_TRANSPORT_TLS_CERT_CHAIN
               value: /etc/zeta/tls/tls.crt
             - name: ZETA_TRANSPORT_TLS_PRIVATE_KEY
               value: /etc/zeta/tls/tls.key
+            {{- if .Values.tls.trustCertKey }}
+            - name: ZETA_TRANSPORT_TLS_TRUST_CERT
+              value: /etc/zeta/tls/{{ .Values.tls.trustCertKey }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
@@ -103,7 +131,7 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
-            {{- if and .Values.tls.enabled .Values.tls.existingSecret }}
+            {{- if and .Values.tls.enabled .Values.tls.existingSecret (not .Values.tls.bundle) }}
             - name: tls
               mountPath: /etc/zeta/tls
               readOnly: true
@@ -141,7 +169,7 @@ spec:
         - name: epoch
           emptyDir: {}
         {{- end }}
-        {{- if and .Values.tls.enabled .Values.tls.existingSecret }}
+        {{- if and .Values.tls.enabled .Values.tls.existingSecret (not .Values.tls.bundle) }}
         - name: tls
           secret:
             secretName: {{ .Values.tls.existingSecret }}

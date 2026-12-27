@@ -44,11 +44,7 @@ public final class ZetaAnnotationAotProcessor implements BeanRegistrationAotProc
 
   @Override
   public @Nullable BeanRegistrationAotContribution processAheadOfTime(RegisteredBean registeredBean) {
-    @Nullable
     Class<?> beanClass = registeredBean.getBeanClass();
-    if (beanClass == null) {
-      return null;
-    }
     List<Method> annotatedMethods = collectAnnotatedMethods(beanClass);
     if (annotatedMethods.isEmpty()) {
       return null;

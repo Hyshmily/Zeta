@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.transport.FrameSender;
@@ -27,7 +28,10 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
@@ -230,5 +234,51 @@ class WorkerAutoConfigurationTest {
         assertThat(context).hasNotFailed();
         assertThat(context).doesNotHaveBean("zetaWorkerEndpoint");
       });
+  }
+
+  @Test
+  void detectsDockerContainerIdsAndRejectsLifecycleRestartOrRollsBackOnFailure() {
+    assertThat(WorkerAutoConfiguration.isDockerContainerId("short")).isFalse();
+    assertThat(WorkerAutoConfiguration.isDockerContainerId("a1b2c3d4e5gz")).isFalse();
+    assertThat(WorkerAutoConfiguration.isDockerContainerId("A1B2C3D4E5F6")).isTrue();
+    assertThat(WorkerAutoConfiguration.resolveWorkerId("", Map.of("HOSTNAME", "A1B2C3D4E5F6")::get))
+      .startsWith("worker-")
+      .hasSize(15);
+
+    int[] stops = { 0 };
+    WorkerAutoConfiguration.TenantGroupLifecycle lifecycle = new WorkerAutoConfiguration.TenantGroupLifecycle(
+      10,
+      () -> {
+        throw new IllegalStateException("start boom");
+      },
+      () -> stops[0]++
+    );
+    assertThat(lifecycle.getPhase()).isEqualTo(10);
+    assertThatThrownBy(lifecycle::start).isInstanceOf(IllegalStateException.class).hasMessage("start boom");
+    assertThat(stops[0]).isEqualTo(1);
+    assertThat(lifecycle.isRunning()).isFalse();
+
+    int[] starts = { 0 };
+    WorkerAutoConfiguration.TenantGroupLifecycle ok = new WorkerAutoConfiguration.TenantGroupLifecycle(
+      10,
+      () -> starts[0]++,
+      () -> stops[0]++
+    );
+    ok.start();
+    ok.start();
+    assertThat(starts[0]).isEqualTo(1);
+    ok.stop();
+    assertThat(ok.isRunning()).isFalse();
+
+    ScheduledExecutorService closed = Executors.newSingleThreadScheduledExecutor();
+    closed.shutdownNow();
+    WorkerAutoConfiguration.WorkerScheduling scheduling = new WorkerAutoConfiguration.WorkerScheduling(
+      List.of(new WorkerAutoConfiguration.WorkerScheduling.Task(closed, () -> {}, 0L, 100L, true))
+    );
+    assertThat(scheduling.getPhase()).isEqualTo(Integer.MAX_VALUE - 2);
+    assertThatThrownBy(scheduling::start)
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("Failed to schedule worker task");
+    assertThat(scheduling.isRunning()).isFalse();
   }
 }

@@ -1005,15 +1005,15 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
       cache
         .asMap()
         .compute(key, (k, entry) -> {
-          if (entry == null || entry != snapshot) {
+          if (entry != snapshot) {
             return entry;
           }
           closed[0] = true;
-          long softTtlMs = entry.getSoftTtlMs();
-          long hardExpireAtMs = entry.getHardExpireAtMs();
+          long softTtlMs = snapshot.getSoftTtlMs();
+          long hardExpireAtMs = snapshot.getHardExpireAtMs();
           long nextSoft =
             hardExpireAtMs == Long.MAX_VALUE && softTtlMs > 0L ? ttlPolicy.softExpireAt(softTtlMs) : hardExpireAtMs;
-          return entry.withSoftExpireAt(nextSoft);
+          return snapshot.withSoftExpireAt(nextSoft);
         });
       if (closed[0]) {
         log.debug("Background soft refresh settled without a value; closed the retry window for key={}", key);

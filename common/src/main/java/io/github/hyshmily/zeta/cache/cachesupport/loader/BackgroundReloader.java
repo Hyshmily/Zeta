@@ -281,16 +281,7 @@ public final class BackgroundReloader {
    * One admitted load's breaker stamp. Exactly one terminal call — {@link #settle} or
    * {@link #abandoned} — reaches the breaker.
    */
-  private static final class Admission {
-
-    private final @Nullable CircuitBreaker breaker;
-    private final long stamp;
-
-    private Admission(@Nullable CircuitBreaker breaker, long stamp) {
-      this.breaker = breaker;
-      this.stamp = stamp;
-    }
-
+  private record Admission(@Nullable CircuitBreaker breaker, long stamp) {
     /** @return whether this load may run */
     private boolean admitted() {
       return stamp != CircuitBreaker.STAMP_REJECTED;

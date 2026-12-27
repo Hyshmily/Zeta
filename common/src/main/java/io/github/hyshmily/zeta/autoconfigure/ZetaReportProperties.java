@@ -46,7 +46,7 @@ public class ZetaReportProperties {
 
   private static final int CACHED_PROCESSORS = Runtime.getRuntime().availableProcessors();
 
-  /** Plane activation override; {@code null} follows {@link ZetaClusterProperties#isClusterDefaultActive}. */
+  /** Plane activation override; {@code null} follows {@link ZetaClusterProperties#isClusterDefaultActive(org.springframework.core.env.Environment)}. */
   private @Nullable Boolean enabled;
 
   /** Fixed interval at which the reporter flushes batched counts to the transport. */

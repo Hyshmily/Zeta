@@ -50,7 +50,7 @@ docker run -d --name zeta-worker \
 
 ### Docker Compose
 
-`worker/docker-compose.yml` 默认拉取 `ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}`，分别为两台副本设置 `hostname: worker-1` / `worker-2` 与独立 epoch 卷：
+`worker/docker-compose.yml` 默认拉取 `ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}`，分别为两台副本设置 `hostname: worker-1` / `worker-2` 与独立 epoch 卷，并默认启用容器加固（`stop_grace_period: 30s`、`read_only: true`、`tmpfs: [/tmp]`、`cap_drop: [ALL]`、`security_opt: [no-new-privileges:true]`）：
 
 ```bash
 # 单台 Worker（localhost:9090）
@@ -111,7 +111,7 @@ zeta:
 
 跨命名空间访问时使用 `dns://zeta-worker.orders.svc.cluster.local?port=stream`，并相应放宽 `NetworkPolicy` 的 `ingress.from` 选择器。Spring Cloud 应用（引入可选依赖 `org.springframework.cloud:spring-cloud-commons` 并提供 `DiscoveryClient` Bean）可将 `zeta.workers` 设为 `discovery://<serviceId>[?port-meta=zeta.grpc.port&default-port=9090]`，在 Worker 实例元数据中注册 `zeta.grpc.port: "9090"`（自动响应 `HeartbeatEvent` / `InstanceRegisteredEvent`）。接入其他注册中心（如 EndpointSlice Watch、Nacos、Consul）时，注册 `@Bean WorkerDiscovery`（实现 `resolve()`、`isDynamic()` 与可选推送 `subscribe(Runnable)`）即可自动激活集群模式，无需再配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）。
 
-与上述 PSS `restricted` 默认值一致的 Helm Chart 位于 `deploy/helm/zeta-worker/`（支持 `tenants`、`rules`、`auth.existingSecret`、`tls`、`pdb`、`networkPolicy` 与可选 Prometheus Operator `serviceMonitor`）；可直接导入的 Prometheus 告警规则与 Grafana 仪表盘位于 `deploy/observability/`（`prometheus-alerts.yaml`、`grafana-dashboard.json`）：
+与上述 PSS `restricted` 默认值一致的 Helm Chart 位于 `deploy/helm/zeta-worker/`（支持 `tenants`、支持映射或列表的 `rules`、`auth.existingSecret`、用于双活令牌轮换的 `auth.secondarySecretKey`、`tls` 下用于 mTLS CA 根证书的 `trustCertKey` 或与 PEM 文件互斥的 Spring Boot SSL Bundle `bundle`、`podAnnotations`、`nodeSelector`、`tolerations`、`terminationGracePeriodSeconds`、`preStopSleepSeconds`、`pdb`、含 `appNamespaceSelector` 的 `networkPolicy` 与可选 Prometheus Operator `serviceMonitor`）；可直接导入的 Prometheus 告警规则与 Grafana 仪表盘位于 `deploy/observability/`（`prometheus-alerts.yaml`、`grafana-dashboard.json`）。StatefulSet 模板刻意省略 `checksum/config`，以便 `WorkerConfigReloader` 直接热更新 ConfigMap 而不触发 Pod 重启：
 
 ```bash
 helm install zeta-worker deploy/helm/zeta-worker -n orders --set appName=order-service
@@ -229,6 +229,7 @@ kubectl -n orders edit configmap zeta-worker-config
 也可通过 Actuator 同步触发热更新（需暴露 `zeta` 端点）：
 
 ```bash
+# 立即触发同步热更新（多租户模式下补充 "app":"<tenant>"）
 kubectl -n orders exec zeta-worker-0 -- \
   curl -fsS -X POST -H "Content-Type: application/json" \
   -d '{"token":"<active-auth-token>"}' http://localhost:8080/actuator/zeta | jq
@@ -278,4 +279,4 @@ python3 scripts/worker_smoke.py --mode verify --http http://127.0.0.1:8080 --grp
 - **缩容与 PVC 保留**：`whenScaled: Retain` 会保留旧副本的 epoch PVC，以便重新扩容时延续单调性；仅在确认永久下线后再手动清理。
 - **堆与跟踪容量**：`zeta.worker.max-tracked-keys: 0`（默认）自动按最大堆的 30% 估算并钳制在 `[10_000, 1_000_000]`。扩容前重点观察 `zeta.worker.window.evictions{reason="capacity"}` 与 `zeta.worker.hot.capacity.rejected`。
 - **Keep-Alive 兼容性**：Worker 自动放宽 `permitKeepAlive = min(7.5s, 3/4 * keepAlive)`，App 与 Worker 无需强行对齐 `keep-alive-time` 即可避免 `GOAWAY too_many_pings`。
-- **发行包校验**：从 GitHub Releases 下载发行资产后，使用 `sha256sum -c SHA256SUMS.txt` 校验完整性。
+- **发行包校验**：发行压缩包（`zeta-worker-v2.0.0.{zip,tar.gz}`）在包含 `worker/` 与 `docs/` 的同时一并打包 `deploy/`（Helm Chart 与可观测套件）。从 GitHub Releases 下载发行资产后，使用 `sha256sum -c SHA256SUMS.txt` 校验完整性。

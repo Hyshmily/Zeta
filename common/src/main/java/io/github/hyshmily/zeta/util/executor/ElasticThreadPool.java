@@ -271,16 +271,18 @@ public class ElasticThreadPool extends ThreadPoolExecutor implements ZetaExecuto
    * {@code isRunning} turned false, immediately before {@code reject(command)}.
    */
   private static boolean isShutdownRecheckCaller() {
-    return STACK_WALKER.walk(frames ->
-      frames
-        // 0: this method, 1: remove, 2: the frame that invoked remove
-        .skip(2)
-        .findFirst()
-        .map(
-          frame ->
-            ThreadPoolExecutor.class.getName().equals(frame.getClassName()) && "execute".equals(frame.getMethodName())
-        )
-        .orElse(false)
+    return Boolean.TRUE.equals(
+      STACK_WALKER.walk(frames ->
+        frames
+          // 0: this method, 1: remove, 2: the frame that invoked remove
+          .skip(2)
+          .findFirst()
+          .map(
+            frame ->
+              ThreadPoolExecutor.class.getName().equals(frame.getClassName()) && "execute".equals(frame.getMethodName())
+          )
+          .orElse(false)
+      )
     );
   }
 

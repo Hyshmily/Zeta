@@ -49,6 +49,8 @@ final class ReactiveBridge {
   }
 
   /** Wraps a lazy stage supplier as a cold Reactor {@code Mono}. */
+  // Returns a cold Mono erased to Object so callers avoid linking reactor-core.
+  @SuppressWarnings("ReactiveStreamsUnusedPublisher")
   static Object deferMono(Supplier<? extends CompletionStage<?>> stageSupplier) {
     if (!REACTOR_PRESENT) {
       throw new IllegalStateException("Reactor Mono support requires io.projectreactor:reactor-core on the classpath");
@@ -70,7 +72,7 @@ final class ReactiveBridge {
       return type == Mono.class;
     }
 
-    private static Object defer(Supplier<? extends CompletionStage<?>> stageSupplier) {
+    private static Mono<?> defer(Supplier<? extends CompletionStage<?>> stageSupplier) {
       return Mono.defer(() -> Mono.fromCompletionStage(stageSupplier.get()));
     }
 

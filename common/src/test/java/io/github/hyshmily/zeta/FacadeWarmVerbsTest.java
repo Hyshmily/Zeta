@@ -191,7 +191,6 @@ class FacadeWarmVerbsTest {
 
   @Test
   @DisplayName("prewarmAll with BatchCacheLoader deduplicates keys and delegates one batch warm")
-  @SuppressWarnings("unchecked")
   void prewarmAllWithBatchLoaderDelegatesToWarmBatchAsync() {
     BatchCacheLoader<String> loader = keys -> Map.of(KEY, "v1", SECOND, "v2");
     Map<String, WarmOutcome> expected = Map.of(KEY, WarmOutcome.STORED, SECOND, WarmOutcome.STORED);
@@ -214,7 +213,6 @@ class FacadeWarmVerbsTest {
 
   @Test
   @DisplayName("prewarmAll with a batch loader resolves each key's pattern lifetime")
-  @SuppressWarnings("unchecked")
   void prewarmAllWithBatchLoaderResolvesPatternLifetime() {
     warmProperties.setEnabled(false);
     BatchCacheLoader<String> loader = keys -> Map.of();

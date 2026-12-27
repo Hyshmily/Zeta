@@ -302,7 +302,7 @@ public final class FileWatcher implements AutoCloseable {
   }
 
   private void checkForChanges() {
-    byte@Nullable [] current = computeFingerprint();
+    byte[] current = computeFingerprint();
     if (current == null || Arrays.equals(current, lastFingerprint)) {
       return;
     }

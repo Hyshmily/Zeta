@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
-import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
@@ -116,7 +115,6 @@ public final class ThreadLeakExtension implements BeforeEachCallback, AfterEachC
     )) {
       try {
         Class<?> executorClass = Class.forName(className);
-        @Nullable
         Object instance = executorClass.getField("INSTANCE").get(null);
         if (instance == null) {
           continue;

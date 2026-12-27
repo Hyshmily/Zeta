@@ -227,6 +227,18 @@ public class SlidingWindowDetector {
       this.lastSlice = nowSlice;
       this.singleSlot = pack(nowSlice, initialCount);
     }
+
+    synchronized long[] inflate(int ringLength, int lengthMask) {
+      long[] existing = slices;
+      if (existing != null) {
+        return existing;
+      }
+      long[] allocated = new long[ringLength];
+      long frozen = (long) SINGLE_SLOT.getAndSet(this, INFLATED);
+      allocated[tag(frozen) & lengthMask] = frozen;
+      slices = allocated;
+      return allocated;
+    }
   }
 
   /**
@@ -602,7 +614,7 @@ public class SlidingWindowDetector {
         }
         // Only the winning transition to ADMITTED carries priorAbsorbed (outcome > 0); concurrent
         // callers observing ADMITTED receive 0.
-        return admitAndRecord(delta + outcome, key, nowSlice, needSum);
+        return admitAndRecord(delta + outcome, key, nowSlice, true);
       }
       return admitAndRecord(delta, key, nowSlice, needSum);
     }
@@ -753,22 +765,7 @@ public class SlidingWindowDetector {
    */
   long[] inflate(KeyWindow window) {
     long[] slots = window.slices;
-    if (slots != null) {
-      return slots;
-    }
-
-    synchronized (window) {
-      slots = window.slices;
-      if (slots != null) {
-        return slots;
-      }
-
-      slots = new long[windowSize << 1];
-      long frozen = (long) SINGLE_SLOT.getAndSet(window, KeyWindow.INFLATED);
-      slots[tag(frozen) & lengthMask] = frozen;
-      window.slices = slots;
-      return slots;
-    }
+    return slots != null ? slots : window.inflate(windowSize << 1, lengthMask);
   }
 
   /**

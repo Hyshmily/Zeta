@@ -52,7 +52,6 @@ final class ExactWindowOracle {
   private final Set<String> touched = new HashSet<>();
   private final Set<String> hotSet = new HashSet<>();
   private final ExactRing ruleTotalRing;
-  private final WindowGeometry geometry;
   private final String rulePrefix;
   private final HotKeyRule rule;
   private final int windowShift;
@@ -60,11 +59,9 @@ final class ExactWindowOracle {
   private final long sliceMs;
 
   private long nextCleanupMonoMs;
-  private long uniqueKeysSeen;
 
   ExactWindowOracle(WindowGeometry geometry, HotKeyRule rule, String rulePrefix, long startMonoMs) {
     this.rule = rule;
-    this.geometry = geometry;
     this.rulePrefix = rulePrefix;
     this.sliceMs = geometry.sliceMs();
     this.sliceCount = geometry.alignedSlices();
@@ -74,20 +71,19 @@ final class ExactWindowOracle {
   }
 
   /** Records one raw access event into the exact sliding window. */
-  void record(String key, long count, long nowMonoMs) {
+  void record(String key, long nowMonoMs) {
     long nowSlice = Math.floorDiv(nowMonoMs, sliceMs);
     if (ruleTotalRing != null && (rulePrefix == null || key.startsWith(rulePrefix))) {
-      ruleTotalRing.add(nowSlice, count);
+      ruleTotalRing.add(nowSlice);
     }
     KeyState state = states.get(key);
     if (state == null) {
       state = new KeyState(sliceCount, rule.hasSurge() ? windowIndex(nowSlice) : 0L);
       states.put(key, state);
-      uniqueKeysSeen++;
     }
-    state.ring.add(nowSlice, count);
+    state.ring.add(nowSlice);
     if (rule.hasSurge()) {
-      state.recordSurge(windowIndex(nowSlice), count);
+      state.recordSurge(windowIndex(nowSlice));
     }
     touched.add(key);
   }
@@ -171,20 +167,6 @@ final class ExactWindowOracle {
     return Collections.unmodifiableSet(everTrueHot);
   }
 
-  /** Total distinct keys observed by the oracle, including evicted one-shot cold keys. */
-  long uniqueKeysSeen() {
-    return uniqueKeysSeen;
-  }
-
-  /** Number of distinct observed keys that never entered the true-HOT set. */
-  long nonHotUniverseCount() {
-    return Math.max(0L, uniqueKeysSeen - everTrueHot.size());
-  }
-
-  WindowGeometry geometry() {
-    return geometry;
-  }
-
   private long windowIndex(long nowSlice) {
     return windowShift >= 0 ? nowSlice >> windowShift : Math.floorDiv(nowSlice, sliceCount);
   }
@@ -213,16 +195,16 @@ final class ExactWindowOracle {
       }
     }
 
-    void add(long nowSlice, long delta) {
+    void add(long nowSlice) {
       if (nowSlice > lastSlice) {
         lastSlice = nowSlice;
       }
       int idx = (int) nowSlice & mask;
       if (tags[idx] == nowSlice) {
-        counts[idx] += delta;
+        counts[idx]++;
       } else if (tags[idx] < nowSlice) {
         tags[idx] = nowSlice;
-        counts[idx] = delta;
+        counts[idx] = 1L;
       }
     }
 
@@ -257,7 +239,7 @@ final class ExactWindowOracle {
       this.windowIdx = initialWindowIdx;
     }
 
-    void recordSurge(long newWindowIdx, long count) {
+    void recordSurge(long newWindowIdx) {
       if (newWindowIdx > windowIdx) {
         if (!initialized) {
           ewmaBaseline = currentSum;
@@ -272,9 +254,9 @@ final class ExactWindowOracle {
           ewmaBaseline *= Math.pow(SURGE_DECAY, gap);
         }
         windowIdx = newWindowIdx;
-        currentSum = count;
+        currentSum = 1.0d;
       } else if (newWindowIdx == windowIdx) {
-        currentSum += count;
+        currentSum += 1.0d;
       }
     }
 

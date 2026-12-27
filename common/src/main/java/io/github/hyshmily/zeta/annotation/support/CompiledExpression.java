@@ -647,9 +647,13 @@ public final class CompiledExpression {
           return;
         }
         referencesResult = true;
-      } else if ("this".equals(variable) && inElement) {
+        return;
+      }
+      if ("this".equals(variable) && inElement) {
         // Inside a selection or projection, #this denotes the current element rather than #root.
-      } else if ("root".equals(variable) || "this".equals(variable)) {
+        return;
+      }
+      if ("root".equals(variable) || "this".equals(variable)) {
         referencesInvocationContext = true;
         referencesRoot = true;
       } else {

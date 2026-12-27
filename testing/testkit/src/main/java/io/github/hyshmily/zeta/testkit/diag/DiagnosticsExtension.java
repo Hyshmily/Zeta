@@ -100,6 +100,9 @@ public final class DiagnosticsExtension
   }
 
   private static void emitSafely(ExtensionContext context, Throwable throwable) {
+    if (isAborted(throwable)) {
+      return;
+    }
     try {
       emitReport(context, throwable);
     } catch (RuntimeException ignored) {
@@ -107,13 +110,20 @@ public final class DiagnosticsExtension
     }
   }
 
+  private static boolean isAborted(Throwable throwable) {
+    for (Class<?> type = throwable.getClass(); type != null; type = type.getSuperclass()) {
+      if ("org.opentest4j.TestAbortedException".equals(type.getName())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static void emitReport(ExtensionContext context, Throwable throwable) {
     String className = context.getTestClass().map(Class::getName).orElse("UnknownClass");
     String simpleName = context.getTestClass().map(Class::getSimpleName).orElse("UnknownClass");
     String methodName = context.getTestMethod().map(Method::getName).orElse("unknownMethod");
-    @Nullable
     Long seed = RandomExtension.currentSeed(context);
-    @Nullable
     FlightRecorder recorder = context.getStore(NAMESPACE).get(RECORDER_KEY, FlightRecorder.class);
 
     StringBuilder report = new StringBuilder(1024);

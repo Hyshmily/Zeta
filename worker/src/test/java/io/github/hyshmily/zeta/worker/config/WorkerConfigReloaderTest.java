@@ -339,4 +339,52 @@ class WorkerConfigReloaderTest {
       appender.stop();
     }
   }
+
+  @Test
+  void resolvesYamlFallbackAndIgnoresInvalidOrEmptyLocationsAndAutomaticBadReload() throws IOException {
+    Path ymlDir = Files.createDirectory(tempDir.resolve("yml-dir"));
+    Path ymlFile = ymlDir.resolve("application.yml");
+    Files.writeString(ymlFile, "{}\n", StandardCharsets.UTF_8);
+
+    WorkerProperties props = new WorkerProperties();
+    StandardEnvironment env = envWith(
+      "spring.config.additional-location",
+      " ,file: ,file:bad\0path,file:" + tempDir.resolve("nope.yml") + ",file:" + ymlDir
+    );
+    assertThat(WorkerConfigReloader.resolveRulesPath(props, env)).isEqualTo(ymlFile.toAbsolutePath().normalize());
+
+    Path rulesFile = tempDir.resolve("auto-bad.yml");
+    writeAtomic(rulesFile, "zeta:\n  worker:\n    defaults:\n      hot-qps: 120\n      cool-qps: 12\n");
+    props.setRulesFile(rulesFile.toString());
+    RuleResolver resolver = newResolver();
+    Logger logger = (Logger) LoggerFactory.getLogger(WorkerConfigReloader.class);
+    List<String> warnings = new CopyOnWriteArrayList<>();
+    AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+      @Override
+      protected void append(ILoggingEvent event) {
+        warnings.add(event.getFormattedMessage());
+      }
+    };
+    appender.start();
+    logger.addAppender(appender);
+    try (
+      GrpcWorkerServer server = newServer(List.of());
+      WorkerConfigReloader reloader = new WorkerConfigReloader(props, env, WINDOW, resolver, server, List.of())
+    ) {
+      assertThat(reloader.getPhase()).isEqualTo(WorkerConfigReloader.PHASE);
+      assertThat(reloader.reload().reloaded()).isTrue();
+      String activeHash = resolver.hash();
+
+      reloader.start();
+      writeAtomic(rulesFile, "zeta: [unterminated\n");
+      Await.until(
+        () -> warnings.stream().anyMatch(msg -> msg.contains("keeping active rules and auth tokens")),
+        Duration.ofSeconds(10)
+      );
+      assertThat(resolver.hash()).isEqualTo(activeHash);
+    } finally {
+      logger.detachAppender(appender);
+      appender.stop();
+    }
+  }
 }

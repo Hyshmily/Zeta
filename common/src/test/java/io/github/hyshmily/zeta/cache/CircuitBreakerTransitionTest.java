@@ -45,7 +45,6 @@ import org.junit.jupiter.params.provider.MethodSource;
 @ZetaContractTest
 class CircuitBreakerTransitionTest {
 
-  @SuppressWarnings("serial")
   private ZetaCircuitBreakerProperties config;
 
   private CircuitBreaker breaker;

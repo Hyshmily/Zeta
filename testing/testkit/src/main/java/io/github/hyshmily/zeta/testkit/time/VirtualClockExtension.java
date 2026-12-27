@@ -36,6 +36,7 @@ public final class VirtualClockExtension implements BeforeEachCallback, AfterEac
   private static final Namespace NAMESPACE = Namespace.create(VirtualClockExtension.class);
 
   @Override
+  @SuppressWarnings("resource") // Closed by afterEach and JUnit 5 Store auto-close.
   public void beforeEach(ExtensionContext context) {
     managed(context).depth.incrementAndGet();
   }
@@ -54,6 +55,7 @@ public final class VirtualClockExtension implements BeforeEachCallback, AfterEac
   }
 
   @Override
+  @SuppressWarnings("resource") // Closed by afterEach and JUnit 5 Store auto-close.
   public Object resolveParameter(ParameterContext parameterContext, ExtensionContext extensionContext) {
     return managed(extensionContext).clock;
   }

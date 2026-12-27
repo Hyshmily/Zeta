@@ -175,6 +175,49 @@ class ReloadableTlsTest {
   }
 
   @Test
+  void bundleUpdateWithCorruptManagerMaterialRetainsPreviousCredentials() throws Exception {
+    DefaultSslBundleRegistry registry = new DefaultSslBundleRegistry();
+    registry.registerBundle(
+      "zeta-server",
+      pemBundle("rot-server-a1-cert.pem", "rot-server-a1-key.pem", "rot-ca-a.pem")
+    );
+    TransportProperties.Tls serverTls = new TransportProperties.Tls();
+    serverTls.setEnabled(true);
+    serverTls.setBundle("zeta-server");
+    TransportProperties.Tls clientATls = resourceTls("rot-client-a-cert.pem", "rot-client-a-key.pem", "rot-ca-a.pem");
+    BigInteger serialA1 = readSerial(resourcePath("rot-server-a1-cert.pem"));
+
+    Logger tlsLogger = (Logger) LoggerFactory.getLogger(ReloadableTls.class);
+    CapturingAppender appender = new CapturingAppender();
+    boolean previousAdditive = tlsLogger.isAdditive();
+    appender.start();
+    tlsLogger.addAppender(appender);
+    tlsLogger.setAdditive(false);
+    try (
+      ReloadableTls server = ReloadableTls.forServer(serverTls, registry);
+      ReloadableTls clientA = ReloadableTls.forClient(clientATls, null)
+    ) {
+      server.start();
+      assertThat(handshakeServerSerial(server, clientA)).isEqualTo(serialA1);
+
+      SslBundle broken = SslBundle.of(
+        new PemSslStoreBundle(
+          PemSslStoreDetails.forCertificate("not-pem").withPrivateKey("not-key"),
+          PemSslStoreDetails.forCertificates("not-ca")
+        )
+      );
+      registry.updateBundle("zeta-server", broken);
+      assertThat(appender.warnings).isNotEmpty();
+      assertThat(appender.warnings.get(0)).contains("retaining previous credentials");
+      assertThat(handshakeServerSerial(server, clientA)).isEqualTo(serialA1);
+    } finally {
+      tlsLogger.setAdditive(previousAdditive);
+      tlsLogger.detachAppender(appender);
+      appender.stop();
+    }
+  }
+
+  @Test
   void pemWatcherRotatesServerLeafAndRetainsPreviousOnCorruptFile() throws Exception {
     Path cert = dir.resolve("server-cert.pem");
     Path key = dir.resolve("server-key.pem");

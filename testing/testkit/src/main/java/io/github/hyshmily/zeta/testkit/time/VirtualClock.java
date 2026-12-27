@@ -31,32 +31,26 @@ public final class VirtualClock implements AutoCloseable {
   public static final long DEFAULT_MONO_MS = 1_000_000L;
   public static final long DEFAULT_WALL_MS = 1_760_000_000_000L;
   private static final long NANOS_PER_MILLI = 1_000_000L;
+  private static final long DEFAULT_MONO_NANOS = DEFAULT_MONO_MS * NANOS_PER_MILLI;
 
   private final AtomicBoolean closed = new AtomicBoolean();
   private final List<ClockControl> controls;
-  private final long initialMonoNanos;
-  private final long initialWallMs;
   private volatile long monoNanos;
   private volatile long wallMs;
 
   /** Creates a clock at default positive baselines bound to all {@link ClockControl} providers. */
   public VirtualClock() {
-    this(DEFAULT_WALL_MS, DEFAULT_MONO_MS, loadControls());
+    this(loadControls());
   }
 
   /** Creates a clock at default positive baselines bound to a single {@link ClockControl}. */
   public VirtualClock(ClockControl control) {
-    this(DEFAULT_WALL_MS, DEFAULT_MONO_MS, List.of(control));
+    this(List.of(control));
   }
 
-  private VirtualClock(long initialWallMs, long initialMonoMs, List<ClockControl> controls) {
-    if (initialWallMs < 1L || initialMonoMs < 1L) {
-      throw new IllegalArgumentException("Initial clock values must be positive");
-    }
-    this.initialWallMs = initialWallMs;
-    this.initialMonoNanos = initialMonoMs * NANOS_PER_MILLI;
-    this.wallMs = initialWallMs;
-    this.monoNanos = initialMonoNanos;
+  private VirtualClock(List<ClockControl> controls) {
+    this.wallMs = DEFAULT_WALL_MS;
+    this.monoNanos = DEFAULT_MONO_NANOS;
     this.controls = controls;
     applyFreeze(wallMs, monoMillis());
   }
@@ -120,8 +114,8 @@ public final class VirtualClock implements AutoCloseable {
    * provider, then re-applies the initial freeze so providers stay pinned to the restored values.
    */
   public synchronized void reset() {
-    wallMs = initialWallMs;
-    monoNanos = initialMonoNanos;
+    wallMs = DEFAULT_WALL_MS;
+    monoNanos = DEFAULT_MONO_NANOS;
     controls.forEach(ClockControl::reset);
     applyFreeze(wallMs, monoMillis());
   }

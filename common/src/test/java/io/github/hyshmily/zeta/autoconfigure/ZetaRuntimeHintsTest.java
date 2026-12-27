@@ -21,7 +21,9 @@ import io.github.hyshmily.zeta.EntryView;
 import io.github.hyshmily.zeta.annotation.ZetaAnnotationAotProcessor;
 import io.github.hyshmily.zeta.annotation.ZetaCached;
 import io.github.hyshmily.zeta.annotation.ZetaInvalidate;
+import io.github.hyshmily.zeta.annotation.ZetaInvalidates;
 import io.github.hyshmily.zeta.annotation.ZetaPut;
+import io.github.hyshmily.zeta.annotation.ZetaPuts;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
 import io.github.hyshmily.zeta.endpoint.ZetaEndpoint;
 import io.github.hyshmily.zeta.heat.TopKey;
@@ -71,6 +73,14 @@ class ZetaRuntimeHintsTest {
     @ZetaInvalidate(key = "'k:' + #id")
     @ZetaInvalidate(key = "'m:' + #id")
     public void evict(String id) {}
+
+    @ZetaPuts({ @ZetaPut(key = "'p1:' + #id"), @ZetaPut(key = "'p2:' + #id") })
+    public String writeContainer(String id) {
+      return id;
+    }
+
+    @ZetaInvalidates({ @ZetaInvalidate(key = "'i1:' + #id"), @ZetaInvalidate(key = "'i2:' + #id") })
+    public void evictContainer(String id) {}
 
     public String untouched() {
       return "no-hint";
@@ -129,7 +139,13 @@ class ZetaRuntimeHintsTest {
 
     assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "read").invoke()).accepts(hints);
     assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "write").invoke()).accepts(hints);
+    assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "writeContainer").invoke()).accepts(
+      hints
+    );
     assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "evict").invoke()).accepts(hints);
+    assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "evictContainer").invoke()).accepts(
+      hints
+    );
     assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "untouched").invoke()).rejects(hints);
   }
 

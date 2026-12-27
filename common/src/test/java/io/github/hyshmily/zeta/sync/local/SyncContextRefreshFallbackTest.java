@@ -333,6 +333,40 @@ class SyncContextRefreshFallbackTest {
     }
   }
 
+  @Test
+  void clearFallbackRunsInlineOnRejectedSweepExecutorAndAdmitSkipLeavesResident() {
+    resident("old");
+    SyncContext rejecting = context(Runnable::run, defaultReloader(), null, null);
+    SyncPolicy denyClear = new SyncPolicy() {
+      @Override
+      public Admission admit(Context context) {
+        return Admission.SKIP;
+      }
+    };
+    rejecting.apply(new Batch.Clear(List.of(new SyncEvent(null, SyncType.INVALIDATE_ALL, 10L, 0L))), denyClear);
+    assertThat(fixture.rawCache().getIfPresent(KEY)).isNotNull();
+
+    Executor throwingSweep = command -> {
+      throw new RejectedExecutionException("saturated");
+    };
+    SyncContext fallback = new SyncContext(
+      fixture.rawCache(),
+      lifecycle,
+      List.of(),
+      null,
+      throwingSweep,
+      Runnable::run,
+      defaultReloader(),
+      null,
+      null,
+      fixture.heatView(),
+      null,
+      policies
+    );
+    fallback.fallbackEvict(new SyncEvent(null, SyncType.INVALIDATE_ALL, 20L, 0L));
+    assertThat(fixture.rawCache().getIfPresent(KEY)).isNull();
+  }
+
   private void markLocalHot(String key) {
     fixture.heavyKeeper().addDirect(key, 10L);
   }

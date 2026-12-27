@@ -751,7 +751,7 @@ public final class PlanResolver {
     for (MergedAnnotation<Annotation> merged : annotations) {
       Class<? extends Annotation> type = merged.getType();
       if (type == ZetaCached.class) {
-        cached = mergeAnnotation(ZETA_CACHED, cached, (ZetaCached) merged.synthesize(), method);
+        cached = mergeAnnotation(cached, (ZetaCached) merged.synthesize(), method);
       } else if (type == ZetaPut.class) {
         if (puts == null) {
           puts = new ArrayList<>(2);
@@ -811,17 +811,12 @@ public final class PlanResolver {
   /**
    * Merges a repeated declaration of the same single-value verb annotation on one method view.
    */
-  private static <A extends Annotation> A mergeAnnotation(
-    String role,
-    @Nullable A current,
-    A candidate,
-    Method method
-  ) {
+  private static <A extends Annotation> A mergeAnnotation(@Nullable A current, A candidate, Method method) {
     if (current == null || current.equals(candidate)) {
       return candidate;
     }
     throw new IllegalStateException(
-      "conflicting " + role + " declarations on " + method + ": " + current + " vs " + candidate
+      "conflicting " + ZETA_CACHED + " declarations on " + method + ": " + current + " vs " + candidate
     );
   }
 
@@ -1236,11 +1231,6 @@ public final class PlanResolver {
    * {@code getParameterTypes()} clone and a varargs check per call. {@code mayNeedAdapt} is {@code
    * false} only when the signature can neither be varargs nor declare an array parameter; an
    * argument array of the right length is then already the packed shape and is invoked as-is.
-   *
-   * @param method          the accessible method to invoke
-   * @param parameterTypes  the declared parameter types
-   * @param varArgs         whether the method is varargs
-   * @param mayNeedAdapt    whether packing can change the argument array
    */
   static final class InvocableMethod {
 
@@ -1282,7 +1272,7 @@ public final class PlanResolver {
     }
 
     /**
-     * Packs an argument array into the shape {@link Method#invoke} requires.
+     * Packs an argument array into the shape {@link Method#invoke(Object, Object...)} requires.
      *
      * @param args the reported invocation arguments
      * @return {@code args} itself when already packed, otherwise a packed copy
@@ -1449,16 +1439,16 @@ public final class PlanResolver {
      * synchronous write verbs ({@code @ZetaPut}), and returns whether the resolved return type is
      * {@link Optional}.
      */
-    private boolean requireValueReturn(String annotation) {
+    private boolean requireValueReturn() {
       Class<?> returnType = resolvedReturnType(beanClass, specific);
       if (returnType == void.class || returnType == Void.class) {
         throw new IllegalStateException(
-          annotation + " needs a value to cache, but " + specific + " returns " + returnType
+          ZETA_PUT + " needs a value to cache, but " + specific + " returns " + returnType
         );
       }
       if (isAsynchronousOrStreaming(returnType)) {
         throw new IllegalStateException(
-          annotation +
+          ZETA_PUT +
             " on " +
             specific +
             " returns " +
@@ -1489,11 +1479,6 @@ public final class PlanResolver {
       for (Class<?> current = type; current != null; current = current.getSuperclass()) {
         if (isPublisherType(current)) {
           return true;
-        }
-        for (Class<?> ifc : current.getInterfaces()) {
-          if (isPublisherType(ifc)) {
-            return true;
-          }
         }
       }
       return false;
@@ -1720,7 +1705,7 @@ public final class PlanResolver {
           notInvertible
         );
       }
-      String expected = pattern.isPrefix() ? pattern.literal() + String.valueOf(probeArgs[0]) : pattern.literal();
+      String expected = pattern.isPrefix() ? pattern.literal() + probeArgs[0] : pattern.literal();
       if (
         !expected.equals(probeKey) ||
         (pattern.isPrefix() &&
@@ -1763,7 +1748,7 @@ public final class PlanResolver {
      * {@code ZetaKeyPolicyConfigurer}.
      */
     private CachePlan.Write writePlan(List<ZetaPut> writes, List<ZetaInvalidate> invalidates) {
-      boolean optional = requireValueReturn(ZETA_PUT);
+      boolean optional = requireValueReturn();
       List<CachePlan.Write.Store> stores = new ArrayList<>(writes.size());
       for (ZetaPut write : writes) {
         stores.add(writeStore(write));
@@ -1847,7 +1832,7 @@ public final class PlanResolver {
       CompiledExpression condition = compiled(invalidate.condition(), "condition", resultAllowed, true);
       if (hasPrefix) {
         return CachePlan.Invalidate.Operation.prefix(
-          key(invalidate.clearPrefix(), "cache prefix", resultAllowed),
+          key(invalidate.clearPrefix(), "cache prefix", resultAllowed, null),
           policy,
           condition,
           beforeInvocation
@@ -1897,10 +1882,6 @@ public final class PlanResolver {
         );
       }
       return resolved;
-    }
-
-    private CachePlan.Key key(String raw, String role, boolean resultAllowed) {
-      return key(raw, role, resultAllowed, null);
     }
 
     private CachePlan.Key key(String raw, String role, boolean resultAllowed, @Nullable String keyPrefix) {

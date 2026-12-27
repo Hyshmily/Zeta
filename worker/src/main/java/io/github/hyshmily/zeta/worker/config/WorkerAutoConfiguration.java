@@ -147,41 +147,34 @@ public class WorkerAutoConfiguration {
   /** Starts and stops every tenant's {@code DecisionDispatcher} in phase {@code MAX_VALUE - 20}. */
   @Bean
   public SmartLifecycle tenantDispatchersLifecycle(TenantRuntimes runtimes) {
-    return new TenantGroupLifecycle(
-      Integer.MAX_VALUE - 20,
-      () -> {
-        for (TenantRuntime runtime : runtimes.all()) {
-          runtime.dispatcher().start();
-        }
-      },
-      () -> {
-        for (TenantRuntime runtime : runtimes.all()) {
-          try {
-            runtime.dispatcher().stop();
-          } catch (RuntimeException e) {
-            log.warn("Failed stopping dispatcher for tenant '{}'", runtime.appName(), e);
-          }
-        }
-      }
-    );
+    return tenantGroupLifecycle(Integer.MAX_VALUE - 20, "dispatcher", runtimes, TenantRuntime::dispatcher);
   }
 
   /** Starts and stops every tenant's {@link WorkerConfigReloader} in phase {@link WorkerConfigReloader#PHASE}. */
   @Bean
   public SmartLifecycle tenantReloadersLifecycle(TenantRuntimes runtimes) {
+    return tenantGroupLifecycle(WorkerConfigReloader.PHASE, "reloader", runtimes, TenantRuntime::reloader);
+  }
+
+  private static SmartLifecycle tenantGroupLifecycle(
+    int phase,
+    String component,
+    TenantRuntimes runtimes,
+    Function<TenantRuntime, SmartLifecycle> accessor
+  ) {
     return new TenantGroupLifecycle(
-      WorkerConfigReloader.PHASE,
+      phase,
       () -> {
         for (TenantRuntime runtime : runtimes.all()) {
-          runtime.reloader().start();
+          accessor.apply(runtime).start();
         }
       },
       () -> {
         for (TenantRuntime runtime : runtimes.all()) {
           try {
-            runtime.reloader().stop();
+            accessor.apply(runtime).stop();
           } catch (RuntimeException e) {
-            log.warn("Failed stopping reloader for tenant '{}'", runtime.appName(), e);
+            log.warn("Failed stopping {} for tenant '{}'", component, runtime.appName(), e);
           }
         }
       }

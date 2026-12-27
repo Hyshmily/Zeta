@@ -138,11 +138,11 @@ class WaveCounterRecyclingAndDrainTest {
     counter.decayCounts(new WaveCounter.PromotionPass());
     assertThat(counter.countActive()).isZero();
 
-    long word = (3L << 0) | (1L << 2) | (2L << 4) | (1L << 8) | (2L << 10);
+    long word = 3L | (1L << 2) | (2L << 4) | (1L << 8) | (2L << 10);
     counter.beacon[0] = word;
     int active = counter.decayCounts(new WaveCounter.PromotionPass());
     assertThat(active).isEqualTo(2);
-    assertThat(counter.beacon[0]).isEqualTo((1L << 0) | (1L << 4) | (1L << 10));
+    assertThat(counter.beacon[0]).isEqualTo(1L | (1L << 4) | (1L << 10));
   }
 
   @Test

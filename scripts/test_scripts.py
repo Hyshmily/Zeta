@@ -15,7 +15,7 @@ import threading
 import time
 import unittest
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
@@ -136,6 +136,41 @@ class HarnessTest(TempRootTest):
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(harness.shutil, "which", return_value=None):
             with self.assertRaises(FileNotFoundError):
                 harness.resolve_java()
+
+    def test_emit_report_writes_stdout_or_file_and_appends_step_summary(self) -> None:
+        summary_file = self.root / "summary.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                harness.emit_report("# Report 1\n", None, "demo report")
+            self.assertEqual(out.getvalue(), "# Report 1\n")
+
+            target = self.root / "nested" / "report.md"
+            file_out = io.StringIO()
+            with redirect_stdout(file_out):
+                harness.emit_report("# Report 2\n", target, "demo report")
+            self.assertEqual(target.read_text(encoding="utf-8"), "# Report 2\n")
+            self.assertIn("Wrote demo report to", file_out.getvalue())
+
+        self.assertEqual(summary_file.read_text(encoding="utf-8"), "# Report 1\n# Report 2\n")
+
+    def test_append_step_summary_warns_on_os_error(self) -> None:
+        directory = self.root / "is-a-dir"
+        directory.mkdir()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(directory)}), redirect_stderr(err):
+            harness.append_step_summary("# Ignored\n")
+        self.assertIn("WARN: failed writing GITHUB_STEP_SUMMARY", err.getvalue())
+
+    def test_read_java_version_uses_custom_runner(self) -> None:
+        seen: list[tuple[str, list[str], float]] = []
+
+        def fake_runner(java: str, args: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            seen.append((java, args, timeout_s))
+            return subprocess.CompletedProcess([java, *args], 0, stdout="", stderr='openjdk version "21.0.8"\n')
+
+        self.assertEqual(harness.read_java_version("my-java", 15.0, runner=fake_runner), 'openjdk version "21.0.8"')
+        self.assertEqual(seen, [("my-java", ["-version"], 15.0)])
 
 
 class VerifyReleaseTest(TempRootTest):
@@ -268,6 +303,37 @@ class VerifyReleaseTest(TempRootTest):
         self.assertEqual(len(errors), 1)
         self.assertTrue(errors[0].startswith("Cannot read root pom.xml"))
 
+    def test_flattened_pom_rejects_unreadable_xml_and_empty_profiles_tag(self) -> None:
+        (self.root / "common" / "target" / ".flattened-pom.xml").write_text("<project", encoding="utf-8")
+        write_flattened_pom(self.root, "transport-grpc", "zeta-transport-grpc", body_extra="  <profiles/>\n")
+        errors, _ = self.verify()
+        self.assertTrue(any("Unreadable flattened POM common/target/.flattened-pom.xml" in err for err in errors))
+        self.assertIn("<profiles> leaked into transport-grpc/target/.flattened-pom.xml", errors)
+
+    def test_published_jars_reports_unreadable_module_pom(self) -> None:
+        (self.root / "common" / "pom.xml").unlink()
+        errors, _ = self.verify()
+        self.assertTrue(any("Cannot read artifactId for common:" in err for err in errors))
+
+    def test_main_returns_exit_code_for_verify_result(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(verify_release, "verify", return_value=[]),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(verify_release.main(), 0)
+        self.assertIn("PASS:", out.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(verify_release, "verify", return_value=["boom"]),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(verify_release.main(), 1)
+        self.assertIn("FAIL: boom", err.getvalue())
+
 
 def write_surefire_report(directory: pathlib.Path, name: str, tests: int, failures=0, errors=0, skipped=0) -> None:
     directory.mkdir(parents=True, exist_ok=True)
@@ -398,6 +464,13 @@ class CiSummaryTest(TempRootTest):
                 ):
                     self.assertEqual(ci_summary.main(["--enforce-aggregate"]), code)
                 self.assertIn(message, out.getvalue())
+
+    def test_parse_int_handles_invalid_and_collect_aggregate_ignores_empty_report(self) -> None:
+        self.assertEqual(ci_summary.parse_int("not-a-number"), 0)
+        self.assertEqual(ci_summary.parse_int(None), 0)
+        aggregate_dir = self.root / "testing" / "coverage-report" / "target" / "site" / "jacoco-aggregate"
+        write_jacoco_report(aggregate_dir, line=(0, 0), branch=(0, 0))
+        self.assertIsNone(ci_summary.collect_aggregate(self.root))
 
 
 class _HealthHandler(http.server.BaseHTTPRequestHandler):
@@ -570,7 +643,7 @@ class WorkerSmokeTest(TempRootTest):
         self.assertIn("COPY failed: no jar", str(ctx.exception))
 
     def test_docker_mode_rejects_sigkill_exit_code_and_dumps_logs(self) -> None:
-        def fake_docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        def fake_docker(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
             stdout = {"inspect": "exited 137\n", "logs": "worker log line\n", "exec": "zeta\n"}.get(args[0], "")
             return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
 
@@ -589,7 +662,7 @@ class WorkerSmokeTest(TempRootTest):
         self.assertEqual(commands[-2:], ["rm", "rmi"])
 
     def test_docker_mode_fails_fast_when_container_crashes_during_startup(self) -> None:
-        def fake_docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        def fake_docker(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
             stdout = {"inspect": "exited 1\n", "logs": "crashed during startup\n"}.get(args[0], "")
             return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
 
@@ -629,6 +702,40 @@ class WorkerSmokeTest(TempRootTest):
         self.assertIn("zeta_worker", str(ctx.exception))
         with self.assertRaises(ValueError):
             worker_smoke.run_verify_mode("ftp://127.0.0.1:8080", "127.0.0.1:9090", 1.0)
+        with self.assertRaises(ValueError):
+            worker_smoke.run_verify_mode("http://127.0.0.1:8080", "bad-grpc-addr", 1.0)
+
+    def test_wait_for_up_rejects_non_json_body_and_shutdown_rejects_non_200(self) -> None:
+        _, bad_json_port = self.serve([(200, "not-json")])
+        with self.assertRaises(TimeoutError):
+            worker_smoke.wait_for_up(bad_json_port, worker_smoke.LIVENESS, deadline(0.35))
+
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = mock.Mock(status=204)
+        opener = mock.Mock()
+        opener.open.return_value = resp
+        with (
+            mock.patch.object(worker_smoke.os, "name", "nt"),
+            mock.patch.object(worker_smoke, "_http_opener", return_value=opener),
+        ):
+            with self.assertRaises(AssertionError) as ctx:
+                worker_smoke.request_graceful_stop(mock.Mock(), 8080)
+        self.assertIn("returned HTTP 204", str(ctx.exception))
+
+    def test_docker_mode_rejects_unexpected_container_user(self) -> None:
+        def fake_docker(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            stdout = {"inspect": "running 0\n", "logs": "ok\n", "exec": "root\n"}.get(args[0], "")
+            return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
+
+        with (
+            mock.patch.object(worker_smoke, "docker", side_effect=fake_docker),
+            mock.patch.object(worker_smoke, "wait_for_startup"),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(AssertionError) as ctx:
+                worker_smoke.run_docker_mode(self.root, "img:test", 5.0, 15.0, remove_image=False)
+        self.assertIn("Expected container user 'zeta'", str(ctx.exception))
 
 
 class RunJolAuditTest(TempRootTest):
@@ -642,7 +749,7 @@ class RunJolAuditTest(TempRootTest):
         self.jar.write_bytes(b"jar")
         self.output = self.root / "nested" / "jol.md"
 
-    def run_main(self, fake_run, *extra: str) -> tuple[int, str]:
+    def run_main(self, fake_run: Callable[..., subprocess.CompletedProcess[str]], *extra: str) -> tuple[int, str]:
         err = io.StringIO()
         with (
             mock.patch.object(run_jol_audit, "read_java_version", return_value='openjdk version "21.0.2"'),
@@ -682,7 +789,7 @@ class RunJolAuditTest(TempRootTest):
         self.assertEqual((self.root / "step-summary.md").read_text(encoding="utf-8"), report)
 
     def test_main_propagates_mode_failure_and_timeout(self) -> None:
-        def failing(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        def failing(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if cmd[4] == "-XX:-UseCompressedOops":
                 return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="boom")
             return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
@@ -722,6 +829,12 @@ class RunJolAuditTest(TempRootTest):
         self.assertEqual(code, 1)
         self.assertIn("benchmark JAR not found", err.getvalue())
 
+    def test_read_java_version_honors_patched_run_java(self) -> None:
+        fake = mock.Mock(return_value=subprocess.CompletedProcess(["java", "-version"], 0, stdout="", stderr="jdk 21\n"))
+        with mock.patch.object(run_jol_audit, "run_java", fake):
+            self.assertEqual(run_jol_audit.read_java_version("java", timeout_s=5.0), "jdk 21")
+        fake.assert_called_once_with("java", ["-version"], 5.0)
+
 
 class RunAccuracyAuditTest(TempRootTest):
     def setUp(self) -> None:
@@ -733,10 +846,23 @@ class RunAccuracyAuditTest(TempRootTest):
         self.jar.write_bytes(b"jar")
         self.output = self.root / "nested" / "accuracy.md"
 
-    def test_parse_args_and_build_command_include_seed_and_scenarios(self) -> None:
+    def test_parse_args_and_build_command_include_seed_and_scenarios_without_jol_flag(self) -> None:
         parsed = run_accuracy_audit.parse_args(
-            ["--jar", str(self.jar), "--seed", "42", "--scenarios", "zipf-0.8,cold-key-flood", "--timeout", "90"]
+            [
+                "--jar",
+                str(self.jar),
+                "--output",
+                str(self.output),
+                "--seed",
+                "42",
+                "--scenarios",
+                "zipf-0.8,cold-key-flood",
+                "--timeout",
+                "90",
+            ]
         )
+        self.assertEqual(parsed.jar, self.jar)
+        self.assertEqual(parsed.output, self.output)
         self.assertEqual(parsed.seed, 42)
         self.assertEqual(parsed.scenarios, "zipf-0.8,cold-key-flood")
         self.assertEqual(parsed.timeout, 90.0)
@@ -746,7 +872,6 @@ class RunAccuracyAuditTest(TempRootTest):
             [
                 "-cp",
                 str(self.jar),
-                "-Djol.magicFieldOffset=true",
                 run_accuracy_audit.MAIN_CLASS,
                 "--seed",
                 "42",
@@ -754,10 +879,9 @@ class RunAccuracyAuditTest(TempRootTest):
                 "zipf-0.8,cold-key-flood",
             ],
         )
-        self.assertEqual(
-            run_accuracy_audit.build_command(self.jar),
-            ["-cp", str(self.jar), "-Djol.magicFieldOffset=true", run_accuracy_audit.MAIN_CLASS],
-        )
+        self.assertFalse(any("jol.magicFieldOffset" in arg for arg in cmd))
+        self.assertEqual(run_accuracy_audit.build_command(self.jar, seed=0), ["-cp", str(self.jar), run_accuracy_audit.MAIN_CLASS, "--seed", "0"])
+        self.assertEqual(run_accuracy_audit.build_command(self.jar), ["-cp", str(self.jar), run_accuracy_audit.MAIN_CLASS])
 
     def test_main_writes_markdown_report_and_step_summary(self) -> None:
         seen_cmd: list[str] = []
@@ -791,6 +915,7 @@ class RunAccuracyAuditTest(TempRootTest):
         self.assertIn("--seed", seen_cmd)
         self.assertIn("7", seen_cmd)
         self.assertIn("zipf-0.8", seen_cmd)
+        self.assertFalse(any("jol.magicFieldOffset" in arg for arg in seen_cmd))
         report = self.output.read_text(encoding="utf-8")
         for fragment in (
             "# Zeta Detection Accuracy Audit",
@@ -802,17 +927,37 @@ class RunAccuracyAuditTest(TempRootTest):
             self.assertIn(fragment, report)
         self.assertEqual((self.root / "step-summary.md").read_text(encoding="utf-8"), report)
 
-    def test_main_returns_1_on_missing_jar_failure_and_timeout(self) -> None:
+    def test_main_omits_stderr_section_and_writes_stdout_when_no_output(self) -> None:
+        out = io.StringIO()
+        proc = subprocess.CompletedProcess(["java"], 0, stdout="### Clean Results\n", stderr="")
+        with (
+            mock.patch.object(run_accuracy_audit, "read_java_version", return_value='openjdk version "21.0.2"'),
+            mock.patch.object(run_accuracy_audit.subprocess, "run", return_value=proc),
+            mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
+            redirect_stdout(out),
+        ):
+            code = run_accuracy_audit.main(["--jar", str(self.jar)])
+        self.assertEqual(code, 0)
+        self.assertIn("### Clean Results", out.getvalue())
+        self.assertNotIn("### stderr", out.getvalue())
+
+    def test_read_java_version_honors_patched_run_java(self) -> None:
+        fake = mock.Mock(return_value=subprocess.CompletedProcess(["java", "-version"], 0, stdout="", stderr="jdk 21\n"))
+        with mock.patch.object(run_accuracy_audit, "run_java", fake):
+            self.assertEqual(run_accuracy_audit.read_java_version("java", timeout_s=5.0), "jdk 21")
+        fake.assert_called_once_with("java", ["-version"], 5.0)
+
+    def test_main_returns_1_on_missing_jar_failure_timeout_and_java_error(self) -> None:
         err = io.StringIO()
         with redirect_stderr(err):
             self.assertEqual(run_accuracy_audit.main(["--jar", str(self.root / "missing.jar")]), 1)
         self.assertIn("benchmark JAR not found", err.getvalue())
 
-        failing = subprocess.CompletedProcess(["java"], 3, stdout="", stderr="accuracy boom")
+        failing = subprocess.CompletedProcess(["java"], 3, stdout="partial", stderr="accuracy boom")
         timeout = subprocess.TimeoutExpired(cmd=["java"], timeout=5.0)
         for effect, extra, expected in (
-            (failing, (), "exit 3"),
-            (timeout, ("--timeout", "5"), "timed out after 5s"),
+            (failing, (), ("exit 3", "accuracy boom", "partial")),
+            (timeout, ("--timeout", "5"), ("timed out after 5s",)),
         ):
             with self.subTest(expected=expected):
                 err = io.StringIO()
@@ -824,7 +969,16 @@ class RunAccuracyAuditTest(TempRootTest):
                     code = run_accuracy_audit.main(["--jar", str(self.jar), "--output", str(self.output), *extra])
                 self.assertEqual(code, 1)
                 self.assertFalse(self.output.exists())
-                self.assertIn(expected, err.getvalue())
+                for fragment in expected:
+                    self.assertIn(fragment, err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(harness, "resolve_java", side_effect=FileNotFoundError("no java")),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(run_accuracy_audit.main(["--jar", str(self.jar)]), 1)
+        self.assertIn("no java", err.getvalue())
 
 
 if __name__ == "__main__":

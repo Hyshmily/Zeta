@@ -256,13 +256,16 @@ public final class ObjectLayoutAudit {
     requireFields(layout, pad0, RESERVOIR_PAD0_FIELDS, failures);
     requireFields(layout, tablePad, RESERVOIR_TABLE_PAD_FIELDS, failures);
 
-    long headerEnd = layout.headerSize();
-    long tableMin = minOffset(layout, table, RESERVOIR_TABLE_FIELDS);
-    long tableEnd = maxEndOffset(layout, table, RESERVOIR_TABLE_FIELDS);
-    long cycleMin = minOffset(layout, cycle, RESERVOIR_CYCLE_FIELDS);
-
-    requireSeparation("Reservoir header -> ReservoirTable", headerEnd, tableMin, failures);
-    requireSeparation("ReservoirTable -> ReservoirCycle", tableEnd, cycleMin, failures);
+    checkPaddedBand(
+      layout,
+      "Reservoir header -> ReservoirTable",
+      table,
+      RESERVOIR_TABLE_FIELDS,
+      "ReservoirTable -> ReservoirCycle",
+      cycle,
+      RESERVOIR_CYCLE_FIELDS,
+      failures
+    );
 
     FieldLayout map = findField(layout, table, "map");
     FieldLayout state = findField(layout, cycle, "state");
@@ -288,13 +291,34 @@ public final class ObjectLayoutAudit {
     requireFields(layout, pad0, CEILS_PAD0_FIELDS, failures);
     requireFields(layout, pad1, CEILS_PAD1_FIELDS, failures);
 
-    long headerEnd = layout.headerSize();
-    long writerMin = minOffset(layout, writer, CEILS_WRITER_FIELDS);
-    long writerEnd = maxEndOffset(layout, writer, CEILS_WRITER_FIELDS);
-    long delivererMin = minOffset(layout, ceils, CEILS_DELIVERER_FIELDS);
+    checkPaddedBand(
+      layout,
+      "Ceils header -> CeilsWriterFields",
+      writer,
+      CEILS_WRITER_FIELDS,
+      "CeilsWriterFields -> Ceils deliverer fields",
+      ceils,
+      CEILS_DELIVERER_FIELDS,
+      failures
+    );
+  }
 
-    requireSeparation("Ceils header -> CeilsWriterFields", headerEnd, writerMin, failures);
-    requireSeparation("CeilsWriterFields -> Ceils deliverer fields", writerEnd, delivererMin, failures);
+  private static void checkPaddedBand(
+    ClassLayout layout,
+    String headerCheck,
+    Class<?> middleOwner,
+    Set<String> middleFields,
+    String tailCheck,
+    Class<?> tailOwner,
+    Set<String> tailFields,
+    List<String> failures
+  ) {
+    long middleMin = minOffset(layout, middleOwner, middleFields);
+    long middleEnd = maxEndOffset(layout, middleOwner, middleFields);
+    long tailMin = minOffset(layout, tailOwner, tailFields);
+
+    requireSeparation(headerCheck, layout.headerSize(), middleMin, failures);
+    requireSeparation(tailCheck, middleEnd, tailMin, failures);
   }
 
   private static void requireFields(ClassLayout layout, Class<?> owner, List<String> expected, List<String> failures) {

@@ -265,6 +265,63 @@ class GrpcTransportDirectTest {
     }
   }
 
+  @Test
+  void rejectedReconnectResetsFlagAndOpenAfterCloseIsNoOp() {
+    FakeManagedChannel channel = new FakeManagedChannel();
+    ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
+    scheduler.rejectAll(true);
+    try (GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME)) {
+      channel.latestDownlink().closeFromServer(Status.UNAVAILABLE);
+      assertThat(transport.isConnected()).isFalse();
+      assertThat(scheduler.pendingCount()).isZero();
+
+      // Flag was reset after rejection, so a subsequent live generation can schedule reconnect cleanly.
+      scheduler.rejectAll(false);
+      transport.open();
+      channel.latestDownlink().closeFromServer(Status.UNAVAILABLE);
+      assertThat(scheduler.pendingCount()).isEqualTo(1);
+
+      transport.close();
+      int uplinksAfterClose = channel.uplinks().size();
+      transport.open();
+      assertThat(channel.uplinks()).hasSize(uplinksAfterClose);
+      assertThat(transport.awaitClose(System.nanoTime() - 1L)).isFalse();
+      transport.forceClose();
+    }
+  }
+
+  @Test
+  void downlinkListenerRuntimeExceptionDoesNotDropSubsequentFrames() {
+    FakeManagedChannel channel = new FakeManagedChannel();
+    ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
+    AtomicInteger calls = new AtomicInteger();
+    Logger logger = (Logger) LoggerFactory.getLogger(GrpcTransport.class);
+    ThreadWarnAppender appender = new ThreadWarnAppender(Thread.currentThread().getId());
+    appender.start();
+    logger.addAppender(appender);
+    try (
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {
+          if (calls.incrementAndGet() == 1) {
+            throw new IllegalStateException("listener boom");
+          }
+        },
+        scheduler,
+        MAX_FRAME
+      )
+    ) {
+      channel.latestDownlink().deliver(frame(WireFrame.TAG_DECISION, 4));
+      channel.latestDownlink().deliver(frame(WireFrame.TAG_DECISION, 5));
+      assertThat(calls.get()).isEqualTo(2);
+      assertThat(appender.warnings).hasSize(1);
+      assertThat(appender.warnings.get(0).getFormattedMessage()).contains("Downlink listener failed");
+    } finally {
+      logger.detachAppender(appender);
+      appender.stop();
+    }
+  }
+
   private static TransportTuning tuning(int maxInbound) {
     return new TransportTuning(maxInbound, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
   }

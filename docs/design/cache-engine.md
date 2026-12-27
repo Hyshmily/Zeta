@@ -790,7 +790,11 @@ first `put`, `invalidate`, `clear` or caller-runs load on such an application th
 `NoClassDefFoundError` — the library failed at exactly the call it exists to serve. The probe is a
 `Class.forName(name, false, ownLoader)` inside a `catch (ClassNotFoundException | LinkageError)`: a
 partially resolvable spring-tx (a broken jar, a shaded copy without its dependencies) must degrade
-like an absent one instead of failing the first cache write. Owner: `TransactionSupport`,
+like an absent one instead of failing the first cache write. `SpringTxBridge` keeps
+`ConcurrentHashMap<Thread, Object>` (guarded by the `activeCallbacks` volatile counter so the
+common non-callback path skips the map entirely without allocating a `ThreadLocalMap` entry) and
+isolates every `org.springframework.transaction.*` reference inside the bridge class to preserve
+optional `spring-tx` linkage. Owner: `TransactionSupport`,
 `TransactionSupport.SpringTxBridge`.
 
 **A synchronization is not a transaction.** `isSynchronizationActive()` alone is also true for the

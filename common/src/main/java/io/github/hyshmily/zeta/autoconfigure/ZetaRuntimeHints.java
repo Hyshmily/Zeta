@@ -24,6 +24,7 @@ import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
+import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.springframework.aot.hint.MemberCategory;
 import org.springframework.aot.hint.RuntimeHints;
@@ -66,7 +67,7 @@ public final class ZetaRuntimeHints implements RuntimeHintsRegistrar {
   };
 
   @Override
-  public void registerHints(RuntimeHints hints, @Nullable ClassLoader classLoader) {
+  public void registerHints(@NonNull RuntimeHints hints, @Nullable ClassLoader classLoader) {
     for (Class<?> type : REFLECTION_TYPES) {
       hints.reflection().registerType(type, REFLECTION_CATEGORIES);
     }

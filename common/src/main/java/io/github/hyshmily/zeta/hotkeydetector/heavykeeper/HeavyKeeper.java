@@ -705,7 +705,7 @@ public class HeavyKeeper implements TopK {
     int blockSize = 1 << stripeShift;
     for (int stripe = 0; stripe < lockStripes.length; stripe++) {
       int start = stripe << stripeShift;
-      int end = (int) Math.min((long) totalSlots, (long) start + blockSize);
+      int end = (int) Math.min(totalSlots, (long) start + blockSize);
       synchronized (lockStripes[stripe]) {
         for (int slot = start; slot < end; slot++) {
           int base = slot * slotStride;

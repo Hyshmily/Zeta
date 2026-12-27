@@ -291,8 +291,7 @@ public final class ManualScheduledExecutor extends AbstractExecutorService imple
       if (shutdown || task.cancelled) {
         return;
       }
-      long nextDue = task.fixedRate ? task.dueNanos + task.periodNanos : nowNanos + task.periodNanos;
-      task.dueNanos = nextDue;
+      task.dueNanos = task.fixedRate ? task.dueNanos + task.periodNanos : nowNanos + task.periodNanos;
       task.order = seq.getAndIncrement();
       queue.add(task);
     }

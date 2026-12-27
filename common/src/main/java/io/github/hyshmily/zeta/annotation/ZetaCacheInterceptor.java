@@ -232,16 +232,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   }
 
   /**
-   * Returns the invocation arguments, substituting the shared empty array when the invocation
-   * reports none.
-   */
-  private static @Nullable Object[] arguments(MethodInvocation invocation) {
-    @Nullable
-    Object[] args = invocation.getArguments();
-    return args != null ? args : ParameterBindings.EMPTY_ARGS;
-  }
-
-  /**
    * Slow-path resolution for proxies or uncached receivers: unwraps nested proxies to the deepest
    * target that still exposes the method's declaring view, determines the authoritative target
    * class, and falls back to the proxy's business interface views when the target only implements a
@@ -305,7 +295,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     Class<?> targetClass
   ) throws Throwable {
     @Nullable
-    Object[] args = arguments(invocation);
+    Object[] args = invocation.getArguments();
     if (plan instanceof CachePlan.Read read) {
       if (consumeBypass(plan, invocation)) {
         // One-shot: a recursive call to the same cached method from the body is a real business
@@ -494,11 +484,10 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     List<CachePlan.Write.Store> stores = plan.stores();
     int storeCount = stores.size();
     boolean singleAdmitted = false;
-    @Nullable
     String singleKey = null;
-    boolean@Nullable [] admitted = null;
+    boolean[] admitted = null;
     @Nullable
-    String@Nullable [] keys = null;
+    String[] keys = null;
     if (storeCount == 1) {
       CachePlan.Write.Store store = stores.get(0);
       if (store.condition().evalAdmission(args, pre)) {
@@ -524,7 +513,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
 
     List<CachePlan.Invalidate.Operation> removals = plan.invalidations();
     @Nullable
-    Object@Nullable [] resolvedRemovals = plan.hasPrePhaseInvalidations()
+    Object[] resolvedRemovals = plan.hasPrePhaseInvalidations()
       ? resolveBeforeBody(args, plan.specific(), pre, removals)
       : null;
     applyBeforeBody(removals, resolvedRemovals);
@@ -546,7 +535,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
           try {
             store(stores.get(0), singleKey, value, postArgs, post);
           } catch (RuntimeException e) {
-            failure = recordFailure(failure, e);
+            failure = e;
           }
         }
       } else {
@@ -634,9 +623,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     List<CachePlan.Invalidate.Operation> operations = plan.operations();
     ZetaEvaluationContext pre = preContext(plan, target, targetClass, args);
     @Nullable
-    Object@Nullable [] beforeBody = plan.hasPrePhase()
-      ? resolveBeforeBody(args, plan.specific(), pre, operations)
-      : null;
+    Object[] beforeBody = plan.hasPrePhase() ? resolveBeforeBody(args, plan.specific(), pre, operations) : null;
     applyBeforeBody(operations, beforeBody);
 
     @Nullable
@@ -998,26 +985,27 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
   }
 
   /**
-   * {@link CacheLoader} bridging one annotated read invocation to the {@link Zeta} engine.
+   * Shared state and execution helpers for synchronous and asynchronous annotated read loaders.
    *
    * <p>The one-shot {@link MethodInvocation} chain may only be claimed once by the foreground
-   * invocation thread during {@link #load} and is cleared in {@link #release()} before returning.
-   * Background refreshes through {@link #reload} always invoke the target reflectively.
+   * invocation thread and is cleared in {@link #release()} before returning. Background refreshes
+   * always invoke the target reflectively.
    */
-  private final class ReadLoader implements CacheLoader<Object> {
+  private abstract class ReadInvocation {
 
-    private final CachePlan.Read plan;
-    private final Class<?> targetClass;
-    private final @Nullable Object target;
-    private @Nullable Object[] args;
+    final CachePlan.Read plan;
+    final Class<?> targetClass;
+    final @Nullable Object target;
+
+    @Nullable
+    Object[] args;
+
     private @Nullable MethodInvocation chain;
-    private volatile @Nullable Thread invocationThread;
+    volatile @Nullable Thread invocationThread;
     private @Nullable ZetaEvaluationContext foregroundContext;
-    private @Nullable RuntimeException foregroundUnlessFailure;
     private volatile PlanResolver.@Nullable InvocableMethod invocable;
 
-    /** Creates a loader bound to one foreground read invocation and its snapshotted arguments. */
-    private ReadLoader(
+    private ReadInvocation(
       @Nullable Object[] args,
       CachePlan.Read plan,
       Class<?> targetClass,
@@ -1030,8 +1018,110 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       this.targetClass = targetClass;
       this.target = target;
       this.chain = chain;
-      this.invocationThread = Thread.currentThread();
       this.foregroundContext = foregroundContext;
+      this.invocationThread = Thread.currentThread();
+    }
+
+    /**
+     * Snapshots array arguments once before running the foreground body when {@code unless} reads
+     * them after the body may mutate them in place.
+     */
+    final void snapshotForMiss(@Nullable MethodInvocation invocation) {
+      if (invocation != null && plan.snapshotOnMiss()) {
+        // A hit never reaches the loader, so a plan without a soft window pays the copy only when
+        // the body can actually run. The copy still precedes proceed(): the body may rewrite the
+        // caller's array in place before a post-body unless reads it.
+        @Nullable
+        Object[] snapshot = ParameterBindings.snapshot(args);
+        if (snapshot != args) {
+          args = snapshot;
+          foregroundContext = null;
+        }
+      }
+    }
+
+    /**
+     * Releases the foreground invocation chain, its shared evaluation context and the owner thread
+     * before returning. A background refresh keeps only the detached target, method and arguments;
+     * clearing these fields prevents a retained task from pinning the AOP proxy, a bound business
+     * value, or a caller thread that would otherwise stay reachable for the entry's TTL.
+     */
+    void release() {
+      chain = null;
+      invocationThread = null;
+      foregroundContext = null;
+    }
+
+    /**
+     * Returns the owner thread's evaluation context, creating it on first use. The thread identity
+     * is the only guard: it is written once by the constructing thread and cleared by the same
+     * thread in {@link #release()}, so another thread can only ever observe the owner or
+     * {@code null} — never itself — and builds a stack-local context instead. A retained task
+     * therefore cannot pin the invocation's bound result.
+     */
+    final ZetaEvaluationContext evaluationContext() {
+      if (Thread.currentThread() == invocationThread) {
+        ZetaEvaluationContext current = foregroundContext;
+        if (current == null) {
+          current = resolver.createContext(plan, target, targetClass, args);
+          foregroundContext = current;
+        }
+        return current;
+      }
+      return resolver.createContext(plan, target, targetClass, args);
+    }
+
+    /**
+     * Claims and clears the one-shot {@link MethodInvocation} if called on the foreground thread.
+     */
+    final @Nullable MethodInvocation claimChain() {
+      if (Thread.currentThread() != invocationThread) {
+        return null;
+      }
+      MethodInvocation invocation = chain;
+      chain = null;
+      return invocation;
+    }
+
+    /**
+     * Invokes the underlying target method reflectively while bypassing cache read advice.
+     */
+    final @Nullable Object invokeTarget() throws Throwable {
+      if (target == null) {
+        throw new IllegalStateException("cannot refresh " + plan.specific() + ": the invocation has no target object");
+      }
+      // The retained snapshot is the refresh's only record of the caller's arguments: a body that
+      // sorts or overwrites an array in place must receive a copy, or the next refresh loads from
+      // the mutated values.
+      @Nullable
+      Object[] callArgs = plan.bindings().mayContainArray() ? ParameterBindings.snapshot(args) : args;
+      PlanResolver.InvocableMethod method = this.invocable;
+      if (method == null) {
+        method = resolver.targetMethod(plan.specific(), target);
+        this.invocable = method;
+      }
+      return invokeBypassingCache(callArgs, target, plan, method);
+    }
+  }
+
+  /**
+   * {@link CacheLoader} bridging one synchronous annotated read invocation to the {@link Zeta}
+   * engine.
+   */
+  private final class ReadLoader extends ReadInvocation implements CacheLoader<Object> {
+
+    private @Nullable RuntimeException foregroundUnlessFailure;
+
+    /** Creates a loader bound to one foreground read invocation and its snapshotted arguments. */
+    private ReadLoader(
+      @Nullable Object[] args,
+      CachePlan.Read plan,
+      Class<?> targetClass,
+      @Nullable Object target,
+      @Nullable MethodInvocation chain,
+      @Nullable ZetaEvaluationContext foregroundContext
+    ) {
+      super(args, plan, targetClass, target, chain, foregroundContext);
     }
 
     /**
@@ -1045,17 +1135,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     @Override
     public @Nullable Object load(String key) {
       MethodInvocation invocation = claimChain();
-      if (invocation != null && plan.snapshotOnMiss()) {
-        // A hit never reaches this method, so a plan without a soft window pays the copy only when
-        // the body can actually run. The copy still precedes proceed(): the body may rewrite the
-        // caller's array in place before a post-body unless reads it.
-        @Nullable
-        Object[] snapshot = ParameterBindings.snapshot(args);
-        if (snapshot != args) {
-          args = snapshot;
-          foregroundContext = null;
-        }
-      }
+      snapshotForMiss(invocation);
       try {
         Object value = invocation != null ? invocation.proceed() : invokeTarget();
         return plan.unwrapResult(value);
@@ -1120,68 +1200,10 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       }
     }
 
-    /**
-     * Releases the foreground invocation chain, its shared evaluation context and the owner thread
-     * before {@code get} returns. A background refresh keeps only the detached target, method and
-     * arguments; clearing these fields prevents a retained task from pinning the AOP proxy, a bound
-     * business value, or a caller thread that would otherwise stay reachable for the entry's TTL.
-     */
+    @Override
     void release() {
-      invocationThread = null;
-      chain = null;
-      foregroundContext = null;
+      super.release();
       foregroundUnlessFailure = null;
-    }
-
-    /**
-     * Returns the owner thread's evaluation context, creating it on first use. The thread identity
-     * is the only guard: it is written once by the constructing thread and cleared by the same
-     * thread in {@link #release()}, so another thread can only ever observe the owner or
-     * {@code null} — never itself — and builds a stack-local context instead. A retained task
-     * therefore cannot pin the invocation's bound result.
-     */
-    private ZetaEvaluationContext evaluationContext() {
-      if (Thread.currentThread() == invocationThread) {
-        ZetaEvaluationContext current = foregroundContext;
-        if (current == null) {
-          current = resolver.createContext(plan, target, targetClass, args);
-          foregroundContext = current;
-        }
-        return current;
-      }
-      return resolver.createContext(plan, target, targetClass, args);
-    }
-
-    /**
-     * Claims and clears the one-shot {@link MethodInvocation} if called on the foreground thread.
-     */
-    private @Nullable MethodInvocation claimChain() {
-      if (Thread.currentThread() != invocationThread) {
-        return null;
-      }
-      MethodInvocation invocation = chain;
-      chain = null;
-      return invocation;
-    }
-
-    /**
-     * Invokes the underlying target method reflectively while bypassing cache read advice.
-     */
-    private @Nullable Object invokeTarget() throws Throwable {
-      if (target == null) {
-        throw new IllegalStateException("cannot refresh " + plan.specific() + ": the invocation has no target object");
-      }
-      // The retained snapshot is the refresh's only record of the caller's arguments: a body that
-      // sorts or overwrites an array in place must receive a copy, or the next refresh loads from
-      // the mutated values.
-      @Nullable
-      Object[] callArgs = plan.bindings().mayContainArray() ? ParameterBindings.snapshot(args) : args;
-      PlanResolver.InvocableMethod method = this.invocable;
-      if (method == null) {
-        method = resolver.targetMethod(plan.specific(), target);
-        this.invocable = method;
-      }
-      return invokeBypassingCache(callArgs, target, plan, method);
     }
   }
 
@@ -1189,17 +1211,9 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * Async counterpart of {@link ReadLoader} for {@code CompletionStage}, {@code CompletableFuture},
    * and Reactor {@code Mono} read methods.
    */
-  private final class AsyncReadLoader {
+  private final class AsyncReadLoader extends ReadInvocation {
 
     private final boolean mono;
-    private final CachePlan.Read plan;
-    private final Class<?> targetClass;
-    private final @Nullable Object target;
-    private @Nullable Object[] args;
-    private @Nullable MethodInvocation chain;
-    private @Nullable ZetaEvaluationContext foregroundContext;
-    private volatile @Nullable Thread invocationThread;
-    private volatile PlanResolver.@Nullable InvocableMethod invocable;
 
     private AsyncReadLoader(
       @Nullable Object[] args,
@@ -1210,26 +1224,13 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       @Nullable ZetaEvaluationContext foregroundContext,
       boolean mono
     ) {
-      this.args = args;
-      this.plan = plan;
-      this.targetClass = targetClass;
-      this.target = target;
-      this.chain = chain;
-      this.foregroundContext = foregroundContext;
-      this.invocationThread = Thread.currentThread();
+      super(args, plan, targetClass, target, chain, foregroundContext);
       this.mono = mono;
     }
 
     CompletionStage<@Nullable Object> loadStage() {
       MethodInvocation invocation = claimChain();
-      if (invocation != null && plan.snapshotOnMiss()) {
-        @Nullable
-        Object[] snapshot = ParameterBindings.snapshot(args);
-        if (snapshot != args) {
-          args = snapshot;
-          foregroundContext = null;
-        }
-      }
+      snapshotForMiss(invocation);
       try {
         Object returned = invocation != null ? invocation.proceed() : invokeTarget();
         return toStage(returned, mono);
@@ -1256,47 +1257,6 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       }
       ZetaEvaluationContext context = unless.needsGuardContext() ? evaluationContext().bindResult(value) : null;
       return !unless.evalVeto(args, context);
-    }
-
-    void release() {
-      invocationThread = null;
-      chain = null;
-      foregroundContext = null;
-    }
-
-    private ZetaEvaluationContext evaluationContext() {
-      if (Thread.currentThread() == invocationThread) {
-        ZetaEvaluationContext current = foregroundContext;
-        if (current == null) {
-          current = resolver.createContext(plan, target, targetClass, args);
-          foregroundContext = current;
-        }
-        return current;
-      }
-      return resolver.createContext(plan, target, targetClass, args);
-    }
-
-    private @Nullable MethodInvocation claimChain() {
-      if (Thread.currentThread() != invocationThread) {
-        return null;
-      }
-      MethodInvocation invocation = chain;
-      chain = null;
-      return invocation;
-    }
-
-    private @Nullable Object invokeTarget() throws Throwable {
-      if (target == null) {
-        throw new IllegalStateException("cannot refresh " + plan.specific() + ": the invocation has no target object");
-      }
-      @Nullable
-      Object[] callArgs = plan.bindings().mayContainArray() ? ParameterBindings.snapshot(args) : args;
-      PlanResolver.InvocableMethod method = this.invocable;
-      if (method == null) {
-        method = resolver.targetMethod(plan.specific(), target);
-        this.invocable = method;
-      }
-      return invokeBypassingCache(callArgs, target, plan, method);
     }
   }
 }

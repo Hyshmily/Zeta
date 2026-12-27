@@ -97,7 +97,7 @@ public class DecisionDispatcher implements SmartLifecycle, DecisionSink {
   private static final int LANE_WORK_BUDGET = 1_024;
 
   /**
-   * Pending item lifecycle, one orthogonal bit per fact. {@link #UNQUEUED} is the construction state:
+   * Pending item lifecycle, one orthogonal bit per fact. {@code UNQUEUED} is the construction state:
    * the item is not visible to the drain until {@link Pending#enqueue} runs immediately before
    * the queue offer, so a refused offer returns it to a state no other thread has observed.
    * {@link #QUEUED} records the successful offer; {@link #OWNED} records that exactly one thread owns
@@ -885,8 +885,8 @@ public class DecisionDispatcher implements SmartLifecycle, DecisionSink {
         pendingSignal.acquire();
       } else {
         long waitNanos = nanosToNextEvent(hotAfter, coolAfter);
-        if (waitNanos > 0L) {
-          pendingSignal.tryAcquire(waitNanos, TimeUnit.NANOSECONDS);
+        if (waitNanos > 0L && pendingSignal.tryAcquire(waitNanos, TimeUnit.NANOSECONDS) && !running) {
+          return false;
         }
       }
       return true;
@@ -911,11 +911,13 @@ public class DecisionDispatcher implements SmartLifecycle, DecisionSink {
    * @return {@code false} when shutdown was observed and the loop must stop
    * @throws InterruptedException when the drain thread is interrupted
    */
+  @SuppressWarnings("ResultOfMethodCallIgnored")
   private boolean backoff() throws InterruptedException {
     pendingSignal.drainPermits();
     if (!running) {
       return false;
     }
+    // Either a shutdown release or timeout ends the pause; running decides whether the loop exits.
     pendingSignal.tryAcquire(FAILURE_BACKOFF_MS, TimeUnit.MILLISECONDS);
     return running;
   }

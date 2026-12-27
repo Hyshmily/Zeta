@@ -276,8 +276,8 @@ public record HotKeyRule(
    * (excluding {@code order}, which is already encoded by the ordered list in {@link RuleSet}).
    */
   String definition() {
-    String share = hasShare() ? "share:" + Double.toString(hotShare) : "static";
-    String surge = hasSurge() ? "surge:" + Double.toString(surgeRatio) : "no-surge";
+    String share = hasShare() ? "share:" + hotShare : "static";
+    String surge = hasSurge() ? "surge:" + surgeRatio : "no-surge";
     return String.join(
       "|",
       id.length() + ":" + id,

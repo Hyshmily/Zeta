@@ -15,16 +15,22 @@ shutdownDrainDelay: 3s
 auth:
   existingSecret: ""
   secretKey: auth-token
+  # Optional second secret key mounted as ZETA_TRANSPORT_AUTH_TOKENS_1 for zero-downtime rotation.
+  secondarySecretKey: ""
 
 tls:
   enabled: false
   existingSecret: ""
+  # Optional CA bundle key inside existingSecret (mounted as ZETA_TRANSPORT_TLS_TRUST_CERT for mTLS).
+  trustCertKey: ""
+  # Optional Spring Boot SslBundles name (mutually exclusive with PEM files / existingSecret mount).
+  bundle: ""
   reload: true
 
 # Optional multi-tenant map rendered under zeta.worker.tenants in application.yml.
 tenants: {}
 
-# Optional single-tenant rules/defaults map rendered under zeta.worker in application.yml.
+# Optional single-tenant map rendered under zeta.worker, or list rendered under zeta.worker.rules.
 rules: {}
 
 persistence:
@@ -59,9 +65,21 @@ pdb:
   enabled: true
   minAvailable: 1
 
+podAnnotations: {}
+
+nodeSelector: {}
+
+tolerations: []
+
+terminationGracePeriodSeconds: 45
+
+preStopSleepSeconds: 5
+
 networkPolicy:
   enabled: true
   monitoringNamespace: monitoring
+  # Optional namespaceSelector rendered on port 9090 ingress for cross-namespace Apps.
+  appNamespaceSelector: {}
 
 serviceMonitor:
   enabled: false

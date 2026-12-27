@@ -90,7 +90,14 @@ class AnnotationProxyAndRefreshBypassTest {
 
   private static <T> T rawProxy(Class<T> iface) {
     return iface.cast(
-      Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[] { iface }, (p, m, a) -> "raw-" + a[0])
+      Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[] { iface }, (p, m, a) ->
+        switch (m.getName()) {
+          case "equals" -> p == a[0];
+          case "hashCode" -> System.identityHashCode(p);
+          case "toString" -> iface.getSimpleName() + "@" + Integer.toHexString(System.identityHashCode(p));
+          default -> "raw-" + a[0];
+        }
+      )
     );
   }
 
@@ -423,6 +430,9 @@ class AnnotationProxyAndRefreshBypassTest {
           case "getTargetSource" -> source;
           case "getProxiedInterfaces" -> new Class<?>[] { RepositoryView.class };
           case "getTargetClass" -> null;
+          case "equals" -> p == a[0];
+          case "hashCode" -> System.identityHashCode(p);
+          case "toString" -> "NestedRepositoryView@" + Integer.toHexString(System.identityHashCode(p));
           default -> repoTarget.load((String) a[0]);
         }
     );

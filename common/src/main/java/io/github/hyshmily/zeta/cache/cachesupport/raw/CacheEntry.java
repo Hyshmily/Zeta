@@ -308,15 +308,15 @@ public class CacheEntry {
     if (ttlMs <= TTL_MAGNITUDE_MAX) {
       return (int) ttlMs;
     }
-    return (int) (TTL_UNIT_SECONDS | ceilDiv(ttlMs, 1_000L));
+    return TTL_UNIT_SECONDS | (int) ceilDiv1000(ttlMs);
   }
 
   /**
-   * Positive-integer ceiling division. Packing a millisecond TTL into whole seconds rounds the
-   * decoded duration up, so it never falls below the lifetime the caller requested.
+   * Positive-integer ceiling division by 1,000. Packing a millisecond TTL into whole seconds rounds
+   * the decoded duration up, so it never falls below the lifetime the caller requested.
    */
-  private static long ceilDiv(long value, long divisor) {
-    return value / divisor + (value % divisor == 0 ? 0 : 1);
+  private static long ceilDiv1000(long value) {
+    return value / 1_000L + (value % 1_000L == 0L ? 0L : 1L);
   }
 
   /**

@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.autoconfigure;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.sync.DecisionProperties;
@@ -266,6 +267,14 @@ class ZetaPropertiesTest {
     assertThat(violationPropertyPaths(tokens)).isEmpty();
     assertThat(tokens.primaryAuthToken()).isEqualTo("primary");
     assertThat(tokens.normalizedAuthTokens()).containsExactly("primary", "secondary");
+    assertThat(TransportProperties.areAuthTokensValid(List.of("a", "b"))).isTrue();
+    assertThat(TransportProperties.areAuthTokensValid(List.of("a", " "))).isFalse();
+    assertThat(TransportProperties.areAuthTokensValid(null)).isFalse();
+    assertThat(TransportProperties.normalizeAuthTokens(Arrays.asList(" x ", null, " ", "y"))).containsExactly("x", "y");
+    assertThat(TransportProperties.requireNormalizedAuthTokens("p", List.of(" k1 ", "k2"))).containsExactly("k1", "k2");
+    assertThatThrownBy(() -> TransportProperties.requireNormalizedAuthTokens("p", List.of(" ")))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessage("p must not be null or contain blank entries");
 
     TransportProperties blankToken = new TransportProperties();
     blankToken.setAuthTokens(List.of("ok", "   "));

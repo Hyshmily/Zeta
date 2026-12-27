@@ -109,7 +109,6 @@
     },
     {
       "name": "zeta.warm.overrides",
-      "type": "java.util.Map<java.lang.String,io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties$TriggerOverride>",
       "description": "Operator trigger overrides keyed by key pattern ('users:*' or an exact key). Overrides only prewarm/keep-warm triggers, never TTLs or loaders."
     },
     {

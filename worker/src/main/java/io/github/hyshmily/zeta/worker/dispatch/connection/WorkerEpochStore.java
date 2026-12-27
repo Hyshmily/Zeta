@@ -189,7 +189,9 @@ public final class WorkerEpochStore {
         ByteBuffer buffer = ByteBuffer.allocate(EPOCH_BYTES).putLong(epoch);
         buffer.flip();
         while (buffer.hasRemaining()) {
-          channel.write(buffer);
+          if (channel.write(buffer) <= 0) {
+            throw new IOException("Short write to epoch file " + temp);
+          }
         }
         channel.force(true);
       }

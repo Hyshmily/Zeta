@@ -578,7 +578,11 @@ without weakening disambiguation, and aligning `invalidateAll` makes every batch
 `META-INF/additional-spring-configuration-metadata.json` is the IDE-facing contract for properties
 Boot cannot infer from a plain getter/setter: name, type and default must agree with the
 `@ConfigurationProperties` field — or, for a condition-only gate, the `@ConditionalOnProperty`
-annotation — and with `docs/CONFIG.md` / `docs/CONFIG.zh.md`. A live property missing from the JSON
+annotation — and with `docs/CONFIG.md` / `docs/CONFIG.zh.md`. Inner-class generic maps and lists
+(`zeta.warm.overrides`, `zeta.worker.rules`, `zeta.worker.tenants`) deliberately omit `"type"` in
+the hand-maintained file so Spring's generated metadata owns the binary `$` class name; repeating
+it triggers duplicate/mismatched type warnings in static analysis without helping completion. A live
+property missing from the JSON
 is invisible to completion; an entry left behind by a removed property is a phantom knob, which is
 why a field no code reads is deleted rather than documented. Removed knobs (Redis, lock, SRE,
 `shard-count`, `put-allowed-packages`, legacy raw-ms fields) are deleted from metadata rather than
@@ -617,6 +621,9 @@ and `@Valid` on its `dns` block, plus the address and port checks `FixedWorkerDi
 them a port of `0`, an unbracketed IPv6 literal or a blank endpoint survived binding and failed
 later in the transport, or silently used a value the operator never saw accepted. The validation is
 at the configuration boundary, so the transport and tuning code may assume the values are in range.
+Static helpers on `TransportProperties` (`normalizeAuthTokens`, `areAuthTokensValid`,
+`requireNormalizedAuthTokens`) let Worker and transport validators check token lists directly
+without allocating a throwaway `TransportProperties` probe instance.
 Owner: `TransportProperties`.
 
 **Exception filter class names are resolved at the boundary.** `CircuitBreaker` used to skip an
@@ -706,8 +713,12 @@ hints for configuration, snapshot, SpEL root, and endpoint types, while `ZetaAnn
 methods annotated with `@ZetaCached`, `@ZetaPut`, `@ZetaPuts`, `@ZetaInvalidate`, or
 `@ZetaInvalidates`. For application tests outside `testing/testkit`, `ZetaTestClock` (public in
 `common`) provides a try-with-resources clock that freezes `TimeSource` and doubles as a Caffeine
-`Ticker` via `customizer()`. Failure prevented: runtime `MissingReflectionRegistrationError` on
-native images and flaky `Thread.sleep` TTL tests in downstream applications. Owner:
+`Ticker` via `customizer()`. Both `wallMillis` and `monoMillis` are `final AtomicLong` fields written
+as a pair under `lock` via `set` and read lock-free via `get` (`wallMillis()`, `monoMillis()`,
+`read()`), removing the redundant mirror field and keeping `wallMillis()` free of lock acquisition
+during concurrent reads. Failure prevented:
+runtime `MissingReflectionRegistrationError` on native images and flaky `Thread.sleep` TTL tests in
+downstream applications. Owner:
 `ZetaRuntimeHints`, `ZetaAnnotationAotProcessor`, `WorkerRuntimeHints`, `ZetaTestClock`.
 
 ## Executors
@@ -741,6 +752,14 @@ interrupt would land on the business thread. On the send pool the caller is the 
 so a saturated transport would stall transaction commit — the exact failure the deferral exists to
 prevent. Configuring `CALLER_RUNS` there is ignored with one startup WARN, never silently
 downgraded.
+
+**Executor `@Bean` return types expose their declared `destroyMethod`.** `ZetaAutoConfiguration`
+declares `zetaRefreshExecutor`, `zetaLoadExecutor`, `zetaPeerRefreshExecutor`, and
+`zetaSendExecutor` with return type `ZetaExecutor` and `zetaReloadSettlementExecutor` with return
+type `ExecutorService` rather than plain `Executor`. Spring and static analyzers resolve
+`destroyMethod = "shutdownNow"` / `"shutdownGracefully"` / `"shutdown"` against the declared bean
+return type, so widening to `Executor` caused unresolved-destroy-method inspection errors and hid
+accidental contract drift if a replacement bean omitted shutdown. Owner: `ZetaAutoConfiguration`.
 
 **`refreshAll` joins the tasks it accepted before rethrowing.** Submission and execution are two
 failure domains: a rejection, or an `Error` thrown by the executor while the fan-out is still being

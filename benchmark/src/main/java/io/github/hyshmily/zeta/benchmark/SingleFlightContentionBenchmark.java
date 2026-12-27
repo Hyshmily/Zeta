@@ -111,8 +111,17 @@ public class SingleFlightContentionBenchmark {
     breakers.close();
     loaderExecutor.shutdownNow();
     settlementExecutor.shutdownNow();
-    awaitQuietly(loaderExecutor);
-    awaitQuietly(settlementExecutor);
+    boolean loaderStopped = awaitTermination(loaderExecutor);
+    boolean settlementStopped = awaitTermination(settlementExecutor);
+    if (!loaderStopped || !settlementStopped) {
+      throw new IllegalStateException(
+        "Benchmark executor(s) did not terminate within 5s (loaderStopped=" +
+          loaderStopped +
+          ", settlementStopped=" +
+          settlementStopped +
+          ")"
+      );
+    }
   }
 
   @Benchmark
@@ -132,11 +141,12 @@ public class SingleFlightContentionBenchmark {
     return flight.load(keys[cursor.next(keySpace)], READER, false, NOOP_COMMIT);
   }
 
-  private static void awaitQuietly(ExecutorService executor) {
+  private static boolean awaitTermination(ExecutorService executor) {
     try {
-      executor.awaitTermination(5, TimeUnit.SECONDS);
+      return executor.awaitTermination(5, TimeUnit.SECONDS);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
+      return true;
     }
   }
 }

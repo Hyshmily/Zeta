@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.cache;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.BatchCacheLoader;
 import io.github.hyshmily.zeta.CacheLoader;
 import io.github.hyshmily.zeta.DefaultZeta;
 import io.github.hyshmily.zeta.Zeta;
@@ -38,6 +39,9 @@ import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -211,6 +215,102 @@ class DefaultZetaWarmAndDegradedTest {
         }
       }
       assertThat(liveLeases).isLessThanOrEqualTo(maxLeases);
+    }
+  }
+
+  @Test
+  @DisplayName("pattern-backed getAll groups batch loaders, preserves caller key order, and aggregates failures")
+  void patternBackedGetAllGroupsOrderAndFailures() {
+    AtomicInteger batchCalls = new AtomicInteger();
+    BatchCacheLoader<String> batchLoader = keys -> {
+      batchCalls.incrementAndGet();
+      Map<String, String> out = new LinkedHashMap<>();
+      for (String key : keys) {
+        if ("b:fail".equals(key)) {
+          throw new IllegalStateException("batch boom");
+        }
+        out.put(key, "batch-" + key);
+      }
+      return out;
+    };
+    try (
+      ZetaFixture fixture = ZetaFixture.builder()
+        .policies(registry -> {
+          registry.pattern("b:*", rule -> rule.batchLoader(batchLoader));
+          registry.pattern("s:*", rule -> rule.loader(key -> "single-" + key));
+          registry.pattern("f:*", rule ->
+            rule.loader(key -> {
+              throw new IllegalStateException("single boom");
+            })
+          );
+        })
+        .build()
+    ) {
+      Zeta zeta = fixture.zeta();
+      assertThat(zeta.getAll(List.of(), String.class, GetPolicy.defaults())).isEmpty();
+
+      Map<String, String> singleGroup = zeta.getAll(List.of("b:1", "b:2"), String.class, GetPolicy.defaults());
+      assertThat(singleGroup).containsEntry("b:1", "batch-b:1").containsEntry("b:2", "batch-b:2");
+      assertThat(batchCalls).hasValue(1);
+
+      Map<String, String> mixed = zeta.getAll(List.of("s:1", "b:3", "s:2", "b:4"), String.class, GetPolicy.defaults());
+      assertThat(mixed.keySet()).containsExactly("s:1", "b:3", "s:2", "b:4");
+      assertThat(batchCalls).hasValue(2);
+
+      assertThat(zeta.getIfPresent("s:1", String.class)).isEqualTo("single-s:1");
+      assertThat(zeta.getIfPresent("missing", String.class)).isNull();
+      assertThatThrownBy(() -> zeta.getIfPresent("s:1", Integer.class)).isInstanceOf(ClassCastException.class);
+
+      assertThatThrownBy(() -> zeta.getAll(List.of("b:fail", "f:1"), String.class, GetPolicy.defaults()))
+        .isInstanceOf(IllegalStateException.class)
+        .satisfies(err -> assertThat(err.getSuppressed()).hasSize(1));
+
+      assertThatThrownBy(() -> zeta.get("unregistered:k", String.class, GetPolicy.defaults())).isInstanceOf(
+        IllegalStateException.class
+      );
+      assertThat(zeta.detector().isClusterHealthy()).isFalse();
+      assertThat(zeta.detector().aliveWorkers()).isZero();
+      assertThat(zeta.detector().isHot("s:1")).isFalse();
+      assertThat(zeta.detector().clusterLease("s:1")).isNull();
+      assertThat(zeta.detector().localTopKeys(0)).isEmpty();
+      assertThatThrownBy(() -> zeta.detector().localTopKeys(-1)).isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  @Test
+  @DisplayName("refreshAll handles mixed batch and single loaders and empty collections")
+  void refreshAllMixedAndEmpty() {
+    AtomicInteger batchCalls = new AtomicInteger();
+    BatchCacheLoader<String> batchLoader = keys -> {
+      batchCalls.incrementAndGet();
+      Map<String, String> out = new LinkedHashMap<>();
+      keys.forEach(key -> out.put(key, "refreshed-" + key));
+      return out;
+    };
+    try (
+      ZetaFixture fixture = ZetaFixture.builder()
+        .policies(registry -> {
+          registry.pattern("b:*", rule -> rule.batchLoader(batchLoader));
+          registry.pattern("s:*", rule -> rule.loader(key -> "single-" + key));
+        })
+        .build()
+    ) {
+      Zeta zeta = fixture.zeta();
+      zeta.put("b:1", "old-1", PutPolicy.defaults());
+      zeta.put("s:1", "old-s1", PutPolicy.defaults());
+
+      zeta.refreshAll(List.of(), RefreshPolicy.defaults());
+      zeta.refreshAll(Map.of(), RefreshPolicy.defaults());
+      zeta.refreshAll(List.of(), batchLoader, RefreshPolicy.defaults());
+
+      zeta.refreshAll(List.of("b:1", "s:1"), RefreshPolicy.defaults());
+      assertThat(zeta.<String>peek("b:1")).isEqualTo("refreshed-b:1");
+      assertThat(zeta.<String>peek("s:1")).isEqualTo("single-s:1");
+      assertThat(batchCalls).hasValue(1);
+
+      assertThatThrownBy(() -> zeta.refreshAll(List.of("s:1", "unregistered:1"), (RefreshPolicy) null)).isInstanceOf(
+        IllegalStateException.class
+      );
     }
   }
 }

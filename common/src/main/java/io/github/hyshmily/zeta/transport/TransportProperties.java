@@ -136,16 +136,61 @@ public class TransportProperties {
 
   /** Returns an immutable list of trimmed non-blank auth tokens in declaration order. */
   public List<String> normalizedAuthTokens() {
-    if (authTokens == null || authTokens.isEmpty()) {
+    return normalizeAuthTokens(authTokens);
+  }
+
+  /**
+   * Returns an immutable list of trimmed non-blank entries from {@code tokens} in declaration
+   * order, skipping {@code null} or blank entries.
+   *
+   * @param tokens candidate auth token list, possibly {@code null}
+   * @return immutable list of trimmed non-blank tokens
+   */
+  public static List<String> normalizeAuthTokens(@Nullable List<String> tokens) {
+    if (tokens == null || tokens.isEmpty()) {
       return List.of();
     }
-    List<String> normalized = new ArrayList<>(authTokens.size());
-    for (String token : authTokens) {
+    List<String> normalized = new ArrayList<>(tokens.size());
+    for (String token : tokens) {
       if (token != null && !token.isBlank()) {
         normalized.add(token.trim());
       }
     }
     return List.copyOf(normalized);
+  }
+
+  /**
+   * Returns whether {@code tokens} is non-null and contains no {@code null} or blank entries.
+   *
+   * @param tokens candidate auth token list, possibly {@code null}
+   * @return {@code true} when every entry is non-null and non-blank
+   */
+  public static boolean areAuthTokensValid(@Nullable List<String> tokens) {
+    if (tokens == null) {
+      return false;
+    }
+    for (String token : tokens) {
+      if (token == null || token.isBlank()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Validates and normalizes {@code tokens} without allocating a {@link TransportProperties}
+   * instance.
+   *
+   * @param property property name included in the error message
+   * @param tokens   candidate auth token list, possibly {@code null}
+   * @return immutable list of trimmed tokens in declaration order
+   * @throws IllegalStateException when {@code tokens} is {@code null} or contains blank entries
+   */
+  public static List<String> requireNormalizedAuthTokens(String property, @Nullable List<String> tokens) {
+    if (!areAuthTokensValid(tokens)) {
+      throw new IllegalStateException(property + " must not be null or contain blank entries");
+    }
+    return normalizeAuthTokens(tokens);
   }
 
   /** Validates that {@link #maxFrameSize} lies in {@code [1024B, WireFrame.MAX_FRAME_BYTES]}. */
@@ -205,15 +250,7 @@ public class TransportProperties {
   @JsonIgnore
   @AssertTrue(message = "zeta.transport.auth-tokens must not be null or contain blank entries")
   public boolean isAuthTokensValid() {
-    if (authTokens == null) {
-      return false;
-    }
-    for (String token : authTokens) {
-      if (token == null || token.isBlank()) {
-        return false;
-      }
-    }
-    return true;
+    return areAuthTokensValid(authTokens);
   }
 
   /** TLS and optional mTLS certificate paths or Spring Boot SSL bundle name for direct streams. */

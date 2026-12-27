@@ -301,18 +301,7 @@ public final class WireCodec {
    */
   public static WireFrame encodeHotSnapshot(HotSnapshot snapshot) {
     int size = snapshot.entries().size();
-    int capacity =
-      1 +
-      ByteWriter.encodedNullableStringSize(snapshot.appName()) +
-      Long.BYTES * 3 +
-      ByteWriter.encodedStringSize(snapshot.workerId()) +
-      ByteWriter.varIntSize(snapshot.chunkIndex()) +
-      1 +
-      ByteWriter.varIntSize(size);
-    for (HotSnapshot.Entry entry : snapshot.entries()) {
-      capacity += ByteWriter.encodedStringSize(entry.key()) + Long.BYTES;
-    }
-    ByteWriter writer = new ByteWriter(capacity);
+    ByteWriter writer = newHotSnapshotWriter(snapshot, size);
     writer.writeByte(WireFrame.TAG_HOT_SNAPSHOT);
     writer.writeNullableString(snapshot.appName());
     writer.writeLong(snapshot.snapshotId());
@@ -327,6 +316,21 @@ public final class WireCodec {
       writer.writeLong(entry.version());
     }
     return new WireFrame(writer.takeBytes());
+  }
+
+  private static ByteWriter newHotSnapshotWriter(HotSnapshot snapshot, int size) {
+    int capacity =
+      1 +
+      ByteWriter.encodedNullableStringSize(snapshot.appName()) +
+      Long.BYTES * 3 +
+      ByteWriter.encodedStringSize(snapshot.workerId()) +
+      ByteWriter.varIntSize(snapshot.chunkIndex()) +
+      1 +
+      ByteWriter.varIntSize(size);
+    for (HotSnapshot.Entry entry : snapshot.entries()) {
+      capacity += ByteWriter.encodedStringSize(entry.key()) + Long.BYTES;
+    }
+    return new ByteWriter(capacity);
   }
 
   /**
@@ -423,6 +427,18 @@ public final class WireCodec {
     if (count <= 0 || count > MAX_BATCH_FRAMES || count > frames.length) {
       throw new IllegalArgumentException("Invalid batch frame count: " + count);
     }
+    ByteWriter writer = newBatchFrameWriter(frames, count);
+    writer.writeByte(WireFrame.TAG_BATCH);
+    writer.writeVarInt(count);
+    for (int i = 0; i < count; i++) {
+      byte[] raw = frames[i].bytes();
+      writer.writeVarInt(raw.length);
+      writer.writeBytes(raw);
+    }
+    return new WireFrame(writer.takeBytes());
+  }
+
+  private static ByteWriter newBatchFrameWriter(WireFrame[] frames, int count) {
     long capacity = 1L + ByteWriter.varIntSize(count);
     for (int i = 0; i < count; i++) {
       WireFrame frame = Objects.requireNonNull(frames[i], "batch frame must not be null");
@@ -435,15 +451,7 @@ public final class WireCodec {
         throw new IllegalArgumentException("Batch frame exceeds " + WireFrame.MAX_FRAME_BYTES + " bytes");
       }
     }
-    ByteWriter writer = new ByteWriter((int) capacity);
-    writer.writeByte(WireFrame.TAG_BATCH);
-    writer.writeVarInt(count);
-    for (int i = 0; i < count; i++) {
-      byte[] raw = frames[i].bytes();
-      writer.writeVarInt(raw.length);
-      writer.writeBytes(raw);
-    }
-    return new WireFrame(writer.takeBytes());
+    return new ByteWriter((int) capacity);
   }
 
   /**

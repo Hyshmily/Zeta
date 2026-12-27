@@ -43,6 +43,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
+import org.jspecify.annotations.NonNull;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -154,7 +155,7 @@ public class HitPathAuditBenchmark {
   String[] keys;
 
   /** The value source: never invoked on a hit; blocks for SOFT_EXPIRED's refresher. */
-  Supplier<String> reader = () -> {
+  final Supplier<String> reader = () -> {
     LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(SLOW_READER_PARK_MS));
     return "v";
   };
@@ -253,25 +254,34 @@ public class HitPathAuditBenchmark {
    * Kept as a copy (the original is private) so a drift is visible here; shared
    * with {@link HotHitBenchmark}, whose table must stay in the same shape.
    */
-  @SuppressWarnings("unchecked")
   static Cache<String, CacheEntry> buildL1Table(ZetaCacheProperties properties) {
     Caffeine<Object, Object> builder = Caffeine.newBuilder();
     builder.maximumSize(properties.getMaxSize());
     builder.recordStats();
     Caffeine<String, CacheEntry> typed = builder.expireAfter(
-      new Expiry<String, CacheEntry>() {
+      new Expiry<>() {
         @Override
-        public long expireAfterCreate(String key, CacheEntry value, long currentTimeNanos) {
+        public long expireAfterCreate(@NonNull String key, @NonNull CacheEntry value, long currentTimeNanos) {
           return remainingHardTtlNanos(value.getHardExpireAtMs());
         }
 
         @Override
-        public long expireAfterUpdate(String key, CacheEntry value, long currentTimeNanos, long currentDuration) {
+        public long expireAfterUpdate(
+          @NonNull String key,
+          @NonNull CacheEntry value,
+          long currentTimeNanos,
+          long currentDuration
+        ) {
           return remainingHardTtlNanos(value.getHardExpireAtMs());
         }
 
         @Override
-        public long expireAfterRead(String key, CacheEntry value, long currentTimeNanos, long currentDuration) {
+        public long expireAfterRead(
+          @NonNull String key,
+          @NonNull CacheEntry value,
+          long currentTimeNanos,
+          long currentDuration
+        ) {
           return currentDuration;
         }
       }

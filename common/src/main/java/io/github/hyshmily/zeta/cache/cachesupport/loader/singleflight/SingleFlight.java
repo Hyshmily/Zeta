@@ -442,7 +442,7 @@ public class SingleFlight {
     Election election = elect(cacheKey);
     InFlight flight = election.flight();
     if (election.leader() && !flight.isDone()) {
-      flight = startStageLeader(cacheKey, flight, asyncReader, leaderCommit);
+      startStageLeader(cacheKey, flight, asyncReader, leaderCommit);
     }
     return settleAsync(cacheKey, flight);
   }
@@ -466,11 +466,8 @@ public class SingleFlight {
     Function<? super Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, T>>> batchReader,
     BiConsumer<String, ? super T> leaderCommit
   ) {
-    Map<String, CompletableFuture<LoaderOutcome<T>>> results = new LinkedHashMap<>(
-      CollectionSizing.capacity(cacheKeys.size())
-    );
     if (cacheKeys.isEmpty()) {
-      return results;
+      return new LinkedHashMap<>();
     }
     Map<String, InFlight> flights = new HashMap<>(CollectionSizing.capacity(cacheKeys.size()));
     CircuitBreakerRegistry.forEachShard(
@@ -484,10 +481,7 @@ public class SingleFlight {
       },
       () -> rejectReentrant(cacheKeys)
     );
-    for (String key : cacheKeys) {
-      results.put(key, settleAsync(key, Objects.requireNonNull(flights.get(key), key)));
-    }
-    return results;
+    return collectResults(cacheKeys, flights, this::settleAsync);
   }
 
   /**
@@ -542,18 +536,12 @@ public class SingleFlight {
     Function<? super Set<String>, ? extends @Nullable Map<String, T>> batchReader,
     BiConsumer<String, ? super T> leaderCommit
   ) {
-    Map<String, CompletableFuture<LoaderOutcome<T>>> results = new LinkedHashMap<>(
-      CollectionSizing.capacity(distinctShardKeys.size())
-    );
     if (distinctShardKeys.isEmpty()) {
-      return results;
+      return new LinkedHashMap<>();
     }
     Map<String, InFlight> flights = new HashMap<>(CollectionSizing.capacity(distinctShardKeys.size()));
     dispatchShard(shard, distinctShardKeys, flights, batchReader, false, leaderCommit);
-    for (String key : distinctShardKeys) {
-      results.put(key, settleAsync(key, Objects.requireNonNull(flights.get(key), key)));
-    }
-    return results;
+    return collectResults(distinctShardKeys, flights, this::settleAsync);
   }
 
   private <T, R> Map<String, R> executeBatch(
@@ -563,13 +551,21 @@ public class SingleFlight {
     BiConsumer<String, ? super T> leaderCommit,
     BiFunction<String, InFlight, R> finisher
   ) {
-    Map<String, R> results = new LinkedHashMap<>(CollectionSizing.capacity(cacheKeys.size()));
     if (cacheKeys.isEmpty()) {
-      return results;
+      return new LinkedHashMap<>();
     }
 
     Map<String, InFlight> flights = dispatchAllShards(cacheKeys, batchReader, callerRuns, leaderCommit);
-    for (String key : cacheKeys) {
+    return collectResults(cacheKeys, flights, finisher);
+  }
+
+  private static <R> Map<String, R> collectResults(
+    Collection<String> keys,
+    Map<String, InFlight> flights,
+    BiFunction<String, InFlight, R> finisher
+  ) {
+    Map<String, R> results = new LinkedHashMap<>(CollectionSizing.capacity(keys.size()));
+    for (String key : keys) {
       results.put(key, finisher.apply(key, Objects.requireNonNull(flights.get(key), key)));
     }
     return results;
@@ -774,7 +770,9 @@ public class SingleFlight {
         flight.isDone() ? null : executeLeaderTask(flight, reader)
       );
       flight.attachTask(submitted);
-      var unused = submitted.whenComplete((result, error) -> finishFlight(key, flight, (T) result, error, commit));
+      var unused = submitted.whenComplete((result, error) ->
+        finishFlightQuietly(key, flight, (T) result, error, commit)
+      );
     } catch (RuntimeException | Error e) {
       abortLeaderElection(key, flight, e);
       if (e instanceof RejectedExecutionException) {
@@ -794,7 +792,7 @@ public class SingleFlight {
   }
 
   @SuppressWarnings("unchecked")
-  private <T> InFlight startStageLeader(
+  private <T> void startStageLeader(
     String key,
     InFlight flight,
     Supplier<? extends CompletionStage<@Nullable T>> asyncReader,
@@ -809,16 +807,16 @@ public class SingleFlight {
         runningLoads.decrementAndGet();
       }
       if (error != null && unwrapTransport(error) instanceof TimeoutException) {
-        settleOnPool(() -> finishFlight(key, flight, null, error, commit));
+        settleOnPool(() -> finishFlightQuietly(key, flight, null, error, commit));
       } else {
-        finishFlight(key, flight, (T) result, error, commit);
+        finishFlightQuietly(key, flight, (T) result, error, commit);
       }
     });
     if (closed.get() || flight.isDone()) {
       driver.cancel(true);
       inFlightLoads.asMap().remove(key, flight);
       failForClose(flight);
-      return flight;
+      return;
     }
 
     CompletionStage<@Nullable T> stage = null;
@@ -836,11 +834,11 @@ public class SingleFlight {
       if (syncError instanceof Error err) {
         throw err;
       }
-      return flight;
+      return;
     }
     if (stage == null) {
       driver.complete(null);
-      return flight;
+      return;
     }
     try {
       var unusedObserved = stage.whenComplete((value, error) -> {
@@ -860,7 +858,6 @@ public class SingleFlight {
       inFlightLoads.asMap().remove(key, flight);
       failForClose(flight);
     }
-    return flight;
   }
 
   @SuppressWarnings("unchecked")
@@ -882,9 +879,9 @@ public class SingleFlight {
         runningLoads.decrementAndGet();
       }
       if (error != null && unwrapTransport(error) instanceof TimeoutException) {
-        settleOnPool(() -> finishBatch(batch, null, error, leaderCommit));
+        settleOnPool(() -> finishBatchQuietly(batch, null, error, leaderCommit));
       } else {
-        finishBatch(batch, (Map<String, T>) result, error, leaderCommit);
+        finishBatchQuietly(batch, (Map<String, T>) result, error, leaderCommit);
       }
     });
 
@@ -937,7 +934,7 @@ public class SingleFlight {
     int backlog = pendingLoads.incrementAndGet();
     token.claimPending();
     if (backlog > highInFlightThreshold) {
-      log.debug("SingleFlight in-flight queue is high: {}/{}", backlog, inFlightMaxSize);
+      log.debug("SingleFlight stage in-flight queue is high: {}/{}", backlog, inFlightMaxSize);
     }
     CompletableFuture<Object> driver = new CompletableFuture<>();
     driver.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
@@ -978,7 +975,7 @@ public class SingleFlight {
       );
       flight.claimPending();
       if (backlog > highInFlightThreshold) {
-        log.debug("SingleFlight in-flight queue is high: {}/{}", backlog, inFlightMaxSize);
+        log.debug("SingleFlight executor in-flight queue is high: {}/{}", backlog, inFlightMaxSize);
       }
       return submitted;
     } catch (RuntimeException | Error e) {
@@ -1006,7 +1003,7 @@ public class SingleFlight {
       if (causeOf(t) instanceof InterruptedException) {
         Thread.currentThread().interrupt();
       }
-      finishFlight(key, flight, null, t, commit);
+      finishFlightQuietly(key, flight, null, t, commit);
       // An Error leaves the flight settled first, then propagates: this is a synchronous entry, and
       // every other synchronous variant ({@code loadIsolated}, {@code loadBatchIsolated},
       // {@code runInlineBatch}) already rethrows it. Reporting it as a load failure here let a
@@ -1050,6 +1047,18 @@ public class SingleFlight {
       flight.runningThreadId = 0L;
       runningLoads.decrementAndGet();
     }
+  }
+
+  /** Settles a flight when callers observe the outcome through the shared future. */
+  @SuppressWarnings("ThrowableNotThrown")
+  private <T> void finishFlightQuietly(
+    String key,
+    InFlight flight,
+    @Nullable T result,
+    @Nullable Throwable error,
+    Consumer<? super T> commit
+  ) {
+    finishFlight(key, flight, result, error, commit);
   }
 
   /**
@@ -1454,7 +1463,7 @@ public class SingleFlight {
       // queued for the executor.
       batch.token.attachTask(submitted);
       var unused = submitted.whenComplete((result, error) ->
-        finishBatch(batch, (Map<String, T>) result, error, leaderCommit)
+        finishBatchQuietly(batch, (Map<String, T>) result, error, leaderCommit)
       );
     } catch (RuntimeException | Error e) {
       abandonBatch(batch, e);
@@ -1542,6 +1551,17 @@ public class SingleFlight {
       batch.token.runningThreadId = 0L;
       runningLoads.decrementAndGet();
     }
+  }
+
+  /** Settles a batch when callers observe per-key outcomes through the shared futures. */
+  @SuppressWarnings("ThrowableNotThrown")
+  private <T> void finishBatchQuietly(
+    BatchExecution batch,
+    @Nullable Map<String, T> loaded,
+    @Nullable Throwable error,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    finishBatch(batch, loaded, error, leaderCommit);
   }
 
   /**
@@ -1744,9 +1764,7 @@ public class SingleFlight {
     if (raw == null || raw.isEmpty()) {
       return Map.of();
     }
-    Map<String, T> snapshot = new HashMap<>(
-      CollectionSizing.capacity(Math.min(requested.size(), Math.max(0, raw.size())))
-    );
+    Map<String, T> snapshot = new HashMap<>(CollectionSizing.capacity(Math.min(requested.size(), raw.size())));
     for (String key : requested) {
       T value = raw.get(key);
       if (value != null) {

@@ -69,8 +69,8 @@ public class ZetaWorkerContainer extends GenericContainer<ZetaWorkerContainer> {
    */
   public ZetaWorkerContainer(DockerImageName imageName) {
     super(Objects.requireNonNull(imageName, "imageName must not be null"));
-    withExposedPorts(GRPC_PORT, MANAGEMENT_PORT);
-    waitingFor(Wait.forHttp(READINESS_PATH).forPort(MANAGEMENT_PORT).forStatusCode(200));
+    addExposedPorts(GRPC_PORT, MANAGEMENT_PORT);
+    setWaitStrategy(Wait.forHttp(READINESS_PATH).forPort(MANAGEMENT_PORT).forStatusCode(200));
   }
 
   /** Sets {@code ZETA_APP_NAME} for the Worker container. */
@@ -89,10 +89,8 @@ public class ZetaWorkerContainer extends GenericContainer<ZetaWorkerContainer> {
    */
   public ZetaWorkerContainer withRulesFile(Path rulesFile) {
     Objects.requireNonNull(rulesFile, "rulesFile must not be null");
-    return withCopyFileToContainer(MountableFile.forHostPath(rulesFile), RULES_MOUNT_PATH).withEnv(
-      "SPRING_CONFIG_ADDITIONAL_LOCATION",
-      "optional:file:" + RULES_MOUNT_PATH
-    );
+    addEnv("SPRING_CONFIG_ADDITIONAL_LOCATION", "optional:file:" + RULES_MOUNT_PATH);
+    return withCopyFileToContainer(MountableFile.forHostPath(rulesFile), RULES_MOUNT_PATH);
   }
 
   /** Returns the mapped {@code host:port} address of the Worker gRPC stream listener. */

@@ -302,7 +302,13 @@ class ZetaCacheAdvisorTest {
     Class<?> proxyClass = java.lang.reflect.Proxy.newProxyInstance(
       Runnable.class.getClassLoader(),
       new Class<?>[] { Runnable.class },
-      (proxy, method, args) -> null
+      (proxy, method, args) ->
+        switch (method.getName()) {
+          case "equals" -> proxy == args[0];
+          case "hashCode" -> System.identityHashCode(proxy);
+          case "toString" -> "FilterProbe@" + Integer.toHexString(System.identityHashCode(proxy));
+          default -> null;
+        }
     ).getClass();
 
     assertThat(filter.matches(String.class)).isFalse();

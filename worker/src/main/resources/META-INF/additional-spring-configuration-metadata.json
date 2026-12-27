@@ -104,13 +104,11 @@
     },
     {
       "name": "zeta.worker.rules",
-      "type": "java.util.List<io.github.hyshmily.zeta.worker.config.WorkerProperties$RuleSpec>",
       "description": "Ordered detection rules supporting live reload. match uses regex:<pattern>, <prefix>* (single trailing *), or literal exact match. Each rule requires hot-qps, optionally sets hot-share in (0.0, 1.0] on prefix/regex rules or surge-ratio > 1.0, and infers cooling mode from cool-after vs cool-qps/cool-for.",
       "defaultValue": []
     },
     {
       "name": "zeta.worker.tenants",
-      "type": "java.util.Map<java.lang.String,io.github.hyshmily.zeta.worker.config.WorkerProperties$TenantSpec>",
       "description": "Optional per-tenant override blocks keyed by zeta.app-name. When non-empty, top-level zeta.app-name must remain default and unset fields inherit from top-level zeta.worker.* and zeta.transport.auth-tokens.",
       "defaultValue": {}
     }

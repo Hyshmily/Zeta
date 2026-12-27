@@ -90,7 +90,7 @@ public class ZetaCacheProperties {
     if ("permanent".equalsIgnoreCase(text)) {
       return Long.MAX_VALUE;
     }
-    long millis = toMillis(text, "zeta.cache.hard-ttl");
+    long millis = toMillis(text);
     if (millis < 1L || millis > TtlPolicy.TTL_MAX_MS) {
       throw new IllegalArgumentException(
         "zeta.cache.hard-ttl must resolve to [1, " + TtlPolicy.TTL_MAX_MS + "] ms or 'permanent', but got: " + raw
@@ -115,13 +115,15 @@ public class ZetaCacheProperties {
     }
   }
 
-  private static long toMillis(String text, String property) {
+  private static long toMillis(String text) {
     try {
       Duration parsed = DurationStyle.detectAndParse(text);
       return parsed.toMillis();
     } catch (RuntimeException invalid) {
       throw new IllegalArgumentException(
-        property + " is not a valid duration ('" + text + "'); use e.g. '5m', '500ms' or a bare millisecond count",
+        "zeta.cache.hard-ttl is not a valid duration ('" +
+          text +
+          "'); use e.g. '5m', '500ms' or a bare millisecond count",
         invalid
       );
     }

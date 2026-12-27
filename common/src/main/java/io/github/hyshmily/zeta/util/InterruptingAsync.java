@@ -195,7 +195,7 @@ public final class InterruptingAsync {
           if (!aborted) {
             state = null;
           }
-          Thread.interrupted();
+          boolean ignored = Thread.interrupted();
         }
       }
 

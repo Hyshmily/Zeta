@@ -31,33 +31,28 @@ public final class VirtualThreads {
 
   private static final int UNPINNED_MONITORS_MIN_FEATURE = 24;
 
-  private static final @Nullable MethodHandle OF_VIRTUAL;
-  private static final @Nullable MethodHandle NAME_START;
-  private static final @Nullable MethodHandle FACTORY;
+  private record Handles(MethodHandle ofVirtual, MethodHandle nameStart, MethodHandle factory) {}
+
+  private static final @Nullable Handles HANDLES;
 
   static {
-    MethodHandle ofVirtual = null;
-    MethodHandle nameStart = null;
-    MethodHandle factory = null;
+    Handles resolved;
     try {
       MethodHandles.Lookup lookup = MethodHandles.publicLookup();
       Class<?> builderType = Class.forName("java.lang.Thread$Builder");
       Class<?> ofVirtualType = Class.forName("java.lang.Thread$Builder$OfVirtual");
-      ofVirtual = lookup.findStatic(Thread.class, "ofVirtual", MethodType.methodType(ofVirtualType));
-      nameStart = lookup.findVirtual(
+      MethodHandle ofVirtual = lookup.findStatic(Thread.class, "ofVirtual", MethodType.methodType(ofVirtualType));
+      MethodHandle nameStart = lookup.findVirtual(
         ofVirtualType,
         "name",
         MethodType.methodType(ofVirtualType, String.class, long.class)
       );
-      factory = lookup.findVirtual(builderType, "factory", MethodType.methodType(ThreadFactory.class));
+      MethodHandle factory = lookup.findVirtual(builderType, "factory", MethodType.methodType(ThreadFactory.class));
+      resolved = new Handles(ofVirtual, nameStart, factory);
     } catch (ReflectiveOperationException | LinkageError unavailable) {
-      ofVirtual = null;
-      nameStart = null;
-      factory = null;
+      resolved = null;
     }
-    OF_VIRTUAL = ofVirtual;
-    NAME_START = nameStart;
-    FACTORY = factory;
+    HANDLES = resolved;
   }
 
   private VirtualThreads() {
@@ -69,7 +64,7 @@ public final class VirtualThreads {
    * factories.
    */
   public static boolean isSupported() {
-    return OF_VIRTUAL != null && NAME_START != null && FACTORY != null;
+    return HANDLES != null;
   }
 
   /**
@@ -93,17 +88,15 @@ public final class VirtualThreads {
     if (prefix == null || prefix.isBlank()) {
       throw new IllegalArgumentException("prefix must not be blank");
     }
-    MethodHandle ofVirtual = OF_VIRTUAL;
-    MethodHandle nameStart = NAME_START;
-    MethodHandle factory = FACTORY;
-    if (ofVirtual == null || nameStart == null || factory == null) {
+    Handles handles = HANDLES;
+    if (handles == null) {
       throw new UnsupportedOperationException("Virtual threads are not supported on this JVM");
     }
     String normalized = prefix.endsWith("-") ? prefix : prefix + "-";
     try {
-      Object builder = ofVirtual.invoke();
-      builder = nameStart.invoke(builder, normalized, 0L);
-      return (ThreadFactory) factory.invoke(builder);
+      Object builder = handles.ofVirtual().invoke();
+      builder = handles.nameStart().invoke(builder, normalized, 0L);
+      return (ThreadFactory) handles.factory().invoke(builder);
     } catch (RuntimeException | Error failure) {
       throw failure;
     } catch (Throwable failure) {

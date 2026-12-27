@@ -15,8 +15,11 @@
  */
 package io.github.hyshmily.zeta.worker.detection.window;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -63,6 +66,19 @@ public final class SamplingReclaimer<V> {
    * new-key admissions at the cap are refused without running another walk.
    */
   private static final long SATURATION_COOLDOWN_MS = 50L;
+  private static final VarHandle CAPACITY_EVICTIONS;
+
+  static {
+    try {
+      CAPACITY_EVICTIONS = MethodHandles.lookup().findVarHandle(
+        SamplingReclaimer.class,
+        "capacityEvictions",
+        long.class
+      );
+    } catch (ReflectiveOperationException e) {
+      throw new ExceptionInInitializerError(e);
+    }
+  }
 
   private final ConcurrentHashMap<String, V> map;
 
@@ -93,10 +109,12 @@ public final class SamplingReclaimer<V> {
 
   /**
    * Cumulative idle entries reclaimed to admit a new key at the cap. Written by one thread — the
-   * holder of {@link #lock} — so a plain volatile field carries it; a {@link LongAdder} would add a
-   * heap object and a second contended CAS inside the lock for a value with no write competition.
+   * holder of {@link #lock} — with release semantics and read lock-free via
+   * {@link #CAPACITY_EVICTIONS}; avoiding {@link LongAdder} saves a heap object and atomic RMW
+   * overhead inside the lock where writes never contend.
    */
-  private volatile long capacityEvictions;
+  @GuardedBy("lock")
+  private long capacityEvictions;
 
   /**
    * Monotonic millisecond deadline until which a completed "nothing idle" pass suppresses admissions at the cap;
@@ -138,7 +156,7 @@ public final class SamplingReclaimer<V> {
 
   /** @return cumulative idle entries reclaimed to admit a new key at the cap */
   public long capacityEvictions() {
-    return capacityEvictions;
+    return (long) CAPACITY_EVICTIONS.getAcquire(this);
   }
 
   /**
@@ -232,7 +250,8 @@ public final class SamplingReclaimer<V> {
     if (isSaturated(until) || !lock.tryLock()) {
       // An open window is the newest evidence; a running pass is refused because admitting here
       // would add the entry it is scanning for. This key retries on its next report.
-      return reject(key);
+      reject(key);
+      return false;
     }
 
     boolean admitted;
@@ -273,7 +292,10 @@ public final class SamplingReclaimer<V> {
     if (notifyRelief) {
       notifyRelief();
     }
-    return admitted || reject(key);
+    if (!admitted) {
+      reject(key);
+    }
+    return admitted;
   }
 
   /**
@@ -295,6 +317,7 @@ public final class SamplingReclaimer<V> {
    * @param evict    removes the candidate when it is still idle under its own guard
    * @return the number of entries this pass reclaimed
    */
+  @GuardedBy("lock")
   private int sample(int steps, long nowSlice, IdleEvictor<V> evict) {
     int reclaimed = 0;
     boolean fromHead = false;
@@ -319,7 +342,7 @@ public final class SamplingReclaimer<V> {
       cursor = null;
     }
     if (reclaimed > 0) {
-      capacityEvictions = capacityEvictions + reclaimed;
+      CAPACITY_EVICTIONS.setRelease(this, capacityEvictions + reclaimed);
     }
     return reclaimed;
   }
@@ -359,9 +382,8 @@ public final class SamplingReclaimer<V> {
    * {@code zeta.worker.max-tracked-keys}; the Worker keeps running either way.
    *
    * @param key the rejected key (used only for the DEBUG line)
-   * @return always {@code false}
    */
-  private boolean reject(String key) {
+  private void reject(String key) {
     if (requestRelief()) {
       notifyRelief();
     }
@@ -374,7 +396,6 @@ public final class SamplingReclaimer<V> {
         key
       );
     }
-    return false;
   }
 
   /**

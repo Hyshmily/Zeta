@@ -55,7 +55,6 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.LongAdder;
-import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -320,7 +319,13 @@ public class HotKeyCache {
     return peekBatch(cacheKeys, ttlPolicy::view);
   }
 
-  private <V> Map<String, V> peekBatch(List<String> cacheKeys, BiFunction<CacheEntry, Long, @Nullable V> mapper) {
+  @FunctionalInterface
+  private interface EntryMapper<V> {
+    @Nullable
+    V map(CacheEntry entry, long now);
+  }
+
+  private <V> Map<String, V> peekBatch(List<String> cacheKeys, EntryMapper<V> mapper) {
     if (cacheKeys.isEmpty()) {
       return Map.of();
     }
@@ -329,7 +334,7 @@ public class HotKeyCache {
     for (String key : cacheKeys) {
       CacheEntry live = residentEntry(key, now);
       if (live != null) {
-        V mapped = mapper.apply(live, now);
+        V mapped = mapper.map(live, now);
         if (mapped != null) {
           results.put(key, mapped);
         }
@@ -589,15 +594,7 @@ public class HotKeyCache {
       if (stage == null) {
         return CompletableFuture.completedFuture(null);
       }
-      CompletableFuture<@Nullable VersionedValue> out = new CompletableFuture<>();
-      var unusedOut = stage.whenComplete((value, error) -> {
-        if (error != null) {
-          out.completeExceptionally(error);
-        } else {
-          out.complete(value == null ? null : new VersionedValue(value, stamp));
-        }
-      });
-      return out;
+      return stage.thenApply(value -> value == null ? null : new VersionedValue(value, stamp));
     };
     CompletableFuture<@Nullable T> result = new CompletableFuture<>();
     var unused = singleFlight
@@ -681,21 +678,7 @@ public class HotKeyCache {
       if (stage == null) {
         return CompletableFuture.completedFuture(Map.of());
       }
-      return stage.thenApply(raw -> {
-        if (raw == null || raw.isEmpty()) {
-          return Map.of();
-        }
-        Map<String, VersionedValue> versioned = new HashMap<>(
-          CollectionSizing.capacity(Math.min(keys.size(), raw.size()))
-        );
-        for (String key : keys) {
-          T value = raw.get(key);
-          if (value != null) {
-            versioned.put(key, new VersionedValue(value, readStamp));
-          }
-        }
-        return versioned;
-      });
+      return stage.thenApply(raw -> stampBatchMap(keys, raw, readStamp));
     };
 
     List<String> missedKeys = misses;
@@ -708,7 +691,7 @@ public class HotKeyCache {
     CompletableFuture<?>[] all = futures.values().toArray(CompletableFuture[]::new);
     var unused = CompletableFuture.allOf(all).whenComplete((ignored, error) -> {
       try {
-        Map<String, LoaderOutcome<VersionedValue>> outcomes = new LinkedHashMap<>(
+        Map<String, LoaderOutcome<VersionedValue>> outcomes = new HashMap<>(
           CollectionSizing.capacity(missedKeys.size())
         );
         for (String key : missedKeys) {
@@ -858,11 +841,11 @@ public class HotKeyCache {
     WarmOutcome[] leaderOutcome = new WarmOutcome[1];
     CompletableFuture<LoaderOutcome<VersionedValue>> flight;
     try {
-      flight = singleFlight.loadAsync(key, reader, value -> {
+      flight = singleFlight.loadAsync(key, reader, value ->
         leaderOutcome[0] = admitsValue(loader, key, value.value())
           ? storeWarm(key, value, hardTtl, softTtl)
-          : WarmOutcome.DECLINED;
-      });
+          : WarmOutcome.DECLINED
+      );
     } catch (RuntimeException | Error failure) {
       // Nothing was submitted, so the permit must not stay checked out: the limiter is shared.
       backgroundRefresher.releasePermit();
@@ -1575,21 +1558,26 @@ public class HotKeyCache {
   ) {
     return keys -> {
       long readStamp = nextStamp();
-      Map<String, T> raw = batchReader.apply(keys);
-      if (raw == null || raw.isEmpty()) {
-        return Map.of();
-      }
-      Map<String, VersionedValue> versioned = new HashMap<>(
-        CollectionSizing.capacity(Math.min(keys.size(), raw.size()))
-      );
-      for (String key : keys) {
-        T value = raw.get(key);
-        if (value != null) {
-          versioned.put(key, new VersionedValue(value, readStamp));
-        }
-      }
-      return versioned;
+      return stampBatchMap(keys, batchReader.apply(keys), readStamp);
     };
+  }
+
+  private static <T> Map<String, VersionedValue> stampBatchMap(
+    Set<String> keys,
+    @Nullable Map<String, T> raw,
+    long readStamp
+  ) {
+    if (raw == null || raw.isEmpty()) {
+      return Map.of();
+    }
+    Map<String, VersionedValue> versioned = new HashMap<>(CollectionSizing.capacity(Math.min(keys.size(), raw.size())));
+    for (String key : keys) {
+      T value = raw.get(key);
+      if (value != null) {
+        versioned.put(key, new VersionedValue(value, readStamp));
+      }
+    }
+    return versioned;
   }
 
   /**
@@ -1728,7 +1716,7 @@ public class HotKeyCache {
    * @param <T>    the expected value type
    * @return the degraded answer when fallback applies
    */
-  private <T> @Nullable T resolveFailed(String key, @Nullable Throwable cause, boolean report) {
+  private <T> T resolveFailed(String key, @Nullable Throwable cause, boolean report) {
     if (cause instanceof Error err) {
       throw err;
     }
@@ -2376,11 +2364,10 @@ public class HotKeyCache {
 
   @SuppressWarnings("NullAway") // ConcurrentMap.compute passes nullable existing and returns null to remove
   private void dropLocal(String key, long stamp, long now) {
-    boolean[] applied = { false };
+    boolean[] applied = new boolean[1];
     caffeineCache
       .asMap()
       .compute(key, (k, existing) -> {
-        applied[0] = false;
         boolean live = existing != null && !ttlPolicy.isLogicallyExpired(existing, now);
         if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
           return existing;
@@ -2534,7 +2521,7 @@ public class HotKeyCache {
   }
 
   /**
-   * Splits {@code keys} into chunks bounded by {@value #STAMP_BLOCK_SIZE} and
+   * Splits {@code keys} into chunks bounded by {@link #STAMP_BLOCK_SIZE} and
    * {@link StampClock#MAX_ATOMIC_RANGE}, reserving one contiguous stamp range per chunk.
    *
    * @param keys the keys to process in order

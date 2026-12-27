@@ -89,8 +89,6 @@ final class WorkloadGenerator {
     String falseHotDenominator,
     long durationMs,
     long windowMs,
-    long reportIntervalMs,
-    long tickMs,
     long probeIntervalMs,
     int hotQps,
     int coolQps,
@@ -117,8 +115,6 @@ final class WorkloadGenerator {
         "non-hot keys seen (bg-warm + any unpromoted)",
         30_000L,
         DEFAULT_WINDOW_MS,
-        DEFAULT_REPORT_INTERVAL_MS,
-        DEFAULT_TICK_MS,
         DEFAULT_PROBE_INTERVAL_MS,
         1_000,
         100,
@@ -135,8 +131,6 @@ final class WorkloadGenerator {
         "unique non-hot cold-flood keys seen (~1.5M)",
         30_000L,
         DEFAULT_WINDOW_MS,
-        DEFAULT_REPORT_INTERVAL_MS,
-        DEFAULT_TICK_MS,
         DEFAULT_PROBE_INTERVAL_MS,
         1_000,
         100,
@@ -153,8 +147,6 @@ final class WorkloadGenerator {
         "non-hot warm keys seen (200)",
         DRIFT_DURATION_MS,
         DEFAULT_WINDOW_MS,
-        DEFAULT_REPORT_INTERVAL_MS,
-        DEFAULT_TICK_MS,
         DEFAULT_PROBE_INTERVAL_MS,
         1_000,
         100,
@@ -171,8 +163,6 @@ final class WorkloadGenerator {
         "non-dominant storm:* keys seen (10,000)",
         30_000L,
         DEFAULT_WINDOW_MS,
-        DEFAULT_REPORT_INTERVAL_MS,
-        DEFAULT_TICK_MS,
         DEFAULT_PROBE_INTERVAL_MS,
         100,
         10,
@@ -189,8 +179,6 @@ final class WorkloadGenerator {
         "non-surging keys seen (50 steady + 200 cold)",
         30_000L,
         DEFAULT_WINDOW_MS,
-        DEFAULT_REPORT_INTERVAL_MS,
-        DEFAULT_TICK_MS,
         DEFAULT_PROBE_INTERVAL_MS,
         50,
         20,
@@ -211,8 +199,6 @@ final class WorkloadGenerator {
       "distinct non-hot keys seen",
       ZIPF_DURATION_MS,
       DEFAULT_WINDOW_MS,
-      DEFAULT_REPORT_INTERVAL_MS,
-      DEFAULT_TICK_MS,
       DEFAULT_PROBE_INTERVAL_MS,
       500,
       50,
@@ -243,7 +229,7 @@ final class WorkloadGenerator {
 
   /** Stateful tick-by-tick workload emitter. */
   interface Stream {
-    void emitTick(long elapsedMs, long tickMs, EventConsumer consumer);
+    void emitTick(long elapsedMs, EventConsumer consumer);
 
     /** Exact count of distinct keys emitted so far. */
     long distinctKeysSeen();
@@ -258,15 +244,15 @@ final class WorkloadGenerator {
   }
 
   /** Draws an exact deterministic count per tick with fractional QPS remainder carried via RNG. */
-  private static int eventsForTick(int qps, long tickMs, SplittableRandom rng) {
-    long scaled = (long) qps * tickMs;
+  private static int eventsForTick(int qps, SplittableRandom rng) {
+    long scaled = (long) qps * DEFAULT_TICK_MS;
     int base = (int) (scaled / 1_000L);
     long rem = scaled % 1_000L;
     return rem == 0L ? base : (rng.nextInt(1_000) < rem ? base + 1 : base);
   }
 
-  private static void emitFixed(String[] keys, int qps, long tickMs, SplittableRandom rng, EventConsumer consumer) {
-    long scaled = (long) qps * tickMs;
+  private static void emitFixed(String[] keys, int qps, SplittableRandom rng, EventConsumer consumer) {
+    long scaled = (long) qps * DEFAULT_TICK_MS;
     int base = (int) (scaled / 1_000L);
     long rem = scaled % 1_000L;
     for (String key : keys) {
@@ -301,8 +287,8 @@ final class WorkloadGenerator {
     }
 
     @Override
-    public void emitTick(long elapsedMs, long tickMs, EventConsumer consumer) {
-      int total = (int) (((long) ZIPF_TOTAL_QPS * tickMs) / 1_000L);
+    public void emitTick(long elapsedMs, EventConsumer consumer) {
+      int total = (int) (((long) ZIPF_TOTAL_QPS * DEFAULT_TICK_MS) / 1_000L);
       for (int i = 0; i < total; i++) {
         int rank = sampleRank();
         if (!seen[rank]) {
@@ -349,11 +335,11 @@ final class WorkloadGenerator {
     }
 
     @Override
-    public void emitTick(long elapsedMs, long tickMs, EventConsumer consumer) {
+    public void emitTick(long elapsedMs, EventConsumer consumer) {
       int flashQps = elapsedMs >= FLASH_START_MS && elapsedMs < FLASH_END_MS ? FLASH_PEAK_QPS : FLASH_BASE_QPS;
-      emitFixed(flashKeys, flashQps, tickMs, rng, consumer);
-      emitFixed(bgHotKeys, 1_200, tickMs, rng, consumer);
-      emitFixed(bgWarmKeys, 40, tickMs, rng, consumer);
+      emitFixed(flashKeys, flashQps, rng, consumer);
+      emitFixed(bgHotKeys, 1_200, rng, consumer);
+      emitFixed(bgWarmKeys, 40, rng, consumer);
     }
 
     @Override
@@ -368,12 +354,12 @@ final class WorkloadGenerator {
     private long coldSequence;
 
     @Override
-    public void emitTick(long elapsedMs, long tickMs, EventConsumer consumer) {
-      int coldEvents = (int) (((long) FLOOD_COLD_QPS * tickMs) / 1_000L);
+    public void emitTick(long elapsedMs, EventConsumer consumer) {
+      int coldEvents = (int) (((long) FLOOD_COLD_QPS * DEFAULT_TICK_MS) / 1_000L);
       for (int i = 0; i < coldEvents; i++) {
         consumer.accept("cold:" + coldSequence++);
       }
-      int hotPerKey = (int) (((long) FLOOD_HOT_QPS * tickMs) / 1_000L);
+      int hotPerKey = (int) (((long) FLOOD_HOT_QPS * DEFAULT_TICK_MS) / 1_000L);
       for (String key : hotKeys) {
         for (int i = 0; i < hotPerKey; i++) {
           consumer.accept(key);
@@ -402,11 +388,11 @@ final class WorkloadGenerator {
     }
 
     @Override
-    public void emitTick(long elapsedMs, long tickMs, EventConsumer consumer) {
+    public void emitTick(long elapsedMs, EventConsumer consumer) {
       boolean aHot = ((elapsedMs / DRIFT_EPOCH_MS) & 1L) == 0L;
-      emitFixed(setA, aHot ? DRIFT_HOT_QPS : DRIFT_COLD_QPS, tickMs, rng, consumer);
-      emitFixed(setB, aHot ? DRIFT_COLD_QPS : DRIFT_HOT_QPS, tickMs, rng, consumer);
-      emitFixed(warmKeys, DRIFT_WARM_QPS, tickMs, rng, consumer);
+      emitFixed(setA, aHot ? DRIFT_HOT_QPS : DRIFT_COLD_QPS, rng, consumer);
+      emitFixed(setB, aHot ? DRIFT_COLD_QPS : DRIFT_HOT_QPS, rng, consumer);
+      emitFixed(warmKeys, DRIFT_WARM_QPS, rng, consumer);
     }
 
     @Override
@@ -431,10 +417,10 @@ final class WorkloadGenerator {
     }
 
     @Override
-    public void emitTick(long elapsedMs, long tickMs, EventConsumer consumer) {
-      emitFixed(dominantKeys, STORM_DOMINANT_QPS, tickMs, rng, consumer);
-      emitFixed(elevatedKeys, STORM_ELEVATED_QPS, tickMs, rng, consumer);
-      int lowEvents = eventsForTick(STORM_LOW_TOTAL_QPS, tickMs, rng);
+    public void emitTick(long elapsedMs, EventConsumer consumer) {
+      emitFixed(dominantKeys, STORM_DOMINANT_QPS, rng, consumer);
+      emitFixed(elevatedKeys, STORM_ELEVATED_QPS, rng, consumer);
+      int lowEvents = eventsForTick(STORM_LOW_TOTAL_QPS, rng);
       for (int i = 0; i < lowEvents; i++) {
         consumer.accept(lowKeys[lowCursor]);
         if (++lowCursor == lowKeys.length) {
@@ -464,12 +450,12 @@ final class WorkloadGenerator {
     }
 
     @Override
-    public void emitTick(long elapsedMs, long tickMs, EventConsumer consumer) {
+    public void emitTick(long elapsedMs, EventConsumer consumer) {
       int spikeQps =
         elapsedMs >= SURGE_START_MS && elapsedMs < SURGE_END_MS ? SURGE_SPIKE_PEAK_QPS : SURGE_SPIKE_BASE_QPS;
-      emitFixed(steadyKeys, SURGE_STEADY_QPS, tickMs, rng, consumer);
-      emitFixed(spikeKeys, spikeQps, tickMs, rng, consumer);
-      emitFixed(coldBgKeys, SURGE_COLD_BG_QPS, tickMs, rng, consumer);
+      emitFixed(steadyKeys, SURGE_STEADY_QPS, rng, consumer);
+      emitFixed(spikeKeys, spikeQps, rng, consumer);
+      emitFixed(coldBgKeys, SURGE_COLD_BG_QPS, rng, consumer);
     }
 
     @Override

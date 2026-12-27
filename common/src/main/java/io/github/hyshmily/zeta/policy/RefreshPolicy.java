@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.policy;
 
+import lombok.Getter;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -52,6 +53,7 @@ import org.jspecify.annotations.Nullable;
  * zeta.refresh("users:42", loader, RefreshPolicy.syncedImmediate());
  * }</pre>
  */
+@Getter
 public final class RefreshPolicy {
 
   /** Singleton carrying cluster-synced deferred semantics. */
@@ -63,10 +65,23 @@ public final class RefreshPolicy {
   /** Singleton carrying cluster-synced immediate semantics. */
   private static final RefreshPolicy SYNCED_IMMEDIATE = new RefreshPolicy(true, true);
 
-  /** Whether the refresh bypasses active-transaction {@code afterCommit} deferral. */
+  /**
+   * Whether the refresh bypasses active-transaction {@code afterCommit} deferral.
+   * -- GETTER --
+   * Returns whether execution bypasses active-transaction {@code afterCommit} deferral and runs on
+   * the calling thread.
+   *
+   * @return whether transaction deferral is bypassed
+   */
   private final boolean immediate;
 
-  /** Whether a successful local reload also broadcasts a cluster {@code REFRESH}. */
+  /**
+   * Whether a successful local reload also broadcasts a cluster {@code REFRESH}.
+   * -- GETTER --
+   * Returns whether a successful reload broadcasts {@code REFRESH} to peers.
+   *
+   * @return whether cluster sync is enabled
+   */
   private final boolean sync;
 
   private RefreshPolicy(boolean sync, boolean immediate) {
@@ -115,25 +130,6 @@ public final class RefreshPolicy {
    */
   public static RefreshPolicy syncedImmediate() {
     return SYNCED_IMMEDIATE;
-  }
-
-  /**
-   * Returns whether a successful reload broadcasts {@code REFRESH} to peers.
-   *
-   * @return whether cluster sync is enabled
-   */
-  public boolean isSync() {
-    return sync;
-  }
-
-  /**
-   * Returns whether execution bypasses active-transaction {@code afterCommit} deferral and runs on
-   * the calling thread.
-   *
-   * @return whether transaction deferral is bypassed
-   */
-  public boolean isImmediate() {
-    return immediate;
   }
 
   /**

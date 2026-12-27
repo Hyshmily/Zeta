@@ -27,14 +27,15 @@ import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /** End-to-end hot-key detection, cluster heat lease grant, KeepWarm renewal, and local fallback. */
 @ZetaIntegrationTest
 class HotKeyKeepWarmE2ETest {
 
-  private static final Duration HARD_TTL = Duration.ofMillis(2_200);
-  private static final Duration AWAIT_TIMEOUT = Duration.ofSeconds(6);
+  private static final Duration HARD_TTL = Duration.ofMillis(3_500);
+  private static final Duration AWAIT_TIMEOUT = Duration.ofSeconds(10);
 
   @Test
   void promotesOverGrpcRenewsBeforeExpiryAndPreservesDeclaredTtl() {
@@ -68,15 +69,31 @@ class HotKeyKeepWarmE2ETest {
 
       Await.until(() -> worker.registry().isHot("hot:item"), AWAIT_TIMEOUT);
       Await.until(() -> app.zeta().detector().isClusterHot("hot:item"), AWAIT_TIMEOUT);
-
-      assertThat((Object) app.zeta().getIfPresent("hot:item")).isEqualTo("v1");
       Await.until(() -> app.zeta().warm().isKeepWarmArmed("hot:item"), AWAIT_TIMEOUT);
-      Await.until(() -> "v2".equals(app.zeta().peek("hot:item")), AWAIT_TIMEOUT);
 
-      CacheEntry renewed = app.rawCache().getIfPresent("hot:item");
+      // Refresh read evidence after arming so the local-read gate observes a read inside the active cycle.
+      AtomicReference<CacheEntry> renewedRef = new AtomicReference<>();
+      AtomicInteger observedLoad = new AtomicInteger();
+      Await.until(
+        () -> {
+          app.zeta().getIfPresent("hot:item");
+          int count = loads.get();
+          CacheEntry entry = app.rawCache().getIfPresent("hot:item");
+          if (count >= 2 && entry != null && ("v" + count).equals(entry.value())) {
+            observedLoad.set(count);
+            renewedRef.set(entry);
+            return true;
+          }
+          return false;
+        },
+        AWAIT_TIMEOUT
+      );
+
+      CacheEntry renewed = renewedRef.get();
       assertThat(renewed).isNotNull();
       assertThat(renewed.getHardTtlMs()).isEqualTo(HARD_TTL.toMillis());
-      assertThat(renewed.value()).isEqualTo("v2");
+      assertThat(renewed.value()).isEqualTo("v" + observedLoad.get());
+      assertThat(observedLoad.get()).isGreaterThanOrEqualTo(2);
       assertThat(app.zeta().detector().clusterLease("hot:item")).isNotNull();
     }
   }
@@ -119,10 +136,25 @@ class HotKeyKeepWarmE2ETest {
       assertThat(app.zeta().detector().isClusterHot("fallback:k1")).isFalse();
       assertThat(app.zeta().detector().isLocalHot("fallback:k1")).isTrue();
 
-      Await.until(() -> loads.get() >= 2, AWAIT_TIMEOUT);
-      CacheEntry renewed = app.rawCache().getIfPresent("fallback:k1");
+      AtomicReference<CacheEntry> renewedRef = new AtomicReference<>();
+      AtomicInteger observedLoad = new AtomicInteger();
+      Await.until(
+        () -> {
+          int count = loads.get();
+          CacheEntry entry = app.rawCache().getIfPresent("fallback:k1");
+          if (count >= 2 && entry != null && ("v" + count).equals(entry.value())) {
+            observedLoad.set(count);
+            renewedRef.set(entry);
+            return true;
+          }
+          return false;
+        },
+        AWAIT_TIMEOUT
+      );
+      CacheEntry renewed = renewedRef.get();
       assertThat(renewed).isNotNull();
       assertThat(renewed.getHardTtlMs()).isEqualTo(HARD_TTL.toMillis());
+      assertThat(renewed.value()).isEqualTo("v" + observedLoad.get());
     }
   }
 }

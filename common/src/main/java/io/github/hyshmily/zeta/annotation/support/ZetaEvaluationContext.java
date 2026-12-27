@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Objects;
+import lombok.Getter;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.BeanFactory;
@@ -426,7 +427,11 @@ public final class ZetaEvaluationContext implements EvaluationContext {
 
     private final Method method;
     private final @Nullable Object[] args;
+
+    /** The resolved target class ({@code #root.targetClass}). */
+    @Getter
     private final Class<?> targetClass;
+
     private final @Nullable Object target;
 
     /**
@@ -451,15 +456,6 @@ public final class ZetaEvaluationContext implements EvaluationContext {
      */
     public @Nullable Object getTarget() {
       return target;
-    }
-
-    /**
-     * Returns the resolved target class ({@code #root.targetClass}).
-     *
-     * @return the target class
-     */
-    public Class<?> getTargetClass() {
-      return targetClass;
     }
 
     /**

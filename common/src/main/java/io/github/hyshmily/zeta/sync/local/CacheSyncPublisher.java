@@ -164,19 +164,16 @@ public class CacheSyncPublisher {
     }
     int failed = 0;
     long chunkBytes = 0L;
-    List<SyncEntry> chunk = null;
-    List<BroadcastClaim> claims = null;
+    int initial = Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES);
+    List<SyncEntry> chunk = new ArrayList<>(initial);
+    List<BroadcastClaim> claims = new ArrayList<>(initial);
     for (SyncEntry entry : entries) {
       BroadcastClaim claim = claim(entry.key(), entry.version(), SyncType.REFRESH);
       if (claim == null) {
         continue;
       }
       long cost = entryCost(entry);
-      if (chunk == null || claims == null) {
-        int initial = Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES);
-        chunk = new ArrayList<>(initial);
-        claims = new ArrayList<>(initial);
-      } else if (chunkFull(chunk, chunkBytes, cost)) {
+      if (chunkFull(chunk, chunkBytes, cost)) {
         failed += publishRefreshChunk(chunk, claims);
         chunk.clear();
         claims.clear();
@@ -186,7 +183,7 @@ public class CacheSyncPublisher {
       claims.add(claim);
       chunkBytes += cost;
     }
-    if (chunk != null && claims != null && !chunk.isEmpty()) {
+    if (!chunk.isEmpty()) {
       failed += publishRefreshChunk(chunk, claims);
     }
     return failed;

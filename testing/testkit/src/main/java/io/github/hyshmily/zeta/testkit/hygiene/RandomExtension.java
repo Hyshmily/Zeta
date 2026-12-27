@@ -63,7 +63,6 @@ public final class RandomExtension implements BeforeEachCallback, ParameterResol
 
   @Override
   public void handleTestExecutionException(ExtensionContext context, Throwable throwable) throws Throwable {
-    @Nullable
     Long activeSeed = currentSeed(context);
     if (activeSeed != null) {
       String className = context.getTestClass().map(Class::getName).orElse("UnknownClass");
@@ -80,7 +79,6 @@ public final class RandomExtension implements BeforeEachCallback, ParameterResol
   }
 
   private static long resolveSeed() {
-    @Nullable
     String configured = System.getProperty(SEED_KEY);
     if (configured != null && !configured.isBlank()) {
       return Long.parseLong(configured.trim());

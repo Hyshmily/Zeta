@@ -134,6 +134,7 @@ jobs:
           # Keep the repository layout so worker/Dockerfile finds target/zeta-worker-*-exec.jar.
           cp "worker/target/zeta-worker-${VERSION}-exec.jar" "${PKDIR}/worker/target/"
           cp worker/Dockerfile worker/docker-compose.yml worker/docker-compose.build.yml worker/kubernetes.yaml worker/.dockerignore "${PKDIR}/worker/"
+          cp -r deploy "${PKDIR}/"
           cp -r docs "${PKDIR}/"
           cp README.md README.zh.md CHANGELOG.md LICENSE "${PKDIR}/"
           (cd packaging && zip -r "../zeta-worker-${VER}.zip" "zeta-worker-${VER}")

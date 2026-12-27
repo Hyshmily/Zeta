@@ -161,9 +161,7 @@ class ProxySupportTest {
 
     assertThat(ProxySupport.deepestSingletonTarget(self)).isNull();
     assertThat(ProxySupport.unwrap(self, load)).isSameAs(self);
-    assertThat(ProxySupport.chain(self, load).layers())
-      .usingElementComparator((x, y) -> x == y ? 0 : 1)
-      .containsExactly((Advised) self);
+    assertThat(ProxySupport.chain(self, load).layers()).satisfiesExactly(layer -> assertThat(layer).isSameAs(self));
 
     AtomicReference<Object> aRef = new AtomicReference<>();
     AtomicReference<Object> bRef = new AtomicReference<>();
@@ -174,9 +172,10 @@ class ProxySupportTest {
 
     assertThat(ProxySupport.deepestSingletonTarget(a)).isNull();
     assertThat(ProxySupport.unwrap(a, load)).isSameAs(b);
-    assertThat(ProxySupport.chain(a, load).layers())
-      .usingElementComparator((x, y) -> x == y ? 0 : 1)
-      .containsExactly((Advised) a, (Advised) b);
+    assertThat(ProxySupport.chain(a, load).layers()).satisfiesExactly(
+      layer -> assertThat(layer).isSameAs(a),
+      layer -> assertThat(layer).isSameAs(b)
+    );
 
     AtomicReference<Object> cRef = new AtomicReference<>();
     AtomicReference<Object> dRef = new AtomicReference<>();
@@ -190,9 +189,11 @@ class ProxySupportTest {
 
     assertThat(ProxySupport.deepestSingletonTarget(c)).isNull();
     assertThat(ProxySupport.unwrap(c, load)).isSameAs(e);
-    assertThat(ProxySupport.chain(c, load).layers())
-      .usingElementComparator((x, y) -> x == y ? 0 : 1)
-      .containsExactly((Advised) c, (Advised) d, (Advised) e);
+    assertThat(ProxySupport.chain(c, load).layers()).satisfiesExactly(
+      layer -> assertThat(layer).isSameAs(c),
+      layer -> assertThat(layer).isSameAs(d),
+      layer -> assertThat(layer).isSameAs(e)
+    );
     assertThat(equalityCalls).hasValue(0);
   }
 
@@ -210,7 +211,13 @@ class ProxySupportTest {
     Object bareJdk = Proxy.newProxyInstance(
       ChildApi.class.getClassLoader(),
       new Class<?>[] { ChildApi.class, BaseApi.class },
-      (proxy, method, args) -> null
+      (proxy, method, args) ->
+        switch (method.getName()) {
+          case "equals" -> proxy == args[0];
+          case "hashCode" -> System.identityHashCode(proxy);
+          case "toString" -> "BareJdk@" + Integer.toHexString(System.identityHashCode(proxy));
+          default -> null;
+        }
     );
 
     assertThat(ProxySupport.isPlain(PlainService.class)).isTrue();

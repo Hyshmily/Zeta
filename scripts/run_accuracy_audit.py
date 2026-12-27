@@ -12,46 +12,26 @@ from pathlib import Path
 import harness
 
 MAIN_CLASS = "io.github.hyshmily.zeta.benchmark.accuracy.DetectionAccuracyAudit"
-DEFAULT_JAR = harness.ROOT / "benchmark" / "target" / "benchmarks.jar"
+DEFAULT_JAR = harness.BENCHMARK_JAR
 DEFAULT_TIMEOUT_S = 300.0
 
-
-def run_java(java: str, args: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [java, *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=timeout_s,
-    )
+run_java = harness.run_java
+fenced = harness.fenced
 
 
 def read_java_version(java: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> str:
     """Return the version banner reported by `java -version`."""
-    try:
-        proc = run_java(java, ["-version"], timeout_s)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"java -version timed out after {timeout_s:g}s") from exc
-    banner = (proc.stderr or proc.stdout).strip()
-    if proc.returncode != 0:
-        raise RuntimeError(f"java -version failed with exit code {proc.returncode}: {banner}")
-    return banner
+    return harness.read_java_version(java, timeout_s, runner=run_java)
 
 
 def build_command(jar: Path, seed: int | None = None, scenarios: str | None = None) -> list[str]:
     """Build the Java argument vector for DetectionAccuracyAudit."""
-    args = ["-cp", str(jar), "-Djol.magicFieldOffset=true", MAIN_CLASS]
+    args = ["-cp", str(jar), MAIN_CLASS]
     if seed is not None:
         args += ["--seed", str(seed)]
     if scenarios:
         args += ["--scenarios", scenarios]
     return args
-
-
-def fenced(text: str) -> list[str]:
-    return ["```text", text, "```", ""]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -92,7 +72,8 @@ def main(argv: list[str] | None = None) -> int:
     stdout, stderr = result.stdout.strip(), result.stderr.strip()
     if result.returncode != 0:
         print(f"ERROR: DetectionAccuracyAudit failed (exit {result.returncode})", file=sys.stderr)
-        if detail := "\n".join(filter(None, (stderr, stdout))):
+        detail = "\n".join(filter(None, (stderr, stdout)))
+        if detail:
             print(detail, file=sys.stderr)
         return 1
 
@@ -114,14 +95,7 @@ def main(argv: list[str] | None = None) -> int:
         sections += ["### stderr", "", *fenced(stderr)]
 
     report = "\n".join(sections).rstrip() + "\n"
-    if args.output is None:
-        sys.stdout.write(report)
-    else:
-        output = args.output.resolve()
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(report, encoding="utf-8")
-        print(f"Wrote detection accuracy report to {output}")
-    harness.append_step_summary(report)
+    harness.emit_report(report, args.output, "detection accuracy report")
     return 0
 
 

@@ -294,7 +294,7 @@ public final class HeatDirectory {
           return existing;
         }
 
-        if (existing != null && aliveResident && isStaleCrossNodeCool(existing, key, incoming)) {
+        if (aliveResident && isStaleCrossNodeCool(existing, key, incoming)) {
           result[0] = LeaseOutcome.SKIPPED_GHOST;
           return existing;
         }

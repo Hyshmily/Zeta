@@ -39,7 +39,6 @@ import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.ToDoubleFunction;
 import java.util.function.ToLongFunction;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
@@ -183,8 +182,13 @@ public class ZetaMicrometerAutoConfiguration {
         gauge(registry, "zeta.cluster.healthy", "Worker cluster health (1=healthy, 0=unhealthy)", "state", hv, v ->
           v.isClusterHealthy() ? 1L : 0L
         );
-        gauge(registry, "zeta.cluster.workers.alive", "Currently alive Worker nodes", "workers", hv, v ->
-          v.aliveWorkerCount()
+        gauge(
+          registry,
+          "zeta.cluster.workers.alive",
+          "Currently alive Worker nodes",
+          "workers",
+          hv,
+          HealthView::aliveWorkerCount
         );
       });
       workerListenerProvider.ifAvailable(wl -> {
@@ -280,17 +284,13 @@ public class ZetaMicrometerAutoConfiguration {
   }
 
   private static void registerReporterMeters(KeyReporter reporter, MeterRegistry registry) {
-    gaugeDouble(
-      registry,
-      "zeta.reporter.queue.depth",
-      "Queued reporter shard batches (NaN before start)",
-      "batches",
-      reporter,
-      r -> {
-        KeyReporter.DispatcherStats stats = r.dispatcherStats();
-        return stats == null ? Double.NaN : (double) stats.depth();
-      }
-    );
+    Gauge.builder("zeta.reporter.queue.depth", reporter, r -> {
+      KeyReporter.DispatcherStats stats = r.dispatcherStats();
+      return stats == null ? Double.NaN : (double) stats.depth();
+    })
+      .description("Queued reporter shard batches (NaN before start)")
+      .baseUnit("batches")
+      .register(registry);
     counter(registry, "zeta.reporter.dropped", "Reporter batches dropped", "batches", reporter, r ->
       dispatcherStat(r, KeyReporter.DispatcherStats::dropped)
     );
@@ -341,17 +341,6 @@ public class ZetaMicrometerAutoConfiguration {
       .description(description)
       .baseUnit(baseUnit)
       .register(registry);
-  }
-
-  private static <T> void gaugeDouble(
-    MeterRegistry registry,
-    String name,
-    String description,
-    String baseUnit,
-    T target,
-    ToDoubleFunction<T> value
-  ) {
-    Gauge.builder(name, target, value).description(description).baseUnit(baseUnit).register(registry);
   }
 
   private static <T> void counter(

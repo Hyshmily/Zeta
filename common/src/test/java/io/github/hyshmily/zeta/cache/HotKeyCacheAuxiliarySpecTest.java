@@ -302,4 +302,67 @@ class HotKeyCacheAuxiliarySpecTest {
       verify(warmScheduler, never()).scheduleIfEligible(anyString(), any(CacheEntry.class), any());
     }
   }
+
+  @Test
+  @DisplayName("getAllAsync triggers async batch soft refresh for stale hits and closes retry window on failure")
+  void getAllAsyncBatchSoftRefreshHitAndFailure(VirtualClock clock) throws Exception {
+    try (
+      ZetaFixture fixture = ZetaFixture.builder()
+        .clock(clock)
+        .cacheProperties(props -> props.setTtlJitter(0.0d))
+        .build()
+    ) {
+      fixture.cache().put("ab:1", "old-1", 60_000L, 1_000L, false, false);
+      fixture.cache().put("ab:2", "old-2", 60_000L, 1_000L, false, false);
+      clock.advanceMono(Duration.ofSeconds(2));
+
+      CompletableFuture<Map<String, String>> pending = new CompletableFuture<>();
+      Map<String, String> served = fixture
+        .cache()
+        .getAllAsync(List.of("ab:1", "ab:2"), keys -> pending, GetPolicy.defaults())
+        .toCompletableFuture()
+        .get(5, TimeUnit.SECONDS);
+      assertThat(served).containsEntry("ab:1", "old-1").containsEntry("ab:2", "old-2");
+
+      pending.complete(Map.of("ab:1", "new-1"));
+      assertThat(fixture.rawCache().getIfPresent("ab:1").value()).isEqualTo("new-1");
+      assertThat(fixture.rawCache().getIfPresent("ab:2").getSoftExpireAtMs()).isEqualTo(
+        fixture.rawCache().getIfPresent("ab:2").getHardExpireAtMs()
+      );
+
+      fixture.cache().put("ab:3", "old-3", 60_000L, 1_000L, false, false);
+      clock.advanceMono(Duration.ofSeconds(2));
+      Map<String, String> failedServed = fixture
+        .cache()
+        .<String>getAllAsync(
+          List.of("ab:3"),
+          keys -> CompletableFuture.<Map<String, String>>failedFuture(new IllegalStateException("async down")),
+          GetPolicy.defaults()
+        )
+        .toCompletableFuture()
+        .get(5, TimeUnit.SECONDS);
+      assertThat(failedServed).containsEntry("ab:3", "old-3");
+      assertThat(fixture.rawCache().getIfPresent("ab:3").getSoftExpireAtMs()).isEqualTo(
+        fixture.rawCache().getIfPresent("ab:3").getHardExpireAtMs()
+      );
+
+      fixture.cache().put("ab:4", "old-4", 60_000L, 1_000L, false, false);
+      clock.advanceMono(Duration.ofSeconds(2));
+      Map<String, String> thrownServed = fixture
+        .cache()
+        .<String>getAllAsync(
+          List.of("ab:4"),
+          keys -> {
+            throw new IllegalStateException("sync throw");
+          },
+          GetPolicy.defaults()
+        )
+        .toCompletableFuture()
+        .get(5, TimeUnit.SECONDS);
+      assertThat(thrownServed).containsEntry("ab:4", "old-4");
+      assertThat(fixture.rawCache().getIfPresent("ab:4").getSoftExpireAtMs()).isEqualTo(
+        fixture.rawCache().getIfPresent("ab:4").getHardExpireAtMs()
+      );
+    }
+  }
 }

@@ -63,4 +63,4 @@ spec:
             severity: warning
           annotations:
             summary: "Zeta Worker is dropping HOT/COOL decisions"
-            description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is dropping decisions on publish failure, saturation, or shutdown."
+            description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is dropping {{ $labels.kind }} decisions on publish failure, saturation, or shutdown."

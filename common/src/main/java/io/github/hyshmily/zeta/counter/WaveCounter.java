@@ -1130,7 +1130,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    */
   private static int beaconMaskOf(int hotLimit) {
     long wantBits = Math.max(1L, Math.min(hotLimit, MAX_HOT_LIMIT) * 32L);
-    if (wantBits <= 1L) {
+    if (wantBits == 1L) {
       return 0;
     }
     long bits = Long.highestOneBit(wantBits - 1) << 1;
@@ -1882,10 +1882,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // large map allocation; the new reservoir owns its estimate, which starts at zero. The mode
     // travels with the table, so a bounded counter never publishes an unbounded cycle.
     int nextCapacity = (int) Math.min(current.approxSize(), MAX_RESERVOIR_PREALLOC);
-    Reservoir next = new Reservoir(nextCapacity > 16 ? nextCapacity : 0, current.bounded());
-
     // (rotate-table): the fresh table is live; the retired reservoir accepts no new reservation.
-    reservoir = next;
+    reservoir = new Reservoir(nextCapacity > 16 ? nextCapacity : 0, current.bounded());
     current.retire();
 
     // (settle-writes): hot merges first (exact). A reservation that succeeded before the retire is
@@ -2011,7 +2009,6 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       }
       // Contended: publish the spill once, then every writer routes through it.
       LongAdder created = new LongAdder();
-      @Nullable
       LongAdder existing = (LongAdder) OVERFLOW.compareAndExchange(this, null, created);
       (existing != null ? existing : created).add(delta);
     }
@@ -4520,7 +4517,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     private static final int RELEASE_UNDO_RAISE_COVER = BEACON_MEMORY_TIDES + RETURN_BUDGET;
 
     /** Position-domain state (floor, retreat target, anchors). */
-    final Positions positions = new Positions(PROMOTION_FLOOR);
+    final Positions positions = new Positions();
 
     /** Regime-switch debounce accumulators (wall-clock ms). */
     private final Regime debounce = new Regime();
@@ -4929,19 +4926,21 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         return false;
       }
       if (walk.up) {
-        return switch (raiseEnding(renewal)) {
+        switch (raiseEnding(renewal)) {
           case CONFIRMED -> confirmRaiseWalk(renewal);
           case CRASHED -> undoWalk(RAISE, WalkEnding.CRASHED);
           case FAILED -> undoWalk(RAISE, WalkEnding.FAILED);
           case WALKING -> stepRaiseWalk(remain, hotLimit, boundary, renewal, hotColdRatio);
-        };
+        }
+      } else {
+        switch (releaseEnding(renewal)) {
+          case CONFIRMED -> confirmReleaseWalk(renewal);
+          case CRASHED -> undoWalk(RELEASE, WalkEnding.CRASHED);
+          case FAILED -> undoWalk(RELEASE, WalkEnding.FAILED);
+          case WALKING -> stepReleaseWalk();
+        }
       }
-      return switch (releaseEnding(renewal)) {
-        case CONFIRMED -> confirmReleaseWalk(renewal);
-        case CRASHED -> undoWalk(RELEASE, WalkEnding.CRASHED);
-        case FAILED -> undoWalk(RELEASE, WalkEnding.FAILED);
-        case WALKING -> stepReleaseWalk();
-      };
+      return true;
     }
 
     /**
@@ -5043,7 +5042,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     private int computeNextReleaseStep() {
       int curFloor = positions.floor;
       int nextFloor = Math.max(PROMOTION_FLOOR, curFloor - releaseStride());
-      if (nextFloor <= PROMOTION_FLOOR) {
+      if (nextFloor == PROMOTION_FLOOR) {
         return nextFloor;
       }
       int curEffective = effectiveFloorFor(curFloor, tideWindowMs);
@@ -5162,7 +5161,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     }
 
     /** Undoes a walk to its frozen base: the geometric return plus the ladder pricing. */
-    private boolean undoWalk(Ladder.Direction direction, WalkEnding ending) {
+    private void undoWalk(Ladder.Direction direction, WalkEnding ending) {
       Walk walk = Objects.requireNonNull(this.walk, "undoWalk is only called during a walk");
       // A walk that crashed before moving has nothing to return to; entering the retreat state
       // would spend a tide on a zero-step descent and swallow that tide's decision.
@@ -5191,7 +5190,6 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       } else {
         ladder.crash(direction);
       }
-      return true;
     }
 
     /**
@@ -5204,7 +5202,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * {@code 0.08 - margin < 0}, which no live renewal can undercut — the veto would be
      * permanently disarmed.
      */
-    private boolean confirmRaiseWalk(double renewal) {
+    private void confirmRaiseWalk(double renewal) {
       Walk walk = Objects.requireNonNull(this.walk, "confirmRaiseWalk is only called during a raise walk");
       int baseFloor = walk.baseFloor;
       double confirmedRenewal = Math.max(renewal, rates.smoothedRenewal);
@@ -5214,7 +5212,6 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       state.auditTides = 0;
       positions.anchorD = baseFloor;
       positions.anchorD_Renewal = confirmedRenewal;
-      return true;
     }
 
     /**
@@ -5222,7 +5219,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      * distressed (some member earns, none of them enough) and the floor has room to climb. An
      * at-target tide holds so the confirmation streak can accumulate without moving.
      */
-    private boolean stepRaiseWalk(int remain, int hotLimit, long boundary, double renewal, double hotColdRatio) {
+    private void stepRaiseWalk(int remain, int hotLimit, long boundary, double renewal, double hotColdRatio) {
       if (
         renewal >= RAISE_MIN_RENEWAL &&
         belowHealthyRenewal(renewal) &&
@@ -5231,24 +5228,21 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       ) {
         stepRaiseFloor(remain, hotLimit, boundary, hotColdRatio);
       }
-      return true;
     }
 
     /** Completes a confirmed release walk: plants the veto anchor at the descended floor. */
-    private boolean confirmReleaseWalk(double renewal) {
+    private void confirmReleaseWalk(double renewal) {
       positions.anchorD = positions.floor;
       positions.anchorD_Renewal = Math.max(renewal, rates.smoothedRenewal);
       endWalk();
       ladder.reward(RELEASE);
-      return true;
     }
 
     /** Advances a release walk in the WALKING state: one noise-priced step down. */
-    private boolean stepReleaseWalk() {
+    private void stepReleaseWalk() {
       if (isAbovePromoteFloor()) {
         positions.floor = computeNextReleaseStep();
       }
-      return true;
     }
 
     /**
@@ -5350,8 +5344,8 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
       int anchorD;
       int floor;
 
-      private Positions(int seedFloor) {
-        this.floor = seedFloor;
+      private Positions() {
+        this.floor = PROMOTION_FLOOR;
       }
 
       /** Full wipe: the floor returns to the seed, the anchor and the retreat target clear. */

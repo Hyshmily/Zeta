@@ -217,7 +217,7 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
     @Override
     public <ID> KeyRegistration suffixLoader(
       Function<String, ? extends @Nullable ID> parser,
-      Function<ID, @Nullable ?> loader
+      Function<ID, ? extends @Nullable Object> loader
     ) {
       assertOpen();
       requirePrefixForSuffix("suffixLoader", "loader");

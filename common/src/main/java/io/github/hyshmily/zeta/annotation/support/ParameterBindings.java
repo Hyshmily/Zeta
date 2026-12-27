@@ -38,7 +38,7 @@ import org.springframework.core.ResolvableType;
  * move an alias to another slot nor make an out-of-range alias resolve to its own slot.
  *
  * <p>This class also provides the two argument-shape conversions required by the annotation layer
- * outside SpEL: packing arguments into the exact shape required by {@link Method#invoke}, and
+ * outside SpEL: packing arguments into the exact shape required by {@link Method#invoke(Object, Object...)}, and
  * snapshotting array arguments for retained background-refresh loaders.
  */
 @Internal
@@ -184,7 +184,7 @@ public final class ParameterBindings {
   }
 
   /**
-   * Adapts an invocation argument array to the packed shape required by {@link Method#invoke} using
+   * Adapts an invocation argument array to the packed shape required by {@link Method#invoke(Object, Object...)} using
    * a signature already resolved by the caller, so a repeated refresh pays neither the
    * {@code getParameterTypes()} clone nor the varargs check.
    *
@@ -405,7 +405,6 @@ public final class ParameterBindings {
     @Nullable
     Object[] packed = null;
     for (int i = 0; i < count; i++) {
-      @Nullable
       Object adapted = adaptArgument(types[i], args[i]);
       if (adapted != args[i]) {
         if (packed == null) {
@@ -428,8 +427,9 @@ public final class ParameterBindings {
 
   /**
    * Copies an erased {@code Object[]} into a newly allocated array of the specified reference array
-   * type.
+   * type. Callers guarantee {@code expectedType} is a non-primitive array class.
    */
+  @SuppressWarnings("unchecked")
   private static @Nullable Object[] copyReferenceArray(@Nullable Object[] erased, Class<?> expectedType) {
     return Arrays.copyOf(erased, erased.length, (Class<? extends Object[]>) expectedType);
   }

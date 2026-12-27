@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.time.Duration;
 import java.util.Objects;
+import lombok.Getter;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -58,10 +59,28 @@ public final class EntryView {
   /** Node-local monotonic hard-expiry instant ({@link Long#MAX_VALUE} = permanent). */
   private final long hardExpireAtMs;
 
-  /** Whether the soft window had closed at snapshot time. */
+  /**
+   * Whether the soft window had closed at snapshot time.
+   * -- GETTER --
+   * Returns whether the soft window had closed at snapshot time. An entry with no soft window
+   * ({@link #hasSoftTtl()} is {@code false}) always answers {@code false} here, so this flag alone
+   * cannot distinguish "window still open" from "no window".
+   *
+   * @return {@code true} if soft-expired at snapshot time
+   */
+  @Getter
   private final boolean softExpired;
 
-  /** Whether the hard expiry had passed at snapshot time. */
+  /**
+   * Whether the hard expiry had passed at snapshot time.
+   * -- GETTER --
+   * Returns whether the hard expiry had passed at snapshot time. A snapshot with this flag set
+   * describes an entry that is no longer servable, even though the snapshot itself still carries
+   * the value.
+   *
+   * @return {@code true} if hard-expired at snapshot time
+   */
+  @Getter
   private final boolean hardExpired;
 
   /** The cached value, or {@code null} when the entry carries none. */
@@ -113,28 +132,6 @@ public final class EntryView {
    */
   public long dataVersion() {
     return dataVersion;
-  }
-
-  /**
-   * Returns whether the soft window had closed at snapshot time. An entry with no soft window
-   * ({@link #hasSoftTtl()} is {@code false}) always answers {@code false} here, so this flag alone
-   * cannot distinguish "window still open" from "no window".
-   *
-   * @return {@code true} if soft-expired at snapshot time
-   */
-  public boolean isSoftExpired() {
-    return softExpired;
-  }
-
-  /**
-   * Returns whether the hard expiry had passed at snapshot time. A snapshot with this flag set
-   * describes an entry that is no longer servable, even though the snapshot itself still carries
-   * the value.
-   *
-   * @return {@code true} if hard-expired at snapshot time
-   */
-  public boolean isHardExpired() {
-    return hardExpired;
   }
 
   /**

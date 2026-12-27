@@ -48,7 +48,8 @@ def free_ports(count: int) -> list[int]:
         socks = [stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) for _ in range(count)]
         for sock in socks:
             sock.bind(("127.0.0.1", 0))
-        return [int(sock.getsockname()[1]) for sock in socks]
+        ports = [int(sock.getsockname()[1]) for sock in socks]
+    return ports
 
 
 def locate_worker_jar(root: pathlib.Path) -> pathlib.Path:
@@ -61,8 +62,10 @@ def locate_worker_jar(root: pathlib.Path) -> pathlib.Path:
 
 def check_alive(exited: Exited | None, what: str) -> None:
     """Fail fast instead of waiting out the startup deadline when the Worker already exited."""
-    if exited is not None and (code := exited()) is not None:
-        raise RuntimeError(f"Worker exited early with code {code} while waiting for {what}")
+    if exited is not None:
+        code = exited()
+        if code is not None:
+            raise RuntimeError(f"Worker exited early with code {code} while waiting for {what}")
 
 
 def _http_opener() -> urllib.request.OpenerDirector:
@@ -250,7 +253,8 @@ def run_process_mode(root: pathlib.Path, timeout_s: float, stop_timeout_s: float
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5.0)
-                if output := log_path.read_text(encoding="utf-8", errors="replace"):
+                output = log_path.read_text(encoding="utf-8", errors="replace")
+                if output:
                     print(output, file=sys.stderr)
                 raise
 
@@ -318,7 +322,8 @@ def run_docker_mode(
             raise AssertionError(f"Container exited with code {code} after graceful stop (expected 0 or 143)")
         print(f"[smoke:docker] stopped cleanly (exit code {code})")
     except BaseException:
-        if logs := container_logs(container):
+        logs = container_logs(container)
+        if logs:
             print(f"--- docker logs {container} ---\n{logs}\n--- end docker logs ---", file=sys.stderr)
         raise
     finally:

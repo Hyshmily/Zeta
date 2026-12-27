@@ -239,7 +239,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
 
       BindResult<List<String>> boundTokens = binder.bind(AUTH_TOKENS_PREFIX, Bindable.listOf(String.class));
       if (boundTokens.isBound()) {
-        newTokens = validateAuthTokens(boundTokens.get());
+        newTokens = TransportProperties.requireNormalizedAuthTokens(AUTH_TOKENS_PREFIX, boundTokens.get());
       }
     } catch (RuntimeException e) {
       throw new IllegalStateException("invalid configuration in '" + path + "': " + messageOf(e), e);
@@ -261,15 +261,6 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
       log.info("Reloaded transport auth tokens from '{}': count={}", path, newTokens.size());
     }
     return new ReloadResult(reloaded, ruleResolver.hash(), ruleResolver.ruleCount(), ruleResolver.reloadCount());
-  }
-
-  private static List<String> validateAuthTokens(List<String> tokens) {
-    TransportProperties probe = new TransportProperties();
-    probe.setAuthTokens(tokens);
-    if (!probe.isAuthTokensValid()) {
-      throw new IllegalStateException("zeta.transport.auth-tokens must not be null or contain blank entries");
-    }
-    return probe.normalizedAuthTokens();
   }
 
   private static String messageOf(Throwable error) {
@@ -307,12 +298,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
 
   @Override
   public void stop() {
-    lifecycleLock.lock();
-    try {
-      closeWatcher();
-    } finally {
-      lifecycleLock.unlock();
-    }
+    close();
   }
 
   @Override

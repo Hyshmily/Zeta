@@ -2,14 +2,14 @@
 Expand the name of the chart.
 */}}
 {{- define "zeta-worker.name" -}}
-{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
+{{ default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
 Create a default fully qualified app name.
 */}}
 {{- define "zeta-worker.fullname" -}}
-{{- if .Values.fullnameOverride }}
+{{ if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
 {{- $name := default .Chart.Name .Values.nameOverride }}
@@ -25,7 +25,7 @@ Create a default fully qualified app name.
 Chart label value.
 */}}
 {{- define "zeta-worker.chart" -}}
-{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
@@ -52,5 +52,5 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 Resolved container image tag.
 */}}
 {{- define "zeta-worker.imageTag" -}}
-{{- default .Chart.AppVersion .Values.image.tag }}
+{{ default .Chart.AppVersion .Values.image.tag }}
 {{- end }}

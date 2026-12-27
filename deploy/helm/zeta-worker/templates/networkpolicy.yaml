@@ -14,6 +14,10 @@ spec:
   ingress:
     - from:
         - podSelector: {}
+        {{- with .Values.networkPolicy.appNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: 9090

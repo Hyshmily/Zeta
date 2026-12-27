@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import org.jspecify.annotations.Nullable;
 
@@ -70,9 +71,7 @@ public final class CacheKeysPolicy {
           escaped = new StringBuilder(length + 8).append(text, 0, i);
         }
         escaped
-          .append("\\u")
-          .append(Character.forDigit((ch >>> 12) & 0xF, 16))
-          .append(Character.forDigit((ch >>> 8) & 0xF, 16))
+          .append("\\u00")
           .append(Character.forDigit((ch >>> 4) & 0xF, 16))
           .append(Character.forDigit(ch & 0xF, 16));
       } else if (escaped != null) {
@@ -132,7 +131,7 @@ public final class CacheKeysPolicy {
    */
   public static boolean startsWith(@Nullable String prefix, String key) {
     requireValidPrefix(prefix);
-    return key.startsWith(prefix);
+    return key.startsWith(Objects.requireNonNull(prefix));
   }
 
   /**

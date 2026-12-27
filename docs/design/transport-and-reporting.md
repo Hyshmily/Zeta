@@ -234,7 +234,7 @@ frame (at most `FANOUT_BATCH_FRAMES = 32` inner frames and `maxBatchBytes`, capp
 wrapper. Targeted sends, excluded-instance sends and already-batched frames are not nested into a
 new bundle. A sync batch still passes through `Session.offer(frame, true)` so `syncPending` keeps
 enforcing the per-session byte budget. `SessionRegistry.drainPending(timeoutMs)` waits for shard
-queues to drain, which `GrpcWorkerServer.close()` calls (1000 ms budget) before completing
+queues to drain via `FanoutShard.awaitPending(deadline)`, which `GrpcWorkerServer.close()` calls (1000 ms budget) before completing
 downlink streams, so COOL decisions queued just before shutdown still reach connected peers; the
 redundant `Session.drain` branch was removed. Owner: `SessionRegistry`, `SessionRegistry.FanoutShard`,
 `GrpcWorkerServer`.
@@ -260,8 +260,10 @@ downlinks, and `SessionRegistry.closeAll()` sets the refusal flag and empties th
 `registryLock`, so a downlink accepted in between finds the flag set and completes itself. The order
 that completed the sessions first and only then stopped the server left a session registered in
 between that nobody completed: `awaitTermination` ran its full five seconds on every shutdown and
-then killed the server. Registration also counts inside the session's own monitor, which
-`Session.close()` takes, so a cancel that lands before the publish is counted as neither opened nor
+then killed the server. Registration also counts through `Session.markRegistered()` (and refusal through
+`Session.suppressClose()`) while `registryLock` stays held through publication and
+`opened.incrementAndGet()`, encapsulating each `Session` and `FanoutShard` monitor on its owning
+class so a cancel that lands before the publish is counted as neither opened nor
 closed, and cannot leave a closed session in the index with no live stream behind it. Completing the
 downlinks is not enough on its own: a peer closes its uplink when it observes the downlink ending,
 and an App behind a partition or frozen mid-callback never observes anything, so the endpoint closes
@@ -468,8 +470,13 @@ frame, so no per-field `position + width > limit` branch is repeated on the hot 
 are structural rather than defensive: a string's declared length is checked because that length also
 advances the cursor, so a bogus value would misalign every field behind it instead of failing; and a
 count-driven frame (report, batch) must end exactly at its last entry, so a sender and receiver that
-disagree about a count reject the frame instead of importing a prefix of it. Owner: `ByteReader`,
-`WireCodec`.
+disagree about a count reject the frame instead of importing a prefix of it. `WireCodecFuzzTest`
+pins this boundary contract (allowing only `IllegalArgumentException` for structural, length, or
+trailing-byte errors and `IndexOutOfBoundsException` for truncated headers/payloads, checking
+rejected tenant predicates return `null` cleanly without throwing unexpected errors, and comparing
+decoded `ReportMessage` fields explicitly via `assertReportEquals`). Failure prevented: silent
+partial frame decoding, misaligned cursor reads, and fuzz false positives/negatives masking real
+decoder bugs. Owner: `ByteReader`, `WireCodec`.
 
 **Inbound is pulled in a bounded batch, not one frame at a time.** The Worker disables automatic
 inbound flow control and requests four messages up front, then two more after each pair consumed.
@@ -649,7 +656,9 @@ the existing file and truncated to eight bytes. A crash in the middle could leav
 exactly eight bytes containing a mix of the old and new values, so the size check could not see the
 damage and the next start read a corrupted epoch. The replacement is now a same-directory temporary
 file, forced to disk and renamed over the target, so a crash leaves either the complete old value
-or the complete new one. Owner: `WorkerEpochStore.writeEpoch`.
+or the complete new one. Each `channel.write(buffer)` call rejects a `<= 0` return with an
+`IOException` so a non-progressing channel cannot spin indefinitely inside
+`while (buffer.hasRemaining())`. Owner: `WorkerEpochStore.writeEpoch`.
 
 **The epoch file is not replaceable by a clock.** `System.nanoTime()` resets with the JVM, and
 `TimeSource.monotonicMillis()` is `BOOT_WALL_MS + uptime`, so at the instant the epoch is minted it
@@ -1010,8 +1019,11 @@ are omitted or namespace names change. Owner: `ZetaGrpcTransportAutoConfiguratio
 **`GrpcAppLinks` state machine and lock-free `onNodeRemoved`.** Holding the link registry lock
 while notifying removal callbacks risked deadlocks against health/ring listeners re-entering link
 queries. `GrpcAppLinks` tracks connection lifecycle through an explicit state machine and emits
-`onNodeRemoved` lock-free outside state transitions. Failure prevented: shutdown/reconnect deadlock
-between transport links and `ClusterHealth`. Owner: `GrpcAppLinks`.
+`onNodeRemoved` lock-free outside state transitions; its constructor shuts down any owned
+`scheduler` and closes `ownedTls` if executor initialization throws, preventing leaked threads or
+file watchers on partial construction. Failure prevented: shutdown/reconnect deadlock
+between transport links and `ClusterHealth`, and leaked resources on failed startup. Owner:
+`GrpcAppLinks`.
 
 **Decoupled Worker `permitKeepAlive` ceiling (`min(7.5s, 3/4 * keepAlive)`).** Requiring identical
 `keep-alive-time` values on both App and Worker caused `GOAWAY too_many_pings` storms during rolling
@@ -1038,8 +1050,11 @@ stay alive. Credentials load either from a Spring Boot `SslBundles` name
 `reload-on-update` listener) or from direct PEM files watched by `FileWatcher` (parent-directory
 `WatchService` handling Kubernetes `..data` symlink swaps, length-delimited SHA-256 fingerprint,
 debounce, and fallback polling; corrupt or partial writes log a warning and retain the last valid
-credentials). Failure prevented: `UNAUTHENTICATED` outages during token rotation, timing side
-channels, handshake failures pairing mismatched rotated cert/key generations, and expired-cert
+credentials). `ReloadableTls.start()` starts `FileWatcher` before publishing `watcher` and
+`started`, closing the created watcher if `start()` throws so a failed start neither leaks the
+watcher nor poisons retries. Failure prevented: `UNAUTHENTICATED` outages during token rotation, timing side
+channels, handshake failures pairing mismatched rotated cert/key generations, leaked or stuck
+file-watcher initialization, and expired-cert
 restarts. Owner: `TransportProperties`, `GrpcWorkerServer`, `GrpcAppLinks`, `ReloadableTls`,
 `FileWatcher`.
 

@@ -116,10 +116,20 @@ public class SessionBroadcastBenchmark {
     }
     drainExecutor.shutdownNow();
     try {
-      if (fanoutExecutor != null) {
-        fanoutExecutor.awaitTermination(SHUTDOWN_SECONDS, TimeUnit.SECONDS);
+      boolean fanoutStopped =
+        fanoutExecutor == null || fanoutExecutor.awaitTermination(SHUTDOWN_SECONDS, TimeUnit.SECONDS);
+      boolean drainStopped = drainExecutor.awaitTermination(SHUTDOWN_SECONDS, TimeUnit.SECONDS);
+      if (!fanoutStopped || !drainStopped) {
+        throw new IllegalStateException(
+          "Benchmark executor(s) did not terminate within " +
+            SHUTDOWN_SECONDS +
+            "s (fanoutStopped=" +
+            fanoutStopped +
+            ", drainStopped=" +
+            drainStopped +
+            ")"
+        );
       }
-      drainExecutor.awaitTermination(SHUTDOWN_SECONDS, TimeUnit.SECONDS);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }

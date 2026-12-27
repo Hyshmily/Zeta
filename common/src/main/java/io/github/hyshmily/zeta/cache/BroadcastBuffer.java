@@ -491,7 +491,7 @@ public class BroadcastBuffer implements DisposableBean {
     try {
       executor.execute(invalidateDrainTask);
     } catch (RuntimeException e) {
-      log.debug("Send executor rejected INVALIDATE drain, publishing on caller thread: {}", e.toString());
+      log.debug("Send executor rejected initial INVALIDATE drain, publishing on caller thread: {}", e.toString());
       drainInvalidatesLoop(true);
     }
   }
@@ -526,27 +526,16 @@ public class BroadcastBuffer implements DisposableBean {
         executor.execute(invalidateDrainTask);
         return;
       } catch (RuntimeException e) {
-        log.debug("Send executor rejected INVALIDATE drain, publishing on caller thread: {}", e.toString());
+        log.debug("Send executor rejected follow-up INVALIDATE drain, publishing on caller thread: {}", e.toString());
         inline = true;
       }
     }
   }
 
   private void drainPendingInvalidates(boolean close) {
-    ConcurrentHashMap<String, Long> toFlush;
-    invalidateSwapLock.writeLock().lock();
-    try {
-      if (close) {
-        closed = true;
-      }
-      pendingInvalidateSize.set(0L);
-      if (pendingInvalidates.isEmpty()) {
-        return;
-      }
-      toFlush = pendingInvalidates;
-      pendingInvalidates = new ConcurrentHashMap<>();
-    } finally {
-      invalidateSwapLock.writeLock().unlock();
+    ConcurrentHashMap<String, Long> toFlush = swapBuffer(true, close);
+    if (toFlush == null) {
+      return;
     }
     CacheSyncPublisher pub = publisher;
     if (pub == null) {
@@ -696,19 +685,9 @@ public class BroadcastBuffer implements DisposableBean {
       // Cancel before swapping so any record landing in the fresh map arms a successor flush.
       cancelScheduledFlush();
 
-      swapLock.writeLock().lock();
-      try {
-        if (close) {
-          closed = true;
-        }
-        pendingSizeApprox.set(0L);
-        if (pending.isEmpty()) {
-          return;
-        }
-        toFlush = pending;
-        pending = new ConcurrentHashMap<>();
-      } finally {
-        swapLock.writeLock().unlock();
+      toFlush = swapBuffer(false, close);
+      if (toFlush == null) {
+        return;
       }
     }
 
@@ -717,6 +696,30 @@ public class BroadcastBuffer implements DisposableBean {
       submitSendChunks(toFlush, executor);
     } else {
       sendMap(toFlush);
+    }
+  }
+
+  private @Nullable ConcurrentHashMap<String, Long> swapBuffer(boolean invalidates, boolean close) {
+    ReentrantReadWriteLock lock = invalidates ? invalidateSwapLock : swapLock;
+    AtomicLong size = invalidates ? pendingInvalidateSize : pendingSizeApprox;
+    lock.writeLock().lock();
+    try {
+      if (close) {
+        closed = true;
+      }
+      size.set(0L);
+      ConcurrentHashMap<String, Long> current = invalidates ? pendingInvalidates : pending;
+      if (current.isEmpty()) {
+        return null;
+      }
+      if (invalidates) {
+        pendingInvalidates = new ConcurrentHashMap<>();
+      } else {
+        pending = new ConcurrentHashMap<>();
+      }
+      return current;
+    } finally {
+      lock.writeLock().unlock();
     }
   }
 
@@ -736,7 +739,10 @@ public class BroadcastBuffer implements DisposableBean {
       remaining--;
       if (chunk.size() == SEND_CHUNK_SIZE) {
         submitSendChunk(chunk, executor);
-        chunk = remaining > 0 ? new ArrayList<>(Math.min(SEND_CHUNK_SIZE, remaining)) : List.of();
+        if (remaining == 0) {
+          return;
+        }
+        chunk = new ArrayList<>(Math.min(SEND_CHUNK_SIZE, remaining));
       }
     }
     if (!chunk.isEmpty()) {

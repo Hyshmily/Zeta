@@ -211,7 +211,7 @@ final class PipelineReplayHarness {
     List<Long> ttcSamples = new ArrayList<>();
     AtomicLong currentMonoRef = new AtomicLong(startMono);
 
-    CountingMetrics metrics = new CountingMetrics(APP_NAME, () -> {
+    CountingMetrics metrics = new CountingMetrics(() -> {
       long done = settledDecisions.incrementAndGet();
       if (done == submittedDecisions.get()) {
         dispatcherLock.lock();
@@ -305,7 +305,7 @@ final class PipelineReplayHarness {
     DetectionPipeline pipeline = new DetectionPipeline(detector, rules, registry, trackedSink, retentionMs, true);
     ReportConsumer reportConsumer = new ReportConsumer(pipeline, WORKER_EPOCH, metrics, APP_NAME, trafficWindow);
 
-    SingleWorkerHealth healthView = new SingleWorkerHealth(WORKER_ID, WORKER_EPOCH);
+    SingleWorkerHealth healthView = new SingleWorkerHealth();
     ConsistentHashRing ring = new ConsistentHashRing(RING_VIRTUAL_NODES);
     ring.rebuild(Set.of(WORKER_ID));
 
@@ -348,7 +348,7 @@ final class PipelineReplayHarness {
       snapshot -> {
         heavyKeeper.ingestBatch(snapshot.keys(), snapshot.counts(), snapshot.size());
         heavyKeeper.expelled().clear();
-        if (snapshot.size() > 0) {
+        if (!snapshot.isEmpty()) {
           publishedKeys.addAndGet(snapshot.size());
           reporter.publishBatch(snapshot);
           awaitCounter(reporterLock, reporterIdle, receivedKeys, publishedKeys, "DefaultKeyReporter");
@@ -356,7 +356,7 @@ final class PipelineReplayHarness {
       },
       WAVE_COUNTER_CAPACITY,
       scheduler,
-      spec.reportIntervalMs(),
+      WorkloadGenerator.DEFAULT_REPORT_INTERVAL_MS,
       () -> waveNanos.getAndAdd(1_000_000L)
     );
 
@@ -395,17 +395,17 @@ final class PipelineReplayHarness {
       dispatcher.start();
       waveCounter.afterPropertiesSet();
 
-      for (long elapsedMs = 0L; elapsedMs <= spec.durationMs(); elapsedMs += spec.tickMs()) {
+      for (long elapsedMs = 0L; elapsedMs <= spec.durationMs(); elapsedMs += WorkloadGenerator.DEFAULT_TICK_MS) {
         long nowWall = BASE_WALL_MS + elapsedMs;
         long nowMono = BASE_MONO_MS + elapsedMs;
         currentMonoRef.set(nowMono);
         TimeSource.freeze(nowWall, nowMono);
 
         if (elapsedMs < spec.durationMs()) {
-          stream.emitTick(elapsedMs, spec.tickMs(), key -> {
+          stream.emitTick(elapsedMs, key -> {
             totalEvents.incrementAndGet();
             waveCounter.count(key, 1L);
-            oracle.record(key, 1L, nowMono);
+            oracle.record(key, nowMono);
           });
         }
 
@@ -613,16 +613,15 @@ final class PipelineReplayHarness {
     }
     lock.lock();
     try {
-      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(15L);
+      long remaining = TimeUnit.SECONDS.toNanos(15L);
       while (actual.get() < expected.get()) {
-        long remaining = deadlineNanos - System.nanoTime();
         if (remaining <= 0L) {
           throw new IllegalStateException(
             "Timed out waiting for " + label + ": actual=" + actual.get() + ", expected=" + expected.get()
           );
         }
         try {
-          idle.awaitNanos(remaining);
+          remaining = idle.awaitNanos(remaining);
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
           throw new IllegalStateException("Interrupted waiting for " + label, e);
@@ -655,8 +654,8 @@ final class PipelineReplayHarness {
 
     private final Runnable onSettled;
 
-    CountingMetrics(String appName, Runnable onSettled) {
-      super(null, appName);
+    CountingMetrics(Runnable onSettled) {
+      super(null, APP_NAME);
       this.onSettled = onSettled;
     }
 
@@ -700,15 +699,7 @@ final class PipelineReplayHarness {
   /** Single-Worker always-alive {@link HealthView} for offline replay. */
   private static final class SingleWorkerHealth implements HealthView {
 
-    private final Set<String> workerSet;
-    private final String workerId;
-    private final long epoch;
-
-    SingleWorkerHealth(String workerId, long epoch) {
-      this.epoch = epoch;
-      this.workerId = workerId;
-      this.workerSet = Set.of(workerId);
-    }
+    private static final Set<String> WORKER_SET = Set.of(WORKER_ID);
 
     @Override
     public long getLastAnyHeartbeatTime() {
@@ -731,22 +722,22 @@ final class PipelineReplayHarness {
 
     @Override
     public Set<String> getAliveWorkerIds() {
-      return workerSet;
+      return WORKER_SET;
     }
 
     @Override
     public Set<String> getAllWorkerIds() {
-      return workerSet;
+      return WORKER_SET;
     }
 
     @Override
     public boolean isAlive(String workerId) {
-      return this.workerId.equals(workerId);
+      return WORKER_ID.equals(workerId);
     }
 
     @Override
     public long epochOf(String workerId) {
-      return this.workerId.equals(workerId) ? epoch : UNKNOWN_EPOCH;
+      return WORKER_ID.equals(workerId) ? WORKER_EPOCH : UNKNOWN_EPOCH;
     }
   }
 

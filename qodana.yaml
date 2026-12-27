@@ -1,0 +1,96 @@
+#-------------------------------------------------------------------------------#
+#               Qodana analysis is configured by qodana.yaml file               #
+#             https://www.jetbrains.com/help/qodana/qodana-yaml.html            #
+#-------------------------------------------------------------------------------#
+
+#################################################################################
+#              WARNING: Do not store sensitive information in this file,        #
+#               as its contents will be included in the Qodana report.          #
+#################################################################################
+version: "1.0"
+
+#Specify inspection profile for code analysis
+profile:
+  name: qodana.starter
+
+#Enable inspections
+#include:
+#  - name: <SomeEnabledInspectionId>
+
+#Disable inspections
+exclude:
+  # VarHandle targets are mutated reflectively outside Java field writes.
+  - name: FieldMayBeFinal
+    paths:
+      - common/src/main/java/io/github/hyshmily/zeta/cache/cachesupport/loader/singleflight/SingleFlight.java
+      - common/src/main/java/io/github/hyshmily/zeta/counter/WaveCounter.java
+      - common/src/main/java/io/github/hyshmily/zeta/scheduler/DefaultBackgroundRefresher.java
+      - common/src/main/java/io/github/hyshmily/zeta/scheduler/KeepWarm.java
+  # VarHandle targets on RefreshTicket are instance fields accessed reflectively.
+  - name: FieldCanBeLocal
+    paths:
+      - common/src/main/java/io/github/hyshmily/zeta/scheduler/DefaultBackgroundRefresher.java
+  # Caffeine RemovalListener JSpecify nullability contract; InterruptingTask starts with non-null supplier.
+  - name: NullableProblems
+    paths:
+      - common/src/main/java/io/github/hyshmily/zeta/cache/cachesupport/loader/singleflight/SingleFlight.java
+      - common/src/main/java/io/github/hyshmily/zeta/heat/HeatDirectory.java
+      - common/src/main/java/io/github/hyshmily/zeta/util/InterruptingAsync.java
+  # Guards sneaky-thrown InterruptedException in submitBatch.
+  - name: ConstantValue
+    paths:
+      - common/src/main/java/io/github/hyshmily/zeta/DefaultZeta.java
+  # resident == null guard is required by NullAway for getIfPresentQuietly.
+  - name: PointlessNullCheck
+    paths:
+      - common/src/main/java/io/github/hyshmily/zeta/heat/DefaultHeatContextFactory.java
+  # Intentional 5 ms daemon ticker loop.
+  - name: BusyWait
+    paths:
+      - common/src/main/java/io/github/hyshmily/zeta/util/TimeSource.java
+  # Borrowed resources owned by caller or GrpcAppLinks.
+  - name: AutoCloseableResource
+    paths:
+      - testing/testkit/src/main/java/io/github/hyshmily/zeta/testkit/hygiene/UncaughtExceptionExtension.java
+      - transport-grpc/src/main/java/io/github/hyshmily/zeta/transport/grpc/app/GrpcReportSink.java
+  # Factory-gated KeyPattern public API and identity-based BroadcastClaim for Map.remove.
+  - name: ClassCanBeRecord
+    paths:
+      - common/src/main/java/io/github/hyshmily/zeta/policy/KeyPattern.java
+      - common/src/main/java/io/github/hyshmily/zeta/sync/local/CacheSyncPublisher.java
+  # @dataclass generates __init__ for ModuleSummary.
+  - name: PyClassHasNoInitInspection
+    paths:
+      - scripts/ci_summary.py
+  # Standard unittest.TestCase.setUp method name.
+  - name: PyPep8NamingInspection
+    paths:
+      - scripts/test_scripts.py
+
+projectJDK: "21" #(Applied in CI/CD pipeline)
+
+#Execute shell command before Qodana execution (Applied in CI/CD pipeline)
+#bootstrap: sh ./prepare-qodana.sh
+
+#Install IDE plugins before Qodana execution (Applied in CI/CD pipeline)
+#plugins:
+#  - id: <plugin.id> #(plugin id can be found at https://plugins.jetbrains.com)
+
+# Quality gate. Will fail the CI/CD pipeline if any condition is not met
+# severityThresholds - configures maximum thresholds for different problem severities
+# testCoverageThresholds - configures minimum code coverage on a whole project and newly added code
+# dependencyLicenses - fails the run on prohibited or unknown dependency licenses
+# Code Coverage is available in Ultimate and Ultimate Plus plans
+#failureConditions:
+#  severityThresholds:
+#    any: 15
+#    critical: 5
+#  testCoverageThresholds:
+#    fresh: 70
+#    total: 50
+#  dependencyLicenses:
+#    failOnProhibited: true
+#    failOnUnknown: false
+
+#Specify Qodana linter for analysis (Applied in CI/CD pipeline)
+linter: jetbrains/qodana-jvm:2026.3

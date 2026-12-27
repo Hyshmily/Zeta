@@ -92,10 +92,16 @@ class AuthTokenAndTlsLoopbackIT {
     AtomicInteger reports = new AtomicInteger();
     CountDownLatch greeted = new CountDownLatch(1);
     Logger serverLogger = (Logger) LoggerFactory.getLogger(GrpcWorkerServer.class);
+    Logger clientLogger = (Logger) LoggerFactory.getLogger(GrpcTransport.class);
+    CapturingAppender clientAppender = new CapturingAppender();
     CapturingAppender appender = new CapturingAppender();
+    boolean previousClientAdditive = clientLogger.isAdditive();
     boolean previousAdditive = serverLogger.isAdditive();
+    clientAppender.start();
     appender.start();
+    clientLogger.addAppender(clientAppender);
     serverLogger.addAppender(appender);
+    clientLogger.setAdditive(false);
     serverLogger.setAdditive(false);
     try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of("token-b"), null)) {
       server.on(WireFrame.Tag.REPORT, frame -> reports.incrementAndGet());
@@ -116,8 +122,9 @@ class AuthTokenAndTlsLoopbackIT {
           null
         )
       ) {
-        Await.until(() -> appender.warnings.size() >= 2);
+        Await.until(() -> appender.warnings.size() >= 2 && clientAppender.warnings.size() >= 2);
         assertThat(appender.warnings).allMatch(msg -> msg.contains("invalid or missing auth token"));
+        assertThat(clientAppender.warnings).allMatch(msg -> msg.contains("UNAUTHENTICATED"));
         assertThat(greeted.getCount()).isEqualTo(1);
         token.set("token-b");
         assertThat(greeted.await(5, TimeUnit.SECONDS)).isTrue();
@@ -126,6 +133,9 @@ class AuthTokenAndTlsLoopbackIT {
         Await.until(() -> reports.get() == 1);
       }
     } finally {
+      clientLogger.setAdditive(previousClientAdditive);
+      clientLogger.detachAppender(clientAppender);
+      clientAppender.stop();
       serverLogger.setAdditive(previousAdditive);
       serverLogger.detachAppender(appender);
       appender.stop();

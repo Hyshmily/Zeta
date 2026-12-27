@@ -107,10 +107,7 @@ public final class ScopedThreadLeakExtension implements AfterEachCallback, Param
     if (first instanceof Exception exception) {
       throw exception;
     }
-    if (first instanceof Error error) {
-      throw error;
-    }
-    throw new AssertionError("Scoped resource cleanup failed", first);
+    throw (Error) first;
   }
 
   private static void shutdownAndVerify(ExecutorService executor) {
