@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
@@ -53,6 +54,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.ssl.DefaultSslBundleRegistry;
 import org.springframework.boot.ssl.SslBundle;
@@ -92,18 +94,24 @@ class GrpcWorkerServerDirectTest {
       server.on(WireFrame.Tag.REPORT, frame -> {});
       assertThatThrownBy(() -> server.on(WireFrame.Tag.REPORT, frame -> {})).isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(() -> server.on(null, frame -> {})).isInstanceOf(NullPointerException.class);
-      assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, null)).isInstanceOf(NullPointerException.class);
+      assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, (Consumer<WireFrame>) null)).isInstanceOf(
+        NullPointerException.class
+      );
 
       server.start();
       server.start();
       assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, frame -> {})).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> server.onSessionOpened(null, null)).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+        server.onSessionOpened((Supplier<WireFrame>) null, (Consumer<FrameSender>) null)
+      ).isInstanceOf(IllegalStateException.class);
 
       server.close();
       server.close();
       assertThatThrownBy(server::start).isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, frame -> {})).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> server.onSessionOpened(null, null)).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+        server.onSessionOpened((Supplier<WireFrame>) null, (Consumer<FrameSender>) null)
+      ).isInstanceOf(IllegalStateException.class);
       assertThat(callExecutor.isShutdown()).isFalse();
       assertThat(drainExecutor.isShutdown()).isFalse();
     } finally {

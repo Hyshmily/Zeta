@@ -17,13 +17,20 @@ package io.github.hyshmily.zeta.worker.detection.window;
 
 import io.github.hyshmily.zeta.util.Hashes;
 import io.github.hyshmily.zeta.util.TimeSource;
+import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -1163,6 +1170,84 @@ public class SlidingWindowDetector {
       // otherwise park a fresh iterator on a table sized for the burst the sweep just drained.
       reclaimer.releaseHand();
     }
+  }
+
+  /**
+   * Read-only approaching-hot preview row returned by {@link #topApproaching}.
+   *
+   * @param key       candidate cache key
+   * @param ruleId    governing rule identifier
+   * @param windowSum current sliding-window access count at the sample instant
+   * @param hotCount  governing rule promotion threshold
+   * @param ratio     {@code windowSum / hotCount}
+   */
+  public record ApproachingKey(String key, String ruleId, long windowSum, long hotCount, double ratio) {}
+
+  private static final Comparator<ApproachingKey> APPROACHING_WORSE_FIRST = Comparator.comparingDouble(
+    ApproachingKey::ratio
+  )
+    .thenComparingLong(ApproachingKey::windowSum)
+    .thenComparing(ApproachingKey::key, Comparator.reverseOrder());
+
+  /**
+   * Returns up to {@code limit} non-hot live keys whose window sum is at least 50% of their
+   * governing rule's {@code hotCount}, ordered by {@code ratio} descending, {@code windowSum}
+   * descending, and {@code key} ascending.
+   *
+   * <p>The scan is read-only when paired with a side-effect-free {@code ruleResolver} such as
+   * {@code RuleResolver::resolveRule}.
+   */
+  public List<ApproachingKey> topApproaching(
+    int limit,
+    Predicate<String> isHot,
+    Function<String, HotKeyRule> ruleResolver,
+    long nowMonoMs
+  ) {
+    if (limit <= 0) {
+      return List.of();
+    }
+    long nowSlice = sliceIndex(nowMonoMs);
+    PriorityQueue<ApproachingKey> heap = new PriorityQueue<>(Math.min(limit, 64) + 1, APPROACHING_WORSE_FIRST);
+    windows.forEach((key, window) -> {
+      long lastSlice = window.lastSlice;
+      if (lastSlice == KeyWindow.EVICTED || nowSlice - lastSlice > windowSize || isHot.test(key)) {
+        return;
+      }
+      long silenceSlices = Math.max(0L, nowSlice - lastSlice);
+      long windowSum = sumWindow(window, lastSlice, (int) (windowSize + 1 - silenceSlices));
+      if (windowSum <= 0L) {
+        return;
+      }
+      HotKeyRule rule = ruleResolver.apply(key);
+      long hotCount = rule.hotCount();
+      // Exact overflow-safe check for windowSum >= 50% of hotCount.
+      long halfFloor = (hotCount >>> 1) + (hotCount & 1L);
+      if (windowSum < halfFloor) {
+        return;
+      }
+      ApproachingKey candidate = new ApproachingKey(
+        key,
+        rule.id(),
+        windowSum,
+        hotCount,
+        (double) windowSum / (double) hotCount
+      );
+      if (heap.size() < limit) {
+        heap.offer(candidate);
+      } else {
+        ApproachingKey worst = heap.peek();
+        if (worst != null && APPROACHING_WORSE_FIRST.compare(candidate, worst) > 0) {
+          heap.poll();
+          heap.offer(candidate);
+        }
+      }
+    });
+    if (heap.isEmpty()) {
+      return List.of();
+    }
+    List<ApproachingKey> ordered = new ArrayList<>(heap);
+    ordered.sort(APPROACHING_WORSE_FIRST.reversed());
+    return List.copyOf(ordered);
   }
 
   /**

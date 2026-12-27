@@ -38,11 +38,11 @@ import org.jspecify.annotations.Nullable;
  * {@link #locateNode(String)} stays lock-free.
  *
  * <p>The App maintains the ring from the cluster-wide {@link HealthView}: it rebuilds itself from
- * the alive-Worker set via {@link #rebuildIfPossible(HealthView)} and routes keys with the health
- * view as the liveness source. Routing follows the classic consistent-hash contract: a key maps to
- * the first live node at or after its hash on the ring (wrapping around), so adding or removing a
- * node only re-routes the keys of the changed span. The class is not final and the public methods
- * are overridable, so a lightweight test double can replace it.
+ * the routable-Worker set via {@link #rebuildIfPossible(HealthView)} and routes keys with the
+ * health view as the routing-eligibility source. Routing follows the classic consistent-hash
+ * contract: a key maps to the first routable node at or after its hash on the ring (wrapping
+ * around), so adding or removing a node only re-routes the keys of the changed span. The class is
+ * not final and the public methods are overridable, so a lightweight test double can replace it.
  */
 @Internal
 @Slf4j
@@ -300,7 +300,7 @@ public class ConsistentHashRing {
     return null;
   }
 
-  /** One liveness probe: either the caller's predicate or the health view's id lookup. */
+  /** One routing probe: either the caller's predicate or the health view's routability check. */
   private static boolean aliveAt(
     RingState ring,
     int node,
@@ -310,17 +310,17 @@ public class ConsistentHashRing {
   ) {
     String nodeId = ring.nodes[node];
     return healthView != null
-      ? healthView.isAlive(nodeId, now)
+      ? healthView.isRoutable(nodeId, now)
       : Objects.requireNonNull(isAlive, "isAlive is required without a health view").test(nodeId);
   }
 
   /**
-   * Rebuild the ring from the alive-Worker set of the given health view when it
-   * differs from the current node set; a no-op (and no log) when unchanged.
+   * Rebuild the ring from the routable-Worker set (alive and not draining) of the given health
+   * view when it differs from the current node set; a no-op (and no log) when unchanged.
    *
    * <p>The unchanged-set fast path is lock-free and allocation-free: the health view compares its
-   * alive records against the published snapshot without materialising a set, so a report flush or
-   * a COOL probe that finds no membership change neither allocates nor serialises on the rebuild
+   * routable records against the published snapshot without materialising a set, so a report flush
+   * or a COOL probe that finds no membership change neither allocates nor serialises on the rebuild
    * lock. Only a real change enters the monitor and re-checks against the snapshot another writer
    * may have published.
    *
@@ -329,14 +329,12 @@ public class ConsistentHashRing {
    * same line already carry the cardinality.
    *
    * @param healthView the current cluster health view; must not be {@code null}
-   * @return the alive Worker set this reconciliation is based on — equal to the
-   *         ring's node set immediately after the call; callers may reuse it as
-   *         the routing liveness predicate without a second
-   *         {@link HealthView#getAliveWorkerIds()} materialisation
+   * @return the routable Worker set this reconciliation is based on — equal to the
+   *         ring's node set immediately after the call
    */
   public Set<String> rebuildIfPossible(HealthView healthView) {
     RingState ring = state();
-    if (healthView.matchesAliveWorkers(ring.live)) {
+    if (healthView.matchesRoutableWorkers(ring.live)) {
       return ring.live;
     }
 
@@ -344,15 +342,15 @@ public class ConsistentHashRing {
     RingState previous;
     synchronized (this) {
       ring = state();
-      // Always re-read under the monitor: another caller may have published a newer alive set
+      // Always re-read under the monitor: another caller may have published a newer routable set
       // between the lock-free probe and this point. Publishing the pre-lock sample would
       // overwrite that newer snapshot with an older membership, and returning it would skip a
       // membership change the health view already observed.
-      Set<String> alive = healthView.getAliveWorkerIds();
-      if (alive.equals(ring.live)) {
+      Set<String> routable = healthView.getRoutableWorkerIds();
+      if (routable.equals(ring.live)) {
         return ring.live;
       }
-      rebuilt = applyRebuild(alive);
+      rebuilt = applyRebuild(routable);
       previous = ring;
     }
     // Logged outside the monitor: the rebuild log is per membership change, and a blocking appender

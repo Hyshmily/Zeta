@@ -95,7 +95,7 @@ class ConsistentHashRingTest {
   }
 
   /**
-   * Verifies that removing a node only re-routes keys that previously belonged to that node, leaving others unchanged.
+   * Verifies that removing a node only re-routes keys that mapped to that node before removal, leaving others unchanged.
    */
   @Test
   void removeNode_shouldOnlyAffectKeysThatBelongedToIt() {
@@ -292,6 +292,26 @@ class ConsistentHashRingTest {
       assertThat(routed).isIn("node-a", "node-c");
       assertThat(routed).isEqualTo(ring.locateNode(key, node -> view.isAlive(node)));
     }
+  }
+
+  @Test
+  void drainingNodeIsSkippedBeforeAndAfterRingRebuild() {
+    ClusterHealth view = new ClusterHealth(30_000);
+    view.onHeartbeat(heartbeat("node-a"));
+    view.onHeartbeat(heartbeat("node-b"));
+    view.onHeartbeat(heartbeat("node-c"));
+    ConsistentHashRing ring = new ConsistentHashRing(100);
+    assertThat(ring.rebuildIfPossible(view)).containsExactlyInAnyOrder("node-a", "node-b", "node-c");
+
+    // Mark node-b draining before rebuilding: locateNode must immediately skip it.
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "node-b", 1L, null, true));
+    for (int i = 0; i < 200; i++) {
+      assertThat(ring.locateNode("drain-key-" + i, view)).isIn("node-a", "node-c");
+    }
+
+    assertThat(ring.rebuildIfPossible(view)).containsExactlyInAnyOrder("node-a", "node-c");
+    assertThat(ring.getNodes()).containsExactlyInAnyOrder("node-a", "node-c");
+    assertThat(view.isAlive("node-b")).isTrue();
   }
 
   private static WorkerHeartbeatMessage heartbeat(String workerId) {

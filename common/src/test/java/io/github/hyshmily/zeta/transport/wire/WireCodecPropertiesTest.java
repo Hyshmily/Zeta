@@ -98,9 +98,10 @@ class WireCodecPropertiesTest {
     @ForAll long id,
     @ForAll @LongRange(min = 0L) long epoch,
     @ForAll("validKey") String workerId,
-    @ForAll("nullableText") @Nullable String appName
+    @ForAll("nullableText") @Nullable String appName,
+    @ForAll boolean draining
   ) {
-    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName);
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName, draining);
 
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
   }

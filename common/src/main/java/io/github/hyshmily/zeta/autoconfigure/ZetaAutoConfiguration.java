@@ -54,8 +54,11 @@ import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.clock.StampClock;
+import io.github.hyshmily.zeta.util.executor.BoundedVirtualExecutor;
 import io.github.hyshmily.zeta.util.executor.ElasticThreadPool;
 import io.github.hyshmily.zeta.util.executor.TaskErrors;
+import io.github.hyshmily.zeta.util.executor.VirtualThreads;
+import io.github.hyshmily.zeta.util.executor.ZetaExecutor;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import jakarta.annotation.PostConstruct;
 import java.util.List;
@@ -64,7 +67,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NonNull;
@@ -77,6 +79,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 import org.springframework.core.task.TaskDecorator;
 import org.springframework.core.task.support.CompositeTaskDecorator;
 
@@ -109,15 +112,22 @@ public class ZetaAutoConfiguration {
 
   private final ZetaExecutorProperties executorProperties;
   private final ZetaLoadProperties loadProperties;
+  private final boolean useVirtualThreads;
 
-  public ZetaAutoConfiguration(ZetaExecutorProperties executorProperties, ZetaLoadProperties loadProperties) {
+  public ZetaAutoConfiguration(
+    ZetaExecutorProperties executorProperties,
+    ZetaLoadProperties loadProperties,
+    Environment environment
+  ) {
     this.executorProperties = executorProperties;
     this.loadProperties = loadProperties;
+    this.useVirtualThreads = resolveUseVirtualThreads(environment);
   }
 
-  /** Logs a warning when {@code refreshConcurrency} exceeds the load pool maximum and is clamped. */
+  /** Logs startup diagnostics for clamped refresh concurrency and resolved executor mode. */
   @PostConstruct
-  void warnIfRefreshLimitExceedsPool() {
+  void logExecutorStartup() {
+    log.info("Zeta executor mode: {}", useVirtualThreads ? "virtual-threads" : "platform-threads");
     int limit = loadProperties.getRefreshConcurrency();
     int max = executorProperties.getMaxPoolSize();
     if (limit > max) {
@@ -469,7 +479,6 @@ public class ZetaAutoConfiguration {
     ObjectProvider<ZetaCacheCustomizer> customizerProvider
   ) {
     Caffeine<Object, Object> builder = Caffeine.newBuilder();
-    builder.maximumSize(properties.getMaxSize());
     builder.recordStats();
     Caffeine<String, CacheEntry> typed = builder.expireAfter(
       new Expiry<>() {
@@ -501,6 +510,9 @@ public class ZetaAutoConfiguration {
     );
     ZetaCacheBuilder publicBuilder = new ZetaCacheBuilder(typed, new TtlPolicy(properties));
     customizerProvider.orderedStream().forEach(customizer -> customizer.customize(publicBuilder));
+    if (!publicBuilder.isWeighted()) {
+      typed.maximumSize(properties.getMaxSize());
+    }
     return typed.build();
   }
 
@@ -512,7 +524,15 @@ public class ZetaAutoConfiguration {
     return decorators.size() == 1 ? decorators.get(0) : new CompositeTaskDecorator(decorators);
   }
 
-  private ElasticThreadPool newPool(
+  private static boolean resolveUseVirtualThreads(Environment environment) {
+    if (!VirtualThreads.isSupported()) {
+      return false;
+    }
+    Boolean explicit = environment.getProperty("spring.threads.virtual.enabled", Boolean.class);
+    return explicit != null ? explicit : VirtualThreads.supportsUnpinnedMonitors();
+  }
+
+  private ZetaExecutor newPool(
     String threadPrefix,
     int corePoolSize,
     int maxPoolSize,
@@ -520,6 +540,17 @@ public class ZetaAutoConfiguration {
     ObjectProvider<ZetaErrorListener> errorListeners,
     @Nullable TaskDecorator taskDecorator
   ) {
+    ZetaErrorListener composed = TaskErrors.compose(errorListeners.orderedStream().toList());
+    if (useVirtualThreads) {
+      BoundedVirtualExecutor executor = new BoundedVirtualExecutor(
+        maxPoolSize,
+        queueCapacity,
+        VirtualThreads.factory(threadPrefix),
+        composed
+      );
+      executor.setTaskDecorator(taskDecorator == null ? null : taskDecorator::decorate);
+      return executor;
+    }
     RejectedExecutionHandler rejectionHandler = (r, exe) -> {
       log.debug(
         "Zeta executor task rejected: pool={}, active={}, poolSize={}/{}, queueSize={}",
@@ -539,7 +570,7 @@ public class ZetaAutoConfiguration {
       queueCapacity,
       new ZetaThreadFactory(threadPrefix),
       rejectionHandler,
-      TaskErrors.compose(errorListeners.orderedStream().toList())
+      composed
     );
     executor.allowCoreThreadTimeOut(true);
     executor.setTaskDecorator(taskDecorator == null ? null : taskDecorator::decorate);

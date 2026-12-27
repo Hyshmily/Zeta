@@ -335,9 +335,16 @@ class WireCodecFuzzTest {
     long epoch = cursor.nextNonNegativeLong();
     String workerId = normalize(cursor.nextKey(MAX_TEXT_CHARS));
     String appName = normalizeNullable(cursor.nextNullableText(MAX_TEXT_CHARS));
-    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName);
+    boolean draining = cursor.nextBoolean();
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName, draining);
 
-    assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
+    WireFrame encoded = WireCodec.encodeHeartbeat(original);
+    assertThat(WireCodec.decodeHeartbeat(encoded)).isEqualTo(original);
+
+    // Unknown trailing flag bits must always be rejected.
+    byte[] badFlags = encoded.bytes().clone();
+    badFlags[badFlags.length - 1] |= 0x02;
+    assertThat(WireCodec.decodeHeartbeat(new WireFrame(badFlags))).isNull();
   }
 
   private static void roundTripHotSnapshot(Cursor cursor) {

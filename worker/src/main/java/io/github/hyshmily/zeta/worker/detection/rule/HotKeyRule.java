@@ -47,6 +47,8 @@ import org.jspecify.annotations.Nullable;
  *                        constructor when {@code null}), or {@code null} for non-regex matchers
  * @param hotShare        minimum relative traffic share in {@code (0.0, 1.0]} required alongside
  *                        {@code hotCount}; {@code 0.0} disables share mode
+ * @param surgeRatio      minimum ratio against the key's prior EWMA window baseline ({@code > 1.0})
+ *                        required alongside {@code hotCount}; {@code 0.0} disables surge mode
  */
 public record HotKeyRule(
   String id,
@@ -59,9 +61,10 @@ public record HotKeyRule(
   long lowQpsForMs,
   long checkIntervalMs,
   @Nullable Pattern regex,
-  double hotShare
+  double hotShare,
+  double surgeRatio
 ) implements Comparable<HotKeyRule> {
-  /** Creates a static-threshold rule ({@code hotShare == 0.0}). */
+  /** Creates a static-threshold rule ({@code hotShare == 0.0, surgeRatio == 0.0}). */
   public HotKeyRule(
     String id,
     MatchType type,
@@ -74,7 +77,24 @@ public record HotKeyRule(
     long checkIntervalMs,
     @Nullable Pattern regex
   ) {
-    this(id, type, pattern, priority, order, hotCount, coolCount, lowQpsForMs, checkIntervalMs, regex, 0.0d);
+    this(id, type, pattern, priority, order, hotCount, coolCount, lowQpsForMs, checkIntervalMs, regex, 0.0d, 0.0d);
+  }
+
+  /** Creates a rule without surge gating ({@code surgeRatio == 0.0}). */
+  public HotKeyRule(
+    String id,
+    MatchType type,
+    String pattern,
+    int priority,
+    int order,
+    long hotCount,
+    long coolCount,
+    long lowQpsForMs,
+    long checkIntervalMs,
+    @Nullable Pattern regex,
+    double hotShare
+  ) {
+    this(id, type, pattern, priority, order, hotCount, coolCount, lowQpsForMs, checkIntervalMs, regex, hotShare, 0.0d);
   }
 
   /**
@@ -132,6 +152,12 @@ public record HotKeyRule(
     if (type == MatchType.EXACT && hotShare > 0.0d) {
       throw new IllegalArgumentException("rule '" + id + "' cannot set hotShare on an exact rule");
     }
+    if (!Double.isFinite(surgeRatio) || (surgeRatio != 0.0d && surgeRatio <= 1.0d)) {
+      throw new IllegalArgumentException("rule '" + id + "' has invalid surgeRatio: " + surgeRatio);
+    }
+    if (surgeRatio == 0.0d) {
+      surgeRatio = 0.0d;
+    }
     switch (type) {
       case REGEX -> {
         // Reuse a pre-compiled Pattern from configuration validation when supplied; compile here
@@ -159,16 +185,34 @@ public record HotKeyRule(
   }
 
   /**
-   * Returns {@code true} if {@code windowSum} clears both {@link #hotCount()} and, when share mode
-   * is enabled, {@code ruleTotal * hotShare}.
+   * Returns {@code true} if {@code windowSum} clears {@link #hotCount()} and, when enabled,
+   * {@code ruleTotal * hotShare}.
    */
   public boolean eligible(long windowSum, long ruleTotal) {
-    return windowSum >= hotCount && (hotShare <= 0.0d || (double) windowSum >= (double) ruleTotal * hotShare);
+    return eligible(windowSum, ruleTotal, 0.0d);
+  }
+
+  /**
+   * Returns {@code true} if {@code windowSum} clears {@link #hotCount()}, {@code ruleTotal *
+   * hotShare} when share mode is enabled, and {@code baseline * surgeRatio} when surge mode is
+   * enabled.
+   */
+  public boolean eligible(long windowSum, long ruleTotal, double baseline) {
+    return (
+      windowSum >= hotCount &&
+      (hotShare <= 0.0d || (double) windowSum >= (double) ruleTotal * hotShare) &&
+      (surgeRatio <= 0.0d || (double) windowSum >= baseline * surgeRatio)
+    );
   }
 
   /** Returns {@code true} when relative traffic-share gating is enabled. */
   public boolean hasShare() {
     return hotShare > 0.0d;
+  }
+
+  /** Returns {@code true} when EWMA baseline surge gating is enabled. */
+  public boolean hasSurge() {
+    return surgeRatio > 0.0d;
   }
 
   /** Returns the derived cool-down share proportional to {@code coolCount / hotCount}, or {@code 0.0}. */
@@ -233,6 +277,7 @@ public record HotKeyRule(
    */
   String definition() {
     String share = hasShare() ? "share:" + Double.toString(hotShare) : "static";
+    String surge = hasSurge() ? "surge:" + Double.toString(surgeRatio) : "no-surge";
     return String.join(
       "|",
       id.length() + ":" + id,
@@ -241,7 +286,8 @@ public record HotKeyRule(
       Integer.toString(priority),
       Long.toString(hotCount),
       describeCool(),
-      share
+      share,
+      surge
     );
   }
 
@@ -277,6 +323,7 @@ public record HotKeyRule(
         lowQpsForMs == that.lowQpsForMs &&
         checkIntervalMs == that.checkIntervalMs &&
         Double.compare(hotShare, that.hotShare) == 0 &&
+        Double.compare(surgeRatio, that.surgeRatio) == 0 &&
         type == that.type &&
         id.equals(that.id) &&
         pattern.equals(that.pattern))
@@ -296,6 +343,7 @@ public record HotKeyRule(
     result = 31 * result + Long.hashCode(lowQpsForMs);
     result = 31 * result + Long.hashCode(checkIntervalMs);
     result = 31 * result + Double.hashCode(hotShare);
+    result = 31 * result + Double.hashCode(surgeRatio);
     return result;
   }
 }

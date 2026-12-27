@@ -49,6 +49,9 @@ public class WorkerHeartbeatProducer {
   /** This application's tenant key, stamped so another App on the transport can drop the heartbeat. */
   private final String appName;
 
+  /** Flipped once when graceful shutdown starts; every subsequent heartbeat carries {@code draining=true}. */
+  private volatile boolean draining;
+
   /**
    * Creates a producer that stamps its application name on every heartbeat.
    *
@@ -70,8 +73,14 @@ public class WorkerHeartbeatProducer {
    */
   public WireFrame heartbeatFrame() {
     return WireCodec.encodeHeartbeat(
-      new WorkerHeartbeatMessage(TimeSource.currentTimeMillis(), identity.nodeId(), identity.epoch(), appName)
+      new WorkerHeartbeatMessage(TimeSource.currentTimeMillis(), identity.nodeId(), identity.epoch(), appName, draining)
     );
+  }
+
+  /** Marks this producer as draining and immediately sends a draining heartbeat. */
+  public void markDraining() {
+    draining = true;
+    sendHeartbeat();
   }
 
   /**

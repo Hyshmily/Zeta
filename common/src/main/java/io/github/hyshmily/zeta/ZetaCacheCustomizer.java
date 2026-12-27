@@ -19,8 +19,10 @@ package io.github.hyshmily.zeta;
  * Callback interface for attaching orthogonal Caffeine hooks (listeners, scheduler, executor,
  * ticker) before Zeta builds its L1 table.
  *
- * <p>Customizers run in {@link org.springframework.core.annotation.Order} sequence after built-in
- * sizing, {@code recordStats()}, and variable expiry are configured.
+ * <p>Customizers run in {@link org.springframework.core.annotation.Order} sequence before Zeta
+ * applies the {@code zeta.cache.max-size} fallback, so a customizer can switch L1 to weight-based
+ * eviction via {@link ZetaCacheBuilder#maximumWeight(long, java.util.function.ToIntBiFunction)}.
+ * {@code recordStats()} and variable expiry are wired by Zeta.
  */
 @FunctionalInterface
 public interface ZetaCacheCustomizer {

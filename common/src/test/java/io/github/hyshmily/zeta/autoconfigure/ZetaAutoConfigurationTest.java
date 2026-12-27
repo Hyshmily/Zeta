@@ -458,7 +458,11 @@ class ZetaAutoConfigurationTest {
   @Test
   void poolSizingAndAbortRejectionMatchContract() {
     runner
-      .withPropertyValues("zeta.executors.core-pool-size=4", "zeta.executors.max-pool-size=12")
+      .withPropertyValues(
+        "spring.threads.virtual.enabled=false",
+        "zeta.executors.core-pool-size=4",
+        "zeta.executors.max-pool-size=12"
+      )
       .run(ctx -> {
         ThreadPoolExecutor refresh = (ThreadPoolExecutor) ctx.getBean("zetaRefreshExecutor");
         ThreadPoolExecutor load = (ThreadPoolExecutor) ctx.getBean("zetaLoadExecutor");

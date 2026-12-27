@@ -21,6 +21,7 @@ from unittest import mock
 
 import ci_summary
 import harness
+import run_accuracy_audit
 import run_jol_audit
 import verify_release
 import worker_smoke
@@ -720,6 +721,110 @@ class RunJolAuditTest(TempRootTest):
             code = run_jol_audit.main(["--jar", str(self.root / "missing.jar")])
         self.assertEqual(code, 1)
         self.assertIn("benchmark JAR not found", err.getvalue())
+
+
+class RunAccuracyAuditTest(TempRootTest):
+    def setUp(self) -> None:
+        super().setUp()
+        for name in ("system", "release", "version", "machine"):
+            self.enterContext(mock.patch.object(run_accuracy_audit.platform, name, return_value="test"))
+        self.enterContext(mock.patch.object(harness, "resolve_java", return_value="java"))
+        self.jar = self.root / "benchmarks.jar"
+        self.jar.write_bytes(b"jar")
+        self.output = self.root / "nested" / "accuracy.md"
+
+    def test_parse_args_and_build_command_include_seed_and_scenarios(self) -> None:
+        parsed = run_accuracy_audit.parse_args(
+            ["--jar", str(self.jar), "--seed", "42", "--scenarios", "zipf-0.8,cold-key-flood", "--timeout", "90"]
+        )
+        self.assertEqual(parsed.seed, 42)
+        self.assertEqual(parsed.scenarios, "zipf-0.8,cold-key-flood")
+        self.assertEqual(parsed.timeout, 90.0)
+        cmd = run_accuracy_audit.build_command(self.jar, seed=parsed.seed, scenarios=parsed.scenarios)
+        self.assertEqual(
+            cmd,
+            [
+                "-cp",
+                str(self.jar),
+                "-Djol.magicFieldOffset=true",
+                run_accuracy_audit.MAIN_CLASS,
+                "--seed",
+                "42",
+                "--scenarios",
+                "zipf-0.8,cold-key-flood",
+            ],
+        )
+        self.assertEqual(
+            run_accuracy_audit.build_command(self.jar),
+            ["-cp", str(self.jar), "-Djol.magicFieldOffset=true", run_accuracy_audit.MAIN_CLASS],
+        )
+
+    def test_main_writes_markdown_report_and_step_summary(self) -> None:
+        seen_cmd: list[str] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_cmd.extend(cmd)
+            self.assertEqual(kwargs["timeout"], 120.0)
+            return subprocess.CompletedProcess(cmd, 0, stdout="### Accuracy Results\n| `zipf-0.8` |", stderr="note")
+
+        with (
+            mock.patch.object(run_accuracy_audit, "read_java_version", return_value='openjdk version "21.0.2"'),
+            mock.patch.object(run_accuracy_audit.subprocess, "run", side_effect=fake_run),
+            mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.root / "step-summary.md")}),
+            redirect_stdout(io.StringIO()),
+        ):
+            code = run_accuracy_audit.main(
+                [
+                    "--jar",
+                    str(self.jar),
+                    "--output",
+                    str(self.output),
+                    "--seed",
+                    "7",
+                    "--scenarios",
+                    "zipf-0.8",
+                    "--timeout",
+                    "120",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("--seed", seen_cmd)
+        self.assertIn("7", seen_cmd)
+        self.assertIn("zipf-0.8", seen_cmd)
+        report = self.output.read_text(encoding="utf-8")
+        for fragment in (
+            "# Zeta Detection Accuracy Audit",
+            "### Accuracy Results",
+            "| `zipf-0.8` |",
+            "### stderr",
+            "note",
+        ):
+            self.assertIn(fragment, report)
+        self.assertEqual((self.root / "step-summary.md").read_text(encoding="utf-8"), report)
+
+    def test_main_returns_1_on_missing_jar_failure_and_timeout(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(run_accuracy_audit.main(["--jar", str(self.root / "missing.jar")]), 1)
+        self.assertIn("benchmark JAR not found", err.getvalue())
+
+        failing = subprocess.CompletedProcess(["java"], 3, stdout="", stderr="accuracy boom")
+        timeout = subprocess.TimeoutExpired(cmd=["java"], timeout=5.0)
+        for effect, extra, expected in (
+            (failing, (), "exit 3"),
+            (timeout, ("--timeout", "5"), "timed out after 5s"),
+        ):
+            with self.subTest(expected=expected):
+                err = io.StringIO()
+                with (
+                    mock.patch.object(run_accuracy_audit, "read_java_version", return_value='openjdk version "21"'),
+                    mock.patch.object(run_accuracy_audit.subprocess, "run", side_effect=[effect]),
+                    redirect_stderr(err),
+                ):
+                    code = run_accuracy_audit.main(["--jar", str(self.jar), "--output", str(self.output), *extra])
+                self.assertEqual(code, 1)
+                self.assertFalse(self.output.exists())
+                self.assertIn(expected, err.getvalue())
 
 
 if __name__ == "__main__":

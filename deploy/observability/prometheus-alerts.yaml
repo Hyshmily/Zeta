@@ -1,0 +1,66 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: zeta-alerts
+  labels:
+    app.kubernetes.io/name: zeta
+spec:
+  groups:
+    - name: zeta.rules
+      rules:
+        - alert: ZetaClusterUnhealthy
+          expr: zeta_cluster_healthy_state == 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zeta App cannot reach enough healthy Workers"
+            description: "zeta_cluster_healthy_state has remained 0 for over 1m on {{ $labels.instance }}."
+        - alert: ZetaWorkerWindowCapacityRejecting
+          expr: rate(zeta_worker_window_capacity_rejections_admissions_total[5m]) > 10
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zeta Worker sliding window is rejecting new keys"
+            description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is rejecting more than 10 admissions/s at the max-tracked-keys cap."
+        - alert: ZetaWorkerHotSeatsSaturated
+          expr: zeta_worker_hot_active_keys / clamp_min(zeta_worker_hot_capacity_seats, 1) > 0.9
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zeta Worker HOT seat capacity exceeds 90%"
+            description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is using more than 90% of configured max-hot-keys seats."
+        - alert: ZetaWorkerSessionsDropping
+          expr: rate(zeta_worker_sessions_dropped_frames_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zeta Worker is dropping outbound session frames"
+            description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is dropping frames due to full or closed session outbound queues."
+        - alert: ZetaSyncRefreshDropped
+          expr: increase(zeta_sync_refresh_dropped_messages_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zeta App dropped outbound REFRESH sync messages"
+            description: "App {{ $labels.instance }} dropped one or more REFRESH sync messages in the last 5m."
+        - alert: ZetaCircuitBreakerOpen
+          expr: zeta_circuitbreaker_open_shards > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zeta App has open circuit-breaker shards"
+            description: "App {{ $labels.instance }} has {{ $value }} circuit-breaker shard(s) in OPEN state."
+        - alert: ZetaWorkerDecisionsDropped
+          expr: rate(zeta_worker_decisions_total{outcome="dropped"}[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zeta Worker is dropping HOT/COOL decisions"
+            description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is dropping decisions on publish failure, saturation, or shutdown."

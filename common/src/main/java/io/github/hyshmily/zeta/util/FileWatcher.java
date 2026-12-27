@@ -19,6 +19,7 @@ import static java.nio.file.StandardWatchEventKinds.ENTRY_CREATE;
 import static java.nio.file.StandardWatchEventKinds.ENTRY_DELETE;
 import static java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -37,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -70,9 +72,12 @@ public final class FileWatcher implements AutoCloseable {
   private final long fallbackPollMs;
   private final Set<Path> parentDirs;
   private final WatchService watchService;
+  private final ReentrantLock lifecycleLock = new ReentrantLock();
   private final Map<Path, WatchKey> registeredKeys = new HashMap<>();
 
+  @GuardedBy("lifecycleLock")
   private @Nullable Thread thread;
+
   private byte@Nullable [] lastFingerprint;
 
   private volatile boolean closed;
@@ -150,25 +155,33 @@ public final class FileWatcher implements AutoCloseable {
   /**
    * Starts the background daemon thread if it has not been started or closed yet. Idempotent.
    */
-  public synchronized void start() {
-    if (closed || thread != null) {
-      return;
+  public void start() {
+    lifecycleLock.lock();
+    try {
+      if (closed || thread != null) {
+        return;
+      }
+      Thread watcher = new ZetaThreadFactory("zeta-file-watch-" + name).newThread(this::runLoop);
+      this.thread = watcher;
+      watcher.start();
+    } finally {
+      lifecycleLock.unlock();
     }
-    Thread watcher = new ZetaThreadFactory("zeta-file-watch-" + name).newThread(this::runLoop);
-    this.thread = watcher;
-    watcher.start();
   }
 
   /** Stops the watcher thread and closes the {@link WatchService}. Idempotent. */
   @Override
   public void close() {
     Thread watcher;
-    synchronized (this) {
+    lifecycleLock.lock();
+    try {
       if (closed) {
         return;
       }
       closed = true;
       watcher = thread;
+    } finally {
+      lifecycleLock.unlock();
     }
     closeWatchServiceQuietly();
     if (watcher != null && watcher != Thread.currentThread()) {

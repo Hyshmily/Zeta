@@ -19,7 +19,7 @@ Coordinates:
 | `testing/integration-tests/`  | never                                 | cross-module E2E/simulation tests, `IntegrationArchitectureRulesTest`, and repo-wide `TestHygieneTest`                                                                                 |
 | `testing/coverage-report/`    | never                                 | aggregated JaCoCo coverage report (`testing/coverage-report/target/site/jacoco-aggregate/`)                                                                                            |
 | `testing/concurrency-verify/` | never (`-Pconcurrency` only)          | Lincheck 4.0 linearizability/invariant tests and JCStress 0.16 memory-model tests                                                                                                      |
-| `benchmark/`                  | never                                 | JMH throughput/latency benchmarks and `ObjectLayoutAudit` (JOL 0.17); no detection-accuracy harness                                                                                    |
+| `benchmark/`                  | never                                 | JMH throughput/latency benchmarks, `ObjectLayoutAudit` (JOL 0.17), and the offline 9-scenario detection-accuracy audit (`DetectionAccuracyAudit`)                                      |
 
 `common` never imports `worker`; `transport-grpc` depends on `common` and is the only module that
 imports gRPC. The shared wire contracts (`ZetaDecision`, `ReportMessage`,
@@ -58,6 +58,7 @@ python3 scripts/verify_release.py                                   # check rele
 python3 scripts/ci_summary.py                                       # summarize Surefire & JaCoCo XML reports
 python3 scripts/worker_smoke.py --mode process                      # Worker exec-jar startup & shutdown smoke check
 python3 scripts/run_jol_audit.py                                    # dual-mode JOL object-layout audit (+/-UseCompressedOops)
+python3 scripts/run_accuracy_audit.py                               # offline 9-scenario detection accuracy audit
 python3 -m unittest discover -s scripts -p "test_*.py" -v           # stdlib unit & repo-contract tests for scripts/
 ```
 

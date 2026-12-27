@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 import org.springframework.context.SmartLifecycle;
 
 /**
@@ -44,8 +45,8 @@ import org.springframework.context.SmartLifecycle;
 @Slf4j
 public class CoolingScheduler implements SmartLifecycle {
 
-  private final DecisionSink dispatcher;
-  private final HotKeyRegistry registry;
+  private final @Nullable DecisionSink dispatcher;
+  private final @Nullable HotKeyRegistry registry;
   private final CoolingWheels wheels;
 
   @GuardedBy("this")
@@ -58,14 +59,24 @@ public class CoolingScheduler implements SmartLifecycle {
   private boolean stopped;
 
   /**
-   * Creates the scheduler. The advancing threads start with the context lifecycle, so no wheel is
-   * advanced while the remaining Worker beans are still being initialized.
+   * Creates a shared scheduler that routes each fired entry through its binding's
+   * {@link CoolingTarget}.
+   *
+   * @param wheels the striped cool-down wheels shared across all tenants
+   */
+  public CoolingScheduler(CoolingWheels wheels) {
+    this(wheels, null, null);
+  }
+
+  /**
+   * Creates the scheduler with a fallback target for standalone entries whose bindings carry no
+   * {@link CoolingTarget}.
    *
    * @param wheels     the striped cool-down wheels
-   * @param registry   the HOT set the checks drive
-   * @param dispatcher the single submission point for the resulting COOL decisions
+   * @param registry   fallback HOT set when a binding carries no target
+   * @param dispatcher fallback submission sink when a binding carries no target
    */
-  public CoolingScheduler(CoolingWheels wheels, HotKeyRegistry registry, DecisionSink dispatcher) {
+  public CoolingScheduler(CoolingWheels wheels, @Nullable HotKeyRegistry registry, @Nullable DecisionSink dispatcher) {
     this.wheels = wheels;
     this.registry = registry;
     this.dispatcher = dispatcher;
@@ -122,11 +133,17 @@ public class CoolingScheduler implements SmartLifecycle {
    * @param entry the due entry
    */
   private void evaluate(TimerWheel wheel, HE entry) {
-    // The entry came off this owner's wheel, so the registry evaluates it on that same wheel
-    // instead of re-selecting one from the key's hash; the stripe lock is still the key's own.
-    ZetaDecision decision = registry.evaluate(entry, wheel);
+    // Route via the binding's owning tenant target when attached; fall back to the standalone
+    // constructor pair otherwise. No extra field is placed on HE.
+    CoolingTarget target = entry.binding().coolingTarget();
+    HotKeyRegistry activeRegistry = target != null ? target.registry() : registry;
+    DecisionSink activeDispatcher = target != null ? target.dispatcher() : dispatcher;
+    if (activeRegistry == null || activeDispatcher == null) {
+      throw new IllegalStateException("No CoolingTarget configured for key '" + entry.key() + "'");
+    }
+    ZetaDecision decision = activeRegistry.evaluate(entry, wheel);
     if (decision != null) {
-      dispatcher.submit(decision);
+      activeDispatcher.submit(decision);
     }
   }
 

@@ -16,12 +16,14 @@
 package io.github.hyshmily.zeta.worker.detection.rule;
 
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingTarget;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import java.util.concurrent.atomic.LongAdder;
 import org.jspecify.annotations.Nullable;
 
 /**
- * A published rule paired with its cumulative counters and optional relative-share traffic window.
+ * A published rule paired with its cumulative counters, optional share/surge windows, and cooling
+ * route target.
  *
  * <p>A promotion captures the binding, so the report path and the cooling check read thresholds and
  * advance that rule's counters directly without re-resolving the rule set. {@link RuleCounters} are
@@ -32,17 +34,32 @@ import org.jspecify.annotations.Nullable;
 public final class RuleBinding {
 
   private final @Nullable SliceTotalWindow trafficWindow;
+  private final @Nullable SurgeTracker surgeTracker;
   private final RuleCounters counters;
   private final HotKeyRule rule;
 
+  private volatile @Nullable CoolingTarget coolingTarget;
+
   RuleBinding(HotKeyRule rule) {
-    this(rule, new RuleCounters(), null);
+    this(rule, new RuleCounters(), null, null, null);
   }
 
   RuleBinding(HotKeyRule rule, RuleCounters counters, @Nullable SliceTotalWindow trafficWindow) {
+    this(rule, counters, trafficWindow, null, null);
+  }
+
+  RuleBinding(
+    HotKeyRule rule,
+    RuleCounters counters,
+    @Nullable SliceTotalWindow trafficWindow,
+    @Nullable SurgeTracker surgeTracker,
+    @Nullable CoolingTarget coolingTarget
+  ) {
     this.rule = rule;
     this.counters = counters;
     this.trafficWindow = trafficWindow;
+    this.surgeTracker = surgeTracker;
+    this.coolingTarget = coolingTarget;
   }
 
   /** @return the rule this binding was published with */
@@ -59,6 +76,20 @@ public final class RuleBinding {
     return trafficWindow;
   }
 
+  @Nullable
+  SurgeTracker surgeTracker() {
+    return surgeTracker;
+  }
+
+  /** @return tenant routing target for a shared cooling scheduler, or {@code null} in standalone tests */
+  public @Nullable CoolingTarget coolingTarget() {
+    return coolingTarget;
+  }
+
+  void attachCoolingTarget(CoolingTarget coolingTarget) {
+    this.coolingTarget = coolingTarget;
+  }
+
   /** Registers this binding's counters under {@code rule.id()}. */
   void bind(WorkerDetectionMetrics metrics) {
     counters.bind(rule.id(), metrics);
@@ -69,11 +100,21 @@ public final class RuleBinding {
     return trafficWindow != null;
   }
 
+  /** @return {@code true} when this binding tracks per-key EWMA baselines for surge gating */
+  public boolean hasSurge() {
+    return surgeTracker != null;
+  }
+
   /** Records reported traffic for a share-gated rule; no-op when share mode is disabled. */
   public void recordTraffic(long nowSlice, long count) {
     if (trafficWindow != null) {
       trafficWindow.record(nowSlice, count);
     }
+  }
+
+  /** Records reported traffic for a surge-gated rule and returns the prior EWMA baseline. */
+  public double recordSurge(String key, long nowSlice, long count) {
+    return surgeTracker != null ? surgeTracker.record(key, nowSlice, count) : 0.0d;
   }
 
   /** Returns total rule traffic at {@code nowSlice}, or {@code 0} when share mode is disabled. */

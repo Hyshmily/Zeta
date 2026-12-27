@@ -160,6 +160,14 @@ class WireCodecGoldenTest {
     WireFrame frame = verifyOrUpdate("heartbeat.hex", WireFrame.Tag.HEARTBEAT, WireCodec.encodeHeartbeat(expected));
 
     assertThat(WireCodec.decodeHeartbeat(frame)).isEqualTo(expected);
+
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", true);
+    WireFrame drainingFrame = verifyOrUpdate(
+      "heartbeat-draining.hex",
+      WireFrame.Tag.HEARTBEAT,
+      WireCodec.encodeHeartbeat(draining)
+    );
+    assertThat(WireCodec.decodeHeartbeat(drainingFrame)).isEqualTo(draining);
   }
 
   @Test
@@ -217,6 +225,9 @@ class WireCodecGoldenTest {
 
     WireFrame badHeartbeatEpoch = loadFrame("bad-heartbeat-negative-epoch.hex");
     assertThat(WireCodec.decodeHeartbeat(badHeartbeatEpoch)).isNull();
+
+    WireFrame badHeartbeatFlags = loadFrame("bad-heartbeat-unknown-flags.hex");
+    assertThat(WireCodec.decodeHeartbeat(badHeartbeatFlags)).isNull();
   }
 
   private static void assertSingleSync(String file, SyncType type, long id, long version, String key)

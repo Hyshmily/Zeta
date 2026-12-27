@@ -27,11 +27,12 @@ import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.app.ZetaGrpcTransportAutoConfiguration;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.worker.config.TenantRuntime;
+import io.github.hyshmily.zeta.worker.config.TenantRuntimes;
 import io.github.hyshmily.zeta.worker.config.WorkerAutoConfiguration;
 import io.github.hyshmily.zeta.worker.config.WorkerGracefulShutdown;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
-import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -93,12 +94,13 @@ class FullSpringBootWiringE2ETest {
     workerRunner.run(workerCtx -> {
       assertThat(workerCtx).hasNotFailed();
       GrpcWorkerServer server = workerCtx.getBean(GrpcWorkerServer.class);
-      DecisionDispatcher dispatcher = workerCtx.getBean(DecisionDispatcher.class);
+      TenantRuntime runtime = workerCtx.getBean(TenantRuntimes.class).sole();
+      SmartLifecycle dispatcher = workerCtx.getBean("tenantDispatchersLifecycle", SmartLifecycle.class);
       CoolingScheduler cooling = workerCtx.getBean(CoolingScheduler.class);
       SmartLifecycle workerEndpoint = workerCtx.getBean("grpcServerLifecycle", SmartLifecycle.class);
       SmartLifecycle workerScheduling = workerCtx.getBean("workerScheduling", SmartLifecycle.class);
       SmartLifecycle gracefulShutdown = workerCtx.getBean(WorkerGracefulShutdown.class);
-      HotKeyRegistry registry = workerCtx.getBean(HotKeyRegistry.class);
+      HotKeyRegistry registry = runtime.registry();
       MeterRegistry workerMeters = workerCtx.getBean(MeterRegistry.class);
 
       assertThat(dispatcher.getPhase()).isLessThan(cooling.getPhase());

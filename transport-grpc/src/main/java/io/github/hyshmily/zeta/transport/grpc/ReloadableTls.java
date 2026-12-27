@@ -37,6 +37,7 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
@@ -75,12 +76,14 @@ public final class ReloadableTls implements AutoCloseable {
   private final @Nullable DelegatingKeyManager keyManager;
   private final @Nullable DelegatingTrustManager trustManager;
 
+  private final ReentrantLock lock = new ReentrantLock();
+
   private volatile boolean closed;
 
-  @GuardedBy("this")
+  @GuardedBy("lock")
   private boolean started;
 
-  @GuardedBy("this")
+  @GuardedBy("lock")
   private @Nullable FileWatcher watcher;
 
   private ReloadableTls(
@@ -212,34 +215,45 @@ public final class ReloadableTls implements AutoCloseable {
    *
    * @throws IOException if opening the filesystem {@code WatchService} fails
    */
-  public synchronized void start() throws IOException {
-    if (closed || started || !reload) {
-      return;
-    }
-    if (bundleName != null && sslBundles != null) {
-      sslBundles.addBundleUpdateHandler(bundleName, this::applyBundle);
+  public void start() throws IOException {
+    lock.lock();
+    try {
+      if (closed || started || !reload) {
+        return;
+      }
+      if (bundleName != null && sslBundles != null) {
+        sslBundles.addBundleUpdateHandler(bundleName, this::applyBundle);
+        started = true;
+        return;
+      }
+      if (!watchedFiles.isEmpty()) {
+        FileWatcher created = new FileWatcher("tls-" + role, watchedFiles, this::reloadPem);
+        this.watcher = created;
+        this.started = true;
+        created.start();
+        return;
+      }
       started = true;
-      return;
+    } finally {
+      lock.unlock();
     }
-    if (!watchedFiles.isEmpty()) {
-      FileWatcher created = new FileWatcher("tls-" + role, watchedFiles, this::reloadPem);
-      this.watcher = created;
-      this.started = true;
-      created.start();
-      return;
-    }
-    started = true;
   }
 
   /** Stops the PEM file watcher and ignores subsequent {@link SslBundles} callbacks. Idempotent. */
   @Override
-  public synchronized void close() {
-    if (closed) {
-      return;
+  public void close() {
+    FileWatcher active;
+    lock.lock();
+    try {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      active = watcher;
+      watcher = null;
+    } finally {
+      lock.unlock();
     }
-    closed = true;
-    FileWatcher active = watcher;
-    watcher = null;
     if (active != null) {
       active.close();
     }
@@ -257,7 +271,8 @@ public final class ReloadableTls implements AutoCloseable {
   }
 
   private void applyBundle(SslBundle bundle) {
-    synchronized (this) {
+    lock.lock();
+    try {
       if (closed) {
         return;
       }
@@ -285,6 +300,8 @@ public final class ReloadableTls implements AutoCloseable {
         trustManager.update(nextTm);
       }
       log.info("Reloaded {} TLS credentials", role);
+    } finally {
+      lock.unlock();
     }
   }
 

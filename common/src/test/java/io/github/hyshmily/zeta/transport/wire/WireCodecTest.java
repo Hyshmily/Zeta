@@ -164,10 +164,12 @@ class WireCodecTest {
   }
 
   @Test
-  void aHeartbeatRoundTripsAndDropsAMissingWorkerIdentity() {
+  void aHeartbeatRoundTripsAndDropsAMissingWorkerIdentityOrUnknownFlags() {
     WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order");
-
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
+
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", true);
+    assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(draining))).isEqualTo(draining);
 
     ByteWriter writer = new ByteWriter(32);
     writer.writeByte(WireFrame.TAG_HEARTBEAT);
@@ -175,8 +177,17 @@ class WireCodecTest {
     writer.writeLong(1L);
     writer.writeLong(1L);
     writer.writeString("   ");
-
+    writer.writeByte(0);
     assertThat(WireCodec.decodeHeartbeat(new WireFrame(writer.toByteArray()))).isNull();
+
+    ByteWriter badFlags = new ByteWriter(32);
+    badFlags.writeByte(WireFrame.TAG_HEARTBEAT);
+    badFlags.writeNullableString("order");
+    badFlags.writeLong(1L);
+    badFlags.writeLong(1L);
+    badFlags.writeString("worker-1");
+    badFlags.writeByte(0x02);
+    assertThat(WireCodec.decodeHeartbeat(new WireFrame(badFlags.toByteArray()))).isNull();
   }
 
   @Test

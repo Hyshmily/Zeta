@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.worker.config;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongConsumer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.availability.AvailabilityChangeEvent;
@@ -26,8 +27,9 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.SmartLifecycle;
 
 /**
- * First phase of Worker shutdown: marks readiness {@link ReadinessState#REFUSING_TRAFFIC} and
- * waits {@code drainDelayMs} so load balancers and DNS remove the pod before gRPC drains.
+ * First phase of Worker shutdown: marks readiness {@link ReadinessState#REFUSING_TRAFFIC}, notifies
+ * draining listeners (heartbeats), and waits {@code drainDelayMs} so load balancers and DNS remove
+ * the pod before gRPC drains.
  */
 @Internal
 @Slf4j
@@ -37,18 +39,34 @@ public final class WorkerGracefulShutdown implements SmartLifecycle {
   public static final int PHASE = Integer.MAX_VALUE;
 
   private final ApplicationEventPublisher eventPublisher;
+  private final ReentrantLock lock = new ReentrantLock();
+  private final Runnable onDraining;
   private final LongConsumer pause;
   private final long drainDelayMs;
 
   private volatile boolean running;
 
   public WorkerGracefulShutdown(ApplicationEventPublisher eventPublisher, long drainDelayMs) {
-    this(eventPublisher, drainDelayMs, WorkerGracefulShutdown::awaitDrain);
+    this(eventPublisher, drainDelayMs, () -> {}, WorkerGracefulShutdown::awaitDrain);
+  }
+
+  public WorkerGracefulShutdown(ApplicationEventPublisher eventPublisher, long drainDelayMs, Runnable onDraining) {
+    this(eventPublisher, drainDelayMs, onDraining, WorkerGracefulShutdown::awaitDrain);
   }
 
   WorkerGracefulShutdown(ApplicationEventPublisher eventPublisher, long drainDelayMs, LongConsumer pause) {
+    this(eventPublisher, drainDelayMs, () -> {}, pause);
+  }
+
+  WorkerGracefulShutdown(
+    ApplicationEventPublisher eventPublisher,
+    long drainDelayMs,
+    Runnable onDraining,
+    LongConsumer pause
+  ) {
     this.eventPublisher = eventPublisher;
     this.drainDelayMs = drainDelayMs;
+    this.onDraining = onDraining;
     this.pause = pause;
   }
 
@@ -61,17 +79,28 @@ public final class WorkerGracefulShutdown implements SmartLifecycle {
   }
 
   @Override
-  public synchronized void start() {
-    running = true;
+  public void start() {
+    lock.lock();
+    try {
+      running = true;
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override
-  public synchronized void stop() {
-    if (!running) {
-      return;
+  public void stop() {
+    lock.lock();
+    try {
+      if (!running) {
+        return;
+      }
+      running = false;
+      AvailabilityChangeEvent.publish(eventPublisher, this, ReadinessState.REFUSING_TRAFFIC);
+      onDraining.run();
+    } finally {
+      lock.unlock();
     }
-    running = false;
-    AvailabilityChangeEvent.publish(eventPublisher, this, ReadinessState.REFUSING_TRAFFIC);
     if (drainDelayMs > 0L) {
       log.info(
         "Worker readiness marked REFUSING_TRAFFIC; waiting {}ms for DNS/endpoint removal before draining gRPC",

@@ -29,6 +29,8 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.bind.BindResult;
@@ -65,8 +67,9 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
   private static final String OPTIONAL_PREFIX = "optional:";
   private static final String FILE_PREFIX = "file:";
 
-  private final GrpcWorkerServer grpcWorkerServer;
-  private final Object reloadLock = new Object();
+  private final ReentrantLock lifecycleLock = new ReentrantLock();
+  private final ReentrantLock reloadLock = new ReentrantLock();
+  private final Consumer<List<String>> tokenUpdater;
   private final RuleResolver ruleResolver;
   private final @Nullable Path rulesPath;
   private final WindowGeometry window;
@@ -74,7 +77,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
   @GuardedBy("reloadLock")
   private List<String> lastAppliedTokens;
 
-  @GuardedBy("this")
+  @GuardedBy("lifecycleLock")
   private @Nullable FileWatcher watcher;
 
   private volatile boolean running;
@@ -87,20 +90,36 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
     GrpcWorkerServer grpcWorkerServer,
     List<String> initialAuthTokens
   ) {
-    this(resolveRulesPath(properties, environment), window, ruleResolver, grpcWorkerServer, initialAuthTokens);
+    this(
+      resolveRulesPath(properties, environment),
+      window,
+      ruleResolver,
+      grpcWorkerServer::updateAuthTokens,
+      initialAuthTokens
+    );
   }
 
-  WorkerConfigReloader(
+  public WorkerConfigReloader(
     @Nullable Path rulesPath,
     WindowGeometry window,
     RuleResolver ruleResolver,
     GrpcWorkerServer grpcWorkerServer,
     List<String> initialAuthTokens
   ) {
+    this(rulesPath, window, ruleResolver, grpcWorkerServer::updateAuthTokens, initialAuthTokens);
+  }
+
+  public WorkerConfigReloader(
+    @Nullable Path rulesPath,
+    WindowGeometry window,
+    RuleResolver ruleResolver,
+    Consumer<List<String>> tokenUpdater,
+    List<String> initialAuthTokens
+  ) {
     this.window = window;
     this.rulesPath = rulesPath;
     this.ruleResolver = ruleResolver;
-    this.grpcWorkerServer = grpcWorkerServer;
+    this.tokenUpdater = tokenUpdater;
     this.lastAppliedTokens = List.copyOf(initialAuthTokens);
   }
 
@@ -166,16 +185,20 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
 
   @Override
   public ReloadResult reload() {
-    synchronized (reloadLock) {
+    reloadLock.lock();
+    try {
       if (rulesPath == null) {
         throw new IllegalStateException("no reloadable rules file is configured");
       }
       return reloadFrom(rulesPath);
+    } finally {
+      reloadLock.unlock();
     }
   }
 
   private void onFileChanged() {
-    synchronized (reloadLock) {
+    reloadLock.lock();
+    try {
       if (rulesPath == null) {
         return;
       }
@@ -188,6 +211,8 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
           e.getMessage()
         );
       }
+    } finally {
+      reloadLock.unlock();
     }
   }
 
@@ -231,7 +256,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
       );
     }
     if (newTokens != null && !newTokens.equals(lastAppliedTokens)) {
-      grpcWorkerServer.updateAuthTokens(newTokens);
+      tokenUpdater.accept(newTokens);
       lastAppliedTokens = newTokens;
       log.info("Reloaded transport auth tokens from '{}': count={}", path, newTokens.size());
     }
@@ -253,39 +278,54 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
   }
 
   @Override
-  public synchronized void start() {
-    if (running || rulesPath == null) {
-      return;
-    }
-    Path parent = rulesPath.getParent();
-    if (parent == null || !Files.isDirectory(parent)) {
-      log.warn("Rules file parent directory does not exist; skipping watcher for '{}'", rulesPath);
-      return;
-    }
-    FileWatcher created;
+  public void start() {
+    lifecycleLock.lock();
     try {
-      created = new FileWatcher("rules", List.of(rulesPath), this::onFileChanged);
-      created.start();
-    } catch (IOException e) {
-      log.warn("Failed to start watcher for '{}'; automatic reload disabled: {}", rulesPath, messageOf(e));
-      return;
+      if (running || rulesPath == null) {
+        return;
+      }
+      Path parent = rulesPath.getParent();
+      if (parent == null || !Files.isDirectory(parent)) {
+        log.warn("Rules file parent directory does not exist; skipping watcher for '{}'", rulesPath);
+        return;
+      }
+      FileWatcher created;
+      try {
+        created = new FileWatcher("rules", List.of(rulesPath), this::onFileChanged);
+        created.start();
+      } catch (IOException e) {
+        log.warn("Failed to start watcher for '{}'; automatic reload disabled: {}", rulesPath, messageOf(e));
+        return;
+      }
+      this.watcher = created;
+      this.running = true;
+      log.info("Watching Worker rules file '{}'", rulesPath);
+    } finally {
+      lifecycleLock.unlock();
     }
-    this.watcher = created;
-    this.running = true;
-    log.info("Watching Worker rules file '{}'", rulesPath);
   }
 
   @Override
-  public synchronized void stop() {
-    closeWatcher();
+  public void stop() {
+    lifecycleLock.lock();
+    try {
+      closeWatcher();
+    } finally {
+      lifecycleLock.unlock();
+    }
   }
 
   @Override
-  public synchronized void close() {
-    closeWatcher();
+  public void close() {
+    lifecycleLock.lock();
+    try {
+      closeWatcher();
+    } finally {
+      lifecycleLock.unlock();
+    }
   }
 
-  @GuardedBy("this")
+  @GuardedBy("lifecycleLock")
   private void closeWatcher() {
     running = false;
     FileWatcher active = watcher;

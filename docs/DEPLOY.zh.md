@@ -29,7 +29,7 @@
 - **身份与 Epoch 持久化**：
   - `zeta.worker.node-id` 解析顺序：显式属性 → `INSTANCE_ID` → 非临时 `HOSTNAME` → 随机 `worker-<uuid8>`。
   - 在 `/var/lib/zeta` 挂载持久卷，保证 NTP 时钟回拨或毫秒内重启时 `epoch` 严格单调递增。
-  - 将 `ZETA_APP_NAME`（或 `zeta.app-name`）设为与所有 App 实例完全一致的值；保留 `"default"` 会在启动时打印 WARN。
+  - 将 `ZETA_APP_NAME`（或 `zeta.app-name`）设为与所有 App 实例完全一致的值；保留 `"default"` 会在启动时打印 WARN。若需在单 Worker 单 gRPC 端口上托管多个租户，保持顶层 `zeta.app-name: default` 并配置 `zeta.worker.tenants.<appName>`（见 [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)）。
 
 ---
 
@@ -87,7 +87,7 @@ zeta:
 - `allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`、`capabilities.drop: [ALL]`
 - `/tmp` 挂载独立 `emptyDir`，`/etc/zeta` 只读挂载 ConfigMap，`/var/lib/zeta` 挂载持久化 PVC
 - `persistentVolumeClaimRetentionPolicy: { whenDeleted: Retain, whenScaled: Retain }`
-- 配置 `terminationGracePeriodSeconds: 45`、`lifecycle.preStop` `sleep 5`、`readinessProbe.periodSeconds: 5` 与 `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"`，使 `WorkerGracefulShutdown` 在排空 gRPC 前先置 `REFUSING_TRAFFIC` 并等待 CoreDNS / EndpointSlices 摘除 Pod
+- 配置 `terminationGracePeriodSeconds: 45`、`lifecycle.preStop` `sleep 5`、`readinessProbe.periodSeconds: 5` 与 `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"`，使 `WorkerGracefulShutdown` 在排空 gRPC 前先置 `REFUSING_TRAFFIC`、立即广播 draining 心跳标记（`draining=true`，App 哈希环将新上报切离正在退出的 Worker，既有 `HeatLease` 保持有效）并等待 CoreDNS / EndpointSlices 摘除 Pod
 - `startupProbe`、`livenessProbe` 与 `readinessProbe` 均配置 `timeoutSeconds: 3`
 - Headless Service 同时暴露 `stream`（`9090`）与 `management`（`8080`），并附带 Prometheus 抓取注解
 - `NetworkPolicy` 默认允许同命名空间 Pod（`podSelector: {}`）访问 `9090`，以及 `monitoring` 命名空间访问 `8080`
@@ -109,7 +109,14 @@ zeta:
     - dns://zeta-worker
 ```
 
-跨命名空间访问时使用 `dns://zeta-worker.orders.svc.cluster.local?port=stream`，并相应放宽 `NetworkPolicy` 的 `ingress.from` 选择器。接入自定义注册中心（如 EndpointSlice Watch、Nacos、Consul）时，注册 `@Bean WorkerDiscovery`（实现 `resolve()`、`isDynamic()` 与可选推送 `subscribe(Runnable)`）即可自动激活集群模式，无需再配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）。
+跨命名空间访问时使用 `dns://zeta-worker.orders.svc.cluster.local?port=stream`，并相应放宽 `NetworkPolicy` 的 `ingress.from` 选择器。Spring Cloud 应用（引入可选依赖 `org.springframework.cloud:spring-cloud-commons` 并提供 `DiscoveryClient` Bean）可将 `zeta.workers` 设为 `discovery://<serviceId>[?port-meta=zeta.grpc.port&default-port=9090]`，在 Worker 实例元数据中注册 `zeta.grpc.port: "9090"`（自动响应 `HeartbeatEvent` / `InstanceRegisteredEvent`）。接入其他注册中心（如 EndpointSlice Watch、Nacos、Consul）时，注册 `@Bean WorkerDiscovery`（实现 `resolve()`、`isDynamic()` 与可选推送 `subscribe(Runnable)`）即可自动激活集群模式，无需再配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）。
+
+与上述 PSS `restricted` 默认值一致的 Helm Chart 位于 `deploy/helm/zeta-worker/`（支持 `tenants`、`rules`、`auth.existingSecret`、`tls`、`pdb`、`networkPolicy` 与可选 Prometheus Operator `serviceMonitor`）；可直接导入的 Prometheus 告警规则与 Grafana 仪表盘位于 `deploy/observability/`（`prometheus-alerts.yaml`、`grafana-dashboard.json`）：
+
+```bash
+helm install zeta-worker deploy/helm/zeta-worker -n orders --set appName=order-service
+kubectl -n monitoring apply -f deploy/observability/prometheus-alerts.yaml
+```
 
 ---
 

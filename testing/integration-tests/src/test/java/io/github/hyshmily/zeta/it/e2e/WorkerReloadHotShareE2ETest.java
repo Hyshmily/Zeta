@@ -28,6 +28,8 @@ import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.app.ZetaGrpcTransportAutoConfiguration;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.util.TimeSource;
+import io.github.hyshmily.zeta.worker.config.TenantRuntime;
+import io.github.hyshmily.zeta.worker.config.TenantRuntimes;
 import io.github.hyshmily.zeta.worker.config.WorkerAutoConfiguration;
 import io.github.hyshmily.zeta.worker.config.WorkerConfigReloader;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
@@ -129,11 +131,12 @@ class WorkerReloadHotShareE2ETest {
     workerRunner.run(workerCtx -> {
       assertThat(workerCtx).hasNotFailed();
       GrpcWorkerServer server = workerCtx.getBean(GrpcWorkerServer.class);
-      WorkerConfigReloader reloader = workerCtx.getBean(WorkerConfigReloader.class);
-      DetectionPipeline pipeline = workerCtx.getBean(DetectionPipeline.class);
-      HotKeyRegistry registry = workerCtx.getBean(HotKeyRegistry.class);
-      WindowGeometry window = workerCtx.getBean(WindowGeometry.class);
-      RuleResolver resolver = workerCtx.getBean(RuleResolver.class);
+      TenantRuntime runtime = workerCtx.getBean(TenantRuntimes.class).sole();
+      WorkerConfigReloader reloader = runtime.reloader();
+      DetectionPipeline pipeline = runtime.pipeline();
+      HotKeyRegistry registry = runtime.registry();
+      WindowGeometry window = runtime.settings().window();
+      RuleResolver resolver = runtime.rules();
 
       assertThat(reloader.sourcePath()).isEqualTo(rulesFile.toAbsolutePath().normalize());
       reloader.reload();

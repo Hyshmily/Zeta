@@ -22,12 +22,8 @@ import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
-import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
-import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
-import io.github.hyshmily.zeta.worker.dispatch.WorkerBroadcaster;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
-import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.grpc.stub.ServerCallStreamObserver;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -79,11 +75,13 @@ class WorkerContextTest {
   void workerContextStartsAndBroadcastsOverTheStreamWithoutAppReporter() {
     runner("epoch-main").run(context -> {
       assertThat(context).hasNotFailed();
-      assertThat(context).hasSingleBean(WorkerBroadcaster.class);
-      assertThat(context).hasSingleBean(ReportConsumer.class);
-      assertThat(context).hasSingleBean(DecisionDispatcher.class);
+      assertThat(context).hasSingleBean(TenantRuntimes.class);
+      TenantRuntime runtime = context.getBean(TenantRuntimes.class).sole();
+      assertThat(runtime.broadcaster()).isNotNull();
+      assertThat(runtime.reportConsumer()).isNotNull();
+      assertThat(runtime.dispatcher()).isNotNull();
+      assertThat(runtime.pipeline()).isNotNull();
       assertThat(context).hasSingleBean(CoolingScheduler.class);
-      assertThat(context).hasSingleBean(DetectionPipeline.class);
       assertThat(context).hasSingleBean(FrameSender.class);
       assertThat(context.getBean(GrpcWorkerServer.class).port()).isPositive();
       assertThat(context).doesNotHaveBean(KeyReporter.class);
@@ -102,13 +100,13 @@ class WorkerContextTest {
       WorkerAutoConfiguration.WorkerScheduling scheduling = context.getBean(
         WorkerAutoConfiguration.WorkerScheduling.class
       );
-      WorkerConfigReloader reloader = context.getBean(WorkerConfigReloader.class);
-      DecisionDispatcher dispatcher = context.getBean(DecisionDispatcher.class);
+      SmartLifecycle reloaders = (SmartLifecycle) context.getBean("tenantReloadersLifecycle");
+      SmartLifecycle dispatchers = (SmartLifecycle) context.getBean("tenantDispatchersLifecycle");
       CoolingScheduler cooling = context.getBean(CoolingScheduler.class);
       SmartLifecycle endpoint = (SmartLifecycle) context.getBean("grpcServerLifecycle");
 
-      assertThat(reloader.getPhase()).isLessThan(dispatcher.getPhase());
-      assertThat(dispatcher.getPhase()).isLessThan(cooling.getPhase());
+      assertThat(reloaders.getPhase()).isLessThan(dispatchers.getPhase());
+      assertThat(dispatchers.getPhase()).isLessThan(cooling.getPhase());
       assertThat(cooling.getPhase()).isLessThan(endpoint.getPhase());
       assertThat(endpoint.getPhase()).isLessThan(scheduling.getPhase());
       assertThat(scheduling.getPhase()).isLessThan(shutdown.getPhase());

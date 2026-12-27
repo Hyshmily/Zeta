@@ -26,7 +26,9 @@ import io.github.hyshmily.zeta.policy.RefreshPolicy;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
@@ -1079,6 +1081,91 @@ public interface Zeta {
    */
   default void refreshAll(Collection<String> cacheKeys) {
     refreshAll(cacheKeys, RefreshPolicy.defaults());
+  }
+
+  /**
+   * Non-blocking read and refresh plane returning {@link CompletionStage}s.
+   *
+   * <p>Fresh L1 hits complete immediately without a thread switch, soft-expired hits under
+   * {@link io.github.hyshmily.zeta.policy.StalePolicy#SOFT_REFRESH} complete immediately with the
+   * stale value while triggering an asynchronous background refresh, and misses coalesce with both
+   * synchronous and asynchronous callers through SingleFlight.
+   *
+   * @return the asynchronous data-plane view
+   */
+  Async async();
+
+  /** Non-blocking {@link CompletionStage}-based read and refresh view. */
+  interface Async {
+    /**
+     * Non-blocking read-through for a single key.
+     *
+     * @param cacheKey    the key to retrieve
+     * @param asyncLoader supplier producing the miss/refresh stage
+     * @param options     per-invocation read options ({@code null} = {@link GetPolicy#defaults()})
+     * @param <V>         the value type
+     * @return a stage completing with the cached/loaded value, or {@code null} on a miss
+     */
+    <V> CompletionStage<@Nullable V> get(
+      String cacheKey,
+      Supplier<? extends CompletionStage<@Nullable V>> asyncLoader,
+      @Nullable GetPolicy options
+    );
+
+    /** Non-blocking read-through for a single key with default read options. */
+    default <V> CompletionStage<@Nullable V> get(
+      String cacheKey,
+      Supplier<? extends CompletionStage<@Nullable V>> asyncLoader
+    ) {
+      return get(cacheKey, asyncLoader, GetPolicy.defaults());
+    }
+
+    /**
+     * Non-blocking batch read-through issuing one loader invocation per circuit-breaker shard for
+     * foreground misses.
+     *
+     * @param cacheKeys   keys to retrieve (all-or-nothing validation; duplicates collapse)
+     * @param batchLoader function returning a stage with loaded values for requested shard keys
+     * @param options     shared per-invocation read options ({@code null} = {@link GetPolicy#defaults()})
+     * @param <V>         the value type
+     * @return a stage completing with key → value entries; absent keys are omitted
+     */
+    <V> CompletionStage<Map<String, V>> getAll(
+      Collection<String> cacheKeys,
+      Function<Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, V>>> batchLoader,
+      @Nullable GetPolicy options
+    );
+
+    /** Non-blocking batch read-through with default read options. */
+    default <V> CompletionStage<Map<String, V>> getAll(
+      Collection<String> cacheKeys,
+      Function<Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, V>>> batchLoader
+    ) {
+      return getAll(cacheKeys, batchLoader, GetPolicy.defaults());
+    }
+
+    /**
+     * Non-blocking value-only refresh preserving a resident entry's declared lifetimes.
+     *
+     * @param cacheKey    the key to refresh
+     * @param asyncLoader supplier producing the refreshed value stage
+     * @param policy      refresh options ({@code null} = {@link RefreshPolicy#defaults()})
+     * @param <V>         the value type
+     * @return a stage completing with the loaded value (or {@code null} when skipped)
+     */
+    <V> CompletionStage<@Nullable V> refresh(
+      String cacheKey,
+      Supplier<? extends CompletionStage<@Nullable V>> asyncLoader,
+      @Nullable RefreshPolicy policy
+    );
+
+    /** Non-blocking value-only refresh with default local-only policy. */
+    default <V> CompletionStage<@Nullable V> refresh(
+      String cacheKey,
+      Supplier<? extends CompletionStage<@Nullable V>> asyncLoader
+    ) {
+      return refresh(cacheKey, asyncLoader, RefreshPolicy.defaults());
+    }
   }
 
   /**

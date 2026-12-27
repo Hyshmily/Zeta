@@ -83,6 +83,9 @@ public final class TransportMethods {
   /** The sender's instance id, as call metadata. */
   public static final Metadata.Key<String> INSTANCE_ID = Metadata.Key.of("x-zeta-instance-id-bin", UTF8);
 
+  /** Peer app name bound by {@code TenantGate} in {@code startCall} for both RPCs. */
+  public static final Context.Key<String> PEER_APP_NAME = Context.key("zeta-peer-app-name");
+
   /** Peer instance id bound by {@code TenantGate} in {@code startCall} for both RPCs. */
   public static final Context.Key<String> PEER_INSTANCE_ID = Context.key("zeta-peer-instance-id");
 

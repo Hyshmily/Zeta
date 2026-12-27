@@ -92,8 +92,8 @@ class ZetaWorkerEndpointTest {
       KeyRedactor.of(true)
     );
 
-    assertThatThrownBy(() -> endpoint.info("   ")).isInstanceOf(InvalidEndpointRequestException.class);
-    assertThatThrownBy(() -> endpoint.info("")).isInstanceOf(InvalidEndpointRequestException.class);
+    assertThatThrownBy(() -> endpoint.info(null, "   ", null)).isInstanceOf(InvalidEndpointRequestException.class);
+    assertThatThrownBy(() -> endpoint.info(null, "", null)).isInstanceOf(InvalidEndpointRequestException.class);
   }
 
   @Test
@@ -119,7 +119,7 @@ class ZetaWorkerEndpointTest {
       KeyRedactor.of(true)
     );
 
-    Map<String, Object> view = endpoint.info("k");
+    Map<String, Object> view = endpoint.info(null, "k", null);
     assertThat(view.get("promotedForMs")).isEqualTo(0L);
     assertThat(view.get("belowForMs")).isEqualTo(0L);
     assertThat(view.get("nextCheckInMs")).isNull();
@@ -145,7 +145,7 @@ class ZetaWorkerEndpointTest {
       mock(CoolingWheels.class),
       mock(SlidingWindowDetector.class),
       KeyRedactor.of(false)
-    ).info("k");
+    ).info(null, "k", null);
     assertThat((String) redacted.get("key")).startsWith("k#").contains("(len=1)");
     assertThat((Long) redacted.get("nextCheckInMs")).isNegative();
 
@@ -158,7 +158,7 @@ class ZetaWorkerEndpointTest {
         mock(CoolingWheels.class),
         mock(SlidingWindowDetector.class),
         KeyRedactor.of(true)
-      ).info("k");
+      ).info(null, "k", null);
       assertThat(saturated.get("nextCheckInMs")).isNull();
     } finally {
       TimeSource.unfreeze();
@@ -199,7 +199,7 @@ class ZetaWorkerEndpointTest {
       KeyRedactor.of(true),
       reloader,
       token -> true
-    ).info(null);
+    ).info(null, null, null);
 
     assertThat((Map<String, Object>) summary.get("identity"))
       .containsEntry("nodeId", "worker-0")
@@ -214,13 +214,21 @@ class ZetaWorkerEndpointTest {
     assertThat((Map<String, Object>) summary.get("detector"))
       .containsEntry("activeWindows", 4321)
       .containsEntry("rejectedNewKeys", 7L)
-      .containsEntry("capacityEvictions", 3L);
+      .containsEntry("capacityEvictions", 3L)
+      .containsEntry("windowTotal", 0L);
     assertThat((Map<String, Object>) summary.get("hot")).containsOnlyKeys("active", "rejected");
     assertThat((Map<String, Object>) summary.get("cooling")).containsOnlyKeys("scheduled");
+    assertThat(summary).doesNotContainKey("approachingHot");
     List<Map<String, Object>> ruleViews = (List<Map<String, Object>>) summary.get("rules");
     assertThat(ruleViews).hasSize(2);
-    assertThat(ruleViews.get(0)).containsEntry("hotShare", null);
-    assertThat(ruleViews.get(1)).containsEntry("hotShare", 0.1d);
+    assertThat(ruleViews.get(0))
+      .containsEntry("hotShare", null)
+      .containsEntry("surgeRatio", null)
+      .containsEntry("windowTotal", null);
+    assertThat(ruleViews.get(1))
+      .containsEntry("hotShare", 0.1d)
+      .containsEntry("surgeRatio", null)
+      .containsEntry("windowTotal", 0L);
   }
 
   @Test
@@ -239,13 +247,14 @@ class ZetaWorkerEndpointTest {
       "secret"::equals
     );
 
-    assertThatThrownBy(() -> secured.reload(null))
+    assertThatThrownBy(() -> secured.reload(null, null))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("unauthorized");
-    assertThatThrownBy(() -> secured.reload("wrong"))
+    assertThatThrownBy(() -> secured.reload(null, "wrong"))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("unauthorized");
-    assertThat(secured.reload("secret"))
+    assertThat(secured.reload(null, "secret"))
+      .containsEntry("appName", "order")
       .containsEntry("reloaded", true)
       .containsEntry("rulesHash", "abcd1234")
       .containsEntry("rulesCount", 2)
@@ -260,12 +269,12 @@ class ZetaWorkerEndpointTest {
       null,
       token -> true
     );
-    assertThatThrownBy(() -> unconfigured.reload(null))
+    assertThatThrownBy(() -> unconfigured.reload(null, null))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("not-configured");
 
     when(reloader.reload()).thenThrow(new IllegalStateException("bad rule"));
-    assertThatThrownBy(() -> secured.reload("secret"))
+    assertThatThrownBy(() -> secured.reload(null, "secret"))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("bad rule");
   }

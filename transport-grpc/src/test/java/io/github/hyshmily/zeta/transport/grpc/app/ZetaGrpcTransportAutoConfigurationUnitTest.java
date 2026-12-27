@@ -72,9 +72,10 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
     TransportProperties transport = new TransportProperties();
     NodeIdentity identity = NodeIdentity.resolve("app-1", 1);
     ObjectProvider<SslBundles> noBundles = provider(null);
+    ObjectProvider<ZetaGrpcTransportAutoConfiguration.DiscoveryClientFactory> noFactory = provider(null);
 
     ZetaAppProperties staticApp = app("order", List.of("127.0.0.1:65001"));
-    WorkerDiscovery staticDiscovery = config.zetaWorkerDiscovery(staticApp);
+    WorkerDiscovery staticDiscovery = config.zetaWorkerDiscovery(staticApp, noFactory);
     assertThat(staticDiscovery).isInstanceOf(FixedWorkerDiscovery.class);
     assertThat(staticDiscovery.isDynamic()).isFalse();
     ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher downlink = config.grpcDownlinkDispatcher(
@@ -98,7 +99,7 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
     }
 
     ZetaAppProperties dnsApp = app("order", List.of("dns://zeta-worker.demo.svc.cluster.local?port=stream"));
-    WorkerDiscovery dnsDiscovery = config.zetaWorkerDiscovery(dnsApp);
+    WorkerDiscovery dnsDiscovery = config.zetaWorkerDiscovery(dnsApp, noFactory);
     assertThat(dnsDiscovery).isInstanceOf(DnsWorkerDiscovery.class);
     assertThat(dnsDiscovery.isDynamic()).isTrue();
     try (GrpcAppLinks dnsLinks = config.grpcAppLinks(transport, dnsApp, identity, dnsDiscovery, downlink, noBundles)) {
@@ -119,18 +120,36 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
       assertThat(customLinks).isNotNull();
     }
 
+    ZetaAppProperties discoveryApp = app("order", List.of("discovery://zeta-worker"));
+    assertThatThrownBy(() -> config.zetaWorkerDiscovery(discoveryApp, noFactory))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("DiscoveryClient");
+
+    ZetaGrpcTransportAutoConfiguration.DiscoveryClientFactory factory = uri -> customDiscovery;
+    assertThat(config.zetaWorkerDiscovery(discoveryApp, provider(factory))).isSameAs(customDiscovery);
+
     ZetaAppProperties emptyApp = app("order", List.of());
-    assertThatThrownBy(() -> config.zetaWorkerDiscovery(emptyApp))
+    assertThatThrownBy(() -> config.zetaWorkerDiscovery(emptyApp, noFactory))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("zeta.workers");
 
     ZetaAppProperties mixedApp = app("order", List.of("127.0.0.1:65001", "dns://zeta-worker"));
-    assertThatThrownBy(() -> config.zetaWorkerDiscovery(mixedApp))
+    assertThatThrownBy(() -> config.zetaWorkerDiscovery(mixedApp, noFactory))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("Do not mix");
+
+    ZetaAppProperties mixedDiscovery = app("order", List.of("127.0.0.1:65001", "discovery://zeta-worker"));
+    assertThatThrownBy(() -> config.zetaWorkerDiscovery(mixedDiscovery, noFactory))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("Do not mix");
 
     ZetaAppProperties duplicateDns = app("order", List.of("dns://w1", "dns://w2"));
-    assertThatThrownBy(() -> config.zetaWorkerDiscovery(duplicateDns))
+    assertThatThrownBy(() -> config.zetaWorkerDiscovery(duplicateDns, noFactory))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("at most one");
+
+    ZetaAppProperties dnsAndDiscovery = app("order", List.of("dns://w1", "discovery://w2"));
+    assertThatThrownBy(() -> config.zetaWorkerDiscovery(dnsAndDiscovery, noFactory))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("at most one");
   }

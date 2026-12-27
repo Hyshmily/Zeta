@@ -32,21 +32,10 @@ import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
-import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleReloader;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
-import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
-import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
-import io.github.hyshmily.zeta.worker.dispatch.HotSnapshotPublisher;
-import io.github.hyshmily.zeta.worker.dispatch.WorkerBroadcaster;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerEpochStore;
-import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerHeartbeatProducer;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
-import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
-import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -54,12 +43,14 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -82,6 +73,9 @@ import org.springframework.core.env.Environment;
 
 /**
  * Auto-configuration for the standalone hot-key Worker, active when {@code zeta.worker.enabled=true}.
+ *
+ * <p>Both single-tenant and multi-tenant modes flow through one {@link TenantRuntimes} registry;
+ * the gRPC server, node identity, cooling wheels/scheduler, and control/sweep schedulers are shared.
  */
 @AutoConfiguration
 @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "true")
@@ -108,257 +102,211 @@ public class WorkerAutoConfiguration {
     return new PeriodicScheduler(1, new ZetaThreadFactory("zeta-worker-sweep"));
   }
 
-  /** Validates and resolves {@link WorkerProperties} once at startup. */
+  /** Shared striped cool-down wheels serving every tenant runtime. */
   @Bean
   @ConditionalOnMissingBean
-  public DetectionSettings detectionSettings() {
-    DetectionSettings settings = DetectionSettings.of(properties);
-    RuleSet ruleSet = settings.ruleSet();
-    log.info(
-      "Worker detection: enabled={}, window={}ms/{} (slice {}ms), maxTrackedKeys={}, maxHotKeys={}, rules={}, rulesHash={}, minHotCount={}, wheels={}",
-      settings.enabled(),
-      settings.window().windowMs(),
-      settings.window().alignedSlices(),
-      settings.window().sliceMs(),
-      settings.maxTrackedKeys(),
-      settings.maxHotKeys(),
-      ruleSet.rules().size(),
-      ruleSet.hash(),
-      ruleSet.minHotCount(),
-      settings.coolingThreads()
-    );
-    return settings;
+  public CoolingWheels coolingWheels() {
+    return new CoolingWheels(DetectionSettings.autoCoolingThreads());
   }
 
+  /** Shared cool-down scheduler routing each due entry via its binding's {@code CoolingTarget}. */
   @Bean
   @ConditionalOnMissingBean
-  public WindowGeometry windowGeometry(DetectionSettings settings) {
-    return settings.window();
+  public CoolingScheduler coolingScheduler(CoolingWheels wheels) {
+    return new CoolingScheduler(wheels);
   }
 
-  @Bean
-  @ConditionalOnMissingBean
-  public SlidingWindowDetector slidingWindowDetector(DetectionSettings settings) {
-    int admitThreshold =
-      settings.maxTrackedKeys() > 0L ? SlidingWindowDetector.admitThresholdFor(settings.ruleSet().minHotCount()) : 0;
-    return new SlidingWindowDetector(settings.window(), settings.maxTrackedKeys(), admitThreshold);
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public RuleResolver ruleResolver(
-    DetectionSettings settings,
-    WorkerDetectionMetrics metrics,
-    WindowGeometry window,
-    SlidingWindowDetector detector
-  ) {
-    return new RuleResolver(settings.ruleSet(), settings.maxHotKeys(), metrics, window, ruleSet ->
-      detector.setAdmitThreshold(
-        settings.maxTrackedKeys() > 0L ? SlidingWindowDetector.admitThresholdFor(ruleSet.minHotCount()) : 0
-      )
-    );
-  }
-
+  /** Unified per-tenant runtimes for both single-tenant and multi-tenant deployments. */
   @Bean(destroyMethod = "close")
   @ConditionalOnMissingBean
-  public WorkerConfigReloader workerConfigReloader(
-    Environment environment,
+  public TenantRuntimes tenantRuntimes(
+    ZetaAppProperties appProperties,
     TransportProperties transportProperties,
-    WindowGeometry window,
-    RuleResolver ruleResolver,
-    GrpcWorkerServer grpcWorkerServer
-  ) {
-    return new WorkerConfigReloader(
-      properties,
-      environment,
-      window,
-      ruleResolver,
-      grpcWorkerServer,
-      transportProperties.normalizedAuthTokens()
-    );
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public WorkerGracefulShutdown workerGracefulShutdown(ApplicationEventPublisher eventPublisher) {
-    return new WorkerGracefulShutdown(eventPublisher, properties.shutdownDrainDelayMillis());
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public WorkerDetectionMetrics workerDetectionMetrics(ObjectProvider<MeterRegistry> meterRegistry) {
-    return new WorkerDetectionMetrics(meterRegistry.getIfAvailable());
-  }
-
-  @Bean(name = "workerDecisionVersionCounter")
-  @ConditionalOnMissingBean(name = "workerDecisionVersionCounter")
-  public AtomicLong workerDecisionVersionCounter() {
-    return new AtomicLong(0L);
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public HotKeyRegistry hotKeyRegistry(
-    DetectionSettings settings,
-    WorkerDetectionMetrics metrics,
-    @Qualifier("workerDecisionVersionCounter") AtomicLong decisionVersion,
-    SlidingWindowDetector detector,
-    CoolingWheels wheels
-  ) {
-    return new HotKeyRegistry(settings.maxHotKeys(), metrics, decisionVersion, detector::windowSumAt, wheels);
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public CoolingWheels coolingWheels(DetectionSettings settings) {
-    return new CoolingWheels(settings.coolingThreads());
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public DecisionDispatcher decisionDispatcher(
-    DetectionSettings settings,
-    WorkerBroadcaster broadcaster,
-    WorkerDetectionMetrics metrics,
-    HotKeyRegistry registry
-  ) {
-    int queueCapacity = Math.max(DetectionSettings.MIN_QUEUE_CAPACITY, settings.maxHotKeys());
-    return new DecisionDispatcher(
-      queueCapacity,
-      queueCapacity,
-      settings.maxHotBroadcastsPerSecond(),
-      settings.maxCoolBroadcastsPerSecond(),
-      DetectionSettings.HOT_BURST,
-      DetectionSettings.COOL_BURST,
-      DetectionSettings.MAX_DECISION_AGE_MS,
-      broadcaster,
-      metrics,
-      registry::abort,
-      registry::isCurrent
-    );
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public CoolingScheduler coolingScheduler(
-    CoolingWheels wheels,
-    HotKeyRegistry registry,
-    DecisionDispatcher dispatcher
-  ) {
-    return new CoolingScheduler(wheels, registry, dispatcher);
-  }
-
-  @Bean
-  public SmartInitializingSingleton workerDetectionMeterBinder(
-    WorkerDetectionMetrics metrics,
-    SlidingWindowDetector detector,
-    HotKeyRegistry registry,
-    DecisionDispatcher dispatcher,
-    CoolingWheels wheels
-  ) {
-    return () ->
-      metrics.bindMeters(
-        detector::activeWindows,
-        detector::staleEvictions,
-        detector::capacityEvictions,
-        detector::rejectedNewKeys,
-        registry::size,
-        registry::capacity,
-        registry::rejected,
-        dispatcher::hotDepth,
-        dispatcher::coolDepth,
-        wheels::scheduledCount
-      );
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public DetectionPipeline detectionPipeline(
-    SlidingWindowDetector detector,
-    RuleResolver rules,
-    HotKeyRegistry registry,
-    DecisionDispatcher dispatcher,
-    DetectionSettings settings
-  ) {
-    return new DetectionPipeline(detector, rules, registry, dispatcher, settings.retentionMs(), settings.enabled());
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public ReportConsumer reportConsumer(
-    DetectionPipeline pipeline,
+    Environment environment,
     WorkerIdentity identity,
-    WorkerDetectionMetrics metrics,
-    ZetaAppProperties appProperties
+    GrpcWorkerServer server,
+    ObjectProvider<FrameSender> frameSenderProvider,
+    CoolingWheels wheels,
+    ObjectProvider<MeterRegistry> meterRegistryProvider
   ) {
-    return new ReportConsumer(pipeline, identity.epoch(), metrics, appProperties.getAppName());
+    FrameSender provided = frameSenderProvider.getIfAvailable();
+    FrameSender customSender = provided instanceof ServerFrameSender ? null : provided;
+    return TenantRuntimes.create(
+      properties,
+      appProperties,
+      transportProperties,
+      environment,
+      identity,
+      server,
+      customSender,
+      wheels,
+      meterRegistryProvider.getIfAvailable()
+    );
   }
 
-  private static void runSweep(DetectionPipeline pipeline) {
+  /** Starts and stops every tenant's {@code DecisionDispatcher} in phase {@code MAX_VALUE - 20}. */
+  @Bean
+  public SmartLifecycle tenantDispatchersLifecycle(TenantRuntimes runtimes) {
+    return new TenantGroupLifecycle(
+      Integer.MAX_VALUE - 20,
+      () -> {
+        for (TenantRuntime runtime : runtimes.all()) {
+          runtime.dispatcher().start();
+        }
+      },
+      () -> {
+        for (TenantRuntime runtime : runtimes.all()) {
+          try {
+            runtime.dispatcher().stop();
+          } catch (RuntimeException e) {
+            log.warn("Failed stopping dispatcher for tenant '{}'", runtime.appName(), e);
+          }
+        }
+      }
+    );
+  }
+
+  /** Starts and stops every tenant's {@link WorkerConfigReloader} in phase {@link WorkerConfigReloader#PHASE}. */
+  @Bean
+  public SmartLifecycle tenantReloadersLifecycle(TenantRuntimes runtimes) {
+    return new TenantGroupLifecycle(
+      WorkerConfigReloader.PHASE,
+      () -> {
+        for (TenantRuntime runtime : runtimes.all()) {
+          runtime.reloader().start();
+        }
+      },
+      () -> {
+        for (TenantRuntime runtime : runtimes.all()) {
+          try {
+            runtime.reloader().stop();
+          } catch (RuntimeException e) {
+            log.warn("Failed stopping reloader for tenant '{}'", runtime.appName(), e);
+          }
+        }
+      }
+    );
+  }
+
+  @Bean
+  @ConditionalOnMissingBean
+  public WorkerGracefulShutdown workerGracefulShutdown(
+    ApplicationEventPublisher eventPublisher,
+    TenantRuntimes runtimes
+  ) {
+    return new WorkerGracefulShutdown(eventPublisher, properties.shutdownDrainDelayMillis(), runtimes::markDraining);
+  }
+
+  private static void runSweep(TenantRuntime runtime) {
     try {
-      int repaired = pipeline.sweep();
+      int repaired = runtime.pipeline().sweep();
       if (repaired > 0) {
-        log.debug("Detection sweep re-linked {} overdue cool-down check(s)", repaired);
+        log.debug("Detection sweep for '{}' re-linked {} overdue cool-down check(s)", runtime.appName(), repaired);
       }
     } catch (Exception e) {
-      log.error("Scheduled detection sweep failed", e);
+      log.error("Scheduled detection sweep failed for tenant '{}'", runtime.appName(), e);
     }
   }
 
   @Bean
   @ConditionalOnMissingBean
-  public WorkerBroadcaster workerBroadcaster(
-    FrameSender frameSender,
-    WorkerIdentity identity,
-    ZetaAppProperties appProperties,
-    WorkerDetectionMetrics metrics,
-    DetectionSettings settings
-  ) {
-    int queueCapacity = Math.max(DetectionSettings.MIN_QUEUE_CAPACITY, settings.maxHotKeys());
-    long liveCapacity = (long) settings.maxHotKeys() + 2L * queueCapacity;
-    long maxAcceptedEntries = Math.max(65_536L, 4L * liveCapacity);
-    return new WorkerBroadcaster(
-      frameSender,
-      identity,
-      appProperties.getAppName(),
-      metrics,
-      DetectionSettings.MAX_DECISION_AGE_MS,
-      maxAcceptedEntries
-    );
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
   public WorkerScheduling workerScheduling(
-    DetectionPipeline pipeline,
-    SlidingWindowDetector detector,
-    WorkerHeartbeatProducer heartbeatProducer,
-    DetectionSettings settings,
+    TenantRuntimes runtimes,
     @Qualifier("workerControlScheduler") ScheduledExecutorService controlScheduler,
     @Qualifier("workerSweepScheduler") ScheduledExecutorService dataPlaneScheduler
   ) {
-    long sweepInterval = settings.sweepIntervalMs();
-    long reliefInterval = Math.max(1L, settings.window().windowMs());
     long heartbeatInterval = properties.heartbeatIntervalMillis();
-    AtomicLong lastReliefAtMs = new AtomicLong(Long.MIN_VALUE / 2L);
-    detector.setOnRelief(() -> {
-      long now = TimeSource.monotonicMillis();
-      long previous = lastReliefAtMs.get();
-      if (now - previous < reliefInterval || !lastReliefAtMs.compareAndSet(previous, now)) {
-        return;
-      }
+    List<WorkerScheduling.Task> tasks = new ArrayList<>(runtimes.size() * 2);
+    for (TenantRuntime runtime : runtimes.all()) {
+      DetectionSettings settings = runtime.settings();
+      long sweepInterval = settings.sweepIntervalMs();
+      long reliefInterval = Math.max(1L, settings.window().windowMs());
+      SlidingWindowDetector detector = runtime.detector();
+      DetectionPipeline pipeline = runtime.pipeline();
+      AtomicLong lastReliefAtMs = new AtomicLong(Long.MIN_VALUE / 2L);
+      detector.setOnRelief(() -> {
+        long now = TimeSource.monotonicMillis();
+        long previous = lastReliefAtMs.get();
+        if (now - previous < reliefInterval || !lastReliefAtMs.compareAndSet(previous, now)) {
+          return;
+        }
+        try {
+          dataPlaneScheduler.execute(() -> {
+            try {
+              pipeline.sweep();
+            } catch (Exception e) {
+              log.error("Relief detection sweep failed for tenant '{}'", runtime.appName(), e);
+            }
+          });
+        } catch (RejectedExecutionException ignored) {
+          // Scheduler is shutting down; the next restart or sweep owns cleanup.
+        }
+      });
+      tasks.add(
+        new WorkerScheduling.Task(dataPlaneScheduler, () -> runSweep(runtime), sweepInterval, sweepInterval, false)
+      );
+      tasks.add(
+        new WorkerScheduling.Task(controlScheduler, runtime.heartbeat()::sendHeartbeat, 0L, heartbeatInterval, true)
+      );
+    }
+    return new WorkerScheduling(tasks);
+  }
+
+  /** Serializes start/stop of a group of per-tenant lifecycle components. */
+  static final class TenantGroupLifecycle implements SmartLifecycle {
+
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Runnable onStart;
+    private final Runnable onStop;
+    private final int phase;
+
+    private volatile boolean running;
+
+    TenantGroupLifecycle(int phase, Runnable onStart, Runnable onStop) {
+      this.phase = phase;
+      this.onStart = onStart;
+      this.onStop = onStop;
+    }
+
+    @Override
+    public void start() {
+      lock.lock();
       try {
-        dataPlaneScheduler.execute(() -> runSweep(pipeline));
-      } catch (RejectedExecutionException ignored) {
-        // Scheduler is shutting down; the next restart or sweep owns cleanup.
+        if (running) {
+          return;
+        }
+        try {
+          onStart.run();
+        } catch (RuntimeException e) {
+          onStop.run();
+          throw e;
+        }
+        running = true;
+      } finally {
+        lock.unlock();
       }
-    });
-    return new WorkerScheduling(
-      List.of(
-        new WorkerScheduling.Task(dataPlaneScheduler, () -> runSweep(pipeline), sweepInterval, sweepInterval, false),
-        new WorkerScheduling.Task(controlScheduler, heartbeatProducer::sendHeartbeat, 0L, heartbeatInterval, true)
-      )
-    );
+    }
+
+    @Override
+    public void stop() {
+      lock.lock();
+      try {
+        running = false;
+        onStop.run();
+      } finally {
+        lock.unlock();
+      }
+    }
+
+    @Override
+    public boolean isRunning() {
+      return running;
+    }
+
+    @Override
+    public int getPhase() {
+      return phase;
+    }
   }
 
   /** Starts periodic Worker tasks on context refresh and cancels them on shutdown. */
@@ -497,59 +445,26 @@ public class WorkerAutoConfiguration {
     @ConditionalOnAvailableEndpoint(endpoint = ZetaWorkerEndpoint.class)
     @ConditionalOnMissingBean
     public ZetaWorkerEndpoint zetaWorkerEndpoint(
-      RuleResolver rules,
-      WindowGeometry window,
-      HotKeyRegistry registry,
+      TenantRuntimes runtimes,
       CoolingWheels wheels,
-      SlidingWindowDetector detector,
       ZetaMonitorProperties monitor,
       WorkerIdentity identity,
-      ZetaAppProperties appProperties,
-      GrpcWorkerServer server,
-      ObjectProvider<RuleReloader> reloaderProvider
+      GrpcWorkerServer server
     ) {
       return new ZetaWorkerEndpoint(
-        rules,
-        window,
-        registry,
-        wheels,
-        detector,
+        runtimes.endpointViews(server, wheels),
         KeyRedactor.of(!monitor.isRedactKeys()),
-        identity,
-        appProperties.getAppName(),
-        server.sessions(),
-        reloaderProvider.getIfAvailable(),
-        server::verifyAuthToken
+        identity
       );
     }
   }
 
-  @Bean
-  @ConditionalOnMissingBean
-  public WorkerHeartbeatProducer workerHeartbeatProducer(
-    FrameSender frameSender,
-    WorkerIdentity identity,
-    ZetaAppProperties appProperties
-  ) {
-    return new WorkerHeartbeatProducer(frameSender, identity, appProperties.getAppName());
-  }
-
-  @Bean
-  @ConditionalOnMissingBean
-  public HotSnapshotPublisher hotSnapshotPublisher(
-    HotKeyRegistry registry,
-    WorkerBroadcaster broadcaster,
-    WorkerIdentity identity,
-    ZetaAppProperties appProperties,
-    TransportProperties transport
-  ) {
-    return new HotSnapshotPublisher(
-      registry,
-      broadcaster,
-      identity,
-      appProperties.getAppName(),
-      transport.maxFrameBytes()
-    );
+  /** Marker wrapper distinguishing the auto-configured server sender from a user-supplied bean. */
+  private record ServerFrameSender(GrpcWorkerServer server) implements FrameSender {
+    @Override
+    public int send(WireFrame frame) {
+      return server.broadcast(frame);
+    }
   }
 
   /** gRPC stream transport server, session meters, and two-phase shutdown lifecycle. */
@@ -559,11 +474,17 @@ public class WorkerAutoConfiguration {
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean
     public GrpcWorkerServer grpcWorkerServer(
+      WorkerProperties properties,
       TransportProperties transport,
       ZetaAppProperties appProperties,
       ObjectProvider<SslBundles> sslBundles
     ) {
-      if (appProperties.isDefaultAppName()) {
+      Map<String, List<String>> tenantTokens = TenantRuntimes.resolveTenantAuthTokens(
+        properties,
+        appProperties,
+        transport
+      );
+      if (properties.getTenants().isEmpty() && appProperties.isDefaultAppName()) {
         log.warn(
           "zeta.app-name is the shared default '{}': every application using it is one tenant. " +
             "Set a unique zeta.app-name per application.",
@@ -573,8 +494,7 @@ public class WorkerAutoConfiguration {
       return new GrpcWorkerServer(
         transport.getPort(),
         TransportTuning.of(transport),
-        appProperties.getAppName(),
-        transport.normalizedAuthTokens(),
+        tenantTokens,
         transport.getTls(),
         sslBundles.getIfAvailable()
       );
@@ -583,35 +503,34 @@ public class WorkerAutoConfiguration {
     @Bean
     public SmartInitializingSingleton grpcWorkerSessionMeters(
       GrpcWorkerServer server,
+      TenantRuntimes runtimes,
       ObjectProvider<MeterRegistry> registryProvider
     ) {
       return () ->
         registryProvider.ifAvailable(registry -> {
-          SessionRegistry sessions = server.sessions();
-          Gauge.builder("zeta.worker.sessions.active", sessions, SessionRegistry::size)
-            .baseUnit("sessions")
-            .description("App instances currently holding a live downlink session")
-            .register(registry);
-          FunctionCounter.builder("zeta.worker.sessions.dropped", sessions, SessionRegistry::dropped)
-            .baseUnit("frames")
-            .description("Frames dropped because a session outbound queue was full or closed")
-            .register(registry);
-          FunctionCounter.builder("zeta.worker.sessions.opened", sessions, SessionRegistry::opened)
-            .baseUnit("sessions")
-            .description("Cumulative downlink sessions opened since startup")
-            .register(registry);
+          for (String tenant : runtimes.names()) {
+            SessionRegistry sessions = server.sessions(tenant);
+            Gauge.builder("zeta.worker.sessions.active", sessions, SessionRegistry::size)
+              .tag("app", tenant)
+              .baseUnit("sessions")
+              .description("App instances currently holding a live downlink session")
+              .register(registry);
+            FunctionCounter.builder("zeta.worker.sessions.dropped", sessions, SessionRegistry::dropped)
+              .tag("app", tenant)
+              .baseUnit("frames")
+              .description("Frames dropped because a session outbound queue was full or closed")
+              .register(registry);
+            FunctionCounter.builder("zeta.worker.sessions.opened", sessions, SessionRegistry::opened)
+              .tag("app", tenant)
+              .baseUnit("sessions")
+              .description("Cumulative downlink sessions opened since startup")
+              .register(registry);
+          }
         });
     }
 
     @Bean
-    public SmartLifecycle grpcServerLifecycle(
-      GrpcWorkerServer server,
-      ReportConsumer consumer,
-      WorkerHeartbeatProducer heartbeat,
-      DecisionDispatcher dispatcher,
-      HotSnapshotPublisher snapshots,
-      ZetaAppProperties appProperties
-    ) {
+    public SmartLifecycle grpcServerLifecycle(GrpcWorkerServer server, TenantRuntimes runtimes) {
       return new SmartLifecycle() {
         private volatile boolean running;
 
@@ -627,16 +546,24 @@ public class WorkerAutoConfiguration {
             throw new IllegalStateException("Worker stream endpoint cannot restart after it started");
           }
           registered = true;
-          String appName = appProperties.getAppName();
-          byte[] tenantField = WireCodec.encodedNullableString(appName);
-          server.on(WireFrame.Tag.REPORT, consumer::onFrame);
-          server.on(WireFrame.Tag.SYNC, frame -> {
+          server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {
+            TenantRuntime runtime = runtimes.get(tenant);
+            if (runtime != null) {
+              runtime.reportConsumer().onFrame(frame);
+            }
+          });
+          server.on(WireFrame.Tag.SYNC, (tenant, frame) -> {
+            TenantRuntime runtime = runtimes.get(tenant);
+            if (runtime == null) {
+              return;
+            }
+            byte[] tenantField = runtime.tenantField();
             if (!WireCodec.matchesSyncTenant(frame, tenantField)) {
               if (log.isDebugEnabled()) {
                 log.debug(
-                  "Dropped sync frame for tenant '{}'; this Worker serves '{}'",
+                  "Dropped sync frame for tenant '{}'; connection is bound to '{}'",
                   WireCodec.peekSyncRoute(frame).appName(),
-                  appName
+                  tenant
                 );
               }
               return;
@@ -647,10 +574,15 @@ public class WorkerAutoConfiguration {
               server.currentPeerInstanceId(),
               null
             );
-            server.broadcast(frame, origin);
+            server.broadcast(tenant, frame, origin);
           });
-          dispatcher.setSnapshotPublisher(snapshots::publishAll);
-          server.onSessionOpened(heartbeat::heartbeatFrame, dispatcher::submitSnapshot);
+          for (TenantRuntime runtime : runtimes.all()) {
+            runtime.dispatcher().setSnapshotPublisher(runtime.snapshots()::publishAll);
+          }
+          server.onSessionOpened(
+            tenant -> runtimes.require(tenant).heartbeat().heartbeatFrame(),
+            (tenant, sender) -> runtimes.require(tenant).dispatcher().submitSnapshot(sender)
+          );
           try {
             server.start();
           } catch (IOException e) {
@@ -680,7 +612,7 @@ public class WorkerAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public FrameSender frameSender(GrpcWorkerServer server) {
-      return server::broadcast;
+      return new ServerFrameSender(server);
     }
   }
 }

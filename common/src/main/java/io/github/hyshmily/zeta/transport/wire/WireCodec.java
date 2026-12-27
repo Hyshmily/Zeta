@@ -60,6 +60,9 @@ public final class WireCodec {
   private static final byte DECISION_WIRE_HOT = 1;
   private static final byte DECISION_WIRE_COOL = 2;
 
+  /** Bitmask flags carried in the trailing byte of heartbeat frames. */
+  private static final byte HEARTBEAT_FLAG_DRAINING = 1;
+
   /** Wire operation codes carried in sync frames; explicit values are independent of enum order. */
   private static final byte SYNC_WIRE_INVALIDATE = 1;
   private static final byte SYNC_WIRE_REFRESH = 2;
@@ -244,7 +247,7 @@ public final class WireCodec {
   /**
    * Encodes one heartbeat.
    *
-   * <p>Layout: {@code [tag][appName][messageId][epoch][workerId]}.
+   * <p>Layout: {@code [tag][appName][messageId][epoch][workerId][flags]}.
    *
    * @param message the heartbeat
    * @return the frame
@@ -254,22 +257,24 @@ public final class WireCodec {
       1 +
         ByteWriter.encodedNullableStringSize(message.appName()) +
         Long.BYTES * 2 +
-        ByteWriter.encodedStringSize(message.workerId())
+        ByteWriter.encodedStringSize(message.workerId()) +
+        1
     );
     writer.writeByte(WireFrame.TAG_HEARTBEAT);
     writer.writeNullableString(message.appName());
     writer.writeLong(message.id());
     writer.writeLong(message.epoch());
     writer.writeString(message.workerId());
+    writer.writeByte(message.draining() ? HEARTBEAT_FLAG_DRAINING : (byte) 0);
     return new WireFrame(writer.takeBytes());
   }
 
   /**
-   * Decodes one heartbeat. A heartbeat without a Worker identity is dropped: an empty id would enter
-   * the health table and the hash ring as a Worker that cannot exist.
+   * Decodes one heartbeat. A heartbeat without a Worker identity, with a negative epoch, with
+   * unknown flag bits, or with trailing bytes is dropped.
    *
    * @param frame the heartbeat frame
-   * @return the heartbeat, or {@code null} when its Worker identity is missing
+   * @return the heartbeat, or {@code null} when the frame is invalid
    */
   public static @Nullable WorkerHeartbeatMessage decodeHeartbeat(WireFrame frame) {
     ByteReader reader = body(frame);
@@ -277,11 +282,12 @@ public final class WireCodec {
     long id = reader.readLong();
     long epoch = reader.readLong();
     String workerId = reader.readString();
+    byte flags = reader.readByte();
     // A negative epoch is not an incarnation this or any Worker could have minted; letting it into
     // the health table would make every same-node comparison treat the record as the newest.
-    return workerId.isBlank() || epoch < 0L || reader.remaining() != 0
+    return workerId.isBlank() || epoch < 0L || (flags & ~HEARTBEAT_FLAG_DRAINING) != 0 || reader.remaining() != 0
       ? null
-      : new WorkerHeartbeatMessage(id, workerId, epoch, appName);
+      : new WorkerHeartbeatMessage(id, workerId, epoch, appName, (flags & HEARTBEAT_FLAG_DRAINING) != 0);
   }
 
   /**

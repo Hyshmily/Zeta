@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
+import io.github.hyshmily.zeta.worker.detection.rule.SliceTotalWindow;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -34,6 +35,7 @@ import org.jspecify.annotations.Nullable;
 @Slf4j
 public class ReportConsumer {
 
+  private final @Nullable SliceTotalWindow trafficWindow;
   private final WorkerDetectionMetrics metrics;
   private final DetectionPipeline pipeline;
   private final long workerEpoch;
@@ -43,7 +45,7 @@ public class ReportConsumer {
   private final WireCodec.ReportGate headerGate = this::acceptHeader;
 
   /**
-   * Constructs a single-tenant report consumer.
+   * Constructs a report consumer without a tenant-level traffic window.
    *
    * @param pipeline    detection entry point
    * @param workerEpoch this Worker incarnation's epoch
@@ -51,10 +53,31 @@ public class ReportConsumer {
    * @param appName     tenant this Worker serves; never blank
    */
   public ReportConsumer(DetectionPipeline pipeline, long workerEpoch, WorkerDetectionMetrics metrics, String appName) {
+    this(pipeline, workerEpoch, metrics, appName, null);
+  }
+
+  /**
+   * Constructs a report consumer with an optional tenant-level traffic window updated once per
+   * batch with the total valid access count.
+   *
+   * @param pipeline      detection entry point
+   * @param workerEpoch   this Worker incarnation's epoch
+   * @param metrics       detection-plane meters
+   * @param appName       tenant this Worker serves; never blank
+   * @param trafficWindow optional tenant-level sliding window total
+   */
+  public ReportConsumer(
+    DetectionPipeline pipeline,
+    long workerEpoch,
+    WorkerDetectionMetrics metrics,
+    String appName,
+    @Nullable SliceTotalWindow trafficWindow
+  ) {
     this.metrics = metrics;
     this.pipeline = pipeline;
     this.workerEpoch = workerEpoch;
     this.appName = appName;
+    this.trafficWindow = trafficWindow;
   }
 
   /**
@@ -97,6 +120,7 @@ public class ReportConsumer {
     long nowSlice = pipeline.sliceIndex(TimeSource.monotonicMillis());
 
     int malformed = 0;
+    long batchTotal = 0L;
     String[] keys = message.keys();
     long[] counts = message.counts();
     for (int i = 0; i < size; i++) {
@@ -106,9 +130,13 @@ public class ReportConsumer {
         malformed++;
         continue;
       }
+      batchTotal = count > Long.MAX_VALUE - batchTotal ? Long.MAX_VALUE : batchTotal + count;
       pipeline.onReport(key, count, nowSlice);
     }
 
+    if (trafficWindow != null && batchTotal > 0L) {
+      trafficWindow.record(nowSlice, batchTotal);
+    }
     if (malformed > 0 && log.isDebugEnabled()) {
       log.debug("Skipped {} malformed report entr(ies): appName={}, batchSize={}", malformed, message.appName(), size);
     }

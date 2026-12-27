@@ -101,6 +101,88 @@ public record DetectionSettings(
   }
 
   /**
+   * Merges a {@link WorkerProperties.TenantSpec} override block onto top-level {@code base}
+   * properties without mutating either input, then validates and resolves the tenant settings.
+   *
+   * @param tenant tenant identifier (must match {@code ^[A-Za-z0-9_-]+$})
+   * @param base   top-level Worker properties supplying inherited defaults
+   * @param spec   per-tenant overrides
+   * @return resolved detection settings for {@code tenant}
+   * @throws IllegalStateException if the tenant key or merged settings are invalid
+   */
+  public static DetectionSettings ofTenant(String tenant, WorkerProperties base, WorkerProperties.TenantSpec spec) {
+    validateTenantKey(tenant);
+    WorkerProperties merged = new WorkerProperties();
+    merged.setEnabled(base.isEnabled());
+    merged.setNodeId(base.getNodeId());
+    merged.setEpochFile(base.getEpochFile());
+    merged.setRulesFile(spec.getRulesFile() != null ? spec.getRulesFile() : "");
+    merged.setMaxTrackedKeys(spec.getMaxTrackedKeys() != null ? spec.getMaxTrackedKeys() : base.getMaxTrackedKeys());
+    merged.setMaxHotKeys(spec.getMaxHotKeys() != null ? spec.getMaxHotKeys() : base.getMaxHotKeys());
+    merged.setDetectionEnabled(
+      spec.getDetectionEnabled() != null ? spec.getDetectionEnabled() : base.isDetectionEnabled()
+    );
+    merged.setWindow(spec.getWindow() != null ? spec.getWindow() : base.getWindow());
+    merged.setHeartbeatInterval(base.getHeartbeatInterval());
+    merged.setShutdownDrainDelay(base.getShutdownDrainDelay());
+
+    WorkerProperties.BroadcastRate rate =
+      spec.getBroadcastRate() != null ? spec.getBroadcastRate() : base.getBroadcastRate();
+    merged.getBroadcastRate().setHot(rate.getHot());
+    merged.getBroadcastRate().setCool(rate.getCool());
+
+    mergeDefaults(base.getDefaults(), spec.getDefaults(), merged.getDefaults());
+    merged.setRules(spec.getRules() != null ? new ArrayList<>(spec.getRules()) : new ArrayList<>(base.getRules()));
+    return of(merged);
+  }
+
+  /** Validates that a tenant key is non-blank and matches {@code ^[A-Za-z0-9_-]+$}. */
+  static void validateTenantKey(String tenant) {
+    if (tenant == null || tenant.isBlank() || !WorkerProperties.TENANT_KEY_PATTERN.matcher(tenant).matches()) {
+      throw new IllegalStateException(
+        "Invalid zeta.worker.tenants key '" + tenant + "': must be non-blank and match ^[A-Za-z0-9_-]+$"
+      );
+    }
+  }
+
+  private static void mergeDefaults(
+    WorkerProperties.RuleDefaults base,
+    WorkerProperties.@Nullable RuleDefaults override,
+    WorkerProperties.RuleDefaults target
+  ) {
+    if (override == null) {
+      target.setHotQps(base.getHotQps());
+      target.setHotShare(base.getHotShare());
+      target.setSurgeRatio(base.getSurgeRatio());
+      target.setCoolQps(base.getCoolQps());
+      target.setCoolFor(base.getCoolFor());
+      target.setCoolAfter(base.getCoolAfter());
+      return;
+    }
+    target.setHotQps(override.getHotQps() != null ? override.getHotQps() : base.getHotQps());
+    target.setHotShare(override.getHotShare() != null ? override.getHotShare() : base.getHotShare());
+    target.setSurgeRatio(override.getSurgeRatio() != null ? override.getSurgeRatio() : base.getSurgeRatio());
+    if (override.getCoolAfter() != null) {
+      target.setCoolAfter(override.getCoolAfter());
+      target.setCoolQps(override.getCoolQps());
+      target.setCoolFor(override.getCoolFor());
+    } else if (override.getCoolQps() != null || override.getCoolFor() != null) {
+      boolean inheritLowQps = base.getCoolAfter() == null;
+      target.setCoolQps(
+        override.getCoolQps() != null ? override.getCoolQps() : (inheritLowQps ? base.getCoolQps() : null)
+      );
+      target.setCoolFor(
+        override.getCoolFor() != null ? override.getCoolFor() : (inheritLowQps ? base.getCoolFor() : null)
+      );
+      target.setCoolAfter(null);
+    } else {
+      target.setCoolQps(base.getCoolQps());
+      target.setCoolFor(base.getCoolFor());
+      target.setCoolAfter(base.getCoolAfter());
+    }
+  }
+
+  /**
    * Validates and resolves a rule set against {@code window}. Shared by startup validation and
    * runtime rule reloads so both enforce one boundary contract.
    *
@@ -299,6 +381,7 @@ public record DetectionSettings(
         -1,
         hotQps,
         defaults.getHotShare(),
+        defaults.getSurgeRatio(),
         defaults.getCoolQps(),
         defaults.getCoolFor(),
         defaults.getCoolAfter()
@@ -338,6 +421,7 @@ public record DetectionSettings(
           i,
           hotQps,
           spec.getHotShare(),
+          spec.getSurgeRatio(),
           spec.getCoolQps(),
           spec.getCoolFor(),
           spec.getCoolAfter()
@@ -385,6 +469,7 @@ public record DetectionSettings(
       int order,
       int hotQps,
       @Nullable Double rawHotShare,
+      @Nullable Double rawSurgeRatio,
       @Nullable Integer coolQps,
       @Nullable Duration coolFor,
       @Nullable Duration coolAfter
@@ -395,6 +480,10 @@ public record DetectionSettings(
       }
       double hotShare = resolveHotShare(id, type, rawHotShare);
       if (hotShare < 0.0d) {
+        return null;
+      }
+      double surgeRatio = resolveSurgeRatio(id, rawSurgeRatio);
+      if (surgeRatio < 0.0d) {
         return null;
       }
       long hotCount = window().toWindowCount(hotQps);
@@ -432,7 +521,8 @@ public record DetectionSettings(
         cool.lowQpsForMs(),
         cool.checkIntervalMs(),
         regex,
-        hotShare
+        hotShare,
+        surgeRatio
       );
     }
 
@@ -450,6 +540,18 @@ public record DetectionSettings(
         return -1.0d;
       }
       return share;
+    }
+
+    private double resolveSurgeRatio(String id, @Nullable Double rawSurgeRatio) {
+      if (rawSurgeRatio == null) {
+        return 0.0d;
+      }
+      double ratio = rawSurgeRatio;
+      if (!Double.isFinite(ratio) || ratio <= 1.0d) {
+        errors.add("rule '" + id + "'.surge-ratio must be finite and > 1.0");
+        return -1.0d;
+      }
+      return ratio;
     }
 
     private @Nullable CoolParameters resolveCool(

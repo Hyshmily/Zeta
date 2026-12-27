@@ -117,6 +117,9 @@ public class HotKeyCache {
   /** Request-level hit counter for load-capable read paths (excludes {@code peek()}). */
   private final LongAdder requestHits = new LongAdder();
 
+  /** Keys currently executing an asynchronous soft refresh (prevents overlapping reloads). */
+  private final Set<String> asyncSoftRefreshes = ConcurrentHashMap.newKeySet();
+
   /** Optional local renewal scheduler installed after construction; {@code null} disables warming. */
   private volatile @Nullable WarmScheduler warmScheduler;
 
@@ -511,6 +514,244 @@ public class HotKeyCache {
     @Nullable TtlDeclaration declaredTtl
   ) {
     return readThrough(cacheKey, null, loader, options, declaredTtl);
+  }
+
+  /**
+   * Non-blocking single-key read-through: fresh hits complete immediately with zero thread switch,
+   * soft-expired hits under {@link StalePolicy#SOFT_REFRESH} complete immediately with the stale
+   * value while triggering an asynchronous soft refresh, and misses coalesce with sync and async
+   * callers through {@link SingleFlight#loadStageAsync}.
+   *
+   * @param cacheKey    the validated business key
+   * @param asyncLoader supplier producing the miss/refresh stage
+   * @param options     per-invocation read policy
+   * @param <T>         the expected value type
+   * @return a stage completing with the cached/loaded value, or {@code null} on a miss
+   */
+  public <T> CompletionStage<@Nullable T> getAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    GetPolicy options
+  ) {
+    return getAsync(cacheKey, asyncLoader, asyncLoader, options, null, null);
+  }
+
+  /**
+   * Declarative non-blocking read overload carrying an optional static TTL declaration.
+   *
+   * @param cacheKey    the validated business key
+   * @param asyncLoader supplier producing the miss/refresh stage
+   * @param options     per-invocation read policy
+   * @param declaredTtl static lifetime declaration, or {@code null} to inherit pattern/global TTL
+   * @param <T>         the expected value type
+   * @return a stage completing with the cached/loaded value, or {@code null} on a miss
+   */
+  public <T> CompletionStage<@Nullable T> getAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    GetPolicy options,
+    @Nullable TtlDeclaration declaredTtl
+  ) {
+    return getAsync(cacheKey, asyncLoader, asyncLoader, options, declaredTtl, null);
+  }
+
+  /**
+   * Full non-blocking read overload separating the foreground miss supplier from the background
+   * soft-refresh supplier and accepting an optional post-load admission predicate.
+   */
+  @SuppressWarnings("unchecked")
+  public <T> CompletionStage<@Nullable T> getAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncReloader,
+    GetPolicy options,
+    @Nullable TtlDeclaration declaredTtl,
+    @Nullable BiPredicate<String, @Nullable T> admission
+  ) {
+    CacheEntry entry = caffeineCache.getIfPresent(cacheKey);
+    if (entry != null) {
+      long now = TimeSource.monotonicMillis();
+      CacheEntry live = servableEntry(cacheKey, entry, now);
+      if (live != null) {
+        HitDecision decision = serveHit(cacheKey, live, now, options.stalePolicy(), options.report());
+        if (decision != HitDecision.MISS) {
+          if (decision == HitDecision.SERVE_AND_ARM && !asyncSoftRefreshes.contains(cacheKey)) {
+            triggerAsyncSoftRefresh(cacheKey, live, asyncReloader, admission, now);
+          }
+          return CompletableFuture.completedFuture(requireValue(live));
+        }
+      }
+    }
+    requestMisses.increment();
+    Supplier<CompletionStage<@Nullable VersionedValue>> stampedReader = () -> {
+      long stamp = nextStamp();
+      CompletionStage<@Nullable T> stage = asyncLoader.get();
+      if (stage == null) {
+        return CompletableFuture.completedFuture(null);
+      }
+      CompletableFuture<@Nullable VersionedValue> out = new CompletableFuture<>();
+      var unusedOut = stage.whenComplete((value, error) -> {
+        if (error != null) {
+          out.completeExceptionally(error);
+        } else {
+          out.complete(value == null ? null : new VersionedValue(value, stamp));
+        }
+      });
+      return out;
+    };
+    CompletableFuture<@Nullable T> result = new CompletableFuture<>();
+    var unused = singleFlight
+      .loadStageAsync(cacheKey, stampedReader, loaded -> {
+        boolean cacheable = admission == null || admission.test(cacheKey, (T) loaded.value());
+        commitRead(cacheKey, cacheable, declaredTtl, loaded);
+      })
+      .whenComplete((outcome, error) -> {
+        if (error != null) {
+          result.completeExceptionally(error);
+          return;
+        }
+        try {
+          result.complete(resolveLoaded(cacheKey, outcome, options.report()));
+        } catch (Throwable failure) {
+          result.completeExceptionally(failure);
+        }
+      });
+    return result;
+  }
+
+  /**
+   * Non-blocking batch read-through issuing one {@code batchLoader} call per circuit-breaker shard
+   * for foreground misses and preserving hit/stale/miss semantics identical to {@link #getAll}.
+   *
+   * @param cacheKeys   the validated, distinct business keys
+   * @param batchLoader function returning a stage of values for requested shard keys
+   * @param options     shared per-invocation read options
+   * @param <T>         the expected value type
+   * @return a stage completing with found or loaded entries; absent keys are omitted
+   */
+  public <T> CompletionStage<Map<String, T>> getAllAsync(
+    List<String> cacheKeys,
+    Function<Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, T>>> batchLoader,
+    GetPolicy options
+  ) {
+    if (cacheKeys.isEmpty()) {
+      return CompletableFuture.completedFuture(Map.of());
+    }
+    List<String> misses = null;
+    int size = cacheKeys.size();
+    boolean report = options.report();
+    long now = TimeSource.monotonicMillis();
+    Map<String, CacheEntry> staleHits = null;
+    StalePolicy stalePolicy = options.stalePolicy();
+    Map<String, T> results = new LinkedHashMap<>(CollectionSizing.capacity(size));
+
+    for (int i = 0; i < size; i++) {
+      String key = cacheKeys.get(i);
+      CacheEntry live = lookupServableEntry(key, now);
+      if (live != null) {
+        HitDecision decision = serveHit(key, live, now, stalePolicy, report);
+        if (decision != HitDecision.MISS) {
+          if (decision == HitDecision.SERVE_AND_ARM && !asyncSoftRefreshes.contains(key)) {
+            if (staleHits == null) {
+              staleHits = new LinkedHashMap<>();
+            }
+            staleHits.put(key, live);
+          }
+          results.put(key, requireValue(live));
+          continue;
+        }
+      }
+      requestMisses.increment();
+      if (misses == null) {
+        misses = new ArrayList<>(size - i);
+      }
+      misses.add(key);
+    }
+
+    if (staleHits != null) {
+      triggerAsyncBatchSoftRefresh(staleHits, batchLoader, now);
+    }
+    if (misses == null) {
+      return CompletableFuture.completedFuture(results);
+    }
+
+    Function<Set<String>, CompletionStage<Map<String, VersionedValue>>> stamped = keys -> {
+      long readStamp = nextStamp();
+      CompletionStage<? extends @Nullable Map<String, T>> stage = batchLoader.apply(keys);
+      if (stage == null) {
+        return CompletableFuture.completedFuture(Map.of());
+      }
+      return stage.thenApply(raw -> {
+        if (raw == null || raw.isEmpty()) {
+          return Map.of();
+        }
+        Map<String, VersionedValue> versioned = new HashMap<>(
+          CollectionSizing.capacity(Math.min(keys.size(), raw.size()))
+        );
+        for (String key : keys) {
+          T value = raw.get(key);
+          if (value != null) {
+            versioned.put(key, new VersionedValue(value, readStamp));
+          }
+        }
+        return versioned;
+      });
+    };
+
+    List<String> missedKeys = misses;
+    Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> futures = singleFlight.loadBatchStageAsync(
+      missedKeys,
+      stamped,
+      (key, value) -> commitRead(key, true, null, value)
+    );
+    CompletableFuture<Map<String, T>> result = new CompletableFuture<>();
+    CompletableFuture<?>[] all = futures.values().toArray(CompletableFuture[]::new);
+    var unused = CompletableFuture.allOf(all).whenComplete((ignored, error) -> {
+      try {
+        Map<String, LoaderOutcome<VersionedValue>> outcomes = new LinkedHashMap<>(
+          CollectionSizing.capacity(missedKeys.size())
+        );
+        for (String key : missedKeys) {
+          outcomes.put(key, Objects.requireNonNull(futures.get(key), key).join());
+        }
+        mergeOutcomes(missedKeys, outcomes, report, results);
+        result.complete(results);
+      } catch (Throwable failure) {
+        result.completeExceptionally(failure);
+      }
+    });
+    return result;
+  }
+
+  /**
+   * Non-blocking value-only refresh preserving each resident entry's declared lifetimes and
+   * optionally broadcasting a peer REFRESH hint.
+   *
+   * <p>Inside an active transaction with {@code immediate = false}, execution waits for
+   * {@code afterCommit} (and the returned stage stays pending if the transaction rolls back).
+   *
+   * @param cacheKey    the validated business key
+   * @param asyncLoader supplier producing the refreshed value stage
+   * @param policy      peer sync and transaction timing policy
+   * @param contract    the pattern's declared lifetime for an absent key, or {@code null}
+   * @param <T>         the value type
+   * @return a stage completing with the loaded value, or {@code null} when empty
+   */
+  public <T> CompletionStage<@Nullable T> refreshAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    RefreshPolicy policy,
+    @Nullable Ttl contract
+  ) {
+    CompletableFuture<@Nullable T> result = new CompletableFuture<>();
+    if (TransactionSupport.isDeferred(policy.isImmediate())) {
+      TransactionSupport.run(false, () ->
+        executeRefreshAsyncNow(cacheKey, asyncLoader, policy.isSync(), contract, result)
+      );
+    } else {
+      executeRefreshAsyncNow(cacheKey, asyncLoader, policy.isSync(), contract, result);
+    }
+    return result;
   }
 
   /**
@@ -1578,6 +1819,194 @@ public class HotKeyCache {
       }
       remaining -= applied;
     }
+  }
+
+  private <T> void triggerAsyncSoftRefresh(
+    String key,
+    CacheEntry observed,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncReloader,
+    @Nullable BiPredicate<String, @Nullable T> admission,
+    long now
+  ) {
+    if (confirmSoftRefreshEntry(key, observed, now) == null || !asyncSoftRefreshes.add(key)) {
+      return;
+    }
+    if (!backgroundRefresher.tryAcquirePermit()) {
+      asyncSoftRefreshes.remove(key);
+      return;
+    }
+    long stamp = nextStamp();
+    CompletionStage<@Nullable T> stage = null;
+    try {
+      stage = asyncReloader.get();
+    } catch (Throwable failure) {
+      log.warn("Async soft refresh threw synchronously for key={}", key, failure);
+    }
+    if (stage == null) {
+      try {
+        closeSoftRetryWindow(key, observed);
+      } finally {
+        asyncSoftRefreshes.remove(key);
+        backgroundRefresher.releasePermit();
+      }
+      return;
+    }
+    var unused = stage.whenComplete((value, error) -> {
+      try {
+        if (error == null && value != null && (admission == null || admitsPredicate(admission, key, value))) {
+          applyAsyncSoftRefreshWrite(key, value, stamp);
+        } else {
+          if (error != null) {
+            log.warn("Async soft refresh failed for key={}", key, error);
+          }
+          closeSoftRetryWindow(key, observed);
+        }
+      } finally {
+        asyncSoftRefreshes.remove(key);
+        backgroundRefresher.releasePermit();
+      }
+    });
+  }
+
+  private <T> void triggerAsyncBatchSoftRefresh(
+    Map<String, CacheEntry> staleHits,
+    Function<Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, T>>> batchLoader,
+    long now
+  ) {
+    Map<String, CacheEntry> confirmed = new LinkedHashMap<>(CollectionSizing.capacity(staleHits.size()));
+    for (Map.Entry<String, CacheEntry> hit : staleHits.entrySet()) {
+      String key = hit.getKey();
+      if (confirmSoftRefreshEntry(key, hit.getValue(), now) != null && asyncSoftRefreshes.add(key)) {
+        confirmed.put(key, hit.getValue());
+      }
+    }
+    if (confirmed.isEmpty()) {
+      return;
+    }
+    if (!backgroundRefresher.tryAcquirePermit()) {
+      asyncSoftRefreshes.removeAll(confirmed.keySet());
+      return;
+    }
+    long stamp = nextStamp();
+    Set<String> keySet = Collections.unmodifiableSet(confirmed.keySet());
+    CompletionStage<? extends @Nullable Map<String, T>> stage;
+    try {
+      stage = batchLoader.apply(keySet);
+    } catch (Throwable failure) {
+      log.warn("Async batch soft refresh threw synchronously for {} keys", confirmed.size(), failure);
+      releaseAsyncBatchSoft(confirmed, null, failure, stamp);
+      return;
+    }
+    if (stage == null) {
+      releaseAsyncBatchSoft(confirmed, null, null, stamp);
+      return;
+    }
+    var unused = stage.whenComplete((raw, error) -> releaseAsyncBatchSoft(confirmed, raw, error, stamp));
+  }
+
+  private <T> void releaseAsyncBatchSoft(
+    Map<String, CacheEntry> confirmed,
+    @Nullable Map<String, T> raw,
+    @Nullable Throwable error,
+    long stamp
+  ) {
+    try {
+      if (error != null) {
+        log.warn("Async batch soft refresh failed for {} keys", confirmed.size(), error);
+      }
+      for (Map.Entry<String, CacheEntry> entry : confirmed.entrySet()) {
+        String key = entry.getKey();
+        T value = error == null && raw != null ? raw.get(key) : null;
+        if (value != null) {
+          applyAsyncSoftRefreshWrite(key, value, stamp);
+        } else {
+          closeSoftRetryWindow(key, entry.getValue());
+        }
+      }
+    } catch (RuntimeException failure) {
+      log.warn("Async batch soft refresh settlement failed for {} keys", confirmed.size(), failure);
+    } finally {
+      asyncSoftRefreshes.removeAll(confirmed.keySet());
+      backgroundRefresher.releasePermit();
+    }
+  }
+
+  private void applyAsyncSoftRefreshWrite(String key, Object value, long stamp) {
+    EntryMutations.applyChanged(caffeineCache, key, entry -> {
+      long now = TimeSource.monotonicMillis();
+      if (entry == null || ttlPolicy.isLogicallyExpired(entry, now) || writeRefused(key, entry, stamp, now)) {
+        return entry;
+      }
+      long softTtl = entry.getSoftTtlMs();
+      long hardExpireAt = entry.getHardExpireAtMs();
+      long nextSoft = softTtl > 0L ? Math.min(hardExpireAt, ttlPolicy.softExpireAt(softTtl, now)) : Long.MAX_VALUE;
+      return entry.withRefreshed(value, stamp, hardExpireAt, nextSoft);
+    });
+  }
+
+  private void closeSoftRetryWindow(String key, CacheEntry observed) {
+    EntryMutations.applyChanged(caffeineCache, key, entry -> {
+      long now = TimeSource.monotonicMillis();
+      if (entry == null || entry != observed || ttlPolicy.isLogicallyExpired(entry, now)) {
+        return entry;
+      }
+      return entry.withSoftExpireAt(entry.getHardExpireAtMs());
+    });
+  }
+
+  private static <T> boolean admitsPredicate(
+    BiPredicate<String, @Nullable T> admission,
+    String key,
+    @Nullable T value
+  ) {
+    try {
+      return admission.test(key, value);
+    } catch (Exception e) {
+      log.warn("Async admission predicate failed for key={}, treating the value as declined", key, e);
+      return false;
+    }
+  }
+
+  private <T> void executeRefreshAsyncNow(
+    String key,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    boolean sync,
+    @Nullable Ttl contract,
+    CompletableFuture<@Nullable T> result
+  ) {
+    long stamp = nextStamp();
+    CacheEntry sampled = liveQuietEntry(key);
+    long fallbackHard = sampled != null ? sampled.getHardTtlMs() : defaultHardTtlMs(contract);
+    long fallbackSoft = sampled != null ? sampled.getSoftTtlMs() : defaultSoftTtlMs(contract);
+    CompletionStage<@Nullable T> stage;
+    try {
+      stage = asyncLoader.get();
+    } catch (Throwable failure) {
+      result.completeExceptionally(failure);
+      return;
+    }
+    if (stage == null) {
+      result.complete(null);
+      return;
+    }
+    var unused = stage.whenComplete((value, error) -> {
+      if (error != null) {
+        result.completeExceptionally(error);
+        return;
+      }
+      if (value == null) {
+        result.complete(null);
+        return;
+      }
+      try {
+        if (applyRefreshWrite(key, value, stamp, fallbackHard, fallbackSoft) != null && sync) {
+          recordRefreshBroadcast(key, stamp);
+        }
+        result.complete(value);
+      } catch (Throwable failure) {
+        result.completeExceptionally(failure);
+      }
+    });
   }
 
   /**

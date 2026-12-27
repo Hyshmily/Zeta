@@ -439,4 +439,42 @@ class ClusterHealthViewTest {
     assertThat(view.getAliveWorkerIds()).contains("w1");
     assertThat(view.isClusterHealthy()).isTrue();
   }
+
+  // ── draining ──
+
+  @Test
+  void drainingWorkerRemainsAliveAndCurrentIncarnationButLeavesRoutableSet() {
+    view.onHeartbeat(hb("w1", 2));
+    view.onHeartbeat(hb("w2", 2));
+    long now = TimeSource.monotonicMillis();
+    assertThat(view.getRoutableWorkerIds()).containsExactlyInAnyOrder("w1", "w2");
+    assertThat(view.isDraining("w1")).isFalse();
+
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, null, true));
+    assertThat(view.isDraining("w1")).isTrue();
+    assertThat(view.isAlive("w1")).isTrue();
+    assertThat(view.isCurrentIncarnation("w1", 2L, now)).isTrue();
+    assertThat(view.isRoutable("w1", now)).isFalse();
+    assertThat(view.isRoutable("w2", now)).isTrue();
+    assertThat(view.getAliveWorkerIds()).containsExactlyInAnyOrder("w1", "w2");
+    assertThat(view.getRoutableWorkerIds()).containsExactly("w2");
+    assertThat(view.matchesRoutableWorkers(Set.of("w2"))).isTrue();
+    assertThat(view.matchesRoutableWorkers(Set.of("w1", "w2"))).isFalse();
+    assertThat(view.isClusterHealthy()).isTrue();
+
+    // A restarted incarnation clears draining state.
+    view.onHeartbeat(new WorkerHeartbeatMessage(2L, "w1", 3L, null, false));
+    assertThat(view.isDraining("w1")).isFalse();
+    assertThat(view.isRoutable("w1", now)).isTrue();
+    assertThat(view.getRoutableWorkerIds()).containsExactlyInAnyOrder("w1", "w2");
+  }
+
+  @Test
+  void supersededDrainingHeartbeatIsIgnored() {
+    view.onHeartbeat(hb("w1", 3));
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, null, true));
+
+    assertThat(view.isDraining("w1")).isFalse();
+    assertThat(view.epochOf("w1")).isEqualTo(3L);
+  }
 }

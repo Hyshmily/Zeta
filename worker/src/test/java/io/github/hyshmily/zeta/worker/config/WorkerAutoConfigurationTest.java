@@ -20,14 +20,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
-import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
-import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
-import io.github.hyshmily.zeta.worker.dispatch.HotSnapshotPublisher;
-import io.github.hyshmily.zeta.worker.dispatch.WorkerBroadcaster;
-import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerHeartbeatProducer;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
-import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -97,11 +91,8 @@ class WorkerAutoConfigurationTest {
     );
     absent.run(context -> {
       assertThat(context).hasNotFailed();
-      assertThat(context).doesNotHaveBean(WorkerBroadcaster.class);
-      assertThat(context).doesNotHaveBean(ReportConsumer.class);
-      assertThat(context).doesNotHaveBean(DecisionDispatcher.class);
+      assertThat(context).doesNotHaveBean(TenantRuntimes.class);
       assertThat(context).doesNotHaveBean(CoolingScheduler.class);
-      assertThat(context).doesNotHaveBean(DetectionPipeline.class);
       assertThat(context).doesNotHaveBean(GrpcWorkerServer.class);
       assertThat(context).doesNotHaveBean(ZetaWorkerEndpoint.class);
     });
@@ -110,7 +101,7 @@ class WorkerAutoConfigurationTest {
       .withPropertyValues("zeta.worker.enabled=false")
       .run(context -> {
         assertThat(context).hasNotFailed();
-        assertThat(context).doesNotHaveBean(WorkerBroadcaster.class);
+        assertThat(context).doesNotHaveBean(TenantRuntimes.class);
         assertThat(context).doesNotHaveBean(GrpcWorkerServer.class);
       });
   }
@@ -131,16 +122,19 @@ class WorkerAutoConfigurationTest {
       )
       .run(context -> {
         assertThat(context).hasNotFailed();
-        assertThat(context).hasSingleBean(DetectionSettings.class);
-        assertThat(context).hasSingleBean(DetectionPipeline.class);
+        assertThat(context).hasSingleBean(TenantRuntimes.class);
+        TenantRuntime runtime = context.getBean(TenantRuntimes.class).sole();
+        assertThat(runtime.appName()).isEqualTo("order");
+        assertThat(runtime.settings()).isNotNull();
+        assertThat(runtime.pipeline()).isNotNull();
+        assertThat(runtime.dispatcher()).isNotNull();
+        assertThat(runtime.broadcaster()).isNotNull();
+        assertThat(runtime.reportConsumer()).isNotNull();
+        assertThat(runtime.heartbeat()).isNotNull();
+        assertThat(runtime.snapshots()).isNotNull();
+        assertThat(runtime.reloader()).isNotNull();
         assertThat(context).hasSingleBean(CoolingScheduler.class);
-        assertThat(context).hasSingleBean(DecisionDispatcher.class);
-        assertThat(context).hasSingleBean(WorkerBroadcaster.class);
-        assertThat(context).hasSingleBean(ReportConsumer.class);
-        assertThat(context).hasSingleBean(WorkerHeartbeatProducer.class);
-        assertThat(context).hasSingleBean(HotSnapshotPublisher.class);
         assertThat(context).hasSingleBean(GrpcWorkerServer.class);
-        assertThat(context).hasSingleBean(WorkerConfigReloader.class);
         assertThat(context).hasSingleBean(WorkerGracefulShutdown.class);
         assertThat(context).hasBean("zetaWorkerEndpoint");
         GrpcWorkerServer server = context.getBean(GrpcWorkerServer.class);
@@ -156,9 +150,10 @@ class WorkerAutoConfigurationTest {
         assertThat(props.getShutdownDrainDelay()).isEqualTo(Duration.ofSeconds(3));
 
         MeterRegistry registry = context.getBean(MeterRegistry.class);
-        assertThat(registry.find("zeta.worker.sessions.active").gauge()).isNotNull();
-        assertThat(registry.find("zeta.worker.sessions.dropped").functionCounter()).isNotNull();
-        assertThat(registry.find("zeta.worker.sessions.opened").functionCounter()).isNotNull();
+        assertThat(registry.find("zeta.worker.sessions.active").tag("app", "order").gauge()).isNotNull();
+        assertThat(registry.find("zeta.worker.sessions.dropped").tag("app", "order").functionCounter()).isNotNull();
+        assertThat(registry.find("zeta.worker.sessions.opened").tag("app", "order").functionCounter()).isNotNull();
+        assertThat(registry.find("zeta.worker.reports.window.total").tag("app", "order").gauge()).isNotNull();
       });
   }
 
@@ -199,8 +194,9 @@ class WorkerAutoConfigurationTest {
       )
       .run(context -> {
         assertThat(context).hasNotFailed();
-        assertThat(context.getBean(DetectionPipeline.class).enabled()).isFalse();
-        assertThat(context.getBean(DetectionSettings.class).enabled()).isFalse();
+        TenantRuntime runtime = context.getBean(TenantRuntimes.class).sole();
+        assertThat(runtime.pipeline().enabled()).isFalse();
+        assertThat(runtime.settings().enabled()).isFalse();
       });
   }
 
@@ -223,7 +219,7 @@ class WorkerAutoConfigurationTest {
       .withClassLoader(new FilteredClassLoader(Endpoint.class))
       .run(context -> {
         assertThat(context).hasNotFailed();
-        assertThat(context).hasSingleBean(DetectionPipeline.class);
+        assertThat(context).hasSingleBean(TenantRuntimes.class);
         assertThat(context).doesNotHaveBean("zetaWorkerEndpoint");
         assertThat(context).doesNotHaveBean(ZetaWorkerEndpoint.class);
       });

@@ -1,0 +1,162 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "zeta-worker.fullname" . }}
+  labels:
+    {{- include "zeta-worker.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "zeta-worker.fullname" . }}
+  replicas: {{ .Values.replicaCount }}
+  podManagementPolicy: Parallel
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      {{- include "zeta-worker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "zeta-worker.labels" . | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /actuator/prometheus
+        prometheus.io/port: "8080"
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        {{- if .Values.podSecurityContext }}
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- else }}
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+        {{- end }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "zeta-worker.selectorLabels" . | nindent 20 }}
+      containers:
+        - name: worker
+          image: "{{ .Values.image.repository }}:{{ include "zeta-worker.imageTag" . }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- if .Values.securityContext }}
+            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- else }}
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            {{- end }}
+          ports:
+            - name: stream
+              containerPort: 9090
+            - name: management
+              containerPort: 8080
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          env:
+            - name: ZETA_APP_NAME
+              value: {{ .Values.appName | quote }}
+            - name: ZETA_WORKER_SHUTDOWN_DRAIN_DELAY
+              value: {{ .Values.shutdownDrainDelay | quote }}
+            {{- if .Values.auth.existingSecret }}
+            - name: ZETA_TRANSPORT_AUTH_TOKENS_0
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.secretKey }}
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: ZETA_TRANSPORT_TLS_ENABLED
+              value: "true"
+            - name: ZETA_TRANSPORT_TLS_RELOAD
+              value: {{ .Values.tls.reload | quote }}
+            {{- if .Values.tls.existingSecret }}
+            - name: ZETA_TRANSPORT_TLS_CERT_CHAIN
+              value: /etc/zeta/tls/tls.crt
+            - name: ZETA_TRANSPORT_TLS_PRIVATE_KEY
+              value: /etc/zeta/tls/tls.key
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: epoch
+              mountPath: /var/lib/zeta
+            - name: config
+              mountPath: /etc/zeta
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if and .Values.tls.enabled .Values.tls.existingSecret }}
+            - name: tls
+              mountPath: /etc/zeta/tls
+              readOnly: true
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: management
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: management
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: management
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "zeta-worker.fullname" . }}-config
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.persistence.enabled }}
+        - name: epoch
+          emptyDir: {}
+        {{- end }}
+        {{- if and .Values.tls.enabled .Values.tls.existingSecret }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+        {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: epoch
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

@@ -63,6 +63,7 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <project.build.outputTimestamp>2026-12-26T00:00:00Z</project.build.outputTimestamp>
     <spring-boot.version>3.5.16</spring-boot.version>
+    <spring-cloud-commons.version>4.3.0</spring-cloud-commons.version>
     <tomcat.version>10.1.56</tomcat.version>
     <jacoco.version>0.8.16</jacoco.version>
     <error-prone.version>2.53.0</error-prone.version>
@@ -151,6 +152,11 @@
         <version>${spring-boot.version}</version>
         <type>pom</type>
         <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.cloud</groupId>
+        <artifactId>spring-cloud-commons</artifactId>
+        <version>${spring-cloud-commons.version}</version>
       </dependency>
       <dependency>
         <groupId>io.grpc</groupId>

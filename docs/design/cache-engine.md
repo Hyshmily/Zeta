@@ -143,6 +143,19 @@ no anti-resurrection guarantee; a blank one is recorded locally but dropped by e
 validation, leaving the two planes disagreeing about whether a clear happened.
 Owner: `DefaultZeta.clearPrefix`, `HotKeyCache.clearPrefix`.
 
+**Weight-based L1 eviction runs customizers before applying the `max-size` fallback.**
+Fixed entry-count bounds (`zeta.cache.max-size`) cannot prevent heap exhaustion when cached values
+vary by orders of magnitude in byte size, yet calling both `maximumSize` and `maximumWeight` on
+Caffeine throws `IllegalStateException`. `ZetaCacheBuilder.maximumWeight(long, ToIntBiFunction<String,
+Object>)` validates `maximumWeight >= 1`, forbids duplicate calls, rejects negative weights, and
+marks the builder weighted. `ZetaAutoConfiguration.zetaCache` invokes all ordered
+`ZetaCacheCustomizer` beans first and applies `typed.maximumSize(properties.getMaxSize())` only when
+`!publicBuilder.isWeighted()`. When weighted, `ZetaMicrometerAutoConfiguration` registers
+`zeta.cache.weight` and `ZetaEndpoint` adds `local.weightedSize` and `local.maximumWeight`.
+Failure prevented: Caffeine startup failure from colliding size + weight configuration, and OOMs
+from oversized heterogeneous cache values. Owner: `ZetaCacheBuilder`, `ZetaCacheCustomizer`,
+`ZetaAutoConfiguration.zetaCache`.
+
 Boundary: `HotKeyCache.table()`, `HotKeyCache.clearPrefix`, `KeyPattern.parse`,
 `EntryLifecycle.recordPrefixClear`.
 

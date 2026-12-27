@@ -46,6 +46,8 @@ Helpers live in `io.github.hyshmily.zeta.testkit`:
 - **`RecordingExecutor`**: Controllable `Executor` supporting `DIRECT` and `MANUAL` stepping (`runNext()`, `runAll()`), fault/rejection injection (`failAt`, `rejectAt`, `rejectAll`), optional `RaceGate` hooks, and failure capture (`assertNoErrors()`).
 - **`ManualScheduledExecutor`**: Deterministic `ScheduledExecutorService` driven by an explicit virtual clock (`advance(Duration)`, `advanceMillis(long)`, `runDue()`, `runAllPending()`) with no background threads.
 - **`Await`**: Bounded `LockSupport.parkNanos` polling (`Await.until`, `Await.untilAsserted`) replacing `Thread.sleep` loops.
+- **`ZetaTestClock`** (`common`, public API): Try-with-resources deterministic clock (`ZetaTestClock.fixed()`, `advance(Duration)`, `customizer()`) that freezes `TimeSource` and doubles as a Caffeine `Ticker` for application tests outside `testing/testkit`.
+- **`ZetaWorkerContainer`** (`transport-grpc`, optional Testcontainers): Wraps `ghcr.io/hyshmily/zeta-worker:2.0.0` (exposing gRPC `9090` and management `8080`, waiting on `/actuator/health/readiness`) with `withAppName`, `withAuthToken`, `withRulesFile`, `workerEndpoint()`, and `managementBaseUrl()`.
 - **`ZetaLocks`**: Shared JUnit 5 `@ResourceLock` constants coordinating JVM-global test state: `TIME_SOURCE` (`zeta.time-source`), `VERSION_GUARD` (`zeta.version-guard`), and `GLOBAL_THREADS` (`zeta.global-threads`).
 
 When a background thread is expected to throw a fatal `Error` (captured by `GlobalUncaughtExceptionListener`), consume the expected record explicitly with `GlobalUncaughtExceptionListener.consumeMatching(threadPrefix, predicate)`.
@@ -97,6 +99,10 @@ mvn -Pfuzz test -pl common -am --no-transfer-progress
 mvn -q -DskipTests package -pl benchmark -am --no-transfer-progress
 python3 scripts/run_jol_audit.py
 
+# Offline 9-scenario detection accuracy audit (Precision / Recall / F1 / TTD / TTC / False-HOT)
+mvn -q -DskipTests package -pl benchmark -am --no-transfer-progress
+python3 scripts/run_accuracy_audit.py
+
 # Manual App steady-state allocation profile (idle/active tide, single-Worker flush, local put)
 java -jar benchmark/target/benchmarks.jar AppSteadyStateAllocBenchmark -prof gc
 
@@ -133,6 +139,7 @@ Notes on the Stage 4 profiles:
 | `mutation`                | `mvn -Pmutation test-compile org.pitest:pitest-maven:mutationCoverage -pl common,transport-grpc,worker -am --no-transfer-progress`; uploads `common/target/pit-reports/`, `transport-grpc/target/pit-reports/`, and `worker/target/pit-reports/` (14-day retention).             |
 | `fuzz`                    | Runs on every scheduled nightly (`github.event_name == 'schedule'` or `inputs.run_fuzz != false`; manual dispatch defaults to `true`, opt out via `run_fuzz=false`): `mvn -Pfuzz test -pl common -am --no-transfer-progress`.                                                    |
 | `jol-layout`              | `mvn -q -DskipTests package -pl benchmark -am --no-transfer-progress && python3 scripts/run_jol_audit.py --output target/jol-layout-report.md`; uploads `jol-layout-report`.                                                                                                     |
+| `accuracy-audit`          | `mvn -q -DskipTests package -pl benchmark -am --no-transfer-progress && python3 scripts/run_accuracy_audit.py --output target/accuracy-audit-report.md` (9 deterministic scenarios); uploads `accuracy-audit-report`.                                                            |
 | `quarantined-probe`       | Non-blocking run of `@Tag("quarantined")` tests across Surefire and Failsafe (`mvn verify -Djacoco.skip=true "-Dzeta.surefire.groups=quarantined" -Dzeta.surefire.excludedGroups= "-Dzeta.failsafe.groups=quarantined" -Dzeta.failsafe.excludedGroups= --no-transfer-progress`). |
 
 **Publish (`.github/workflows/publish.yml`)** — runs on `v*` tag pushes (plus `workflow_dispatch`, where only `verify` runs as a dry run):
@@ -154,6 +161,7 @@ All scripts under `scripts/` use Python 3 stdlib only:
 | `scripts/ci_summary.py`          | Aggregates Surefire/Failsafe XML and per-module JaCoCo XML across reactor modules declared in `pom.xml` plus the aggregate JaCoCo report into a Markdown table, appends to `$GITHUB_STEP_SUMMARY` when set, and fails under `--enforce-aggregate` if the aggregate report is missing, unreadable, empty, or below the line/branch floors.                      |
 | `scripts/worker_smoke.py`        | Runtime smoke & verification harness for the packaged Worker artifact (`--mode process`, `--mode docker`, or `--mode verify --http ... --grpc ...`) with health/metrics checks, TCP gRPC checks, early-exit detection, and graceful shutdown (`POST /actuator/shutdown` on Windows, `SIGTERM` on POSIX).                                                       |
 | `scripts/run_jol_audit.py`       | Dual-mode JOL 0.17 object-layout audit harness for `ObjectLayoutAudit` under `-XX:+UseCompressedOops` and `-XX:-UseCompressedOops`.                                                                                                                                                                                                                            |
+| `scripts/run_accuracy_audit.py`  | Offline deterministic detection-accuracy audit harness executing `DetectionAccuracyAudit` across 9 scenarios against `ExactWindowOracle` and emitting a Markdown report.                                                                                                                                                                                       |
 | `scripts/test_scripts.py`        | Stdlib `unittest` suite covering `harness.py`, `verify_release.py`, `ci_summary.py`, `worker_smoke.py`, and `run_jol_audit.py`.                                                                                                                                                                                                                                |
 | `scripts/test_repo_contracts.py` | Stdlib `unittest` repo-contract suite checking `wire-golden/*.hex` vectors, `additional-spring-configuration-metadata.json` integrity/uniqueness, Worker packaging/K8s/Compose contracts, workflow hardening/script/profile references, `junit-platform.properties` parity, Markdown links/anchors/tables, EN/ZH parity, and metadata-to-`CONFIG.md` coverage. |
 

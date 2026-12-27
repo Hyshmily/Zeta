@@ -689,6 +689,46 @@ receives now arrives the moment its downlink opens, so a newly scaled or reconne
 Worker's incarnation without waiting for the next ping. Owner: `ClusterHealth`,
 `WorkerHeartbeatProducer`, `GrpcWorkerServer.onSessionOpened`.
 
+**Mandatory trailing 1-byte heartbeat flags (`draining`) separate alive from routable.**
+During rolling restarts, closing a Worker's gRPC listener before Apps notice causes dropped
+in-flight reports, yet marking the Worker dead prematurely would invalidate live `HeatLease`s and
+trigger unnecessary cold-warming churn. `WireCodec.encodeHeartbeat` appends a mandatory 1-byte
+`flags` field (`[tag][appName][messageId][epoch][workerId][flags]`, with
+`HEARTBEAT_FLAG_DRAINING = 1`); `decodeHeartbeat` rejects unknown flag bits and trailing bytes
+(golden fixtures `heartbeat.hex`, `heartbeat-draining.hex`, `bad-heartbeat-unknown-flags.hex`).
+`HealthView` splits **alive** (`isAlive` / `isCurrentIncarnation`) from **routable** (`isRoutable` /
+`getRoutableWorkerIds` / `matchesRoutableWorkers`). `ConsistentHashRing` reconciles against the
+routable set so new reports immediately shift away from a draining Worker while its existing
+`HeatLease`s stay valid until exit or heartbeat timeout. Failure prevented: report loss during
+rolling pod termination and lease-thrashing storms caused by treating graceful shutdown as a node
+crash. Owner: `WireCodec`, `WorkerHeartbeatMessage`, `HealthView`, `ClusterHealth`,
+`ConsistentHashRing`.
+
+**Unified multi-tenant `GrpcWorkerServer` (`PEER_APP_NAME`).** Deploying one Worker pod and port per
+microservice multiplies idle JVM overhead and Service configuration. `GrpcWorkerServer` stores
+per-tenant `TenantState` (auth tokens, `SessionRegistry`, sync tenant bytes) keyed by `appName` and
+resolves the authenticated tenant once during handshake into gRPC `Context`
+(`TransportMethods.PEER_APP_NAME`). Both single-tenant and multi-tenant deployments use the exact
+same server routing path (`broadcast(tenant, frame)`, `sessions(tenant)`, `updateAuthTokens(tenant,
+tokens)`), with zero cross-tenant fan-out or token bleed. Failure prevented: cross-tenant decision
+leakage, mismatched auth tokens across tenants, and redundant per-tenant port/process proliferation.
+Owner: `GrpcWorkerServer`, `TransportMethods`.
+
+**Spring Cloud `discovery://` bridge and isolated event wiring.** Environments running Eureka,
+Nacos, or Consul through Spring Cloud need dynamic Worker resolution without forcing
+`spring-cloud-commons` onto non-Cloud users. `DiscoveryClientWorkerDiscovery` parses
+`discovery://<serviceId>[?port-meta=<key>&default-port=<port>]` (default metadata key
+`zeta.grpc.port`, default port `9090`), returns sorted deduplicated endpoints, and preserves live
+streams on transient registry errors. `ZetaGrpcTransportAutoConfiguration.SpringCloudDiscoveryConfiguration`
+isolates `DiscoveryClient`, `HeartbeatEvent`, and `InstanceRegisteredEvent` listeners behind
+`@ConditionalOnClass(name = "org.springframework.cloud.client.discovery.DiscoveryClient")` so the
+outer auto-configuration class carries zero Spring Cloud bytecode references. For integration tests,
+`ZetaWorkerContainer` (optional Testcontainers wrapper in `transport-grpc`) launches
+`ghcr.io/hyshmily/zeta-worker:2.0.0`, waits on `/actuator/health/readiness`, and exposes
+`workerEndpoint()` / `managementBaseUrl()`. Failure prevented: `NoClassDefFoundError` in plain
+Spring Boot apps without Spring Cloud and flaky manual container setup in downstream tests. Owner:
+`DiscoveryClientWorkerDiscovery`, `ZetaGrpcTransportAutoConfiguration`, `ZetaWorkerContainer`.
+
 **A steady-state heartbeat is decoded once and stays off the refresh lock.** `GrpcAppLinks.onFrame`
 decodes a `TAG_HEARTBEAT` once and passes the decoded `WorkerHeartbeatMessage` to the pre-decoded
 downlink consumer (`ZetaGrpcTransportAutoConfiguration.acceptHeartbeat`), instead of handing the

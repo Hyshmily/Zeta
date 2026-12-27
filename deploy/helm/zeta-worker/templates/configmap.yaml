@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "zeta-worker.fullname" . }}-config
+  labels:
+    {{- include "zeta-worker.labels" . | nindent 4 }}
+data:
+  # Loaded via SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/etc/zeta/ and hot-reloaded on ConfigMap refresh.
+  application.yml: |
+{{- if or .Values.rules .Values.tenants }}
+    zeta:
+      worker:
+        {{- with .Values.rules }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.tenants }}
+        tenants:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+{{- else }}
+    {}
+{{- end }}

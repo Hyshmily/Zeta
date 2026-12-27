@@ -412,6 +412,85 @@ public class SingleFlight {
   }
 
   /**
+   * Performs a non-blocking deduplicated load driven by a caller-supplied {@link CompletionStage}
+   * without consuming a worker thread from {@link #executor}.
+   *
+   * <p>Shares {@link #inFlightLoads} and {@link #breakerRegistry} with synchronous {@link #load} and
+   * {@link #loadBatch}, so sync and async callers coalesce seamlessly. The caller's returned stage is
+   * never mutated; a private driver future enforces {@link #timeoutMillis} and routes timeout
+   * settlement through {@link #settlementExecutor} (falling back inline only if rejected during
+   * shutdown).
+   *
+   * @param cacheKey     the business key to load
+   * @param asyncReader  supplier producing the asynchronous load stage
+   * @param leaderCommit callback storing the leader's loaded value before waiters wake
+   * @param <T>          the value type
+   * @return a future completing with the classified {@link LoaderOutcome}
+   */
+  public <T> CompletableFuture<LoaderOutcome<T>> loadStageAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncReader,
+    Consumer<? super T> leaderCommit
+  ) {
+    if (closed.get()) {
+      return settleAsync(cacheKey, CLOSED);
+    }
+    InFlight reusable = inFlightLoads.getIfPresent(cacheKey);
+    if (reusable != null) {
+      return settleAsync(cacheKey, reusable);
+    }
+    Election election = elect(cacheKey);
+    InFlight flight = election.flight();
+    if (election.leader() && !flight.isDone()) {
+      flight = startStageLeader(cacheKey, flight, asyncReader, leaderCommit);
+    }
+    return settleAsync(cacheKey, flight);
+  }
+
+  /**
+   * Non-blocking batch counterpart of {@link #loadBatch}: elects per-key flights across shards and
+   * invokes {@code batchReader} once per shard without consuming a worker thread.
+   *
+   * <p>Shares {@link #inFlightLoads} and {@link #breakerRegistry} with synchronous and single-key
+   * callers. Each shard's returned stage is bridged onto a private timed driver future settled via
+   * {@link #finishBatch}; timeouts settle on {@link #settlementExecutor}.
+   *
+   * @param cacheKeys    the distinct business keys to load
+   * @param batchReader  source function invoked once per shard with an unmodifiable key set
+   * @param leaderCommit per-key commit callback executed before that key's flight completes
+   * @param <T>          the value type
+   * @return map from each key to its async {@link LoaderOutcome}, preserving input order
+   */
+  public <T> Map<String, CompletableFuture<LoaderOutcome<T>>> loadBatchStageAsync(
+    List<String> cacheKeys,
+    Function<? super Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, T>>> batchReader,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    Map<String, CompletableFuture<LoaderOutcome<T>>> results = new LinkedHashMap<>(
+      CollectionSizing.capacity(cacheKeys.size())
+    );
+    if (cacheKeys.isEmpty()) {
+      return results;
+    }
+    Map<String, InFlight> flights = new HashMap<>(CollectionSizing.capacity(cacheKeys.size()));
+    CircuitBreakerRegistry.forEachShard(
+      cacheKeys,
+      breakerRegistry::shardOf,
+      (shard, shardKeys) -> {
+        BatchExecution batch = electShard(shard, shardKeys, flights);
+        if (batch != null) {
+          startStageBatch(batch, batchReader, leaderCommit);
+        }
+      },
+      () -> rejectReentrant(cacheKeys)
+    );
+    for (String key : cacheKeys) {
+      results.put(key, settleAsync(key, Objects.requireNonNull(flights.get(key), key)));
+    }
+    return results;
+  }
+
+  /**
    * Loads a batch of keys through one source call per circuit-breaker shard, electing a flight per
    * key so a single-key read and another batch both join this one instead of querying again.
    *
@@ -712,6 +791,170 @@ public class SingleFlight {
       failForClose(flight);
     }
     return flight;
+  }
+
+  @SuppressWarnings("unchecked")
+  private <T> InFlight startStageLeader(
+    String key,
+    InFlight flight,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncReader,
+    Consumer<? super T> commit
+  ) {
+    CompletableFuture<Object> driver = newDriver(flight);
+    AtomicBoolean runningDecremented = new AtomicBoolean();
+    runningLoads.incrementAndGet();
+    flight.attachTask(driver);
+    var unused = driver.whenComplete((result, error) -> {
+      if (runningDecremented.compareAndSet(false, true)) {
+        runningLoads.decrementAndGet();
+      }
+      if (error != null && unwrapTransport(error) instanceof TimeoutException) {
+        settleOnPool(() -> finishFlight(key, flight, null, error, commit));
+      } else {
+        finishFlight(key, flight, (T) result, error, commit);
+      }
+    });
+    if (closed.get() || flight.isDone()) {
+      driver.cancel(true);
+      inFlightLoads.asMap().remove(key, flight);
+      failForClose(flight);
+      return flight;
+    }
+
+    CompletionStage<@Nullable T> stage = null;
+    Throwable syncError = null;
+    flight.runningThreadId = Thread.currentThread().getId();
+    try {
+      stage = asyncReader.get();
+    } catch (Throwable t) {
+      syncError = t;
+    } finally {
+      flight.runningThreadId = 0L;
+    }
+    if (syncError != null) {
+      driver.completeExceptionally(toStageFailure(syncError));
+      if (syncError instanceof Error err) {
+        throw err;
+      }
+      return flight;
+    }
+    if (stage == null) {
+      driver.complete(null);
+      return flight;
+    }
+    try {
+      var unusedObserved = stage.whenComplete((value, error) -> {
+        if (error != null) {
+          driver.completeExceptionally(toStageFailure(error));
+        } else {
+          driver.complete(value);
+        }
+      });
+    } catch (Throwable t) {
+      driver.completeExceptionally(toStageFailure(t));
+      if (t instanceof Error err) {
+        throw err;
+      }
+    }
+    if (closed.get()) {
+      inFlightLoads.asMap().remove(key, flight);
+      failForClose(flight);
+    }
+    return flight;
+  }
+
+  @SuppressWarnings("unchecked")
+  private <T> void startStageBatch(
+    BatchExecution batch,
+    Function<? super Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, T>>> batchReader,
+    BiConsumer<String, ? super T> leaderCommit
+  ) {
+    if (closed.get() || batch.token.isSettled()) {
+      abandonBatch(batch, new RejectedExecutionException("SingleFlight closed"));
+      return;
+    }
+    CompletableFuture<Object> driver = newDriver(batch.token);
+    AtomicBoolean runningDecremented = new AtomicBoolean();
+    runningLoads.incrementAndGet();
+    batch.token.attachTask(driver);
+    var unused = driver.whenComplete((result, error) -> {
+      if (runningDecremented.compareAndSet(false, true)) {
+        runningLoads.decrementAndGet();
+      }
+      if (error != null && unwrapTransport(error) instanceof TimeoutException) {
+        settleOnPool(() -> finishBatch(batch, null, error, leaderCommit));
+      } else {
+        finishBatch(batch, (Map<String, T>) result, error, leaderCommit);
+      }
+    });
+
+    Set<String> requested = Collections.unmodifiableSet(batch.elected.keySet());
+    CompletionStage<? extends @Nullable Map<String, T>> stage = null;
+    Throwable syncError = null;
+    batch.token.runningThreadId = Thread.currentThread().getId();
+    try {
+      stage = batchReader.apply(requested);
+    } catch (Throwable t) {
+      syncError = t;
+    } finally {
+      batch.token.runningThreadId = 0L;
+    }
+    if (syncError != null) {
+      driver.completeExceptionally(toStageFailure(syncError));
+      if (syncError instanceof Error err) {
+        throw err;
+      }
+      return;
+    }
+    if (stage == null) {
+      driver.complete(Map.of());
+      return;
+    }
+    try {
+      var unusedObserved = stage.whenComplete((raw, error) -> {
+        if (error != null) {
+          driver.completeExceptionally(toStageFailure(error));
+          return;
+        }
+        try {
+          driver.complete(snapshotBatchResult(requested, raw));
+        } catch (Throwable t) {
+          driver.completeExceptionally(toStageFailure(t));
+        }
+      });
+    } catch (Throwable t) {
+      driver.completeExceptionally(toStageFailure(t));
+      if (t instanceof Error err) {
+        throw err;
+      }
+    }
+    if (closed.get()) {
+      abandonBatch(batch, new RejectedExecutionException("SingleFlight closed"));
+    }
+  }
+
+  private CompletableFuture<Object> newDriver(InFlight token) {
+    int backlog = pendingLoads.incrementAndGet();
+    token.claimPending();
+    if (backlog > highInFlightThreshold) {
+      log.debug("SingleFlight in-flight queue is high: {}/{}", backlog, inFlightMaxSize);
+    }
+    CompletableFuture<Object> driver = new CompletableFuture<>();
+    driver.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
+    return driver;
+  }
+
+  private void settleOnPool(Runnable action) {
+    try {
+      settlementExecutor.execute(action);
+    } catch (RejectedExecutionException rejected) {
+      action.run();
+    }
+  }
+
+  private static Throwable toStageFailure(Throwable error) {
+    Throwable unwrapped = unwrapTransport(error);
+    return unwrapped instanceof Error ? unwrapped : new ReaderFailure(error);
   }
 
   /**

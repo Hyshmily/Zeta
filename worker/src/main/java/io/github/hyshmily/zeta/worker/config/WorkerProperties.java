@@ -22,7 +22,10 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
 import lombok.Data;
 import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -54,6 +57,9 @@ public class WorkerProperties {
 
   /** Minimum supported window and heartbeat interval in milliseconds. */
   public static final long MIN_INTERVAL_MS = 100L;
+
+  /** Allowed tenant identifier syntax, matching {@code ZetaAppProperties}. */
+  static final Pattern TENANT_KEY_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
 
   /** Whether this process runs as a standalone Worker. */
   private boolean enabled = false;
@@ -122,6 +128,15 @@ public class WorkerProperties {
   @NotNull
   private List<RuleSpec> rules = new ArrayList<>();
 
+  /**
+   * Optional per-tenant configuration overrides keyed by {@code zeta.app-name}. When non-empty,
+   * top-level {@code zeta.app-name} must remain its default value and unset fields in each entry
+   * inherit from top-level {@code zeta.worker.*} and {@code zeta.transport.auth-tokens}.
+   */
+  @Valid
+  @NotNull
+  private Map<String, TenantSpec> tenants = new LinkedHashMap<>();
+
   /** Validates {@link #window} is at least {@link #MIN_INTERVAL_MS}. */
   @JsonIgnore
   @AssertTrue(message = "zeta.worker.window must be >= 100ms")
@@ -141,6 +156,28 @@ public class WorkerProperties {
   @AssertTrue(message = "zeta.worker.shutdown-drain-delay must be >= 0")
   public boolean isShutdownDrainDelayValid() {
     return shutdownDrainDelay != null && !shutdownDrainDelay.isNegative() && isAtLeast(shutdownDrainDelay, 0L);
+  }
+
+  /** Validates tenant keys match {@code ^[A-Za-z0-9_-]+$}, specs are non-null, and overrides are valid. */
+  @JsonIgnore
+  @AssertTrue(
+    message = "zeta.worker.tenants keys must match ^[A-Za-z0-9_-]+$, entries must be non-null, and tenant window must be >= 100ms"
+  )
+  public boolean isTenantsValid() {
+    if (tenants == null) {
+      return false;
+    }
+    for (Map.Entry<String, TenantSpec> entry : tenants.entrySet()) {
+      String key = entry.getKey();
+      TenantSpec spec = entry.getValue();
+      if (key == null || key.isBlank() || !TENANT_KEY_PATTERN.matcher(key).matches() || spec == null) {
+        return false;
+      }
+      if (spec.getWindow() != null && !isAtLeast(spec.getWindow(), MIN_INTERVAL_MS)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** Returns {@link #heartbeatInterval} in milliseconds. */
@@ -182,7 +219,8 @@ public class WorkerProperties {
    * omitting {@code cool-after} selects low-QPS cooling with {@code cool-qps = max(1, hotQps / 10)}
    * and {@code cool-for = 30s}. Setting {@code cool-after} selects fixed-expire cooling and may not
    * be combined with {@code cool-qps} or {@code cool-for}. {@code hot-share} optionally adds a
-   * relative traffic share in {@code (0.0, 1.0]} with {@code hot-qps} as its absolute floor.
+   * relative traffic share in {@code (0.0, 1.0]} and {@code surge-ratio} optionally adds a prior
+   * EWMA window surge multiplier {@code > 1.0}, both with {@code hot-qps} as their absolute floor.
    */
   @Data
   public static class RuleDefaults {
@@ -191,6 +229,9 @@ public class WorkerProperties {
 
     /** Relative traffic share in {@code (0.0, 1.0]} requiring {@code hot-qps} floor; null disables share mode. */
     private @Nullable Double hotShare;
+
+    /** Minimum ratio against the key's prior EWMA window baseline ({@code > 1.0}); null disables surge mode. */
+    private @Nullable Double surgeRatio;
 
     private @Nullable Integer coolQps;
 
@@ -203,7 +244,8 @@ public class WorkerProperties {
    * One explicit detection rule. {@code match} uses the unified grammar: {@code regex:<pattern>}
    * for regex, {@code <prefix>*} (single trailing {@code *}) for prefix, and anything else for
    * exact match. {@code hot-qps} is required; cooling mode follows the same inference as
-   * {@link RuleDefaults}. {@code hot-share} applies only to the rule that declares it.
+   * {@link RuleDefaults}. {@code hot-share} and {@code surge-ratio} apply only to the rule that
+   * declares them.
    */
   @Data
   public static class RuleSpec {
@@ -220,10 +262,44 @@ public class WorkerProperties {
     /** Relative traffic share in {@code (0.0, 1.0]} requiring {@code hot-qps} floor; null disables share mode. */
     private @Nullable Double hotShare;
 
+    /** Minimum ratio against the key's prior EWMA window baseline ({@code > 1.0}); null disables surge mode. */
+    private @Nullable Double surgeRatio;
+
     private @Nullable Integer coolQps;
 
     private @Nullable Duration coolFor;
 
     private @Nullable Duration coolAfter;
+  }
+
+  /**
+   * Per-tenant override block under {@code zeta.worker.tenants.<appName>}. Every unset ({@code null})
+   * field inherits from top-level {@code zeta.worker.*} or {@code zeta.transport.auth-tokens}.
+   */
+  @Data
+  public static class TenantSpec {
+
+    private @Nullable List<String> authTokens;
+
+    private @Nullable String rulesFile;
+
+    @Min(-1)
+    private @Nullable Integer maxTrackedKeys;
+
+    @Min(1)
+    private @Nullable Integer maxHotKeys;
+
+    private @Nullable Boolean detectionEnabled;
+
+    private @Nullable Duration window;
+
+    @Valid
+    private @Nullable BroadcastRate broadcastRate;
+
+    @Valid
+    private @Nullable RuleDefaults defaults;
+
+    @Valid
+    private @Nullable List<RuleSpec> rules;
   }
 }

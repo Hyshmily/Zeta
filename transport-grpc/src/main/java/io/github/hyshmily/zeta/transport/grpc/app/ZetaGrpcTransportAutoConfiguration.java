@@ -36,18 +36,22 @@ import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.ssl.SslBundles;
+import org.springframework.context.ApplicationListener;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ConfigurationCondition;
 import org.springframework.core.type.AnnotatedTypeMetadata;
 
@@ -81,11 +85,22 @@ public class ZetaGrpcTransportAutoConfiguration {
     }
   }
 
+  private static final String DISCOVERY_URI_SCHEME = "discovery://";
+
+  /** Creates a discovery resolver from a {@code discovery://} URI without coupling the outer class to Spring Cloud. */
+  @FunctionalInterface
+  interface DiscoveryClientFactory {
+    WorkerDiscovery create(String uri);
+  }
+
   /** Creates the default discovery resolver from {@code zeta.workers} unless overridden. */
   @Bean
   @ConditionalOnMissingBean(WorkerDiscovery.class)
-  public WorkerDiscovery zetaWorkerDiscovery(ZetaAppProperties appProperties) {
-    return resolveDiscovery(appProperties.getWorkers());
+  public WorkerDiscovery zetaWorkerDiscovery(
+    ZetaAppProperties appProperties,
+    ObjectProvider<DiscoveryClientFactory> discoveryClientFactories
+  ) {
+    return resolveDiscovery(appProperties.getWorkers(), discoveryClientFactories::getIfAvailable);
   }
 
   /**
@@ -179,36 +194,110 @@ public class ZetaGrpcTransportAutoConfiguration {
   }
 
   /**
-   * Parses {@code zeta.workers}: either static {@code host[:port]} entries or a single
-   * {@code dns://<service>[?port=<portName>]} URI. Mixing shapes or repeating {@code dns://} fails
-   * startup.
+   * Parses {@code zeta.workers}: either static {@code host[:port]} entries, a single
+   * {@code dns://<service>[?port=<portName>]} URI, or a single
+   * {@code discovery://<serviceId>[?port-meta=<key>&default-port=<port>]} URI. Mixing shapes or
+   * repeating dynamic URIs fails startup.
    */
-  private static WorkerDiscovery resolveDiscovery(List<String> workers) {
+  private static WorkerDiscovery resolveDiscovery(
+    List<String> workers,
+    Supplier<@Nullable DiscoveryClientFactory> discoveryClientLookup
+  ) {
     if (workers == null || workers.isEmpty()) {
       throw new IllegalStateException(
-        "No Worker endpoints are configured: set zeta.workers to static host[:port] entries or a single " +
-          "dns://<service>[?port=<portName>] URI, register a WorkerDiscovery bean, or leave zeta.cluster.enabled off."
+        "No Worker endpoints are configured: set zeta.workers to static host[:port] entries, a single " +
+          "dns://<service>[?port=<portName>] URI, or a single discovery://<serviceId> URI, register a " +
+          "WorkerDiscovery bean, or leave zeta.cluster.enabled off."
       );
     }
-    int dnsCount = 0;
-    String dnsEntry = null;
+    int dynamicCount = 0;
+    String dynamicEntry = null;
+    boolean isDiscoveryScheme = false;
     for (String raw : workers) {
       String trimmed = raw == null ? "" : raw.trim();
-      if (trimmed.regionMatches(true, 0, DnsWorkerDiscovery.URI_SCHEME, 0, DnsWorkerDiscovery.URI_SCHEME.length())) {
-        dnsCount++;
-        dnsEntry = trimmed;
+      boolean dns = startsWithScheme(trimmed, DnsWorkerDiscovery.URI_SCHEME);
+      boolean discovery = startsWithScheme(trimmed, DISCOVERY_URI_SCHEME);
+      if (dns || discovery) {
+        dynamicCount++;
+        dynamicEntry = trimmed;
+        isDiscoveryScheme = discovery;
       }
     }
-    if (dnsCount > 1) {
-      throw new IllegalStateException("Configure at most one dns:// entry in zeta.workers, got: " + workers);
+    if (dynamicCount > 1) {
+      throw new IllegalStateException(
+        "Configure at most one dynamic discovery entry (dns:// or discovery://) in zeta.workers, got: " + workers
+      );
     }
-    if (dnsCount == 1 && workers.size() > 1) {
-      throw new IllegalStateException("Do not mix dns:// and static entries in zeta.workers: " + workers);
+    if (dynamicCount == 1 && workers.size() > 1) {
+      throw new IllegalStateException(
+        "Do not mix dynamic discovery URIs (dns:// or discovery://) with static entries in zeta.workers: " + workers
+      );
     }
-    if (dnsEntry != null) {
-      return DnsWorkerDiscovery.fromUri(dnsEntry);
+    if (dynamicEntry != null) {
+      if (isDiscoveryScheme) {
+        DiscoveryClientFactory factory = discoveryClientLookup.get();
+        if (factory == null) {
+          throw new IllegalStateException(
+            "Worker URI '" +
+              dynamicEntry +
+              "' requires org.springframework.cloud:spring-cloud-commons on the classpath and a DiscoveryClient bean."
+          );
+        }
+        return factory.create(dynamicEntry);
+      }
+      return DnsWorkerDiscovery.fromUri(dynamicEntry);
     }
     return new FixedWorkerDiscovery(workers);
+  }
+
+  private static boolean startsWithScheme(String value, String scheme) {
+    return value.regionMatches(true, 0, scheme, 0, scheme.length());
+  }
+
+  /**
+   * Isolated Spring Cloud bridge loaded only when {@code DiscoveryClient} is present on the
+   * classpath, keeping the outer auto-configuration class free of Spring Cloud bytecode references.
+   */
+  @Configuration(proxyBeanMethods = false)
+  @ConditionalOnClass(name = "org.springframework.cloud.client.discovery.DiscoveryClient")
+  static class SpringCloudDiscoveryConfiguration {
+
+    @Bean
+    DiscoveryClientFactory zetaDiscoveryClientFactory(
+      ObjectProvider<org.springframework.cloud.client.discovery.DiscoveryClient> clients
+    ) {
+      return uri -> {
+        org.springframework.cloud.client.discovery.DiscoveryClient client = clients.getIfAvailable();
+        if (client == null) {
+          throw new IllegalStateException(
+            "Worker URI '" +
+              uri +
+              "' requires a Spring Cloud DiscoveryClient bean, but none is registered in the context."
+          );
+        }
+        return DiscoveryClientWorkerDiscovery.fromUri(uri, client);
+      };
+    }
+
+    @Bean
+    ApplicationListener<org.springframework.cloud.client.discovery.event.HeartbeatEvent> zetaDiscoveryHeartbeatListener(
+      ObjectProvider<WorkerDiscovery> discoveries
+    ) {
+      return event -> notifyIfBridge(discoveries.getIfAvailable());
+    }
+
+    @Bean
+    ApplicationListener<
+      org.springframework.cloud.client.discovery.event.InstanceRegisteredEvent<?>
+    > zetaDiscoveryRegisteredListener(ObjectProvider<WorkerDiscovery> discoveries) {
+      return event -> notifyIfBridge(discoveries.getIfAvailable());
+    }
+
+    private static void notifyIfBridge(@Nullable WorkerDiscovery discovery) {
+      if (discovery instanceof DiscoveryClientWorkerDiscovery bridge) {
+        bridge.notifyChanged();
+      }
+    }
   }
 
   /** Report channel over the Worker connections. */

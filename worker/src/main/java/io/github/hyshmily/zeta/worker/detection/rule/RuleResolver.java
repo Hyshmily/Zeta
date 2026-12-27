@@ -18,6 +18,8 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.TimeSource;
+import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingTarget;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import java.util.ArrayList;
@@ -45,13 +47,17 @@ public class RuleResolver {
   /** Floor for the match cache, so a tiny HOT capacity still gets a usable cache. */
   private static final int MIN_CACHE_SIZE = 1_024;
 
+  private static final long MIN_SURGE_TRACKER_ENTRIES = 10_000L;
+
   private final AtomicLong reloadCount = new AtomicLong();
   private final @Nullable Consumer<RuleSet> onReload;
   private final @Nullable WindowGeometry window;
   private final Object reloadLock = new Object();
   private final WorkerDetectionMetrics metrics;
+  private final long maxSurgeEntries;
   private final int maxActiveHotKeys;
 
+  private volatile @Nullable CoolingTarget coolingTarget;
   private volatile View snapshot;
 
   /**
@@ -62,16 +68,16 @@ public class RuleResolver {
    * @param metrics          detection meters (a meter-less instance is a no-op)
    */
   public RuleResolver(RuleSet ruleSet, int maxActiveHotKeys, WorkerDetectionMetrics metrics) {
-    this(ruleSet, maxActiveHotKeys, metrics, null, null);
+    this(ruleSet, maxActiveHotKeys, metrics, null, null, 0L);
   }
 
   /**
-   * Builds the immutable indexes with optional share-window geometry and reload callback.
+   * Builds the immutable indexes with optional share/surge window geometry and reload callback.
    *
    * @param ruleSet          the initial rule set
    * @param maxActiveHotKeys the HOT capacity, for sizing the match cache
    * @param metrics          detection meters (a meter-less instance is a no-op)
-   * @param window           aligned window geometry; required when any rule configures {@code hotShare}
+   * @param window           aligned window geometry; required when any rule configures {@code hotShare} or {@code surgeRatio}
    * @param onReload         optional lightweight callback invoked on the reloading thread after
    *                         each published reload, serialized with reloads
    */
@@ -82,15 +88,47 @@ public class RuleResolver {
     @Nullable WindowGeometry window,
     @Nullable Consumer<RuleSet> onReload
   ) {
+    this(ruleSet, maxActiveHotKeys, metrics, window, onReload, 0L);
+  }
+
+  /**
+   * Builds the immutable indexes with explicit tracked-key cap for bounded {@link SurgeTracker}
+   * allocation.
+   */
+  public RuleResolver(
+    RuleSet ruleSet,
+    int maxActiveHotKeys,
+    WorkerDetectionMetrics metrics,
+    @Nullable WindowGeometry window,
+    @Nullable Consumer<RuleSet> onReload,
+    long maxTrackedKeys
+  ) {
     this.metrics = metrics;
     this.window = window;
     this.onReload = onReload;
     this.maxActiveHotKeys = maxActiveHotKeys;
+    this.maxSurgeEntries =
+      maxTrackedKeys > 0L ? maxTrackedKeys : Math.max(MIN_SURGE_TRACKER_ENTRIES, 4L * maxActiveHotKeys);
     View initial = buildView(ruleSet, null);
     for (RuleBinding binding : initial.bindings) {
       binding.bind(metrics);
+      bindRuleWindow(binding);
     }
     this.snapshot = initial;
+  }
+
+  /**
+   * Attaches the owning tenant's {@link CoolingTarget} to the active bindings and every future
+   * reloaded snapshot so a shared {@code CoolingScheduler} routes due entries without extra fields
+   * on {@code HE}.
+   */
+  public void attachCoolingTarget(CoolingTarget coolingTarget) {
+    synchronized (reloadLock) {
+      this.coolingTarget = coolingTarget;
+      for (RuleBinding binding : snapshot.bindings) {
+        binding.attachCoolingTarget(coolingTarget);
+      }
+    }
   }
 
   /**
@@ -111,8 +149,14 @@ public class RuleResolver {
       }
       View next = buildView(newRuleSet, current.bindingsById);
       for (RuleBinding binding : next.bindings) {
-        if (!current.bindingsById.containsKey(binding.rule().id())) {
+        String id = binding.rule().id();
+        RuleBinding previous = current.bindingsById.get(id);
+        if (previous == null) {
           binding.bind(metrics);
+          bindRuleWindow(binding);
+        } else if (previous.trafficWindow() != binding.trafficWindow()) {
+          metrics.unbindRuleWindow(id);
+          bindRuleWindow(binding);
         }
       }
       this.snapshot = next;
@@ -126,6 +170,12 @@ public class RuleResolver {
         onReload.accept(newRuleSet);
       }
       return true;
+    }
+  }
+
+  private void bindRuleWindow(RuleBinding binding) {
+    if (binding.hasShare()) {
+      metrics.ruleWindowTotal(binding.rule().id(), () -> binding.trafficSumAt(TimeSource.monotonicMillis()));
     }
   }
 
@@ -157,6 +207,11 @@ public class RuleResolver {
   /** @return whether any rule in the active snapshot enables {@code hotShare} */
   public boolean hasShareRules() {
     return snapshot.hasShareRules;
+  }
+
+  /** @return whether any rule in the active snapshot enables {@code surgeRatio} */
+  public boolean hasSurgeRules() {
+    return snapshot.hasSurgeRules;
   }
 
   /** @return number of published reloads since construction */
@@ -205,6 +260,8 @@ public class RuleResolver {
     Map<String, RuleBinding> byId = new HashMap<>(allRules.size());
     List<RuleBinding> ordered = new ArrayList<>(allRules.size());
     boolean anyShare = false;
+    boolean anySurge = false;
+    CoolingTarget target = this.coolingTarget;
     for (HotKeyRule rule : allRules) {
       RuleBinding previous = previousById == null ? null : previousById.get(rule.id());
       RuleBinding.RuleCounters counters = previous != null ? previous.counters() : new RuleBinding.RuleCounters();
@@ -213,7 +270,12 @@ public class RuleResolver {
         anyShare = true;
         trafficWindow = resolveTrafficWindow(rule, previous);
       }
-      RuleBinding binding = new RuleBinding(rule, counters, trafficWindow);
+      SurgeTracker surgeTracker = null;
+      if (rule.hasSurge()) {
+        anySurge = true;
+        surgeTracker = resolveSurgeTracker(rule, previous);
+      }
+      RuleBinding binding = new RuleBinding(rule, counters, trafficWindow, surgeTracker, target);
       byId.put(rule.id(), binding);
       ordered.add(binding);
     }
@@ -252,6 +314,7 @@ public class RuleResolver {
       minHotCount,
       floor,
       anyShare,
+      anySurge,
       ruleSet.hash()
     );
   }
@@ -262,13 +325,32 @@ public class RuleResolver {
         "WindowGeometry is required when rule '" + rule.id() + "' configures hotShare"
       );
     }
-    if (previous != null && previous.rule().type() == rule.type() && previous.rule().pattern().equals(rule.pattern())) {
+    if (previous != null && sameMatcher(rule, previous)) {
       SliceTotalWindow existing = previous.trafficWindow();
       if (existing != null) {
         return existing;
       }
     }
     return new SliceTotalWindow(window);
+  }
+
+  private SurgeTracker resolveSurgeTracker(HotKeyRule rule, @Nullable RuleBinding previous) {
+    if (window == null) {
+      throw new IllegalArgumentException(
+        "WindowGeometry is required when rule '" + rule.id() + "' configures surgeRatio"
+      );
+    }
+    if (previous != null && sameMatcher(rule, previous)) {
+      SurgeTracker existing = previous.surgeTracker();
+      if (existing != null) {
+        return existing;
+      }
+    }
+    return new SurgeTracker(window, maxSurgeEntries);
+  }
+
+  private static boolean sameMatcher(HotKeyRule rule, RuleBinding previous) {
+    return previous.rule().type() == rule.type() && previous.rule().pattern().equals(rule.pattern());
   }
 
   @Nullable
@@ -292,6 +374,7 @@ public class RuleResolver {
     private final RuleBinding[] scanBindings;
     private final List<RuleBinding> bindings;
     private final boolean hasShareRules;
+    private final boolean hasSurgeRules;
     private final long minHotCount;
     private final long globalFloor;
     private final RuleSet ruleSet;
@@ -308,6 +391,7 @@ public class RuleResolver {
       long minHotCount,
       long globalFloor,
       boolean hasShareRules,
+      boolean hasSurgeRules,
       String hash
     ) {
       this.hash = hash;
@@ -320,12 +404,18 @@ public class RuleResolver {
       this.bindingsById = bindingsById;
       this.scanBindings = scanBindings;
       this.hasShareRules = hasShareRules;
+      this.hasSurgeRules = hasSurgeRules;
       this.defaultBinding = defaultBinding;
     }
 
     /** @return whether any rule in this view enables {@code hotShare} */
     public boolean hasShareRules() {
       return hasShareRules;
+    }
+
+    /** @return whether any rule in this view enables {@code surgeRatio} */
+    public boolean hasSurgeRules() {
+      return hasSurgeRules;
     }
 
     /** @return whether this view indexes an effective {@code EXACT} rule for {@code key} */

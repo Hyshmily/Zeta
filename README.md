@@ -52,7 +52,7 @@ At the same time, Zeta returns control to your application via extension points:
 ## Key Features
 
 - **Zero External Middleware Dependencies**
-  No `Redis`, `ZooKeeper`, or `MQ` required. Apps connect directly to Workers over gRPC (HTTP/2), with native support for static worker lists and Kubernetes Headless Service (SRV record) DNS service discovery.
+  No `Redis`, `ZooKeeper`, or `MQ` required. Apps connect directly to Workers over gRPC (HTTP/2), with native support for static worker lists, Kubernetes Headless Service (SRV record) DNS discovery, and optional Spring Cloud `discovery://` URIs.
 - **Zero Pre-Registration End-to-End Hotkey Governance**
   No need to declare hot keys ahead of time. Once traffic arrives, cluster-wide hotkey detection, lease issuance, and cooldown reclamation happen automatically; newly scaled-out or reconnected App instances align with current heat state via a connection snapshot.
 - **Stampede Protection, Circuit Breaking & Background Keep-Warm (Proactive Refresh)**
@@ -246,7 +246,7 @@ docker run -d --name zeta-worker -p 9090:9090 \
 
 **Option C · Kubernetes StatefulSet**
 
-`worker/kubernetes.yaml` is namespace-agnostic and conforms to PSS `restricted`. Deploy into any namespace:
+`worker/kubernetes.yaml` (and Helm chart `deploy/helm/zeta-worker/`) is namespace-agnostic and conforms to PSS `restricted`. Deploy into any namespace:
 
 ```bash
 kubectl -n orders apply -f worker/kubernetes.yaml
@@ -269,13 +269,13 @@ java -jar worker/target/zeta-worker-2.0.0-exec.jar --spring.config.additional-lo
 
 Inject the `Zeta` bean (Spring bean name `zeta`) to access the full programmatic API:
 
-| Method Group                  | Key Operations                                                                                                                    | Notes                                                                                                    |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Reads                         | `get`, `getAll`, `getIfPresent`, `getAllPresent`, `peek`, `peekAll`                                                               | `Class<V>` overloads throw `ClassCastException` on type mismatch; batch reads validate all keys upfront. |
-| Writes & Invalidations        | `put`, `putAll`, `refresh`, `refreshAll`, `invalidate`, `invalidateAll`, `invalidatePrefix`, `clearAll`                           | `PutPolicy.of(Ttl)` / `hardTtl(Duration)` / `permanent([soft])`; `put` syncs by default.                 |
-| Detection (`zeta.detector()`) | `tag`, `tagAll` (including `TagMode` overloads), `isLocalHot`, `isClusterHot`, `localTopKeys`, `isClusterHealthy`, `aliveWorkers` | Never blocks the read path on cluster I/O.                                                               |
-| Warming (`zeta.warm()`)       | `prewarm`, `prewarmAll`, `renew`, `renewAll`, `resolve`, `resolvePattern`, `defaultPolicy`, `isEnabled`, `isKeepWarmArmed`        | `KeyPolicyView.matchedPattern()` reports the winning pattern.                                            |
-| Unsafe (`zeta.unsafe()`)      | `entries()`, `cleanUp()`, `forgetDedup(String...)`                                                                                | Diagnostic/maintenance escape hatch (`raw()` removed).                                                   |
+| Method Group                  | Key Operations                                                                                                                    | Notes                                                                                                      |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Reads                         | `get`, `getAll`, `getIfPresent`, `getAllPresent`, `peek`, `peekAll`, `async()`                                                    | `Class<V>` overloads throw `ClassCastException` on type mismatch; `async()` exposes `CompletionStage` ops. |
+| Writes & Invalidations        | `put`, `putAll`, `refresh`, `refreshAll`, `invalidate`, `invalidateAll`, `invalidatePrefix`, `clearAll`                           | `PutPolicy.of(Ttl)` / `hardTtl(Duration)` / `permanent([soft])`; `put` syncs by default.                   |
+| Detection (`zeta.detector()`) | `tag`, `tagAll` (including `TagMode` overloads), `isLocalHot`, `isClusterHot`, `localTopKeys`, `isClusterHealthy`, `aliveWorkers` | Never blocks the read path on cluster I/O.                                                                 |
+| Warming (`zeta.warm()`)       | `prewarm`, `prewarmAll`, `renew`, `renewAll`, `resolve`, `resolvePattern`, `defaultPolicy`, `isEnabled`, `isKeepWarmArmed`        | `KeyPolicyView.matchedPattern()` reports the winning pattern.                                              |
+| Unsafe (`zeta.unsafe()`)      | `entries()`, `cleanUp()`, `forgetDedup(String...)`                                                                                | Diagnostic/maintenance escape hatch (`raw()` removed).                                                     |
 
 **`CacheLoader` & `BatchCacheLoader` SPI**
 
@@ -764,7 +764,7 @@ Zeta provides a unified **Actuator diagnostic endpoint** (`/actuator/zeta` on bo
 
 - Full configuration properties, defaults, validation rules, and tuning tips: [Configuration Reference (CONFIG.md)](docs/CONFIG.md)
 - Endpoint request examples, response field details, and full metrics catalog: [Monitoring Guide (MONITOR.md)](docs/MONITOR.md)
-- Docker, Compose, Kubernetes, `auth-tokens`/TLS rotation, and smoke checks: [Deployment Guide (DEPLOY.md)](docs/DEPLOY.md)
+- Docker, Compose, Kubernetes/Helm, observability pack, `auth-tokens`/TLS rotation, and smoke checks: [Deployment Guide (DEPLOY.md)](docs/DEPLOY.md)
 - Testing tiers, profiles, CI workflows, and Python harnesses: [Testing Guide (TESTING.md)](docs/TESTING.md)
 - Contributing, security, and release history: [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [CHANGELOG.md](CHANGELOG.md)
 

@@ -46,6 +46,37 @@ METER_SOURCES = (
     "worker/src/main/java/io/github/hyshmily/zeta/worker/metrics/WorkerDetectionMetrics.java",
     "worker/src/main/java/io/github/hyshmily/zeta/worker/config/WorkerAutoConfiguration.java",
 )
+METER_SCAN_DIRS = (
+    "common/src/main/java",
+    "worker/src/main/java",
+)
+HELM_CHART_DIR = REPO_ROOT / "deploy/helm/zeta-worker"
+OBSERVABILITY_ALERTS = "deploy/observability/prometheus-alerts.yaml"
+OBSERVABILITY_DASHBOARD = "deploy/observability/grafana-dashboard.json"
+PSS_REQUIRED_FRAGMENTS = (
+    "runAsNonRoot",
+    "readOnlyRootFilesystem",
+    "allowPrivilegeEscalation: false",
+    "RuntimeDefault",
+    "ALL",
+)
+METER_CONST_RE = re.compile(r'public\s+static\s+final\s+String\s+(METRIC_\w+)\s*=\s*"(zeta\.[a-z0-9.]+)"\s*;')
+METER_BUILDER_RE = re.compile(
+    r'\b(Gauge|FunctionCounter|Counter|Timer)\.builder\(\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+)\b)([\s\S]{0,400}?)\.register\('
+)
+METER_HELPER_RE = re.compile(
+    r'\b(gauge|gaugeDouble|counter)\(\s*registry\s*,\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,\s*"[^"]*"\s*,\s*"([^"]+)"'
+)
+REGISTER_COUNTER_RE = re.compile(
+    r'\bregisterCounter\(\s*\w+\s*,\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,[^;]*?,\s*"([^"]+)"\s*,\s*"[^"]*"\s*\)'
+)
+RULE_COUNTER_RE = re.compile(
+    r'\bruleCounter\(\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,\s*[^,]+,\s*[^,]+,\s*"([^"]+)"'
+)
+BASE_UNIT_RE = re.compile(r'\.baseUnit\(\s*"([^"]+)"\s*\)')
+PROM_METRIC_RE = re.compile(r"\bzeta_[a-z0-9_]+\b")
+QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+EXPR_RE = re.compile(r"^(\s*)(?:-\s+)?expr:\s*(.*)$")
 DOC_PAIR_FILES = (
     ("README.md", "README.zh.md"),
     ("docs/CONFIG.md", "docs/CONFIG.zh.md"),
@@ -275,6 +306,107 @@ def table_backtick_first_col(text: str) -> set[str]:
 @functools.cache
 def workflows() -> tuple[tuple[str, str], ...]:
     return tuple((path.name, path.read_text(encoding="utf-8")) for path in sorted(WORKFLOW_DIR.glob("*.yml")))
+
+
+def prometheus_metric_names(name: str, meter_type: str, base_unit: str | None) -> set[str]:
+    """Derive Prometheus exposition names matching Micrometer 1.15 PrometheusNamingConvention."""
+    base = name.replace(".", "_")
+    if meter_type == "Timer":
+        if not base.endswith("_seconds"):
+            base += "_seconds"
+        return {f"{base}_bucket", f"{base}_sum", f"{base}_count", f"{base}_max"}
+    if base_unit and not base.endswith(f"_{base_unit}"):
+        base += f"_{base_unit}"
+    if meter_type in ("Counter", "FunctionCounter"):
+        return {f"{base}_total"}
+    return {base}
+
+
+def registered_prometheus_metrics() -> set[str]:
+    """Scan main Java sources in common/ and worker/ for registered Micrometer meters."""
+    sources: list[str] = []
+    constants: dict[str, str] = {}
+    for rel_dir in METER_SCAN_DIRS:
+        for java_file in sorted((REPO_ROOT / rel_dir).rglob("*.java")):
+            text = java_file.read_text(encoding="utf-8")
+            sources.append(text)
+            for const_name, metric_name in METER_CONST_RE.findall(text):
+                constants[const_name] = metric_name
+
+    def resolve(literal: str, const_name: str) -> str | None:
+        return literal if literal else constants.get(const_name)
+
+    metrics: set[str] = set()
+    for text in sources:
+        for meter_type, literal, const_name, body in METER_BUILDER_RE.findall(text):
+            if name := resolve(literal, const_name):
+                unit_match = BASE_UNIT_RE.search(body)
+                metrics.update(prometheus_metric_names(name, meter_type, unit_match.group(1) if unit_match else None))
+        for helper, literal, const_name, unit in METER_HELPER_RE.findall(text):
+            if name := resolve(literal, const_name):
+                meter_type = "FunctionCounter" if helper == "counter" else "Gauge"
+                metrics.update(prometheus_metric_names(name, meter_type, unit))
+        for literal, const_name, unit in REGISTER_COUNTER_RE.findall(text):
+            if name := resolve(literal, const_name):
+                metrics.update(prometheus_metric_names(name, "FunctionCounter", unit))
+        for literal, const_name, unit in RULE_COUNTER_RE.findall(text):
+            if name := resolve(literal, const_name):
+                metrics.update(prometheus_metric_names(name, "FunctionCounter", unit))
+    return metrics
+
+
+def extract_alert_exprs(text: str) -> list[str]:
+    """Extract inline and block-scalar `expr:` payloads from a PrometheusRule YAML file."""
+    lines = text.splitlines()
+    exprs: list[str] = []
+    index = 0
+    while index < len(lines):
+        match = EXPR_RE.match(lines[index])
+        index += 1
+        if not match:
+            continue
+        value = match.group(2).strip()
+        if value not in BLOCK_SCALARS:
+            exprs.append(value)
+            continue
+        indent = len(match.group(1))
+        body: list[str] = []
+        while index < len(lines):
+            line = lines[index]
+            if line.strip() and len(line) - len(line.lstrip(" ")) <= indent:
+                break
+            body.append(line if line.strip() else "")
+            index += 1
+        exprs.append("\n".join(body))
+    return exprs
+
+
+def extract_dashboard_queries(dashboard: dict[str, object]) -> list[str]:
+    queries: list[str] = []
+
+    def walk_panels(panels: list[object]) -> None:
+        for panel in panels:
+            if not isinstance(panel, dict):
+                continue
+            for target in panel.get("targets", []):
+                if isinstance(target, dict) and isinstance(expr := target.get("expr"), str):
+                    queries.append(expr)
+            if isinstance(nested := panel.get("panels"), list):
+                walk_panels(nested)
+
+    if isinstance(panels := dashboard.get("panels"), list):
+        walk_panels(panels)
+    templating = dashboard.get("templating")
+    if isinstance(templating, dict) and isinstance(variables := templating.get("list"), list):
+        for var in variables:
+            if not isinstance(var, dict):
+                continue
+            query = var.get("query")
+            if isinstance(query, str):
+                queries.append(query)
+            elif isinstance(query, dict) and isinstance(inner := query.get("query"), str):
+                queries.append(inner)
+    return queries
 
 
 class RepoContractsTest(unittest.TestCase):
@@ -684,6 +816,45 @@ class RepoContractsTest(unittest.TestCase):
             if name not in zh_meters:
                 missing.append(f"{name} missing from docs/MONITOR.zh.md ({owners})")
         self.assertEqual(missing, [], "Undocumented Micrometer meters:\n" + "\n".join(missing))
+
+    def test_helm_chart_version_parity(self) -> None:
+        version = harness.pom_version(REPO_ROOT / "pom.xml")
+        chart = (HELM_CHART_DIR / "Chart.yaml").read_text(encoding="utf-8")
+        version_match = re.search(r"(?m)^version:\s*['\"]?([^'\"\s]+)['\"]?\s*$", chart)
+        app_version_match = re.search(r"(?m)^appVersion:\s*['\"]?([^'\"\s]+)['\"]?\s*$", chart)
+        self.assertIsNotNone(version_match, "Chart.yaml missing version")
+        self.assertIsNotNone(app_version_match, "Chart.yaml missing appVersion")
+        assert version_match is not None and app_version_match is not None
+        self.assertEqual(version_match.group(1), version, "Chart.yaml version drift")
+        self.assertEqual(app_version_match.group(1), version, "Chart.yaml appVersion drift")
+
+        for rel in ("values.yaml", "templates/statefulset.yaml"):
+            text = (HELM_CHART_DIR / rel).read_text(encoding="utf-8")
+            for fragment in PSS_REQUIRED_FRAGMENTS:
+                with self.subTest(file=rel, fragment=fragment):
+                    self.assertIn(fragment, text, f"{rel} missing PSS restricted fragment {fragment!r}")
+
+    def test_observability_metrics_match_registered_meters(self) -> None:
+        registered = registered_prometheus_metrics()
+        self.assertTrue(registered, "No Prometheus metrics derived from common/ and worker/ sources")
+
+        alert_exprs = extract_alert_exprs(read(OBSERVABILITY_ALERTS))
+        self.assertTrue(alert_exprs, f"No expr entries parsed from {OBSERVABILITY_ALERTS}")
+        dashboard = json.loads(read(OBSERVABILITY_DASHBOARD))
+        dashboard_queries = extract_dashboard_queries(dashboard)
+        self.assertTrue(dashboard_queries, f"No queries parsed from {OBSERVABILITY_DASHBOARD}")
+
+        referenced: list[tuple[str, str]] = []
+        for expr in alert_exprs:
+            for metric in PROM_METRIC_RE.findall(QUOTED_STR_RE.sub("", expr)):
+                referenced.append((OBSERVABILITY_ALERTS, metric))
+        for query in dashboard_queries:
+            for metric in PROM_METRIC_RE.findall(QUOTED_STR_RE.sub("", query)):
+                referenced.append((OBSERVABILITY_DASHBOARD, metric))
+
+        self.assertTrue(referenced, "No zeta_* metric identifiers extracted from observability pack")
+        unknown = sorted({f"{src}: {metric}" for src, metric in referenced if metric not in registered})
+        self.assertEqual(unknown, [], "Unknown Prometheus metrics in observability pack:\n" + "\n".join(unknown))
 
     def test_tracked_text_files_obey_gitattributes_lf(self) -> None:
         gitattributes = read(".gitattributes")

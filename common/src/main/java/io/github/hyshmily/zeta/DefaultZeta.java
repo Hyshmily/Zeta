@@ -51,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -112,6 +113,7 @@ public class DefaultZeta implements Zeta {
 
   /** Shared sub-plane views; all are stateless projections. */
   private final Zeta.Warm warmView;
+  private final Zeta.Async asyncView = new AsyncView();
   private final Zeta.Unsafe unsafeView = new UnsafeView();
   private final Zeta.Detector detectorView = new DetectorView();
 
@@ -145,6 +147,11 @@ public class DefaultZeta implements Zeta {
    *
    * @return the warming policy view
    */
+  @Override
+  public Zeta.Async async() {
+    return asyncView;
+  }
+
   @Override
   public Zeta.Warm warm() {
     return warmView;
@@ -661,6 +668,48 @@ public class DefaultZeta implements Zeta {
       );
     }
     return loader;
+  }
+
+  /** Non-blocking {@link CompletionStage} view over the cache engine. */
+  private final class AsyncView implements Zeta.Async {
+
+    @Override
+    public <V> CompletionStage<@Nullable V> get(
+      String cacheKey,
+      Supplier<? extends CompletionStage<@Nullable V>> asyncLoader,
+      @Nullable GetPolicy options
+    ) {
+      requireValidKey(cacheKey);
+      Objects.requireNonNull(asyncLoader, "asyncLoader must not be null");
+      return hotKeyCache.getAsync(cacheKey, asyncLoader, orDefault(options, GetPolicy.defaults()));
+    }
+
+    @Override
+    public <V> CompletionStage<Map<String, V>> getAll(
+      Collection<String> cacheKeys,
+      Function<Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, V>>> batchLoader,
+      @Nullable GetPolicy options
+    ) {
+      Objects.requireNonNull(cacheKeys, "cacheKeys must not be null");
+      Objects.requireNonNull(batchLoader, "batchLoader must not be null");
+      return hotKeyCache.getAllAsync(
+        distinctValidKeys(cacheKeys),
+        batchLoader,
+        orDefault(options, GetPolicy.defaults())
+      );
+    }
+
+    @Override
+    public <V> CompletionStage<@Nullable V> refresh(
+      String cacheKey,
+      Supplier<? extends CompletionStage<@Nullable V>> asyncLoader,
+      @Nullable RefreshPolicy policy
+    ) {
+      requireValidKey(cacheKey);
+      Objects.requireNonNull(asyncLoader, "asyncLoader must not be null");
+      RefreshPolicy opts = orDefault(policy, RefreshPolicy.defaults());
+      return hotKeyCache.refreshAsync(cacheKey, asyncLoader, opts, policies.resolve(cacheKey).ttl());
+    }
   }
 
   /**

@@ -686,7 +686,46 @@ reference cannot overwrite a concurrent write.
 
 Owner: `HeavyKeeper`, `HotKeyCache`.
 
+**Non-blocking facade (`Zeta.Async`) and reactive annotations (`@ZetaCached`).** Blocking
+`Zeta.get`/`refresh` calls tie up caller threads during origin I/O in async pipelines. `Zeta.async()`
+exposes `CompletionStage`-based `get`, `getAll`, and `refresh` overloads sharing `SingleFlight` and
+`HotKeyCache` read/write semantics. On the declarative plane, `@ZetaCached` supports `CompletionStage`,
+`CompletableFuture`, and optional Project Reactor `Mono` return types. `ReactiveBridge` isolates all
+`reactor.core.publisher.Mono` bytecode references behind a classpath presence check
+(`ClassUtils.isPresent`), so applications without `reactor-core` never load `Mono` or fail class
+verification. Failure prevented: `NoClassDefFoundError` in servlet apps lacking Reactor and blocked
+event-loop threads in reactive services. Owner: `Zeta.Async`, `DefaultZeta`, `ZetaCacheInterceptor`,
+`ReactiveBridge`.
+
+**Spring AOT reflection hints and deterministic public test clock.** Native-image compilation strips
+reflection metadata required by SpEL `#root`, `@ConfigurationProperties` binding, Actuator endpoints,
+wire frames, and reflective `@ZetaCached` background reloads. `ZetaRuntimeHints` (common, registered
+via `META-INF/spring/aot.factories`) and `WorkerRuntimeHints` (worker) register static reflection
+hints for configuration, snapshot, SpEL root, and endpoint types, while `ZetaAnnotationAotProcessor`
+(`BeanRegistrationAotProcessor`) scans user beans and registers `ExecutableMode.INVOKE` hints for
+methods annotated with `@ZetaCached`, `@ZetaPut`, `@ZetaPuts`, `@ZetaInvalidate`, or
+`@ZetaInvalidates`. For application tests outside `testing/testkit`, `ZetaTestClock` (public in
+`common`) provides a try-with-resources clock that freezes `TimeSource` and doubles as a Caffeine
+`Ticker` via `customizer()`. Failure prevented: runtime `MissingReflectionRegistrationError` on
+native images and flaky `Thread.sleep` TTL tests in downstream applications. Owner:
+`ZetaRuntimeHints`, `ZetaAnnotationAotProcessor`, `WorkerRuntimeHints`, `ZetaTestClock`.
+
 ## Executors
+
+**Auto-detected virtual threads with zero Zeta YAML knob.** Under JDK 24+ (JEP 491 unpinned
+monitors), blocking origin loads on platform thread pools cap concurrency at OS thread counts and
+waste stack memory. `VirtualThreads` bridges `Thread.ofVirtual()` via `MethodHandle` so Java 17
+bytecode stays free of JDK 21 compile dependencies. `ZetaAutoConfiguration` resolves virtual-thread
+mode with no Zeta YAML switch: explicit `spring.threads.virtual.enabled` wins when set; otherwise
+virtual threads activate automatically on JDK 24+ and platform threads (`ElasticThreadPool`) run on
+JDK 17–23. `BoundedVirtualExecutor` implements `ZetaExecutor` using one fresh virtual thread per
+accepted task (eliminating `ThreadLocal` carryover and isolating interrupts), with `max-pool-size`
+bounding concurrency and `queue-capacity` bounding waiting tasks; `core-pool-size` is ignored in
+virtual-thread mode. All hot-path locks in executor and cache coordination use `ReentrantLock` so
+earlier JDK 21–23 virtual-thread opt-ins avoid carrier-thread pinning. Failure prevented: carrier
+pinning under JDK 21–23 opt-in, `ThreadLocal` leaks across pooled virtual threads, and unbounded
+virtual-thread bursts exhausting downstream databases. Owner: `VirtualThreads`,
+`BoundedVirtualExecutor`, `ZetaExecutor`, `ZetaAutoConfiguration`.
 
 **Pool roles are not interchangeable.**
 

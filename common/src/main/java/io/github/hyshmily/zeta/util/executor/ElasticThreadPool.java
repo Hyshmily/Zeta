@@ -65,7 +65,7 @@ import org.jspecify.annotations.Nullable;
  * calling {@code getQueue().poll()} directly.
  */
 @Internal
-public class ElasticThreadPool extends ThreadPoolExecutor {
+public class ElasticThreadPool extends ThreadPoolExecutor implements ZetaExecutor {
 
   /** Drain budget of {@link #shutdownGracefully()}: a bounded window for queued I/O work. */
   private static final long SHUTDOWN_DRAIN_MILLIS = 3_000L;
@@ -375,6 +375,7 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
    *
    * <p>An interrupt during the await forces the stop and restores the caller's interrupt flag.
    */
+  @Override
   public void shutdownGracefully() {
     shutdown();
     try {
@@ -419,6 +420,7 @@ public class ElasticThreadPool extends ThreadPoolExecutor {
    *
    * @return the current number of in-flight submissions
    */
+  @Override
   public int getSubmittedTasksCount() {
     return submittedTasksCount.get();
   }

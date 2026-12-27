@@ -5,6 +5,9 @@ common/src/test/resources/**/*.hex
 # Python stdlib harnesses
 scripts/**
 
+# Helm Go-templated Kubernetes manifests
+deploy/helm/zeta-worker/templates/**
+
 # Build, coverage, and verification outputs
 target/**
 **/target/**

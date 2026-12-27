@@ -102,7 +102,7 @@ public class DetectionPipeline {
    */
   public void onReport(String key, long count, long nowSlice) {
     RuleResolver.View view = rules.current();
-    if (!view.hasShareRules()) {
+    if (!view.hasShareRules() && !view.hasSurgeRules()) {
       if (registry.isHot(key)) {
         // The count still feeds the cool-down window; the sum is re-read under the key lock when
         // the cooling check runs, so computing it here would only be discarded.
@@ -129,6 +129,7 @@ public class DetectionPipeline {
       // Count every report (including already-hot and single-hit keys) in the rule's traffic total.
       binding.recordTraffic(nowSlice, count);
     }
+    double baseline = binding.hasSurge() ? binding.recordSurge(key, nowSlice, count) : 0.0d;
     if (registry.isHot(key)) {
       detector.recordCountAtSlice(key, count, nowSlice);
       return;
@@ -139,7 +140,7 @@ public class DetectionPipeline {
       return;
     }
     long ruleTotal = binding.hasShare() ? Math.max(binding.trafficSum(nowSlice), sum) : 0L;
-    if (!binding.rule().eligible(sum, ruleTotal)) {
+    if (!binding.rule().eligible(sum, ruleTotal, baseline)) {
       return;
     }
     binding.recordMatch();

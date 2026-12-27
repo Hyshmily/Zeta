@@ -20,21 +20,26 @@ import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.RemovalListener;
 import com.github.benmanes.caffeine.cache.Scheduler;
 import com.github.benmanes.caffeine.cache.Ticker;
+import com.github.benmanes.caffeine.cache.Weigher;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.function.ToIntBiFunction;
+import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Restricted builder passed to {@link ZetaCacheCustomizer} so applications can attach orthogonal
- * Caffeine hooks without touching internal entry types, sizing, stats, or expiration.
+ * Caffeine hooks and optional weight-based sizing ({@link #maximumWeight}) without touching
+ * internal entry types, stats, or expiration.
  */
 public final class ZetaCacheBuilder {
 
   private final Caffeine<String, CacheEntry> delegate;
   private final TtlPolicy ttlPolicy;
+  private boolean weighted;
 
   @Internal
   public ZetaCacheBuilder(Caffeine<String, CacheEntry> delegate, TtlPolicy ttlPolicy) {
@@ -72,6 +77,45 @@ public final class ZetaCacheBuilder {
   public ZetaCacheBuilder ticker(Ticker ticker) {
     delegate.ticker(Objects.requireNonNull(ticker, "ticker"));
     return this;
+  }
+
+  /**
+   * Configures weight-based L1 eviction instead of entry-count sizing. May be called at most once;
+   * overrides {@code zeta.cache.max-size}.
+   *
+   * @param maximumWeight maximum total entry weight ({@code >= 1})
+   * @param weigher       non-negative weight function receiving {@code (key, value)}
+   * @return this builder
+   */
+  public ZetaCacheBuilder maximumWeight(long maximumWeight, ToIntBiFunction<String, Object> weigher) {
+    if (maximumWeight < 1L) {
+      throw new IllegalArgumentException("maximumWeight must be >= 1, got " + maximumWeight);
+    }
+    Objects.requireNonNull(weigher, "weigher");
+    if (weighted) {
+      throw new IllegalStateException("maximumWeight has already been configured");
+    }
+    Weigher<String, CacheEntry> adapted = (@NonNull String key, @NonNull CacheEntry entry) -> {
+      Object value = entry.value();
+      if (value == null) {
+        return 0;
+      }
+      int weight = weigher.applyAsInt(key, value);
+      if (weight < 0) {
+        throw new IllegalArgumentException("weigher returned negative weight " + weight + " for key '" + key + "'");
+      }
+      return weight;
+    };
+    delegate.maximumWeight(maximumWeight);
+    delegate.weigher(adapted);
+    weighted = true;
+    return this;
+  }
+
+  /** Returns whether a customizer configured weight-based sizing via {@link #maximumWeight}. */
+  @Internal
+  public boolean isWeighted() {
+    return weighted;
   }
 
   private RemovalListener<String, CacheEntry> adapt(RemovalListener<String, EntryView> listener) {

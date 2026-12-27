@@ -207,6 +207,7 @@ class WireCodecLimitTest {
     negative.writeLong(1L);
     negative.writeLong(-1L);
     negative.writeString("worker-1");
+    negative.writeByte(0);
     assertThat(WireCodec.decodeHeartbeat(new WireFrame(negative.takeBytes()))).isNull();
 
     WorkerHeartbeatMessage zeroEpoch = new WorkerHeartbeatMessage(1L, "worker-1", 0L, "order");

@@ -64,7 +64,7 @@ class FileWatcherTest {
       atomicWrite(file, "v1");
       assertNoCallbackWithin(calls, 0, 250L);
 
-      Files.writeString(file, "v2", StandardCharsets.UTF_8);
+      atomicWrite(file, "v2");
       Await.until(() -> calls.get() == 1, Duration.ofSeconds(5));
 
       atomicWrite(file, "v2");

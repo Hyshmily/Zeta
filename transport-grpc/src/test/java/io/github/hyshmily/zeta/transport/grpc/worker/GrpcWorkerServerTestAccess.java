@@ -18,6 +18,8 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.grpc.ServerBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
@@ -35,6 +37,22 @@ public final class GrpcWorkerServerTestAccess {
     @Nullable ExecutorService drainExecutor
   ) {
     return create(tuning, appName, () -> InProcessServerBuilder.forName(serverName), callExecutor, drainExecutor);
+  }
+
+  public static GrpcWorkerServer inProcess(
+    String serverName,
+    TransportTuning tuning,
+    Map<String, List<String>> tenantAuthTokens,
+    @Nullable ExecutorService callExecutor,
+    @Nullable ExecutorService drainExecutor
+  ) {
+    return new GrpcWorkerServer(
+      tuning,
+      tenantAuthTokens,
+      () -> InProcessServerBuilder.forName(serverName),
+      callExecutor,
+      drainExecutor
+    );
   }
 
   public static GrpcWorkerServer create(

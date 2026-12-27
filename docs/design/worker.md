@@ -18,6 +18,43 @@ Worker ingest pipeline, sliding-window hot-key detection, cool-down timer wheel,
 
 ## Worker pipeline
 
+**Unified `TenantRuntime` / `TenantRuntimes` with shared `CoolingWheels` (`RuleBinding.coolingTarget()`).**
+Single-tenant and multi-tenant Worker deployments share one construction path through
+`TenantRuntimes.create` and `TenantRuntime.create`: each tenant owns its detector, rules, hot
+registry, broadcaster, dispatcher, reloader, traffic window, report consumer, heartbeat producer,
+snapshot publisher, and `app=<tenant>`-tagged meters, while sharing the single `GrpcWorkerServer`,
+`WorkerIdentity`, `CoolingWheels`, and schedulers. Rather than storing a per-entry tenant or target
+reference on `HE`, each tenant attaches its `(HotKeyRegistry, DecisionDispatcher)` pair as a
+`CoolingTarget` on its `RuleBinding` (`RuleBinding.coolingTarget()`), so the shared wheel routes
+expired checks to the owning tenant with **0 bytes added to `HE`** (JOL 0.17 verified:
+`-XX:+UseCompressedOops` 64 B, 0/0 gaps; `-XX:-UseCompressedOops` 80 B, 0/0 gaps).
+When `zeta.worker.tenants` is non-empty, top-level `zeta.app-name` must stay `"default"` to prevent
+ambiguous tenant identity. Failure prevented: duplicated single- vs multi-tenant wiring drift,
+per-tenant wheel thread proliferation, and +4/+8 B per-hot-key heap bloat on `HE`. Owner:
+`TenantRuntime`, `TenantRuntimes`, `CoolingTarget`, `RuleBinding`, `CoolingWheels`.
+
+**Live window observability, `approachingHot`, and `WorkerRuntimeHints`.** Diagnosing near-miss
+rules during capacity planning previously required raising log verbosity or guessing thresholds.
+Each `TenantRuntime` tracks a tenant-wide `SliceTotalWindow` exposed as
+`zeta.worker.reports.window.total` and `detector.windowTotal`, while share-gated rules expose
+`zeta.worker.rule.window.total` and `rules[].windowTotal`. Worker `GET /actuator/zeta?candidates=<N>`
+(`N` in `[1, 200]`) scans live non-hot windows and returns `approachingHot` ranked by
+`windowSum / hotCount` with key redaction honoring `zeta.monitor.redact-keys`, and `rules[]` surfaces
+`surgeRatio`. `WorkerRuntimeHints` (registered in `META-INF/spring/aot.factories`) registers static
+reflection hints for `WorkerProperties` nested types and `ZetaWorkerEndpoint`. Failure prevented:
+blind threshold tuning, unredacted candidate key leaks, and missing reflection metadata under AOT.
+Owner: `TenantRuntime`, `WorkerDetectionMetrics`, `ZetaWorkerEndpoint`, `WorkerRuntimeHints`.
+
+**`WorkerGracefulShutdown` broadcasts draining heartbeats before stopping acceptors.** Calling
+`server.stopAccepting()` directly on `SIGTERM` left Apps routing fresh reports to a shutting-down
+pod until CoreDNS / EndpointSlices converged. `WorkerGracefulShutdown` (phase `Integer.MAX_VALUE`)
+publishes `ReadinessState.REFUSING_TRAFFIC`, invokes `TenantRuntimes.markDraining()` to immediately
+broadcast `draining=true` heartbeats across every tenant, and waits
+`zeta.worker.shutdown-drain-delay` before `WorkerScheduling` and `grpcServerLifecycle` stop. Failure
+prevented: lost reports and failed handshakes during Kubernetes rolling updates while keeping live
+leases valid through handover. Owner: `WorkerGracefulShutdown`, `TenantRuntimes`,
+`WorkerHeartbeatProducer`.
+
 **One detection path.** `ReportConsumer` validates and fences a report batch, then feeds every
 `(key, count)` to `DetectionPipeline`: the shared `SlidingWindowDetector` adds the count, the rule
 resolver is consulted only when the window sum reaches the promotion floor (or an exact rule's own
@@ -540,6 +577,46 @@ rotate tokens (dropping in-memory windows, bumping epochs, and severing App stre
 admission-gate threshold state after rule reloads, and leaked Micrometer meters for retired rule IDs.
 Owner: `WorkerConfigReloader`, `RuleResolver`, `WorkerDetectionMetrics`, `SlidingWindowDetector`,
 `ZetaWorkerEndpoint`.
+
+**Surge detection (`SurgeTracker`) with window-0 cold-start guard.** Static `hot-qps` promotes
+keys that sit steadily above a low threshold even when they never spiked. Optional
+`zeta.worker.defaults.surge-ratio` and `zeta.worker.rules[].surge-ratio` (finite `> 1.0`, paired with
+`hot-qps` as absolute floor) gate promotion on `windowSum >= baseline * surgeRatio`, backed by a
+bounded Caffeine cache of per-key EWMA baselines (`alpha = 0.25`, decayed across idle gaps up to
+`MAX_DECAY_STEPS = 64`). Rules without `surge-ratio` allocate no tracker.
+
+_Concrete bug caught by `scripts/run_accuracy_audit.py`:_ when an uninitialized window-0 slot
+returned baseline `0.0`, `windowSum >= 0.0 * surgeRatio` held immediately on every steady 80 QPS key
+above `hot-qps=50`, falsely promoting all 50 steady keys and permanently pinning them `HOT` because
+they never fell below `cool-qps=20` (`surge-spike` before fix: Precision `0.3169`, Recall `1.0000`,
+F1 `0.4813`, False-HOT `20/250 (8.0000%)`). Returning `Double.POSITIVE_INFINITY` until one baseline
+window completes closes the cold-start defect (`surge-spike` after fix: Precision `0.9730`, Recall
+`1.0000`, F1 `0.9863`, False-HOT `0/250 (0.0000%)`, `20/20` HOT/COOL decisions). Owner:
+`SurgeTracker`, `HotKeyRule`, `RuleBinding`, `RuleResolver`.
+
+### Measured Detection Accuracy (Rule 15 — 9-Scenario Offline Audit)
+
+Measured via `python3 scripts/run_accuracy_audit.py` (`io.github.hyshmily.zeta.benchmark.accuracy.DetectionAccuracyAudit`
+comparing the real `WaveCounter` → `WireCodec` → `ReportConsumer` → `DetectionPipeline` → `DecisionDispatcher`
+replay against `ExactWindowOracle`):
+
+- **Environment:** Windows 11, 16 CPU cores, `OpenJDK 26` (`26+35-2893`), G1GC, `8032 MiB` max heap,
+  seed `20260101`
+- **Geometry & Cadence:** `1000 ms` configured → `992 ms` effective window (`16 × 62 ms` slices),
+  tick `10 ms`, `reportInterval = 50 ms`, `oracleProbe = 100 ms`, fading `500 ms`,
+  `maxHotKeys = 10000`, `maxTrackedKeys = 50000`, `coolFor = 3s`
+
+| Scenario             | Dur (s) | Rule (`hot`/`cool`/`coolFor`) | Share | Surge | Precision | Recall |     F1 | TTD P50/P95/P99 (ms) | TTC P50/P95 (ms) | False-HOT (fp/denom) | Peak Windows | Est. Worker Heap |
+| -------------------- | ------: | ----------------------------- | ----: | ----: | --------: | -----: | -----: | -------------------: | ---------------: | -------------------: | -----------: | ---------------: |
+| `zipf-0.8`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9988 | 1.0000 | 0.9994 |      20/40/40 (n=13) |    N/A/N/A (n=0) |     0/9985 (0.0000%) |         9531 |         3.18 MiB |
+| `zipf-1.0`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    1.0000 | 0.9996 | 0.9998 |     20/40/310 (n=24) |    N/A/N/A (n=0) |     0/9976 (0.0000%) |         5109 |         1.76 MiB |
+| `zipf-1.2`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9908 | 1.0000 | 0.9954 |      20/40/40 (n=23) |    N/A/N/A (n=0) |     1/9975 (0.0100%) |         2218 |        858.2 KiB |
+| `zipf-1.4`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9982 | 0.9997 | 0.9989 |     30/40/160 (n=20) |    N/A/N/A (n=0) |     0/9826 (0.0000%) |         1022 |        465.4 KiB |
+| `flash-crowd`        |      30 | `1000/100/3s`                 |  0.00 |   0.0 |    0.9884 | 1.0000 | 0.9942 |      10/30/30 (n=20) |   500/500 (n=10) |      0/500 (0.0000%) |          520 |        300.5 KiB |
+| `cold-key-flood`     |      30 | `1000/100/3s`                 |  0.00 |   0.0 |    1.0000 | 1.0000 | 1.0000 |      40/40/40 (n=50) |    N/A/N/A (n=0) |  0/1500000 (0.0000%) |           50 |        149.1 KiB |
+| `bimodal-drift`      |      45 | `1000/100/3s`                 |  0.00 |   0.0 |    0.9733 | 1.0000 | 0.9865 |      40/40/40 (n=90) |   740/740 (n=60) |      0/200 (0.0000%) |          260 |        218.9 KiB |
+| `prefix-storm-share` |      30 | `storm:* 100/10/3s`           |  0.02 |   0.0 |    1.0000 | 1.0000 | 1.0000 |      40/40/40 (n=20) |    N/A/N/A (n=0) |    0/10000 (0.0000%) |        10020 |         3.34 MiB |
+| `surge-spike`        |      30 | `50/20/3s`                    |  0.00 |   5.0 |    0.9730 | 1.0000 | 0.9863 |      20/40/40 (n=20) |   320/900 (n=20) |      0/250 (0.0000%) |          270 |        218.5 KiB |
 
 **Rule metadata is not bit-packed, and `HE` is not pooled.** A rule set is an
 operator-authored constant (tens of entries), so packing priority, order, match type and strategy

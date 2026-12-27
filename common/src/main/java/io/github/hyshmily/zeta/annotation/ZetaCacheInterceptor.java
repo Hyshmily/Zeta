@@ -33,8 +33,11 @@ import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiPredicate;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
 import org.jspecify.annotations.NonNull;
@@ -343,6 +346,14 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     Class<?> targetClass,
     @Nullable Object[] args
   ) throws Throwable {
+    if (plan.returnKind() == CachePlan.ReturnKind.MONO) {
+      @Nullable
+      Object[] captured = plan.bindings().mayContainArray() ? ParameterBindings.snapshot(args) : args;
+      return ReactiveBridge.deferMono(() -> readAsyncStage(invocation, plan, target, targetClass, captured, true));
+    }
+    if (plan.returnKind() == CachePlan.ReturnKind.COMPLETION_STAGE) {
+      return readAsyncStage(invocation, plan, target, targetClass, args, false);
+    }
     ZetaEvaluationContext pre = plan.condition().needsGuardContext()
       ? resolver.createContext(plan, target, targetClass, args)
       : null;
@@ -369,6 +380,73 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
     } finally {
       loader.release();
     }
+  }
+
+  private CompletionStage<@Nullable Object> readAsyncStage(
+    MethodInvocation invocation,
+    CachePlan.Read plan,
+    @Nullable Object target,
+    Class<?> targetClass,
+    @Nullable Object[] args,
+    boolean mono
+  ) {
+    ZetaEvaluationContext pre;
+    String key;
+    try {
+      pre = plan.condition().needsGuardContext() ? resolver.createContext(plan, target, targetClass, args) : null;
+      if (!plan.condition().evalAdmission(args, pre)) {
+        return toStage(invocation.proceed(), mono);
+      }
+      if (pre == null) {
+        pre = preContext(plan, target, targetClass, args);
+      }
+      key = plan.key().resolve(args, pre);
+    } catch (Throwable failure) {
+      return failedStage(failure);
+    }
+    Object hit = cache.getIfFresh(key, plan.policy().report());
+    if (hit != null) {
+      return CompletableFuture.completedFuture(hit);
+    }
+    @Nullable
+    Object[] view = plan.snapshotBeforeGet() ? ParameterBindings.snapshot(args) : args;
+    AsyncReadLoader loader = new AsyncReadLoader(
+      view,
+      plan,
+      targetClass,
+      target,
+      invocation,
+      view == args ? pre : null,
+      mono
+    );
+    CompletionStage<@Nullable Object> stage;
+    try {
+      BiPredicate<String, @Nullable Object> admission = plan.unless().absent() ? null : loader::isCacheable;
+      stage = cache.getAsync(key, loader::loadStage, loader::reloadStage, plan.policy(), plan.fillTtl(), admission);
+    } catch (Throwable failure) {
+      loader.release();
+      return failedStage(failure);
+    }
+    return stage.whenComplete((value, error) -> loader.release());
+  }
+
+  private static CompletionStage<@Nullable Object> toStage(@Nullable Object returned, boolean mono) {
+    if (returned == null) {
+      return CompletableFuture.completedFuture(null);
+    }
+    return mono ? ReactiveBridge.toCompletionStage(returned) : castStage(returned);
+  }
+
+  private static CompletionStage<@Nullable Object> failedStage(Throwable failure) {
+    if (failure instanceof Error err) {
+      throw err;
+    }
+    return CompletableFuture.failedFuture(failure);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static CompletionStage<@Nullable Object> castStage(Object returned) {
+    return (CompletionStage<@Nullable Object>) returned;
   }
 
   /**
@@ -1096,6 +1174,121 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
       // The retained snapshot is the refresh's only record of the caller's arguments: a body that
       // sorts or overwrites an array in place must receive a copy, or the next refresh loads from
       // the mutated values.
+      @Nullable
+      Object[] callArgs = plan.bindings().mayContainArray() ? ParameterBindings.snapshot(args) : args;
+      PlanResolver.InvocableMethod method = this.invocable;
+      if (method == null) {
+        method = resolver.targetMethod(plan.specific(), target);
+        this.invocable = method;
+      }
+      return invokeBypassingCache(callArgs, target, plan, method);
+    }
+  }
+
+  /**
+   * Async counterpart of {@link ReadLoader} for {@code CompletionStage}, {@code CompletableFuture},
+   * and Reactor {@code Mono} read methods.
+   */
+  private final class AsyncReadLoader {
+
+    private final boolean mono;
+    private final CachePlan.Read plan;
+    private final Class<?> targetClass;
+    private final @Nullable Object target;
+    private @Nullable Object[] args;
+    private @Nullable MethodInvocation chain;
+    private @Nullable ZetaEvaluationContext foregroundContext;
+    private volatile @Nullable Thread invocationThread;
+    private volatile PlanResolver.@Nullable InvocableMethod invocable;
+
+    private AsyncReadLoader(
+      @Nullable Object[] args,
+      CachePlan.Read plan,
+      Class<?> targetClass,
+      @Nullable Object target,
+      @Nullable MethodInvocation chain,
+      @Nullable ZetaEvaluationContext foregroundContext,
+      boolean mono
+    ) {
+      this.args = args;
+      this.plan = plan;
+      this.targetClass = targetClass;
+      this.target = target;
+      this.chain = chain;
+      this.foregroundContext = foregroundContext;
+      this.invocationThread = Thread.currentThread();
+      this.mono = mono;
+    }
+
+    CompletionStage<@Nullable Object> loadStage() {
+      MethodInvocation invocation = claimChain();
+      if (invocation != null && plan.snapshotOnMiss()) {
+        @Nullable
+        Object[] snapshot = ParameterBindings.snapshot(args);
+        if (snapshot != args) {
+          args = snapshot;
+          foregroundContext = null;
+        }
+      }
+      try {
+        Object returned = invocation != null ? invocation.proceed() : invokeTarget();
+        return toStage(returned, mono);
+      } catch (Throwable failure) {
+        return failedStage(failure);
+      }
+    }
+
+    CompletionStage<@Nullable Object> reloadStage() {
+      try {
+        return toStage(invokeTarget(), mono);
+      } catch (Throwable failure) {
+        return failedStage(failure);
+      }
+    }
+
+    boolean isCacheable(String key, @Nullable Object value) {
+      if (value == null) {
+        return false;
+      }
+      CompiledExpression unless = plan.unless();
+      if (unless.absent()) {
+        return true;
+      }
+      ZetaEvaluationContext context = unless.needsGuardContext() ? evaluationContext().bindResult(value) : null;
+      return !unless.evalVeto(args, context);
+    }
+
+    void release() {
+      invocationThread = null;
+      chain = null;
+      foregroundContext = null;
+    }
+
+    private ZetaEvaluationContext evaluationContext() {
+      if (Thread.currentThread() == invocationThread) {
+        ZetaEvaluationContext current = foregroundContext;
+        if (current == null) {
+          current = resolver.createContext(plan, target, targetClass, args);
+          foregroundContext = current;
+        }
+        return current;
+      }
+      return resolver.createContext(plan, target, targetClass, args);
+    }
+
+    private @Nullable MethodInvocation claimChain() {
+      if (Thread.currentThread() != invocationThread) {
+        return null;
+      }
+      MethodInvocation invocation = chain;
+      chain = null;
+      return invocation;
+    }
+
+    private @Nullable Object invokeTarget() throws Throwable {
+      if (target == null) {
+        throw new IllegalStateException("cannot refresh " + plan.specific() + ": the invocation has no target object");
+      }
       @Nullable
       Object[] callArgs = plan.bindings().mayContainArray() ? ParameterBindings.snapshot(args) : args;
       PlanResolver.InvocableMethod method = this.invocable;

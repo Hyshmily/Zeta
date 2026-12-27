@@ -29,7 +29,7 @@ Day-1 deployment and Day-2 operations guide for the standalone Zeta Worker (`ghc
 - **Identity & Epoch persistence**:
   - `zeta.worker.node-id` resolves in order: explicit property → `INSTANCE_ID` → non-ephemeral `HOSTNAME` → random `worker-<uuid8>`.
   - Mount a persistent volume at `/var/lib/zeta` so `epoch` stays strictly monotonic across NTP clock steps and sub-millisecond restarts.
-  - Set `ZETA_APP_NAME` (or `zeta.app-name`) to match every App instance exactly; leaving `"default"` logs a startup warning.
+  - Set `ZETA_APP_NAME` (or `zeta.app-name`) to match every App instance exactly; leaving `"default"` logs a startup warning. For multi-tenant deployments serving multiple Apps on one gRPC port, keep top-level `zeta.app-name: default` and configure `zeta.worker.tenants.<appName>` blocks (see [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)).
 
 ---
 
@@ -87,7 +87,7 @@ zeta:
 - `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`
 - Dedicated `emptyDir` mounted at `/tmp`, ConfigMap mounted read-only at `/etc/zeta`, PVC mounted at `/var/lib/zeta`
 - `persistentVolumeClaimRetentionPolicy: { whenDeleted: Retain, whenScaled: Retain }`
-- `terminationGracePeriodSeconds: 45`, `lifecycle.preStop` `sleep 5`, `readinessProbe.periodSeconds: 5`, and `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"` so `WorkerGracefulShutdown` flips readiness to `REFUSING_TRAFFIC` and lets CoreDNS / EndpointSlices drop the pod before gRPC drains
+- `terminationGracePeriodSeconds: 45`, `lifecycle.preStop` `sleep 5`, `readinessProbe.periodSeconds: 5`, and `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"` so `WorkerGracefulShutdown` flips readiness to `REFUSING_TRAFFIC`, broadcasts an immediate draining heartbeat flag (`draining=true`) so App hash rings shift new reports off the terminating Worker while existing `HeatLease`s remain valid, and lets CoreDNS / EndpointSlices drop the pod before gRPC drains
 - `startupProbe`, `livenessProbe`, and `readinessProbe` with `timeoutSeconds: 3`
 - Headless Service exposes both `stream` (`9090`) and `management` (`8080`) with Prometheus scrape annotations
 - `NetworkPolicy` admits port `9090` from same-namespace pods (`podSelector: {}`) and port `8080` from the `monitoring` namespace
@@ -109,7 +109,14 @@ zeta:
     - dns://zeta-worker
 ```
 
-For cross-namespace access, use `dns://zeta-worker.orders.svc.cluster.local?port=stream` and widen the `NetworkPolicy` `ingress.from` selector accordingly. Apps using a custom service registry (for example EndpointSlice watches, Nacos, or Consul) can register a `@Bean WorkerDiscovery` implementing `resolve()`, `isDynamic()`, and optional push `subscribe(Runnable)`; registering the bean automatically activates cluster mode without setting `zeta.workers` (unless `zeta.cluster.enabled=false`).
+For cross-namespace access, use `dns://zeta-worker.orders.svc.cluster.local?port=stream` and widen the `NetworkPolicy` `ingress.from` selector accordingly. Apps running on Spring Cloud (with optional `org.springframework.cloud:spring-cloud-commons` and a `DiscoveryClient` bean) can point `zeta.workers` at `discovery://<serviceId>[?port-meta=zeta.grpc.port&default-port=9090]` and register Worker instances with `zeta.grpc.port: "9090"` metadata (pushes react to `HeartbeatEvent` / `InstanceRegisteredEvent`). Apps using another registry (for example EndpointSlice watches, Nacos, or Consul) can register a `@Bean WorkerDiscovery` implementing `resolve()`, `isDynamic()`, and optional push `subscribe(Runnable)`; registering the bean automatically activates cluster mode without setting `zeta.workers` (unless `zeta.cluster.enabled=false`).
+
+A Helm chart matching these PSS `restricted` defaults lives at `deploy/helm/zeta-worker/` (supporting `tenants`, `rules`, `auth.existingSecret`, `tls`, `pdb`, `networkPolicy`, and optional Prometheus Operator `serviceMonitor`), alongside ready-to-import Prometheus alert rules and Grafana dashboards under `deploy/observability/` (`prometheus-alerts.yaml`, `grafana-dashboard.json`):
+
+```bash
+helm install zeta-worker deploy/helm/zeta-worker -n orders --set appName=order-service
+kubectl -n monitoring apply -f deploy/observability/prometheus-alerts.yaml
+```
 
 ---
 

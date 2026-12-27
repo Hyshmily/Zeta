@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import lombok.Builder;
 import org.jspecify.annotations.Nullable;
 import org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException;
@@ -118,6 +119,16 @@ public class ZetaEndpoint {
       local.put("cacheHits", stats.hitCount());
       local.put("cacheMisses", stats.missCount());
       local.put("cacheHitRate", stats.hitRate());
+      caffeineCache
+        .policy()
+        .eviction()
+        .ifPresent(eviction -> {
+          OptionalLong weightedSize = eviction.weightedSize();
+          if (weightedSize.isPresent()) {
+            local.put("weightedSize", weightedSize.getAsLong());
+            local.put("maximumWeight", eviction.getMaximum());
+          }
+        });
     }
     if (hotKeyDetector != null) {
       local.put("topKSize", hotKeyDetector.estimatedSize());

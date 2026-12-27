@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.autoconfigure.ZetaAutoConfiguration;
 import io.github.hyshmily.zeta.autoconfigure.ZetaClusterAutoConfiguration;
@@ -46,16 +47,22 @@ import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.MetadataUtils;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.cloud.client.DefaultServiceInstance;
+import org.springframework.cloud.client.discovery.DiscoveryClient;
+import org.springframework.cloud.client.discovery.event.HeartbeatEvent;
+import org.springframework.cloud.client.discovery.event.InstanceRegisteredEvent;
 
 /** Zero-socket and in-process tests for {@link ZetaGrpcTransportAutoConfiguration}. */
 @ZetaIntegrationTest
@@ -306,6 +313,55 @@ class ZetaGrpcTransportAutoConfigurationTest {
         channel.awaitTermination(2, TimeUnit.SECONDS);
       }
     }
+  }
+
+  @Test
+  void discoveryUriWithoutDiscoveryClientBeanFailsFast() {
+    runner
+      .withPropertyValues(
+        "zeta.app-name=order",
+        "zeta.cluster.instance-id=app-1",
+        "zeta.cluster.enabled=true",
+        "zeta.workers[0]=discovery://zeta-worker"
+      )
+      .run(context -> {
+        assertThat(context).hasFailed();
+        assertThat(context.getStartupFailure()).hasMessageContaining("DiscoveryClient");
+      });
+  }
+
+  @Test
+  void discoveryUriWiresDiscoveryClientAndBridgesSpringCloudEvents() {
+    DiscoveryClient client = mock(DiscoveryClient.class);
+    when(client.getInstances("zeta-worker")).thenReturn(
+      List.of(
+        new DefaultServiceInstance("i1", "zeta-worker", "10.0.0.1", 8080, false, Map.of("zeta.grpc.port", "9191"))
+      )
+    );
+    GrpcAppLinks stubLinks = mock(GrpcAppLinks.class);
+
+    runner
+      .withBean(DiscoveryClient.class, () -> client)
+      .withBean(GrpcAppLinks.class, () -> stubLinks)
+      .withPropertyValues(
+        "zeta.app-name=order",
+        "zeta.cluster.instance-id=app-1",
+        "zeta.cluster.enabled=true",
+        "zeta.workers[0]=discovery://zeta-worker"
+      )
+      .run(context -> {
+        assertThat(context).hasNotFailed();
+        WorkerDiscovery discovery = context.getBean(WorkerDiscovery.class);
+        assertThat(discovery.isDynamic()).isTrue();
+        assertThat(discovery.resolve()).containsExactly(new WorkerEndpoint("10.0.0.1", 9191));
+
+        AtomicInteger notifications = new AtomicInteger();
+        try (AutoCloseable sub = discovery.subscribe(notifications::incrementAndGet)) {
+          context.publishEvent(new HeartbeatEvent(client, 1L));
+          context.publishEvent(new InstanceRegisteredEvent<>(client, Map.of()));
+          assertThat(notifications.get()).isEqualTo(2);
+        }
+      });
   }
 
   private static TransportTuning tuning() {

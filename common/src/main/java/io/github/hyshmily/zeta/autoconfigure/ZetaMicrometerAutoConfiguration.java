@@ -92,6 +92,16 @@ public class ZetaMicrometerAutoConfiguration {
           "miss"
         );
         gauge(registry, "zeta.cache.size", "Estimated L1 cache entries", "entries", cache, Cache::estimatedSize);
+        cache
+          .policy()
+          .eviction()
+          .ifPresent(eviction -> {
+            if (eviction.isWeighted()) {
+              gauge(registry, "zeta.cache.weight", "Current L1 cache total weight", "weight", eviction, e ->
+                e.weightedSize().orElse(0L)
+              );
+            }
+          });
         counter(registry, "zeta.cache.evictions", "L1 cache evictions", "evictions", cache, c ->
           c.stats().evictionCount()
         );

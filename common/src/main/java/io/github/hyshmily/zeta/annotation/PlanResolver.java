@@ -30,6 +30,8 @@ import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.stream.BaseStream;
@@ -1443,8 +1445,8 @@ public final class PlanResolver {
     /**
      * Rejects {@code void}/{@code Void} methods and asynchronous/streaming return types
      * ({@code CompletableFuture}, any {@code Future}, a {@code Stream}/primitive stream, or a
-     * reactive {@code org.reactivestreams.Publisher} such as {@code Mono}/{@code Flux}) for cache
-     * verbs that must produce a value, and returns whether the resolved return type is
+     * reactive {@code org.reactivestreams.Publisher} such as {@code Mono}/{@code Flux}) for
+     * synchronous write verbs ({@code @ZetaPut}), and returns whether the resolved return type is
      * {@link Optional}.
      */
     private boolean requireValueReturn(String annotation) {
@@ -1509,11 +1511,40 @@ public final class PlanResolver {
       return false;
     }
 
+    private CachePlan.ReturnKind resolveReadReturnKind() {
+      Class<?> returnType = resolvedReturnType(beanClass, specific);
+      if (returnType == void.class || returnType == Void.class) {
+        throw new IllegalStateException(
+          ZETA_CACHED + " needs a value to cache, but " + specific + " returns " + returnType
+        );
+      }
+      if (returnType == CompletionStage.class || returnType == CompletableFuture.class) {
+        return CachePlan.ReturnKind.COMPLETION_STAGE;
+      }
+      if (ReactiveBridge.isMono(returnType)) {
+        return CachePlan.ReturnKind.MONO;
+      }
+      if (returnType == Optional.class) {
+        return CachePlan.ReturnKind.OPTIONAL;
+      }
+      if (isAsynchronousOrStreaming(returnType)) {
+        throw new IllegalStateException(
+          ZETA_CACHED +
+            " on " +
+            specific +
+            " returns " +
+            returnType.getName() +
+            ", which is asynchronous or streaming; only synchronous values, Optional, CompletionStage, CompletableFuture, or Reactor Mono are supported"
+        );
+      }
+      return CachePlan.ReturnKind.PLAIN;
+    }
+
     /**
      * Resolves a {@link ZetaCached} annotation into a {@link CachePlan.Read}.
      */
     private CachePlan.Read readPlan(ZetaCached read, List<WarmSpec> collectedWarm) {
-      boolean optional = requireValueReturn(ZETA_CACHED);
+      CachePlan.ReturnKind returnKind = resolveReadReturnKind();
 
       WarmTrigger prewarmTrigger = read.prewarm();
       WarmTrigger keepWarmTrigger = read.keepWarm();
@@ -1547,7 +1578,7 @@ public final class PlanResolver {
         TtlDeclaration.ofDeclared(hardTtlMs, softTtlMs),
         read.stalePolicy(),
         read.report(),
-        optional
+        returnKind
       );
       if (pattern == null && (prewarmTrigger != WarmTrigger.INHERIT || keepWarmTrigger != WarmTrigger.INHERIT)) {
         pattern = deriveWarmPattern(plan.key());
@@ -1606,6 +1637,9 @@ public final class PlanResolver {
       @Nullable HeatTrigger keepWarm
     ) {
       KeyPattern parsed;
+      if (plan.isAsync()) {
+        throw warmError(pattern, " does not support asynchronous return types (CompletionStage/Mono)");
+      }
       try {
         parsed = KeyPattern.parse(pattern);
       } catch (IllegalArgumentException invalid) {

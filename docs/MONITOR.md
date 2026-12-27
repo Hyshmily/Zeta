@@ -37,17 +37,18 @@ management:
 ### Worker Dual Probes
 
 - **`/actuator/health/liveness`**: Process liveness only (`livenessState,ping`). Avoids restarting Workers over transient network blips (restarts discard in-memory windows and bump the epoch).
-- **`/actuator/health/readiness`**: Reflects context readiness. The gRPC port binds during refresh and fails startup if unavailable; during shutdown, `WorkerGracefulShutdown` flips readiness to `REFUSING_TRAFFIC` for `zeta.worker.shutdown-drain-delay` before gRPC drains.
+- **`/actuator/health/readiness`**: Reflects context readiness. The gRPC port binds during refresh and fails startup if unavailable; during shutdown, `WorkerGracefulShutdown` flips readiness to `REFUSING_TRAFFIC`, broadcasts draining heartbeats, and waits `zeta.worker.shutdown-drain-delay` before gRPC drains.
 
 ### Endpoint Overview
 
-| Endpoint Path          | Method | Process | Purpose                                                                                                            | Related Config                                                  |
-| ---------------------- | ------ | ------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| `/actuator/zeta`       | `GET`  | App     | Local cache hit stats, Top-K ranking, reporter queue, cluster health, hash ring, and sync info                     | [CONFIG §8](CONFIG.md#8-decision-listener-sync-and-diagnostics) |
-| `/actuator/zeta?key=…` | `GET`  | App     | Key routing / ring lookup and local diagnostic view (returns HTTP `400` on blank `key`)                            | [CONFIG §8](CONFIG.md#8-decision-listener-sync-and-diagnostics) |
-| `/actuator/zeta`       | `GET`  | Worker  | Worker identity, sessions, detection window, `rulesHash`, reload count/file, seats, and per-rule stats             | [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)         |
-| `/actuator/zeta?key=…` | `GET`  | Worker  | Per-key sliding-window state (`Long.MAX_VALUE` serialized as `null`; HTTP `400` on blank `key`)                    | [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)         |
-| `/actuator/zeta`       | `POST` | Worker  | Synchronous rule/auth-token reload from the configured rules file (token-verified when `auth-tokens` is non-empty) | [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)         |
+| Endpoint Path                 | Method | Process | Purpose                                                                                                                                                            | Related Config                                                  |
+| ----------------------------- | ------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| `/actuator/zeta`              | `GET`  | App     | Local cache hit stats, Top-K ranking, reporter queue, cluster health, hash ring, and sync info                                                                     | [CONFIG §8](CONFIG.md#8-decision-listener-sync-and-diagnostics) |
+| `/actuator/zeta?key=…`        | `GET`  | App     | Key routing / ring lookup and local diagnostic view (returns HTTP `400` on blank `key`)                                                                            | [CONFIG §8](CONFIG.md#8-decision-listener-sync-and-diagnostics) |
+| `/actuator/zeta`              | `GET`  | Worker  | Worker identity, sessions, detection window, `rulesHash`, reload count/file, seats, `windowTotal`, and per-rule stats (or `tenants` envelope in multi-tenant mode) | [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)         |
+| `/actuator/zeta?app=…&key=…`  | `GET`  | Worker  | Per-key sliding-window state (`app` selects tenant in multi-tenant mode; `Long.MAX_VALUE` serialized as `null`; HTTP `400` on blank `key`)                         | [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)         |
+| `/actuator/zeta?candidates=N` | `GET`  | Worker  | Optional `approachingHot` preview (`N` in `[1, 200]`; redacted keys when `zeta.monitor.redact-keys=true`; requires `?app=` in multi-tenant mode)                   | [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)         |
+| `/actuator/zeta`              | `POST` | Worker  | Synchronous rule/auth-token reload from the configured rules file (optional `app` in multi-tenant mode; token-verified when `auth-tokens` is non-empty)            | [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)         |
 
 ---
 
@@ -104,13 +105,13 @@ curl -s "$APP/actuator/zeta?key=users:42" | jq
 
 </details>
 
-| Field Group | Key Fields                                                                                                                                                                 | Notes                                                                                                                                                                                                                        |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity    | `appName`, `instanceId`, `nodeId`                                                                                                                                          | Tenant name, process instance id, and 10-bit stamp node id (`jvmId` is omitted).                                                                                                                                             |
-| `local`     | `cacheSize`, `cacheHits`, `cacheMisses`, `cacheHitRate`, `topKSize`, `topKCount`, `topKeys`, `policyRules`, `keepWarmArmed`, `circuitBreakerOpenShards`                    | `topKeys` caps at 100 entries (`{key, count}`). `topKCount` is decay-adjusted (not monotonic). `cacheHitRate` is Caffeine's `stats().hitRate()`.                                                                             |
-| `report`    | `enabled`, `queueDepth`, `dropped`, `publishFailed`, `pendingKeys`                                                                                                         | `queueDepth`, `dropped`, and `publishFailed` appear once the reporter dispatcher starts; `pendingKeys` comes from `AccessCounter`.                                                                                           |
-| `cluster`   | `health`, `aliveWorkers`, `msSinceLastAnyHeartbeat`, `ringNodes`, `leases`, `coolDispatchRejections`, `foreignAppDrops`                                                    | Renamed from `worker`. `msSinceLastAnyHeartbeat` is `-1` before the first heartbeat; `foreignAppDrops` sums sync and decision planes.                                                                                        |
-| `?key=`     | `key`, `resident`, `fresh`, `stale`, `remainingHardMs`, `remainingSoftMs`, `dataVersion`, `localHot`, `clusterHot`, `clusterLease`, `keepWarmArmed`, `policy`, `ringOwner` | `clusterLease` is `{nodeId, epoch, version}` or `null`; `policy` is `{matchedPattern, prewarm, keepWarm, hasLoader}` or `null`. Keys echo redacted when `zeta.monitor.redact-keys=true`, and blank `key` returns HTTP `400`. |
+| Field Group | Key Fields                                                                                                                                                                               | Notes                                                                                                                                                                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Identity    | `appName`, `instanceId`, `nodeId`                                                                                                                                                        | Tenant name, process instance id, and 10-bit stamp node id (`jvmId` is omitted).                                                                                                                                                                         |
+| `local`     | `cacheSize`, `cacheHits`, `cacheMisses`, `cacheHitRate`, `weightedSize`, `maximumWeight`, `topKSize`, `topKCount`, `topKeys`, `policyRules`, `keepWarmArmed`, `circuitBreakerOpenShards` | `weightedSize` and `maximumWeight` appear only when a `ZetaCacheCustomizer` configures `maximumWeight`. `topKeys` caps at 100 entries (`{key, count}`). `topKCount` is decay-adjusted (not monotonic). `cacheHitRate` is Caffeine's `stats().hitRate()`. |
+| `report`    | `enabled`, `queueDepth`, `dropped`, `publishFailed`, `pendingKeys`                                                                                                                       | `queueDepth`, `dropped`, and `publishFailed` appear once the reporter dispatcher starts; `pendingKeys` comes from `AccessCounter`.                                                                                                                       |
+| `cluster`   | `health`, `aliveWorkers`, `msSinceLastAnyHeartbeat`, `ringNodes`, `leases`, `coolDispatchRejections`, `foreignAppDrops`                                                                  | Renamed from `worker`. `msSinceLastAnyHeartbeat` is `-1` before the first heartbeat; `foreignAppDrops` sums sync and decision planes.                                                                                                                    |
+| `?key=`     | `key`, `resident`, `fresh`, `stale`, `remainingHardMs`, `remainingSoftMs`, `dataVersion`, `localHot`, `clusterHot`, `clusterLease`, `keepWarmArmed`, `policy`, `ringOwner`               | `clusterLease` is `{nodeId, epoch, version}` or `null`; `policy` is `{matchedPattern, prewarm, keepWarm, hasLoader}` or `null`. Keys echo redacted when `zeta.monitor.redact-keys=true`, and blank `key` returns HTTP `400`.                             |
 
 ---
 
@@ -121,13 +122,17 @@ Expose `zeta` on the Worker's management endpoint allowlist (`management.endpoin
 ```bash
 WORKER=http://worker:8080
 
-# Worker summary (includes identity, sessions, detection, hot, detector, cooling, rules)
+# Worker summary (includes identity, sessions, detection, hot, detector, cooling, rules;
+# returns {identity, tenants: {<app>: ...}} in multi-tenant mode when ?app= is omitted)
 curl -s "$WORKER/actuator/zeta" | jq
 
-# Per-key sliding-window inspection (blank ?key= returns HTTP 400)
+# Select one tenant and preview top 20 approaching-hot non-hot keys (1..200; keys honor redact-keys)
+curl -s "$WORKER/actuator/zeta?app=orders&candidates=20" | jq
+
+# Per-key sliding-window inspection (blank ?key= returns HTTP 400; add &app=<tenant> in multi-tenant mode)
 curl -s "$WORKER/actuator/zeta?key=users:42" | jq
 
-# Trigger a synchronous reload from the rules file (omit token only when zeta.transport.auth-tokens is empty)
+# Trigger a synchronous reload from the rules file (omit token only when auth-tokens is empty; add app in multi-tenant mode)
 curl -s -X POST -H "Content-Type: application/json" \
   -d '{"token":"<active-auth-token>"}' "$WORKER/actuator/zeta" | jq
 ```
@@ -162,6 +167,7 @@ curl -s -X POST -H "Content-Type: application/json" \
     "activeWindows": 4321,
     "rejectedNewKeys": 7,
     "capacityEvictions": 3,
+    "windowTotal": 184220,
   },
   "cooling": {
     "scheduled": 900,
@@ -171,6 +177,8 @@ curl -s -X POST -H "Content-Type: application/json" \
       "id": "users-prefix",
       "effectiveHotQps": 2000,
       "hotShare": null,
+      "surgeRatio": null,
+      "windowTotal": null,
       "matches": 12034,
       "promotions": 10,
       "aborts": 2,
@@ -182,18 +190,19 @@ curl -s -X POST -H "Content-Type: application/json" \
 
 </details>
 
-| Field                     | Meaning                                                                                                                                                                                                           |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `identity`                | Worker tenant (`appName`), `nodeId`, and current monotonic `epoch`.                                                                                                                                               |
-| `sessions`                | Active downstream App sessions, cumulative opened sessions, and dropped frames.                                                                                                                                   |
-| `detection.rulesHash`     | Rule-set fingerprint; compare across all Worker replicas after rule reloads or ConfigMap rollouts.                                                                                                                |
-| `detection.rulesReloads`  | Cumulative count of rule-set reloads whose hash changed since startup.                                                                                                                                            |
-| `detection.rulesFile`     | Resolved path of the watched YAML rules file, or `null` when none is configured.                                                                                                                                  |
-| `hot.active` / `rejected` | Active `HOT` seats and capacity rejections (`zeta.worker.max-hot-keys`).                                                                                                                                          |
-| `detector.*`              | Active sliding windows, cap rejections, and capacity evictions (`zeta.worker.max-tracked-keys`).                                                                                                                  |
-| `rules[]`                 | Per-rule `effectiveHotQps`, optional `hotShare` (`null` for static-only rules), `matches`, `promotions`, `aborts`, and `cools`.                                                                                   |
-| `?key=`                   | Per-key window sum, hot state, active rule, and timing fields (`Long.MAX_VALUE` serializes as `null`). Keys echo redacted when `zeta.monitor.redact-keys=true`.                                                   |
-| `POST /actuator/zeta`     | Runs `RuleReloader.reload()` and returns `{reloaded, rulesHash, rulesCount, reloads}`. Verifies `token` constant-time against active `auth-tokens`; returns HTTP `400` if unconfigured, unauthorized, or invalid. |
+| Field                     | Meaning                                                                                                                                                                                                                                   |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `identity`                | Worker `nodeId`, current monotonic `epoch`, and `appName` (in multi-tenant summary envelopes without `?app=`, top-level `identity` omits `appName` and nests each tenant summary under `tenants.<app>`).                                  |
+| `sessions`                | Active downstream App sessions, cumulative opened sessions, and dropped frames.                                                                                                                                                           |
+| `detection.rulesHash`     | Rule-set fingerprint; compare across all Worker replicas after rule reloads or ConfigMap rollouts.                                                                                                                                        |
+| `detection.rulesReloads`  | Cumulative count of rule-set reloads whose hash changed since startup.                                                                                                                                                                    |
+| `detection.rulesFile`     | Resolved path of the watched YAML rules file, or `null` when none is configured.                                                                                                                                                          |
+| `hot.active` / `rejected` | Active `HOT` seats and capacity rejections (`zeta.worker.max-hot-keys`).                                                                                                                                                                  |
+| `detector.*`              | Active sliding windows, cap rejections, capacity evictions (`zeta.worker.max-tracked-keys`), and tenant-level active-window access total (`windowTotal`).                                                                                 |
+| `rules[]`                 | Per-rule `effectiveHotQps`, optional `hotShare`, optional `surgeRatio`, `windowTotal` (populated only for share-gated rules), `matches`, `promotions`, `aborts`, and `cools`.                                                             |
+| `?candidates=<N>`         | Optional preview (`1..200`, HTTP `400` out of range) returning `approachingHot`: non-hot keys ranked by `windowSum / hotCount` (`{key, rule, windowSum, hotCount, ratio}`), redacted when `zeta.monitor.redact-keys=true`.                |
+| `?key=`                   | Per-key window sum, hot state, active rule, and timing fields (`Long.MAX_VALUE` serializes as `null`). Keys echo redacted when `zeta.monitor.redact-keys=true`. Requires `?app=<tenant>` in multi-tenant mode.                            |
+| `POST /actuator/zeta`     | Runs `RuleReloader.reload()` and returns `{appName, reloaded, rulesHash, rulesCount, reloads}`. Verifies `token` constant-time against active `auth-tokens`; returns HTTP `400` if unconfigured, unauthorized, missing `app`, or invalid. |
 
 ---
 
@@ -203,53 +212,58 @@ Every meter carries a description and base unit, omits any `.total` suffix (Prom
 
 ### 4.1 App Metrics
 
-| Metric Name                           | Type            | Tags                        | Base Unit | Description                                                                    |
-| ------------------------------------- | --------------- | --------------------------- | --------- | ------------------------------------------------------------------------------ |
-| `zeta.cache.requests`                 | FunctionCounter | `result=hit\|miss`          | requests  | L1 cache lookup count partitioned by hit or miss.                              |
-| `zeta.cache.size`                     | Gauge           | —                           | entries   | Estimated entry count in the L1 Caffeine table.                                |
-| `zeta.cache.evictions`                | FunctionCounter | —                           | evictions | L1 evictions triggered by size or expiry (excludes explicit invalidations).    |
-| `zeta.topk.size`                      | Gauge           | —                           | keys      | Current local HeavyKeeper Top-K entry count.                                   |
-| `zeta.topk.count`                     | Gauge           | —                           | requests  | Decay-adjusted local tracked access count (may decrease over time).            |
-| `zeta.heat.leases`                    | Gauge           | —                           | leases    | Active cluster `HOT` leases held in `HeatDirectory`.                           |
-| `zeta.warm.keepwarm.armed`            | Gauge           | —                           | tasks     | Currently armed `KeepWarm` renewal cycles.                                     |
-| `zeta.circuitbreaker.open.shards`     | Gauge           | —                           | shards    | Pattern-sharded circuit breakers currently in `OPEN` state.                    |
-| `zeta.load.timeouts`                  | FunctionCounter | —                           | timeouts  | Foreground leader origin loads that exceeded `zeta.load.timeout`.              |
-| `zeta.refresh.permits.available`      | Gauge           | —                           | permits   | Available permits in the background reload concurrency limiter.                |
-| `zeta.cluster.healthy`                | Gauge           | —                           | state     | `1` when alive Workers meet `zeta.cluster.min-alive-workers`, else `0`.        |
-| `zeta.cluster.workers.alive`          | Gauge           | —                           | workers   | Number of Workers currently considered alive in `HealthView`.                  |
-| `zeta.decision.cool.rejected`         | FunctionCounter | —                           | decisions | `COOL` decisions refused by the ordered dispatcher and revoked inline.         |
-| `zeta.decision.epoch.regress.skipped` | FunctionCounter | —                           | decisions | Decisions skipped because the same Worker `nodeId` sent a lower epoch.         |
-| `zeta.sync.refresh.dropped`           | FunctionCounter | —                           | messages  | Outbound `REFRESH` sync hints dropped under buffer or executor pressure.       |
-| `zeta.isolation.foreign.dropped`      | FunctionCounter | `plane=sync\|decision`      | messages  | Inbound messages dropped due to `appName` mismatch.                            |
-| `zeta.reporter.queue.depth`           | Gauge           | —                           | batches   | Queued report batches waiting to be sent (`Double.NaN` before start).          |
-| `zeta.reporter.dropped`               | FunctionCounter | —                           | batches   | Report batches dropped before dispatch (saturation, shutdown, or health gate). |
-| `zeta.reporter.publish.failed`        | FunctionCounter | —                           | batches   | Report batches where `ReportSink.publish(...)` returned `false`.               |
-| `zeta.reporter.pending.keys`          | Gauge           | —                           | keys      | Distinct keys buffered in the access counter awaiting the next flush.          |
-| `zeta.reporter.queue.expired`         | FunctionCounter | `reason=dead_worker\|stale` | batches   | Queued report batches expired because the target Worker died or aged out.      |
+| Metric Name                           | Type            | Tags                        | Base Unit | Description                                                                                            |
+| ------------------------------------- | --------------- | --------------------------- | --------- | ------------------------------------------------------------------------------------------------------ |
+| `zeta.cache.requests`                 | FunctionCounter | `result=hit\|miss`          | requests  | L1 cache lookup count partitioned by hit or miss.                                                      |
+| `zeta.cache.size`                     | Gauge           | —                           | entries   | Estimated entry count in the L1 Caffeine table.                                                        |
+| `zeta.cache.weight`                   | Gauge           | —                           | weight    | Current total weight of L1 entries (Prometheus: `zeta_cache_weight`; bound only when weighted sizing). |
+| `zeta.cache.evictions`                | FunctionCounter | —                           | evictions | L1 evictions triggered by size, weight, or expiry (excludes explicit invalidations).                   |
+| `zeta.topk.size`                      | Gauge           | —                           | keys      | Current local HeavyKeeper Top-K entry count.                                                           |
+| `zeta.topk.count`                     | Gauge           | —                           | requests  | Decay-adjusted local tracked access count (may decrease over time).                                    |
+| `zeta.heat.leases`                    | Gauge           | —                           | leases    | Active cluster `HOT` leases held in `HeatDirectory`.                                                   |
+| `zeta.warm.keepwarm.armed`            | Gauge           | —                           | tasks     | Currently armed `KeepWarm` renewal cycles.                                                             |
+| `zeta.circuitbreaker.open.shards`     | Gauge           | —                           | shards    | Pattern-sharded circuit breakers currently in `OPEN` state.                                            |
+| `zeta.load.timeouts`                  | FunctionCounter | —                           | timeouts  | Foreground leader origin loads that exceeded `zeta.load.timeout`.                                      |
+| `zeta.refresh.permits.available`      | Gauge           | —                           | permits   | Available permits in the background reload concurrency limiter.                                        |
+| `zeta.cluster.healthy`                | Gauge           | —                           | state     | `1` when alive Workers meet `zeta.cluster.min-alive-workers`, else `0`.                                |
+| `zeta.cluster.workers.alive`          | Gauge           | —                           | workers   | Number of Workers currently considered alive in `HealthView`.                                          |
+| `zeta.decision.cool.rejected`         | FunctionCounter | —                           | decisions | `COOL` decisions refused by the ordered dispatcher and revoked inline.                                 |
+| `zeta.decision.epoch.regress.skipped` | FunctionCounter | —                           | decisions | Decisions skipped because the same Worker `nodeId` sent a lower epoch.                                 |
+| `zeta.sync.refresh.dropped`           | FunctionCounter | —                           | messages  | Outbound `REFRESH` sync hints dropped under buffer or executor pressure.                               |
+| `zeta.isolation.foreign.dropped`      | FunctionCounter | `plane=sync\|decision`      | messages  | Inbound messages dropped due to `appName` mismatch.                                                    |
+| `zeta.reporter.queue.depth`           | Gauge           | —                           | batches   | Queued report batches waiting to be sent (`Double.NaN` before start).                                  |
+| `zeta.reporter.dropped`               | FunctionCounter | —                           | batches   | Report batches dropped before dispatch (saturation, shutdown, or health gate).                         |
+| `zeta.reporter.publish.failed`        | FunctionCounter | —                           | batches   | Report batches where `ReportSink.publish(...)` returned `false`.                                       |
+| `zeta.reporter.pending.keys`          | Gauge           | —                           | keys      | Distinct keys buffered in the access counter awaiting the next flush.                                  |
+| `zeta.reporter.queue.expired`         | FunctionCounter | `reason=dead_worker\|stale` | batches   | Queued report batches expired because the target Worker died or aged out.                              |
 
 ### 4.2 Worker Metrics
 
-| Metric Name                              | Type            | Tags                                                                                | Base Unit  | Description                                                                            |
-| ---------------------------------------- | --------------- | ----------------------------------------------------------------------------------- | ---------- | -------------------------------------------------------------------------------------- |
-| `zeta.worker.decisions`                  | FunctionCounter | `kind=hot\|cool`, `outcome=sent\|undelivered\|dropped\|elided\|superseded\|expired` | decisions  | Outbound Worker decision outcomes across delivery, elision, superseding, and expiry.   |
-| `zeta.worker.broadcast.queue.depth`      | Gauge           | `kind=hot\|cool`                                                                    | decisions  | Current outbound `HOT` / `COOL` broadcast queue depth.                                 |
-| `zeta.worker.reports.dropped`            | FunctionCounter | `reason=epoch\|disabled`                                                            | reports    | Inbound report batches/entries dropped due to epoch mismatch or disabled detection.    |
-| `zeta.worker.window.tracked.keys`        | Gauge           | —                                                                                   | keys       | Distinct keys currently tracked in the sliding-window table.                           |
-| `zeta.worker.window.evictions`           | FunctionCounter | `reason=stale\|capacity`                                                            | keys       | Sliding-window entries reclaimed by idle sweeps or `max-tracked-keys` capacity relief. |
-| `zeta.worker.window.capacity.rejections` | FunctionCounter | —                                                                                   | admissions | New-key admissions rejected because `max-tracked-keys` was reached.                    |
-| `zeta.worker.hot.active`                 | Gauge           | —                                                                                   | keys       | Keys currently holding active `HOT` seats.                                             |
-| `zeta.worker.hot.capacity`               | Gauge           | —                                                                                   | seats      | Configured `HOT` seat capacity (`zeta.worker.max-hot-keys`).                           |
-| `zeta.worker.hot.capacity.rejected`      | FunctionCounter | —                                                                                   | promotions | Promotions refused because `zeta.worker.max-hot-keys` was reached.                     |
-| `zeta.worker.hot.aborted`                | FunctionCounter | —                                                                                   | promotions | Promotions whose `HOT` decision never reached delivery; seat returned.                 |
-| `zeta.worker.cooling.scheduled`          | Gauge           | —                                                                                   | checks     | Cool-down checks currently linked in the timer wheels.                                 |
-| `zeta.worker.cooling.lateness`           | Timer           | —                                                                                   | —          | How late due wheel-fired cool-down checks were processed (recorded in milliseconds).   |
-| `zeta.worker.cooling.recheck`            | FunctionCounter | —                                                                                   | checks     | `LOW_QPS` re-checks whose window stayed at or above the cool band.                     |
-| `zeta.worker.cooling.reason`             | FunctionCounter | `reason=low_qps\|expire`                                                            | cools      | Completed cool-downs partitioned by trigger (`low_qps` dwell or fixed `expire`).       |
-| `zeta.worker.rule.matched`               | FunctionCounter | `rule=<id>`                                                                         | reports    | Reports clearing the rule's promotion threshold.                                       |
-| `zeta.worker.rule.promoted`              | FunctionCounter | `rule=<id>`                                                                         | promotions | Cumulative `HOT` promotions bound to the rule.                                         |
-| `zeta.worker.rule.cooled`                | FunctionCounter | `rule=<id>`                                                                         | cools      | Cumulative completed cool-downs bound to the rule.                                     |
-| `zeta.worker.rule.aborts`                | FunctionCounter | `rule=<id>`                                                                         | aborts     | Promotions aborted and seats returned because no App received the `HOT` decision.      |
-| `zeta.worker.report.eval`                | Timer           | —                                                                                   | —          | Per-report-batch evaluation latency excluding transport queue wait (nanoseconds).      |
-| `zeta.worker.sessions.active`            | Gauge           | —                                                                                   | sessions   | Active downstream App gRPC sessions connected to this Worker.                          |
-| `zeta.worker.sessions.opened`            | FunctionCounter | —                                                                                   | sessions   | Total downstream App sessions opened since Worker startup.                             |
-| `zeta.worker.sessions.dropped`           | FunctionCounter | —                                                                                   | frames     | Frames dropped because a session's outbound control or sync queue was full or closed.  |
+All Worker Micrometer meters carry the `app=<tenant>` tag in both single-tenant and multi-tenant modes. Ready-to-import Prometheus alert rules and Grafana dashboards live under `deploy/observability/prometheus-alerts.yaml` and `deploy/observability/grafana-dashboard.json`. The dashboard's p95 cooling-lateness panel queries `zeta_worker_cooling_lateness_seconds_bucket`, which requires `management.metrics.distribution.percentiles-histogram.zeta.worker.cooling.lateness=true` on Workers.
+
+| Metric Name                              | Type            | Tags                                                                                                | Base Unit  | Description                                                                                                                 |
+| ---------------------------------------- | --------------- | --------------------------------------------------------------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.worker.decisions`                  | FunctionCounter | `app=<tenant>`, `kind=hot\|cool`, `outcome=sent\|undelivered\|dropped\|elided\|superseded\|expired` | decisions  | Outbound Worker decision outcomes across delivery, elision, superseding, and expiry.                                        |
+| `zeta.worker.broadcast.queue.depth`      | Gauge           | `app=<tenant>`, `kind=hot\|cool`                                                                    | decisions  | Current outbound `HOT` / `COOL` broadcast queue depth.                                                                      |
+| `zeta.worker.reports.dropped`            | FunctionCounter | `app=<tenant>`, `reason=epoch\|disabled`                                                            | reports    | Inbound report batches/entries dropped due to epoch mismatch or disabled detection.                                         |
+| `zeta.worker.reports.window.total`       | Gauge           | `app=<tenant>`                                                                                      | reports    | Total valid reported accesses for the tenant in the active window (Prometheus: `zeta_worker_reports_window_total_reports`). |
+| `zeta.worker.window.tracked.keys`        | Gauge           | `app=<tenant>`                                                                                      | keys       | Distinct keys currently tracked in the sliding-window table.                                                                |
+| `zeta.worker.window.evictions`           | FunctionCounter | `app=<tenant>`, `reason=stale\|capacity`                                                            | keys       | Sliding-window entries reclaimed by idle sweeps or `max-tracked-keys` capacity relief.                                      |
+| `zeta.worker.window.capacity.rejections` | FunctionCounter | `app=<tenant>`                                                                                      | admissions | New-key admissions rejected because `max-tracked-keys` was reached.                                                         |
+| `zeta.worker.hot.active`                 | Gauge           | `app=<tenant>`                                                                                      | keys       | Keys currently holding active `HOT` seats.                                                                                  |
+| `zeta.worker.hot.capacity`               | Gauge           | `app=<tenant>`                                                                                      | seats      | Configured `HOT` seat capacity (`zeta.worker.max-hot-keys`).                                                                |
+| `zeta.worker.hot.capacity.rejected`      | FunctionCounter | `app=<tenant>`                                                                                      | promotions | Promotions refused because `zeta.worker.max-hot-keys` was reached.                                                          |
+| `zeta.worker.hot.aborted`                | FunctionCounter | `app=<tenant>`                                                                                      | promotions | Promotions whose `HOT` decision never reached delivery; seat returned.                                                      |
+| `zeta.worker.cooling.scheduled`          | Gauge           | `app=<tenant>`                                                                                      | checks     | Cool-down checks currently linked in the timer wheels.                                                                      |
+| `zeta.worker.cooling.lateness`           | Timer           | `app=<tenant>`                                                                                      | —          | How late due wheel-fired cool-down checks were processed (recorded in milliseconds).                                        |
+| `zeta.worker.cooling.recheck`            | FunctionCounter | `app=<tenant>`                                                                                      | checks     | `LOW_QPS` re-checks whose window stayed at or above the cool band.                                                          |
+| `zeta.worker.cooling.reason`             | FunctionCounter | `app=<tenant>`, `reason=low_qps\|expire`                                                            | cools      | Completed cool-downs partitioned by trigger (`low_qps` dwell or fixed `expire`).                                            |
+| `zeta.worker.rule.matched`               | FunctionCounter | `app=<tenant>`, `rule=<id>`                                                                         | reports    | Reports clearing the rule's promotion threshold.                                                                            |
+| `zeta.worker.rule.promoted`              | FunctionCounter | `app=<tenant>`, `rule=<id>`                                                                         | promotions | Cumulative `HOT` promotions bound to the rule.                                                                              |
+| `zeta.worker.rule.cooled`                | FunctionCounter | `app=<tenant>`, `rule=<id>`                                                                         | cools      | Cumulative completed cool-downs bound to the rule.                                                                          |
+| `zeta.worker.rule.aborts`                | FunctionCounter | `app=<tenant>`, `rule=<id>`                                                                         | aborts     | Promotions aborted and seats returned because no App received the `HOT` decision.                                           |
+| `zeta.worker.rule.window.total`          | Gauge           | `app=<tenant>`, `rule=<id>`                                                                         | reports    | Share-gated rule traffic total in the active window (Prometheus: `zeta_worker_rule_window_total_reports`).                  |
+| `zeta.worker.report.eval`                | Timer           | `app=<tenant>`                                                                                      | —          | Per-report-batch evaluation latency excluding transport queue wait (nanoseconds).                                           |
+| `zeta.worker.sessions.active`            | Gauge           | `app=<tenant>`                                                                                      | sessions   | Active downstream App gRPC sessions connected to this Worker.                                                               |
+| `zeta.worker.sessions.opened`            | FunctionCounter | `app=<tenant>`                                                                                      | sessions   | Total downstream App sessions opened since Worker startup.                                                                  |
+| `zeta.worker.sessions.dropped`           | FunctionCounter | `app=<tenant>`                                                                                      | frames     | Frames dropped because a session's outbound control or sync queue was full or closed.                                       |

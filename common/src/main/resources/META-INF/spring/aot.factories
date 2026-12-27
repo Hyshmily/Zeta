@@ -1,0 +1,5 @@
+org.springframework.aot.hint.RuntimeHintsRegistrar=\
+io.github.hyshmily.zeta.autoconfigure.ZetaRuntimeHints
+
+org.springframework.beans.factory.aot.BeanRegistrationAotProcessor=\
+io.github.hyshmily.zeta.annotation.ZetaAnnotationAotProcessor

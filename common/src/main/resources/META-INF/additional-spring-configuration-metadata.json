@@ -9,7 +9,7 @@
     {
       "name": "zeta.workers",
       "type": "java.util.List<java.lang.String>",
-      "description": "Static Worker endpoints (for example \"worker-1:9090\", \"[::1]:9090\") or a single DNS URI (for example \"dns://zeta-worker\" or \"dns://zeta-worker.orders.svc.cluster.local?port=stream\").",
+      "description": "Static Worker endpoints (for example \"worker-1:9090\", \"[::1]:9090\"), a single DNS URI (for example \"dns://zeta-worker\" or \"dns://zeta-worker.orders.svc.cluster.local?port=stream\"), or a single Spring Cloud discovery URI (for example \"discovery://zeta-worker?port-meta=zeta.grpc.port\", requiring optional spring-cloud-commons and a DiscoveryClient bean).",
       "defaultValue": []
     },
     {
@@ -185,19 +185,19 @@
     {
       "name": "zeta.executors.core-pool-size",
       "type": "java.lang.Integer",
-      "description": "Core pool size for zetaRefreshExecutor and zetaLoadExecutor.",
+      "description": "Core platform-thread pool size for zetaRefreshExecutor and zetaLoadExecutor. Ignored when virtual threads are auto-enabled (JDK 24+ or spring.threads.virtual.enabled=true).",
       "defaultValue": 8
     },
     {
       "name": "zeta.executors.max-pool-size",
       "type": "java.lang.Integer",
-      "description": "Maximum pool size for zetaRefreshExecutor and zetaLoadExecutor; must be >= core-pool-size.",
+      "description": "Maximum pool size (or concurrency ceiling when virtual threads are auto-enabled on JDK 24+ or via spring.threads.virtual.enabled=true) for zetaRefreshExecutor and zetaLoadExecutor; must be >= core-pool-size.",
       "defaultValue": 32
     },
     {
       "name": "zeta.executors.queue-capacity",
       "type": "java.lang.Integer",
-      "description": "Queue capacity for zetaRefreshExecutor, zetaLoadExecutor, and zetaPeerRefreshExecutor.",
+      "description": "Bounded queued-task capacity for zetaRefreshExecutor, zetaLoadExecutor, and zetaPeerRefreshExecutor (applies to both platform-thread and auto-detected virtual-thread executors).",
       "defaultValue": 2000
     },
     {

@@ -206,6 +206,11 @@ public final class E2EWorker implements AutoCloseable {
     server.stopAccepting();
   }
 
+  /** Marks this Worker as draining and broadcasts an immediate draining heartbeat. */
+  public void markDraining() {
+    heartbeatProducer.markDraining();
+  }
+
   /** Runs the full two-phase Worker shutdown sequence and releases the meter registry. */
   public void shutdownTwoPhase() {
     close();

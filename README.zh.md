@@ -51,7 +51,7 @@
 ## 核心特性
 
 - **零外部中间件依赖**
-  不依赖 `Redis`、`ZooKeeper` 或 `MQ`。App 与 Worker 通过 gRPC（HTTP/2）直连，原生支持静态列表与 Kubernetes Headless Service（SRV 记录）DNS 服务发现。
+  不依赖 `Redis`、`ZooKeeper` 或 `MQ`。App 与 Worker 通过 gRPC（HTTP/2）直连，原生支持静态列表、Kubernetes Headless Service（SRV 记录）DNS 服务发现与可选 Spring Cloud `discovery://` 协议。
 - **零预注册的全链路热点治理**
   无需提前声明热点 Key。流量进入后自动完成全集群热点识别、租约下发与冷却回收；新扩容或重连的 App 实例通过建连快照自动对齐当前热态。
 - **防击穿、熔断降级与后台主动刷新（Keep-Warm）**
@@ -245,7 +245,7 @@ docker run -d --name zeta-worker -p 9090:9090 \
 
 **方式 C · Kubernetes StatefulSet**
 
-`worker/kubernetes.yaml` 与命名空间无关并遵循 PSS `restricted`，可部署至任意命名空间：
+`worker/kubernetes.yaml`（及 Helm Chart `deploy/helm/zeta-worker/`）与命名空间无关并遵循 PSS `restricted`，可部署至任意命名空间：
 
 ```bash
 kubectl -n orders apply -f worker/kubernetes.yaml
@@ -268,13 +268,13 @@ java -jar worker/target/zeta-worker-2.0.0-exec.jar --spring.config.additional-lo
 
 注入 `Zeta` Bean（Spring Bean 名称为 `zeta`）即可调用完整编程式接口：
 
-| 方法分组                  | 核心方法                                                                                                                   | 说明                                                                              |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| 读取                      | `get`、`getAll`、`getIfPresent`、`getAllPresent`、`peek`、`peekAll`                                                        | `Class<V>` 重载在类型不匹配时抛 `ClassCastException`；批量读前置全量校验 Key。    |
-| 写入与失效                | `put`、`putAll`、`refresh`、`refreshAll`、`invalidate`、`invalidateAll`、`invalidatePrefix`、`clearAll`                    | `PutPolicy.of(Ttl)` / `hardTtl(Duration)` / `permanent([soft])`；`put` 默认同步。 |
-| 检测（`zeta.detector()`） | `tag`、`tagAll`（含 `TagMode` 重载）、`isLocalHot`、`isClusterHot`、`localTopKeys`、`isClusterHealthy`、`aliveWorkers`     | 读路径绝不阻塞等待集群 I/O。                                                      |
-| 预热（`zeta.warm()`）     | `prewarm`、`prewarmAll`、`renew`、`renewAll`、`resolve`、`resolvePattern`、`defaultPolicy`、`isEnabled`、`isKeepWarmArmed` | `KeyPolicyView.matchedPattern()` 返回命中的模式。                                 |
-| Unsafe（`zeta.unsafe()`） | `entries()`、`cleanUp()`、`forgetDedup(String...)`                                                                         | 诊断/维护逃生口（已移除 `raw()`）。                                               |
+| 方法分组                  | 核心方法                                                                                                                   | 说明                                                                                          |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| 读取                      | `get`、`getAll`、`getIfPresent`、`getAllPresent`、`peek`、`peekAll`、`async()`                                             | `Class<V>` 重载在类型不匹配时抛 `ClassCastException`；`async()` 提供 `CompletionStage` 操作。 |
+| 写入与失效                | `put`、`putAll`、`refresh`、`refreshAll`、`invalidate`、`invalidateAll`、`invalidatePrefix`、`clearAll`                    | `PutPolicy.of(Ttl)` / `hardTtl(Duration)` / `permanent([soft])`；`put` 默认同步。             |
+| 检测（`zeta.detector()`） | `tag`、`tagAll`（含 `TagMode` 重载）、`isLocalHot`、`isClusterHot`、`localTopKeys`、`isClusterHealthy`、`aliveWorkers`     | 读路径绝不阻塞等待集群 I/O。                                                                  |
+| 预热（`zeta.warm()`）     | `prewarm`、`prewarmAll`、`renew`、`renewAll`、`resolve`、`resolvePattern`、`defaultPolicy`、`isEnabled`、`isKeepWarmArmed` | `KeyPolicyView.matchedPattern()` 返回命中的模式。                                             |
+| Unsafe（`zeta.unsafe()`） | `entries()`、`cleanUp()`、`forgetDedup(String...)`                                                                         | 诊断/维护逃生口（已移除 `raw()`）。                                                           |
 
 **`CacheLoader` 与 `BatchCacheLoader` SPI**
 
@@ -760,7 +760,7 @@ Zeta 在 App 与 Worker 上统一提供 **Actuator 诊断端点**（`/actuator/z
 
 - 完整配置项、默认值、校验规则与调优建议：[配置参考（CONFIG.zh.md）](docs/CONFIG.zh.md)
 - 端点请求示例、返回字段详解与全量指标说明：[监控指南（MONITOR.zh.md）](docs/MONITOR.zh.md)
-- Docker、Compose、Kubernetes、`auth-tokens`/TLS 轮换与冒烟校验：[部署指南（DEPLOY.zh.md）](docs/DEPLOY.zh.md)
+- Docker、Compose、Kubernetes/Helm、监控套件、`auth-tokens`/TLS 轮换与冒烟校验：[部署指南（DEPLOY.zh.md）](docs/DEPLOY.zh.md)
 - 测试分层、验证 Profile、CI 流程与 Python 工具：[测试指南（TESTING.md）](docs/TESTING.md)
 - 参与贡献、安全政策与变更记录：[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [CHANGELOG.md](CHANGELOG.md)
 

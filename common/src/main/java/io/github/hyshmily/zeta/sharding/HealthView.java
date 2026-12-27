@@ -58,6 +58,14 @@ public interface HealthView {
   Set<String> getAliveWorkerIds();
 
   /**
+   * Get the IDs of Workers eligible to receive new routed traffic (alive and not draining).
+   * Implementations without draining support treat every alive Worker as routable.
+   */
+  default Set<String> getRoutableWorkerIds() {
+    return getAliveWorkerIds();
+  }
+
+  /**
    * Returns the number of Workers currently considered alive without materializing a set when the
    * implementation can count its records directly.
    */
@@ -78,6 +86,16 @@ public interface HealthView {
    */
   default boolean matchesAliveWorkers(Set<String> expected) {
     return getAliveWorkerIds().equals(expected);
+  }
+
+  /**
+   * Whether the routable set (alive and not draining) equals {@code expected}.
+   *
+   * @param expected the Worker-ID set to compare the routable set against; never {@code null}
+   * @return {@code true} if the routable set equals {@code expected}
+   */
+  default boolean matchesRoutableWorkers(Set<String> expected) {
+    return matchesAliveWorkers(expected);
   }
 
   /** Get the IDs of all known Workers. */
@@ -106,6 +124,28 @@ public interface HealthView {
    */
   default boolean isAlive(String workerId, long now) {
     return isAlive(workerId);
+  }
+
+  /**
+   * Whether the given Worker is eligible for new routed traffic as of {@code now} (alive and not
+   * draining).
+   *
+   * @param workerId the Worker node ID
+   * @param now      the monotonic instant to judge against
+   * @return {@code true} if the Worker is routable as of {@code now}
+   */
+  default boolean isRoutable(String workerId, long now) {
+    return isAlive(workerId, now);
+  }
+
+  /**
+   * Whether the given Worker has reported itself as draining in its current incarnation.
+   *
+   * @param workerId the Worker node ID
+   * @return {@code true} if the Worker is known and draining
+   */
+  default boolean isDraining(String workerId) {
+    return false;
   }
 
   /**

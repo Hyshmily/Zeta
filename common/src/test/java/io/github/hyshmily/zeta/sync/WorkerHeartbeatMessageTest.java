@@ -37,6 +37,10 @@ class WorkerHeartbeatMessageTest {
     assertThat(hb.workerId()).isEqualTo("w-1");
     assertThat(hb.epoch()).isEqualTo(2L);
     assertThat(hb.appName()).isNull();
+    assertThat(hb.draining()).isFalse();
+
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(4L, "w-2", 5L, "order", true);
+    assertThat(draining.draining()).isTrue();
   }
 
   /** A padded id is one Worker on the wire, whichever end trimmed it. */

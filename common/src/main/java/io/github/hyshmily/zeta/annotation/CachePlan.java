@@ -47,6 +47,14 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
  * {@code evalAdmission}, so one implementation per carrier keeps those call sites monomorphic.
  */
 sealed interface CachePlan {
+  /** Return-type family resolved once at plan construction. */
+  enum ReturnKind {
+    PLAIN,
+    OPTIONAL,
+    COMPLETION_STAGE,
+    MONO,
+  }
+
   /** The group's most-specific method: the reflective refresh target and {@code #root.methodName}. */
   Method specific();
 
@@ -88,8 +96,18 @@ sealed interface CachePlan {
     boolean needsRoot,
     boolean snapshotBeforeGet,
     boolean snapshotOnMiss,
-    boolean optional
+    ReturnKind returnKind
   ) implements CachePlan {
+    @Override
+    public boolean optional() {
+      return returnKind == ReturnKind.OPTIONAL;
+    }
+
+    /** Whether this read method declares an asynchronous return type ({@code CompletionStage} or {@code Mono}). */
+    boolean isAsync() {
+      return returnKind == ReturnKind.COMPLETION_STAGE || returnKind == ReturnKind.MONO;
+    }
+
     /**
      * Builds a read plan and settles its argument-snapshot policy.
      *
@@ -112,7 +130,7 @@ sealed interface CachePlan {
       @Nullable TtlDeclaration fillTtl,
       StalePolicy stalePolicy,
       boolean report,
-      boolean optional
+      ReturnKind returnKind
     ) {
       boolean needsRoot = anyReferencesRoot(key, condition, unless);
       boolean softDisabled = fillTtl != null && fillTtl.isSoftDisabled();
@@ -138,7 +156,7 @@ sealed interface CachePlan {
         needsRoot,
         snapshotBeforeGet,
         snapshotOnMiss,
-        optional
+        returnKind
       );
     }
 

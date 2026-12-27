@@ -136,8 +136,26 @@ class WorkerDetectionMetricsTest {
       registry.get(WorkerDetectionMetrics.METRIC_RULE_ABORTS).tag("rule", "user-prefix").functionCounter().count()
     ).isEqualTo(1.0d);
     assertThat(
+      registry
+        .get(WorkerDetectionMetrics.METRIC_RULE_ABORTS)
+        .tag("app", "default")
+        .tag("rule", "user-prefix")
+        .functionCounter()
+        .count()
+    ).isEqualTo(1.0d);
+    assertThat(
       registry.get(WorkerDetectionMetrics.METRIC_COOLING_REASON).tag("reason", "expire").functionCounter().count()
     ).isEqualTo(1.0d);
+
+    metrics.ruleWindowTotal("user-prefix", () -> 42L);
+    assertThat(
+      registry
+        .get(WorkerDetectionMetrics.METRIC_RULE_WINDOW_TOTAL)
+        .tag("app", "default")
+        .tag("rule", "user-prefix")
+        .gauge()
+        .value()
+    ).isEqualTo(42.0d);
 
     metrics.unbindRule("user-prefix");
     metrics.unbindRule("missing-rule");
@@ -145,6 +163,9 @@ class WorkerDetectionMetricsTest {
     assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_PROMOTED).tag("rule", "user-prefix").meter()).isNull();
     assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_COOLED).tag("rule", "user-prefix").meter()).isNull();
     assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_ABORTS).tag("rule", "user-prefix").meter()).isNull();
+    assertThat(
+      registry.find(WorkerDetectionMetrics.METRIC_RULE_WINDOW_TOTAL).tag("rule", "user-prefix").meter()
+    ).isNull();
     assertThat(registry.find(WorkerDetectionMetrics.METRIC_RULE_MATCHED).tag("rule", "defaults").meter()).isNotNull();
   }
 

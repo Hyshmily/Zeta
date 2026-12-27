@@ -78,6 +78,8 @@ public class WorkerDetectionMetrics {
   public static final String METRIC_BROADCAST_QUEUE_DEPTH = "zeta.worker.broadcast.queue.depth";
   /** FunctionCounter tagged {@code reason=epoch|disabled}: dropped report batches/entries. */
   public static final String METRIC_REPORTS_DROPPED = "zeta.worker.reports.dropped";
+  /** Gauge: total valid reported accesses for the tenant in the active sliding window. */
+  public static final String METRIC_REPORTS_WINDOW_TOTAL = "zeta.worker.reports.window.total";
   /** Gauge: checks currently linked in the cool-down wheels. */
   public static final String METRIC_COOLING_SCHEDULED = "zeta.worker.cooling.scheduled";
   /** Timer: lateness of due wheel-fired cool-down checks. */
@@ -94,10 +96,15 @@ public class WorkerDetectionMetrics {
   public static final String METRIC_RULE_COOLED = "zeta.worker.rule.cooled";
   /** FunctionCounter tagged {@code rule}: aborted promotions per rule. */
   public static final String METRIC_RULE_ABORTS = "zeta.worker.rule.aborts";
+  /** Gauge tagged {@code rule}: rule-level traffic total in the active sliding window (share-gated rules). */
+  public static final String METRIC_RULE_WINDOW_TOTAL = "zeta.worker.rule.window.total";
   /** Timer: per-report-batch evaluation latency. */
   public static final String METRIC_REPORT_EVAL = "zeta.worker.report.eval";
 
+  private static final String DEFAULT_APP_NAME = "default";
+
   private final MeterRegistry registry;
+  private final String appName;
   private final DecisionCounters undeliveredDecisions;
   private final DecisionCounters supersededDecisions;
   private final DecisionCounters droppedDecisions;
@@ -117,37 +124,60 @@ public class WorkerDetectionMetrics {
   private final Map<String, List<Meter.Id>> ruleMeters = new HashMap<>();
 
   @GuardedBy("this")
+  private final Map<String, Meter.Id> ruleWindowMeters = new HashMap<>();
+
+  @GuardedBy("this")
   private boolean metersBound;
 
   /**
-   * Creates the detection meters.
+   * Creates detection meters tagged with {@code app=default}.
    *
    * @param registry Micrometer registry, or {@code null} for a no-op registry
    */
   public WorkerDetectionMetrics(@Nullable MeterRegistry registry) {
+    this(registry, DEFAULT_APP_NAME);
+  }
+
+  /**
+   * Creates detection meters tagged with {@code app=<appName>}.
+   *
+   * @param registry Micrometer registry, or {@code null} for a no-op registry
+   * @param appName  tenant application name
+   */
+  public WorkerDetectionMetrics(@Nullable MeterRegistry registry, String appName) {
     this.registry = registry != null ? registry : new CompositeMeterRegistry();
+    this.appName = appName;
     MeterRegistry reg = this.registry;
-    this.sentDecisions = decisionCounters(reg, "sent", "Decisions accepted by at least one App session");
-    this.undeliveredDecisions = decisionCounters(reg, "undelivered", "Decisions accepted by no App session");
+    this.sentDecisions = decisionCounters(reg, appName, "sent", "Decisions accepted by at least one App session");
+    this.undeliveredDecisions = decisionCounters(reg, appName, "undelivered", "Decisions accepted by no App session");
     this.droppedDecisions = decisionCounters(
       reg,
+      appName,
       "dropped",
       "Decisions dropped on publish failure, saturation, or shutdown"
     );
     this.elidedDecisions = decisionCounters(
       reg,
+      appName,
       "elided",
       "Decisions elided because cluster wire state would not change"
     );
     this.supersededDecisions = decisionCounters(
       reg,
+      appName,
       "superseded",
       "Decisions superseded by a newer version for the key"
     );
-    this.expiredDecisions = decisionCounters(reg, "expired", "Decisions dropped after exceeding queue residency limit");
+    this.expiredDecisions = decisionCounters(
+      reg,
+      appName,
+      "expired",
+      "Decisions dropped after exceeding queue residency limit"
+    );
 
     registerCounter(
       reg,
+      appName,
       METRIC_REPORTS_DROPPED,
       epochDroppedReports,
       "reason",
@@ -157,6 +187,7 @@ public class WorkerDetectionMetrics {
     );
     registerCounter(
       reg,
+      appName,
       METRIC_REPORTS_DROPPED,
       disabledReports,
       "reason",
@@ -166,6 +197,7 @@ public class WorkerDetectionMetrics {
     );
     registerCounter(
       reg,
+      appName,
       METRIC_HOT_ABORTED,
       abortedPromotions,
       null,
@@ -175,6 +207,7 @@ public class WorkerDetectionMetrics {
     );
     registerCounter(
       reg,
+      appName,
       METRIC_COOLING_RECHECK,
       rechecks,
       null,
@@ -184,6 +217,7 @@ public class WorkerDetectionMetrics {
     );
     registerCounter(
       reg,
+      appName,
       METRIC_COOLING_REASON,
       lowQpsCools,
       "reason",
@@ -193,6 +227,7 @@ public class WorkerDetectionMetrics {
     );
     registerCounter(
       reg,
+      appName,
       METRIC_COOLING_REASON,
       expireCools,
       "reason",
@@ -202,9 +237,11 @@ public class WorkerDetectionMetrics {
     );
 
     this.reportEval = Timer.builder(METRIC_REPORT_EVAL)
+      .tag("app", appName)
       .description("Per-report-batch evaluation latency excluding transport queue wait")
       .register(reg);
     this.coolingLateness = Timer.builder(METRIC_COOLING_LATENESS)
+      .tag("app", appName)
       .description("How late a due cool-down check was processed")
       .register(reg);
   }
@@ -229,53 +266,73 @@ public class WorkerDetectionMetrics {
     }
     metersBound = true;
     Gauge.builder(METRIC_WINDOW_TRACKED_KEYS, trackedKeys, IntSupplier::getAsInt)
+      .tag("app", appName)
       .baseUnit("keys")
       .description("Keys holding a live sliding-window entry")
       .strongReference(true)
       .register(registry);
     FunctionCounter.builder(METRIC_WINDOW_EVICTIONS, this, ignored -> staleEvictions.getAsLong())
+      .tag("app", appName)
       .tag("reason", "stale")
       .baseUnit("keys")
       .description("Sliding-window entries reclaimed by periodic stale/idle sweeps")
       .register(registry);
     FunctionCounter.builder(METRIC_WINDOW_EVICTIONS, this, ignored -> capacityEvictions.getAsLong())
+      .tag("app", appName)
       .tag("reason", "capacity")
       .baseUnit("keys")
       .description("Idle sliding-window entries reclaimed to admit a new key at max-tracked-keys")
       .register(registry);
     FunctionCounter.builder(METRIC_WINDOW_CAPACITY_REJECTIONS, this, ignored -> windowCapacityRejections.getAsLong())
+      .tag("app", appName)
       .baseUnit("admissions")
       .description("New-key admissions rejected because the tracked-key cap was reached")
       .register(registry);
     Gauge.builder(METRIC_HOT_ACTIVE, hotActive, IntSupplier::getAsInt)
+      .tag("app", appName)
       .baseUnit("keys")
       .description("Keys currently holding a HOT seat")
       .strongReference(true)
       .register(registry);
     Gauge.builder(METRIC_HOT_CAPACITY, hotCapacity, IntSupplier::getAsInt)
+      .tag("app", appName)
       .baseUnit("seats")
       .description("HOT seat capacity (zeta.worker.max-hot-keys)")
       .strongReference(true)
       .register(registry);
     FunctionCounter.builder(METRIC_HOT_CAPACITY_REJECTED, this, ignored -> hotCapacityRejected.getAsLong())
+      .tag("app", appName)
       .baseUnit("promotions")
       .description("Promotions refused because every HOT seat was taken")
       .register(registry);
     Gauge.builder(METRIC_BROADCAST_QUEUE_DEPTH, hotQueueDepth, IntSupplier::getAsInt)
+      .tag("app", appName)
       .tag("kind", "hot")
       .baseUnit("decisions")
       .description("Pending HOT decisions awaiting broadcast")
       .strongReference(true)
       .register(registry);
     Gauge.builder(METRIC_BROADCAST_QUEUE_DEPTH, coolQueueDepth, IntSupplier::getAsInt)
+      .tag("app", appName)
       .tag("kind", "cool")
       .baseUnit("decisions")
       .description("Pending COOL decisions awaiting broadcast")
       .strongReference(true)
       .register(registry);
     Gauge.builder(METRIC_COOLING_SCHEDULED, coolingScheduled, IntSupplier::getAsInt)
+      .tag("app", appName)
       .baseUnit("checks")
       .description("Cool-down checks currently linked in the timer wheels")
+      .strongReference(true)
+      .register(registry);
+  }
+
+  /** Registers the tenant-level active-window report total gauge. */
+  public void bindTrafficWindow(LongSupplier windowTotal) {
+    Gauge.builder(METRIC_REPORTS_WINDOW_TOTAL, windowTotal, LongSupplier::getAsLong)
+      .tag("app", appName)
+      .baseUnit("reports")
+      .description("Total valid reported accesses for this tenant in the active sliding window")
       .strongReference(true)
       .register(registry);
   }
@@ -345,6 +402,30 @@ public class WorkerDetectionMetrics {
     ruleCounter(METRIC_RULE_ABORTS, ruleId, total, "aborts", "Aborted promotions per rule");
   }
 
+  /** Registers (or replaces) the sliding-window traffic total gauge for a share-gated rule. */
+  public synchronized void ruleWindowTotal(String ruleId, LongSupplier windowTotal) {
+    Meter.Id previous = ruleWindowMeters.remove(ruleId);
+    if (previous != null) {
+      registry.remove(previous);
+    }
+    Meter meter = Gauge.builder(METRIC_RULE_WINDOW_TOTAL, windowTotal, LongSupplier::getAsLong)
+      .tag("app", appName)
+      .tag("rule", ruleId)
+      .baseUnit("reports")
+      .description("Total accesses matched by this share-gated rule in the active sliding window")
+      .strongReference(true)
+      .register(registry);
+    ruleWindowMeters.put(ruleId, meter.getId());
+  }
+
+  /** Removes only the window-total gauge registered for {@code ruleId}. */
+  public synchronized void unbindRuleWindow(String ruleId) {
+    Meter.Id id = ruleWindowMeters.remove(ruleId);
+    if (id != null) {
+      registry.remove(id);
+    }
+  }
+
   public long startReportEval() {
     return System.nanoTime();
   }
@@ -358,22 +439,27 @@ public class WorkerDetectionMetrics {
   }
 
   /**
-   * Removes all per-rule meters registered for {@code ruleId}. No-op when none are tracked.
+   * Removes all per-rule meters (counters and window-total gauge) registered for {@code ruleId}.
+   * No-op when none are tracked.
    *
    * @param ruleId retired rule identifier
    */
   public synchronized void unbindRule(String ruleId) {
     List<Meter.Id> ids = ruleMeters.remove(ruleId);
-    if (ids == null) {
-      return;
+    if (ids != null) {
+      for (Meter.Id id : ids) {
+        registry.remove(id);
+      }
     }
-    for (Meter.Id id : ids) {
-      registry.remove(id);
+    Meter.Id windowId = ruleWindowMeters.remove(ruleId);
+    if (windowId != null) {
+      registry.remove(windowId);
     }
   }
 
   private synchronized void ruleCounter(String name, String ruleId, LongAdder total, String unit, String description) {
     Meter meter = FunctionCounter.builder(name, total, LongAdder::sum)
+      .tag("app", appName)
       .tag("rule", ruleId)
       .baseUnit(unit)
       .description(description)
@@ -383,6 +469,7 @@ public class WorkerDetectionMetrics {
 
   private static void registerCounter(
     MeterRegistry registry,
+    String appName,
     String name,
     LongAdder total,
     @Nullable String tagKey,
@@ -391,6 +478,7 @@ public class WorkerDetectionMetrics {
     String description
   ) {
     FunctionCounter.Builder<LongAdder> builder = FunctionCounter.builder(name, total, LongAdder::sum)
+      .tag("app", appName)
       .baseUnit(unit)
       .description(description);
     if (tagKey != null && tagValue != null) {
@@ -399,16 +487,23 @@ public class WorkerDetectionMetrics {
     builder.register(registry);
   }
 
-  private static DecisionCounters decisionCounters(MeterRegistry registry, String outcome, String description) {
+  private static DecisionCounters decisionCounters(
+    MeterRegistry registry,
+    String appName,
+    String outcome,
+    String description
+  ) {
     LongAdder hot = new LongAdder();
     LongAdder cool = new LongAdder();
     FunctionCounter.builder(METRIC_DECISIONS, hot, LongAdder::sum)
+      .tag("app", appName)
       .tag("kind", "hot")
       .tag("outcome", outcome)
       .baseUnit("decisions")
       .description(description)
       .register(registry);
     FunctionCounter.builder(METRIC_DECISIONS, cool, LongAdder::sum)
+      .tag("app", appName)
       .tag("kind", "cool")
       .tag("outcome", outcome)
       .baseUnit("decisions")

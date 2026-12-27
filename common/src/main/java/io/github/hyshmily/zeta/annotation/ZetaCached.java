@@ -89,10 +89,11 @@ import java.lang.annotation.Target;
  * so a failing source is not re-run on every stale read.</li>
  * <li>Configuration is validated when the bean is proxied: a blank or absent key expression, a
  * conflicting verb, two views declaring the same read/write verb with different attributes, a
- * {@code void}/{@code Void} return, an asynchronous or streaming return type
- * ({@code CompletableFuture}, any {@code Future}, a {@code Stream}/primitive stream, or a reactive
- * {@code org.reactivestreams.Publisher} such as {@code Mono}/{@code Flux}) — a cached method must
- * produce its value synchronously so the entry can be stored — an unparsable expression, an
+ * {@code void}/{@code Void} return, an unsupported asynchronous or streaming return type
+ * (raw {@code Future}, a {@code Stream}/primitive stream, {@code Flux}, or other reactive
+ * {@code org.reactivestreams.Publisher} types — {@code @ZetaCached} supports synchronous values,
+ * {@code Optional}, {@code CompletionStage}/{@code CompletableFuture}, and optional Reactor
+ * {@code Mono}), an unparsable expression, an
  * unknown SpEL variable (when the method's parameter names are discoverable), an
  * out-of-range {@code #pN}/{@code #aN}, a digits-only TTL literal outside the
  * {@code long} range, a constant TTL expression that evaluates negative, an invocation-dependent

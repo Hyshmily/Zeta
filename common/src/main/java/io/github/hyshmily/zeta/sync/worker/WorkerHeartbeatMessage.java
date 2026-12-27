@@ -39,9 +39,15 @@ import org.jspecify.annotations.Nullable;
  * @param workerId unique identifier of the originating Worker node; must not be {@code null}
  * @param epoch    Worker restart counter
  * @param appName  the sending application name, or {@code null} when the sender declares none
+ * @param draining {@code true} when the Worker is shutting down and should stop receiving new routed traffic
  */
 @Internal
-public record WorkerHeartbeatMessage(long id, String workerId, long epoch, @Nullable String appName) {
+public record WorkerHeartbeatMessage(long id, String workerId, long epoch, @Nullable String appName, boolean draining) {
+  /** Creates a non-draining heartbeat message. */
+  public WorkerHeartbeatMessage(long id, String workerId, long epoch, @Nullable String appName) {
+    this(id, workerId, epoch, appName, false);
+  }
+
   /**
    * Normalizes the identity and the optional tenant; a missing identity cannot be recorded.
    *

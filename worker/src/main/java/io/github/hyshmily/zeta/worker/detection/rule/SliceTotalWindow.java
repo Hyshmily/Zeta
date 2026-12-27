@@ -15,19 +15,21 @@
  */
 package io.github.hyshmily.zeta.worker.detection.rule;
 
+import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 
 /**
- * Lock-free striped sliding-window total counter for one share-gated rule.
+ * Lock-free striped sliding-window total counter for one share-gated rule or tenant report plane.
  *
  * <p>Each stripe owns an independent doubled ring ({@code 2 * alignedSlices}) of slice-tagged
  * {@code long} slots: the high 32 bits store the absolute slice tag and the low 32 bits store a
  * non-negative saturating count capped at {@link Integer#MAX_VALUE}. Sums cover the closed interval
  * {@code [nowSlice - alignedSlices, nowSlice]}, matching {@code SlidingWindowDetector}'s span.
  */
-final class SliceTotalWindow {
+@Internal
+public final class SliceTotalWindow {
 
   private static final VarHandle SLOTS = MethodHandles.arrayElementVarHandle(long[].class);
   private static final int STRIPE_MASK = 3;
@@ -39,7 +41,7 @@ final class SliceTotalWindow {
   private final long sliceMs;
   private final int mask;
 
-  SliceTotalWindow(WindowGeometry window) {
+  public SliceTotalWindow(WindowGeometry window) {
     this.sliceMs = window.sliceMs();
     this.windowSize = window.alignedSlices();
     this.sliceShift = Long.bitCount(sliceMs) == 1 ? Long.numberOfTrailingZeros(sliceMs) : -1;
@@ -59,7 +61,7 @@ final class SliceTotalWindow {
    * @param delta    positive access count to add
    */
   @SuppressWarnings("deprecation") // Thread.getId() keeps Java 17 compatibility.
-  void record(long nowSlice, long delta) {
+  public void record(long nowSlice, long delta) {
     int add = (int) Math.min(delta, Integer.MAX_VALUE);
     long[] slots = stripes[(int) Thread.currentThread().getId() & STRIPE_MASK];
     int tag = (int) nowSlice;
@@ -94,7 +96,7 @@ final class SliceTotalWindow {
    * @param nowSlice absolute slice index
    * @return summed access count as a non-negative {@code long}
    */
-  long sum(long nowSlice) {
+  public long sum(long nowSlice) {
     long total = 0L;
     int slotCount = windowSize + 1;
     int capacity = mask + 1;
@@ -121,7 +123,7 @@ final class SliceTotalWindow {
   }
 
   /** Returns the total traffic at monotonic instant {@code nowMonoMs}. */
-  long sumAt(long nowMonoMs) {
+  public long sumAt(long nowMonoMs) {
     return sum(sliceIndex(nowMonoMs));
   }
 
