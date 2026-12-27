@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unified Actuator endpoint**: Exposed `/actuator/zeta` on both App (`ZetaEndpoint`) and Worker (`ZetaWorkerEndpoint`) with `?key=` inspection and HTTP 400 on blank keys, plus authenticated `POST /actuator/zeta` rule reloads on Worker.
 - **Verification suites**: Added Lincheck 4.0 linearizability tests (11 classes) and JCStress 0.16 memory-model tests (5 classes) under `testing/concurrency-verify`, Jazzer 0.30.0 `WireCodec` fuzzing (`-Pfuzz`, 27 seeds), and PIT 1.31.0 mutation testing (`-Pmutation`, 14 core classes).
 - **Deployment & OSS governance**: Added `docs/DEPLOY.md`, `docs/DEPLOY.zh.md`, `worker/docker-compose.build.yml`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.editorconfig`, `.gitattributes`, issue/PR templates, and `worker_smoke.py --mode verify`.
+- **Maven Central `zeta-worker` & service-registry deployment docs**: Published `io.github.hyshmily:zeta-worker` (plain library JAR, `-sources.jar`, and `-javadoc.jar`; fat `-exec.jar` kept unattached for containers/GitHub Releases) with standalone defaults isolated under `META-INF/zeta-worker/{application.yml,logback-spring.xml}`, and added end-to-end Nacos, Consul, Eureka, Spring Cloud, and custom `WorkerDiscovery` integration guidance in `docs/DEPLOY.md` / `docs/DEPLOY.zh.md`.
 - **Multi-arch container publishing**: Worker images target `linux/amd64` and `linux/arm64` with OCI labels, provenance, SBOMs, and release `SHA256SUMS.txt`.
 
 ### Changed

@@ -25,7 +25,8 @@ import org.springframework.aot.hint.RuntimeHintsRegistrar;
 
 /**
  * Registers static Spring AOT reflection hints for Worker configuration property classes and the
- * Worker Actuator endpoint.
+ * Worker Actuator endpoint, plus resource hints for standalone Worker defaults under {@code
+ * META-INF/zeta-worker/}.
  */
 @Internal
 public final class WorkerRuntimeHints implements RuntimeHintsRegistrar {
@@ -50,5 +51,6 @@ public final class WorkerRuntimeHints implements RuntimeHintsRegistrar {
     for (Class<?> type : REFLECTION_TYPES) {
       hints.reflection().registerType(type, REFLECTION_CATEGORIES);
     }
+    hints.resources().registerPattern("META-INF/zeta-worker/*");
   }
 }

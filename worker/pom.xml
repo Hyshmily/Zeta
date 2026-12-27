@@ -17,12 +17,7 @@
   <packaging>jar</packaging>
 
   <name>Zeta Worker Server</name>
-  <description>Standalone Worker server for Zeta cluster-wide hot key detection</description>
-
-  <properties>
-    <!-- The Worker is shipped as a container, not published to Maven Central. -->
-    <zeta.publish.skip>true</zeta.publish.skip>
-  </properties>
+  <description>Zeta Worker Spring Boot starter and standalone server for cluster-wide hot key detection</description>
 
   <dependencies>
     <dependency>
@@ -169,6 +164,7 @@
         <configuration>
           <mainClass>io.github.hyshmily.zeta.worker.WorkerApplication</mainClass>
           <classifier>exec</classifier>
+          <attach>false</attach>
         </configuration>
         <executions>
           <execution>

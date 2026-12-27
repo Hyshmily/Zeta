@@ -597,8 +597,25 @@ class RepoContractsTest(unittest.TestCase):
                 owners[name] = path
 
     def test_worker_packaging_and_kubernetes_contracts(self) -> None:
-        worker_pom = ElementTree.parse(REPO_ROOT / "worker" / "pom.xml").getroot()
+        worker_pom_text = read("worker/pom.xml")
+        worker_pom = ElementTree.fromstring(worker_pom_text)
         self.assertIn("exec", harness.find_texts(worker_pom, ".//classifier"))
+        boot_plugins = [
+            plugin
+            for plugin in harness.find_all(worker_pom, ".//plugin")
+            if harness.find_text(plugin, "artifactId") == "spring-boot-maven-plugin"
+        ]
+        self.assertEqual(len(boot_plugins), 1, "worker/pom.xml must declare spring-boot-maven-plugin once")
+        self.assertEqual(
+            harness.find_text(boot_plugins[0], "configuration/attach"),
+            "false",
+            "worker/pom.xml must keep the repackaged exec jar unattached",
+        )
+        self.assertNotIn(
+            "<zeta.publish.skip>true</zeta.publish.skip>",
+            worker_pom_text,
+            "worker/pom.xml must inherit publishing from root pom.xml",
+        )
 
         jar = worker_smoke.EXEC_JAR_TEMPLATE.format
         dockerfile = read("worker/Dockerfile")
@@ -765,13 +782,13 @@ class RepoContractsTest(unittest.TestCase):
             "REF_NAME: ${{ github.ref_name }}",
             "POM_VERSION",
             "-P artifacts,github-packages",
-            "-P release deploy -pl .,common,transport-grpc -am",
+            "-P release deploy -pl .,common,transport-grpc,worker -am",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, publish_text)
 
         ci_text = read(".github/workflows/ci.yml")
-        self.assertIn("-P release -pl .,common,transport-grpc -am", ci_text)
+        self.assertIn("-P release -pl .,common,transport-grpc,worker -am", ci_text)
 
         root_text = read("pom.xml")
         for fragment in (
@@ -827,7 +844,7 @@ class RepoContractsTest(unittest.TestCase):
             "CENTRAL_PASSWORD",
             "GPG_PRIVATE_KEY",
             "MAVEN_GPG_PASSPHRASE",
-            "deploy -pl .,common,transport-grpc",
+            "deploy -pl .,common,transport-grpc,worker",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, central)
@@ -855,7 +872,7 @@ class RepoContractsTest(unittest.TestCase):
 
         for readme in ("README.md", "README.zh.md"):
             text = read(readme)
-            for artifact_id in ("zeta", "zeta-transport-grpc"):
+            for artifact_id in ("zeta", "zeta-transport-grpc", "zeta-worker"):
                 self.assertRegex(
                     text,
                     rf"<artifactId>{re.escape(artifact_id)}</artifactId>\s*<version>{re.escape(version)}</version>",
@@ -863,6 +880,13 @@ class RepoContractsTest(unittest.TestCase):
                 )
             self.assertIn(f"ghcr.io/hyshmily/zeta-worker:{version}", text, f"{readme} Docker tag drift")
             self.assertIn(f"zeta-worker-{version}-exec.jar", text, f"{readme} exec-jar version drift")
+
+        for deploy_doc in ("docs/DEPLOY.md", "docs/DEPLOY.zh.md"):
+            self.assertRegex(
+                read(deploy_doc),
+                rf"<artifactId>zeta-worker</artifactId>\s*<version>{re.escape(version)}</version>",
+                f"{deploy_doc} Maven snippet version drift for zeta-worker",
+            )
 
         for module in harness.reactor_modules():
             pom = ElementTree.parse(REPO_ROOT / module / "pom.xml").getroot()
@@ -1027,7 +1051,19 @@ class RepoContractsTest(unittest.TestCase):
         )
 
     def test_worker_application_yml_probes_and_exposure(self) -> None:
-        lines = read("worker/src/main/resources/application.yml").splitlines()
+        self.assertFalse(
+            (REPO_ROOT / "worker/src/main/resources/application.yml").exists(),
+            "worker/src/main/resources/application.yml must not sit at classpath root",
+        )
+        self.assertFalse(
+            (REPO_ROOT / "worker/src/main/resources/logback-spring.xml").exists(),
+            "worker/src/main/resources/logback-spring.xml must not sit at classpath root",
+        )
+        self.assertTrue(
+            (REPO_ROOT / "worker/src/main/resources/META-INF/zeta-worker/logback-spring.xml").is_file(),
+            "worker/src/main/resources/META-INF/zeta-worker/logback-spring.xml must exist",
+        )
+        lines = read("worker/src/main/resources/META-INF/zeta-worker/application.yml").splitlines()
         exposure_inline, exposure_children = _yaml_lookup(
             lines, ("management", "endpoints", "web", "exposure", "include")
         )

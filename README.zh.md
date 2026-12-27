@@ -200,6 +200,14 @@ zeta:
   workers: ["dns://zeta-worker"] # 自动展开 /etc/resolv.conf search 域；跨命名空间用 "dns://zeta-worker.orders.svc.cluster.local?port=stream"
 ```
 
+**方式 C · Spring Cloud 服务发现**
+
+```yaml
+zeta:
+  app-name: order-service # 租户隔离标识，必须与所有 Worker 一致
+  workers: ["discovery://zeta-worker"] # 需可选依赖 spring-cloud-commons 与 DiscoveryClient（Nacos / Consul / Eureka），见 docs/DEPLOY.zh.md
+```
+
 **3. 集群模式 — 部署 Worker** · <sub>规则配置适用于所有部署方式</sub>
 
 Worker 镜像默认启用自身服务并暴露 `health,prometheus`。挂载在 `/etc/zeta/application.yml` 的外部配置支持 `zeta.worker.defaults` 局部覆盖与扁平 `match:` 规则语法：
@@ -225,7 +233,7 @@ zeta:
 > [!NOTE]
 > Worker 默认暴露 `health,prometheus`。在 `management.endpoints.web.exposure.include` 中追加 `zeta` 即可开启统一的 `/actuator/zeta` 只读诊断端点（支持 `?key=` 单 Key 查询）。
 
-Worker 提供四种部署方式：
+Worker 提供五种部署方式：
 
 **方式 A · Docker Compose** · <sub>推荐本地与快速验证</sub>
 
@@ -261,6 +269,18 @@ kubectl -n orders scale statefulset/zeta-worker --replicas=3
 mvn clean package -pl worker -am
 java -jar worker/target/zeta-worker-2.0.0-exec.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
+
+**方式 E · Maven 依赖自定义组装** · <sub>按需集成 Nacos / Consul / Eureka 或企业内部 Starter</sub>
+
+```xml
+<dependency>
+  <groupId>io.github.hyshmily</groupId>
+  <artifactId>zeta-worker</artifactId>
+  <version>2.0.0</version>
+</dependency>
+```
+
+在自建 Spring Boot 工程中启用 `zeta.worker.enabled: true` 并注册 `zeta.grpc.port: "9090"` 元数据，完整示例见[部署指南 §4](docs/DEPLOY.zh.md#4-注册中心接入nacos--consul--eureka与自定义-worker-打包)。
 
 ## 编程式 API 与数据加载器
 

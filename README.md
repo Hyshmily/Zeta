@@ -201,6 +201,14 @@ zeta:
   workers: ["dns://zeta-worker"] # Expands /etc/resolv.conf search domain; cross-ns: "dns://zeta-worker.orders.svc.cluster.local?port=stream"
 ```
 
+**Option C · Spring Cloud Service Discovery**
+
+```yaml
+zeta:
+  app-name: order-service # Tenant isolation ID; must match every Worker
+  workers: ["discovery://zeta-worker"] # Optional spring-cloud-commons + DiscoveryClient (Nacos / Consul / Eureka); see docs/DEPLOY.md
+```
+
 **3. Cluster Mode — Deploying Workers** · <sub>Rule configuration applies to all deployment modes</sub>
 
 The Worker image enables itself by default and exposes `health,prometheus`. External configuration at `/etc/zeta/application.yml` supports partial `zeta.worker.defaults` overrides and flat `match:` rules:
@@ -226,7 +234,7 @@ For full configuration options, defaults, and validation rules, see [Configurati
 > [!NOTE]
 > Workers expose `health,prometheus` by default. Add `zeta` to `management.endpoints.web.exposure.include` to enable the unified `/actuator/zeta` read-only diagnostic endpoint (supporting `?key=` inspection).
 
-Workers support four deployment options:
+Workers support five deployment options:
 
 **Option A · Docker Compose** · <sub>Recommended for local & quick validation</sub>
 
@@ -262,6 +270,18 @@ See [docs/DEPLOY.md](docs/DEPLOY.md) for hot-reloadable rule updates, `rulesHash
 mvn clean package -pl worker -am
 java -jar worker/target/zeta-worker-2.0.0-exec.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
+
+**Option E · Custom Spring Boot Worker (`Maven Central`)** · <sub>Add Nacos / Consul / Eureka or custom Spring Boot starters</sub>
+
+```xml
+<dependency>
+  <groupId>io.github.hyshmily</groupId>
+  <artifactId>zeta-worker</artifactId>
+  <version>2.0.0</version>
+</dependency>
+```
+
+Enable `zeta.worker.enabled: true` alongside your registry starter and register `zeta.grpc.port: "9090"` metadata; see [Deployment Guide §4](docs/DEPLOY.md#4-service-registry-integration-nacos--consul--eureka-and-custom-worker-packaging).
 
 ## Programmatic API & Data Loaders
 

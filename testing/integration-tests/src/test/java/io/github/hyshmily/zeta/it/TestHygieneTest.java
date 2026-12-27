@@ -63,7 +63,6 @@ class TestHygieneTest {
   );
   private static final List<String> NON_PUBLISH_POMS = List.of(
     "testing/testkit/pom.xml",
-    "worker/pom.xml",
     "testing/integration-tests/pom.xml",
     "testing/coverage-report/pom.xml",
     "benchmark/pom.xml",

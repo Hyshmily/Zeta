@@ -872,7 +872,7 @@
         </repository>
       </distributionManagement>
     </profile>
-    <!-- Maven Central releases pass `-P release -pl .,common,transport-grpc -am` so zeta-testkit
+    <!-- Maven Central releases pass `-P release -pl .,common,transport-grpc,worker -am` so zeta-testkit
          resolves from the reactor; zeta.publish.skip=true excludes it from flattening, sources,
          Javadoc, GPG signing, and Central publishing. -->
     <profile>

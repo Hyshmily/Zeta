@@ -82,8 +82,9 @@ jobs:
           server-id: github
           server-username: GITHUB_ACTOR
           server-password: GITHUB_TOKEN
-      # Also builds worker/target/zeta-worker-<version>-exec.jar for the Docker build below;
-      # worker itself is never deployed because it sets zeta.publish.skip=true.
+      # Deploys zeta-worker library, sources, and Javadoc alongside common and transport-grpc;
+      # worker/target/zeta-worker-<version>-exec.jar stays unattached (attach=false) for the
+      # Docker build and GitHub Release below.
       - name: Build and deploy parent POM & starter to GitHub Packages
         env:
           GITHUB_ACTOR: ${{ github.actor }}
@@ -148,6 +149,9 @@ jobs:
             "transport-grpc/target/zeta-transport-grpc-${VERSION}.jar" \
             "transport-grpc/target/zeta-transport-grpc-${VERSION}-sources.jar" \
             "transport-grpc/target/zeta-transport-grpc-${VERSION}-javadoc.jar" \
+            "worker/target/zeta-worker-${VERSION}.jar" \
+            "worker/target/zeta-worker-${VERSION}-sources.jar" \
+            "worker/target/zeta-worker-${VERSION}-javadoc.jar" \
             "worker/target/zeta-worker-${VERSION}-exec.jar" \
             "worker/kubernetes.yaml" \
             "zeta-worker-${VER}.zip" \
@@ -232,5 +236,5 @@ jobs:
           CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: >-
-          mvn clean -P release deploy -pl .,common,transport-grpc -am
+          mvn clean -P release deploy -pl .,common,transport-grpc,worker -am
           -Dmaven.test.skip=true -Djacoco.skip=true --batch-mode --no-transfer-progress

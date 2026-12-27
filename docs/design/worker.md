@@ -18,6 +18,28 @@ Worker ingest pipeline, sliding-window hot-key detection, cool-down timer wheel,
 
 ## Worker pipeline
 
+**Publishing `io.github.hyshmily:zeta-worker` to Maven Central with isolated standalone defaults.**
+`worker` publishes its plain library JAR (`zeta-worker-<version>.jar`), `-sources.jar`, and
+`-javadoc.jar` to Maven Central alongside `zeta` and `zeta-transport-grpc`, so downstream services
+can embed the Worker inside a custom Spring Boot application (for example with Nacos, Consul, or
+Eureka discovery starters) instead of wrapping the container image. `spring-boot-maven-plugin`
+sets `<attach>false</attach>` on the `exec` repackage goal so the fat `-exec.jar` stays exclusively
+for the container image and GitHub Release archives rather than being uploaded to Maven Central.
+Standalone defaults live at `META-INF/zeta-worker/application.yml` and
+`META-INF/zeta-worker/logback-spring.xml` and are loaded only by
+`WorkerApplication.createApplication()` / `WorkerApplication.loadStandaloneDefaults()` (via
+`SpringApplication.setDefaultProperties(...)`), keeping the library JAR inert until a host app
+explicitly sets `zeta.worker.enabled=true` to activate `WorkerAutoConfiguration` (which disables
+App-side Zeta auto-configurations). Concrete failures prevented: classpath configuration and Logback
+hijacking in downstream Spring Boot apps (where root `application.yml` forced `server.port: 8080`,
+`spring.application.name: zeta-worker`, and `zeta.worker.enabled: true`, and root
+`logback-spring.xml` overrode the host app's logging layout/appenders), and publishing the
+repackaged fat `-exec.jar` to Maven Central. Previous shape: `worker/pom.xml` set
+`<zeta.publish.skip>true</zeta.publish.skip>`, shipped `application.yml` and `logback-spring.xml`
+at the classpath root (`worker/src/main/resources/`), and distributed `zeta-worker` solely as a
+container image and `-exec.jar`. Owner: `WorkerApplication`, `worker/pom.xml`,
+`WorkerAutoConfiguration`.
+
 **Unified `TenantRuntime` / `TenantRuntimes` with shared `CoolingWheels` (`RuleBinding.coolingTarget()`).**
 Single-tenant and multi-tenant Worker deployments share one construction path through
 `TenantRuntimes.create` and `TenantRuntime.create`: each tenant owns its detector, rules, hot

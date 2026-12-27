@@ -26,7 +26,7 @@ import run_jol_audit
 import verify_release
 import worker_smoke
 
-ARTIFACT_IDS = {"common": "zeta", "transport-grpc": "zeta-transport-grpc"}
+ARTIFACT_IDS = {"common": "zeta", "transport-grpc": "zeta-transport-grpc", "worker": "zeta-worker"}
 UP = '{"status":"UP"}'
 
 
@@ -187,8 +187,8 @@ class VerifyReleaseTest(TempRootTest):
     def test_valid_release_passes(self) -> None:
         errors, out = self.verify()
         self.assertEqual(errors, [])
-        self.assertIn("Verified 6 release artifacts", out)
-        self.assertIn("Checked 2 class files", out)
+        self.assertIn("Verified 9 release artifacts", out)
+        self.assertIn("Checked 3 class files", out)
 
     def test_rejects_test_jar(self) -> None:
         write_jar(self.root / "common" / "target" / "zeta-2.0.0-tests.jar", {"a/T.class": make_class_bytes(61)})
@@ -215,7 +215,7 @@ class VerifyReleaseTest(TempRootTest):
         self.assertIn("Missing release artifact: common/target/zeta-2.0.0-sources.jar", joined)
         self.assertIn("Unreadable release artifact common/target/zeta-2.0.0.jar", joined)
         self.assertIn("Unreadable release artifact transport-grpc/target/zeta-transport-grpc-2.0.0-javadoc.jar", joined)
-        self.assertIn("Verified 3 release artifacts", out)
+        self.assertIn("Verified 6 release artifacts", out)
 
     def test_rejects_jars_missing_required_entries(self) -> None:
         target = self.root / "transport-grpc" / "target"
@@ -227,7 +227,35 @@ class VerifyReleaseTest(TempRootTest):
         self.assertIn("No .class entries in common/target/zeta-2.0.0.jar", joined)
         self.assertIn("No .java entries in transport-grpc/target/zeta-transport-grpc-2.0.0-sources.jar", joined)
         self.assertIn("No index.html in transport-grpc/target/zeta-transport-grpc-2.0.0-javadoc.jar", joined)
-        self.assertIn("Verified 3 release artifacts", out, "a jar failing its content check is not verified")
+        self.assertIn("Verified 6 release artifacts", out, "a jar failing its content check is not verified")
+
+    def test_rejects_root_worker_defaults_in_worker_jar(self) -> None:
+        write_jar(
+            self.root / "worker" / "target" / "zeta-worker-2.0.0.jar",
+            {
+                "a/Demo.class": make_class_bytes(61),
+                "META-INF/zeta-worker/application.yml": b"zeta: {}",
+                "META-INF/zeta-worker/logback-spring.xml": b"<configuration/>",
+            },
+        )
+        self.assertEqual(self.verify()[0], [])
+
+        write_jar(
+            self.root / "worker" / "target" / "zeta-worker-2.0.0.jar",
+            {
+                "a/Demo.class": make_class_bytes(61),
+                "application.yml": b"zeta: {}",
+                "logback-spring.xml": b"<configuration/>",
+            },
+        )
+        errors, _ = self.verify()
+        self.assertEqual(
+            errors,
+            [
+                "Standalone Worker resource leaked into classpath root of worker/target/zeta-worker-2.0.0.jar: application.yml",
+                "Standalone Worker resource leaked into classpath root of worker/target/zeta-worker-2.0.0.jar: logback-spring.xml",
+            ],
+        )
 
     def test_flattened_pom_rejects_internal_artifacts_modules_test_scope_properties_and_dev_profiles(self) -> None:
         write_flattened_pom(
@@ -237,7 +265,7 @@ class VerifyReleaseTest(TempRootTest):
             body_extra="""  <modules><module>common</module></modules>
   <dependencies>
     <dependency>
-      <artifactId>zeta-worker</artifactId>
+      <artifactId>zeta-testkit</artifactId>
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
@@ -252,7 +280,7 @@ class VerifyReleaseTest(TempRootTest):
             sorted(
                 [
                     f"<modules> leaked into {rel}",
-                    f"Internal module artifact zeta-worker leaked into {rel}",
+                    f"Internal module artifact zeta-testkit leaked into {rel}",
                     f"test-scoped dependency leaked into {rel}",
                     f"Profile(s) leaked into {rel}: mutation",
                     f"Unresolved property expression in {rel}: ${{project.version}}",
@@ -269,7 +297,7 @@ class VerifyReleaseTest(TempRootTest):
             ["Missing flattened POM: target/.flattened-pom.xml", "Missing flattened POM: common/target/.flattened-pom.xml"],
         )
 
-    def test_rejects_post_java17_bytecode_in_jar_and_worker_classes(self) -> None:
+    def test_rejects_post_java17_bytecode_in_published_jars(self) -> None:
         classes = {
             "META-INF/MANIFEST.MF": b"x",
             "a/Demo.class": make_class_bytes(61),
@@ -278,24 +306,27 @@ class VerifyReleaseTest(TempRootTest):
             "a/Fake.class": struct.pack(">IHH", 0xDEADBEEF, 0, 99),
         }
         write_jar(self.root / "common" / "target" / "zeta-2.0.0.jar", classes)
-        worker_dir = self.root / "worker" / "target" / "classes" / "a"
-        worker_dir.mkdir(parents=True)
-        (worker_dir / "WorkerDemo.class").write_bytes(make_class_bytes(61))
-        (worker_dir / "Worker21.class").write_bytes(make_class_bytes(65))
+        write_jar(
+            self.root / "worker" / "target" / "zeta-worker-2.0.0.jar",
+            {
+                "a/WorkerDemo.class": make_class_bytes(61),
+                "a/Worker21.class": make_class_bytes(65),
+            },
+        )
         errors, out = self.verify()
         self.assertEqual(len(errors), 2, errors)
         self.assertTrue(any("common/target/zeta-2.0.0.jar: a/Java21.class" in err and "major 65" in err for err in errors))
-        self.assertTrue(any("worker/target/classes/a/Worker21.class" in err for err in errors))
+        self.assertTrue(any("worker/target/zeta-worker-2.0.0.jar: a/Worker21.class" in err for err in errors))
         self.assertIn("Checked 5 class files", out)
 
     def test_empty_build_output_reports_every_missing_artifact(self) -> None:
-        for target in ("target", "common/target", "transport-grpc/target"):
+        for target in ("target", "common/target", "transport-grpc/target", "worker/target"):
             for path in (self.root / target).iterdir():
                 path.unlink()
         errors, _ = self.verify()
-        self.assertEqual(sum(err.startswith("Missing release artifact") for err in errors), 6)
-        self.assertEqual(sum(err.startswith("Missing flattened POM") for err in errors), 3)
-        self.assertIn("No .class files found in published jars or worker classes", errors)
+        self.assertEqual(sum(err.startswith("Missing release artifact") for err in errors), 9)
+        self.assertEqual(sum(err.startswith("Missing flattened POM") for err in errors), 4)
+        self.assertIn("No .class files found in published jars", errors)
 
     def test_unreadable_root_pom_is_the_only_error(self) -> None:
         (self.root / "pom.xml").unlink()

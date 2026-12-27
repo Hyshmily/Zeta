@@ -11,11 +11,11 @@ import zipfile
 
 import harness
 
-PUBLISHED_MODULES = ("common", "transport-grpc")
+PUBLISHED_MODULES = ("common", "transport-grpc", "worker")
+WORKER_FORBIDDEN_ROOT_RESOURCES = frozenset({"application.yml", "logback-spring.xml"})
 INTERNAL_ARTIFACTS = frozenset(
     {
         "zeta-testkit",
-        "zeta-worker",
         "zeta-benchmark",
         "zeta-integration-tests",
         "zeta-coverage-report",
@@ -137,8 +137,25 @@ def check_flattened_poms(root: pathlib.Path, errors: list[str]) -> None:
         check_flattened_pom(target / ".flattened-pom.xml", root, errors)
 
 
+def check_no_root_worker_defaults(root: pathlib.Path, jars: dict[pathlib.Path, str], errors: list[str]) -> None:
+    """The published Worker library JAR must keep standalone defaults out of the classpath root."""
+    worker_target = root / "worker" / "target"
+    base = jars.get(worker_target)
+    if base is None:
+        return
+    jar = worker_target / f"{base}.jar"
+    try:
+        with zipfile.ZipFile(jar) as zf:
+            names = zf.namelist()
+    except (zipfile.BadZipFile, OSError):
+        return  # reported by check_release_artifacts
+    for name in sorted(names):
+        if name in WORKER_FORBIDDEN_ROOT_RESOURCES:
+            errors.append(f"Standalone Worker resource leaked into classpath root of {rel_posix(jar, root)}: {name}")
+
+
 def check_java17_bytecode(root: pathlib.Path, jars: dict[pathlib.Path, str], errors: list[str]) -> None:
-    """Check published main jars and, when built, the Worker's loose classes (its image runs on a 17 JRE)."""
+    """Check published main jars against Java 17 bytecode."""
     majors: list[tuple[int | None, str]] = []
     for target, base in jars.items():
         jar = target / f"{base}.jar"
@@ -150,13 +167,10 @@ def check_java17_bytecode(root: pathlib.Path, jars: dict[pathlib.Path, str], err
                             majors.append((class_major(handle.read(8)), f"{rel_posix(jar, root)}: {name}"))
         except (zipfile.BadZipFile, OSError):
             continue  # reported by check_release_artifacts
-    for cls in sorted((root / "worker" / "target" / "classes").rglob("*.class")):
-        with cls.open("rb") as handle:
-            majors.append((class_major(handle.read(8)), rel_posix(cls, root)))
 
     checked = [(major, where) for major, where in majors if major is not None]
     if not checked:
-        errors.append("No .class files found in published jars or worker classes")
+        errors.append("No .class files found in published jars")
         return
     for major, where in checked:
         if major > MAX_CLASS_MAJOR:
@@ -175,6 +189,7 @@ def verify(root: pathlib.Path) -> list[str]:
     check_release_artifacts(root, jars, errors)
     check_no_test_jars(root, errors)
     check_no_junit_properties(root, modules, errors)
+    check_no_root_worker_defaults(root, jars, errors)
     check_flattened_poms(root, errors)
     check_java17_bytecode(root, jars, errors)
     return errors

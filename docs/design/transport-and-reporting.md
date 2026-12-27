@@ -734,7 +734,10 @@ isolates `DiscoveryClient`, `HeartbeatEvent`, and `InstanceRegisteredEvent` list
 outer auto-configuration class carries zero Spring Cloud bytecode references. For integration tests,
 `ZetaWorkerContainer` (optional Testcontainers wrapper in `transport-grpc`) launches
 `ghcr.io/hyshmily/zeta-worker:2.0.0`, waits on `/actuator/health/readiness`, and exposes
-`workerEndpoint()` / `managementBaseUrl()`. Failure prevented: `NoClassDefFoundError` in plain
+`workerEndpoint()` / `managementBaseUrl()`. Custom Spring Boot Workers can compose
+`io.github.hyshmily:zeta-worker` directly from Maven Central alongside a Spring Cloud discovery
+starter to register `zeta.grpc.port` metadata without colliding with standalone
+`META-INF/zeta-worker/` defaults. Failure prevented: `NoClassDefFoundError` in plain
 Spring Boot apps without Spring Cloud and flaky manual container setup in downstream tests. Owner:
 `DiscoveryClientWorkerDiscovery`, `ZetaGrpcTransportAutoConfiguration`, `ZetaWorkerContainer`.
 

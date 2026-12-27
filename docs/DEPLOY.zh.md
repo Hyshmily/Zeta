@@ -2,23 +2,24 @@
 
 # Zeta 部署指南
 
-面向独立 Zeta Worker（`ghcr.io/hyshmily/zeta-worker:2.0.0`）的 Day-1 部署与 Day-2 运维手册，覆盖 Docker、Docker Compose、Kubernetes 与物理机/虚拟机场景。
+面向独立 Zeta Worker（`ghcr.io/hyshmily/zeta-worker:2.0.0`）与自定义 Spring Boot Worker（`io.github.hyshmily:zeta-worker:2.0.0`）的 Day-1 部署与 Day-2 运维手册，覆盖 Docker、Docker Compose、Kubernetes、注册中心（Nacos / Consul / Eureka / Spring Cloud）与物理机/虚拟机场景。
 
 ## 目录
 
 - [1. 运行时要求与镜像结构](#1-运行时要求与镜像结构)
 - [2. Docker 与 Docker Compose](#2-docker-与-docker-compose)
 - [3. Kubernetes StatefulSet](#3-kubernetes-statefulset)
-- [4. 安全配置：Auth Token 与 TLS / mTLS](#4-安全配置auth-token-与-tls--mtls)
-- [5. 滚动更新规则与 `rulesHash` 核对](#5-滚动更新规则与-ruleshash-核对)
-- [6. 部署后冒烟验证](#6-部署后冒烟验证)
-- [7. Day-2 运维要点](#7-day-2-运维要点)
+- [4. 注册中心接入（Nacos / Consul / Eureka）与自定义 Worker 打包](#4-注册中心接入nacos--consul--eureka与自定义-worker-打包)
+- [5. 安全配置：Auth Token 与 TLS / mTLS](#5-安全配置auth-token-与-tls--mtls)
+- [6. 滚动更新规则与 `rulesHash` 核对](#6-滚动更新规则与-ruleshash-核对)
+- [7. 部署后冒烟验证](#7-部署后冒烟验证)
+- [8. Day-2 运维要点](#8-day-2-运维要点)
 
 ---
 
 ## 1. 运行时要求与镜像结构
 
-- **端口**：`9090`（gRPC 流端口：App 上行流入，决策/心跳/快照下行流出）；`8080`（Spring Boot Actuator 管理端口，内置 `application.yml` 默认暴露 `health,prometheus`）。
+- **端口**：`9090`（gRPC 流端口：App 上行流入，决策/心跳/快照下行流出）；`8080`（Spring Boot Actuator 管理端口，内置 `META-INF/zeta-worker/application.yml` 默认暴露 `health,prometheus`，仅由独立 `WorkerApplication` 加载）。
 - **优雅停机**：`spring.lifecycle.timeout-per-shutdown-phase: 15s`，收到 `SIGTERM` 后排空会话与最终决策队列。
 - **容器镜像（`worker/Dockerfile`）**：
   - 多阶段 Spring Boot 3.5 分层提取（`java -Djarmode=tools -jar app.jar extract --layers --destination extracted`）。
@@ -109,7 +110,7 @@ zeta:
     - dns://zeta-worker
 ```
 
-跨命名空间访问时使用 `dns://zeta-worker.orders.svc.cluster.local?port=stream`，并相应放宽 `NetworkPolicy` 的 `ingress.from` 选择器。Spring Cloud 应用（引入可选依赖 `org.springframework.cloud:spring-cloud-commons` 并提供 `DiscoveryClient` Bean）可将 `zeta.workers` 设为 `discovery://<serviceId>[?port-meta=zeta.grpc.port&default-port=9090]`，在 Worker 实例元数据中注册 `zeta.grpc.port: "9090"`（自动响应 `HeartbeatEvent` / `InstanceRegisteredEvent`）。接入其他注册中心（如 EndpointSlice Watch、Nacos、Consul）时，注册 `@Bean WorkerDiscovery`（实现 `resolve()`、`isDynamic()` 与可选推送 `subscribe(Runnable)`）即可自动激活集群模式，无需再配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）。
+跨命名空间访问时使用 `dns://zeta-worker.orders.svc.cluster.local?port=stream`，并相应放宽 `NetworkPolicy` 的 `ingress.from` 选择器。Spring Cloud（`discovery://`）、Nacos、Consul、Eureka、自定义 `WorkerDiscovery` 以及在自有 Spring Boot 服务中嵌入 `io.github.hyshmily:zeta-worker` 的方案见 [§4 注册中心接入与自定义 Worker 打包](#4-注册中心接入nacos--consul--eureka与自定义-worker-打包)。
 
 与上述 PSS `restricted` 默认值一致的 Helm Chart 位于 `deploy/helm/zeta-worker/`（支持 `tenants`、支持映射或列表的 `rules`、`auth.existingSecret`、用于双活令牌轮换的 `auth.secondarySecretKey`、`tls` 下用于 mTLS CA 根证书的 `trustCertKey` 或与 PEM 文件互斥的 Spring Boot SSL Bundle `bundle`、`podAnnotations`、`nodeSelector`、`tolerations`、`terminationGracePeriodSeconds`、`preStopSleepSeconds`、`pdb`、含 `appNamespaceSelector` 的 `networkPolicy` 与可选 Prometheus Operator `serviceMonitor`）；可直接导入的 Prometheus 告警规则与 Grafana 仪表盘位于 `deploy/observability/`（`prometheus-alerts.yaml`、`grafana-dashboard.json`）。StatefulSet 模板刻意省略 `checksum/config`，以便 `WorkerConfigReloader` 直接热更新 ConfigMap 而不触发 Pod 重启：
 
@@ -120,7 +121,236 @@ kubectl -n monitoring apply -f deploy/observability/prometheus-alerts.yaml
 
 ---
 
-## 4. 安全配置：Auth Token 与 TLS / mTLS
+## 4. 注册中心接入（Nacos / Consul / Eureka）与自定义 Worker 打包
+
+将 Zeta 接入注册中心包含两端：**Worker 将 gRPC 端口注册至实例元数据（`zeta.grpc.port`）**，以及 **App 直接发现并直连全部存活 Worker 实例**。
+
+### 4.1 Worker 注册 — 方案 A（推荐）：基于 Maven Central 自定义 Spring Boot Worker
+
+`io.github.hyshmily:zeta-worker` 已作为可组合库 JAR 发布至 Maven Central，可在自有 Worker 服务中直接搭配任意 Spring Cloud 注册中心 starter（Nacos、Consul、Eureka 或内部注册 SDK）。请选用与 Spring Boot 3.5.x 匹配的 Spring Cloud 版本（对应 `spring-cloud-commons` 4.3.x）。
+
+```xml
+<dependencies>
+  <dependency>
+    <groupId>io.github.hyshmily</groupId>
+    <artifactId>zeta-worker</artifactId>
+    <version>2.0.0</version>
+  </dependency>
+
+  <!-- 按需择一引入与 Spring Boot 3.5.x 匹配的 Spring Cloud 注册中心 starter： -->
+  <!-- Nacos:  com.alibaba.cloud:spring-cloud-starter-alibaba-nacos-discovery -->
+  <!-- Consul: org.springframework.cloud:spring-cloud-starter-consul-discovery -->
+  <!-- Eureka: org.springframework.cloud:spring-cloud-starter-netflix-eureka-client -->
+</dependencies>
+```
+
+最小启动类：
+
+```java
+@SpringBootApplication
+public class CustomWorkerApplication {
+
+  public static void main(String[] args) {
+    SpringApplication.run(CustomWorkerApplication.class, args);
+  }
+}
+```
+
+**类路径隔离说明**：库 JAR 将独立模式默认配置隔离在 `META-INF/zeta-worker/application.yml` 与 `META-INF/zeta-worker/logback-spring.xml`，仅由 `WorkerApplication`（官方容器镜像与 `-exec.jar`）加载，不会覆盖宿主应用的 `application.yml`、`server.port` 或 Logback 配置。需显式设置 `zeta.worker.enabled: true` 以激活 `WorkerAutoConfiguration`（该开关同时自动禁用全部 App 侧 Zeta 自动装配）。
+
+#### Nacos
+
+```yaml
+spring:
+  application:
+    name: zeta-worker
+  cloud:
+    nacos:
+      discovery:
+        server-addr: 127.0.0.1:8848
+        metadata:
+          "zeta.grpc.port": "9090"
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+zeta:
+  app-name: order-service
+  transport:
+    port: 9090
+  worker:
+    enabled: true
+    node-id: ${HOSTNAME:worker-1}
+    epoch-file: /var/lib/zeta/epoch
+    shutdown-drain-delay: 3s
+```
+
+#### Consul
+
+```yaml
+spring:
+  application:
+    name: zeta-worker
+  cloud:
+    consul:
+      host: 127.0.0.1
+      port: 8500
+      discovery:
+        service-name: zeta-worker
+        prefer-ip-address: true
+        health-check-path: /actuator/health/readiness
+        health-check-interval: 10s
+        metadata:
+          "zeta.grpc.port": "9090"
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+zeta:
+  app-name: order-service
+  transport:
+    port: 9090
+  worker:
+    enabled: true
+    node-id: ${HOSTNAME:worker-1}
+    epoch-file: /var/lib/zeta/epoch
+    shutdown-drain-delay: 3s
+```
+
+#### Eureka
+
+```yaml
+spring:
+  application:
+    name: zeta-worker
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://127.0.0.1:8761/eureka/
+  instance:
+    prefer-ip-address: true
+    metadata-map:
+      "zeta.grpc.port": "9090"
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+zeta:
+  app-name: order-service
+  transport:
+    port: 9090
+  worker:
+    enabled: true
+    node-id: ${HOSTNAME:worker-1}
+    epoch-file: /var/lib/zeta/epoch
+    shutdown-drain-delay: 3s
+```
+
+**外部配置中心（Nacos Config / Spring Cloud Config）**：启动期属性正常经由 Spring `Environment` 绑定；规则与 `auth-tokens` 的热更新（`WorkerConfigReloader`）监听本地 YAML 文件（`zeta.worker.rules-file`，留空时回退 `spring.config.additional-location` 下首个存在的 `file:` 路径）。使用动态配置中心时，可将变更写入/同步至该本地文件，并按需调用 `POST /actuator/zeta`（或在内部监听器中调用 `TenantRuntime.reloader()` / `RuleReloader.reload()`）触发同步热更新。
+
+### 4.2 Worker 注册 — 方案 B：官方镜像配合外部注册
+
+若不想构建自定义 JAR，可直接运行官方镜像 `ghcr.io/hyshmily/zeta-worker:2.0.0`，通过 Consul Agent、Kubernetes-to-Nacos 同步控制器（如 `nacos-sync`）或注册 Sidecar 从进程外完成注册：
+
+- **地址与端口**：Worker Pod/宿主机 IP 与 gRPC 流端口 `9090`。
+- **元数据**：`"zeta.grpc.port": "9090"`（与 App 侧 `port-meta` 参数保持一致）。
+- **就绪探针**：HTTP GET `:8080/actuator/health/readiness`（`WorkerGracefulShutdown` 停机阶段自动切为 `REFUSING_TRAFFIC`）。
+
+### 4.3 App 侧服务发现（`discovery://` 与自定义 `WorkerDiscovery`）
+
+**Spring Cloud `DiscoveryClient`（`discovery://`）**：引入 `org.springframework.cloud:spring-cloud-commons` 与对应注册中心 discovery starter（提供 `DiscoveryClient` Bean），将 `zeta.workers` 设为单条 URI：
+
+```yaml
+zeta:
+  app-name: order-service
+  workers:
+    - "discovery://zeta-worker?port-meta=zeta.grpc.port&default-port=9090"
+```
+
+`DiscoveryClientWorkerDiscovery` 读取 `port-meta` 元数据键（默认 `zeta.grpc.port`，缺失时回退 `default-port=9090`），自动监听 Spring Cloud `HeartbeatEvent` 与 `InstanceRegisteredEvent` 触发推送刷新，并保留 `zeta.transport.discovery-refresh`（默认 `30s`）作为轮询兜底。空列表或查询异常不会断开已有活跃连接。
+
+**自定义 `WorkerDiscovery` SPI（非 Spring Cloud 场景）**：接入原生 Nacos `NamingService`、Consul 客户端或 Kubernetes EndpointSlice Watch 时，注册 `@Bean WorkerDiscovery` 即可自动激活集群模式，无需配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）：
+
+```java
+@Bean
+WorkerDiscovery nacosWorkerDiscovery(NamingService naming) {
+  return new WorkerDiscovery() {
+    @Override
+    public List<WorkerEndpoint> resolve() {
+      try {
+        return naming
+          .selectInstances("zeta-worker", true)
+          .stream()
+          .map((inst) ->
+            new WorkerEndpoint(
+              inst.getIp(),
+              Integer.parseInt(inst.getMetadata().getOrDefault("zeta.grpc.port", "9090"))
+            )
+          )
+          .toList();
+      } catch (Exception e) {
+        return List.of(); // 返回空列表以在瞬时故障时保留现有活跃连接
+      }
+    }
+
+    @Override
+    public boolean isDynamic() {
+      return true;
+    }
+
+    @Override
+    public AutoCloseable subscribe(Runnable onChange) {
+      EventListener listener = (event) -> onChange.run();
+      try {
+        naming.subscribe("zeta-worker", listener);
+      } catch (Exception e) {
+        throw new IllegalStateException("Failed to subscribe to zeta-worker", e);
+      }
+      return () -> naming.unsubscribe("zeta-worker", listener);
+    }
+  };
+}
+```
+
+### 4.4 拓扑与持久化提醒
+
+- **直连全网格（`N×M`），严禁挂载单一 VIP**：每个 App 实例必须直连每一台发现的 Worker，使一致性哈希将同一个 Key 路由到同一滑动窗口并从该归属节点接收决策。切勿将 Worker 置于单一 L4/L7 负载均衡 VIP 或 `dns:///` 轮询代理之后，否则单 Key 计数会被拆散到多个窗口。
+- **稳定身份与 Epoch 持久化**：保持确定性的 `zeta.worker.node-id`（或 `INSTANCE_ID` / StatefulSet 主机名），并持久化 `zeta.worker.epoch-file` 以保证重启后 `epoch` 严格单调递增。
+
+---
+
+## 5. 安全配置：Auth Token 与 TLS / mTLS
 
 ### 共享 Auth Token 与双活无损轮换
 
@@ -192,7 +422,7 @@ zeta:
 
 ---
 
-## 5. 滚动更新规则与 `rulesHash` 核对
+## 6. 滚动更新规则与 `rulesHash` 核对
 
 外置规则位于 `/etc/zeta/application.yml`，使用扁平化的 `zeta.worker.defaults` 与 `zeta.worker.rules[]` 结构（支持 `defaults` 局部覆盖）：
 
@@ -250,7 +480,7 @@ done
 
 ---
 
-## 6. 部署后冒烟验证
+## 7. 部署后冒烟验证
 
 使用零第三方依赖的 `scripts/worker_smoke.py` 校验存活、就绪、Prometheus 指标（`zeta_worker_*`）与 gRPC TCP 监听：
 
@@ -273,10 +503,10 @@ python3 scripts/worker_smoke.py --mode verify --http http://127.0.0.1:8080 --grp
 
 ---
 
-## 7. Day-2 运维要点
+## 8. Day-2 运维要点
 
 - **扩缩容**：`kubectl -n orders scale statefulset/zeta-worker --replicas=3`。使用 `dns://zeta-worker` 的 App 会在下一个 `zeta.transport.discovery-refresh` 周期（默认 `30s`）自动发现新副本，无需重启 App。静态列表（`FixedWorkerDiscovery`）跳过后台轮询；自定义 `WorkerDiscovery` Bean 可通过 `subscribe(Runnable)` 主动推送变更。
 - **缩容与 PVC 保留**：`whenScaled: Retain` 会保留旧副本的 epoch PVC，以便重新扩容时延续单调性；仅在确认永久下线后再手动清理。
 - **堆与跟踪容量**：`zeta.worker.max-tracked-keys: 0`（默认）自动按最大堆的 30% 估算并钳制在 `[10_000, 1_000_000]`。扩容前重点观察 `zeta.worker.window.evictions{reason="capacity"}` 与 `zeta.worker.hot.capacity.rejected`。
 - **Keep-Alive 兼容性**：Worker 自动放宽 `permitKeepAlive = min(7.5s, 3/4 * keepAlive)`，App 与 Worker 无需强行对齐 `keep-alive-time` 即可避免 `GOAWAY too_many_pings`。
-- **发行包校验**：发行压缩包（`zeta-worker-v2.0.0.{zip,tar.gz}`）在包含 `worker/` 与 `docs/` 的同时一并打包 `deploy/`（Helm Chart 与可观测套件）。从 GitHub Releases 下载发行资产后，使用 `sha256sum -c SHA256SUMS.txt` 校验完整性。
+- **发行包校验**：`zeta-worker-2.0.0.jar`、`-sources.jar` 与 `-javadoc.jar` 已随 `zeta`、`zeta-transport-grpc` 一并发布至 Maven Central。GitHub Releases 同时附带上述 JAR、`zeta-worker-2.0.0-exec.jar` 以及打包了 `deploy/`（Helm Chart 与可观测套件）、`worker/` 与 `docs/` 的发行压缩包（`zeta-worker-v2.0.0.{zip,tar.gz}`）。下载 GitHub Release 资产后请使用 `sha256sum -c SHA256SUMS.txt` 校验完整性。

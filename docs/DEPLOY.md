@@ -2,23 +2,24 @@
 
 # Zeta Deployment Guide
 
-Day-1 deployment and Day-2 operations guide for the standalone Zeta Worker (`ghcr.io/hyshmily/zeta-worker:2.0.0`) across Docker, Docker Compose, Kubernetes, and bare-metal/VM runtimes.
+Day-1 deployment and Day-2 operations guide for the standalone Zeta Worker (`ghcr.io/hyshmily/zeta-worker:2.0.0`) and custom Spring Boot Workers (`io.github.hyshmily:zeta-worker:2.0.0`) across Docker, Docker Compose, Kubernetes, service registries (Nacos / Consul / Eureka / Spring Cloud), and bare-metal/VM runtimes.
 
 ## Table of Contents
 
 - [1. Runtime Requirements and Image Layout](#1-runtime-requirements-and-image-layout)
 - [2. Docker and Docker Compose](#2-docker-and-docker-compose)
 - [3. Kubernetes StatefulSet](#3-kubernetes-statefulset)
-- [4. Security: Auth Token and TLS / mTLS](#4-security-auth-token-and-tls--mtls)
-- [5. Rolling Rule Updates and `rulesHash` Verification](#5-rolling-rule-updates-and-ruleshash-verification)
-- [6. Post-Deploy Smoke Verification](#6-post-deploy-smoke-verification)
-- [7. Day-2 Operations](#7-day-2-operations)
+- [4. Service Registry Integration (Nacos / Consul / Eureka) and Custom Worker Packaging](#4-service-registry-integration-nacos--consul--eureka-and-custom-worker-packaging)
+- [5. Security: Auth Token and TLS / mTLS](#5-security-auth-token-and-tls--mtls)
+- [6. Rolling Rule Updates and `rulesHash` Verification](#6-rolling-rule-updates-and-ruleshash-verification)
+- [7. Post-Deploy Smoke Verification](#7-post-deploy-smoke-verification)
+- [8. Day-2 Operations](#8-day-2-operations)
 
 ---
 
 ## 1. Runtime Requirements and Image Layout
 
-- **Ports**: `9090` (gRPC stream endpoint: App uplinks in, decisions/heartbeats/snapshots out), `8080` (Spring Boot Actuator management: `health,prometheus` exposed by bundled `application.yml`).
+- **Ports**: `9090` (gRPC stream endpoint: App uplinks in, decisions/heartbeats/snapshots out), `8080` (Spring Boot Actuator management: `health,prometheus` exposed by bundled `META-INF/zeta-worker/application.yml`, loaded only by standalone `WorkerApplication`).
 - **Shutdown**: `spring.lifecycle.timeout-per-shutdown-phase: 15s` (drain streams and final decision queues cleanly on `SIGTERM`).
 - **Container image (`worker/Dockerfile`)**:
   - Multi-stage Spring Boot 3.5 layered extract (`java -Djarmode=tools -jar app.jar extract --layers --destination extracted`).
@@ -109,7 +110,7 @@ zeta:
     - dns://zeta-worker
 ```
 
-For cross-namespace access, use `dns://zeta-worker.orders.svc.cluster.local?port=stream` and widen the `NetworkPolicy` `ingress.from` selector accordingly. Apps running on Spring Cloud (with optional `org.springframework.cloud:spring-cloud-commons` and a `DiscoveryClient` bean) can point `zeta.workers` at `discovery://<serviceId>[?port-meta=zeta.grpc.port&default-port=9090]` and register Worker instances with `zeta.grpc.port: "9090"` metadata (pushes react to `HeartbeatEvent` / `InstanceRegisteredEvent`). Apps using another registry (for example EndpointSlice watches, Nacos, or Consul) can register a `@Bean WorkerDiscovery` implementing `resolve()`, `isDynamic()`, and optional push `subscribe(Runnable)`; registering the bean automatically activates cluster mode without setting `zeta.workers` (unless `zeta.cluster.enabled=false`).
+For cross-namespace access, use `dns://zeta-worker.orders.svc.cluster.local?port=stream` and widen the `NetworkPolicy` `ingress.from` selector accordingly. For Spring Cloud (`discovery://`), Nacos, Consul, Eureka, custom `WorkerDiscovery`, and embedding `io.github.hyshmily:zeta-worker` in your own Spring Boot Worker, see [§4 Service Registry Integration and Custom Worker Packaging](#4-service-registry-integration-nacos--consul--eureka-and-custom-worker-packaging).
 
 A Helm chart matching these PSS `restricted` defaults lives at `deploy/helm/zeta-worker/` (supporting `tenants`, `rules` as map or list, `auth.existingSecret`, `auth.secondarySecretKey` for dual-active token rotation, `tls` with `trustCertKey` for mTLS CA roots or `bundle` for a Spring Boot SSL bundle mutually exclusive with PEM files, `podAnnotations`, `nodeSelector`, `tolerations`, `terminationGracePeriodSeconds`, `preStopSleepSeconds`, `pdb`, `networkPolicy` including `appNamespaceSelector`, and optional Prometheus Operator `serviceMonitor`), alongside ready-to-import Prometheus alert rules and Grafana dashboards under `deploy/observability/` (`prometheus-alerts.yaml`, `grafana-dashboard.json`). The StatefulSet template intentionally omits `checksum/config` so `WorkerConfigReloader` hot-reloads ConfigMap updates without pod restarts:
 
@@ -120,7 +121,236 @@ kubectl -n monitoring apply -f deploy/observability/prometheus-alerts.yaml
 
 ---
 
-## 4. Security: Auth Token and TLS / mTLS
+## 4. Service Registry Integration (Nacos / Consul / Eureka) and Custom Worker Packaging
+
+Integrating Zeta with a service registry has two halves: **Workers register their gRPC port** (in instance metadata under `zeta.grpc.port`) and **Apps discover every live Worker instance directly**.
+
+### 4.1 Worker Registration — Path A (Recommended): Custom Spring Boot Worker
+
+`io.github.hyshmily:zeta-worker` is published to Maven Central as a composable library JAR so you can bundle any Spring Cloud discovery starter (Nacos, Consul, Eureka, or internal registry SDK) into your own Worker service. Match your Spring Cloud release train to Spring Boot 3.5.x (`spring-cloud-commons` 4.3.x).
+
+```xml
+<dependencies>
+  <dependency>
+    <groupId>io.github.hyshmily</groupId>
+    <artifactId>zeta-worker</artifactId>
+    <version>2.0.0</version>
+  </dependency>
+
+  <!-- Pick one discovery starter matching your Spring Boot 3.5.x Spring Cloud release train: -->
+  <!-- Nacos:  com.alibaba.cloud:spring-cloud-starter-alibaba-nacos-discovery -->
+  <!-- Consul: org.springframework.cloud:spring-cloud-starter-consul-discovery -->
+  <!-- Eureka: org.springframework.cloud:spring-cloud-starter-netflix-eureka-client -->
+</dependencies>
+```
+
+Minimal entry point:
+
+```java
+@SpringBootApplication
+public class CustomWorkerApplication {
+
+  public static void main(String[] args) {
+    SpringApplication.run(CustomWorkerApplication.class, args);
+  }
+}
+```
+
+**Classpath safety**: The library JAR isolates its standalone defaults under `META-INF/zeta-worker/application.yml` and `META-INF/zeta-worker/logback-spring.xml`. Those files are loaded only by `WorkerApplication` (the official container image and `-exec.jar`), so they never override your host app's `application.yml`, `server.port`, or Logback configuration. Set `zeta.worker.enabled: true` explicitly to activate `WorkerAutoConfiguration`, which automatically disables all App-side Zeta auto-configurations.
+
+#### Nacos
+
+```yaml
+spring:
+  application:
+    name: zeta-worker
+  cloud:
+    nacos:
+      discovery:
+        server-addr: 127.0.0.1:8848
+        metadata:
+          "zeta.grpc.port": "9090"
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+zeta:
+  app-name: order-service
+  transport:
+    port: 9090
+  worker:
+    enabled: true
+    node-id: ${HOSTNAME:worker-1}
+    epoch-file: /var/lib/zeta/epoch
+    shutdown-drain-delay: 3s
+```
+
+#### Consul
+
+```yaml
+spring:
+  application:
+    name: zeta-worker
+  cloud:
+    consul:
+      host: 127.0.0.1
+      port: 8500
+      discovery:
+        service-name: zeta-worker
+        prefer-ip-address: true
+        health-check-path: /actuator/health/readiness
+        health-check-interval: 10s
+        metadata:
+          "zeta.grpc.port": "9090"
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+zeta:
+  app-name: order-service
+  transport:
+    port: 9090
+  worker:
+    enabled: true
+    node-id: ${HOSTNAME:worker-1}
+    epoch-file: /var/lib/zeta/epoch
+    shutdown-drain-delay: 3s
+```
+
+#### Eureka
+
+```yaml
+spring:
+  application:
+    name: zeta-worker
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://127.0.0.1:8761/eureka/
+  instance:
+    prefer-ip-address: true
+    metadata-map:
+      "zeta.grpc.port": "9090"
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+zeta:
+  app-name: order-service
+  transport:
+    port: 9090
+  worker:
+    enabled: true
+    node-id: ${HOSTNAME:worker-1}
+    epoch-file: /var/lib/zeta/epoch
+    shutdown-drain-delay: 3s
+```
+
+**External config centers (Nacos Config / Spring Cloud Config)**: Startup properties bind normally through Spring `Environment`. Live rule and `auth-tokens` hot-reload (`WorkerConfigReloader`) watches a local YAML file (`zeta.worker.rules-file`, falling back to the first existing `file:` entry in `spring.config.additional-location`). When using a dynamic config center, write/sync updates to that local file and optionally call `POST /actuator/zeta` (or invoke `TenantRuntime.reloader()` / `RuleReloader.reload()` synchronously from an internal listener).
+
+### 4.2 Worker Registration — Path B: Official Image with External Registration
+
+If you prefer not to build a custom JAR, run `ghcr.io/hyshmily/zeta-worker:2.0.0` unchanged and register each replica from outside the process using a Consul Agent definition, a Kubernetes-to-Nacos sync controller (such as `nacos-sync`), or a registration sidecar:
+
+- **Address & port**: Worker pod/host IP with gRPC stream port `9090`.
+- **Metadata**: `"zeta.grpc.port": "9090"` (matching the App's `port-meta` query parameter).
+- **Readiness check**: HTTP GET on port `8080`, path `/actuator/health/readiness` (flips to `REFUSING_TRAFFIC` during `WorkerGracefulShutdown`).
+
+### 4.3 App Discovery (`discovery://` and Custom `WorkerDiscovery`)
+
+**Spring Cloud `DiscoveryClient` (`discovery://`)**: Add `org.springframework.cloud:spring-cloud-commons` and your registry's discovery starter (providing a `DiscoveryClient` bean), then point `zeta.workers` at a single URI:
+
+```yaml
+zeta:
+  app-name: order-service
+  workers:
+    - "discovery://zeta-worker?port-meta=zeta.grpc.port&default-port=9090"
+```
+
+`DiscoveryClientWorkerDiscovery` reads the `port-meta` metadata key (default `zeta.grpc.port`, falling back to `default-port=9090`), reacts to Spring Cloud `HeartbeatEvent` and `InstanceRegisteredEvent` notifications for push updates, and keeps `zeta.transport.discovery-refresh` (default `30s`) as a polling fallback. Empty or failed lookups never drop active connections.
+
+**Custom `WorkerDiscovery` SPI (non-Spring-Cloud)**: For native Nacos `NamingService`, Consul clients, or Kubernetes EndpointSlice watches, expose a `@Bean WorkerDiscovery` — registering it automatically activates cluster mode without setting `zeta.workers` (unless `zeta.cluster.enabled=false`):
+
+```java
+@Bean
+WorkerDiscovery nacosWorkerDiscovery(NamingService naming) {
+  return new WorkerDiscovery() {
+    @Override
+    public List<WorkerEndpoint> resolve() {
+      try {
+        return naming
+          .selectInstances("zeta-worker", true)
+          .stream()
+          .map((inst) ->
+            new WorkerEndpoint(
+              inst.getIp(),
+              Integer.parseInt(inst.getMetadata().getOrDefault("zeta.grpc.port", "9090"))
+            )
+          )
+          .toList();
+      } catch (Exception e) {
+        return List.of(); // empty preserves live streams on transient errors
+      }
+    }
+
+    @Override
+    public boolean isDynamic() {
+      return true;
+    }
+
+    @Override
+    public AutoCloseable subscribe(Runnable onChange) {
+      EventListener listener = (event) -> onChange.run();
+      try {
+        naming.subscribe("zeta-worker", listener);
+      } catch (Exception e) {
+        throw new IllegalStateException("Failed to subscribe to zeta-worker", e);
+      }
+      return () -> naming.unsubscribe("zeta-worker", listener);
+    }
+  };
+}
+```
+
+### 4.4 Topology and Persistence Reminders
+
+- **Full mesh (`N×M`), never a single VIP**: Every App instance must connect directly to every discovered Worker so consistent hashing routes each key to the same sliding window and returns decisions from that owner. Do **not** place Workers behind a single L4/L7 load-balanced VIP or `dns:///` round-robin proxy, which splits one key's counts across separate windows.
+- **Stable identity and epoch**: Keep a deterministic `zeta.worker.node-id` (or `INSTANCE_ID` / StatefulSet hostname) and persist `zeta.worker.epoch-file` across restarts so `epoch` stays strictly monotonic.
+
+---
+
+## 5. Security: Auth Token and TLS / mTLS
 
 ### Shared Auth Token and Dual-Active Rotation
 
@@ -192,7 +422,7 @@ See [SECURITY.md](../SECURITY.md) for disclosure SLAs and management-port protec
 
 ---
 
-## 5. Rolling Rule Updates and `rulesHash` Verification
+## 6. Rolling Rule Updates and `rulesHash` Verification
 
 External Worker rules live in `/etc/zeta/application.yml` using the flat `zeta.worker.defaults` and `zeta.worker.rules[]` schema (partial `defaults` overrides are supported):
 
@@ -250,7 +480,7 @@ A mismatch indicates a pod has not yet picked up the refreshed ConfigMap (or rej
 
 ---
 
-## 6. Post-Deploy Smoke Verification
+## 7. Post-Deploy Smoke Verification
 
 Use the stdlib-only verifier in `scripts/worker_smoke.py` to check liveness, readiness, Prometheus metrics (`zeta_worker_*`), and the gRPC TCP listener:
 
@@ -273,10 +503,10 @@ Expected output:
 
 ---
 
-## 7. Day-2 Operations
+## 8. Day-2 Operations
 
 - **Scaling**: `kubectl -n orders scale statefulset/zeta-worker --replicas=3`. Apps using `dns://zeta-worker` pick up the new pod on the next `zeta.transport.discovery-refresh` cycle (default `30s`) with no App restart. Static lists (`FixedWorkerDiscovery`) skip background polling; custom `WorkerDiscovery` beans may push updates via `subscribe(Runnable)`.
 - **Scale-down and PVCs**: `whenScaled: Retain` keeps orphaned epoch PVCs so re-scaling preserves monotonicity. Delete old PVCs only after confirming permanent decommissioning.
 - **Heap sizing**: `zeta.worker.max-tracked-keys: 0` (default) auto-sizes the window cap to 30% of max heap clamped to `[10_000, 1_000_000]`. Watch `zeta.worker.window.evictions{reason="capacity"}` and `zeta.worker.hot.capacity.rejected` in Prometheus before adjusting memory limits or `max-tracked-keys`.
 - **Keep-alive**: Workers automatically allow `permitKeepAlive = min(7.5s, 3/4 * keepAlive)`. Apps and Workers do not need identical `keep-alive-time` values to avoid `GOAWAY too_many_pings`.
-- **Release artifact verification**: Release archives (`zeta-worker-v2.0.0.{zip,tar.gz}`) bundle `deploy/` (Helm chart and observability pack) alongside `worker/` and `docs/`. When downloading archives from GitHub Releases, verify checksums against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`).
+- **Release artifact verification**: `zeta-worker-2.0.0.jar`, `-sources.jar`, and `-javadoc.jar` are published to Maven Central alongside `zeta` and `zeta-transport-grpc`. GitHub Releases attach those jars together with `zeta-worker-2.0.0-exec.jar` and release archives (`zeta-worker-v2.0.0.{zip,tar.gz}`) bundling `deploy/` (Helm chart and observability pack), `worker/`, and `docs/`. Verify downloaded GitHub Release archives against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`).

@@ -10,16 +10,16 @@ decisions, connected by direct gRPC connections — one uplink and one downlink 
 Coordinates:
 `io.github.hyshmily:zeta:2.0.0`.
 
-| Module                        | Ships                                 | Contains                                                                                                                                                                               |
-| ----------------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `testing/testkit/`            | never                                 | shared JUnit 5 annotations, deterministic clock/concurrency helpers (`VirtualClock`, `RaceGate`, `RecordingExecutor`, `Await`), hygiene extensions, and `ZetaArchitectureRules`        |
-| `common/`                     | Maven Central (`zeta`)                | facade, cache engine, detection sketch, sync, reporter, annotations, actuator, the transport SPI (`ReportSink`/`SyncSink`/`FrameSender`) and the wire format (`WireFrame`/`WireCodec`) |
-| `transport-grpc/`             | Maven Central (`zeta-transport-grpc`) | the stream transport: frame marshallers, App links, Worker endpoint and session fan-out                                                                                                |
-| `worker/`                     | container only (`zeta-worker`)        | ingest, sliding window, rule resolution, HOT registry, decision broadcast, heartbeat                                                                                                   |
-| `testing/integration-tests/`  | never                                 | cross-module E2E/simulation tests, `IntegrationArchitectureRulesTest`, and repo-wide `TestHygieneTest`                                                                                 |
-| `testing/coverage-report/`    | never                                 | aggregated JaCoCo coverage report (`testing/coverage-report/target/site/jacoco-aggregate/`)                                                                                            |
-| `testing/concurrency-verify/` | never (`-Pconcurrency` only)          | Lincheck 4.0 linearizability/invariant tests and JCStress 0.16 memory-model tests                                                                                                      |
-| `benchmark/`                  | never                                 | JMH throughput/latency benchmarks, `ObjectLayoutAudit` (JOL 0.17), and the offline 9-scenario detection-accuracy audit (`DetectionAccuracyAudit`)                                      |
+| Module                        | Ships                                     | Contains                                                                                                                                                                               |
+| ----------------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `testing/testkit/`            | never                                     | shared JUnit 5 annotations, deterministic clock/concurrency helpers (`VirtualClock`, `RaceGate`, `RecordingExecutor`, `Await`), hygiene extensions, and `ZetaArchitectureRules`        |
+| `common/`                     | Maven Central (`zeta`)                    | facade, cache engine, detection sketch, sync, reporter, annotations, actuator, the transport SPI (`ReportSink`/`SyncSink`/`FrameSender`) and the wire format (`WireFrame`/`WireCodec`) |
+| `transport-grpc/`             | Maven Central (`zeta-transport-grpc`)     | the stream transport: frame marshallers, App links, Worker endpoint and session fan-out                                                                                                |
+| `worker/`                     | Maven Central & container (`zeta-worker`) | ingest, sliding window, rule resolution, HOT registry, decision broadcast, heartbeat                                                                                                   |
+| `testing/integration-tests/`  | never                                     | cross-module E2E/simulation tests, `IntegrationArchitectureRulesTest`, and repo-wide `TestHygieneTest`                                                                                 |
+| `testing/coverage-report/`    | never                                     | aggregated JaCoCo coverage report (`testing/coverage-report/target/site/jacoco-aggregate/`)                                                                                            |
+| `testing/concurrency-verify/` | never (`-Pconcurrency` only)              | Lincheck 4.0 linearizability/invariant tests and JCStress 0.16 memory-model tests                                                                                                      |
+| `benchmark/`                  | never                                     | JMH throughput/latency benchmarks, `ObjectLayoutAudit` (JOL 0.17), and the offline 9-scenario detection-accuracy audit (`DetectionAccuracyAudit`)                                      |
 
 `common` never imports `worker`; `transport-grpc` depends on `common` and is the only module that
 imports gRPC. The shared wire contracts (`ZetaDecision`, `ReportMessage`,
@@ -38,7 +38,7 @@ prewarm and `KeepWarm` (heat never rewrites entry TTLs). Read paths never wait f
 
 ```bash
 mvn clean package                                                   # all modules
-mvn clean package -P release -Dmaven.test.skip=true -pl .,common,transport-grpc -am  # GPG signing for Maven Central
+mvn clean package -P release -Dmaven.test.skip=true -pl .,common,transport-grpc,worker -am  # GPG signing for Maven Central
 mvn test                                                            # unit + contract tests across default modules
 mvn verify                                                          # full verification, JaCoCo check & aggregate report
 mvn -pl common -am test                                             # common module, reactor build
@@ -50,8 +50,8 @@ mvn -Pconcurrency -DskipTests package -pl testing/concurrency-verify -am # shade
 java -jar testing/concurrency-verify/target/jcstress.jar -m quick   # JCStress 0.16 quick memory-model run
 mvn -Pmutation test-compile org.pitest:pitest-maven:mutationCoverage -pl common,transport-grpc,worker -am  # PIT 1.31.0 (14 core classes across 3 modules)
 mvn -Pfuzz test -pl common -am                                      # Jazzer 0.30.0 WireCodec fuzzing
-mvn package -P artifacts -Dmaven.test.skip=true -pl common,transport-grpc -am  # sources & Javadoc jars for published modules
-mvn clean package -DskipTests; mvn clean package -P release -Dmaven.test.skip=true -pl .,common,transport-grpc -am  # release without re-running tests
+mvn package -P artifacts -Dmaven.test.skip=true -pl common,transport-grpc,worker -am  # sources & Javadoc jars for published modules
+mvn clean package -DskipTests; mvn clean package -P release -Dmaven.test.skip=true -pl .,common,transport-grpc,worker -am  # release without re-running tests
 mvn -q -DskipTests package -pl benchmark -am
 java -jar benchmark/target/benchmarks.jar HotHitBenchmark           # manual, never CI
 python3 scripts/verify_release.py                                   # check release jars, flattened POMs & Java 17 bytecode
