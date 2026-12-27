@@ -47,6 +47,7 @@
 - [致谢与许可](#致谢与许可)
 - [配置参考（CONFIG.zh.md）](docs/CONFIG.zh.md)
 - [监控指南（MONITOR.zh.md）](docs/MONITOR.zh.md)
+- [部署指南（DEPLOY.zh.md）](docs/DEPLOY.zh.md)
 
 ## 核心特性
 
@@ -125,9 +126,19 @@ Zeta 不引入 `Paxos` / `Raft` 等共识协议，也不依赖外部 `MQ`，而�
 
 ## 快速开始
 
-**1. 单机模式** · <sub>单 App，无 Worker</sub>
+| 场景                                    | App 依赖与服务发现                              | Worker 部署                            | 快速跳转                                                                                                                                                     |
+| :-------------------------------------- | :---------------------------------------------- | :------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 单机本地模式                            | `zeta`（零 YAML）                               | 无需部署                               | [§1 单机模式](#1-单机模式)                                                                                                                                   |
+| 本地开发 / VM / Docker                  | `zeta-transport-grpc` + 静态 `host:port`        | Compose / Docker / JAR                 | [§2 App](#2-集群模式部署-app) · [§3 Worker](#3-集群模式部署-worker) · [DEPLOY §2](docs/DEPLOY.zh.md#2-docker-与-docker-compose)                              |
+| Kubernetes（生产推荐）                  | `zeta-transport-grpc` + `dns://zeta-worker`     | StatefulSet / Helm（`PSS restricted`） | [§2 App](#2-集群模式部署-app) · [§3 Worker](#3-集群模式部署-worker) · [DEPLOY §3](docs/DEPLOY.zh.md#3-kubernetes-statefulset)                                |
+| Spring Cloud（Nacos / Consul / Eureka） | `zeta-transport-grpc` + `discovery://`          | `zeta-worker` Starter 或外部同步       | [§2 App](#2-集群模式部署-app) · [§3 Worker](#3-集群模式部署-worker) · [DEPLOY §4](docs/DEPLOY.zh.md#4-注册中心接入nacos--consul--eureka与自定义-worker-打包) |
+| 自定义注册中心 / 非 Spring Cloud        | `zeta-transport-grpc` + `@Bean WorkerDiscovery` | 官方镜像 + 外部注册                    | [§2 App](#2-集群模式部署-app) · [DEPLOY §4](docs/DEPLOY.zh.md#4-注册中心接入nacos--consul--eureka与自定义-worker-打包)                                       |
 
-引入核心依赖即可——**零行 YAML 配置**即可启用本地缓存、单飞、本地热点检测与声明式注解：
+**生产与 Day-2 运维：** [Auth Token 与 TLS/mTLS](docs/DEPLOY.zh.md#5-安全配置auth-token-与-tls--mtls) · [滚动规则更新与 `rulesHash`](docs/DEPLOY.zh.md#6-滚动更新规则与-ruleshash-核对) · [冒烟验证](docs/DEPLOY.zh.md#7-部署后冒烟验证) · [Worker 规则与多租户](docs/CONFIG.zh.md#9-worker-配置与规则) · [Day-2 运维要点](docs/DEPLOY.zh.md#8-day-2-运维要点)
+
+### 1. 单机模式
+
+<sub>单 App，无 Worker</sub> — 引入核心依赖即可，**零行 YAML 配置**即可启用本地缓存、单飞、本地热点检测与声明式注解：
 
 ```xml
 <dependency>
@@ -153,7 +164,7 @@ management:
 curl -s localhost:8080/actuator/zeta | jq '{topKeys: .local.topKeys, cacheSize: .local.cacheSize, topKCount: .local.topKCount, cacheHitRate: .local.cacheHitRate}'
 ```
 
-**2. 集群模式 — 部署 App**
+### 2. 集群模式：部署 App
 
 将单机依赖替换为单一 `gRPC` 传输模块（传递引入 `zeta`）：
 
@@ -208,9 +219,11 @@ zeta:
   workers: ["discovery://zeta-worker"] # 需可选依赖 spring-cloud-commons 与 DiscoveryClient（Nacos / Consul / Eureka），见 docs/DEPLOY.zh.md
 ```
 
-**3. 集群模式 — 部署 Worker** · <sub>规则配置适用于所有部署方式</sub>
+接入非 Spring Cloud 注册中心（如原生 Nacos SDK、Consul 客户端或 EndpointSlice Watch）时，注册 `@Bean WorkerDiscovery` 即可自动激活集群模式，无需再配置 `zeta.workers`，详见[部署指南 §4](docs/DEPLOY.zh.md#4-注册中心接入nacos--consul--eureka与自定义-worker-打包)。
 
-Worker 镜像默认启用自身服务并暴露 `health,prometheus`。挂载在 `/etc/zeta/application.yml` 的外部配置支持 `zeta.worker.defaults` 局部覆盖与扁平 `match:` 规则语法：
+### 3. 集群模式：部署 Worker
+
+<sub>规则配置适用于所有部署方式</sub> — Worker 镜像默认启用自身服务并暴露 `health,prometheus`。挂载在 `/etc/zeta/application.yml` 的外部配置支持 `zeta.worker.defaults` 局部覆盖与扁平 `match:` 规则语法：
 
 ```yaml
 zeta:
@@ -243,7 +256,7 @@ ZETA_APP_NAME=order-service docker compose -f worker/docker-compose.yml --profil
 docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml up -d --build    # 先 mvn clean package -pl worker -am 后本地构建
 ```
 
-**方式 B · 独立 Docker 容器**
+**方式 B · 独立 Docker 容器** · <sub>单机容器运行</sub>
 
 ```bash
 docker run -d --name zeta-worker -p 9090:9090 \
@@ -251,7 +264,7 @@ docker run -d --name zeta-worker -p 9090:9090 \
   -v zeta_worker_epoch:/var/lib/zeta ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-**方式 C · Kubernetes StatefulSet**
+**方式 C · Kubernetes StatefulSet** · <sub>Kubernetes 生产部署（清单与 Helm）</sub>
 
 `worker/kubernetes.yaml`（及 Helm Chart `deploy/helm/zeta-worker/`）与命名空间无关并遵循 PSS `restricted`，可部署至任意命名空间：
 
@@ -263,14 +276,14 @@ kubectl -n orders scale statefulset/zeta-worker --replicas=3
 
 规则热更新、`rulesHash` 校验、`auth-tokens`/TLS 轮换与 `scripts/worker_smoke.py --mode verify` 见[部署指南](docs/DEPLOY.zh.md)。
 
-**方式 D · 直接运行 Worker JAR**
+**方式 D · 直接运行 Worker JAR** · <sub>物理机 / 虚拟机部署</sub>
 
 ```sh
 mvn clean package -pl worker -am
 java -jar worker/target/zeta-worker-2.0.0-exec.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
 
-**方式 E · Maven 依赖自定义组装** · <sub>按需集成 Nacos / Consul / Eureka 或企业内部 Starter</sub>
+**方式 E · Maven 依赖自定义组装** · <sub>Nacos / Consul / Eureka 或企业内部 Starter</sub>
 
 ```xml
 <dependency>

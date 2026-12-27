@@ -48,6 +48,7 @@ At the same time, Zeta returns control to your application via extension points:
 - [Acknowledgments & License](#acknowledgments--license)
 - [Configuration Reference (CONFIG.md)](docs/CONFIG.md)
 - [Monitoring Guide (MONITOR.md)](docs/MONITOR.md)
+- [Deployment Guide (DEPLOY.md)](docs/DEPLOY.md)
 
 ## Key Features
 
@@ -126,9 +127,19 @@ Zeta introduces neither consensus protocols like `Paxos` / `Raft` nor an externa
 
 ## Quick Start
 
-**1. Standalone Mode** · <sub>Single App, No Worker</sub>
+| Scenario                               | App Artifact & Discovery                        | Worker Deployment                      | Quick Jump                                                                                                                                                                                                  |
+| :------------------------------------- | :---------------------------------------------- | :------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Single instance (local-only)           | `zeta` (zero YAML)                              | None required                          | [§1 Standalone](#1-standalone-mode)                                                                                                                                                                         |
+| Local dev / VM / Docker                | `zeta-transport-grpc` + static `host:port`      | Compose / Docker / JAR                 | [§2 App](#2-cluster-mode-deploying-the-app) · [§3 Worker](#3-cluster-mode-deploying-workers) · [DEPLOY §2](docs/DEPLOY.md#2-docker-and-docker-compose)                                                      |
+| Kubernetes (recommended)               | `zeta-transport-grpc` + `dns://zeta-worker`     | StatefulSet / Helm (`PSS restricted`)  | [§2 App](#2-cluster-mode-deploying-the-app) · [§3 Worker](#3-cluster-mode-deploying-workers) · [DEPLOY §3](docs/DEPLOY.md#3-kubernetes-statefulset)                                                         |
+| Spring Cloud (Nacos / Consul / Eureka) | `zeta-transport-grpc` + `discovery://`          | `zeta-worker` starter or external sync | [§2 App](#2-cluster-mode-deploying-the-app) · [§3 Worker](#3-cluster-mode-deploying-workers) · [DEPLOY §4](docs/DEPLOY.md#4-service-registry-integration-nacos--consul--eureka-and-custom-worker-packaging) |
+| Custom registry / non-Spring-Cloud     | `zeta-transport-grpc` + `@Bean WorkerDiscovery` | Official image + external registration | [§2 App](#2-cluster-mode-deploying-the-app) · [DEPLOY §4](docs/DEPLOY.md#4-service-registry-integration-nacos--consul--eureka-and-custom-worker-packaging)                                                  |
 
-Add the core dependency — **zero YAML is required** to enable local caching, SingleFlight, local hotkey detection, and declarative annotations:
+**Production & Day-2 Operations:** [Auth Token & TLS/mTLS](docs/DEPLOY.md#5-security-auth-token-and-tls--mtls) · [Rolling Rule Updates & `rulesHash`](docs/DEPLOY.md#6-rolling-rule-updates-and-ruleshash-verification) · [Smoke Verification](docs/DEPLOY.md#7-post-deploy-smoke-verification) · [Worker Rules & Multi-Tenancy](docs/CONFIG.md#9-worker-configuration-and-rules) · [Day-2 Operations](docs/DEPLOY.md#8-day-2-operations)
+
+### 1. Standalone Mode
+
+<sub>Single App, no Worker</sub> — add the core dependency; **zero YAML is required** to enable local caching, SingleFlight, local hotkey detection, and declarative annotations:
 
 ```xml
 <dependency>
@@ -154,7 +165,7 @@ Verify local status:
 curl -s localhost:8080/actuator/zeta | jq '{topKeys: .local.topKeys, cacheSize: .local.cacheSize, topKCount: .local.topKCount, cacheHitRate: .local.cacheHitRate}'
 ```
 
-**2. Cluster Mode — Deploying the App**
+### 2. Cluster Mode: Deploying the App
 
 Replace the standalone dependency with the single `gRPC` transport artifact (it pulls in `zeta` transitively):
 
@@ -209,9 +220,11 @@ zeta:
   workers: ["discovery://zeta-worker"] # Optional spring-cloud-commons + DiscoveryClient (Nacos / Consul / Eureka); see docs/DEPLOY.md
 ```
 
-**3. Cluster Mode — Deploying Workers** · <sub>Rule configuration applies to all deployment modes</sub>
+For non-Spring-Cloud registries (native Nacos SDK, Consul client, or EndpointSlice watches), register a `@Bean WorkerDiscovery` to auto-activate cluster mode without `zeta.workers`; see [Deployment Guide §4](docs/DEPLOY.md#4-service-registry-integration-nacos--consul--eureka-and-custom-worker-packaging).
 
-The Worker image enables itself by default and exposes `health,prometheus`. External configuration at `/etc/zeta/application.yml` supports partial `zeta.worker.defaults` overrides and flat `match:` rules:
+### 3. Cluster Mode: Deploying Workers
+
+<sub>Rule configuration applies to all deployment modes</sub> — the Worker image enables itself by default and exposes `health,prometheus`. External configuration at `/etc/zeta/application.yml` supports partial `zeta.worker.defaults` overrides and flat `match:` rules:
 
 ```yaml
 zeta:
@@ -244,7 +257,7 @@ ZETA_APP_NAME=order-service docker compose -f worker/docker-compose.yml --profil
 docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml up -d --build    # local build after `mvn clean package -pl worker -am`
 ```
 
-**Option B · Standalone Docker Container**
+**Option B · Standalone Docker Container** · <sub>Single-host container runtime</sub>
 
 ```bash
 docker run -d --name zeta-worker -p 9090:9090 \
@@ -252,7 +265,7 @@ docker run -d --name zeta-worker -p 9090:9090 \
   -v zeta_worker_epoch:/var/lib/zeta ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-**Option C · Kubernetes StatefulSet**
+**Option C · Kubernetes StatefulSet** · <sub>Production on Kubernetes (manifest & Helm)</sub>
 
 `worker/kubernetes.yaml` (and Helm chart `deploy/helm/zeta-worker/`) is namespace-agnostic and conforms to PSS `restricted`. Deploy into any namespace:
 
@@ -264,14 +277,14 @@ kubectl -n orders scale statefulset/zeta-worker --replicas=3
 
 See [docs/DEPLOY.md](docs/DEPLOY.md) for hot-reloadable rule updates, `rulesHash` verification, `auth-tokens`/TLS rotation, and `scripts/worker_smoke.py --mode verify`.
 
-**Option D · Running the Worker JAR Directly**
+**Option D · Running the Worker JAR Directly** · <sub>VM / bare-metal runtime</sub>
 
 ```sh
 mvn clean package -pl worker -am
 java -jar worker/target/zeta-worker-2.0.0-exec.jar --spring.config.additional-location=optional:file:/etc/zeta/
 ```
 
-**Option E · Custom Spring Boot Worker (`Maven Central`)** · <sub>Add Nacos / Consul / Eureka or custom Spring Boot starters</sub>
+**Option E · Custom Spring Boot Worker (`Maven Central`)** · <sub>Nacos / Consul / Eureka or custom Spring Boot starters</sub>
 
 ```xml
 <dependency>
