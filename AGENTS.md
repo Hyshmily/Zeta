@@ -211,6 +211,33 @@ JSpecify mode.
     place — do not add new paragraphs, notes, sections or lines. If a change genuinely needs new
     explanatory text with no existing line to modify, ask the owner before adding it.
 
+## Commit messages
+
+Use the structured body style already established on `release/2.0.0` (see `46f36a32`): a
+Conventional-Commit subject, then a blank line, area headings with `-` bullets, and a closing
+`Verification:` paragraph with the exact commands and counts.
+
+```text
+<type>(<scopes>): <imperative summary under ~72 chars>
+
+<Area heading> (one per touched concern, e.g. Documentation / Deployment, CI & examples /
+Runtime (common, transport-grpc, worker))
+
+- <bullet: what changed and why, with concrete class, property, endpoint, or command names>
+- ...
+
+Verification: <commands run> PASS (<modules, tests, failures/errors, coverage>), ...
+```
+
+- Types: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`; scopes list the
+  touched areas (`common`, `transport-grpc`, `worker`, `testing`, `deploy`, `examples`, `scripts`,
+  `docs`) or `all`.
+- Group bullets by area instead of one flat list, and keep each bullet self-contained: name the
+  concrete class, property, endpoint, or command it changes.
+- End with a `Verification:` line listing every command actually run and its pass counts; never
+  claim a check that was not executed. A single-concern change may keep the body short, but the
+  subject convention and the `Verification:` line still apply.
+
 ## Design Principles
 
 - **Authority and degradation.** Heat never rewrites entry TTLs: every L1 fill, write, refresh, and

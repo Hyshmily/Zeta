@@ -87,7 +87,8 @@ Use AssertJ for assertions, deterministic helpers from `testing/testkit` (`Virtu
 2. Keep pull requests focused on a single concern; avoid unrelated formatting churn.
 3. Run the narrowest covering Maven tests, `npx prettier --check .`, and `python3 -m unittest discover -s scripts -p "test_*.py" -v` when touching scripts, workflows, POMs, metadata, wire fixtures, packaging, or docs.
 4. Fill out the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) with what changed, why, linked issues (`Closes #<id>`), any breaking changes, and the exact verification commands run.
-5. For security vulnerabilities, **do not** open a public issue or pull request — follow [SECURITY.md](SECURITY.md).
+5. Follow the commit-message structure in [AGENTS.md](AGENTS.md#commit-messages): a Conventional-Commit subject, an area-grouped bullet body, and a closing `Verification:` line with the commands actually run.
+6. For security vulnerabilities, **do not** open a public issue or pull request — follow [SECURITY.md](SECURITY.md).
 
 ## License
 

@@ -25,6 +25,7 @@
 - [ ] Updated both `docs/MONITOR.md` + `docs/MONITOR.zh.md` (if endpoints or Micrometer meters changed)
 - [ ] Updated `docs/DEPLOY.md` + `docs/DEPLOY.zh.md` and `CHANGELOG.md` (`[Unreleased]`) (if deployment, upgrade, or user-facing behavior changed)
 - [ ] Updated `CONTEXT.md` or `docs/design/*.md` (if domain terms or design invariants changed)
+- [ ] Commit messages follow the structured format in [AGENTS.md](../AGENTS.md#commit-messages) (Conventional-Commit subject, area-grouped bullet body, closing `Verification:` line)
 
 ## Verification
 
