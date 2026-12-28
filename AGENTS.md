@@ -213,7 +213,7 @@ JSpecify mode.
 
 ## Commit messages
 
-Use the structured body style already established on `release/2.0.0` (see `46f36a32`): a
+Use the structured body style already established in the repository (see `46f36a32`): a
 Conventional-Commit subject, then a blank line, area headings with `-` bullets, and a closing
 `Verification:` paragraph with the exact commands and counts.
 

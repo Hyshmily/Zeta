@@ -30,7 +30,7 @@ python3 demo.py
 
 ### 方式 B：本地源码构建覆盖层
 
-在 `2.0.0` 尚未发布到 Maven Central 与 GHCR、直接基于源码检出运行时，先在仓库根目录安装各模块并构建 Worker
+直接基于本地源码检出（而非已发布的 `2.0.0` Maven Central 与 GHCR 构件）运行时，先在仓库根目录安装各模块并构建 Worker
 可执行 JAR，再叠加 `docker-compose.local.yml`：
 
 ```bash

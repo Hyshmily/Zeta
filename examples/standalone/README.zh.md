@@ -7,7 +7,7 @@
 批量读取、基于 `ZetaKeyPolicyConfigurer` 的模式级 TTL 继承（`suffixLoader`、`keepWarm(HeatTrigger.LOCAL)`、
 单一归属 `Ttl`）、`ZetaErrorListener` 以及 `/actuator/zeta`。
 
-> 在 `2.0.0` 发布到 Maven Central 之前基于源码检出运行时，请先在仓库根目录执行
+> 基于本地源码检出（使用本地改动而非已发布的 `2.0.0` 构件）运行时，请先在仓库根目录执行
 > `mvn clean install -pl common -am -DskipTests`。
 
 ## 运行

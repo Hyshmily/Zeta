@@ -16,6 +16,11 @@ updates:
     groups:
       maven:
         patterns: ["*"]
+    ignore:
+      # Major upgrades (Spring Boot 4, JUnit 6, Tomcat 11, plugins moving to a new major line) need a
+      # dedicated migration branch; dependabot keeps proposing minor and patch updates only.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "deps"
   - package-ecosystem: docker
@@ -25,6 +30,11 @@ updates:
     groups:
       docker:
         patterns: ["*"]
+    ignore:
+      # The Worker runtime baseline is Java 17 (eclipse-temurin:17-jre in worker/Dockerfile);
+      # a major image jump such as 25-jre conflicts with that baseline.
+      - dependency-name: "eclipse-temurin"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "deps"
   - package-ecosystem: npm

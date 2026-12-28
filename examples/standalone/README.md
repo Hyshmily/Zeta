@@ -7,7 +7,7 @@ Demonstrates `@ZetaCached` (`condition`), `@ZetaPut` (`unless`) paired with `@Ze
 `zeta.getAll` batch reads, pattern TTL inheritance via `ZetaKeyPolicyConfigurer` (`suffixLoader`,
 `keepWarm(HeatTrigger.LOCAL)`, single-owner `Ttl`), `ZetaErrorListener`, and `/actuator/zeta`.
 
-> When running from a source checkout before `2.0.0` is published to Maven Central, run
+> To run against a local source checkout instead of the published `2.0.0` artifacts, run
 > `mvn clean install -pl common -am -DskipTests` from the repository root first.
 
 ## Run

@@ -7,7 +7,7 @@
 root Docker 镜像与 Compose 编排。
 Consul、Eureka、外部配置中心及自定义 `WorkerDiscovery` SPI 写法请参见[部署指南 §4](../../docs/DEPLOY.zh.md#4-注册中心接入nacos--consul--eureka与自定义-worker-打包)。
 
-> 在 `2.0.0` 发布到 Maven Central 之前基于源码检出运行时，请先在仓库根目录执行
+> 基于本地源码检出（使用本地改动而非已发布的 `2.0.0` 构件）运行时，请先在仓库根目录执行
 > `mvn clean install -pl worker -am -DskipTests`。
 
 ## 1. 本地直连 Nacos 运行

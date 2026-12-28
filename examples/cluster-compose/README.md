@@ -30,7 +30,7 @@ python3 demo.py
 
 ### Option B: Local Source-Build Overlay
 
-When running from a source checkout before `2.0.0` is published to Maven Central and GHCR, install the reactor
+When running from a local source checkout instead of the published `2.0.0` artifacts (Maven Central and GHCR), install the reactor
 modules and build the Worker exec-jar from the repository root first, then layer `docker-compose.local.yml`:
 
 ```bash

@@ -8,7 +8,7 @@ external rules (`config/application.yml`), and a layered non-root Docker image +
 See [Deployment Guide §4](../../docs/DEPLOY.md#4-service-registry-integration-nacos--consul--eureka-and-custom-worker-packaging)
 for Consul, Eureka, external config centers, and custom `WorkerDiscovery` SPI details.
 
-> When running from a source checkout before `2.0.0` is published to Maven Central, run
+> To run against a local source checkout instead of the published `2.0.0` artifacts, run
 > `mvn clean install -pl worker -am -DskipTests` from the repository root first.
 
 ## 1. Run Locally Against Nacos
