@@ -21,6 +21,9 @@ updates:
       # dedicated migration branch; dependabot keeps proposing minor and patch updates only.
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # The enforcer rule bans net.jqwik:jqwik 1.10.0+ (`bannedDependencies` in pom.xml).
+      - dependency-name: "net.jqwik:jqwik"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     commit-message:
       prefix: "deps"
   - package-ecosystem: docker
